@@ -4025,6 +4025,40 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted", superseded: true });
   });
 
+  // The row moves on after the wake's own paste, at the check just before its Enter: several rows reach a seat at once,
+  // and it closes them in one turn while the last one's wake is being typed.
+  it.each(["the next send", "the follow-up"])("a wake whose row moved on between its paste and its Enter is kept, named, and submitted once by %s, superseded", async path => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    const id = `wake-intent-${item.qitemId}`;
+    f.hooks.paste = () => { f.hooks.paste = undefined; f.repo.claim({ qitemId: item.qitemId, destinationSession: "worker@test" }); };
+    await f.repo.deliverWakeForSuccessor(item.qitemId, "worker@test", true, "sender@test");
+    const left = f.bodies.a;
+    expect(left).toBeTruthy();
+    expect(keys(f)).toEqual([]);
+    // Its receipt says the text was written and its Enter withheld; it isn't filed as though nothing was written.
+    expect(receipt(f, id).result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "draft_wake_superseded" });
+    expect(f.outbox.getById(id)!.deliveryState).toBe("indeterminate");
+    // Kept: the receipt names the paste, and the seat's surfaces say what its input holds.
+    expect(receipt(f, id).withheldPaste).toMatchObject({ reason: "draft_wake_superseded", sha256: sha256(left!) });
+    expect((await heldMessages(f)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toContain(id);
+    if (path === "the next send") {
+      const next = await f.send("next", "next work", { verify: false });
+      expect(next).toMatchObject({ ok: true, sent: true, ownPasteSubmitted: true });
+      expect(next.warning).toContain(`That paste was queue wake ${id}, whose row had moved on: it was superseded.`);
+      expect(f.submissions).toEqual([left, "next work"]);
+    } else {
+      const { run, tries } = followUp(f);
+      await run(300_000); await run(300_000);
+      expect(tries).toHaveBeenCalledTimes(1);
+      expect(f.submissions).toEqual([left]);
+    }
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted", superseded: true });
+    expect((await heldMessages(f)).inputHolds).toBeUndefined();
+  });
+
   it.each([["mixed", "OpenRig's message beside other input"], ["other", "input OpenRig can't show is only its message"]] as const)(
     "never submits or clears %s input, and once the follow-up is spent the finding goes to the row's creator", async (shown, words) => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();

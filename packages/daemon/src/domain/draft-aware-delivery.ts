@@ -273,6 +273,11 @@ export class DraftAwareDelivery {
         ...(guardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}) };
     }
     if (inputWritten) result = { ...result, sent: true };
+    // A queue wake whose row moved on between its own paste and its Enter (the check before the key): the paste stays in
+    // the input, so it's kept as one whose Enter the guard withheld. A later delivery or the bounded follow-up submits it
+    // while the input shows exactly it, and says it was superseded, as for any wake whose row moved on while it sat there.
+    if (!result.ok && inputWritten && result.reason === "draft_wake_superseded" && !result.withheldPaste)
+      await this.guard.keepOwnPaste(session, "draft_wake_superseded").catch(() => undefined);
     // The guard withheld this paste's Enter: the receipt keeps its facts, the guard's record names these deliveries, and
     // the result says what the input now holds.
     const withheldPaste = result.ok ? undefined : result.withheldPaste ?? this.guard.withheldPaste(session);

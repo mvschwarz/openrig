@@ -60,7 +60,8 @@ export interface WithheldPaste {
   /** The reading that withheld the Enter, or null when the input couldn't be read: its state, any collapsed label it showed,
    *  whether the cursor was at the end, whether its composer frame was the one read before the paste, and its row count. */
   reading: { state: "empty" | "text"; label: string | null; cursorAtEnd: boolean; frameMatched: boolean; rows: number } | null;
-  /** The refusal: draft_input_changed (the input didn't hold only this paste) or draft_input_unknown. */
+  /** The refusal: draft_input_changed (the input didn't hold only this paste), draft_input_unknown, or draft_wake_superseded
+   *  (a queue wake whose row moved on between its paste and its Enter). */
   reason: string;
 }
 
@@ -944,6 +945,22 @@ export class SeatDeliveryGuard {
     try { await this.pressLeftover(target, lease, input!, read, unknown, leftover); }
     catch (error) { if (outcome() === "recognized") throw error; /* the Enter went in; the read after it couldn't be read: pressed */ }
     return outcome() === "submitted" ? "submitted" : outcome() === "pressed" ? "pressed" : "not_pressed";
+  }
+
+  /** This lease's own paste stays in the input with no Enter for a reason the guard's own read didn't find (`reason`:
+   *  draft_wake_superseded, a queue wake whose row moved on between its paste and its Enter). It's kept as a paste whose
+   *  Enter the guard withheld, with what the input shows now: named while it stands, and submitted by a later delivery or
+   *  the bounded follow-up only while the input shows exactly it. An input read empty holds nothing to keep. */
+  async keepOwnPaste(name: string, reason: string): Promise<void> {
+    if (!this.needsInputCheck(name)) return;
+    const target = this.target(name);
+    const lease = this.scope.getStore()?.get(target.nodeId);
+    const staged = lease?.staged;
+    if (!lease || !staged || lease.withheld) return;
+    const owned = lease.inputFrame ? { text: staged.text, frame: lease.inputFrame } : undefined;
+    const input = await this.inspectInput?.(target, owned).catch(() => null) ?? null;
+    if (input?.state === "empty") return;
+    this.keepLeftover(lease, input, reason);
   }
 
   /** This lease's own paste, when the guard withheld its Enter: the facts its receipt keeps. */
