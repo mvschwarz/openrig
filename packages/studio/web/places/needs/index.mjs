@@ -572,7 +572,7 @@ async function reachNames(i, notes, ctx) {
   const from = typeof i.from?.address === "string" ? i.from.address : "";
   const asker = /^[A-Za-z0-9][\w.-]*@[A-Za-z0-9][\w.-]*$/.test(from) && !from.endsWith("@external") ? from : "";
   // A mission with no project (a kernel's asks) is an area too; the server picks the area the same way the Decide does (askReach).
-  if (!i.project && !i.mission && !asker) { notes.set(k, "none"); return false; }
+  if (!i.project && !i.mission && !asker) { notes.set(k, "noarea"); return true; }
   const q = new URLSearchParams({ ...(i.project ? { project: i.project } : {}), ...(i.mission ? { mission: i.mission } : {}), ...(i.mission && i.slice ? { slice: i.slice } : {}), ...(asker ? { asker } : {}) });
   const read = Promise.resolve(ctx.api(`/api/places/decisions/names?${q}`)).catch(() => null).then((r) => { notes.set(k, namesNote(r)); });
   notes.set(k, read);
@@ -581,9 +581,24 @@ async function reachNames(i, notes, ctx) {
 }
 /** The names answer as the card keeps it (dnames:<key>): its names and reaches, and reach "rig" when it says so (an untagged ask whose
  *  asker has no tagged work). The note used to keep only names and reaches, so reachOf never saw reach "rig" and the line never
- *  showed. @returns {{ names: Record<string, string>, reaches: string[], reach?: "rig" } | "none"} */
+ *  showed. @returns {{ names: Record<string, string>, reaches: string[], reach?: string, unread?: true } | "none"} */
 export const namesNote = (r) => (r?.ok === true && r.names && Array.isArray(r.reaches)
-  ? { names: r.names, reaches: r.reaches, ...(["rig", "slice", "mission", "project"].includes(r.reach) ? { reach: r.reach } : {}) } : "none");
+  ? { names: r.names, reaches: r.reaches, ...(["rig", "slice", "mission", "project"].includes(r.reach) ? { reach: r.reach } : {}), ...(r.unread === true ? { unread: true } : {}) } : "none");
+/** Why this card's answer can only be saved for this question, once its names are read and name no reach: Decide then saves it one-time
+ *  (recordFromAnswer), so the card says so rather than "Agents follow this from now on". null while the read is out, or when a reach is
+ *  shown. */
+export function onceWhy(i, notes) {
+  const got = notes?.get?.(`dnames:${keyOf(i)}`);
+  if (got === undefined || (got && typeof got.then === "function") || reachOf(i, notes)) return null;
+  if (got === "noarea") return ONCE_WORDS.noArea;
+  return got === "none" || got?.unread ? ONCE_WORDS.unread : ONCE_WORDS.unnamed;
+}
+export const ONCE_WORDS = Object.freeze({
+  saved: "Saved for this answer only",
+  noArea: "this question isn't tied to a project or mission, so there's nowhere for agents to follow it",
+  unread: "where it would apply couldn't be read just now",
+  unnamed: "Studio can't name where it would apply",
+});
 const REACH_WORDS = { slice: (/** @type {string} */ x) => `Only ${x}`, mission: (/** @type {string} */ x) => `All of ${x}`, project: (/** @type {string} */ x) => `All of ${x}`,
   rig: (/** @type {string} */ x) => `all of the ${x} rig's work` };
 /** What Decide will save, above it: a switch, "Agents follow this from now on" (with "Applies to: <name> · Change" when on, whose Change
@@ -594,15 +609,16 @@ export const DSAVE_WORDS = Object.freeze({ follow: "Agents follow this from now 
   title: "Decision title", save: "Save", cancel: "Cancel" });
 function decisionBits(i, notes, ch) {
   const d = decisionOf(i, notes, ch); if (!d) return nothing;
-  const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, standing = d.kind === "standing", r = standing ? d.reach : null;
+  const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, once = onceWhy(i, notes), standing = d.kind === "standing" && !once, r = standing ? d.reach : null;
   const reachOpen = r && notes.get(`dreachopen:${k}`) === true;
   const reach = !r ? nothing : reachOpen
     ? html`<fieldset class="dreach"><legend class="sub">Applies to</legend>${r.levels.map((l) => html`<label class="dkind"><input type="radio" name=${`dreach-${k}`} data-dreach=${k} value=${l} .checked=${live(r.level === l)}><span>${REACH_WORDS[l](r.names[l])}</span></label>`)}
         <button class="or-link" type="button" data-dreachdone=${k}>Done</button></fieldset>`
     : r.level === "rig" ? html`<p class="sub" data-dapplies=${k}>Applies to: ${REACH_WORDS.rig(r.names.rig)}</p>`   // nothing to choose: no Change
     : html`<p class="sub" data-dapplies=${k}>Applies to: ${r.names[r.level]} · <button class="or-link" type="button" data-dreachopen=${k}>Change</button></p>`;
-  return html`<div class="dsave"><label class="dkind dswitch"><input type="checkbox" role="switch" data-dkind=${k} .checked=${live(standing)}><span>${DSAVE_WORDS.follow}</span></label>${
-    standing ? reach : nothing}${editing
+  // With no reach to save under, the switch is off and can't be turned on, and the line under it says why: Decide saves this answer only.
+  return html`<div class="dsave"><label class="dkind dswitch"><input type="checkbox" role="switch" data-dkind=${k} .checked=${live(standing)} ?disabled=${!!once}><span>${DSAVE_WORDS.follow}</span></label>${
+    once ? html`<p class="sub" data-donce=${k}>${ONCE_WORDS.saved}: ${once}.</p>` : standing ? reach : nothing}${editing
     ? html`<div class="dedit"><label class="own"><span class="sub">${DSAVE_WORDS.title}</span><input type="text" data-keep=${k} data-dtitle=${k} maxlength="120" .value=${live(String(notes.get(`dtitle:${k}`) ?? d.title ?? d.shown ?? ""))}></label><button class="btn sec sm" type="button" data-dsave=${k}>${DSAVE_WORDS.save}</button><button class="btn ghost sm" type="button" data-dcancel=${k}>${DSAVE_WORDS.cancel}</button></div>`
     : html`<p class="sub dname"><span>${DSAVE_WORDS.savesAs}</span><span class="dq">“<span data-dshown=${k} .textContent=${d.shown}></span>”</span><span aria-hidden="true">·</span><button class="or-link" type="button" data-dedit=${k}>${DSAVE_WORDS.rename}</button></p>`}</div>`;
 }
