@@ -429,16 +429,18 @@ maps (`startup.ts:1663`, `:1762`); see `daemon-core.md` §4 "Startup sequence".
 
 Opening a seat in a terminal app goes through `TerminalProvider`s under
 `packages/daemon/src/domain/terminal/`, served by `/api/terminal`:
-`HerdrAdapter` (`herdr-adapter.ts:351`), the default
-(`terminal-service.ts:55–58`), and `CmuxProviderAdapter`
+`HerdrAdapter` (`herdr-adapter.ts:464`), the default
+(`terminal-service.ts:84`), and `CmuxProviderAdapter`
 (`cmux-provider-adapter.ts:52`), which is best effort and refuses with
 `cmux_unavailable` when cmux is not connected. A request that names no
 provider takes the first of Herdr, then cmux, that is available and alive,
 and stays on Herdr when neither is (`providerNameFor`,
-`terminal-service.ts:175`); a named provider is used as named. These place existing tmux
+`terminal-service.ts:506`); a named provider is used as named, and a request that names
+a session stays on Herdr without probing. These place existing tmux
 sessions in views; they do not launch harnesses.
 
-`RexAdapter` (`rex-adapter.ts`) opens a view as a new Rex session through
+`RexAdapter` (`rex-adapter.ts`) reuses a Rex session that still shows the view (when
+asked with `reuseLive`, as the CLI does), or else opens it as a new Rex session through
 the `rex` CLI (`rex --autostart=false api call <method> -`, `rex-transport.ts`):
 it creates an empty session (`session.create`), adds one window per grid page
 (`session.new_window`), and checks the tiles once after a short wait. It is used only when named;
@@ -518,72 +520,81 @@ assessment:
 
 ### `native-resume-probe.ts`
 
-`assessNativeResumeProbe(input)` (`native-resume-probe.ts:84`) reads pane
+`assessNativeResumeProbe(input)` (`native-resume-probe.ts:474`) reads pane
 command + pane content and returns one of four honest statuses
-(`NativeResumeProbeStatus`, `:7`):
+(`NativeResumeProbeStatus`, `:19`):
 
 - `resumed` — runtime-specific indicators confirm a resumed session.
 - `failed` — terminal failure (e.g. Claude printed "No conversation found" →
-  code `no_conversation_found`, `:99–104`).
+  code `no_conversation_found`, `:489–495`).
 - `inconclusive` — we don't know yet (e.g. Claude trust gate, code
-  `trust_gate`, `:113–118`).
+  `trust_gate`, `:521–527`).
 - `attention_required` — alive and recoverable but **needs operator action**
   (e.g. Claude resume-selection prompt, code `claude_resume_selection_prompt`,
-  `:106–111`). This is the proxy for "an operator must choose the
+  `:496–502`). This is the proxy for "an operator must choose the
   conversation"; it is *distinct* from `inconclusive` and `failed` (comment
-  `:4–6`).
+  `:16–18`).
 
 Other codes include `bypass_consent_gate`, `claude_gated_grants_gate` (the
 "gated grants" trust check, which is never auto-driven), `mcp_gate`, `login_required` and
 `returned_to_shell` for Claude, and `codex_client_incompatible`,
 `no_saved_session`, `codex_auth_refusal` and `model_selection_gate` for Codex;
 an unknown runtime gets `unsupported_runtime`. For Claude, `assessManagedProbe`
-upgrades an auto-mode or composer-only screen to `resumed` only after a stable
-native process match on a single pane.
+(`adapters/claude-code-adapter.ts:1097`) upgrades an auto-mode or composer-only screen to
+`resumed` only after a stable native process match on a single pane (a committed fork may
+have several), or, with no launch record, after `proveWithoutLaunch`.
 
-`buildNativeResumeCommand` (`:32`) builds the resume command per runtime:
-claude → `claude --resume <token> [--name <name>]` (`:41`); codex →
-`buildCodexResumeCore` (`:44`), i.e. `codex<posture> resume <token>`
-(`:81`); other runtimes → `null` (`:46`).
+`buildNativeResumeCommand` (`:364`, via `buildNativeResumeDisplay`, `:333`) builds the
+resume command per runtime: claude → `claude <posture> --resume <token> [--name <name>]`
+plus any saved MCP arguments (`:349`); codex → `buildCodexResumeDisplay` (`:150`) over
+`buildCodexResumeCore` (`:393`), i.e. `codex<posture> resume <token>` (`:426`); other
+runtimes → `null` (`:361`).
 
 At the adapter level (Architecture Rule 15, §4), the adapter's
 `verifyResumeLaunch` returns `ok:false` with a `retry_fresh` recovery hint and
 never relaunches itself. Acting on that hint is the caller's choice:
 `StartupOrchestrator` retries once fresh on `retry_fresh` unless the caller
-passes `allowFreshFallback: false` (`startup-orchestrator.ts:319–330`), and the
+passes `allowFreshFallback: false` (`startup-orchestrator.ts:1045–1056`), and the
 restore orchestrator passes `false` when a pod-aware node requested resume
-(`restore-orchestrator.ts:1224`).
+(`restore-orchestrator.ts:3365`). Under `false`, only the runtime's own "no such
+conversation" report starts fresh, and only when the caller passes
+`freshOnMissingConversation` (`startup-orchestrator.ts:1030–1044`), which restore does
+for a seat that never started (`restore-orchestrator.ts:1267`).
 
 ### `resume-metadata-refresher.ts`
 
-`ResumeMetadataRefresher` (`resume-metadata-refresher.ts:59`) records which
+`ResumeMetadataRefresher` (`resume-metadata-refresher.ts:73`) records which
 sessions can be resumed, without overwriting a token it can't re-derive
-exactly. `refresh(sessions, opts?)` (`:124`) works in two modes:
+exactly. `refresh(sessions, opts?)` (`:153`) works in two modes; in both, a Codex
+session without a token gets its thread id captured (`:200–205`):
 
-- **At shutdown** (default): a Codex session without a token gets its thread
-  id captured. For a Claude session with a token, it first reads Claude's live
-  per-process session file, and only if that read fails runs
-  `probeClaudeResume` (`:216`) — a real launch of the resume command in a
-  throwaway probe tmux session (`rigged-refresh-<name>-<ts>`, `:301`),
-  returning `"resumable" | "not_resumable" | "inconclusive"`. The probe result
-  is recorded without clearing the token.
-- **`fillNullOnly`** (`:127`): a missing Claude token is filled from the
-  status-line sidecar, and a present Claude or Codex token is re-stamped
-  resumable only when it matches what the runtime reports. No probe runs.
+- **At shutdown** (default): for a Claude session it first reads Claude's live
+  per-process session file; a matching id is stamped resumable and a different one
+  replaces the token (`:210–218`). Only when that read gives nothing and a token is
+  present does it run the probe (`:275–279`, `defaultProbeClaudeResume` `:409`) — a
+  real launch of the resume command in a throwaway probe tmux session
+  (`rigged-refresh-<name>-<ts>`, `:423`), returning
+  `"resumable" | "not_resumable" | "inconclusive"`. The probe result is recorded
+  without clearing the token.
+- **`fillNullOnly`** (`:156`): a missing Claude token is filled from the
+  status-line sidecar (or, when there is no sidecar, the per-process session file),
+  and a present Claude or Codex token is re-stamped resumable only when it matches
+  what the runtime reports. No probe runs.
 
 ### `codex-thread-id.ts`
 
 Codex thread-id extraction (`codex-thread-id.ts`). Reads the Codex thread id
-from the Codex *logs* SQLite databases in the Codex home (`CODEX_HOME` when
-set, else `~/.codex`, `:40`): `readCodexThreadIdFromCandidateHomes(...)`
-(`:34`) → `readCodexThreadIdFromLogs(...)` (`:244`) →
-`resolveCodexDbPaths(homeDir, kind)` (`:302`), which globs
-`logs_<N>.sqlite` (`:308`) and falls back to `logs_1.sqlite`. The logged
+from the Codex *logs* SQLite databases in the Codex home (the caller's `codexHome`,
+such as a seat's own `CODEX_HOME`, else `<home>/.codex`, `:580`):
+`readCodexThreadIdFromCandidateHomes(...)` (`:89`) and `CodexThreadIdResolver` (`:118`)
+→ `readCodexThreadIdFromLogs(...)` (`:466`) →
+`resolveCodexDbPaths(homeDir, kind)` (`:578`), which globs
+`logs_<N>.sqlite` (`:585`) and falls back to `logs_1.sqlite` (`:599`). The logged
 thread ids are then checked against the `threads` table in `state_<N>.sqlite`
-(falling back to `state_5.sqlite`, `:320`; query `:269–280`); an id is
-returned only when exactly one CLI conversation matches (`:282`). Uses
-`better-sqlite3` (`:6`). Resolves the home dir by the harness PID
-(`defaultResolveHomeDirByPid`, `:16`).
+(falling back to `state_5.sqlite`, `:599`; query `:534`); an id is
+returned only when exactly one CLI conversation matches (`:543`). Uses
+`better-sqlite3` (`:6`). The resolver reads the default home first and only then
+resolves the home dir by the harness PID (`defaultResolveHomeDirByPid`, `:33`).
 
 ## 4. Relevant Architecture Rules
 
@@ -593,23 +604,23 @@ module.
 
 - **Rule 1** — §2: **0** files in `adapters/` import Hono.
 - **Rule 5** — restore picks a node's adapter by that node's own runtime: the
-  saved startup context's runtime, else the node's (`restore-orchestrator.ts:1115–1116`),
-  used to choose the replay adapter (`:1138`).
+  saved startup context's runtime, else the node's (`restore-orchestrator.ts:3060`),
+  used to choose the replay adapter (`:3233`).
 - **Rule 13** — the readiness loop is `StartupOrchestrator.waitForReady`
-  (`startup-orchestrator.ts:562`; 1 s doubling to a 16 s cap), which calls each
+  (`startup-orchestrator.ts:1515`; 1 s doubling to a 16 s cap), which calls each
   adapter's `checkReady` (§2). The timeout comes from the
   `runtime.readiness_timeout_seconds` setting (default 30, range 1–600,
   `domain/readiness-timeout.ts:3`).
 - **Rule 14** — the probe's `attention_required` (§3) reaches the restore
   result through `HarnessLaunchResult.recovery` and `evidence` (§1), which
-  become `RestoreNodeResult.status` (`types.ts:457`, `:475`) and
-  `attentionEvidence` (`types.ts:478`). A startup's `continuityOutcome` is a
-  separate field that also allows `forked` (`startup-orchestrator.ts:101`).
+  become `RestoreNodeResult.status` (`types.ts:677`, `:721`) and
+  `attentionEvidence` (`types.ts:724`). A startup's `continuityOutcome` is a
+  separate field that also allows `forked` and `rebuilt` (`startup-orchestrator.ts:322`).
 - **Rule 15** — adapters return `ok:false` and never relaunch (§2, §3);
   restore passes `allowFreshFallback: false` for pod-aware resume
-  (`restore-orchestrator.ts:1224`), and a resume that concludes failed rolls
-  back to zero sessions as `awaiting-decision` (`restore-orchestrator.ts:1055`,
-  `:1243`).
+  (`restore-orchestrator.ts:3365`), and a resume that concludes fresh, or whose runtime
+  reports no such conversation, rolls back to zero sessions as `awaiting-decision`
+  (`restore-orchestrator.ts:3406–3424`, `:3455–3480`); other failures stay `failed`.
 
 ## See also
 
