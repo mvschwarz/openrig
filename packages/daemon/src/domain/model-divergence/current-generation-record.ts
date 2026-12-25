@@ -146,12 +146,16 @@ function findDescendants(processes: ProcessRow[], parentPid: number, matches: (c
   }
   const root = processes.find((p) => p.pid === parentPid);
   const out: number[] = root && matchesRuntimeRoot(root, command => matches(command, root)) ? [root.pid] : [];
-  const queue = [parentPid];
-  while (queue.length > 0) {
-    const pid = queue.shift()!;
-    for (const child of byParent.get(pid) ?? []) {
+  // A reused Windows PID may close a cycle or name a parent younger than its child.
+  const seen = new Set([parentPid]);
+  const queue = [root ?? { pid: parentPid, startedAt: undefined }];
+  for (const parent of queue) {
+    for (const child of byParent.get(parent.pid) ?? []) {
+      if (seen.has(child.pid) || ((child.platform ?? process.platform) === "win32"
+        && Date.parse(parent.startedAt ?? "") > Date.parse(child.startedAt ?? ""))) continue;
+      seen.add(child.pid);
       if (matches(child.command, child)) out.push(child.pid);
-      queue.push(child.pid);
+      queue.push(child);
     }
   }
   return out;
