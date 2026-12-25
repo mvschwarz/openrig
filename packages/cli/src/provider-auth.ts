@@ -68,7 +68,9 @@ export function checkClaudeAuth(deps: ProviderAuthDeps, installed: boolean): Pro
         fix: (deps.env ?? process.env).CLAUDECODE === "1"
           ? "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
             + "run `rig setup` and `rig daemon start` in your own terminal, where your token is set (if the daemon is already running, stop it first "
-            + "with `rig daemon stop`; the team's agents keep running). If you haven't signed in, run `claude auth login` "
+            + "with `rig daemon stop`; the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
+            + "only in that terminal, also run `rig config set recovery.provider_auth_env_allowlist CLAUDE_CODE_OAUTH_TOKEN` before starting the "
+            + "daemon, so it passes the token to every seat. If you haven't signed in, run `claude auth login` "
             + "or open `claude` once, then rerun `rig setup`."
           : "Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.",
       };

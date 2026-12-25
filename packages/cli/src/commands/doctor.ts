@@ -723,7 +723,7 @@ function loginPathLine(shell: string, dir: string): string {
 }
 
 /** The @openrig/cli package a file belongs to, found by walking up from it; null when there's none to read. */
-function openrigCliPackage(start: string, readFile: DoctorDeps["readFile"]): string | null {
+export function openrigCliPackage(start: string, readFile: DoctorDeps["readFile"]): string | null {
   let dir = start;
   for (let i = 0; i < 8; i++) {
     try {

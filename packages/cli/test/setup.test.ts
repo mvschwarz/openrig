@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import { parse as parseYaml } from "yaml";
-import { setupCommand, runSetup, goldenPathNextSteps, offerLoginPath, bashLoginProfile, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
+import { setupCommand, runSetup, goldenPathNextSteps, offerLoginPath, bashLoginProfile, answerYes, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
 import { ConfigStore } from "../src/config-store.js";
 import type { DoctorDeps } from "../src/commands/doctor.js";
 
@@ -331,7 +331,7 @@ describe("rig setup", () => {
     } });
     const real = await runSetup(deps, { notice: (line) => said.push(line) });
     expect(real.steps.find((s) => s.id === "herdr_install")?.status, JSON.stringify(real.steps.find((s) => s.id === "herdr_install"))).toBe("applied");
-    expect(ran).toEqual(["herdr_install: running Herdr's own installer, a third-party script from herdr.dev (curl -fsSL https://herdr.dev/install.sh | sh); --no-herdr skips it"]);
+    expect(ran).toEqual(["herdr_install: running Herdr's own installer, a third-party script from herdr.dev that isn't pinned to a version (curl -fsSL https://herdr.dev/install.sh | sh); --no-herdr skips it"]);
   });
 
   it("core profile execution with all tools present returns pass/applied steps and ready=true", async () => {
@@ -514,13 +514,13 @@ describe("rig setup", () => {
   describe("offering rig's folder for the login shell", () => {
     const BIN = "/home/ada/.npm-global/bin";
     const LINE = `export PATH="${BIN}:$PATH"`;
-    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean }) => {
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean }) => {
       const files: Record<string, string> = { ...(opts.files ?? {}) };
       const said: string[] = [], asked: string[] = [];
       await offerLoginPath({ shell: opts.shell ?? "bash", home: "/home/ada", binDir: BIN,
         readFile: (p) => opts.unreadable ? null : files[p] ?? null,
         appendFile: (p, c) => { if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c; },
-        exists: (p) => p in files, say: (l) => said.push(l),
+        exists: (p) => p in files, say: (l) => said.push(l), ...(opts.otherInstall ? { sameInstall: false } : {}),
         ...(opts.answer === "no-ask" ? {} : { ask: async (q: string) => { asked.push(q); return opts.answer === true; } }) });
       return { files, said, asked };
     };
@@ -531,7 +531,8 @@ describe("rig setup", () => {
     it("on a yes, adds the line to bash's login profile and says so", async () => {
       const { files, said } = await run({ answer: true, files: { "/home/ada/.bash_profile": "# mine\n" } });
       expect(files["/home/ada/.bash_profile"]).toBe(`# mine\n${LINE}\n`);
-      expect(said).toEqual(["Added this line to /home/ada/.bash_profile:", `  ${LINE}`, "New login shells find rig from now on."]);
+      expect(said).toEqual(["Added this line to /home/ada/.bash_profile:", `  ${LINE}`,
+        "It takes effect in new login shells. To check that one finds rig and can start it (node too), run rig doctor in a new terminal."]);
     });
     // The profile is the person's own file: it's never rewritten, only appended to, and never touched when it can't be read.
     it("a profile that exists but can't be read is left alone: nothing asked or written, and the line printed", async () => {
@@ -558,10 +559,32 @@ describe("rig setup", () => {
     });
     it("leaves a profile that already has the folder alone, and offers nothing on another shell yet", async () => {
       const has = await run({ answer: true, files: { "/home/ada/.profile": `export PATH="${BIN}:$PATH"\n` } });
-      expect([has.asked, has.said, has.files["/home/ada/.profile"]]).toEqual([[], [], `export PATH="${BIN}:$PATH"\n`]);
+      // Doctor still warns, so something else is missing (node's folder, say): setup says so rather than staying quiet.
+      expect([has.asked, has.files["/home/ada/.profile"]]).toEqual([[], `export PATH="${BIN}:$PATH"\n`]);
+      expect(has.said).toEqual([`/home/ada/.profile already puts ${BIN} on PATH, yet a login shell still can't find or start rig: rig doctor's fix says what's missing (node's folder, say).`]);
       const zsh = await run({ shell: "zsh", answer: true });
       expect([zsh.asked, zsh.said, zsh.files]).toEqual([[], [], {}]);
     });
+    // Only an active PATH entry naming this exact folder counts as already there: a commented-out line, or a folder that
+    // only starts with this one's name, doesn't.
+    it.each([[`# export PATH="${BIN}:$PATH"\n`], [`export PATH="${BIN}-old:$PATH"\n`]])("still offers when the profile only mentions it: %j", async (profile) => {
+      const { asked } = await run({ answer: false, files: { "/home/ada/.profile": profile } });
+      expect(asked).toHaveLength(1);
+    });
+    // The rig this terminal finds isn't the install that's running (rig setup run by another path): its folder isn't the one
+    // to add, so nothing is asked or written, and doctor's own fix names the right one.
+    it("offers nothing when the rig on PATH isn't the install that's running", async () => {
+      const { asked, said, files } = await run({ answer: true, otherInstall: true });
+      expect([asked, files]).toEqual([[], {}]);
+      expect(said).toEqual([`The rig this terminal finds (${BIN}) isn't the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`]);
+    });
+    // Ctrl-D at the question is a no: setup prints the line and goes on. Any other failure still stops it.
+    it("a cancelled question (Ctrl-D) reads as no; another failure still throws", async () => {
+      expect(await answerYes(async () => { throw Object.assign(new Error("Aborted with Ctrl+D"), { name: "AbortError", code: "ABORT_ERR" }); })).toBe(false);
+      await expect(answerYes(async () => { throw new Error("EIO"); })).rejects.toThrow("EIO");
+      expect(await answerYes(async () => " Yes ")).toBe(true);
+    });
+
     it("bash's login profile is .bash_profile, else .bash_login, else .profile", () => {
       expect(bashLoginProfile("/h", (p) => p === "/h/.bash_login")).toBe("/h/.bash_login");
       expect(bashLoginProfile("/h", (p) => p === "/h/.bash_profile" || p === "/h/.bash_login")).toBe("/h/.bash_profile");

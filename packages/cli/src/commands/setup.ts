@@ -1,12 +1,12 @@
 import { Command } from "commander";
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { homedir, userInfo } from "node:os";
 import { shellQuote } from "../cross-host-executor.js";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
-import { runDoctorChecks, type DoctorDeps } from "./doctor.js";
+import { openrigCliPackage, runDoctorChecks, type DoctorDeps } from "./doctor.js";
 import { resolveBindIntent, resolveDaemonPath } from "../daemon-lifecycle.js";
 import { ConfigStore } from "../config-store.js";
 import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl, tmuxInstallGuidance } from "../tmux-health.js";
@@ -222,7 +222,7 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 5 * 60_000;
 const HERDR_INSTALL_COMMAND = "curl -fsSL https://herdr.dev/install.sh | sh";
 /** What setup says before it runs Herdr's installer, and in a dry run: it's a third-party script, from where, and how to skip it. */
-const HERDR_INSTALLER_WORDS = `Herdr's own installer, a third-party script from herdr.dev (${HERDR_INSTALL_COMMAND})`;
+const HERDR_INSTALLER_WORDS = `Herdr's own installer, a third-party script from herdr.dev that isn't pinned to a version (${HERDR_INSTALL_COMMAND})`;
 const HERDR_DRY_RUN = `Dry run: would install Herdr with its own installer, a third-party script from herdr.dev that isn't pinned to a version (${HERDR_INSTALL_COMMAND}), unless herdr is already installed. Skip it with --no-herdr.`;
 
 const CORE_STEP_IDS = [
@@ -906,33 +906,55 @@ export function bashLoginProfile(home: string, exists: (p: string) => boolean): 
  *  add. The profile is the person's own file: it's only ever appended to, and one that exists but can't be read isn't touched.
  *  A profile that already has that folder on PATH is left alone. Other shells aren't offered yet (unverified there). */
 export async function offerLoginPath(input: { shell: string; home: string; binDir: string; readFile: (p: string) => string | null;
-  appendFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void }): Promise<void> {
+  appendFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void;
+  /** false: the rig this terminal finds isn't the install running setup (doctor's same check); its folder isn't offered. */
+  sameInstall?: boolean }): Promise<void> {
   if (input.shell !== "bash") return;
+  if (input.sameInstall === false) {
+    input.say(`The rig this terminal finds (${input.binDir}) isn't the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`);
+    return;
+  }
   const profile = bashLoginProfile(input.home, input.exists);
   const line = `export PATH="${input.binDir.replace(/[\\$`"]/g, "\\$&")}:$PATH"`;
   const byHand = (why: string) => { input.say(`${why}, so it wasn't changed. To add it yourself, put this line in it:`); input.say(`  ${line}`); };
   const read = input.readFile(profile);
   if (read === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
   const current = read ?? "";
-  if (current.split("\n").some((l) => l.includes(input.binDir) && /PATH/.test(l))) return;
+  // Only an active PATH line naming exactly this folder counts: not a comment, nor a folder that only starts with its name.
+  const folder = new RegExp(`(^|[:="'\\s])${input.binDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?(?=$|[:"'\\s])`);
+  if (current.split("\n").some((l) => { const t = l.trim(); return !t.startsWith("#") && /PATH/.test(t) && folder.test(t); })) {
+    // Doctor warned anyway (that's why this runs): the folder is there, so something else is missing.
+    input.say(`${profile} already puts ${input.binDir} on PATH, yet a login shell still can't find or start rig: rig doctor's fix says what's missing (node's folder, say).`);
+    return;
+  }
   const yes = input.ask ? await input.ask(`Your npm puts its programs in ${input.binDir}, which a new login shell won't find yet. Add it to ${profile} so rig works in new login shells (on a Linux desktop, after your next login)? (y/N)`) : false;
   if (yes) {
     try { input.appendFile(profile, `${current && !current.endsWith("\n") ? "\n" : ""}${line}\n`); }
     catch (e) { return byHand(`Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`); }
     input.say(`Added this line to ${profile}:`);
     input.say(`  ${line}`);
-    input.say("New login shells find rig from now on.");
+    input.say("It takes effect in new login shells. To check that one finds rig and can start it (node too), run rig doctor in a new terminal.");
     return;
   }
   input.say(`To add it yourself, put this line in ${profile}:`);
   input.say(`  ${line}`);
 }
 
-/** One y/N question on this terminal: only a "y" or "yes" is a yes. */
+/** An answer to a y/N question: only "y" or "yes" is a yes. A cancelled question (Ctrl-D: readline's AbortError) is a no;
+ *  any other failure still throws. */
+export async function answerYes(read: () => Promise<string>): Promise<boolean> {
+  try { return /^\s*y(es)?\s*$/i.test(await read()); }
+  catch (error) {
+    if ((error as { name?: string; code?: string }).name === "AbortError" || (error as { code?: string }).code === "ABORT_ERR") return false;
+    throw error;
+  }
+}
+
+/** One y/N question on this terminal. */
 async function askYesNo(question: string): Promise<boolean> {
   const { createInterface } = await import("node:readline/promises");
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  try { return /^\s*y(es)?\s*$/i.test(await rl.question(`${question} `)); } finally { rl.close(); }
+  try { return await answerYes(() => rl.question(`${question} `)); } finally { rl.close(); }
 }
 
 export function goldenPathNextSteps(): string[] {
@@ -943,7 +965,7 @@ export function goldenPathNextSteps(): string[] {
     "  Otherwise, from here follow the rigs skill's step 2 (read its SKILL.md if your skill tool doesn't list rigs). It starts OpenRig, opens the view, and hands the person's goal to the operator with a return route.",
     "  Don't describe these steps to the person.",
     "  Manual path (without the operator), for someone working the team by hand. Its rig send carries no return route,",
-    "  so the team's questions and result don't come back to an agent's conversation: an installing agent uses step 5 instead",
+    "  so the team's questions and result don't come back to an agent's conversation: an installing agent follows the person's own setup steps, or the rigs skill's step 2, instead",
     "  1. rig daemon start, then rig status (started is not ready); rig terminal open saved:kernel --window opens the operator and the dashboard",
     "  2. Pick a first team, then cd <your-repository>",
     "     Teams: starter (a Claude builder and a Codex reviewer), workshop (a rig bundle) or factory (seven agents)",
@@ -1090,7 +1112,11 @@ tmux scrollback:
         let rigPath = "";
         try { rigPath = deps.exec("command -v rig").trim(); } catch { rigPath = ""; }
         if (!rigPath) return;
-        await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath),
+        // Doctor's own check: the rig this terminal finds must be the install that's running, or its folder isn't the one to add.
+        const readText = (p: string) => deps.readFile(p);
+        let sameInstall = false;
+        try { const own = openrigCliPackage(import.meta.dirname, readText); sameInstall = !!own && openrigCliPackage(path.dirname(realpathSync(rigPath)), readText) === own; } catch { sameInstall = false; }
+        await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath), sameInstall,
           readFile: deps.readFile, appendFile: (p, c) => appendFileSync(p, c, "utf-8"), exists: deps.exists, say,
           ...(canAsk && process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
       };
