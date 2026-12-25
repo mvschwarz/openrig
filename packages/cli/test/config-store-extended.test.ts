@@ -937,6 +937,12 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     expect(store.resolve().onboarding.defaultPack.enabled).toBe(false);
   });
 
+  it("a config.json that can't be read (a directory) throws naming the file, not a bare EISDIR", () => {
+    mkdirSync(configPath, { recursive: true });
+    const store = new ConfigStore(configPath);
+    expect(() => store.resolve()).toThrow(`Config file at ${configPath} can't be read (EISDIR). It must be a JSON file: fix it or remove it.`);
+  });
+
   it("malformed config.json throws with reset hint (preserves legacy behavior)", () => {
     writeFileSync(configPath, "{not-json");
     const store = new ConfigStore(configPath);

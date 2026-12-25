@@ -2098,7 +2098,13 @@ export class ConfigStore {
   private readConfigFile(): Record<string, unknown> {
     let parsed: Record<string, unknown> = {};
     if (existsSync(this.configPath)) {
-      const raw = readFileSync(this.configPath, "utf-8");
+      let raw: string;
+      try {
+        raw = readFileSync(this.configPath, "utf-8");
+      } catch (error) {
+        const why = (error as NodeJS.ErrnoException).code ?? (error as Error).message;
+        throw new Error(`Config file at ${this.configPath} can't be read (${why}). It must be a JSON file: fix it or remove it.`);
+      }
       try {
         parsed = JSON.parse(raw) as Record<string, unknown>;
       } catch {
