@@ -217,7 +217,7 @@ match; the filter is skipped when the column is absent.
 
 ## 2. Workspace HTTP route — frontmatter validator and doctor
 
-`workspaceRoutes()` (mounted `server.ts:785` as `/api/workspace`) exposes **2**
+`workspaceRoutes()` (mounted `server.ts:1061` as `/api/workspace`) exposes **2**
 endpoints (`grep -c -E 'app\.(get|post)\(' packages/daemon/src/routes/workspace.ts`).
 **Neither mutates the filesystem.**
 
@@ -242,7 +242,7 @@ endpoints (`grep -c -E 'app\.(get|post)\(' packages/daemon/src/routes/workspace.
 > (doctor; 503 `:87`; missions root from the body `:115–118`;
 > `runWorkspaceDoctor` call `:145`; 500 `:158`);
 > `domain/workspace/workspace-doctor.ts:643–685` (the 8 checks; comment
-> `:636`); mounted `server.ts:785`.
+> `:636`); mounted `server.ts:1061`.
 
 `validateWorkspaceFrontmatter()` walks a root, parses each `.md` file's YAML
 frontmatter (delimited `---` on the first line), and emits a structured gap
@@ -266,7 +266,7 @@ hard cap `maxFiles` default 10000.
 
 CLI surface: `rig workspace validate [root]` and `rig workspace doctor`.
 
-> Source: `packages/cli/src/commands/workspace.ts:86` (`validate`), `:146`
+> Source: `packages/cli/src/commands/workspace.ts:88` (`validate`), `:157`
 > (`doctor`); `docs/as-built/cli-reference.md#workspace`.
 
 ## 3. Default project-workspace scaffold
@@ -285,10 +285,13 @@ excludes `exhaust/` and local `.openrig/` projection state while keeping
 authored project context versionable.
 
 `ensureDefaultWorkspace()` applies the scaffold additively: it creates only
-missing paths and never deletes or overwrites an existing file. It checks
-every managed path first; if one exists with the wrong kind (a file where a
-directory belongs, or the reverse) it writes nothing and returns `ok: false`
-with the conflicts. Its callers are the shared instance initializer
+missing paths and never deletes or overwrites an existing file. A root that
+already holds a project of its own (a `project.yaml` declaring an id other
+than `default`, with no `workspace.yaml`) is left as it is: nothing is written
+and the result names that file as `existingProject`. It checks every managed
+path first; if one exists with the wrong kind (a file where a directory
+belongs, or the reverse) it writes nothing and returns `ok: false` with the
+conflicts. Its callers are the shared instance initializer
 `ensureOpenRigInstance()`, which both CLI daemon start and direct daemon start
 run (so the scaffold is reconciled on every start); `rig config
 init-workspace`; and `POST /api/config/init-workspace` (409
@@ -302,19 +305,20 @@ runtime state, and the retired `artifacts/`, `evidence/`, `progress/`,
 `field-notes/`, `dogfood-evidence/`, `README.md`, and `STEERING.md` entries
 are not emitted.
 
-> Source: `domain/workspace/default-workspace-scaffold.ts:7` (dirs),
-> `:20–30` (`project.yaml`), `:32–36` (`workspace.yaml`), `:38–41`
-> (`.gitignore`), `:43–54` (`workspaceScaffoldDirs`,
-> `workspaceScaffoldFiles`), `:100–153` (`ensureDefaultWorkspace`; conflicts
-> checked before writes `:117–135`; write-if-missing `:140`);
-> `domain/instance-initialization.ts:39` (`ensureOpenRigInstance`; default
-> workspace root `:44`; dry-run plan `:83`; apply `:103`); default
-> `workspace.root` `domain/user-settings/settings-store.ts:28–31`; daemon
-> `index.ts:250`; CLI `packages/cli/src/daemon-lifecycle.ts:658`;
+> Source: `domain/workspace/default-workspace-scaffold.ts:8` (dirs),
+> `:23–33` (`project.yaml`), `:35–39` (`workspace.yaml`), `:41–44`
+> (`.gitignore`), `:46–57` (`workspaceScaffoldDirs`,
+> `workspaceScaffoldFiles`), `:123–188` (`ensureDefaultWorkspace`; existing
+> project `:131–139`; conflicts checked before writes `:150–167`;
+> write-if-missing `:174`);
+> `domain/instance-initialization.ts:41` (`ensureOpenRigInstance`; default
+> workspace root `:46`; dry-run plan `:85`; apply `:105`); default
+> `workspace.root` `domain/user-settings/settings-store.ts:30–33`; daemon
+> `index.ts:378`; CLI `packages/cli/src/daemon-lifecycle.ts:1041`;
 > `packages/cli/src/commands/config-init-workspace.ts:10` (import), `:13`
-> (re-export), `:28` (`--force`), `:56–67` (`runInitWorkspace`);
-> `routes/config.ts:56–65`, mounted `server.ts:772`; `rig scope`
-> `packages/cli/src/commands/scope.ts:2071`; parity
+> (re-export), `:28` (`--force`), `:59–70` (`runInitWorkspace`);
+> `routes/config.ts:84–93`, mounted `server.ts:1043`; `rig scope`
+> `packages/cli/src/commands/scope.ts:2898`; parity
 > `packages/daemon/test/getting-started-narrative-parity.test.ts:15–25`,
 > retired entries `:43–57`.
 
@@ -346,15 +350,15 @@ id comes from its `project.yaml` or defaults to `workspace`), the project's
 `?projectRoot` must still match. Every failure answers 409 with its code.
 `GET /api/scopes/projects` lists the projects with their missions roots.
 
-> Source: `domain/workspace/project-catalog.ts:16–25` (`readProjectCatalog`),
-> `:26–37` (`selectCatalogProject`), `:66–79` (`inferCatalogProject`, steps
-> 3–5); `domain/user-settings/settings-store.ts:489–490`
+> Source: `domain/workspace/project-catalog.ts:33–36` (`readProjectCatalog`;
+> duplicate ids `:28–29`), `:49–60` (`selectCatalogProject`), `:131–175`
+> (`inferCatalogProject`, steps 3–5); `domain/user-settings/settings-store.ts:771–772`
 > (`workspace.projects_root`, `workspace.catalog_path`);
 > `domain/workspace/project-registration.ts:6–29` (rules), `:36–37`
-> (projects root), `:181` (`registerBundleProject`), called from
-> `domain/bundle-content-routing.ts:184`; `domain/workspace/project-read.ts:44–60`
-> (`projectEntry`), `:61–69` (`listProjects`), `:70–81` (`selectedProject`),
-> `:83–84` (409); `routes/scopes.ts:34`, mounted `server.ts:820`.
+> (projects root), `:176` (`registerBundleProject`), called from
+> `domain/bundle-content-routing.ts:92`; `domain/workspace/project-read.ts:56–70`
+> (`projectEntry`), `:171–183` (`listProjects`), `:212–218` (`selectedProject`),
+> `:219–221` (409); `routes/scopes.ts:77`, mounted `server.ts:1105`.
 
 ## 4. File-backed missions / slices tree
 
@@ -371,12 +375,13 @@ A nested `slices/` child folder makes the parent a mission
 type: read-only projection over existing tables (`queue_items`,
 `queue_transitions`, `mission_control_actions`) + dogfood-evidence
 directories. Listing, detail and mission-status caches are time-bounded (60 s
-default); `invalidate()` drops all three plus the queue-membership index.
-Besides the TTL, every unscoped list or detail read first compares a basis
-built from each mission's `mission.yaml` text and `slices/` listing and drops
-the caches when it changes. When the indexer is ready, startup also watches the
-workspace and invalidates the indexer when proof sources change, emitting
-`proof.sources_changed`.
+default); `invalidate()` drops all three plus the queue-membership index and the slice/mission id alias maps.
+Besides the TTL, every list or detail read (once per membership batch) first compares a basis
+built from the roots and each mission folder's `mission.yaml` text and `slices/` listing, and
+drops the caches when it changes. When the indexer is ready, startup also watches the
+primary slices root (recursively, plus the project files proof readiness reads) and invalidates
+the indexer when proof sources change, emitting `proof.sources_changed`, and
+`scope.sources_changed` when scope files change.
 `isReady()` is true when any configured slice root exists on disk. A set
 `OPENRIG_SLICES_ROOT` still takes precedence over `workspace.slices_root`.
 
@@ -384,9 +389,11 @@ Slices are keyed by folder name alone: when two missions (or two roots) hold a
 slice with the same name, only the first one walked is indexed, and
 `/api/slices/:name` and `/project/slice/$sliceId` address it by that bare
 name. The project-scoped read (`?project=…&mission=…`, §4.3) is the one path
-that selects by mission. A slice's `qitemIds` come first from rows tagged
-`slice:<id>`, then from the legacy match on the rail item or slice name; in a
-project-scoped indexer only rows tagged `project:<id>` count, so untagged
+that selects by mission. A slice's `qitemIds` come from rows tagged
+`slice:<id>`; only when none match does the legacy match on the slice name or
+rail item (and, in a mission where no slice has typed rows, the mission name)
+apply. In a project-scoped indexer only rows tagged `project:<id>`, or a former
+id that project's `project.yaml` lists under `aliases:`, count, so untagged
 historical rows are not attributed to a selected project.
 
 The `GET /api/slices` response keeps that legacy `qitemCount` separate from
@@ -423,11 +430,11 @@ the cause listed above, and is never reported as `idle` or `none`.
 > `reconcileComposition()`; `readSliceLocations()`;
 > `observedQueueCounts()` physical-candidate matching and the shared queue
 > scan; `toListEntry()` / `matchQitems()` legacy membership);
-> `domain/workspace/project-catalog.ts:132–138`
-> (`belongsToProject`); startup `startup.ts:1705`, `:1718` (`OPENRIG_SLICES_ROOT`
-> first), `:1725–1730`, `:1743–1748`, proof-source watch `:1762–1765`
-> (`domain/proof/source-watch.ts:16`); default
-> `domain/user-settings/settings-store.ts:486`.
+> `domain/workspace/project-catalog.ts:224–230`
+> (`belongsToProject`); startup `startup.ts:2650`, `:2598` (`OPENRIG_SLICES_ROOT`
+> first), `:2620–2625`, `:2652–2658`, proof-source watch `:2672–2678`
+> (`domain/proof/source-watch.ts:79`); default
+> `domain/user-settings/settings-store.ts:768`.
 
 ### 4.2 SliceDetailProjector — 0.3.0
 
