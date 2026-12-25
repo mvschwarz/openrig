@@ -219,11 +219,14 @@ function contained(root: string, target: string): string {
   if (full !== base && !full.startsWith(base + path.sep)) throw new JudgmentError("path_escape", `Path escapes ${base}; paths must stay within the selected workspace`);
   return full;
 }
+function namedEvidenceFile(root: string, dir: string, file: string): string {
+  return path.isAbsolute(file) || file.startsWith("missions/") ? path.resolve(root, file) : path.resolve(dir, file);
+}
 export function evidenceAt(root: string, dir: string, ref: string): Evidence {
   if (!ref || typeof ref !== "string") throw new JudgmentError("evidence_required", "Reference readable evidence under the project workspace");
   const { ref: file, headerPath } = parseAddress(ref);
   const fragment = headerPath.join("/");
-  const target = contained(root, path.isAbsolute(file!) ? file! : file!.startsWith("missions/") ? file! : path.resolve(dir, file!));
+  const target = contained(root, namedEvidenceFile(root, dir, file!));
   if (!fs.existsSync(target) || !fs.statSync(target).isFile()) throw new JudgmentError("evidence_missing", `Evidence is unavailable: ${ref}`);
   let sha256: string;
   if (headerPath.length) {
@@ -416,7 +419,11 @@ export function recordJudgment(missionsRoot: string, input: JudgeInput, actor: s
   }
   const latest = receipts.filter(r => r.itemId === item.id).at(-1);
   if (input.expectedRevision !== item.revision || input.expectedPrevious !== (latest?.id ?? null)) throw new JudgmentError("revision_conflict", "Item or correction changed; inspect rig proof show and judge the current evidence", 409);
-  const subjectHash = captureSubject(root, subject);
+  // Keep the inferred/inherited hash's named path; receipt refs and retry intent stay canonical.
+  const subjectHash = captureSubject(root, !input.subject && item.judgment?.subjectHash
+    ? { ...subject, ref: item.judgment.subjectHash.ref }
+    : !input.subject && !item.judgment && input.evidence?.length
+      ? { kind: "artifact", ref: namedEvidenceFile(root, dir, parseAddress(input.evidence[0]!).ref) } : subject);
   const payload = { version: 1 as const, scope: path.relative(root, dir).split(path.sep).join("/"), sequence: receipts.length + 1, operationId, itemId: item.id, itemRevision: item.revision, policyRevision: current.policy.revision, policySource: path.relative(root, current.policy.source), policyEveryJudge: current.policy.everyJudge, previous: latest?.id ?? null, actor, provenance, at: new Date().toISOString(), verdict: input.verdict, reason: input.reason, evidence, subject, ...(subjectHash ? { subjectHash } : {}), intent };
   const judgment: Judgment = { ...payload, id: hash(payload) };
   const home = contained(root, path.join(dir, "proof", "judgments"));
