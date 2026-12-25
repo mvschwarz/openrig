@@ -200,6 +200,54 @@ export const catalogEntries = () => catalog.entries;
 /** Tests: forget the catalog. */
 export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.flight = null; };
 
+/** The library's filer: the kernel's Operator (its pod operator, member agent). The person's library lists the kernel under rigs. */
+export const OPERATOR = "operator.agent";
+const OPERATOR_SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
+/** The library's Operator, as Core's node list gives it: the one `operator.agent` seat of the rig Core's workspace catalog associates
+ *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat.
+ *  @param {(p: string) => Promise<any>} get @param {string} project */
+export async function operatorNodeOf(get, project) {
+  // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
+  await readCatalog(get);
+  const list = catalogEntries();
+  const entry = list.find((x) => x.id === project) ?? list.find((x) => x.aliases.includes(project));
+  const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
+  if (!rigs.length) return null;
+  const ps = await Promise.resolve(get("/api/ps")).catch(() => null);
+  if (ps?.status !== 200 || !Array.isArray(ps.body)) return null;
+  const seats = new Map();
+  for (const r of ps.body.slice(0, 50)) {
+    if (!r || r.isArchived || typeof r.rigId !== "string" || !rigs.includes(r.rigName ?? r.name)) continue;
+    const n = await Promise.resolve(get(`/api/rigs/${encodeURIComponent(r.rigId)}/nodes`)).catch(() => null);
+    const nodes = Array.isArray(n?.body) ? n.body : Array.isArray(n?.body?.nodes) ? n.body.nodes : [];
+    for (const x of nodes) {
+      const lid = typeof x?.logicalId === "string" ? x.logicalId : "", seat = x?.canonicalSessionName;
+      if (lid === OPERATOR && (!x.nodeKind || x.nodeKind === "agent") && typeof seat === "string" && OPERATOR_SEAT.test(seat) && !seats.has(seat)) seats.set(seat, x);
+    }
+  }
+  return seats.size === 1 ? [...seats.values()][0] : null;
+}
+
+/** Why the Operator is down, from its node: the failed start's stage and error as Core recorded them, on one line, or null when none was
+ *  recorded. @param {any} node */
+function downWhy(node) {
+  const line = (/** @type {unknown} */ s) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "");
+  const error = line(node?.latestError), stage = line(node?.latestErrorStage).replace(/_/g, " ");
+  if (!error) return null;
+  const why = stage ? `${stage}: ${error}` : error;
+  return why.length > 240 ? `${why.slice(0, 239)}…` : why;
+}
+
+/** A library whose Operator's newest start ended needing attention (Core's recorded startup status) says its Operator is down, with the
+ *  recorded reason (status.down), so Work never says it's reading while nothing is. A read that fails, or names no Operator, changes
+ *  nothing. @param {any} daemon @param {any} library libraryOf's, or null @param {string} project */
+export async function withOperatorDown(daemon, library, project) {
+  if (!library) return library;
+  const node = await operatorNodeOf(daemon, project).catch(() => null);
+  if ((node?.storedStartupStatus ?? node?.startupStatus) !== "attention_required") return library;
+  return { ...library, status: { ...library.status, down: { why: downWhy(node) } } };
+}
+
 /** Where a mission's folder is: <root>/missions/<m>, <root>/<m> (a root that is a missions folder), or <project>/missions/<m> in a
  *  project folder (projectFolders: <root>/<project> or <root>/projects/<project>). */
 // A mission found in exactly one folder is kept a few minutes (keyed by the roots, the mission and the project): finding it scans every
@@ -812,8 +860,10 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   const parent = nodePath.dirname(mdir.real);
   const projectDir = nodePath.basename(parent) === "missions" ? nodePath.dirname(parent) : parent;
   const projectId = found.projectUnverified ? null : metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
-  // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions).
-  const library = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
+  // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions), and
+  // whether its Operator is down (only for this machine's library: a paired machine's Operator isn't in this Core's catalog).
+  const shown = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
+  const library = onMachine ? shown : await withOperatorDown(daemon, shown, projectId);
   const aliases = [...new Set([nodePath.basename(mdir.real), ...(missionId ? [missionId] : [])])];
   const queries = aliases.map((m) => queryFor({ mission: m }, c));
   const collections = await Promise.all(queries.map((q) => (onMachine ? listKept(daemon, q, onMachine) : list(daemon, q))));
@@ -1163,7 +1213,9 @@ async function projectMissions(c, daemon, roots, project) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(MISSION_READS, names.length) }, async () => { while (next < names.length) { const i = next++; got[i] = await one(names[i]); } }));
   const out = got.filter(Boolean);
-  const library = await withChatsOffer(daemon, await libraryOf(roots, dirs[0].real));
+  const shown = await withChatsOffer(daemon, await libraryOf(roots, dirs[0].real));
+  // Whether its Operator is down: only for this machine's library (a paired machine's Operator isn't in this Core's catalog).
+  const library = machinePathOf(dirs[0].real) ? shown : await withOperatorDown(daemon, shown, project);
   return { ok: true, project, title: dirs[0].title, missions: out, ...(library ? { library } : {}) };
 }
 

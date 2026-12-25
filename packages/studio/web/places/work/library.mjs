@@ -12,6 +12,8 @@ import { teachMissions, TEACH_LIBRARY } from "./teaching.mjs";
 export const LWORDS = Object.freeze({
   reading: (/** @type {number} */ read, /** @type {number} */ total) => `Your Operator is reading your sessions: ${read} of ${total} so far. New items appear here as it goes.`,
   starting: "Your Operator is starting. Your first missions appear here in a minute.",
+  // While the Operator's newest start ended needing attention (server/places/work.mjs withOperatorDown): the reason as recorded.
+  down: (/** @type {string | null | undefined} */ why) => `Your Operator is down: ${(why || "the reason wasn't recorded").replace(/\.+$/, "")}. New items won't appear here until it's running again.`,
   soon: "Your first missions appear here in a minute.",
   none: "No missions yet. New ones appear here as your Operator files them.",
   empty: "Nothing filed here yet.",
@@ -57,9 +59,11 @@ const day = (/** @type {unknown} */ iso) => { const t = Date.parse(String(iso ??
 
 // ---- The progress line, and the first look ----
 /** The first-pass line while reading is still going, or nothing. "Your Operator is starting" only on the empty first look (firstLook): next
- *  to projects already filed it isn't true of what the person sees. @param {any} status SOURCES.md's (server sourcesStatus)
+ *  to projects already filed it isn't true of what the person sees. An Operator that's down says so, never that it's reading or starting.
+ *  @param {any} status SOURCES.md's (server sourcesStatus), with `down` when the Operator is down
  *  @param {{ firstLook?: boolean }} [o] */
 export function progressWords(status, { firstLook = true } = {}) {
+  if (status?.down) return LWORDS.down(status.down.why);
   if (status?.notStarted) return firstLook ? LWORDS.starting : "";
   if (status?.reading && Number.isFinite(status.read) && Number.isFinite(status.total)) return LWORDS.reading(status.read, status.total);
   return "";
@@ -69,10 +73,11 @@ export function progressWords(status, { firstLook = true } = {}) {
 export const chatsTpl = (lib, hasProject) => (hasProject && lib?.offerChats === true ? html`<p class="lib-offer" data-chats-offer>${LWORDS.chats}</p>` : nothing);
 /** The progress line over filed projects, or over the empty first look (firstLook). @param {any} status @param {{ firstLook?: boolean }} [o] */
 export const progressTpl = (/** @type {any} */ status, { firstLook = false } = {}) => { const w = progressWords(status, { firstLook });
-  return w ? html`<p class="lib-progress" role="status"><span class="or-dot waiting" aria-hidden="true"></span><span>${w}</span></p>` : nothing; };
+  return w ? html`<p class="lib-progress" role="status"><span class="or-dot ${status?.down ? "bad" : "waiting"}" aria-hidden="true"></span><span>${w}</span></p>` : nothing; };
 /** Before any project exists: the progress line and one plain sentence, never an empty page. @param {any} status */
 export function firstLookTpl(status) {
-  if (status?.notStarted) return progressTpl(status, { firstLook: true });   // its own words already say the projects are coming
+  // Its own words already say the projects are coming, or, while the Operator is down, that they aren't.
+  if (status?.notStarted || status?.down) return progressTpl(status, { firstLook: true });
   return html`${progressTpl(status, { firstLook: true })}<p class="v2-none lib-first">${status?.reading ? LWORDS.soon : LWORDS.none}</p>`;
 }
 /** "3 open · 1 next · 2 done" over a project's threads (the project list's counts), or "". @param {any[]} slices */
@@ -226,7 +231,7 @@ export function followLibrary(url, plan, ctx, signal, { win = globalThis, busy =
   if (signal?.aborted || !signal?.addEventListener) return;
   const doc = win.document;
   let timer = /** @type {any} */ (null), reading = false;
-  const delay = () => { const s = (plan?.library ?? plan?.mission?.library)?.status; return s?.reading || s?.notStarted ? 15_000 : 120_000; };
+  const delay = () => { const s = (plan?.library ?? plan?.mission?.library)?.status; return s?.reading || s?.notStarted || s?.down ? 15_000 : 120_000; };
   const schedule = (ms = delay()) => {
     win.clearTimeout(timer); timer = null;
     if (!signal.aborted && doc?.visibilityState !== "hidden") { timer = win.setTimeout(tick, ms); timer?.unref?.(); }

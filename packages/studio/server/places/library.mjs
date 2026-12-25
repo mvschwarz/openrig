@@ -9,7 +9,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import nodePath from "node:path";
-import { projectDirOf, findMission, libraryOf, readText, readCatalog, catalogEntries } from "./work.mjs";
+import { projectDirOf, findMission, libraryOf, readText, operatorNodeOf } from "./work.mjs";
 import { parseSpec } from "./lib/planproof.mjs";
 import { redact } from "./lib/redact.mjs";
 import { actingAs, actedByOf, writerFor } from "./needs.mjs";
@@ -244,9 +244,6 @@ export async function readExchange(s, { more = 0 } = {}) {
 export const CORRECTION_TAG = "studio-correction";
 export const CHOICES = Object.freeze({ done: "Already done", notMine: "Not mine", wrongProject: "Wrong project", edit: "Edit" });
 const DIR = /^[A-Za-z0-9][\w.-]{0,120}$/;
-const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
-/** The library's filer: the kernel's Operator (its pod operator, member agent). The person's library lists the kernel under rigs. */
-export const OPERATOR = "operator.agent";
 export const NWORDS = Object.freeze({
   who: "Sign in to this machine first.",
   bad: "That isn't a correction Studio can send.",
@@ -266,28 +263,11 @@ export const signedIn = (v) => !!v && !!(v.actorEntityId || v.actorSession || (t
 const TAG_NAME = /^[A-Za-z0-9][\w.-]{0,120}$/;
 const SECTION = { done: "Done", open: "Open", next: "Next" };
 
-/** The library's Operator: the one `operator.agent` seat of the rig Core's workspace catalog associates with the library's project (the
- *  kernel). null when Core names no rig for it, or not exactly one such seat. @param {(p: string) => Promise<any>} get @param {string} project */
+/** The library's Operator's seat: the one `operator.agent` seat of the rig Core's workspace catalog associates with the library's project
+ *  (the kernel), found as Work finds it (work.mjs operatorNodeOf). null when Core names no rig for it, or not exactly one such seat.
+ *  @param {(p: string) => Promise<any>} get @param {string} project */
 export async function operatorOf(get, project) {
-  // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
-  await readCatalog(get);
-  const list = catalogEntries();
-  const entry = list.find((x) => x.id === project) ?? list.find((x) => x.aliases.includes(project));
-  const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
-  if (!rigs.length) return null;
-  const ps = await Promise.resolve(get("/api/ps")).catch(() => null);
-  if (ps?.status !== 200 || !Array.isArray(ps.body)) return null;
-  const seats = new Set();
-  for (const r of ps.body.slice(0, 50)) {
-    if (!r || r.isArchived || typeof r.rigId !== "string" || !rigs.includes(r.rigName ?? r.name)) continue;
-    const n = await Promise.resolve(get(`/api/rigs/${encodeURIComponent(r.rigId)}/nodes`)).catch(() => null);
-    const nodes = Array.isArray(n?.body) ? n.body : Array.isArray(n?.body?.nodes) ? n.body.nodes : [];
-    for (const x of nodes) {
-      const lid = typeof x?.logicalId === "string" ? x.logicalId : "", seat = x?.canonicalSessionName;
-      if (lid === OPERATOR && (!x.nodeKind || x.nodeKind === "agent") && typeof seat === "string" && SEAT.test(seat)) seats.add(seat);
-    }
-  }
-  return seats.size === 1 ? [...seats][0] : null;
+  return (await operatorNodeOf(get, project))?.canonicalSessionName ?? null;
 }
 
 /** The queue row a correction sends: exactly these fields (host.mjs's studioCorrection lets nothing else through). */
