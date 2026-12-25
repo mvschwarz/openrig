@@ -1826,9 +1826,13 @@ export function queueRoutes(opts: {
       const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && namedHost !== getSelfHostId());
       // The order is a named route, then the work the caller holds, then a fallback the caller asks for: `self`
       // takes its own address when that's an agent's queue address and no person's (a front door's seat, which lists its
-      // items), and only for a proven local create: a pushed or forwarded create's bare sender could name another team's
-      // same-named seat here. Anything else leaves the create with no route, as before; the fallback never refuses.
-      if (requestedRoute === undefined && !route && body.returnRouteFallback === "self" && provenLocal && isRouteAddress(sourceSession)) {
+      // items). For a proven local create; or for a sender naming another host, with a known origin, which can't be a seat
+      // of this host's: its fallback goes back to that host, as the same item's pulled copy does. A pushed or forwarded
+      // create with a bare sender could name another team's same-named seat here, so it gets none. Anything else leaves the
+      // create with no route, as before; the fallback never refuses.
+      const senderHost = splitRoute(sourceSession).host;
+      const namesAnotherHost = !!senderHost && senderHost !== getSelfHostId() && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true";
+      if (requestedRoute === undefined && !route && body.returnRouteFallback === "self" && (provenLocal || namesAnotherHost) && isRouteAddress(sourceSession)) {
         let person = true;
         try { person = repo.isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
         if (!person) route = { address: sourceSession, basis: "caller" };

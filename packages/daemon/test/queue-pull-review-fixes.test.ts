@@ -625,6 +625,18 @@ describe("the create route's self fallback is only for a proven local create", (
   it("a pushed create from another machine with a bare sender: unrouted", async () => {
     expect(await routeOf(await create({}, { "X-OpenRig-Session": "claude-app@team" }, { incoming: { socket: { remoteAddress: "203.0.113.7" } } }))).toBeNull();
   });
+  // A pushed create whose sender names its own host (another host than this one) can't name a seat here: its fallback goes back to
+  // that host, as the same item's pulled copy does.
+  it("a pushed create whose sender names another host keeps that host's seat as its route, as its pulled copy does", async () => {
+    expect(await routeOf(await create({ sourceSession: "claude-app@team@host-sender" },
+      { "X-OpenRig-Session": "claude-app@team@host-sender", "X-OpenRig-Relay": "host-sender" },
+      { incoming: { socket: { remoteAddress: "203.0.113.7" } } }))).toBe("claude-app@team@host-sender");
+  });
+  it("a sender naming another host whose origin is unknown gets no fallback", async () => {
+    expect(await routeOf(await create({ sourceSession: "claude-app@team@host-sender" },
+      { "X-OpenRig-Session": "claude-app@team@host-sender", "X-OpenRig-Relay": "host-sender", "X-OpenRig-Origin-Unknown": "true" },
+      { incoming: { socket: { remoteAddress: "203.0.113.7" } } }))).toBeNull();
+  });
 });
 
 describe("the accept route's configuration finding says what happened to the item", () => {
