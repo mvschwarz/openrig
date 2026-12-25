@@ -24,7 +24,7 @@ import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, 
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
-import { termConnection, frameFor, sendKeysOnce, pressUnstick } from "./term-socket.mjs";
+import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
 import { FIT_WORDS, fitLease, fitSize } from "./term-fit-phone.mjs";
 import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
@@ -757,33 +757,42 @@ export const UNSTICK_WORDS = Object.freeze({
 });
 /** After a press, the row stays away this long: the next read of the agent decides whether a choice is still waiting. */
 const UNSTICK_QUIET_MS = 8000;
-/** How long Interrupt stays off after a press: two Ctrl-Cs on an idle Claude Code quit it. */
-export const INTERRUPT_REST_MS = 5000;
 /** The unstick buttons: each sends one key through the terminal socket (term-socket.mjs sendKeysOnce) and says what it sent. Esc and 1-4
  *  go only while the agent, read again at the press, is still waiting on a choice: a key aimed at an old menu could otherwise answer a
  *  new one nobody saw, or interrupt work. After Esc or a digit the row goes away (onDone); it comes back when a later read shows a choice. */
-function unstickRow(a, ctx, say, onDone = () => {}) {
+function unstickRow(a, ctx, say, onDone = () => {}, state = /** @type {any} */ ({})) {
   const row = document.createElement("span"); row.className = "v2a-unstick"; row.setAttribute("role", "group"); row.setAttribute("aria-label", UNSTICK_WORDS.label);
   const send = async (name, words) => {
     const r = await pressUnstick({
       name,
-      readAgent: async () => (await ctx.api("/api/studio/agents").catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id) ?? null,
+      readAgent: async () => (await ctx.api("/api/studio/agents", { fresh: true }).catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id) ?? null,
       sendKeys: async (keys) => {
         const info = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal`, { fresh: true }).catch(() => null);
         return info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys }) : false;
       },
     });
+    if (name === "interrupt" && r.outcome === "sent") state.interruptAt = Date.now();   // the rest outlives this row: kept in the conversation's state
     say(r.outcome === "sent" ? UNSTICK_WORDS.sent(words, a.name) : r.outcome === "not-waiting" ? UNSTICK_WORDS.notWaiting(a.name) : UNSTICK_WORDS.failed(a.name));
     if (!r.keepRow) onDone();
     return r.outcome === "sent";
   };
+  /** @type {Array<() => void>} */ const rests = [];
+  const restAll = () => { for (const r of rests) r(); };
   for (const [name, words, title] of [["escape", UNSTICK_WORDS.escape, ""], ["1", "1", ""], ["2", "2", ""], ["3", "3", ""], ["4", "4", ""], ["interrupt", UNSTICK_WORDS.interrupt, UNSTICK_WORDS.interruptTitle]]) {
     const b = document.createElement("button"); b.type = "button"; b.className = "or-btn small"; b.textContent = words; b.dataset.unstick = name;
     if (title) b.title = title;
+    // Interrupt is drawn off while it rests (state.interruptAt), whichever row is showing, and comes back on when the rest ends.
+    const rest = () => {
+      if (name !== "interrupt" || !interruptResting(state.interruptAt)) return;
+      b.disabled = true;
+      setTimeout(() => { if (!interruptResting(state.interruptAt)) b.disabled = false; }, INTERRUPT_REST_MS - (Date.now() - state.interruptAt) + 50);
+    };
+    rest(); rests.push(rest);
     b.onclick = () => {
+      if (name === "interrupt" && interruptResting(state.interruptAt)) return;   // a drawn button that missed its rest: still never twice
       const all = (/** @type {boolean} */ off) => { for (const x of row.querySelectorAll("button")) /** @type {HTMLButtonElement} */ (x).disabled = off; };
       all(true);   // one key at a time
-      send(name, words).then((ok) => { if (name === "interrupt" && ok) setTimeout(() => all(false), INTERRUPT_REST_MS); else all(false); });
+      send(name, words).then(() => { all(false); restAll(); });
     };
     row.append(b);
   }
@@ -890,7 +899,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Not again right after a press (state.unstickAt): the read that follows decides whether a choice is still waiting.
     const justPressed = state.unstickAt && Date.now() - state.unstickAt < UNSTICK_QUIET_MS;
     if ((state.statusLink || waitingOnChoice(a)) && !justPressed && a.capabilities?.terminal && !opts.noUnstick) {
-      const row = unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }, () => { state.unstickAt = Date.now(); row.remove(); });
+      const row = unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }, () => { state.unstickAt = Date.now(); row.remove(); }, state);
       out.append(row);
     }
   };
@@ -1572,7 +1581,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
           const pic = await sendablePicture(file);
           const r2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-image`, { method: "POST", body: { data: await base64Of(pic) } });
           if (r2?.delivered) pictureWaiting = true;
-          sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : COMPOSER_WORDS.pictureFailed(r2?.why));
+          sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : r2?.path ? COMPOSER_WORDS.pictureSaved(r2.path) : COMPOSER_WORDS.pictureFailed(r2?.why));
         } catch { sayC(COMPOSER_WORDS.pictureFailed("")); }
         finally { pictureBusy = false; }
       };

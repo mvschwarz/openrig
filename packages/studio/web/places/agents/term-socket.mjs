@@ -10,7 +10,7 @@
 // Why sockets close: a network drop, a host restart or Core can close it any time; every close is 'down'.
 
 import { fitFrame } from "./term-fit-phone.mjs";
-import { waitingOnChoice } from "./term-composer.mjs";
+import { notWaitingNow } from "./term-composer.mjs";
 
 // Keys Core's terminal takes by name (tmux key names); everything else goes as literal text.
 const NAMED = { "\r": "Enter", "\x7f": "BSpace", "\t": "Tab", "\x1b": "Escape", "\x03": "C-c", "\x04": "C-d", "\x1a": "C-z", "\x0c": "C-l",
@@ -86,9 +86,10 @@ export function geometryFrame(data) {
 }
 
 /**
- * One press of an unstick button, decided apart from the page so it can be tested. Esc and 1-4 go only while the agent, read again now
- * (readAgent), still waits on a choice: a key aimed at a menu that was answered elsewhere could answer a new one nobody saw, or interrupt
- * work. A read that fails (null) sends anyway, since the tap is the person's own act. Interrupt isn't checked: it's for an agent that's
+ * One press of an unstick button, decided apart from the page so it can be tested. Esc and 1-4 are refused only when the agent, read
+ * again now (readAgent), positively isn't waiting (offline, working or idle): a key aimed at a menu that was answered elsewhere could
+ * answer a new one nobody saw, or interrupt work. A read that fails, or one Core couldn't make (activity "unknown"), sends, since the tap
+ * is the person's own act. Interrupt isn't checked: it's for an agent that's
  * working. -> outcome ("sent" | "failed" | "not-waiting") and keepRow: Esc or a digit that went answers the choice, so its row goes;
  * Interrupt doesn't (a dialog can ignore Ctrl-C), so its row stays; a key that didn't go keeps the row too.
  * @param {{ name: string, readAgent: () => Promise<any>, sendKeys: (keys: string[]) => Promise<boolean> }} o
@@ -96,11 +97,16 @@ export function geometryFrame(data) {
 export async function pressUnstick({ name, readAgent, sendKeys }) {
   if (name !== "interrupt") {
     const now = await readAgent().catch(() => null);
-    if (now && !waitingOnChoice(now)) return { outcome: "not-waiting", keepRow: false };
+    if (now && notWaitingNow(now)) return { outcome: "not-waiting", keepRow: false };
   }
   const ok = await sendKeys(UNSTICK_KEYS[name]).catch(() => false);
   return { outcome: ok ? "sent" : "failed", keepRow: !ok || name === "interrupt" };
 }
+
+/** How long Interrupt rests after a press: two Ctrl-Cs on an idle Claude Code quit it. */
+export const INTERRUPT_REST_MS = 5000;
+/** Whether Interrupt is still resting, from the press time kept in the conversation's state (so a redraw of the row can't re-enable it). */
+export const interruptResting = (/** @type {number | undefined} */ at, now = Date.now()) => !!at && now - at < INTERRUPT_REST_MS;
 
 /** The keys the conversation page's unstick buttons send: clear a menu (Escape), choose an option (1-4), or
  *  interrupt what the agent is doing (C-c, Ctrl-C). An interrupt is a key, never a stop of the seat: the agent keeps running. */

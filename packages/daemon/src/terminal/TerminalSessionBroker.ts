@@ -826,7 +826,7 @@ export class TerminalSessionBroker {
     if (!window) throw Object.assign(new Error("The window can't be read, so it can't be fitted."), { code: "fit_unavailable" });
     // The session's current window changed since this broker's fit began: give that window back first, so its pin and
     // phone size never stay behind when the fit moves to another window.
-    if (this.fit && this.fit.window !== window) await this.dropFit();
+    if (this.fit && this.fit.window !== window) { await this.dropFit(); this.notifyFit(); }   // viewers hear it even if the new fit fails
     const held = await withWindowPin(window, async () => {
       if (gen !== this.fitGen || this.torndown || !this.subscribers.has(sub)) return false;   // a newer request, or gone
       let holder = this.fit?.window === window ? this.fit.holder : null;

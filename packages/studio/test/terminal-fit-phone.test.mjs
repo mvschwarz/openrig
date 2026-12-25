@@ -98,6 +98,14 @@ test("unstick: Esc and digits go only while the agent, read again at the press, 
   // Still waiting: the digit goes, and it answered the choice, so the row goes.
   assert.deepEqual(await pressUnstick({ name: "1", readAgent: async () => waiting, sendKeys }), { outcome: "sent", keepRow: false });
   assert.deepEqual(sent.splice(0), [["1"]]);
+  // A reading Core couldn't make ("unknown", or none) says nothing either way: the tap goes.
+  assert.deepEqual(await pressUnstick({ name: "1", readAgent: async () => ({ id: "a1", state: "running", about: { activity: "unknown" } }), sendKeys }), { outcome: "sent", keepRow: false });
+  assert.deepEqual(await pressUnstick({ name: "2", readAgent: async () => ({ id: "a1", state: "running" }), sendKeys }), { outcome: "sent", keepRow: false });
+  assert.deepEqual(sent.splice(0), [["1"], ["2"]]);
+  // Positively not waiting: idle, or offline, refuses like working.
+  assert.equal((await pressUnstick({ name: "3", readAgent: async () => ({ id: "a1", state: "running", about: { activity: "idle" } }), sendKeys })).outcome, "not-waiting");
+  assert.equal((await pressUnstick({ name: "3", readAgent: async () => ({ id: "a1", state: "exited" }), sendKeys })).outcome, "not-waiting");
+  assert.deepEqual(sent, []);
   // A read that fails sends anyway (the tap is the person's own act).
   assert.deepEqual(await pressUnstick({ name: "escape", readAgent: async () => { throw new Error("down"); }, sendKeys }), { outcome: "sent", keepRow: false });
   assert.deepEqual(sent.splice(0), [["Escape"]]);
@@ -106,4 +114,14 @@ test("unstick: Esc and digits go only while the agent, read again at the press, 
   assert.deepEqual(sent.splice(0), [["C-c"]]);
   // A key that didn't reach the terminal keeps the row.
   assert.deepEqual(await pressUnstick({ name: "2", readAgent: async () => waiting, sendKeys: async () => false }), { outcome: "failed", keepRow: true });
+});
+
+test("Interrupt's rest is kept as a press time, so a redrawn row still holds it off for the whole rest", async () => {
+  const { interruptResting, INTERRUPT_REST_MS } = await import("../web/places/agents/term-socket.mjs");
+  const pressed = 1_000_000;
+  assert.equal(interruptResting(undefined, pressed), false);
+  assert.equal(interruptResting(pressed, pressed + 1000), true, "a redraw a second later: still resting");
+  assert.equal(interruptResting(pressed, pressed + INTERRUPT_REST_MS - 1), true);
+  assert.equal(interruptResting(pressed, pressed + INTERRUPT_REST_MS), false);
+  assert.ok(INTERRUPT_REST_MS >= 3000, "longer than Claude Code's and Codex's double-press-to-exit window");
 });

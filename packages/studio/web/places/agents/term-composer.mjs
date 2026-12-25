@@ -3,7 +3,7 @@
 // person writes (or dictates, with the keyboard's microphone) in an ordinary box and sends it to the agent's prompt, and can paste or pick a
 // picture, which reaches the agent as a file path it can open (Core's image route). Send writes the words through the terminal's own input
 // (Type mode's socket: a bracketed paste, then Enter in the same guarded write); nothing is sent while the socket is down.
-import { atPermission } from "./agent-page.mjs";
+import { atPermission, trueState } from "./agent-page.mjs";
 
 export const COMPOSER_WORDS = Object.freeze({
   placeholder: "Write to the agent's prompt, or paste a picture",
@@ -13,6 +13,7 @@ export const COMPOSER_WORDS = Object.freeze({
   pictureIn: "The picture's path is at the prompt. Add words if you like, then Send.",
   empty: "Write something to send first.",
   pictureFailed: (/** @type {string} */ why) => why || "The picture didn't reach the agent. Try again.",
+  pictureSaved: (/** @type {string} */ path) => `The picture was saved on the agent's machine but couldn't be typed at its prompt: ${path}`,
   down: "The terminal isn't connected, so nothing was sent.",
   waiting: (/** @type {string} */ n) => `${n} is waiting on a choice. Answer it first (Esc clears it), then send the picture.`,
   waitingWords: (/** @type {string} */ n) => `${n} is waiting on a choice, so your words weren't sent: Enter would pick an option. Answer it first (Esc clears it), then Send.`,
@@ -22,9 +23,17 @@ export const COMPOSER_WORDS = Object.freeze({
  *  prompt (atPermission: Core's activity "needs-input", which is how a Claude Code permission question arrives; its state stays "running"). */
 export const waitingOnChoice = (/** @type {any} */ a) => a?.state === "waiting" || atPermission(a);
 
+/** Whether a fresh read positively says the agent isn't waiting on a choice: it's offline, or Core reads it working or idle. A reading
+ *  Core couldn't make ("unknown", or no activity at all) says nothing either way, so a person's tap still goes. @param {any} a */
+export const notWaitingNow = (a) => {
+  if (!a || waitingOnChoice(a)) return false;
+  const act = a?.about?.activity ?? a?.activity;
+  return trueState(a) === "offline" || act === "working" || act === "idle";
+};
+
 /** The agent as the roster has it now (not as it was when the view opened: a menu may have come up, or been answered, since). Falls
  *  back to `a` when the roster can't be read. @param {any} ctx @param {any} a */
-export const freshAgent = async (ctx, a) => (await ctx.api("/api/studio/agents").catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id) ?? a;
+export const freshAgent = async (ctx, a) => (await ctx.api("/api/studio/agents", { fresh: true }).catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id) ?? a;
 
 /** The picture types Core takes as they are; anything else (HEIC, a huge PNG) is redrawn as a JPEG first. */
 export const SENDABLE = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
