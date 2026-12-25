@@ -197,18 +197,29 @@ export function isHandedOnRow(row: { state: string; closureReason?: string | nul
  *  in its hands, so work it has claimed since, with a route or without, takes over. The native ask and the prompt alert's
  *  relay both read it. */
 export function handedOnRoutedRow(db: Database.Database, seat: string, nowMs = Date.now()): { qitemId: string; route: string; minutes: number } | null {
+  // Delivery's reading: a read error is no route, as it always was. The routing report uses the strict reading below.
   try {
-    if (db.prepare(`SELECT 1 FROM queue_items WHERE destination_session = ? AND (state = 'in-progress'
-        OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1`).get(seat)) return null;
-    const row = db.prepare(`SELECT qitem_id, return_route, ts_updated FROM queue_items WHERE destination_session = ?
-        AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL ORDER BY ts_updated DESC, rowid DESC LIMIT 1`).get(seat) as
-      { qitem_id: string; return_route: string; ts_updated: string } | undefined;
-    if (!row || routeOnThisHost(row.return_route) === seat) return null;
-    // The window is exact, as the wake ladder's cutoff is; only the reported minutes are rounded.
-    const elapsedMs = nowMs - Date.parse(row.ts_updated);
-    return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= HANDED_ON_ROUTE_MINUTES * 60_000
-      ? { qitemId: row.qitem_id, route: row.return_route, minutes: Math.floor(elapsedMs / 60_000) } : null;
+    const row = handedOnRoutedRowStrict(db, seat, nowMs);
+    return row ? { qitemId: row.qitemId, route: row.route, minutes: row.minutes } : null;
   } catch { return null; }
+}
+
+/** handedOnRoutedRow's reading with the same eligibility, for a report that must tell "no route" from "couldn't read":
+ *  either read's error is thrown, never returned as null. It also carries the selected row's update time and rowid, so
+ *  rows from several seats can be ordered newest first. */
+export function handedOnRoutedRowStrict(db: Database.Database, seat: string, nowMs = Date.now()):
+{ qitemId: string; route: string; minutes: number; tsUpdated: string; rowid: number } | null {
+  if (db.prepare(`SELECT 1 FROM queue_items WHERE destination_session = ? AND (state = 'in-progress'
+      OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1`).get(seat)) return null;
+  const row = db.prepare(`SELECT qitem_id, return_route, ts_updated, rowid FROM queue_items WHERE destination_session = ?
+      AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL ORDER BY ts_updated DESC, rowid DESC LIMIT 1`).get(seat) as
+    { qitem_id: string; return_route: string; ts_updated: string; rowid: number } | undefined;
+  if (!row || routeOnThisHost(row.return_route) === seat) return null;
+  // The window is exact, as the wake ladder's cutoff is; only the reported minutes are rounded.
+  const elapsedMs = nowMs - Date.parse(row.ts_updated);
+  return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= HANDED_ON_ROUTE_MINUTES * 60_000
+    ? { qitemId: row.qitem_id, route: row.return_route, minutes: Math.floor(elapsedMs / 60_000), tsUpdated: row.ts_updated, rowid: row.rowid }
+    : null;
 }
 
 /** The open rows blocked on one row that carry a route: the work that waits on it. */

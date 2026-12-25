@@ -50,6 +50,29 @@ describe("rig down during the automatic kernel restore", () => {
   });
 });
 
+describe("an automatic kernel restore beside an attached external seat", () => {
+  it.each([
+    ["every managed seat fails", true, "failed", "bootstrap_failed"],
+    ["one of two managed seats fails", name, "partially_restored", "partial_ready"],
+  ] as const)("%s", async (_label, launchFails, rigResult, kernelState) => {
+    const h = await heldRestore({ at: "create", external: true, sibling: true, launchFails });
+    try {
+      const remote = h.db.prepare("SELECT s.id FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE n.logical_id = 'remote.agent'").get() as { id: string };
+      h.sessionRegistry.updateStartupStatus(remote.id, "ready");
+      await h.finish();
+      const { result } = JSON.parse((h.db.prepare("SELECT payload FROM events WHERE type = 'restore.completed' ORDER BY seq DESC LIMIT 1").get() as { payload: string }).payload);
+      expect(result.nodes.map((n: { logicalId: string; status: string }) => [n.logicalId, n.status])).toContainEqual(["remote.agent", "left_attached"]);
+      expect(result.rigResult).toBe(rigResult);
+      // The external seat's own session reads ready; it must not make a kernel that didn't come back look usable.
+      const status = h.tracker.getStatus();
+      expect(status.kernelState, JSON.stringify(status)).toBe(kernelState);
+      const { errors } = await h.automatic();
+      expect(errors.length > 0).toBe(launchFails === true);
+      expect(errors.join()).not.toContain("remote.agent");
+    } finally { h.close(); }
+  });
+});
+
 describe("rig up kernel --existing just after the automatic restore finished", () => {
   it("reports that restore's outcome: no second launch and no snapshot of its own", async () => {
     const h = await heldRestore({ at: "create" });

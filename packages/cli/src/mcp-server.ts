@@ -11,6 +11,8 @@ import { loadHostBindings, type HostBindingsFile } from "./host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { CONVERSATION_KEY_TAG_PREFIX, conversationKeyTag } from "@openrig/daemon/conversation-key";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, MAX_QUEUE_WAIT_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, QUEUE_WAIT_REQUEST_MARGIN_MS } from "@openrig/daemon/queue-wait-settings";
+// An image's type by its first bytes, never its name: the same rule the network connector checks a file by before it goes.
+import { imageTypeOf } from "@openrig/daemon/local-reading";
 import { readOpenRigEnv } from "./openrig-compat.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity.js";
@@ -39,6 +41,10 @@ export const QUEUE_WAIT_DEFAULT_SECONDS = 45;
 const QUEUE_WAIT_PROGRESS_SECONDS = 20;
 /** The most text rig_context_get and rig_artifact_read return in one call; a longer file or section is cut, and says so. */
 const CONTEXT_TEXT_LIMIT = 48_000;
+/** The files rig_artifact_read also reads as an image (by extension, to decide whether to fetch the bytes at all), and the
+ *  most bytes one may be (as a network answer's file). Other files stay text only. */
+const ARTIFACT_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+const ARTIFACT_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 
 /** Where a cut of text at end goes: one unit earlier when end falls inside a surrogate pair (an emoji, say), so the
  *  cut text and the rest after it both hold whole characters. */
@@ -53,6 +59,10 @@ type TextResult = {
   content: Array<{ type: "text"; text: string }>;
   isError?: true;
   structuredContent?: Record<string, unknown>;
+};
+/** A result with an image beside its text (rig_artifact_read's image). */
+type ImageResult = Omit<TextResult, "content"> & {
+  content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 };
 
 /** The one error shape every error a tool returns carries in structuredContent; its text stays as it always was. ok is
@@ -967,7 +977,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
   { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
   { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /api/attention"], effect: "additive", access: "work" },
-  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key"], effect: "read", access: "work" },
+  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key", "POST /api/queue/answer-conversations/:conversationId/:action"], effect: "read", access: "work" },
   { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
   { tool: "rig_queue_wait", routes: ["GET /api/queue/wait"], effect: "read", access: "work" },
   { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
@@ -981,7 +991,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_mission", routes: ["GET /api/missions/:missionId"], effect: "read", access: "workspace" },
   { tool: "rig_context_pack", routes: ["GET /api/context-packs/library/by-ref"], effect: "read", access: "workspace" },
   { tool: "rig_context_get", routes: ["GET /api/context-packs/library/resolve-address"], effect: "read", access: "workspace" },
-  { tool: "rig_artifact_read", routes: ["GET /api/queue/:qitemId", "GET /api/files/roots", "GET /api/files/read"], effect: "read", access: "work" },
+  { tool: "rig_artifact_read", routes: ["GET /api/queue/:qitemId", "GET /api/files/roots", "GET /api/files/read", "GET /api/files/asset"], effect: "read", access: "work" },
   { tool: "rig_question_list", routes: ["GET /api/attention", "GET /api/queue/:qitemId"], effect: "read", access: "person" },
   { tool: "rig_question_answer", routes: ["GET /api/attention", "GET /api/queue/:qitemId", "POST /api/mission-control/action"], effect: "destructive", access: "person" },
   { tool: "rig_human_decision_room", routes: ["GET /api/queue/:qitemId", "GET /api/gateway/human/:entityId/decision-room"], effect: "read", access: "work" },
@@ -1420,7 +1430,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     const options = hostOptions(target, timeout);
     return options === undefined ? target.client.get<T>(path) : target.client.get<T>(path, options);
   };
-  const hostPost = <T = unknown>(target: { client: DaemonClient; headers: Record<string, string>; remote: boolean }, path: string, body?: unknown, timeout?: { timeoutMs: number }) => {
+  const hostPost = <T = unknown>(target: { client: DaemonClient; headers: Record<string, string>; remote: boolean }, path: string, body?: unknown, timeout?: { timeoutMs: number; signal?: AbortSignal }) => {
     const options = hostOptions(target, timeout);
     return options === undefined ? target.client.post<T>(path, body) : target.client.post<T>(path, body, options);
   };
@@ -2283,15 +2293,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         tier: z.string().optional().describe("Tier (as rig queue create --tier)"),
         qitemId: z.string().optional().describe("A request id you choose, unique to this request (for example qitem- and random letters), so an uncertain create can be checked by it; pass the same one to retry, never a new one (default: a new id)"),
         revises: z.string().optional().describe("The qitemId of the work this asks to revise"),
+        answerConversation: z.object({ id: z.string().trim().min(1), position: z.number().int().nonnegative() }).optional().describe("Append this question to your authenticated local HTTP conversation at position 0, then 1, 2, ... . Reuse its qitemId, conversation id and position on retries. Membership is durable; rig_queue_show with conversationId returns the next unconfirmed answer."),
         lateAnswer: z.boolean().optional().describe("Explicitly ask for the selected lead's recorded answer as a gateway update if a positive wait ends without the answer. Requires an authenticated local grant bound to the registered recipient and an explicit destination."),
         returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address."),
         alert: z.boolean().optional().describe("For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now (as rig queue create --alert). It stands out in Slack. Without it the ask still posts to Slack unless the person's Slack subscription is urgent-only, in which case it waits on Steering and the TUI"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
-    async ({ destination, body, summary, tags, priority, tier, qitemId, revises, lateAnswer, alert, host, returnRoute }) => {
+    async ({ destination, body, summary, tags, priority, tier, qitemId, revises, lateAnswer, answerConversation, alert, host, returnRoute }) => {
       const target = hostTarget(host);
       if ("content" in target) return target;
+      if (answerConversation && (!options.principalSource || !options.requestSignal || target.remote || !seatOf())) {
+        const message = "An answer conversation needs an authenticated local HTTP connection with a seat.";
+        return errorResult(message, "answer_conversation_refused", message);
+      }
       const recipient = lateAnswer ? personOf(access) : undefined;
       if (lateAnswer && (!recipient || !options.principalSource || target.remote || !destination?.includes("@"))) {
         const message = "A late answer needs your authenticated local connection's registered person and an explicit lead address (member@rig).";
@@ -2428,12 +2443,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           ...(alert ? { humanAlert: true } : {}),
           ...(lineage ? { chainOfRecord: lineage.chainOfRecord } : {}),
           ...(recipient ? { lateAnswerRecipient: `${recipient}@external` } : {}),
+          ...(answerConversation ? { answerConversation } : {}),
         });
         if (recipient && res.status >= 200 && res.status < 300) {
           const binding = structured(structured(res.data).lateAnswer);
           if (binding.recipient !== `${recipient}@external` || typeof binding.deliveryId !== "string" || !binding.deliveryId) {
             const message = `The daemon did not confirm late-answer registration. The question may already exist under qitemId ${id}. Keep this id to follow up on the same question.`;
             return errorResult(message, "late_answer_unconfirmed", message, { qitemId: id, status: res.status });
+          }
+        }
+        if (answerConversation && res.status >= 200 && res.status < 300) {
+          const membership = structured(structured(res.data).answerConversation);
+          if (membership.id !== answerConversation.id || membership.position !== answerConversation.position) {
+            const message = `The daemon did not confirm conversation membership for ${id}. Keep this question id and check it before retrying.`;
+            return errorResult(message, "answer_conversation_unconfirmed", message, { qitemId: id });
           }
         }
         // The address OpenRig issued this stdio server's create on its own daemon: the team's questions about this work come
@@ -2494,14 +2517,97 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_show")) server.registerTool(
     "rig_queue_show",
     {
-      ...worded("rig_queue_show", "Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed off, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell). host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.", READ_ONLY),
+      ...worded("rig_queue_show", "Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed off, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell). host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant. Conversation mode records confirmations and stop/follow-up intent, and requires a writable grant.", READ_ONLY),
       inputSchema: z.object({
-        qitemId: z.string().describe("The qitemId returned by rig_queue_create (or any queue item)"),
+        qitemId: z.string().optional().describe("Read one queue item; use either qitemId or conversationId"),
+        conversationId: z.string().trim().min(1).optional().describe("Read the next unconfirmed answer from your ordered answerConversation questions, using the same authenticated local HTTP connection. An answer returns immediately, without waiting for later questions. Retry returns the same answerId unless the question is reopened and answered again; any previously offered id remains confirmable. Other states are not final answers. A positive wait timeout, cancellation and disconnect stop this conversation and arrange all eligible opted-in unconfirmed follow-ups, including answers waiting behind the first question. Graceful daemon shutdown returns interrupted without stopping it; retry the same id after restart. Immediate reads, attention and empty do not stop it. Use a new conversation id for a new call."),
+        stop: z.boolean().optional().describe("With conversationId: end this call now and record eligible unheard follow-ups. May include final confirmedAnswerIds and confirmedAttentionIds. A stopped conversation stays stopped; use a new id for a new call."),
+        confirmedAnswerIds: z.array(z.string()).optional().describe("With conversationId only: answerIds this client confirms it received/presented. Confirm on the next call, after deduplicating by answerId. Reading alone never consumes or confirms an answer."),
+        confirmedAttentionIds: z.array(z.string()).optional().describe("With conversationId only: attentionIds for final non-answers the client acknowledges. This advances past that closed question without treating it as an answer or following a successor. Blocked questions have no attentionId."),
         waitSeconds: z.number().int().min(0).optional().describe(`Wait at most this many seconds while this item is pending or in-progress, up to the serving daemon's ${QUEUE_WAIT_MAX_SECONDS_KEY} (default ${DEFAULT_QUEUE_WAIT_MAX_SECONDS}). Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion.`),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
-    async ({ qitemId, host, waitSeconds }, ctx) => {
+    async ({ qitemId, host, waitSeconds, conversationId, confirmedAnswerIds, confirmedAttentionIds, stop }, ctx) => {
+      if (conversationId !== undefined) {
+        if (qitemId !== undefined || host !== undefined || !options.requestSignal || !options.principalSource || !seatOf() || access?.readOnly) {
+          const message = "Use conversationId alone on an authenticated local writable HTTP connection with a seat.";
+          return errorResult(message, "answer_conversation_refused", message);
+        }
+        const target = hostTarget(undefined);
+        if ("content" in target) return target;
+        const httpSignal = options.requestSignal;
+        const signal = AbortSignal.any([ctx.mcpReq.signal, httpSignal]);
+        const root = `/api/queue/answer-conversations/${encodeURIComponent(conversationId)}`;
+        const person = personOf(access);
+        let includeConfirmations = true;
+        let stopped: Promise<DaemonResponse<unknown> | undefined> | undefined;
+        const recordStop = () => stopped ??= (async () => {
+          for (const delay of WAIT_STOP_RETRY_DELAYS_MS) {
+            if (delay) await sleep(delay);
+            const result = await hostPost(target, `${root}/stop`, {
+              confirmedAnswerIds: includeConfirmations ? confirmedAnswerIds ?? [] : [],
+              confirmedAttentionIds: includeConfirmations ? confirmedAttentionIds ?? [] : [],
+              ...(person ? { recipient: `${person}@external` } : {}) },
+              { timeoutMs: WAIT_STOP_ATTEMPT_TIMEOUT_MS }).catch(() => undefined);
+            if (result && result.status < 500) {
+              // An automatic ending can lose the read response after its receipts committed and were erased.
+              // Stop the still-owned conversation without claiming those receipts; its saved confirmations govern recovery.
+              if (!stop && includeConfirmations && result.status === 400
+                && structured(result.data).error === "answer_conversation_refused"
+                && (confirmedAnswerIds?.length || confirmedAttentionIds?.length)) {
+                includeConfirmations = false;
+                continue;
+              }
+              return result;
+            }
+          }
+          return undefined;
+        })();
+        const withStop = async (result: TextResult): Promise<TextResult> => {
+          const stop = await recordStop();
+          const followUps = stop && stop.status < 400 ? structured(stop.data).followUps : undefined;
+          return { ...result, structuredContent: { ...result.structuredContent,
+            ...(Array.isArray(followUps) ? { followUps } : { followUp: "unconfirmed" }) } };
+        };
+        const onStop = () => { void recordStop().then(result => {
+          const followUps = result ? structured(result.data).followUps : undefined;
+          if (!result || result.status >= 400 || !Array.isArray(followUps)
+            || followUps.some((row: unknown) => structured(row).followUp === "unconfirmed")) {
+            console.error("MCP answer conversation ended without confirmed follow-up records");
+          }
+        }); };
+        if (httpSignal.aborted) onStop(); else httpSignal.addEventListener("abort", onStop, { once: true });
+        try {
+          if (stop) {
+            const recorded = await recordStop();
+            if (!recorded || recorded.status >= 400) {
+              const message = "The daemon did not confirm that this conversation stopped. Follow-ups are unconfirmed.";
+              return withStop(errorResult(message, "answer_conversation_stop_unconfirmed", message, { conversationId }));
+            }
+            return withStop(mapResult({ status: 200, data: { conversationId, outcome: "stopped" } }, undefined, { structured: true }));
+          }
+          const response = await hostPost(target, `${root}/read`, { waitSeconds: waitSeconds ?? 0, confirmedAnswerIds: confirmedAnswerIds ?? [], confirmedAttentionIds: confirmedAttentionIds ?? [] }, {
+            timeoutMs: Math.min(waitSeconds ?? 0, MAX_QUEUE_WAIT_SECONDS) * 1000 + QUEUE_WAIT_REQUEST_MARGIN_MS, signal,
+          });
+          if (response.status >= 400) return response.status >= 500 || structured(response.data).error === "invalid_wait_seconds"
+            ? withStop(mapResult(response)) : mapResult(response);
+          includeConfirmations = false;
+          const data = structured(response.data);
+          if (data.conversationId !== conversationId || !["answer", "waiting", "attention", "empty", "stopped", "timeout", "interrupted"].includes(String(data.outcome))) {
+            return withStop(errorResult("The daemon did not confirm this answer conversation.", "answer_conversation_unconfirmed", "The daemon did not confirm this answer conversation."));
+          }
+          if (data.item && scope && !scope.item(data.item)) return withStop(outOfScope("Conversation question"));
+          const view = externalView(scope);
+          const shown = scope ? withoutDaemonLinkedRows(data.item) : data.item;
+          const projected = data.item ? { ...data, item: view ? projectForExternal(shown, view) : shown } : data;
+          const result = mapResult({ ...response, data: projected }, undefined, { structured: true });
+          return data.outcome === "timeout" || data.outcome === "stopped" ? withStop(result) : result;
+        } catch (error) { return withStop(caught(error)); }
+      }
+      if (!qitemId || confirmedAnswerIds !== undefined || confirmedAttentionIds !== undefined || stop !== undefined) {
+        return errorResult("Use qitemId, or conversationId with optional confirmedAnswerIds and confirmedAttentionIds.", "invalid_queue_show", "Use qitemId, or conversationId with optional confirmedAnswerIds and confirmedAttentionIds.");
+      }
       let recordStop: (() => Promise<DaemonResponse<unknown> | undefined>) | undefined;
       // Both the first read and the wait can return alias candidates before any item scope check.
       const mapReadError = (result: DaemonResponse<unknown>): TextResult =>
@@ -2820,7 +2926,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         reopen: z.boolean().optional().describe("Reopen a closed item: give an active state (pending, in-progress or blocked) and a note (as rig queue update --reopen)"),
         summary: z.string().optional().describe("Replace the one-line summary"),
         evidenceRef: z.string().optional().describe("Pointer to the durable artifact, stored on the item with a state change (a park, a done close; a blank one isn't stored). For a code result, a JSON file of kind openrig.code-result/v1 with repo, base and revision (full commit ids) and paths lets a reader diff it exactly"),
-        blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (returns to pending when that one closes), a named external:<gate>, or the address of the person this item came from (asks them using the item's summary). A scoped external caller must name a readable qitem or an external gate without an address."),
+        blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (returns to pending when that one closes), a named external:<gate>, host:<host>/<qitemId> for a live item on another registered host (the daemon that holds this item, which with host is that host's, reads it through its own host registry, and returns this one to pending when it closes or moves the wait to the successor its handoff made: a live one, or one that was handed off again, whose own successor the next check moves on to; host still names where this item is), or the address of the person this item came from (asks them using the item's summary). A scoped external caller must name a readable qitem or an external gate without an address."),
         wakeAfterSeconds: z.number().int().positive().optional().describe("Record a timer for this many seconds when blocking. The parkTimerRecorded result reports the timer record. An attached app checks the item itself. Timer delivery still depends on a reachable seat terminal."),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
@@ -3250,7 +3356,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_artifact_read")) server.registerTool(
     "rig_artifact_read",
     {
-      ...worded("rig_artifact_read", `Read a finished item's artifact (its evidenceRef), or a named file, through the daemon's shared roots (OPENRIG_FILES_ALLOWLIST), as text: at most ${CONTEXT_TEXT_LIMIT} characters from offset; nextOffset reads on. An artifact outside every shared root, a link, or an item with no evidenceRef comes back as available: false with the reason and the shared roots' names; nothing outside those roots is read. A code-result manifest (kind openrig.code-result/v1) also comes back parsed as codeResult: its repo, the exact base and revision commits, and paths; a branch or fetch ref in it is a hint, never the revision.`, READ_ONLY),
+      ...worded("rig_artifact_read", `Read a finished item's artifact (its evidenceRef), or a named file, through the daemon's shared roots (OPENRIG_FILES_ALLOWLIST), as text: at most ${CONTEXT_TEXT_LIMIT} characters from offset; nextOffset reads on. An image (PNG, JPEG, GIF or WebP, up to 2 MiB) also comes back as MCP image content beside that text, so you can look at it. An artifact outside every shared root, a link, or an item with no evidenceRef comes back as available: false with the reason and the shared roots' names; nothing outside those roots is read. A code-result manifest (kind openrig.code-result/v1) also comes back parsed as codeResult: its repo, the exact base and revision commits, and paths; a branch or fetch ref in it is a hint, never the revision.`, READ_ONLY),
       inputSchema: z.object({
         qitemId: z.string().optional().describe("Read this item's evidenceRef"),
         root: z.string().optional().describe("A shared root's name: with path, the file to read; with qitemId, the root a relative evidenceRef is under"),
@@ -3260,10 +3366,21 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ qitemId, root, path, offset }) => {
       try {
-        const read = async (source: string, rootName: string, inside: string): Promise<TextResult> => {
-          const res = await client.get(`/api/files/read?${new URLSearchParams({ root: rootName, path: inside }).toString()}`);
+        const read = async (source: string, rootName: string, inside: string): Promise<TextResult | ImageResult> => {
+          const where = new URLSearchParams({ root: rootName, path: inside }).toString();
+          const res = await client.get(`/api/files/read?${where}`);
           if (res.status >= 400) return mapResult(scope ? scopedRootUnknown(res, scope) : res);
-          return mapResult({ status: 200, data: artifactView(source, (res.data ?? {}) as FileRead, offset ?? 0) }, undefined, { structured: true });
+          const file = (res.data ?? {}) as FileRead;
+          const result = mapResult({ status: 200, data: artifactView(source, file, offset ?? 0) }, undefined, { structured: true });
+          // An image also comes as MCP image content, read through the same root and path (the daemon's own containment),
+          // so a client that shows images to its model can look at the picture. Past the cap, or unread, it stays text only.
+          if (!ARTIFACT_IMAGE_EXTENSIONS.has(nodePath.extname(inside).toLowerCase()) || (file.size ?? 0) > ARTIFACT_IMAGE_MAX_BYTES) return result;
+          // The picture is extra: a read of it that fails, or bytes that aren't one of those images, leave the text answer.
+          const bytes = await client.getBytes(`/api/files/asset?${where}`).catch(() => null);
+          if (!bytes || bytes.status !== 200 || bytes.data.length === 0 || bytes.data.length > ARTIFACT_IMAGE_MAX_BYTES) return result;
+          const mimeType = imageTypeOf(bytes.data);
+          if (!mimeType) return result;
+          return { ...result, content: [...result.content, { type: "image", data: Buffer.from(bytes.data).toString("base64"), mimeType }] };
         };
         // A network member reads a room item's evidence through the item: that item's evidenceRef, in whichever shared root
         // holds it, and nothing else. A root or path of its own choosing isn't its room's.

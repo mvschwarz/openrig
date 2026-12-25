@@ -1,0 +1,116 @@
+/* Live, inside Work (live-work.mjs) on the kit's tokens: the level line, the Calm / Live and By step / By agent switches, the time bar,
+   request pieces, a project's Rows and the Diagram. Motion is a transform only, and stops for prefers-reduced-motion. */
+.lw-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px;max-width:1600px;box-sizing:border-box;padding:20px 28px 0}
+.lw-lad{display:flex;flex-wrap:wrap;gap:4px 0;list-style:none;margin:0;padding:0;font-size:var(--or-meta-size);color:var(--or-muted)}
+.lw-lad li{display:flex;align-items:baseline}.lw-lad li+li::before{content:"›";margin:0 8px;color:var(--or-line)}
+.lw-lad .lab{margin-right:5px}.lw-lad b{font-weight:500;color:var(--or-text)}.lw-lad a{color:inherit;text-decoration:none}.lw-lad a:hover b{text-decoration:underline}
+.lw-lad .un{opacity:.55}.lw-lad .un.nx{opacity:.8}
+.lw-h,.lw-sw{display:flex;flex-wrap:wrap;gap:8px}.lw-sw a{text-decoration:none}
+.lw-on{display:inline-flex;align-items:center;gap:6px}.lw-on i{width:7px;height:7px;border-radius:50%;background:var(--or-ok)}
+[data-lw-mode="live"][aria-pressed="true"] .lw-on i{animation:lw-beat 1.6s ease-in-out infinite}
+@keyframes lw-beat{50%{opacity:.35}}
+.lw-peek{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex-basis:100%;margin:0;color:var(--or-muted);font-size:var(--or-meta-size)}
+.lw-peek i{width:7px;height:7px;border-radius:50%;background:var(--or-ok)}
+.lw-tmw:empty{display:none}
+.lw-tm{position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;max-width:984px;margin:12px 28px 0;padding:8px 10px;border-radius:8px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line)}
+.lw-clk{min-width:9em;font-variant-numeric:tabular-nums}
+.lw-track{position:relative;display:flex;flex:1;min-width:160px}.lw-bar{flex:1;min-width:0;margin:2px 0;accent-color:var(--or-signal)}
+.lw-marks{position:absolute;left:8px;right:8px;bottom:-3px;height:3px;pointer-events:none}.lw-marks i{position:absolute;margin-left:-1.5px;width:3px;height:3px;border-radius:50%;background:var(--or-wait)}
+/* pieces: done, being worked on, waiting (a late wait in the warn tone) */
+.lw-pcs{display:inline-flex;flex-wrap:wrap;gap:3px;align-items:center;vertical-align:middle}
+.lw-pcs i,.lw-leg i{display:inline-block;width:9px;height:9px;border-radius:2.5px;box-shadow:inset 0 0 0 1.5px var(--or-muted);transition:background-color .4s}
+.lw-pcs i.claim,.lw-leg i.claim{background:var(--or-muted);box-shadow:none}.lw-pcs i.done,.lw-leg i.done{background:var(--or-ok);box-shadow:none}
+.lw-pcs i.late{background:var(--or-wait);box-shadow:none}.lw-pcs em{font-style:normal;font-size:var(--or-tag-size);color:var(--or-muted)}
+.lw-leg{display:flex;flex-wrap:wrap;gap:4px 14px;margin:0 0 8px;color:var(--or-muted);font-size:var(--or-tag-size)}.lw-leg span{display:inline-flex;align-items:center;gap:5px}
+.wk-bpcs{margin-top:6px}.lw-mv{min-width:80px}
+/* Rows: one line per slice across five steps */
+.lw-rows{max-width:1040px}
+.lw-cols,.lw-row{display:grid;grid-template-columns:minmax(120px,220px) minmax(0,1fr);gap:10px;align-items:center}
+.lw-cols{padding-bottom:6px;border-bottom:1px solid var(--or-line);color:var(--or-muted);font-size:var(--or-tag-size)}
+.lw-five{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}.lw-five>.lab{letter-spacing:.02em}
+.lw-mi{padding:8px 0;border-bottom:1px solid var(--or-line)}.lw-mi h3{margin:4px 0 6px}
+.lw-row{min-height:30px;border-radius:5px}.lw-row.hot{background:color-mix(in oklab,var(--or-signal) 10%,transparent)}
+.lw-n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lw-tr{position:relative;height:24px}
+.lw-trail{position:absolute;left:0;top:11px;height:2px;width:calc((var(--c,0) + .5)*20%);background:var(--or-line);transition:width .9s cubic-bezier(.35,.05,.15,1)}
+.lw-mk{position:absolute;top:2px;left:calc(var(--c,0)*20%);width:20%;min-height:20px;display:flex;align-items:center;padding:2px 6px;border-radius:6px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);transition:left .9s cubic-bezier(.35,.05,.15,1)}
+.lw-full .lw-mk{left:0;width:100%;background:none;box-shadow:none;padding:0}
+.lw-who{position:absolute;top:4px;left:calc((var(--c,0) + 1)*20% + 6px);max-width:calc((4 - var(--c,0))*20% - 8px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:left .9s cubic-bezier(.35,.0,.25,1)}
+.lw-svh{margin:16px 0 4px}.lw-unf{margin-top:8px;padding-top:8px;border-top:1px dashed var(--or-line)}
+/* the Diagram: agents under the step they do */
+.lw-dg{max-width:1040px}.lw-dg .lw-cols{display:block}
+.lw-dgc{align-items:start;margin-top:8px}.lw-dcol{display:grid;gap:8px;align-content:start}
+.lw-ab{padding:7px 8px;border-radius:7px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line)}.lw-ab.quiet{background:none;box-shadow:inset 0 0 0 1px var(--or-line);opacity:.85}
+.lw-ab h4{display:flex;align-items:center;gap:6px;margin:0 0 6px;font-size:var(--or-meta-size);font-weight:500}.lw-ab h4 i{width:7px;height:7px;border-radius:50%;background:var(--or-muted)}
+.lw-cp{display:grid;gap:3px;margin-top:5px;padding:5px 7px;border-radius:5px;background:transparent;box-shadow:inset 0 0 0 1px var(--or-line);color:inherit;text-decoration:none}
+.lw-cp .t{font-size:var(--or-meta-size);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lw-cp.hot{box-shadow:inset 0 0 0 1px var(--or-signal)}
+.wk-bcard.hot{box-shadow:inset 0 0 0 1px var(--or-signal)}
+@media (max-width:767px){.lw-top{padding:12px 16px 0}.lw-tm{margin:10px 16px 0}.lw-cols{display:none}.lw-row{grid-template-columns:minmax(0,1fr)}.lw-tr{height:auto}.lw-trail{display:none}.lw-mk{position:static;width:auto}
+  .lw-dgc.lw-five{grid-template-columns:minmax(0,1fr)}}
+@media (prefers-reduced-motion:reduce){.lw-trail,.lw-mk,.lw-pcs i{transition:none}[data-lw-mode="live"] .lw-on i{animation:none}}
+.lw-bd{max-width:1040px}.lw-bgrid{align-items:start}.lw-bc{display:grid;gap:5px;align-content:start;min-height:28px;padding:3px;border-radius:6px;background:color-mix(in oklab,var(--or-line) 25%,transparent)}
+.lw-bc .lw-cp{margin-top:0}
+.lw-feed{margin-top:14px}.lw-feed tr.lw-stuck td:first-child{box-shadow:inset 3px 0 0 var(--or-wait)}.lw-feed tr.hot{background:color-mix(in oklab,var(--or-signal) 10%,transparent)}
+.lw-say b{font-weight:500}.lw-say.need .t,.lw-say.back .t{color:var(--or-wait)}
+/* the workspace: each mission a line, each slice a block on the five steps, its open requests as dots; the feed beside it on a wide window.
+   The sizes are variables so they can be tuned: --lw-name (the mission names), --lw-block (a slice), --lw-feed (the feed's width). */
+.lw-split{--lw-feed:400px;display:grid;grid-template-columns:minmax(0,1fr);gap:20px;max-width:1600px;padding:0 28px 28px;box-sizing:border-box}
+/* The one width where the feed moves to the right, the same on every level (workspace, project, mission), so it never changes sides as you
+   go down a level. Change it here. Below it, the feed follows the work. */
+@media (min-width:1410px){.lw-split{grid-template-columns:minmax(0,1fr) var(--lw-feed)}.lw-side{position:sticky;top:10px;align-self:start;max-height:calc(100vh - 20px);overflow:auto}}
+.lw-side .lw-feed{margin-top:0}.lw-side > .h3s:first-child{margin-top:16px}   /* "Latest" clear of the switches above it */
+.lw-wsv{--lw-name:200px;--lw-block:26px;--lw-nos:72px;min-width:0}
+.lw-tile{margin-top:14px}.lw-tile h3{margin:0 0 4px}
+.lw-wl{display:grid;grid-template-columns:var(--lw-name) minmax(0,1fr);align-items:center;gap:0 10px;min-height:30px;box-shadow:inset 0 -1px 0 var(--or-line)}
+.lw-wsv.nos .lw-wl{grid-template-columns:var(--lw-name) var(--lw-nos) minmax(0,1fr)}.lw-wl .lw-five{gap:0}.lw-wh .lw-five>.lab{padding-left:4px;letter-spacing:-.02em}
+.lw-wh{min-height:22px;color:var(--or-muted);font-size:var(--or-tag-size)}
+.lw-wc{display:flex;flex-wrap:wrap;gap:4px;padding:5px 4px;min-height:20px;box-shadow:inset 1px 0 0 color-mix(in oklab,var(--or-line) 60%,transparent)}
+.lw-hb{display:inline-flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:2px;min-width:var(--lw-block);min-height:16px;padding:2px 3px;box-sizing:border-box;border-radius:3px;background:color-mix(in oklab,var(--or-muted) 55%,transparent);text-decoration:none}
+.lw-hb.s0{background:none;box-shadow:inset 0 0 0 1px var(--or-line)}.lw-hb.s4{background:color-mix(in oklab,var(--or-ok) 70%,transparent)}
+.lw-hb.hot{box-shadow:0 0 0 2px var(--or-signal)}
+.lw-ds{display:inline-flex;flex-wrap:wrap;gap:2px;align-items:center}
+.lw-ds i,.lw-leg i.lw-hbk{display:inline-block;width:5px;height:5px;border-radius:50%;box-shadow:inset 0 0 0 1px var(--or-text)}
+.lw-ds i.claim{background:var(--or-text);box-shadow:none}.lw-ds i.late{background:var(--or-wait);box-shadow:none}
+.lw-leg i.lw-hbk{width:16px;height:10px;border-radius:3px;background:color-mix(in oklab,var(--or-muted) 55%,transparent);box-shadow:none}
+.lw-svl .lw-ds{grid-column:2/-1}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+@media (max-width:767px){.lw-wl{grid-template-columns:minmax(0,1fr)}.lw-wh{display:none}.lw-split{padding:0 16px 16px}}
+.lw-wst{margin:16px 28px 0}
+/* real work: long names get two lines (their own line on a phone); on hold reads quiet; quiet missions fold; the No slice spot */
+.lw-n,.lw-cp .t,.lw-an,.lw-feed td:first-child a,.lw-feedl li a{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal;overflow:hidden;overflow-wrap:anywhere}
+.lw-pcs i.hold,.lw-leg i.hold,.lw-ds i.hold{background:none;box-shadow:inset 0 0 0 1px var(--or-line);opacity:.7}
+.lw-dgrid{display:grid;grid-template-columns:repeat(var(--lw-dcols,5),minmax(0,1fr));gap:6px}
+.lw-nos{display:flex;align-items:center;gap:6px;min-width:0}.lw-nos .lab,.lw-nos.lab{font-size:var(--or-tag-size);letter-spacing:.02em;white-space:nowrap}
+@media (min-width:768px){.lw-wl .lw-nos .lab{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}}
+@media (max-width:767px){.lw-wsv.nos .lw-wl{grid-template-columns:minmax(0,1fr)}.lw-nos:not(:has(.lab)){display:none}}
+.lw-quiet{margin:4px 0}.lw-quiet summary{cursor:pointer;padding:4px 0}.lw-more summary{cursor:pointer;margin-top:4px}
+.lw-teamnote{margin:0 0 6px}
+@media (max-width:767px){.lw-dgrid.lw-dgc{grid-template-columns:minmax(0,1fr)}}
+h2.lw-wst{margin:16px 28px 0}h2.lw-wst + [data-lw-under]{max-width:1544px;margin:0 28px}
+@media (max-width:767px){h2.lw-wst,h2.lw-wst + [data-lw-under]{margin-left:16px;margin-right:16px}}
+.lw-work .v2-page,.lw-work .wl{padding-left:0;padding-right:0}
+.lw-feedl ol{list-style:none;margin:0;padding:0}.lw-feedl li{display:grid;gap:2px;padding:9px 10px;border-bottom:1px solid var(--or-line)}
+.lw-feedl li a{font-weight:500}.lw-feedl li.lw-stuck{box-shadow:inset 3px 0 0 var(--or-wait)}.lw-feedl li.hot{background:color-mix(in oklab,var(--or-signal) 10%,transparent)}
+.lw-side .lw-feedl{border-radius:8px;box-shadow:inset 0 0 0 1px var(--or-line)}
+/* Beside the feed the page is narrower: a mission's step board keeps its five columns down to 560px there (it stacks below that, as alone). */
+@container (min-width:560px) and (max-width:760px){
+  .lw-work .wk-board{grid-template-columns:repeat(5,minmax(0,1fr))}
+  .lw-work .wk-bcol,.lw-work .wk-bcol.empty{display:block}
+}
+/* Agents: one line per agent, what it's working on now, what's waiting for it (and, below the workspace, how much it holds elsewhere) */
+.lw-agents{max-width:1040px}
+.lw-al{display:grid;grid-template-columns:minmax(120px,200px) minmax(0,1.2fr) minmax(0,1fr) minmax(70px,110px);align-items:center;gap:6px 12px;padding:7px 0;box-shadow:inset 0 -1px 0 var(--or-line)}
+.lw-agents:not(:has(.lw-alh > :nth-child(4))) .lw-al{grid-template-columns:minmax(120px,200px) minmax(0,1.2fr) minmax(0,1fr)}
+.lw-alh{color:var(--or-muted);font-size:var(--or-tag-size);padding:0 0 6px}
+.lw-bks{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.lw-holdn{margin-left:4px}
+/* the sidebars: who asked whom; an agent's now, waiting, busy hours and finished */
+@media (max-width:767px){.lw-al{grid-template-columns:minmax(0,1fr)}.lw-alh{display:none}}
+.lw-fold summary{cursor:pointer;padding:4px 0}
+.lw-ab-b{display:grid;gap:2px;max-width:220px;padding:4px 7px;border-radius:5px;box-shadow:inset 0 0 0 1px var(--or-line);color:inherit;text-decoration:none}
+.lw-ab-b .lw-bn{font-size:var(--or-meta-size);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.lw-ab-b.hot{box-shadow:inset 0 0 0 1px var(--or-signal)}
+.lw-cols .lab{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lw-under{display:grid;gap:8px;margin:12px 0 8px}.lw-top + .lw-under{max-width:1600px;box-sizing:border-box;padding:0 28px}
+.lw-under .lw-tm{margin:0;max-width:none}.lw-now p{margin:0}.lw-now{display:grid;gap:4px}.lw-stk{color:var(--or-warn,var(--or-text))}
+@media (max-width:767px){.lw-top + .lw-under{padding:0 16px}.lw-who{position:static;max-width:none}}
+@media (prefers-reduced-motion:reduce){.lw-who{transition:none}}

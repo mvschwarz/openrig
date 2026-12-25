@@ -496,7 +496,7 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
     const sendText = tmux.sendText as ReturnType<typeof vi.fn>;
     const sentCmd = sendText.mock.calls[0]?.[1] as string;
     // The no-profile floor, managed update setting and non-login tool shells precede the fork subcommand.
-    expect(sentCmd).toMatch(/^codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' fork/);
+    expect(sentCmd).toMatch(/^codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -c 'allow_login_shell=false' fork/);
     expect(sentCmd).toContain("PARENT-THREAD-ABC");
     if (result.ok) {
       expect(result.resumeToken).toBe("NEW-CODEX-THREAD-XYZ");
@@ -1022,6 +1022,8 @@ describe("session_source Pi rows (OPR.0.4.6.PI1)", () => {
         files[piSeatPaths(PI_STATE_ROOT, PI_SESSION).runnerStatePath] = JSON.stringify({
           ready: true, launchId, sessionFile: PI_CHILD, sessionId: "0197c", updatedAt: "t",
         });
+        // Pi writes a fork's child file with the parent's history before the session starts.
+        files[PI_CHILD] = "forked history";
         return { ok: true as const };
       }),
       sendKeys: vi.fn(async () => ({ ok: true as const })),

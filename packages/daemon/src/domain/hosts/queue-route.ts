@@ -31,12 +31,25 @@ export type QueueWriteHost =
 
 /** The http entry a pushed queue write goes to, or why there is none, decided before anything is sent. */
 export function resolveQueueWriteHost(registry: HostRegistry, hostId: string, learned: LearnedHostBindingsFile): QueueWriteHost {
+  return resolveQueueHost(registry, hostId, learned, "writes");
+}
+
+/** The http entry this daemon reads one of a host's queue items from (a park's blocker on that host), by the same rules
+ *  as a write: a pull receiver or an SSH entry has no address to read from. */
+export function resolveQueueReadHost(registry: HostRegistry, hostId: string, learned: LearnedHostBindingsFile): QueueWriteHost {
+  return resolveQueueHost(registry, hostId, learned, "reads");
+}
+
+function resolveQueueHost(registry: HostRegistry, hostId: string, learned: LearnedHostBindingsFile, verb: "writes" | "reads"): QueueWriteHost {
   // #1642: this daemon's own learned bindings (its home's host-bindings.json) let a host's self-id
   // name one of its registry entries, but only bindings that still match their entry. Any other
   // binding leaves the refusal in place, before anything is forwarded, with the reason it isn't used.
   const resolved = resolveHost(registry, hostId, eligibleQueueBindings(registry, learned));
   const pullOnly = pullDeliveredRefusal(registry, hostId, resolved.ok ? resolved.host : null);
-  if (pullOnly) return { ok: false, detail: pullOnly, failureClass: "unsupported-transport" };
+  if (pullOnly) {
+    return { ok: false, failureClass: "unsupported-transport", detail: verb === "writes" ? pullOnly
+      : `host '${hostId}' receives queue rows by pull (queue_delivery: pull), so it has no address its items can be read from` };
+  }
   if (!resolved.ok) {
     const unused = ineligibleBindingDetail(registry, learned, hostId);
     return { ok: false, detail: unused ? `${resolved.error} ${unused}` : resolved.error, failureClass: "unknown-host" };
@@ -44,7 +57,7 @@ export function resolveQueueWriteHost(registry: HostRegistry, hostId: string, le
   if (resolved.host.transport !== "http") {
     return {
       ok: false,
-      detail: `host '${hostId}' is SSH-declared; cross-host queue writes require an http-transport registry entry (url; bearer optional)`,
+      detail: `host '${hostId}' is SSH-declared; cross-host queue ${verb} require an http-transport registry entry (url; bearer optional)`,
       failureClass: "unsupported-transport",
     };
   }
