@@ -571,7 +571,7 @@ describe("rig setup", () => {
       const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": "# mine\n" } });
       expect(left.said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now end with part of the line: check its end, and remove anything after "# mine". To add it yourself, put this line in it:`, `  ${LINE}`]);
     });
-    // r3: a profile that's a broken link (a dotfiles link to a drive that isn't mounted) reads as nothing, but it's the person's
+    // A profile that's a broken link (a dotfiles link to a drive that isn't mounted) reads as nothing, but it's the person's
     // file: a failed write leaves the link where it was.
     it("a failed write to a profile that's a broken link leaves the link", async () => {
       const { links, files, said } = await run({ answer: true, unwritable: true, brokenLink: true });
