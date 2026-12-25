@@ -1200,4 +1200,94 @@ describe("pending restore step over threshold (#5231)", () => {
       db.close();
     }
   });
+
+  it("reopens a system-superseded threshold notice for a new re-owed sequence while preserving owner closures and same-sequence dedupe", async () => {
+    const db = createAllMigrationsTestDb();
+    try {
+      const rigs = new RigRepository(db);
+      const sessions = new SessionRegistry(db);
+      const rig = rigs.createRig("reowed-superseded-threshold");
+      const ownerNode = rigs.addNode(rig.id, "owner", { runtime: "claude-code" });
+      const seatNode = rigs.addNode(rig.id, "writer", { runtime: "claude-code" });
+      sessions.registerSession(ownerNode.id, OWNER);
+      sessions.updateBinding(ownerNode.id, { tmuxSession: OWNER });
+      sessions.registerSession(seatNode.id, SEAT);
+      rigs.addEdge(rig.id, ownerNode.id, seatNode.id, "delegates_to");
+      const queue = new QueueRepository(db, new EventBus(db), {
+        validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: true, entities: [] }),
+      });
+
+      const attemptId = "attempt-reowed-superseded";
+      const mapPath = "/tmp/reowed-superseded-restore-map.md";
+      const seq1 = "2026-12-25T01:00:00.000Z";
+      const seq2 = "2026-12-25T03:00:00.000Z";
+      const thresholdId = `qitem-compaction-restore-threshold-${attemptId}`;
+      const failureId = `qitem-compaction-restore-${attemptId}`;
+
+      // Sequence 1: busy threshold warning opens thresholdId, then real delivery failure opens failureId and supersedes thresholdId.
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T01:10:00.000Z", ok: false, reason: "wait_for_idle_timeout", failures: 0 },
+        pendingOverThreshold: { stage: "turn_boundary", pendingSince: seq1, pendingMs: 10 * 60_000, usedPercentage: 51, thresholdPercent: 40, sampledAt: "2026-12-25T01:10:00.000Z", sequenceSince: seq1 },
+      });
+      expect(queue.getById(thresholdId)?.state).toBe("pending");
+
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T01:12:00.000Z", ok: false, reason: "draft_input_busy", failures: 2 },
+      });
+      expect(queue.getById(thresholdId)).toMatchObject({ state: "done", closureReason: "superseded" });
+      expect(queue.getById(failureId)?.state).toBe("pending");
+
+      // Sequence 1 completes: failureId closes as system no-follow-on; thresholdId stays superseded.
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "compliance_prompt", at: "2026-12-25T01:15:00.000Z", ok: true, reason: "delivered", failures: 0 },
+      }, { completed: true });
+      expect(queue.getById(failureId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      expect(queue.getById(thresholdId)).toMatchObject({ state: "done", closureReason: "superseded" });
+
+      // Sequence 2: late report re-owes the sequence and crosses threshold during a busy wait -> reopens thresholdId for seq2.
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T03:18:00.000Z", ok: false, reason: "wait_for_idle_timeout", failures: 0 },
+        pendingOverThreshold: { stage: "turn_boundary", pendingSince: seq2, pendingMs: 18 * 60_000, usedPercentage: 64, thresholdPercent: 40, sampledAt: "2026-12-25T03:18:00.000Z", sequenceSince: seq2 },
+      });
+      const reopened = queue.getById(thresholdId)!;
+      expect(reopened.state).toBe("pending");
+      expect(reopened.summary).toContain("pending for 18 minutes with context at 64%");
+      expect(reopened.tags).toEqual(expect.arrayContaining([`restore-threshold:${seq1}`, `restore-threshold:${seq2}`]));
+      expect(queue.getById(failureId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+
+      // Same-sequence duplicate poll for seq2 is still suppressed.
+      const beforeDup = reopened.summary;
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T03:22:00.000Z", ok: false, reason: "wait_for_idle_timeout", failures: 0 },
+        pendingOverThreshold: { stage: "turn_boundary", pendingSince: seq2, pendingMs: 22 * 60_000, usedPercentage: 69, thresholdPercent: 40, sampledAt: "2026-12-25T03:22:00.000Z", sequenceSince: seq2 },
+      });
+      expect(queue.getById(thresholdId)?.summary).toBe(beforeDup);
+
+      // A later real delivery failure in seq2 reopens failureId and supersedes thresholdId again.
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T03:25:00.000Z", ok: false, reason: "draft_input_busy", failures: 2 },
+      });
+      expect(queue.getById(failureId)?.state).toBe("pending");
+      expect(queue.getById(thresholdId)).toMatchObject({ state: "done", closureReason: "superseded" });
+
+      // If the owner (not system:compaction) closes failureId, a subsequent sequence does NOT reopen the superseded threshold item.
+      queue.update({ qitemId: failureId, actorSession: OWNER, state: "done", closureReason: "no-follow-on", resolution: "handled manually" });
+      const seq3 = "2026-12-25T05:00:00.000Z";
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T05:10:00.000Z", ok: false, reason: "wait_for_idle_timeout", failures: 0 },
+        pendingOverThreshold: { stage: "turn_boundary", pendingSince: seq3, pendingMs: 10 * 60_000, usedPercentage: 55, thresholdPercent: 40, sampledAt: "2026-12-25T05:10:00.000Z", sequenceSince: seq3 },
+      });
+      expect(queue.getById(thresholdId)).toMatchObject({ state: "done", closureReason: "superseded" });
+    } finally {
+      db.close();
+    }
+  });
 });

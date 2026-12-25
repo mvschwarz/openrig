@@ -156,20 +156,27 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     return toAdd;
   };
 
+  const failureClosedBySystemDone = !!existingFailure
+    && existingFailure.state === "done" && existingFailure.closureReason === "no-follow-on"
+    && queue.closingTransition(failureId, existingFailure.state)?.actorSession === "system:compaction";
   const failureClosedByOwnerWithoutThreshold = !!existingFailure
     && !OPEN_NOTICE_STATES.includes(existingFailure.state)
     && !hasSequenceThreshold(existingFailure)
-    && !(existingFailure.state === "done" && existingFailure.closureReason === "no-follow-on"
-      && queue.closingTransition(failureId, existingFailure.state)?.actorSession === "system:compaction");
+    && !failureClosedBySystemDone;
   const failureCanCarryThreshold = !!existingFailure
     && (OPEN_NOTICE_STATES.includes(existingFailure.state) || hasSequenceThreshold(existingFailure));
   const targetId = rawThreshold && (failureClosedByOwnerWithoutThreshold || (!escalatedFailure && !failureCanCarryThreshold))
     ? thresholdId : failureId;
   const existing = targetId === thresholdId ? existingThreshold : existingFailure;
   const alreadyHasThresholdTag = hasSequenceThreshold(existing);
-  const reopenedFromSystemDone = !!existing && !OPEN_NOTICE_STATES.includes(existing.state)
-    && !delivered && existing.state === "done" && existing.closureReason === "no-follow-on"
+  const existingClosedBySystem = !!existing && !OPEN_NOTICE_STATES.includes(existing.state)
+    && !delivered && existing.state === "done"
     && queue.closingTransition(targetId, existing.state)?.actorSession === "system:compaction";
+  const reopenedFromSystemDone = existingClosedBySystem && (
+    existing.closureReason === "no-follow-on"
+    || (targetId === thresholdId && !!rawThreshold && !alreadyHasThresholdTag
+      && existing.closureReason === "superseded" && failureClosedBySystemDone)
+  );
   const duplicateThreshold = !!rawThreshold && !!existing && OPEN_NOTICE_STATES.includes(existing.state) && alreadyHasThresholdTag;
   if (duplicateThreshold && !escalatedFailure) return;
   const threshold = duplicateThreshold ? undefined : rawThreshold;
@@ -202,7 +209,7 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     if (!OPEN_NOTICE_STATES.includes(existing.state)) {
       if (reopenedFromSystemDone) {
         queue.update({ qitemId: targetId, actorSession: "system:compaction", state: "pending", reopen: true, summary,
-          transitionNote: `${summary}. ${thresholdNote}A re-owed sequence failed after this attempt's automatic completion; its earlier completion remains in the history.` });
+          transitionNote: `${summary}. ${thresholdNote}A re-owed sequence ${threshold && !escalatedFailure ? "crossed the compaction threshold" : "failed"} after this attempt's automatic completion; its earlier completion remains in the history.` });
         if (threshold) {
           const tags = thresholdTagsToAdd(existing);
           if (tags.length > 0) queue.addTags({ qitemId: targetId, actorSession: "system:compaction", tags });
