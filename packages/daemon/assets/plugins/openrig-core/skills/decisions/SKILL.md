@@ -29,7 +29,8 @@ For each of your in-progress rows it prints:
 - **Decided for this work:** decisions made on this row or on the rows it was handed on from, or cited on any of them, one-time ones
   included. "Publish the v0.4 notes" authorizes that publish; it is not permission for a later release.
 - **Standing for this area:** decisions the person marked to keep following ("Agents follow this from now on"), for your project,
-  mission or slice (or your rig).
+  mission or slice (or your rig). On a row a network sent you, that network's own decisions are listed too: its people made them
+  in their chats, for the work the network sends.
 
 Then **Answers to your own asks**: decisions answering a question you asked that no row of yours lists yet. When one answers the
 question you held a row for, cite it on that row (below): it's then that work's decision, and it stays with the work when the row is

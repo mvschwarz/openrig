@@ -524,8 +524,9 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         "OpenRig returns the resolution to the hub item.",
       ].join("\n"),
       // The requester's connection rides beside its address, so a reader can follow the agent, not its name.
-      tags: [`network-binding:${binding.id}`, `network-hub-item:${item.qitemId}`, `network-requester:${item.sourceSession}`,
-        ...(item.sourceConnection ? [`network-requester-connection:${item.sourceConnection}`] : [])],
+      // Its network, so a decision that network's people made (network-decisions.ts, scope.network) applies to this work.
+      tags: [`network-binding:${binding.id}`, ...(binding.networkId ? [`network:${binding.networkId}`] : []), `network-hub-item:${item.qitemId}`,
+        `network-requester:${item.sourceSession}`, ...(item.sourceConnection ? [`network-requester-connection:${item.sourceConnection}`] : [])],
     });
   } catch (error) {
     const code = error instanceof QueueRepositoryError ? error.code : null;

@@ -41,9 +41,14 @@ export function readAll(run = rig, incomplete = null) {
 }
 
 /** A decision covers its work node and everything under it; a rig-only one covers that rig's work. A mission with no project (a
- *  kernel's) covers that mission in any rig, never a project's mission of the same id: unknown never reads wider. Studio's covers
- *  keeps the same rule. */
+ *  kernel's) covers that mission in any rig, never a project's mission of the same id: unknown never reads wider. A network's decision
+ *  covers only the work that network sent (rows tagged network:<id>). Studio's covers keeps the same rule. */
 export function covers(scope = {}, work = {}) {
+  if (scope.network) {
+    if (scope.network !== work.network) return false;
+    const { network, ...rest } = scope;
+    return ["project", "mission", "slice", "rig"].some((k) => rest[k]) ? covers(rest, work) : true;
+  }
   const node = ["project", "mission", "slice"];
   if (node.some((k) => scope[k])) return node.every((k) => !scope[k] || scope[k] === work[k]) && !(!scope.project && work.project);
   return !!scope.rig && scope.rig === work.rig;
@@ -75,14 +80,15 @@ export function myWork(run = rig, me = run(["queue", "whoami", "--json"]), incom
       try { from = run(["queue", "show", from, "--json"])?.handedOffFrom ?? null; }
       catch { incomplete?.push(`${r.qitemId}: the row it was handed on from (${from}) couldn't be read, so rows before it aren't checked.`); from = null; }
     }
-    return { row: r.qitemId, summary: r.summary ?? "", chain, asker: session || null, scope: { project: tag(r.tags, "project"), mission: tag(r.tags, "mission"), slice: tag(r.tags, "slice"), rig: rigName } };
+    return { row: r.qitemId, summary: r.summary ?? "", chain, asker: session || null, scope: { project: tag(r.tags, "project"), mission: tag(r.tags, "mission"), slice: tag(r.tags, "slice"), rig: rigName,
+      ...(tag(r.tags, "network") ? { network: tag(r.tags, "network") } : {}) } };
   });
 }
 
 /** Where a Standing decision applies, after its title: "(all of <mission>)", "(only <slice>)" or "(all of <project>)". */
-export const reachWords = (s = {}) => s.slice ? ` (only ${s.slice})` : s.mission ? ` (all of ${s.mission})` : s.project ? ` (all of ${s.project})` : "";
+export const reachWords = (s = {}) => s.network && !s.project && !s.mission ? " (this network's work)" : s.slice ? ` (only ${s.slice})` : s.mission ? ` (all of ${s.mission})` : s.project ? ` (all of ${s.project})` : "";
 /** Where a Standing decision applies, in words for `show`: a rig-only one is the whole rig's. */
-export const appliesTo = (s = {}) => s.slice ? `only ${s.slice}` : s.mission ? `all of ${s.mission}` : s.project ? `all of ${s.project}` : s.rig ? `all of the ${s.rig} rig's work` : "nowhere named";
+export const appliesTo = (s = {}) => s.network && !s.project && !s.mission ? "the work this network sends" : s.slice ? `only ${s.slice}` : s.mission ? `all of ${s.mission}` : s.project ? `all of ${s.project}` : s.rig ? `all of the ${s.rig} rig's work` : "nowhere named";
 /** `show <id>` as text: what was decided, why, where it applies (Standing), who and when, and its status. */
 export function showText(d) {
   const out = [`${d.title}  [${d.status}${d.kind === "one-time" ? ", one-time" : ""}]`, `${d.decision}${d.reason ? " " + d.reason : ""}`];
