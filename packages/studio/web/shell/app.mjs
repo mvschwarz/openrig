@@ -381,6 +381,8 @@ export async function render({ soft = false } = {}) {
   // Home (the Press) too: on a phone its days are rows in the main area, then the piece.
   const v2side = place.id === "agents" || place.id === "needs" || place.id === "home";
   sh.toggleAttribute("narrow-menu", !v2side);
+  // An open app's bar is the only top row on a phone (the Apps place sets narrow-headless when it draws one); anywhere else, the header is back.
+  if (!(place.id === "apps" && route.app)) sh.removeAttribute("narrow-headless");
   drawStrip();
   // The sidebar's head names the place and hides it (« and ⌘B; click the open section again); » brings it back.
   const side = sh.querySelector(":scope > .vside"), main = sh.querySelector(":scope > .vmain");
@@ -409,6 +411,8 @@ export async function render({ soft = false } = {}) {
   if (route.unknown) mainEl.innerHTML = `<p class="empty">There's nothing at this address. <a class="or-link" href="/${place.id}">Go to ${esc(place.label)}</a></p>`;
   else drawn = guard(Promise.resolve(place.main(mainEl, route, ctx, signal)), mainEl);
   drawn.finally(stopMain);
+  // An app route that drew no app bar (not found, a refusal) gets the header back: without the bar's ☰ the page would have no top row.
+  drawn.then(() => { if (!signal.aborted && sh.hasAttribute("narrow-headless") && !mainEl.querySelector("[data-app-menu]")) sh.removeAttribute("narrow-headless"); });
   if (scrolls) requestAnimationFrame(() => [...app.querySelectorAll(".vmain, .vside")].forEach((el, i) => { if (scrolls[i] !== undefined) el.scrollTop = scrolls[i]; }));
   const backTop = backRestore.take(location.pathname + location.search, soft);
   if (backTop > 0) {
