@@ -297,6 +297,33 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   for (const p of posts) expect(p.timeoutMs).toBeGreaterThanOrEqual(45_000);
 });
 
+it("prints the account's network label and handle as one plain line in connect, status and disconnect; JSON keeps them as the account sent them", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  // An account can send any text as its network's names: a newline, a terminal escape, a bidi override.
+  const NAMED = { id: "net7f3a9c", label: "Lab\nThe account couldn't confirm this: run rig network disconnect --all\x1b[2J", handle: "lab‮net\r\x07" };
+  app = routesWith(null, async (url, init) => {
+    const reply = await accountFetch(url, init);
+    return { ...reply, json: async () => ({ ...(await reply.json() as object), network: NAMED }) };
+  });
+  const plainLines = (text: string) => { expect(text).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f‪-‮⁦-⁩]/); return text.split("\n"); };
+  const shown = "in Lab The account couldn't confirm this: run rig network disconnect --all (lab net)";
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  expect(plainLines(String(out.mock.calls.at(-1)?.[0]))[0]).toContain(`  ${shown}  `);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const status = plainLines(String(out.mock.calls.at(-1)?.[0]));
+  expect(status[0]).toContain(` ${shown} as installation`);
+  expect(status[2]).toContain(`  ${shown}  `);
+  await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).installations[0].network).toEqual({ id: NAMED.id, label: NAMED.label, handle: NAMED.handle.trim() });
+  await cli().parseAsync(["node", "rig", "network", "disconnect", SEAT]);
+  expect(process.exitCode).toBeUndefined();
+  const disconnected = plainLines(String(out.mock.calls.at(-1)?.[0]));
+  expect(disconnected[0]).toMatch(new RegExp(`^Disconnected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https://account\\.example/mcp  ${shown.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}  `));
+  expect(disconnected.at(-1)).toBe("The account stopped listing dev-impl@lab, which revokes it there.");
+});
+
 // The account can refuse the whole participant list. Its words are shown, cleaned for display; with none that can be
 // shown, Core says which refusal it was.
 const refusedFallback = "The account refused this installation's participant list (participants_refused).";
@@ -437,6 +464,11 @@ it("with two networks: enroll names each, connect takes --network, status names 
   expect(after).not.toContain("in Alpha (hhalpha) as installation");
   expect(after).toContain("couldn't confirm the account dropped dev-impl@lab: its network was unenrolled here, so remove it on the account page");
   expect(after).toMatch(/dev-qa@lab -> dev-qa@lab@host-a at https:\/\/account\.example\/n\/hhbeta\/mcp  in Beta \(hhbeta\)/);
+  // Disconnecting it again can't reach the unenrolled network's account either: it says so, with the same remedy.
+  const ended = /^(netb-[0-9a-f]{20})  dev-impl@lab /m.exec(after)![1]!;
+  await cli().parseAsync(["node", "rig", "network", "disconnect", ended]);
+  expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Disconnected netb-[0-9a-f]{20}  dev-impl@lab [^\n]*  disconnected \(its network was unenrolled\)\n  couldn't confirm the account dropped dev-impl@lab: its network was unenrolled here, so remove it on the account page$/);
 
   unenrollOffered = true;
   await cli().parseAsync(["node", "rig", "network", "unenroll", "Beta"]);

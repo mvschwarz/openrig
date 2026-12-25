@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
+import { stripVTControlCharacters } from "node:util";
 import { DaemonClient, operatorAuthHeaders } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { resolveSenderSession } from "../sender-identity.js";
@@ -58,8 +59,14 @@ function instructionsNote(b: Binding): string {
 
 interface Network { id: string; handle: string | null; label: string | null }
 
+/** Account-sent text as one plain line: terminal escapes gone, and control, format (bidi) and line-break characters read as a
+ *  space, so a network's names can't split or restyle the line OpenRig prints them on. JSON keeps the text as sent. */
+const plainLine = (text: string): string => stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
 /** A network as a person reads it: its label and handle. */
-const networkName = (network: Network): string => `${network.label ?? network.id}${network.handle ? ` (${network.handle})` : ""}`;
+const networkName = (network: Network): string => {
+  const handle = network.handle ? plainLine(network.handle) : "";
+  return `${plainLine(network.label ?? "") || network.id}${handle ? ` (${handle})` : ""}`;
+};
 /** " in <network>" when the network is known; nothing otherwise, so one enrollment reads as it always has. */
 const inNetwork = (network: Network | null | undefined): string => (network ? ` in ${networkName(network)}` : "");
 
