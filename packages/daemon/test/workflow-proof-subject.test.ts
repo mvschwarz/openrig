@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import YAML from "yaml";
 import { createHash } from "node:crypto";
@@ -100,6 +100,34 @@ describe("workflow acceptance proof subject (advisory)", () => {
     expect(run.instance.scope?.stepSlices).toEqual({ review: "01-build" });
     const result = await f.project(run);
     expect(result.proofSubject).toMatchObject({ state: "covered", scope: f.slice, judgment: original });
+  });
+
+  it.each(["nested/slices", "work"])("reads the recorded member under %s instead of rebuilding its path", async location => {
+    const f = fixture(), slice = join(f.mission, location, "01-build"), missionPath = join(f.mission, "mission.yaml");
+    fs.mkdirSync(dirname(slice), { recursive: true }); fs.renameSync(f.slice, slice);
+    f.write(missionPath, { kind: "mission", metadata: { name: "trial", status: "active" },
+      composition: { slices: [{ ref: relative(f.mission, join(slice, "slice.yaml")), order: 1, active: true }] } });
+    f.write(join(slice, "slice.yaml"), { kind: "slice", metadata: { id: "review", status: "active" },
+      composition: { mission: relative(slice, missionPath) }, execution: { actor_role: "reviewer", preferred_targets: ["judge@rig"],
+        allowed_exits: ["done"], acceptance: { ...f.acceptance, proof_subject: { ref: f.page, scope: "missing-fallback" } } } });
+    const item = readSliceReadiness(slice).items[0]!;
+    const original = location === "work" ? null : recordJudgment(join(f.root, "missions"), { scope: relative(join(f.root, "missions"), slice), item: item.id,
+      verdict: "accept", subject: { kind: "artifact", ref: "artifacts/page.html" }, evidence: ["proof/review.md"],
+      reason: "Observed relocated member", expectedRevision: item.revision, expectedPrevious: null }, "judge@rig", "transport:v1").judgment;
+    const run = await f.runtime.instantiateLifecycle({ missionPath, operationKey: "recorded-member", rootObjective: "Review", createdBySession: "owner@rig" });
+    const expected = { state: original ? "covered" : "not-recorded", scope: slice, judgment: original };
+    expect(f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject).toMatchObject(expected);
+    expect((await f.project(run)).proofSubject).toMatchObject(expected);
+  });
+
+  it("reports an unmatched subject that cannot be opened as unknown without holding the step", async () => {
+    const f = fixture(), run = await f.start(), open = fs.openSync;
+    vi.spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === f.page) throw Object.assign(new Error("Unreadable subject"), { code: "EACCES" });
+      return open(...args);
+    });
+    expect(f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject).toMatchObject({ state: "unknown", judgment: null });
+    expect(await f.project(run)).toMatchObject({ instance: { status: "completed" }, proofSubject: { state: "unknown", judgment: null } });
   });
 
   it("refreshes coverage on an absorbed waiting replay without another trail row", async () => {

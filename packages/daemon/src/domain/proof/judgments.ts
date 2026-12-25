@@ -382,7 +382,8 @@ export function readProofSubject(scopeDir: string, ref: string): ProofSubjectRea
   try {
     const root = resolveProjectRoot(dir);
     dir = resolveProofScope(root, dir);
-    if (path.basename(path.dirname(dir)) !== "slices") return unknown("Proof subject scope must be a slice directory");
+    if (path.basename(path.dirname(dir)) !== "slices" && manifest(proofFs, path.join(dir, "slice.yaml"))?.kind !== "slice")
+      return unknown("Proof subject scope must be a slice directory");
     // existsSync alone hides EACCES as absence. Prove the selected directory/ledger can be enumerated first.
     fs.readdirSync(dir);
     try { fs.readdirSync(contained(root, path.join(dir, "proof", "judgments"))); }
@@ -396,12 +397,15 @@ export function readProofSubject(scopeDir: string, ref: string): ProofSubjectRea
       try { return (j.subjectHash?.ref ?? subjectFile(root, j.subject.ref).ref) === subject.ref; }
       catch { return false; }
     }).sort((a, b) => b.judgment!.sequence - a.judgment!.sequence)[0];
+    if (!matched?.judgment || matched.subjectCoverage.state === "not-recorded") {
+      if (!fs.statSync(subject.target).isFile()) return unknown("Subject ref is not a file");
+      const fd = fs.openSync(subject.target, "r");
+      fs.closeSync(fd);
+    }
     if (matched?.judgment) {
-      if (matched.subjectCoverage.state === "not-recorded" && !fs.statSync(subject.target).isFile()) return unknown("Subject ref is not a file");
       return { ref, scope: dir, state: matched.subjectCoverage.state, judgment: matched.judgment,
         readiness: matched.state, coverage: matched.subjectCoverage, reason: matched.reason };
     }
-    if (!fs.statSync(subject.target).isFile()) return unknown("Subject ref is not a file");
     return { ref, scope: dir, state: "not-recorded", reason: "No current item judgment names this subject file", judgment: null };
   } catch { return unknown("Subject ref or selected slice judgments cannot be read"); }
 }

@@ -2243,10 +2243,11 @@ export function readWorkflowProofSubject(step: WorkflowStepSpec, instance: Workf
     const slices = instance.scope?.stepSlices;
     if (slices && Object.hasOwn(slices, step.id)) {
       const sources: unknown = instance.lifecycleBinding?.sources;
-      const mission = Array.isArray(sources) ? sources.find((s: unknown): s is { kind: "mission"; path: string } =>
-        s !== null && typeof s === "object" && "kind" in s && s.kind === "mission" && "path" in s && typeof s.path === "string") : undefined;
-      if (!mission) return unknown("The mapped slice has no recorded mission source");
-      scope = path.resolve(path.dirname(mission.path), "slices", slices[step.id]!);
+      const members = Array.isArray(sources) ? sources.filter((s: unknown): s is { kind: "slice"; path: string } =>
+        s !== null && typeof s === "object" && "kind" in s && s.kind === "slice" && "path" in s && typeof s.path === "string" && path.isAbsolute(s.path)) : [];
+      const directories = [...new Set(members.map(s => path.dirname(s.path)).filter(dir => path.basename(dir) === slices[step.id]))];
+      if (directories.length !== 1) return unknown("The mapped slice has no unique recorded member path");
+      scope = directories[0]!;
     } else if (subject.scope) scope = path.resolve(path.dirname(sourcePath), subject.scope);
     else return unknown("No slice binding or explicit proof subject scope is recorded");
     return readProofSubject(scope, ref);
