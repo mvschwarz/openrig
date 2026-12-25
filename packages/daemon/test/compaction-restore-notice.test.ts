@@ -641,6 +641,46 @@ describe("notices whose compaction debt ended without a delivery", () => {
     } finally { f.db.close(); }
   });
 
+  it("a cancel closes a notice OpenRig itself reopened after its own completion, once no owner reopen stands", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one");
+      const failure: RestoreDeliveryFailure = { sessionName: seat, attemptId: "one", mapPath: "/maps/restore.md",
+        lastDelivery: { stage: "compliance_prompt", at: "2026-01-01T00:00:00Z", ok: true, reason: "delivered", failures: 0 } };
+      await reportRestoreDeliveryFailure(f.db, f.queue, failure, { completed: true });
+      expect(f.queue.getById(restore)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      // OpenRig's own automatic reopen (a re-owed sequence failing after this completion), not an owner's.
+      await reportRestoreDeliveryFailure(f.db, f.queue, { ...failure,
+        lastDelivery: { ...failure.lastDelivery, ok: false, reason: "target_activity_unknown", failures: 1 } });
+      expect(f.queue.getById(restore)).toMatchObject({ state: "pending" });
+      expect(f.queue.listTransitions(restore).at(-1)!.actorSession).toBe("system:compaction");
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "compaction_cancelled", attemptId: "one" });
+      f.closedWith(restore, "canceled", "the compaction was cancelled (rig compact --cancel)");
+    } finally { f.db.close(); }
+  });
+
+  it("a cancel never re-closes a notice an owner reopened even after OpenRig's own earlier reopen", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one");
+      const failure: RestoreDeliveryFailure = { sessionName: seat, attemptId: "one", mapPath: "/maps/restore.md",
+        lastDelivery: { stage: "compliance_prompt", at: "2026-01-01T00:00:00Z", ok: true, reason: "delivered", failures: 0 } };
+      await reportRestoreDeliveryFailure(f.db, f.queue, failure, { completed: true });
+      await reportRestoreDeliveryFailure(f.db, f.queue, { ...failure,
+        lastDelivery: { ...failure.lastDelivery, ok: false, reason: "target_activity_unknown", failures: 1 } });
+      expect(f.queue.getById(restore)).toMatchObject({ state: "pending" });
+      // The owner's own disposition, recorded after OpenRig's automatic reopen above.
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "done", closureReason: "no-follow-on" });
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "pending", reopen: true,
+        transitionNote: "owner reopened: still needs a look" });
+      const beforeState = f.queue.getById(restore)!.state;
+      const beforeTransitions = f.queue.listTransitions(restore).length;
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "compaction_cancelled", attemptId: "one" });
+      expect(f.queue.getById(restore)!.state).toBe(beforeState);
+      expect(f.queue.listTransitions(restore)).toHaveLength(beforeTransitions);
+    } finally { f.db.close(); }
+  });
+
   it("r12 a conversation retirement closes only its notices without claiming a manual cancel", async () => {
     const f = await fixture();
     try {

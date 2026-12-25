@@ -4,7 +4,7 @@ import * as path from "node:path";
 import type Database from "better-sqlite3";
 import { COMPACTION_RECORD_FILE, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeSettled, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
 import type { EventBus } from "./event-bus.js";
-import { isTerminalState, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { isBlockerLive, isTerminalState, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
 import { describeDefaultReceiver, resolveDefaultReceiver } from "./default-receiver.js";
 import { WorkflowHumanDestinationError, workflowHumanDestination } from "./workflow-human-destination.js";
@@ -188,6 +188,22 @@ export async function reportRestoreUptakeUnknown(db: Database.Database, queue: Q
   });
 }
 
+/** Whether anyone other than OpenRig's own compaction bookkeeping has reopened this row: a transition into an open
+ *  state (pending/in-progress/blocked) that immediately follows a terminal one, whose actor isn't `system:compaction`.
+ *  OpenRig's own reopen after its own no-follow-on close (reportRestoreDeliveryFailure's re-owed-sequence branch)
+ *  doesn't count - it's bookkeeping, not an owner looking at the row again - so a later debt-ended signal can still
+ *  close the notice. A missing/empty actor fails toward "owner reopened": never override a person on ambiguity. */
+function ownerReopened(queue: QueueRepository, qitemId: string): boolean {
+  const transitions = queue.listTransitions(qitemId);
+  for (let i = 1; i < transitions.length; i++) {
+    const previous = transitions[i - 1]!;
+    const current = transitions[i]!;
+    if (isTerminalState(previous.state as QueueItem["state"]) && isBlockerLive(current.state as QueueItem["state"])
+      && current.actorSession !== "system:compaction") return true;
+  }
+  return false;
+}
+
 /** A RESTORED note the wait missed settles the attempt's open uptake notice: the seat did take up the restore. No notice
  *  recorded (the note arrived in time, or before the wait), or one an owner already closed, leaves nothing to settle. */
 export async function settleRestoreUptakeNotice(queue: QueueRepository, settled: RestoreUptakeSettled): Promise<void> {
@@ -198,9 +214,9 @@ export async function settleRestoreUptakeNotice(queue: QueueRepository, settled:
   // "restore-uptake" + "attempt:<id>" tag pair reportRestoreUptakeUnknown always writes when it creates this
   // row (its own occupied-id skip at creation checks only presence, same as the old check here did).
   if (!item.tags?.includes("restore-uptake") || !item.tags.includes(`attempt:${settled.attemptId}`)) return;
-  // An earlier terminal transition on a row now back in an open state is the owner's own reopen, not a resumed
+  // An owner's own reopen on a row now back in an open state is the owner's own disposition, not a resumed
   // watch's gap to fill: that disposition stands, the same way a claimed/moved/closed row's does below.
-  if (queue.listTransitions(qitemId).some((t) => isTerminalState(t.state as QueueItem["state"]))) return;
+  if (ownerReopened(queue, qitemId)) return;
   const summary = `Managed restore for ${item.sourceSession}: uptake confirmed (the restore note appeared beside its map after the notice)`;
   // A human recipient's notice names no local path, as the other notices to a person don't (CWE-497): an unreadable
   // registry (recipient class unknown) fails the same way, toward omitting the path rather than risking a leak. A
@@ -378,9 +394,9 @@ function openNotices(queue: QueueRepository, sourceSession?: string): QueueItem[
  *  closures stay out of #3415's reopen branch, which only reopens its own `no-follow-on` close. A row the owner moved
  *  meanwhile keeps the owner's disposition. */
 function closeNotice(queue: QueueRepository, item: QueueItem, closureReason: "canceled" | "superseded", why: string): void {
-  // An earlier terminal transition on a row now back in an open state is the owner's own reopen, not a debt-ended
+  // An owner's own reopen on a row now back in an open state is the owner's own disposition, not a debt-ended
   // signal to act on: that disposition stands, the same guard settleRestoreUptakeNotice uses.
-  if (queue.listTransitions(item.qitemId).some((t) => isTerminalState(t.state as QueueItem["state"]))) return;
+  if (ownerReopened(queue, item.qitemId)) return;
   const note = `${noticeKind(item)!.label} for ${item.sourceSession}: no longer owed: ${why}`;
   try {
     queue.update({ qitemId: item.qitemId, actorSession: "system:compaction", expectState: item.state, state: "done",
