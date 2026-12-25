@@ -2128,6 +2128,26 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(relayNotes(relays.unconfirmed)).toEqual([]);
   });
 
+  it("a relay whose work was reopened after the other host's answer, then closed toward that target again by a plain update, stays until an answer for this close", async () => {
+    // That answer confirmed the earlier close. A generic update that closes the work handed-off again, toward the same
+    // target and naming no next owner, keeps the earlier owner, so nothing confirms this close until a new note does.
+    const work = await mkRow("dev@r");
+    const successor = "qitem-20990101000000-ownid003@mock-parent";
+    repo.closeCrossHostHandoffSource({ qitemId: work.qitemId, fromSession: "dev@r", toSession: "next@r2", terminalState: "handed-off",
+      closureTarget: successor, preCloseNote: `custody-verified: ${successor} (the successor mock-parent answered with, under its own id there)` });
+    await repo.update({ qitemId: work.qitemId, actorSession: "dev@r", state: "in-progress", reopen: true, transitionNote: "reopened" });
+    await repo.update({ qitemId: work.qitemId, actorSession: "dev@r", state: "handed-off", closureReason: "handed_off_to", closureTarget: successor });
+    expect(repo.getById(work.qitemId)).toMatchObject({ state: "handed-off", closureTarget: successor });
+    const relay = await relayFor(work.qitemId);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(relay)!.state).toBe("pending");
+    expect(relayNotes(relay)).toEqual([]);
+    // An answer recorded for this close retires it.
+    await repo.update({ qitemId: work.qitemId, actorSession: "dev@r", transitionNote: `custody-verified: ${successor} confirmed again` });
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(relay)).toMatchObject({ state: "done", closureReason: "no-follow-on", closureTarget: "work-ended" });
+  });
+
   it("a held relay's retirement note isn't its holder's response: the wait and timer checks still read the holder's last move", async () => {
     const work = await mkRow("dev@r");
     db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on' WHERE qitem_id = ?").run(work.qitemId);

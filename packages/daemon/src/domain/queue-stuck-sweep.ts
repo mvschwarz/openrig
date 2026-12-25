@@ -36,7 +36,7 @@ import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { retireUnclaimedReminder, unclaimedReminderRecipient } from "./parked-owner-escalation.js";
 import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
 import type Database from "better-sqlite3";
-import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, isHandoffKeptState, isTerminalState, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
@@ -555,8 +555,11 @@ interface TransitionNoteRow {
  *  union is the complete audit history. */
 export const CUSTODY_VERIFIED_PREFIX = "custody-verified:";
 
-function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets: readonly string[]): Set<string> {
-  const notes = db
+/** `sinceLastReopen` reads only the notes of the row's current closure: those since it was last reopened (a transition to
+ *  an open state right after a closed one). A note that verified an earlier close then doesn't verify a later close toward
+ *  the same target. The cross-host close's own note, written in its transaction just before the close, counts. */
+function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets: readonly string[], { sinceLastReopen = false } = {}): Set<string> {
+  const notes = sinceLastReopen ? custodyNotesSinceLastReopen(db, qitemId) : db
     .prepare(
       `SELECT transition_note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE ?
        UNION ALL
@@ -576,6 +579,23 @@ function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets:
     }
   }
   return verified;
+}
+
+/** The row's custody notes since its last reopen, from the active and archived history in order (the LIKE above matches
+ *  the prefix in any ASCII case, and so does this). */
+function custodyNotesSinceLastReopen(db: Database.Database, qitemId: string): TransitionNoteRow[] {
+  const rows = db
+    .prepare(
+      `SELECT transition_id, state, transition_note FROM queue_transitions WHERE qitem_id = ?
+       UNION ALL
+       SELECT transition_id, state, transition_note FROM queue_transitions_archive WHERE qitem_id = ?
+       ORDER BY transition_id`,
+    )
+    .all(qitemId, qitemId) as Array<TransitionNoteRow & { state: string }>;
+  const closed = (state: string) => isTerminalState(state) || isHandoffKeptState(state);
+  let from = 0;
+  for (let i = 1; i < rows.length; i++) if (!closed(rows[i]!.state) && closed(rows[i - 1]!.state)) from = i;
+  return rows.slice(from).filter((row) => row.transition_note?.toLowerCase().startsWith(CUSTODY_VERIFIED_PREFIX));
 }
 
 /** Default registry view for the proof-at-write arm: the operator's hosts.yaml, read
@@ -1319,7 +1339,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (dueToYield()) await yieldLoop();
       try {
         retireEndedRelay(deps.queueRepo, relay.qitem_id, "daemon@system",
-          (workId, target) => custodyVerifiedTargets(deps.db, workId, [target]).has(target));
+          (workId, target) => custodyVerifiedTargets(deps.db, workId, [target], { sinceLastReopen: true }).has(target));
       }
       catch (error) { deps.log?.(`Relay ${relay.qitem_id} kept: its work couldn't be reconciled: ${String(error)}`); }
     }

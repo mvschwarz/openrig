@@ -32,7 +32,8 @@ export function retireRelayTask(queue: RelayRetirementQueue, relay: QueueItem, n
  *  successor recorded (a generic update can write that state). A successor is recorded as the stuck sweep reads one: the
  *  next owner this closure names (matchesRecordedHandoffTarget), or a target the sweep's custody check confirms
  *  (`custodyVerified`: a custody-verified note on the work, which the cross-host close writes for a successor the other
- *  host kept under its own id). */
+ *  host kept under its own id). That note counts only from the work's current closure: one from before the work was last
+ *  reopened confirmed an earlier close, not this one. */
 export function retireEndedRelay(queue: RelayRetirementQueue, qitemId: string, actor: string,
   custodyVerified: (workId: string, target: string) => boolean): void {
   const relay = queue.getById(qitemId, { waiting: false });
