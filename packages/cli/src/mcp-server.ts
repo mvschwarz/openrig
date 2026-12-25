@@ -2432,11 +2432,17 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       // address, where this front door lists the team's questions each turn, and an omitted route asks the daemon for it
       // as the last choice, after a route the work the seat holds carries. A seat that isn't an agent's queue address
       // (member@rig) keeps auto, and an omitted route stays as it was.
+      // Only a stdio front door (it has a conversation-key reader, even one that finds none; an HTTP server has none) on
+      // this host's own daemon: a sender whose origin is unknown may be talking to another host's daemon, where the seat's
+      // name could be someone else's.
       const seat = seatOf();
-      const frontDoorSeat = !key && options.frontDoor === true && !access && !target.remote && !inManagedSeat()
-        && !!seat && !/\s/.test(seat) && seat.split("@").length === 2 && parseSessionName(seat).kind === "canonical" && !isHumanSeatSessionRef(seat)
-        && (await client.senderIdentity()).session === seat;
-      const route = asked?.trim() === "auto" && frontDoorSeat ? "self" : asked;
+      const sender = await client.senderIdentity();
+      const frontDoorSeat = !key && options.frontDoor === true && options.conversationKey !== undefined && !access && !target.remote
+        && !inManagedSeat() && !!seat && !/\s/.test(seat) && seat.split("@").length === 2 && parseSessionName(seat).kind === "canonical"
+        && !isHumanSeatSessionRef(seat) && sender.session === seat && !sender.originUnknown;
+      // A seat the daemon reads as a registered person's (a person's alias, which the name alone doesn't show) keeps auto, as
+      // the daemon wouldn't take it as self; so does one it couldn't classify just now.
+      const route = asked?.trim() === "auto" && frontDoorSeat && await roomDestination(seat!) === false ? "self" : asked;
       const taskNote = note && route === "auto"
         ? note.replace(/ There's no return address: it follows this by its task id\.\]$/, " Its team's questions come back to this conversation's issued return route.]") : note;
       const sentTags = callerTags(tags, !!access?.external);
@@ -2506,7 +2512,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if (frontDoorSeat && result.status < 400 && result.data && typeof result.data === "object" && !Array.isArray(result.data)) {
           const row = result.data as Record<string, unknown>;
           const why = row.returnRoute === seat && row.returnRouteBasis === "caller"
-            ? `The team's questions about this work come to this front door's seat, ${seat}, where rig_queue_list with owned lists them: this app has no conversation OpenRig can reach on its own.`
+            ? `The team's questions about this work come to this front door's seat, ${seat}, where rig_queue_list with owned lists them${wantsKey ? ": this app has no conversation OpenRig can reach on its own" : ""}.`
             : row.returnRouteBasis === "inherited" && typeof row.returnRoute === "string"
               ? `This work keeps ${row.returnRoute}, the return route of the work ${seat} holds, so the team's questions about it go there.`
               : undefined;

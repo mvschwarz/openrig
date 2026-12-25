@@ -581,6 +581,31 @@ describe("accept checks what crossed from another host", () => {
   });
 });
 
+describe("a pulled create keeps the sender's fallback route, as a pushed one does", () => {
+  it("with no route named, a fallback to the sender's own address gives the row that address, attributed to the entry", async () => {
+    const json = await (await accept("dell", "qitem-fallback", { ...BASE, qitemId: "qitem-fallback", returnRouteFallback: "self" })).json() as { localQitemId: string };
+    expect(laptop.repo.getById(json.localQitemId)).toMatchObject({ returnRoute: "orch@rig-a@dell", returnRouteBasis: "caller" });
+  });
+
+  it("a named route still wins over the fallback, and without the fallback the row has no route, as before", async () => {
+    const named = await (await accept("dell", "qitem-fallback-named", { ...BASE, qitemId: "qitem-fallback-named",
+      returnRoute: "lead@rig-a@host-sender", returnRouteBasis: "named", returnRouteFallback: "self" })).json() as { localQitemId: string };
+    expect(laptop.repo.getById(named.localQitemId)!.returnRoute).toBe("lead@rig-a@dell");
+    const none = await (await accept("dell", "qitem-no-fallback", { ...BASE, qitemId: "qitem-no-fallback" })).json() as { localQitemId: string };
+    expect(laptop.repo.getById(none.localQitemId)!.returnRoute ?? null).toBeNull();
+  });
+
+  it("a sender whose origin was unknown gets no fallback: its name may be another seat's here", async () => {
+    const payload: StagedPullPayload = { create: { ...BASE, sourceSession: "orch@rig-a", qitemId: "qitem-fallback-unknown", returnRouteFallback: "self" }, carriedProvenance: "origin-unknown:v1" };
+    const res = await as("host-laptop", () => laptop.app.request("/api/queue/pull/accept", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entry: "dell", senderHostId: "host-sender", item: { qitemId: "qitem-fallback-unknown", digest: pullPayloadDigest(payload), payload } }),
+    }, LOCAL));
+    const json = await res.json() as { localQitemId: string };
+    expect(laptop.repo.getById(json.localQitemId)!.returnRoute ?? null).toBeNull();
+  });
+});
+
 describe("the accept route's configuration finding says what happened to the item", () => {
   const fromX = (body: string) => {
     const payload = payloadFor({ ...BASE, body, qitemId: "qitem-cf" });

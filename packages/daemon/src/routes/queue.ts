@@ -2317,6 +2317,7 @@ export function queueRoutes(opts: {
       evidenceRef: optional<string>("evidenceRef", isString),
       nudge: optional<boolean>("nudge", (v) => typeof v === "boolean"),
       returnRoute: optional<string>("returnRoute", isString),
+      returnRouteFallback: optional<string>("returnRouteFallback", isString),
     };
     // A park isn't carried by pull (staging refuses it); an item staged with one by an earlier build is refused here too,
     // so it never arrives without its blocker or timer.
@@ -2332,6 +2333,16 @@ export function queueRoutes(opts: {
     // A carried return route names the entry as its source does, and is kept only when it is a queue address.
     const attributedRoute = fields.returnRoute ? attributeToEntry(fields.returnRoute, senderHostId, entry.id) : null;
     const route = attributedRoute && isRouteAddress(attributedRoute) ? attributedRoute : null;
+    // The sender's fallback (`self`, a front door's seat), as a push's receiver applies it: only when the create carries no
+    // route, the sender is an agent's queue address and no person's, and its origin is known (an unknown one's name may be
+    // another seat's here).
+    let fallback: string | null = null;
+    if (!fields.returnRoute && fields.returnRouteFallback === "self" && identityProvenance !== "origin-unknown:v1"
+      && isRouteAddress(sourceSession)) {
+      let person = true;
+      try { person = getRepo(c).isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
+      if (!person) fallback = sourceSession;
+    }
     // The sender names its own ids. A replyTo is kept only as the local row this entry's receipts map it to; one that
     // maps to nothing is dropped (and named in a tag), never read as an unrelated local row with the same id.
     const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, fields.replyTo, senderHostId) : null;
@@ -2350,6 +2361,8 @@ export function queueRoutes(opts: {
       ...(mismatch ? ["pull-sender-mismatch"] : []),
       ...(fields.replyTo && !replyTo ? [`pull-reply-to-unresolved:${fields.replyTo}`] : []),
     ], attributedRoute && !route ? routeNotCarriedMessage(attributedRoute) : null)!;
+    // The fallback is read above, never stored as a field of the row.
+    const { returnRouteFallback: _fallback, ...createFields } = fields;
     const createBody = { destinationSession: destination, body: text, targetRepo: fields.targetRepo };
     const inputRefusal = createInputRefusal(c, sourceSession, createBody);
     if (inputRefusal) return inputRefusal;
@@ -2362,7 +2375,7 @@ export function queueRoutes(opts: {
         digest: item.digest,
         ...(fields.replyTo && !replyTo && fields.humanIntent === "update" ? { unresolvedReplyTo: fields.replyTo } : {}),
         create: {
-          ...fields,
+          ...createFields,
           returnRoute: undefined,
           sourceSession,
           destinationSession: destination!,
@@ -2373,7 +2386,8 @@ export function queueRoutes(opts: {
           // A path the sender named is origin information: with no root grant here it never reads a file on this host.
           ...(fields.evidenceRef ? { evidenceRefRoots: [] } : {}),
           identityProvenance,
-          ...(route ? { returnRoute: route, returnRouteBasis: carriedRouteBasis(route, create.returnRouteBasis) } : {}),
+          ...(route ? { returnRoute: route, returnRouteBasis: carriedRouteBasis(route, create.returnRouteBasis) }
+            : fallback ? { returnRoute: fallback, returnRouteBasis: "caller" as const } : {}),
         },
       });
       // The finding says what happened to this item: delivered, here already, or not delivered (a conflict).

@@ -20,6 +20,7 @@ import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
 import { SessionRegistry } from "../../daemon/src/domain/session-registry.js";
+import { addHumanFragment } from "../../daemon/src/domain/gateway/human-registry.js";
 import { RunnerPermissions } from "../../daemon/src/domain/runner-permissions.js";
 import { DaemonClient } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
@@ -739,6 +740,41 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     expect(seatless).toMatchObject({ returnRouteBasis: "issued-actor" });
     expect(seatless.returnRoute).toMatch(issued);
     expect(seatless.sourceSession).toBe(seatless.returnRoute);
+  });
+
+  it("keeps auto on a front door that isn't stdio, or whose seat the daemon reads as a registered person's, and claims no missing conversation for an explicit self", async () => {
+    const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const make = async (mcp: Awaited<ReturnType<typeof conversationServer>>, returnRoute: string) => {
+      const created = await mcp.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: `Route ${returnRoute}`, returnRoute } });
+      expect(created.isError, JSON.stringify(created.content)).toBeFalsy();
+      return { row: repo.getById(createdId(created))!, data: created.structuredContent as Record<string, unknown> };
+    };
+    const issued = /^conversation-[0-9a-f]{12}@kernel$/;
+    // A front door with no conversation-key reader (as an HTTP server is built) keeps auto as an issued address.
+    process.env.OPENRIG_SESSION_NAME = "claude-app@team";
+    const httpLike = createMcpServer(new DaemonClient(url), { frontDoor: true });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const httpClient = new Client({ name: "http-like", version: "1.0.0" });
+    await httpLike.connect(serverTransport);
+    await httpClient.connect(clientTransport);
+    closers.push(async () => { await httpClient.close(); await httpLike.close(); });
+    expect((await make(httpClient, "auto")).row.returnRoute).toMatch(issued);
+    // An explicit self is as asked, and the result doesn't say the app has no conversation: none was looked up.
+    const self = await make(await conversationServer(null, { frontDoor: true }), "self");
+    expect(self.row).toMatchObject({ returnRoute: "claude-app@team", returnRouteBasis: "caller" });
+    expect(String(self.data.returnRouteWhy)).not.toContain("no conversation");
+    // A front door that reaches its daemon through OPENRIG_URL with no recorded origin here can't show the daemon is this
+    // host's, so the seat's name may be another seat's there: auto stays auto.
+    const savedUrl = process.env.OPENRIG_URL;
+    process.env.OPENRIG_URL = url;
+    try {
+      const unknown = await make(await conversationServer(null, { frontDoor: true }), "auto");
+      expect(unknown.row.returnRoute).toMatch(issued);
+    } finally { if (savedUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = savedUrl; }
+    // A seat named like an agent's that is a registered person's alias (person "sam", seat sam@team) keeps auto.
+    expect(addHumanFragment({ entityId: "sam", class: "human", displayName: "Sam", address: "sam@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home).ok).toBe(true);
+    process.env.OPENRIG_SESSION_NAME = "sam@team";
+    expect((await make(await conversationServer(null, { frontDoor: true }), "auto")).row.returnRoute).toMatch(issued);
   });
 
   // The same front door's omitted route: a named route comes first, then a route the work the seat holds carries, then the
