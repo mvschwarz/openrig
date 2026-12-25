@@ -13,7 +13,7 @@ import { normalize, personOf } from "./lib/context.mjs";
 import { historyOf, citationsOf, sentenceFor, askOf, writeRecord, archive, markRetired, noticeCiters, usedBy, DECISION_ID, cachedAll, cachedCites, invalidateDecisions } from "./lib/decisions.mjs";
 import { oneLine, REACH, reachScope, reachOf, reachesIn, areaKey, covers } from "./lib/decision-record.mjs";
 import { nodeNames } from "./work.mjs";
-import { askerArea } from "./lib/decision-area.mjs";
+import { askReach } from "./lib/decision-area.mjs";
 import { actingAs, actedByOf, writerFor } from "./needs.mjs";
 
 const PART = /^[A-Za-z0-9][\w.-]{0,120}$/;
@@ -85,19 +85,16 @@ export async function handle(req, res, args) {
 
   if (req.method === "GET" && parts[0] === "names" && parts.length === 1) {
     const qp = new URLSearchParams(query);
-    let node = Object.fromEntries(["project", "mission", "slice"].map((k) => [k, qp.get(k) ?? ""]));
-    // An ask with no work tags of its own: ?asker=<seat> names its area from the asker's open work (decision-area.mjs), the area its
-    // Decide records. No area there: no names and no reach, as for any ask without a project.
-    let area;
-    if (!node.project && qp.get("asker")) {
-      area = await askerArea(daemon, qp.get("asker"));
-      // With no area, a Standing answer reaches the asker's whole rig: say so (the card shows it and sends reach 'rig').
-      const rig = String(qp.get("asker")).split("@")[1] ?? "";
-      if (!area) return json(res, 200, { ok: true, names: PART.test(rig) ? { rig } : {}, reaches: [], area: null, ...(PART.test(rig) ? { reach: "rig" } : {}) });
-      node = { project: area.project, mission: area.mission ?? "", slice: area.slice ?? "" };
-    }
-    if (!node.project || Object.values(node).some((v) => v && !PART.test(v))) return json(res, 400, { ok: false, why: "Which work?" });
-    return json(res, 200, { ok: true, names: await nodeNames(cfg?.roots, node), reaches: reachesIn(node), ...(area ? { area } : {}) });
+    const node = Object.fromEntries(["project", "mission", "slice"].map((k) => [k, qp.get(k) ?? ""]));
+    if (Object.values(node).some((v) => v && !PART.test(v))) return json(res, 400, { ok: false, why: "Which work?" });
+    // The same askReach the Decide saves with (decision-area.mjs): the ask's own project or mission, else its asker's open work
+    // (?asker=<seat>), else none: a Standing answer then reaches the asker's whole rig, and the card shows that and sends reach 'rig'.
+    // `reach` is the level the card starts on.
+    if (!node.project && !node.mission && !qp.get("asker")) return json(res, 400, { ok: false, why: "Which work?" });
+    const rf = await askReach(daemon, { ...node, asker: qp.get("asker") ?? "" });
+    if (rf.unread) return json(res, 200, { ok: true, names: {}, reaches: [], area: null, unread: true });
+    if (!rf.area) return json(res, 200, { ok: true, names: rf.rig ? { rig: rf.rig } : {}, reaches: [], area: null, ...(rf.rig ? { reach: "rig" } : {}) });
+    return json(res, 200, { ok: true, names: await nodeNames(cfg?.roots, rf.area), reaches: rf.reaches, reach: rf.reach, ...(rf.fromAsker ? { area: rf.area } : {}) });
   }
 
   if (req.method === "GET" && parts[0] === "agent" && parts.length === 2) {
@@ -181,10 +178,11 @@ export async function handle(req, res, args) {
   const scope = reach ? { ...reachScope(area, reach), rig: old.scope.rig } : old.scope;
   const decision = only ? old.decision : oneLine(body?.decision);
   if (!decision) return json(res, 400, { ok: false, outcome: "refused", why: "Say what the decision is now." });
-  // With no work area, a Standing decision reaches the whole rig, so it's saved Standing only when
-  // the page showed that and sent reach 'rig' (the Change form does); never a reach the person wasn't shown.
+  // With no work area (no project and no mission), a Standing decision reaches the whole rig, so it's saved Standing only when
+  // the page showed that and sent reach 'rig' (the Change form does); never a reach the person wasn't shown. A mission with no
+  // project (a kernel's asks) is an area, as askReach has it, so its decision changes within that mission like any other.
   const nextKind = !only && ["standing", "one-time"].includes(body?.kind) ? body.kind : old.kind;
-  if (nextKind === "standing" && !area.project && body?.reach !== "rig") {
+  if (nextKind === "standing" && !area.project && !area.mission && body?.reach !== "rig") {
     return json(res, 400, { ok: false, outcome: "refused", why: "With no project, this would apply to all of the rig's work. Open the decision again to see that, then save." });
   }
   const title = only ? old.title : oneLine(body?.title) || `${old.title.split(":")[0]}: ${decision}`.slice(0, 120);
