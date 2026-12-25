@@ -75,8 +75,9 @@ describe("dial-home: a link whose connection never opened says what answered ins
       const c = await front(403, { status, headers });
       expect((await dial(c.url)).why).toContain(`refused the connection (HTTP ${status} from Cloudflare). Nothing reached the home`);
     }
-    for (const status of [520, 524]) {
-      const c = await front(403, { status, headers: CF });
+    // 520 and 524 reached the home, even with Cloudflare's own error page (cf-error-details) in the body: never "nothing reached it".
+    for (const status of [520, 524]) for (const body of ["", `<div id="cf-error-details"><h1>Error ${status}</h1></div>`]) {
+      const c = await front(403, { status, headers: CF, body });
       const r = await dial(c.url);
       expect(r.outcome).toBe("not-opened");
       expect(r.why).toContain(`answered HTTP ${status} instead of the home's link`);
@@ -99,6 +100,21 @@ describe("dial-home: a link whose connection never opened says what answered ins
     const f = await front(403, { status: 403, hang: true });
     const ac = new AbortController();
     const check = attemptRefusal({ homeUrl: f.url, attempt: ATTEMPT, signal: ac.signal });
+    ac.abort();
+    await expect(check).rejects.toBeTruthy();
+  });
+
+  it("a cancel while the body is being read still rejects: a partial page is never classified", async () => {
+    const ac = new AbortController();
+    const enc = new TextEncoder();
+    const fetchImpl = (async () => new Response(new ReadableStream({
+      start(ctl) {
+        ctl.enqueue(enc.encode("<html><title>Attention Required! | Cloudflare</title>"));   // a block page's start, then it stalls
+        ac.signal.addEventListener("abort", () => ctl.error(ac.signal.reason), { once: true });
+      },
+    }), { status: 403, headers: { server: "cloudflare", "cf-ray": "0-AAA" } })) as unknown as typeof fetch;
+    const check = attemptRefusal({ homeUrl: "http://home.example", attempt: ATTEMPT, signal: ac.signal, fetchImpl });
+    await new Promise((r) => setTimeout(r, 20));
     ac.abort();
     await expect(check).rejects.toBeTruthy();
   });
