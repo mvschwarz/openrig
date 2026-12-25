@@ -1,7 +1,7 @@
 import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
-import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
+import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
 import { carryHeldBinding, networkClosedElsewhere } from "../domain/network/network-connector.js";
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
@@ -19,6 +19,13 @@ import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 /** A local seat's connections to a remote hub (`rig network`). Reads list every binding with its state and last contact,
  *  and the account enrollments; tokens and keys are accepted and never returned. Writes are gated like the hosts routes:
  *  enforced when an operator bearer is configured, passed through on a loopback or tailnet-trusted daemon. */
+/** A binding's enrollment, with its network only when that network is the binding's own: an enrollment replaced onto another
+ *  network still holds the old bindings, which keep naming their own network (by id) rather than the replacement's. */
+function ownNetworkOf(enrolled: { networkOf(b: NetworkBinding): ReturnType<NetworkInstallationStore["networkOf"]> }, binding: NetworkBinding) {
+  const of = enrolled.networkOf(binding);
+  return of && of.network && binding.networkId && of.network.id !== binding.networkId ? { ...of, network: null } : of;
+}
+
 export function networkRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null; accountTimeoutMs?: number;
   hubConnect?: HubConnect; hostname?: () => string; osDisplayName?: () => Promise<string | null> }): Hono {
   const router = new Hono();
@@ -73,7 +80,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     };
     // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
-      network: enrolled.networkOf(b), held: held(b), instructions: networkInstructionsState(db(c), b) }));
+      network: ownNetworkOf(enrolled, b), held: held(b), instructions: networkInstructionsState(db(c), b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
@@ -95,7 +102,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         // Its next pass takes its work now, not at the next poll.
         (c.get("networkConnector" as never) as { resultReady?(ids: string[]): void } | undefined)?.resultReady?.([carried.binding.id]);
         const { binding, ...carry } = carried;
-        return c.json({ ...binding, network: enrolled.networkOf(binding), carried: carry });
+        return c.json({ ...binding, network: ownNetworkOf(enrolled, binding), carried: carry });
       }
       if (body.hubUrl === undefined && body.token === undefined) {
         // A seat joins an account's network as its own name, so there's no other name to give.
@@ -105,7 +112,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
         const enrolled = installations(c);
         const binding = await enrolled.connect(store(c), { session: body.session, network: body.network });
-        return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
+        return c.json({ ...binding, network: ownNetworkOf(enrolled, binding) }, 201);
       }
       // The address the hub assigned is checked as the account's answer is: the seat's own name at this machine's id.
       const bindings = store(c);
@@ -186,7 +193,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const enrolled = installations(c);
       const ended = await enrolled.removeAtAccount(bindings, bindings.get(target.id)!);
       // Its network as status and connect name it, so the CLI's first line reads the network's name, never its raw id.
-      return cleanup ? refused(c, cleanup) : c.json({ ...ended, network: enrolled.networkOf(ended), accountRemoval: enrolled.removalOf(ended) });
+      return cleanup ? refused(c, cleanup) : c.json({ ...ended, network: ownNetworkOf(enrolled, ended), accountRemoval: enrolled.removalOf(ended) });
     } catch (error) { return refused(c, cleanup ?? error); }
   });
 
