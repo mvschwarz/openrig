@@ -1,0 +1,96 @@
+// Steps inside one card: an ask whose questions each carry an option with id "done" is a card of steps. Each step is one line
+// the person ticks Done on its own; the card stays, partly done ("1 of 3 done"), until every step is ticked, or Already done settles the
+// rest. A tick holds 5 s with Undo, as every quick answer does, and two steps can be held at once; then it answers that one question
+// ("done") and nothing else. A question without a "done" option keeps its options and Decide. The page's own handlers on fake timers.
+import test, { beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import needs, { _dropHolds, isStep, ANSWER_WORDS } from "../web/places/needs/index.mjs";
+import { NWORDS } from "../web/places/needs/filters.mjs";
+import { fakeEl } from "./browser/tpl-string.mjs";
+
+let saved;
+beforeEach(() => { saved = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
+  globalThis.document = { querySelector: () => ({}) }; globalThis.location = { pathname: "/needs", search: "" }; globalThis.CSS = { escape: (s) => s }; });
+afterEach(() => { _dropHolds(); for (const [k, v] of Object.entries(saved)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v; });
+
+const step = (id, question) => ({ id, question, options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] });
+const STEPS = [step("nas", "Connect the NAS"), step("copy", "Copy the archive"), step("check", "Check the backup ran")];
+const card = (id, over = {}) => ({ id, title: "Set up the office storage", revision: "dr-1", layer: "current", open: true, assignee: { kind: "you", address: "maya@external" },
+  from: { kind: "agent", name: "dev-build", address: "dev-build@team" }, reference: { ref: "GEN-0042" }, ask: { intent: "decision", questions: STEPS, answers: { nas: "done" } }, ...over });
+const el = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelector: () => null, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; } });
+function studio(view, items, reply = null) {
+  const posts = [];
+  const ctx = { api: async (/** @type {string} */ _u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), reply ? reply(o.body) : { ok: true, outcome: "partial", item: { ...items[0], revision: "dr-2", ask: { ...items[0].ask, answers: { ...items[0].ask.answers, ...o.body.choices } } } })
+    : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true, wordsWithPicks: true }),
+    href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } };
+  let ac = null;
+  const open = async (/** @type {any} */ route, e = el()) => { ac?.abort(); ac = new AbortController(); await needs.main(e, { layer: "current", stream: "all", ...route }, ctx, ac.signal); return e; };
+  return { posts, open };
+}
+const settle = async () => { for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r)); };
+const click = (e, dataset) => e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset }) } });
+const fake = (t) => t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+
+test("the words, and what a step is", () => {
+  assert.equal(NWORDS.stepsDone(1, 3), "1 of 3 done"); assert.equal(NWORDS.stepsAll(3), "All 3 done");
+  assert.equal(ANSWER_WORDS.marking(5), "Marking done in 5 s ·"); assert.equal(ANSWER_WORDS.answering(5), "Answering in 5 s ·", "every other quick answer keeps its words");
+  assert.equal(isStep(STEPS[0]), true);
+  assert.equal(isStep({ id: "q", question: "Ship it?", options: [{ id: "yes", label: "Ship it" }, { id: "no", label: "Not yet" }] }), false);
+});
+
+test("closed: the card says how far it is, and offers Already done and Later, never a step's options as picks", async () => {
+  const id = "qitem-steps-closed";
+  const e = await studio("v-st1", [card(id)]).open({});
+  assert.match(e.innerHTML, /data-steps-done>1 of 3 done</);
+  assert.match(e.innerHTML, new RegExp(`data-already="${id}"`));
+  assert.doesNotMatch(e.innerHTML, /data-pick=/);
+});
+
+test("open: one line per step; the done one reads Done, the others tick Done on their own; no Decide for a card of steps only", async () => {
+  const id = "qitem-steps-open";
+  const e = await studio("v-st2", [card(id)]).open({ open: id });
+  assert.match(e.innerHTML, /data-step-line="nas"[^>]*>[\s\S]*?<span class="chip ok">Done<\/span>[\s\S]*?Connect the NAS/);
+  for (const q of ["copy", "check"]) assert.match(e.innerHTML, new RegExp(`data-step="${id}" data-q="${q}"[^>]*>Done</button>`), q);
+  assert.doesNotMatch(e.innerHTML, /data-step="[^"]*" data-q="nas"/, "a done step has no button");
+  assert.doesNotMatch(e.innerHTML, /data-decide=/, "no Decide: each step answers itself");
+  assert.doesNotMatch(e.innerHTML, /data-opt=/, "no option buttons for steps");
+});
+
+test("a tick: held 5 s with Undo on its own line; two steps at once; each sends only its own 'done', once, with no decision", async (t) => {
+  fake(t);
+  const id = "qitem-steps-tick", s = studio("v-st3", [card(id)]);
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "copy" }); await settle();
+  await click(e, { step: id, q: "check" }); await settle();
+  assert.match(e.innerHTML, /data-step-held="copy"[^>]*>Marking done in 5 s ·<\/span> <button class="or-link" type="button" data-undo="[^"]*">Undo</); assert.match(e.innerHTML, /data-step-held="check"/);
+  t.mock.timers.tick(3000); await settle();
+  await click(e, { undo: `${id}\nstep:check` }); await settle();
+  t.mock.timers.tick(1999); await settle();
+  assert.equal(s.posts.length, 0, "nothing before 5 s");
+  t.mock.timers.tick(1); await settle();
+  assert.equal(s.posts.length, 1, "only the step that wasn't taken back");
+  assert.deepEqual(s.posts[0].choices, { copy: "done" }); assert.equal(s.posts[0].decision, undefined);
+  t.mock.timers.tick(30_000); await settle();
+  assert.equal(s.posts.length, 1);
+});
+
+test("the last tick closes the card: it reads All 3 done", async (t) => {
+  fake(t);
+  const id = "qitem-steps-last", it = card(id, { ask: { intent: "decision", questions: STEPS, answers: { nas: "done", copy: "done" } } });
+  const s = studio("v-st4", [it], (b) => ({ ok: true, outcome: "recorded", sentTo: "dev-build@team", item: { ...it, open: false, ask: { ...it.ask, answers: { ...it.ask.answers, ...b.choices } } } }));
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "check" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1);
+  assert.match(e.innerHTML, /chip ok">Done<\/span>/); assert.match(e.innerHTML, /All 3 done\./);
+});
+
+test("a card that mixes a step with a real question: the question keeps its options and Decide; the step ticks", async () => {
+  const id = "qitem-steps-mixed";
+  const q = { id: "where", question: "Which NAS share?", options: [{ id: "a", label: "Archive" }, { id: "b", label: "Backups" }] };
+  const e = await studio("v-st5", [card(id, { ask: { intent: "decision", questions: [STEPS[1], q], answers: {} } })]).open({ open: id });
+  assert.match(e.innerHTML, new RegExp(`data-step="${id}" data-q="copy"`));
+  assert.match(e.innerHTML, new RegExp(`data-opt="${id}" data-q="where" data-o="a"`));
+  assert.match(e.innerHTML, /data-decide=/);
+  assert.match(e.innerHTML, /data-steps-done>0 of 1 done</);
+});

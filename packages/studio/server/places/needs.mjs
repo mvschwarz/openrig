@@ -1315,8 +1315,18 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
   return { sentTo: judging ? null : passedTo ?? (convo ? it?.asker?.address : null) ?? it?.from?.address ?? null,
     ...(judging ? { toConversation: true, ...(notNotified ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}) };
 }
+/** "Already done": the words Core records for a card whose work got done another way, and the asker reads as the answer. */
+export const ALREADY_DONE_WORDS = "Already done.";
+/** A step: a question its asker files with an option of id "done", ticked on its own in Needs you. */
+const isStepQuestion = (/** @type {any} */ q) => Array.isArray(q?.options) && q.options.some((/** @type {any} */ o) => o?.id === "done");
+/** An ask of steps only isn't a decision, so its answers write no Decisions record. @param {any} it */
+const stepsOnly = (it) => { const qs = it?.ask?.questions ?? []; return qs.length > 0 && qs.every(isStepQuestion); };
 async function answer(c, body, { daemon, json, res }) {
-  const { id, revision, choices, text, operationId } = body;
+  const { id, revision, operationId } = body;
+  // Already done answers the whole ask with these words, whatever else the page sent: never a pick, never other words. It isn't a
+  // decision, so it writes no Decisions record.
+  const alreadyDone = body.already === true;
+  const choices = alreadyDone ? undefined : body.choices, text = alreadyDone ? ALREADY_DONE_WORDS : body.text;
   if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
   if (!(typeof operationId === "string" && OP.test(operationId))) return json(res, 400, { ok: false, why: "An answer needs its operation id." });
   if (typeof daemon.post !== "function") return json(res, 503, { ok: false, outcome: "refused", why: "Answering isn't set up on this machine." });
@@ -1406,7 +1416,12 @@ async function answer(c, body, { daemon, json, res }) {
   if (!it.revision) return json(res, 409, { ok: false, outcome: "refused", why: `This item can't be answered here. Ask ${it.from?.name ?? "who sent it"} about it instead.` });
   // The page drew another machine's ask from the aggregate (Studio's own revision over what the person read); read there directly now,
   // the same fields give the same revision, so it still says whether they saw it as it is, and Core's own goes with the answer.
-  if (!sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
+  // A step's own Done answers only that step, still open in Core's item as read just now, so it's taken at Core's current revision: two
+  // steps ticked one after the other, both sent at the revision the page read, both land. Any other answer at a stale revision is refused.
+  const picked = choices && typeof choices === "object" && !Array.isArray(choices) ? Object.entries(choices) : [];
+  const stepTick = !(typeof text === "string" && text.trim()) && picked.length === 1 && picked[0][1] === "done"
+    && isStepQuestion((it.ask?.questions ?? []).find((/** @type {any} */ q) => q.id === picked[0][0])) && (it.ask?.answers ?? {})[picked[0][0]] == null;
+  if (!stepTick && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
   // Core's actor for a conversation question (the view person) answers it, unless the request carries a verified person of its own
   // (a verified person answers as themselves). Anyone else answers as the card's person, recorded with who they are.
   const actor = convo && mine.answerAs && !c.verified ? mine.answerAs : writerFor(c, mine);
@@ -1485,7 +1500,7 @@ async function answer(c, body, { daemon, json, res }) {
   const card = looked ? await openedAttention(c, daemon, id).catch(() => undefined) : null;
   const judging = last?.answer?.judging === true || (looked && judgedWords(card));
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
-  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging ? await decide(c, daemon, it, body, actor) : null;
+  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging && !alreadyDone && !stepsOnly(it) ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer

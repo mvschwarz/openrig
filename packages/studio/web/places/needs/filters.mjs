@@ -40,6 +40,11 @@ export const NWORDS = {
   acknowledged: (/** @type {string} */ title) => `Acknowledged: ${title}.`, hidden: (/** @type {string} */ title) => `Hidden: ${title}.`,
   // A To-do's one click: it's done (sent to the asker as the answer "Done.").
   done: "Done", doneWords: "Done.",
+  // "Already done", beside Later on any card that can be answered here: its work got done another way. Core records the words as the
+  // answer and sends them to the asker, which checks (the server's ALREADY_DONE_WORDS).
+  alreadyDone: "Already done", alreadyWords: "Already done.", alreadyMarked: "Marked already done.", alreadyTold: (/** @type {string} */ asker) => `${asker} has been told.`,
+  // A card of steps (each question offers "done"): how far it is, and once every step is ticked.
+  stepsDone: (/** @type {number} */ done, /** @type {number} */ of) => `${done} of ${of} done`, stepsAll: (/** @type {number} */ of) => `All ${of} done`,
   // A search with nothing in this view, when another view has matching cards: where they are, one click away.
   elsewhere: (/** @type {number} */ n, /** @type {string} */ view) => `${n === 1 ? "1 card matches" : `${n} cards match`} in ${view}.`,
   chose: (/** @type {string} */ who, /** @type {string} */ what) => `${who} chose: ${what}`,

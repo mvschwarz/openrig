@@ -307,3 +307,48 @@ test("Withdraw on a question in two parts closes the whole of it (closeAsk), as 
   assert.ok(sent, JSON.stringify(r.body));
   assert.equal(sent.closeAsk, true);
 });
+
+test("Already done: Core's answer with the words 'Already done.' (closeAsk on a question in two parts); no option, no other words", async () => {
+  const f = fake(), cfg = cfgOf();
+  f.laptop.set(ASK, ask({ humanQuestions: [...ask().humanQuestions, { id: "q2", question: "When?", options: [{ id: "n", label: "Now" }, { id: "l", label: "Later" }] }] }));
+  let it = await listed(f, cfg);
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, already: true, choices: { q1: "a" }, text: "SQLite", operationId: OP(40) } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  const sent = f.posts.filter((b) => b.verb === "answer");
+  assert.equal(sent.length, 1, "one answer");
+  assert.equal(sent[0].decision, "Already done."); assert.equal(sent[0].closeAsk, true); assert.equal(sent[0].optionId, undefined); assert.equal(sent[0].questionId, undefined);
+  // A one-question card: the same words, nothing extra.
+  const g = fake(), cfg2 = cfgOf();
+  it = await listed(g, cfg2);
+  await call(g.d, cfg2, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, already: true, operationId: OP(41) } });
+  const one = g.posts.find((b) => b.verb === "answer");
+  assert.equal(one.decision, "Already done."); assert.equal(one.closeAsk, undefined);
+});
+
+// Two steps ticked one after the other both land, though the page sent both at the revision it read (the first moved
+// Core's revision). A step's tick answers only that step, so it's taken at Core's current revision while the step is still open; any other
+// answer at a stale revision is still refused.
+test("steps: two ticks sent at the revision the page read both land; a real question's answer at that stale revision is still refused", async () => {
+  const f = fake(), cfg = cfgOf();
+  const step = (id, q) => ({ id, question: q, options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] });
+  f.laptop.set(ASK, ask({ humanQuestions: [step("copy", "Copy the archive"), step("check", "Check the backup ran"), step("nas", "Connect the NAS")], humanAnswers: {} }));
+  // Core as it is for a partial answer: the one question recorded, the revision moved, the ask open until every question has one.
+  f.d.post = async (_p, b) => {
+    f.posts.push(b);
+    const r = f.laptop.get(b.qitemId);
+    if (b.expectedRevision !== undefined && r.decisionRevision !== b.expectedRevision) return { status: 409, body: { error: "decision_revision_changed", message: "stale" } };
+    const answers = { ...(r.humanAnswers ?? {}), [b.questionId]: b.optionId }, n = Object.keys(answers).length;
+    // As Core does: tsUpdated moves with the answer (so Studio's own revision of an aggregate row moves too).
+    f.laptop.set(b.qitemId, { ...r, humanAnswers: answers, decisionRevision: `dr1-step${n}`, tsUpdated: `2026-12-09T01:0${n}:30Z`, ...(n === r.humanQuestions.length ? { state: "done" } : {}) });
+    return { status: 200, body: { ok: true, outcome: "recorded" } };
+  };
+  const it = await listed(f, cfg);
+  const one = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, choices: { copy: "done" }, operationId: OP(50) } });
+  const two = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, choices: { check: "done" }, operationId: OP(51) } });
+  assert.equal(one.body.outcome, "partial", JSON.stringify(one.body)); assert.equal(two.body.outcome, "partial", JSON.stringify(two.body));
+  assert.deepEqual(f.laptop.get(ASK).humanAnswers, { copy: "done", check: "done" });
+  // Words, or "not-yet" on a step, at the stale revision: refused as before (only a step's own Done is taken at Core's current revision).
+  const stale = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, choices: { nas: "not-yet" }, operationId: OP(52) } });
+  assert.equal(stale.body.outcome, "changed");
+  assert.deepEqual(f.laptop.get(ASK).humanAnswers, { copy: "done", check: "done" });
+});
