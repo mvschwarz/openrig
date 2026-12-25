@@ -85,6 +85,77 @@ function threshold() {
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_THRESHOLD;
 }
 
+// Growth is measured WITHOUT base64 image payloads. A screenshot adds hundreds of kilobytes to the transcript but a
+// bounded number of tokens to the model's context, so on a screenshot-heavy seat raw bytes reach the threshold within
+// minutes of a fresh start. The measurement is incremental: complete lines are scanned once and the position is kept
+// in the occupant's state (imageScan = { ino, offset, imageBytes }). A trailing partial line that already names an
+// image counts as zero until it completes, so the counted size does not go down while the transcript only grows.
+const IMAGE_SCAN_CHUNK = 1 << 20;
+// The scan position is saved with the state when it has moved this far, so a run between refocuses rescans at most this.
+const IMAGE_SCAN_SAVE_BYTES = 1 << 20;
+const IMAGE_MARK = Buffer.from('"image"');
+
+function imageBytesIn(value) {
+  let total = 0;
+  const stack = [value];
+  while (stack.length) {
+    const v = stack.pop();
+    if (!v || typeof v !== "object") continue;
+    if (Array.isArray(v)) { for (const x of v) stack.push(x); continue; }
+    if (v.type === "image" && v.source && typeof v.source.data === "string") total += Buffer.byteLength(v.source.data);
+    for (const k of Object.keys(v)) if (v[k] && typeof v[k] === "object") stack.push(v[k]);
+  }
+  return total;
+}
+
+function lineImageBytes(line) {
+  if (line.indexOf(IMAGE_MARK) === -1) return 0;
+  try {
+    return Math.min(line.length, imageBytesIn(JSON.parse(line.toString("utf8"))));
+  } catch {
+    return 0;
+  }
+}
+
+// Returns { size, scan }: size = transcript bytes minus the base64 image payloads found in it; scan = the new position.
+function measureTranscript(file, prior) {
+  let fd;
+  try { fd = fs.openSync(file, "r"); } catch { return { size: 0, scan: null }; }
+  try {
+    const st = fs.fstatSync(fd);
+    const raw = st.size;
+    const resume = prior && prior.ino === st.ino && Number.isFinite(prior.offset) && Number.isFinite(prior.imageBytes)
+      && prior.offset >= 0 && prior.offset <= raw && prior.imageBytes >= 0 && prior.imageBytes <= prior.offset;
+    const scan = resume
+      ? { ino: st.ino, offset: prior.offset, imageBytes: prior.imageBytes }
+      : { ino: st.ino, offset: 0, imageBytes: 0 };
+    let carry = Buffer.alloc(0);
+    let pos = scan.offset;
+    while (pos < raw) {
+      const want = Math.min(IMAGE_SCAN_CHUNK, raw - pos);
+      const buf = Buffer.alloc(want);
+      const n = fs.readSync(fd, buf, 0, want, pos);
+      if (n <= 0) break;
+      pos += n;
+      const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+      let from = 0;
+      let nl;
+      while ((nl = data.indexOf(10, from)) !== -1) {
+        const line = data.subarray(from, nl + 1);
+        scan.imageBytes += lineImageBytes(line);
+        scan.offset += line.length;
+        from = nl + 1;
+      }
+      carry = Buffer.from(data.subarray(from));
+    }
+    const tail = raw - scan.offset;
+    const tailCounts = tail > 0 && carry.length === tail && carry.indexOf(IMAGE_MARK) !== -1 ? 0 : tail;
+    return { size: scan.offset - scan.imageBytes + tailCounts, scan };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const readStdin = () => new Promise((resolve) => {
   let data = "";
   process.stdin.setEncoding("utf8");
@@ -715,13 +786,16 @@ function runsForThisSeatsProject(env = process.env) {
   try {
     state = start.read();
     if (acceptForOmp && !state) return;
-    try { size = fs.statSync(transcriptPath).size; } catch {}
+    const measured = transcriptPath ? measureTranscript(transcriptPath, state?.imageScan) : { size: 0, scan: null };
+    size = measured.size;
+    const scanFrom = Number(state?.imageScan?.offset || 0);
     if (state === null) {
       // First observation for this occupant: the baseline is its OWN current size —
       // growth accumulates from here; nothing is inherited. A zero-size read means
       // the transcript is absent/unreadable, which is instrument absence, not a
       // baseline: record zero only when that is what was genuinely measured.
       state = { lastBytes: size, baselineAt: new Date().toISOString() };
+      if (measured.scan) state.imageScan = measured.scan;
       if (start.exclusive) start.write(state);
     } else if (size > 0 && size < Number(state.lastBytes || 0)) {
       // Shrink invalidates growth-based due state. An exact compaction or native /refocus still needs delivery.
@@ -776,6 +850,12 @@ function runsForThisSeatsProject(env = process.env) {
     if (start.exclusive && event === "UserPromptSubmit" && promptId && state.lastPromptId === promptId) {
       process.stderr.write("refocus: another handler already wrote refocus output for this prompt\n");
       return;
+    }
+    if (measured.scan) {
+      const moved = measured.scan.ino !== state.imageScan?.ino || measured.scan.offset - scanFrom >= IMAGE_SCAN_SAVE_BYTES
+        || measured.scan.offset < scanFrom;
+      state.imageScan = measured.scan;
+      if (!due && moved && start.exclusive) start.write(state);
     }
     if (!due) return;
 
