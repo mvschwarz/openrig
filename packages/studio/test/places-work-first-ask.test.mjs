@@ -31,3 +31,12 @@ test("filed and proven: when v1's R is proven and the work is done, the slice is
   const{cfg}=fixture('## R1\nVerdict: Proven\nEvidence:\n- proof/home.png\nHow: the home page opened in a browser.\n');
   const b=await get(cfg,filed(asWalked('done')),'mission=pottery-website');
   assert.equal(b.slices[0].stage.key,'done');assert.equal(b.slices[0].proven,1);});
+
+// In a walk, the Advisor named the project "Pottery site" (project.yaml metadata.name) and the sidebar said so, but the mission page's
+// level line still read the id. The plan answer carries the name for it; with no name, nothing, and the page keeps the id.
+test("the plan names the mission's project by its metadata.name, for the mission page's level line; no name, none",async()=>{
+  const{cfg}=fixture(null);
+  assert.equal((await get(cfg,filed(asWalked('in-progress')),'mission=pottery-website')).mission.projectTitle,undefined);
+  fs.writeFileSync(path.join(cfg.roots.work,'work/project.yaml'),'schema: openrig.project/v0alpha1\nmetadata:\n  id: my-work\n  name: Pottery site\n');
+  const b=await get(cfg,filed(asWalked('in-progress')),'mission=pottery-website');
+  assert.equal(b.mission.projectTitle,'Pottery site');assert.equal(b.mission.project,'my-work');});

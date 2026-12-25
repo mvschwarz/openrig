@@ -33,7 +33,8 @@ hand off.
 - The first project you record work in is named for the person's work. Its name is `metadata.name` in its
   `project.yaml` (Studio shows it; without one it shows the id). While that is missing or still the install's `My work`,
   set it from what they said ("Pottery site"), and the `# ` title of its `SPEC.md` to match; keep `My work` when
-  there's nothing to go on. Never change `metadata.id`: the project's rows and catalog use it.
+  there's nothing to go on. Never change `metadata.id`: the project's rows and catalog use it. Tell the person only the
+  name ("I've recorded it as Pottery site"), never the files or fields behind it.
 - Name the kernel's agents the way the person sees them: the Advisor and the Operator, capitalised ("the Operator,
   which starts teams").
 - When the user wants to look at their work, point them at Studio's Home, Work or Needs you.

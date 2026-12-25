@@ -337,7 +337,7 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
     missionMain(sp.work, r, d, shown, ctx, signal);
     if (sp.side) render(html`<h3 class="h3s">${LW_WORDS.latest}</h3>${feedTpl({ rows: feedRows(one, r.project ?? ""), latest: latestOf(o.steps, o.now), live: true, ctx, project: r.project ?? "", key: body, now: o.now, compact: true, r, within: one })}`, sp.side);
   };
-  const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
+  const head = { at: 2, project: r.project ?? m.project ?? "", projectTitle: m.projectTitle ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
   return runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }],
     reread: async () => { const p = await ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { fresh: true }).catch(() => null); if (p?.ok && last) { cur = p; paint(last.body, last.o); } } });
 }
@@ -1118,7 +1118,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (k === "project") styles("/places/work/services.css");
     // A workstream's page is titled by its recorded name (its items carry it), else its id as before.
     const title = k === "view" ? viewName(r.view) : k === "agent" ? `Assigned to ${namesFor([r.agent, ...(d.items ?? []).flatMap((/** @type {any} */ i) => [i.assignee, i.from])])(r.agent)}`
-      : k === "stream" ? (d.items ?? []).find((i) => i.stream?.id === r.stream)?.stream?.name ?? r[k] : r[k];
+      : k === "stream" ? (d.items ?? []).find((i) => i.stream?.id === r.stream)?.stream?.name ?? r[k]
+      : k === "project" ? projectBase(String(r.project)) : r[k];   // a project by its name, as the sidebar names it (else its id)
     // Core's project level shows by its own name only (no kind label); missions, slices and the rest by their product term.
     const kind = { view: "View", stream: "Workstream", project: "", mission: "Mission", slice: "Slice", agent: "Agent" }[k];
     if (d.ok === false) { draw(el, html`<div class="v2-page wk-page"><div class="v2-headtext">${k !== "view" && kind ? html`<p class="v2-kicker">${kind}</p>` : ""}<h1 class="v2-title">${title}</h1></div><p class="v2-none">${d.why}</p></div>`); return; }

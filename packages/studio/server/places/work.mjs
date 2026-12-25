@@ -811,7 +811,10 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   // project or mission id, no slice list, work without a project label, a slice without an id) is shown, and the slice reads Not known.
   const parent = nodePath.dirname(mdir.real);
   const projectDir = nodePath.basename(parent) === "missions" ? nodePath.dirname(parent) : parent;
-  const projectId = found.projectUnverified ? null : metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
+  const projectYaml = found.projectUnverified ? null : (await readText(roots, nodePath.join(projectDir, "project.yaml"))).text;
+  const projectId = projectYaml === null ? null : metadataId(projectYaml, "openrig.project/v0alpha1");
+  // The project's name (project.yaml metadata.name), as the sidebar names it, for the mission page's level line; without one, the id.
+  const projectName = projectId ? projectTitle(projectYaml ?? "") : null;
   // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions).
   const library = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
   const aliases = [...new Set([nodePath.basename(mdir.real), ...(missionId ? [missionId] : [])])];
@@ -1074,14 +1077,14 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     if (!isService) { const folder = nodePath.join(mdir.real, "slices", s.key);
       const detail = await sliceScopeKept(daemon, { project: projectId ?? project, mission: nodePath.basename(mdir.real), slice: s.key }, { folder, sig: await listingSig(folder) });
       if (detail) s.scope = { ...(s.scope ?? {}), detail }; }
-    return { ok: true, ...(judge.known ? {} : { stuckWhy: STUCK_UNKNOWN }), mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(endedRec ? { ended: endedRec } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slice: s, itemsKnown, itemsWhy, mayBeRelated: [...mayBeRelated, ...possible] };
+    return { ok: true, ...(judge.known ? {} : { stuckWhy: STUCK_UNKNOWN }), mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(projectName ? { projectTitle: projectName } : {}), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(endedRec ? { ended: endedRec } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slice: s, itemsKnown, itemsWhy, mayBeRelated: [...mayBeRelated, ...possible] };
   }
   // With the mission's identity in doubt, its items are possible, not the mission's.
   if (missionWhy) asPossible(items ?? []);
   const missionOpen = isService ? (items ?? []).filter((i) => i.open).length   // a service counts only its own project's rows
     : (rows ?? []).map((r) => c.item(r)).filter((i) => i?.open).length;   // A proposed release's real open work
   const ended = endedRec ? { ...endedRec, open: missionOpen } : null;
-  return { ok: true, ...(judge.known ? {} : { stuckWhy: STUCK_UNKNOWN }), ...(missionWhy === UNLABELLED ? { unfiled: filed } : {}), mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy: missionWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(delivered ? { delivered } : {}), ...(lifecycle ? { lifecycle } : {}), folder: { root: mdir.id, path: mdir.rel }, open: missionOpen, ...(spaceFiles ? { files: spaceFiles.entries, filesBounded: spaceFiles.bounded } : {}), listed: !!listed, ...(ended ? { ended } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slices: out,
+  return { ok: true, ...(judge.known ? {} : { stuckWhy: STUCK_UNKNOWN }), ...(missionWhy === UNLABELLED ? { unfiled: filed } : {}), mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(projectName ? { projectTitle: projectName } : {}), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy: missionWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(delivered ? { delivered } : {}), ...(lifecycle ? { lifecycle } : {}), folder: { root: mdir.id, path: mdir.rel }, open: missionOpen, ...(spaceFiles ? { files: spaceFiles.entries, filesBounded: spaceFiles.bounded } : {}), listed: !!listed, ...(ended ? { ended } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slices: out,
     itemsKnown: missionItemsKnown, itemsWhy: missionItemsWhy, mayBeRelated: [...mayBeRelated, ...possible],
     items: missionWhy ? [] : (items ?? []).map(({ body, ...i }) => i),
     // Drift, shown, never hidden: this mission's work in none of its slices, and its health (open, needs you, stuck, last movement).

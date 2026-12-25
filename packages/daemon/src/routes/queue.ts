@@ -422,7 +422,9 @@ export function queueRoutes(opts: {
       if (missions.length !== 1) return null;
       const mission = missions[0]!, found = new Set<string>();
       for (const project of listProjects(c as never).projects) {
-        if (project.error || !project.missionsRoot) continue;
+        // A project that reads with an error (no work source, say) still has a missions folder: one that holds this mission too
+        // makes it ambiguous, never a reason to pick the other project.
+        if (!project.missionsRoot) continue;
         const check = inspectWorkNodeDirs(project.missionsRoot, mission);
         if (!check.ok) { if (check.code === "ENOENT" || check.code === "ENOTDIR") continue; return null; }
         if (check.incomplete || check.matches.length > 1) return null;

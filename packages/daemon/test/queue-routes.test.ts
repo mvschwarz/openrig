@@ -3941,6 +3941,28 @@ describe("queue routes", () => {
       expect((h.advisories ?? []).map((a) => a.code)).toContain("project_from_mission");
     });
 
+    // In a walk, a second catalog project with no work source (its project.yaml read with an error) held the same mission folder, and
+    // the row was still given the first project: the errored one was skipped, not counted.
+    it("a mission also held by a project that reads with an error is ambiguous: no project is added", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-err-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), "projects:\n  - id: alpha\n    root: alpha\n  - id: gamma\n    root: gamma\n");
+      for (const project of ["alpha", "gamma"]) {
+        fs.mkdirSync(path.join(temporaryWorkspace, project, "missions", "pottery-website", "slices", "01-site"), { recursive: true });
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "project.yaml"), `id: ${project}\n`);
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      }
+      fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "SPEC.md"), "---\nid: alpha\n---\n# alpha\n");   // gamma has none: it reads with an error
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace
+          : key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml") : null }) } });
+      const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+        body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+      expect(res.status).toBe(201);
+      const r = await res.json() as { qitemId: string; advisories?: Array<{ code: string }> };
+      expect(queueRepo.getById(r.qitemId)!.tags).toEqual(["mission:pottery-website"]);
+      expect((r.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
+    });
+
     it("selects the seat's project as work-install does, or says why none was selected (#3320)", async () => {
       temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-whoami-work-project-")));
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");
