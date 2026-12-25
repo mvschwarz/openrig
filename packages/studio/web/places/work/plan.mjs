@@ -132,6 +132,14 @@ export function mapBoxWidth(cols, avail) {
   const fit = Math.floor((avail - 32 - (cols - 1) * 24) / cols);
   return Math.max(MAP_MIN_BOX, Math.min(232, fit));
 }
+/** The page's resize fit: one listener per page (its signal), which fits the map as last painted. A page repaints often (Live's clock,
+ *  a replay), and a listener per paint would measure the map once per paint on every resize. @param {AbortSignal} signal @param {() => void} fit */
+const fits = new WeakMap();
+export function fitOnResize(signal, fit) {
+  const had = fits.has(signal);
+  fits.set(signal, fit);
+  if (!had) globalThis.addEventListener?.("resize", () => fits.get(signal)?.(), { signal });
+}
 /** Fit recorded metadata before drawing its edges; long titles, Needs you and dangling order must remain readable. */
 export function fitMissionMap(el) {
   const graph = el.querySelector(".graph.wk"); if (!graph) return;
@@ -852,11 +860,13 @@ export function releasePage(d, ctx) {
  *  board read them (whereWords: Proven or Done is done). A slice whose place can't be read makes the count Not known, never a guess.
  *  Proposals stay outside the totals. null: nothing to count. @param {any} d */
 export function missionProgress(d) {
-  const x = d?.mission?.execution ?? null;
+  // A past moment (d.past, a replay) counts its slices where they were then: today's execution view isn't that moment's.
+  const x = d?.past ? null : d?.mission?.execution ?? null;
   if (x && Number.isFinite(x.total) && x.total > 0 && Number.isFinite(x.complete)) return { done: x.complete, total: x.total, known: true, line: EXEC_WORDS.progressLine(x) };
   const slices = (d?.slices ?? []).filter((/** @type {any} */ s) => !s.proposed);
   if (!slices.length) return null;
-  const words = slices.map(whereWords), tally = new Map();
+  // A slice whose plan can't be read is Not known, never Planned (one with no plan yet is still counted).
+  const words = slices.map((/** @type {any} */ s) => (s.specWhy && s.specWhy !== "missing" ? "Not known" : whereWords(s))), tally = new Map();
   for (const w of words) tally.set(w, (tally.get(w) ?? 0) + 1);
   const line = [...tally].map(([w, n]) => `${n} ${w}`).join(" · ");
   if (words.includes("Not known")) return { done: null, total: slices.length, known: false, line };
@@ -866,9 +876,9 @@ export function missionProgress(d) {
 export function progressHtml(d) {
   const p = missionProgress(d);
   if (!p) return "";
-  if (!p.known) return html`<div class="wk-prog" data-progress><span class="lab">${EXEC_WORDS.progress}</span><b>${PROGRESS_WORDS.notKnown(p.total)}</b><span class="sub">${p.line}</span></div>`;
+  if (!p.known) return html`<div class="wk-relprog" data-progress><span class="lab">${EXEC_WORDS.progress}</span><b>${PROGRESS_WORDS.notKnown(p.total)}</b><span class="sub">${p.line}</span></div>`;
   const pct = Math.round((p.done / p.total) * 100);
-  return html`<div class="wk-prog" data-progress><span class="lab">${EXEC_WORDS.progress}</span><b>${PROGRESS_WORDS.done(p.done, p.total)}</b><span class="wk-bar" role="img" aria-label=${`${pct}% done`}><i style=${`width:${pct}%`}></i></span><span class="sub">${p.line}</span></div>`;
+  return html`<div class="wk-relprog" data-progress><span class="lab">${EXEC_WORDS.progress}</span><b>${PROGRESS_WORDS.done(p.done, p.total)}</b><span class="wk-bar" role="img" aria-label=${`${pct}% done`}><i style=${`width:${pct}%`}></i></span><span class="sub">${p.line}</span></div>`;
 }
 export const PROGRESS_WORDS = Object.freeze({
   done: (/** @type {number} */ n, /** @type {number} */ of) => `${n} of ${of} done`,

@@ -972,6 +972,8 @@ export async function handle(req, res, args) {
       none: streams.get("") ?? 0,
       // Everyone admitted answers any card: as themselves, or as the card's person with who acted recorded (writerFor, actedByOf).
       canWrite: c.canWrite, canAnswer: true, answerWhy: null,
+      // This Studio sends a person's words with their picks (textFor): a page served by an older one never sends them together.
+      wordsWithPicks: true,
       readOnlyWhy: c.readOnlyWhy, layersKnown: c.layersKnown, referencesKnown: c.referencesKnown,
       notices: c.missing,
     });
@@ -1415,7 +1417,17 @@ async function answer(c, body, { daemon, json, res }) {
   if (!it.revision) return json(res, 409, { ok: false, outcome: "refused", why: `This item can't be answered here. Ask ${it.from?.name ?? "who sent it"} about it instead.` });
   // The page drew another machine's ask from the aggregate (Studio's own revision over what the person read); read there directly now,
   // the same fields give the same revision, so it still says whether they saw it as it is, and Core's own goes with the answer.
-  if (!sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
+  // Everything this answer would send, already held by Core as exactly this: the person's own answer landed (an unconfirmed send, then a
+  // retry at the revision it first read, which that answer changed). A part with questions still open is confirmed without another
+  // write. A complete set the ask still holds open didn't reach its asker yet, so the same answer goes again for Core to finish it.
+  const qsAll = it.ask?.questions ?? [], held = it.ask?.answers ?? {};
+  const picksIn = choices && typeof choices === "object" && !Array.isArray(choices) ? Object.entries(choices).filter(([q]) => q !== wordsFor) : [];
+  const landed = (picksIn.length > 0 || wordsFor !== null) && picksIn.every(([q, o]) => held[q] === o)
+    && (wordsFor === null || (typeof held[wordsFor]?.text === "string" && held[wordsFor].text.trim() === forWords));
+  const setComplete = qsAll.length > 0 && qsAll.every((q) => held[q.id] != null);
+  if (landed && it.open && !setComplete) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
+  const finishReturn = landed && it.open && setComplete;
+  if (!finishReturn && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
   // Core's actor for a conversation question (the view person) answers it, unless the request carries a verified person of its own
   // (a verified person answers as themselves). Anyone else answers as the card's person, recorded with who they are.
   const actor = convo && mine.answerAs && !c.verified ? mine.answerAs : writerFor(c, mine);
@@ -1439,6 +1451,10 @@ async function answer(c, body, { daemon, json, res }) {
     }
     // Last, so they complete the set when the picks leave only their question open (the ask then returns to its asker with all of it).
     if (wordsFor !== null && (it.ask.answers ?? {})[wordsFor] == null) calls.push({ questionId: wordsFor, decision: forWords, op: `${operationId}-${wordsFor}` });
+    if (!calls.length && finishReturn) {
+      const [q, o] = picksIn.at(-1) ?? [];
+      calls.push(wordsFor !== null ? { questionId: wordsFor, decision: forWords, op: `${operationId}-${wordsFor}` } : { questionId: q, optionId: o, op: `${operationId}-${q}` });
+    }
     if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
   } else if (typeof text === "string" && text.trim() && text.length <= 4000) {
     // The person's own words answer the whole ask. Since Core 0.7.28 typed words on an ask with several questions answer only the first
@@ -1452,9 +1468,13 @@ async function answer(c, body, { daemon, json, res }) {
   const before = askerAddr ? await askerRows(daemon, machine, askerAddr, id, { heldOnly: true }) : null;
   const heldIds = (before?.held ?? []).map((x) => x.qitemId);
 
-  let rev = it.revision, last = null;
+  let rev = it.revision, last = null, fresh = /** @type {any} */ (null);
   for (const call of calls) {
     const { op, ...rest } = call;
+    // A later part goes only to a question still open on the read just taken: an answer given there in between (another tab) is never
+    // written over, and the rest stops, saying so.
+    if (fresh && call.questionId && fresh.ask?.answers?.[call.questionId] != null) return json(res, 409, { ok: false, outcome: "refused", partlySent: true,
+      why: `Part of your answer was recorded; ${fresh.ask?.questions?.find((/** @type {any} */ q) => q.id === call.questionId)?.question ?? "one question"} has an answer already, so the rest wasn't sent.${typeof call.decision === "string" ? " Your words are still here." : ""}`, item: fresh });
     // Studio's own revision for another machine's row was checked just above against a fresh read; Core can't check it, so it isn't sent.
     const r = relayed(await daemon.post("/api/mission-control/action", { verb: "answer", qitemId: id, actorSession: actor, ...(studioRevision(rev) ? {} : { expectedRevision: rev }), auditNotes: { operationId: op, ...(c.actedBy ? { actedBy: c.actedBy } : {}) }, ...rest, ...(machine ? { hostId: machine } : {}) }), machine, machine ? machinesPlace.names(daemon).get(machine) ?? null : null);
     if (r.status === 0 || r.status >= 500 || r.status === undefined) {
@@ -1484,7 +1504,7 @@ async function answer(c, body, { daemon, json, res }) {
     if (r.status >= 400) return json(res, r.status === 403 ? 403 : 400, { ok: false, outcome: "refused", why: (last ? "Part of your answer was recorded; the rest wasn't taken: " : "") + (why(r.body) ?? "OpenRig didn't take that answer."), ...(last ? { partlySent: true } : {}) });
     last = r.body;
     // A partial set changes the item's revision; the next question is answered against the revision Core holds now.
-    if (calls.length > 1) { const again = await current(c, daemon, id, machine); if (!again.item) return json(res, 200, { ok: false, outcome: "unknown", why: "Part of the answer was sent; the rest couldn't be checked." }); rev = again.item.revision; }
+    if (calls.length > 1) { const again = await current(c, daemon, id, machine); if (!again.item) return json(res, 200, { ok: false, outcome: "unknown", why: "Part of the answer was sent; the rest couldn't be checked." }); rev = again.item.revision; fresh = again.item; }
   }
   const after = await current(c, daemon, id, machine);
   // Another machine's answered row leaves its open list, so after a recorded answer 'gone' there means closed.

@@ -130,6 +130,8 @@ const foldShown = (k, words) => (moreOpen.has(k) ? moreOpen.get(k) === true : !!
 const pressing = new Map();
 // What a held press carries besides its option, by card, for the hold line: { words, standing }.
 const pressWith = new Map();
+/** Cards whose pressed answer is on its way (its hold ended, the reply not back yet): Sending…, no Undo, the answers locked. @type {Set<string>} */
+const sendingNow = new Set();
 /** What a one-press card's fold would send with a press. A shut fold sends no standing decision the person hasn't turned on themselves.
  *  @param {any} i @param {Map<string, unknown>} notes @param {boolean} shown */
 const foldCarries = (i, notes, shown) => { const k = keyOf(i);
@@ -502,7 +504,9 @@ const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><di
 const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-answered-line>${decidedCard(n, n.title, ctx)}${
   ctx?.href ? html`<a class="lnk nd-inhistory" href=${needsHref(ctx, { layer: "decided" })}>${NWORDS.inHistory} ›</a>` : nothing}</div>`;
 /** An answer's own states on the card: pressed, and refused with no reason of the server's. */
-export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not sent. Try again.",
+export const ANSWER_WORDS = Object.freeze({ sending: "Sending…",
+  // A page loaded before this Studio was changed back to one that can't send words with a pick: nothing goes, and the words stay.
+  reloadForWords: "Your words can't go with a choice from this page any more. Reload the page, then answer again; your words are kept.", notSent: "Not sent. Try again.",
   // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
   answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo",
   // Picks and the person's own words, on a card with several questions: the words answer one of them (Core holds a pick or words per
@@ -818,8 +822,9 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     open || !preview ? nothing : html`<span class="prevw">${preview}</span>`}${open ? nothing : pathLine(i.path, false, named)}${tagline(i, ctx, { hideStream: true, hideRef: true })}${
     !open && n?.outcome === "refused" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing}</div>${quick}</div>`;
   // A held answer (an open card's A) says so on any draw of its card, open or closed, with Undo, until it sends.
-  const held = holds.get(keyOf(i));
-  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)}>${ANSWER_WORDS.answering(secondsLeft(held))}</span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button>${carriesLine(pressWith.get(keyOf(i))) ? html` <span class="nd-with" data-held-with>· ${carriesLine(pressWith.get(keyOf(i)))}.</span>` : nothing}</div>` : nothing;
+  const held = holds.get(keyOf(i)), sending = !held && sendingNow.has(keyOf(i)), locked = !!held || sending;
+  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)}>${ANSWER_WORDS.answering(secondsLeft(held))}</span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button>${carriesLine(pressWith.get(keyOf(i))) ? html` <span class="nd-with" data-held-with>· ${carriesLine(pressWith.get(keyOf(i)))}.</span>` : nothing}</div>`
+    : sending ? html`<div class="nd-quick" data-sending=${keyOf(i)}><span role="status">${ANSWER_WORDS.sending}</span></div>` : nothing;
   if (!open) return html`<article class="ask-card">${head}${heldRow}</article>`;
   const why = personText;
   // The text as card-parts.mjs splits it: read open (main), background folded, each option's result; else the whole text as one.
@@ -835,8 +840,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const pressOrder = onePress ? [...qsList[0].options.filter((o) => o.recommended), ...qsList[0].options.filter((o) => !o.recommended)] : [];
   const rowMode = onePress && !pressOrder.some((o) => results?.get(o.id));
   const isPressed = (o) => String(!!held && pressing.get(keyOf(i)) === o.id);
-  const pressBtns = rowMode ? pressOrder.map((o) => html`<button class="btn ${o.recommended ? "pri" : "sec"} nd-pressb" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${!!held}>${o.label}${o.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`) : nothing;
-  const pressOpts = onePress && !rowMode ? html`<div class="opts nd-press" role="group" aria-label=${qsList[0].question ?? ""}>${pressOrder.map((o) => html`<button class="opt press" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${!!held}><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
+  const pressBtns = rowMode ? pressOrder.map((o) => html`<button class="btn ${o.recommended ? "pri" : "sec"} nd-pressb" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${locked}>${o.label}${o.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`) : nothing;
+  const pressOpts = onePress && !rowMode ? html`<div class="opts nd-press" role="group" aria-label=${qsList[0].question ?? ""}>${pressOrder.map((o) => html`<button class="opt press" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${locked}><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
       results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>` : nothing;
   const ownBox = html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`;
   // A parked item is an agent's row waiting on the person: it has no answer of its own here; the person replies in that agent's
@@ -903,7 +908,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
     !onePress ? termLink : nothing}${
     // One press: everything else, under the row, behind "More ways to answer".
-    onePress ? html`<div class="nd-more-in" data-more-in=${keyOf(i)} ?hidden=${!shownFold} ?inert=${!!held}>${ownBox}${decisionBits(i, notes, held && pressing.has(keyOf(i)) ? { [qsList[0].id]: pressing.get(keyOf(i)) } : ch)}<div class="row"><button class="btn sec" type="button" data-decide=${keyOf(i)}>${verb}</button>${declineBtn}</div>${withdrawBox}${termLink}</div>` : nothing}</div>`;
+    onePress ? html`<div class="nd-more-in" data-more-in=${keyOf(i)} ?hidden=${!shownFold} ?inert=${locked}>${ownBox}${decisionBits(i, notes, locked && pressing.has(keyOf(i)) ? { [qsList[0].id]: pressing.get(keyOf(i)) } : ch)}<div class="row"><button class="btn sec" type="button" data-decide=${keyOf(i)}>${verb}</button>${declineBtn}</div>${withdrawBox}${termLink}</div>` : nothing}</div>`;
   return html`<article class=${`ask-card open${th?.open ? " nd-chatting" : ""}`}>${head}${heldRow}${body}</article>`;
 }
 
@@ -1722,8 +1727,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (typeof typed === "string") notes.set(`own:${k}`, typed);
       if (deciding.has(k) || holds.has(k)) return;
       const own = String(notes.get(`own:${k}`) ?? "").trim(), shown = foldShown(k, own);
+      // A server that doesn't say it sends words with a pick (an older one, after a rollback) would send the pick alone: nothing goes.
+      if (own && d?.wordsWithPicks !== true) { notes.set(k, { outcome: "refused", why: ANSWER_WORDS.reloadForWords }); draw(); return; }
       const body = own ? { choices: { [q]: o }, text: own, textFor: q } : { choices: { [q]: o } };
-      const send = async () => { before(); pressWith.delete(k); deciding.add(k); try { await act(() => answer(it, body, { quick: !shown })); } finally { deciding.delete(k); } };
+      // The hold has ended: Sending… in its place (no Undo), the answers locked, until the reply settles.
+      const send = async () => { before(); pressWith.delete(k); deciding.add(k); sendingNow.add(k); liveDraw?.();
+        try { await act(() => answer(it, body, { quick: !shown })); } finally { deciding.delete(k); sendingNow.delete(k); pressing.delete(k); } };
       pressing.set(k, o); pressWith.set(k, foldCarries(it, notes, shown));
       if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
     };
@@ -1858,6 +1867,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const wf = picked && own ? (qs.length === 1 ? qs[0].id : ds.wq) : null;
         if (picked && own && !qs.length) { notes.set(keyOf(i), { outcome: "refused", why: ANSWER_WORDS.noneOpen }); draw(); return; }
         if (picked && own && !qs.some((q) => q.id === wf)) { notes.set(`askFor:${keyOf(i)}`, true); draw(); return; }
+        if (picked && own && d?.wordsWithPicks !== true) { notes.set(keyOf(i), { outcome: "refused", why: ANSWER_WORDS.reloadForWords }); draw(); return; }
         // One send per card at a time: a second press (another question's button) while one is in flight sends nothing.
         if (deciding.has(keyOf(i))) return;
         notes.delete(`askFor:${keyOf(i)}`);

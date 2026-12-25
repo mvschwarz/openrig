@@ -8,4 +8,4 @@ export { toHtml };
 const asString = (f) => (...a) => { const r = f(...a); return r && typeof r === "object" ? toHtml(r) : r; };
 export const { missionMap, slicePage, spacePage, shippedPage, releasePage, progressHtml, endedBanner, deferredHtml, missionIntent, endingHtml, startedFrom, askLead } =
   Object.fromEntries(Object.entries(plan).map(([k, f]) => [k, typeof f === "function" ? asString(f) : f]));
-export const { stageWords, countWords, endedWord, proposedWords, askHref, askToPlan, proposedOpen, notesLine, ago, fitMissionMap, missionProgress, mapBoxWidth, MAP_MIN_BOX, PROGRESS_WORDS } = plan;
+export const { stageWords, countWords, endedWord, proposedWords, askHref, askToPlan, proposedOpen, notesLine, ago, fitMissionMap, fitOnResize, missionProgress, mapBoxWidth, MAP_MIN_BOX, PROGRESS_WORDS } = plan;

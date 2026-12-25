@@ -686,3 +686,15 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   assert.equal(shown.code, 200, JSON.stringify(shown.body));
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
 });
+
+test("a multi-question ask whose earlier part was answered in words (Core keeps them as a typed answer) records those words at that question's place", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  // The first request picked "Change" and wrote words for "when": Core holds that question's answer as a typed reply, "<label>: <words>".
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer",
+    ask: { intent: "decision", questions: qs, answers: { when: { kind: "typed-reply", text: "Change: Only weekdays", placement: "explicit" } } } };
+  const r = await recordFromAnswer(core.d, { it, choices: { who: "team" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.decision.decision, "Change: Only weekdays; The team", "the earlier words aren't dropped from what was decided");
+});

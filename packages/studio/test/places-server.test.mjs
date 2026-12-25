@@ -255,7 +255,10 @@ test("a question Core already holds an answer for isn't sent again", async () =>
   assert.deepEqual(d.posts.filter((x) => x.p === "/api/mission-control/action").map((x) => x.body.questionId), ["q2"], "only the unanswered question");
   const d2 = fakeDaemon(); d2.rows.set(ASK, { ...d2.rows.get(ASK), humanAnswers: { q1: "yes" } });
   const again = await call(needs, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, revision: "dr1-a", choices: { q1: "yes" }, operationId: "op-again0001" }, d: d2, cfg });
-  assert.equal(again.body.outcome, "already"); assert.equal(d2.posts.length, 0);
+  // Every question answered and the ask still open: its set hasn't gone back to its asker (a return that didn't finish, or a re-asked
+  // park). The same answer goes to Core once, which finishes it; Core, not Studio, knows whether the set was returned.
+  assert.equal(again.body.ok, true, JSON.stringify(again.body));
+  assert.deepEqual(d2.posts.filter((x) => x.p === "/api/mission-control/action").map((x) => [x.body.questionId, x.body.optionId]), [["q1", "yes"]]);
 });
 
 // The guided tour's welcome (featuredUntil) no longer holds Home: on the Press a welcome edition is the lead's post on its day, and Home opens by

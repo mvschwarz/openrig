@@ -23,11 +23,12 @@ const prompt = (id) => ({ ...decision(id), title: null, askedIn: "conversation",
   ask: { intent: "decision", questions: [{ id: "q1", question: "Allow?", options: [{ id: "allow", label: "Allow once", recommended: true }, { id: "deny", label: "Deny" }] }], answers: {} } });
 const el = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelector: () => null, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; } });
 /** A Studio page source: its ctx (counting posts) and main() on a route, each call a new page (its own signal), as a navigation is. */
-function studio(view, items) {
+/** read: fields the items read adds (an older server's lacks wordsWithPicks); post: the answer's reply, when it isn't at once. */
+function studio(view, items, { read = {}, post = /** @type {any} */ (null) } = {}) {
   const posts = [];
   const closed = { ...items[0], open: false, ask: { ...items[0].ask, recorded: { text: "Ship it", by: { kind: "you" } } } };
-  const ctx = { api: async (/** @type {string} */ u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), { ok: true, outcome: "recorded", item: closed })
-    : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true }),
+  const ctx = { api: async (/** @type {string} */ u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), post ? await post(o.body) : { ok: true, outcome: "recorded", item: closed })
+    : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true, wordsWithPicks: true, ...read }),
     href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } };
   let ac = null;
   const open = async (/** @type {any} */ route, e = el()) => { ac?.abort(); ac = new AbortController(); await needs.main(e, { layer: "current", stream: "all", ...route }, ctx, ac.signal); return e; };
@@ -210,4 +211,30 @@ test("while a press is held, More ways to answer is locked: what the hold line s
   assert.match(e.innerHTML, /data-more-in="qitem-fold-locked"[^>]*inert/, "locked while held");
   await click(e, { undo: id }); await settle();
   assert.doesNotMatch(e.innerHTML, /data-more-in="qitem-fold-locked"[^>]*inert/, "and open again after Undo");
+});
+
+test("when the hold ends and the answer is on its way, the hold line says Sending… with no Undo, and the card's answers stay locked until it settles", async (t) => {
+  fake(t);
+  let land = (/** @type {any} */ _v) => {};
+  const id = "qitem-sending", s = studio("v-sending", [decision(id)], { post: () => new Promise((r) => { land = r; }) });
+  const e = await s.open({ open: id });
+  await click(e, { press: id, q: "q1", o: "yes" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1, "it went");
+  assert.doesNotMatch(e.innerHTML, /data-undo=/, "no Undo once it's sending: there's nothing left to take back here");
+  assert.match(e.innerHTML, new RegExp(`data-sending="${id}"><span role="status">${ANSWER_WORDS.sending}</span>`));
+  assert.match(e.innerHTML, /data-press="qitem-sending"[^>]*disabled/, "the answers are locked");
+  assert.match(e.innerHTML, /data-more-in="qitem-sending"[^>]*inert/, "and so is the fold");
+  land({ ok: true, outcome: "recorded", item: { ...decision(id), open: false, ask: { ...decision(id).ask, recorded: { text: "Ship it", by: { kind: "you" } } } } }); await settle();
+  assert.doesNotMatch(e.innerHTML, /data-sending=/, "gone once the answer settles");
+});
+
+test("a page whose server doesn't say it sends words with picks (an older one, after a rollback): a press with words sends nothing, and says why", async (t) => {
+  fake(t);
+  const id = "qitem-old-server", s = studio("v-old-server", [decision(id)], { read: { wordsWithPicks: undefined } });
+  const e = await shutWithWords(s, id);
+  await click(e, { press: id, q: "q1", o: "yes" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 0, "never the pick alone, with the words left behind");
+  assert.ok(e.innerHTML.includes(ANSWER_WORDS.reloadForWords), "the card says to reload");
 });

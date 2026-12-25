@@ -79,6 +79,50 @@ test("server: a retry of words beside a pick that already landed is this person'
   assert.ok(again.body.sentTo, `the first send's receipt comes back, as for any landed answer: ${JSON.stringify(Object.keys(again.body))}`);
 });
 
+test("server: the items read says this Studio sends words with picks (a page served before it never assumes so)", async () => {
+  _resetAgents();
+  const f = fakeCore(row([Q1, Q2])), cfg = cfgOf();
+  assert.equal((await call(f.d, cfg, { p: "items" })).body.wordsWithPicks, true);
+});
+
+test("server: a retry, at the revision it was first sent with, of a partial answer that landed is confirmed without another write", async () => {
+  _resetAgents();
+  const f = fakeCore(row([Q1, Q2])), cfg = cfgOf();
+  const it = (await call(f.d, cfg, { p: "items" })).body.items.find((i) => i.id === ASK);
+  const body = { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, operationId: "op-words-0003", choices: { q1: "change" }, text: "Only weekdays.", textFor: "q1" };
+  assert.equal((await call(f.d, cfg, { method: "POST", p: "answer", body })).body.outcome, "partial");
+  const sent = f.posts.length;
+  const again = await call(f.d, cfg, { method: "POST", p: "answer", body });   // the first reply was lost: the same body, the same revision
+  assert.equal(again.body.ok, true, JSON.stringify(again.body));
+  assert.equal(again.body.outcome, "already", "this person's own answer, landed (as at the current revision); the rest still waits");
+  assert.equal(again.body.item?.open, true);
+  assert.equal(f.posts.length, sent, "nothing is written again");
+});
+
+test("server: a later part of an answer isn't sent when its question got an answer in between (another tab): the rest stops, and says so", async () => {
+  _resetAgents();
+  const f = fakeCore(row([Q1, Q2])), cfg = cfgOf();
+  const post = f.d.post;
+  f.d.post = async (p, b) => { const r = await post(p, b);
+    // Between this request's pick for q2 and its words for q1, someone else answers q1.
+    if (b.questionId === "q2") { const x = f.laptop.get(ASK); f.laptop.set(ASK, { ...x, humanAnswers: { ...x.humanAnswers, q1: "post" }, decisionRevision: "dr1-other", state: "done" }); }
+    return r; };
+  const r = await answerWith(f, cfg, { choices: { q1: "change", q2: "post" }, text: "Only weekdays.", textFor: "q1" });
+  assert.equal(r.body.ok, false, JSON.stringify(r.body));
+  assert.equal(r.body.partlySent, true);
+  assert.deepEqual(answers(f), [["q2", "post"]], "the words never went over the answer someone else gave");
+  assert.equal(f.laptop.get(ASK).humanAnswers.q1, "post");
+});
+
+test("server: an answer set that's complete but not yet returned to its asker: the person's same answer sends it again, so Core can finish", async () => {
+  _resetAgents();
+  // Both questions hold this person's answers, and the ask is still open: Core's return to the asker didn't finish.
+  const f = fakeCore(row([Q1, Q2], { q1: { text: "Change: Only weekdays.", placement: "explicit" }, q2: "post" })), cfg = cfgOf();
+  const r = await answerWith(f, cfg, { choices: { q1: "change", q2: "post" }, text: "Only weekdays.", textFor: "q1" });
+  assert.equal(r.body.ok, true, JSON.stringify(r.body));
+  assert.deepEqual(answers(f), [["q1", "Change: Only weekdays."]], "the same answer, once, so Core returns the set");
+});
+
 test("server: picks plus words on two questions: the other pick goes, then the words answer their question after its pick, and the ask closes with both", async () => {
   _resetAgents();
   const f = fakeCore(row([Q1, Q2])), cfg = cfgOf();
@@ -150,7 +194,7 @@ const card = (id, qs) => ({ id, title: "Two replies", revision: "dr-1", layer: "
 function page(view, items, typed = "", reply = null) {
   const posts = [], box = { value: typed };
   const ctx = { api: async (/** @type {string} */ _u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), reply ? await reply(o.body) : { ok: true, outcome: "recorded", item: { ...items[0], open: false } })
-    : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true }),
+    : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true, wordsWithPicks: true }),
     href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } };
   const e = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
     querySelector: (/** @type {string} */ s) => (s.startsWith("textarea[data-own=") ? box : null) });

@@ -1,7 +1,7 @@
 // A release in progress: its page says how far it has got ("1 of 4 done" with a bar) by the mission
 // page's own rule, and its map fits the width the page gives it, so a fourth box is never cut off at 1440px. Invented records.
 import test from 'node:test';import assert from 'node:assert/strict';
-import {releasePage,progressHtml,missionMap,missionProgress,mapBoxWidth,MAP_MIN_BOX,PROGRESS_WORDS} from './browser/work-plan-static.mjs';
+import {releasePage,progressHtml,missionMap,missionProgress,mapBoxWidth,MAP_MIN_BOX,PROGRESS_WORDS,fitOnResize} from './browser/work-plan-static.mjs';
 const ctx={href:(t)=>JSON.stringify(t),lead:'lead@nwx'};
 const slice=(key,stage,extra={})=>({key,title:key,column:0,stage:{key:stage},deps:[],...extra});
 const rel=(slices,mission={})=>({mission:{id:'beta',title:'Public beta',shape:{shape:'release',statusWords:'In progress'},lifecycle:{none:true},...mission},slices});
@@ -40,3 +40,30 @@ test('the map fits the width it gets: 232px boxes when they fit, narrower down t
   assert.equal(mapBoxWidth(4,0),232,'not laid out yet: the drawn width stays');
   const html=missionMap(rel([slice('a','done'),slice('b','build'),slice('c','review'),slice('d','build')]),ctx);
   for(const i of [0,1,2,3])assert.ok(html.includes(`data-col="${i}"`),`box ${i} carries its place in the row`);});
+
+test('a past moment (a replay) counts the slices where they were then, never today\'s execution view',()=>{
+  const today={execution:{complete:4,total:4,working:0,waiting:0,proofUnknown:0,open:false,now:[],waves:[]}};
+  const p=missionProgress({...rel([slice('a','done'),slice('b','build'),slice('c','build'),slice('d','build')],today),past:true});
+  assert.deepEqual({done:p.done,total:p.total,known:p.known},{done:1,total:4,known:true});
+  assert.equal(missionProgress(rel([slice('a','done')],today)).done,4,'the present keeps Core\'s execution view');});
+
+test('a slice whose plan can\'t be read makes the count Not known; a slice with no plan yet still counts',()=>{
+  const unread=missionProgress(rel([slice('a','done'),{key:'b',title:'b',column:0,deps:[],specWhy:'EACCES'}]));
+  assert.equal(unread.known,false);assert.equal(unread.done,null);
+  const none=missionProgress(rel([slice('a','done'),{key:'b',title:'b',column:0,deps:[],specWhy:'missing'}]));
+  assert.deepEqual({done:none.done,total:none.total,known:none.known},{done:1,total:2,known:true});});
+
+test('the release progress box has its own class, so the work list\'s progress cells (.wk-prog) never style it',()=>{
+  for(const html of [progressHtml(rel([slice('a','done'),slice('b','build')])),progressHtml(rel([slice('a','done'),{key:'b',title:'b',column:0,runUnknown:true,deps:[]}]))]){
+    assert.match(html,/class="wk-relprog"/);assert.doesNotMatch(html,/class="wk-prog/);}});
+
+test('a page repainted many times (Live, a replay) listens for resize once, and a resize fits the map as last painted',()=>{
+  const was=globalThis.addEventListener,added=[];
+  globalThis.addEventListener=(type,fn,opts)=>added.push({type,fn,opts});
+  try{
+    const page=new AbortController(),fitted=[];
+    for(const n of [1,2,3])fitOnResize(page.signal,()=>fitted.push(n));
+    assert.equal(added.length,1,'one listener for the page');assert.equal(added[0].type,'resize');assert.equal(added[0].opts.signal,page.signal,'it goes when the page does');
+    added[0].fn();assert.deepEqual(fitted,[3],'the newest paint is fitted, once');
+    fitOnResize(new AbortController().signal,()=>{});assert.equal(added.length,2,'another page has its own');
+  }finally{if(was===undefined)delete globalThis.addEventListener;else globalThis.addEventListener=was;}});
