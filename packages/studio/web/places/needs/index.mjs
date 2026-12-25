@@ -1287,7 +1287,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     // The badge is what waits on the viewed person (the list below is the team's): the read's own count of theirs, else the layer count.
     // A failed read is the unread "?": a null here would read as a confirmed nothing in the title and the icon.
-    const badge = (data) => ctx.badge(data.ok === false ? "?" : data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
+    const badge = (data) => ctx.badge(data.ok === false || data.failed === true ? "?" : data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
     /** Draw again in place, from the current read and view state. */
     const redraw = async () => { await prepare(); if (!signal.aborted) draw(); };
     // New items never move the page: on Current, a newer read's cards this entry hasn't shown wait behind "N new · Show".
@@ -1346,7 +1346,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     if (d.ok === false || !d.known) {
       draw();
-      badge(d);   // the shell's badge pass skips the current page, so this page's own "?" is the only writer while the retry runs
+      if (d.ok === false || d.failed === true) badge(d);   // only a failed read: a plain unknown (an older host) writes nothing, leaving the last badge as it was
       // A first read that failed (the host dropped as the page opened) used to leave the error up for good: the
       // poll below starts only after a good read. Keep asking at the poll's pace while the page is visible; once a read answers, the route is
       // entered again through the router and draws (no reload, no leaving and coming back).
