@@ -118,6 +118,22 @@ composition:
     expect(slices(planMissionMembershipRemove(dir, ref)!.updated).map((s) => [s.ref, s.active])).toEqual([[other, true]]);
   });
 
+  it("keeps the entries as written when an alias has nothing to do with them", () => {
+    const manifest = `label: &label release\ncopy: *label\n${authored}`;
+    fs.writeFileSync(path.join(dir, "mission.yaml"), manifest);
+    expect(planMissionMembershipSetActive(dir, "slices/01-first/slice.yaml", false)!.updated)
+      .toBe(manifest.replace("active: true", "active: false"));
+  });
+
+  it("keeps a value outside the list that is an alias to one inside", () => {
+    fs.writeFileSync(path.join(dir, "mission.yaml"),
+      "kind: mission\ncomposition:\n  slices:\n    - ref: slices/01-first/slice.yaml # owner: Bob\n      order: 10\n      active: &on true\nready: *on\n");
+    const off = planMissionMembershipSetActive(dir, "slices/01-first/slice.yaml", false)!.updated;
+    expect(off).toContain("# owner: Bob");
+    expect((parse(off) as { ready: boolean }).ready).toBe(true);
+    expect((parse(planMissionMembershipRemove(dir, "slices/01-first/slice.yaml")!.updated) as { ready: boolean }).ready).toBe(true);
+  });
+
   it("removes a member and keeps the others as written", () => {
     expect(planMissionMembershipRemove(dir, "slices/02-second/slice.yaml")!.updated)
       .toBe(authored.slice(0, authored.indexOf("    # Phase 2")));

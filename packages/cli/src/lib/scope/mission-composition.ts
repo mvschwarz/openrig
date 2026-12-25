@@ -209,11 +209,12 @@ function loadMissionComposition(missionPath: string): LoadedComposition | null {
 function renderEdit(loaded: LoadedComposition, members: MissionSliceMembership[]): MissionCompositionEdit {
   const { document } = loaded;
   const slices = document.getIn(["composition", "slices"]);
-  // An alias ties entries together: changing or removing one node would change
-  // or break another. Such a list is written new from its resolved values.
-  let hasAlias = false;
-  visit(document, { Alias: () => { hasAlias = true; return visit.BREAK; } });
-  if (isSeq(slices) && !hasAlias) {
+  if (isSeq(slices)) {
+    // An alias to an anchor in this list would follow a change of that entry, or
+    // break when it is removed. Write such aliases out as the value they stand for.
+    const anchors = new Set<string>();
+    visit(slices, { Value: (_, node) => { if (node.anchor) anchors.add(node.anchor); } });
+    visit(document, { Alias: (_, alias) => anchors.has(alias.source) ? document.createNode(alias.toJS(document)) : undefined });
     // Authored comments and extra keys live on the existing nodes, so reuse them.
     const authored = new Map(loaded.members.map((member, index) => [member.ref, { node: slices.items[index], active: member.active }]));
     if (slices.items.length === 0) slices.flow = false;
