@@ -172,10 +172,13 @@ describe("web UI default off (ui.enabled)", () => {
     const drive = (seat: string, generation?: string) => app.request("http://127.0.0.1/api/studio/apps/quickstart/drive", { method: "POST",
       headers: { "X-OpenRig-Session": seat, "content-type": "application/json", ...(generation ? { "X-OpenRig-Occupant-Generation": generation } : {}) },
       body: "{}" });
-    const retired = await drive("dev-impl@team", "g-old");
-    expect([retired.status, (await retired.json()).error]).toEqual([409, "occupant_retired_by_switch"]);
-    const staged = await drive("dev-qa@team", "g-staged");
-    expect([staged.status, (await staged.json()).error]).toEqual([409, "switch_not_committed"]);
+    // rig studio prints `why`: the refusal's own instruction reaches the agent, not only its code.
+    const retired = await drive("dev-impl@team", "g-old"), r = await retired.json();
+    expect([retired.status, r.error]).toEqual([409, "occupant_retired_by_switch"]);
+    expect(r.why).toMatch(/so this process no longer acts as the seat\. Nothing was changed\.$/);
+    const staged = await drive("dev-qa@team", "g-staged"), s = await staged.json();
+    expect([staged.status, s.error]).toEqual([409, "switch_not_committed"]);
+    expect(s.why).toMatch(/confirm it with: rig seat set-runtime dev-qa@team --confirm sw-open/);
     expect(reached).toBe(0);
     // The seat's current occupant, the predecessor still holding a seat mid-switch, and a request without a generation go on as before.
     expect((await drive("dev-impl@team", "g-new")).status).toBe(200);

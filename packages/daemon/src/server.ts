@@ -978,7 +978,7 @@ export function createApp(deps: AppDeps): Hono {
       if (!seat) return c.json({ ok: false, error: "actor_required", why: "Run this from an agent's seat, so Studio knows which agent it is." }, 400);
       // A runtime switch's retired predecessor, or its staged successor before commit, doesn't act as the seat here either (as queue writes).
       const custody = runtimeSwitchCustodyRefusal(deps.rigRepo.db, canonicalSenderSession(seat), c.req.header(OCCUPANT_GENERATION_HEADER));
-      if (custody) return c.json(custody.body, custody.status);
+      if (custody) return c.json({ ...custody.body, why: custody.body.message }, custody.status);   // rig studio prints `why`
       const entry = deps.studioEntry;
       const studio = entry?.state === "ready" ? (entry.upstream ?? entry.url) : undefined;
       if (!studio || !deps.studioDaemonKey) return c.json({ ok: false, why: "This machine's Studio isn't running." }, 503);
