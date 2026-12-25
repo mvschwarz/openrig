@@ -139,6 +139,7 @@ export class RigExpansionService {
           id: pod.id,
           label: pod.label,
           ...(pod.summary ? { summary: pod.summary } : {}),
+          ...(pod.coldStart !== undefined ? { cold_start: pod.coldStart } : {}),
           members: pod.members.map((member) => {
             // Carry every canonical field, including invalid values, to the one
             // RigSpec validator. Only the existing API aliases need translation;

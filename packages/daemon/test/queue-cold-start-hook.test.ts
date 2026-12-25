@@ -9,6 +9,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 
 const SEED = `INSERT INTO rigs(id,name) VALUES ('r0','home');
   INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('n0','r0','dev.peer','pi');
@@ -44,6 +45,32 @@ describe("queue → cold-start notifier wiring (#2829 slice 1)", () => {
     f.db.prepare("UPDATE sessions SET status='exited' WHERE session_name='dev-peer@home'").run();
     await f.repo.maybeNudge("q-1", "dev-peer@home");
     expect(f.notified).toEqual(["dev-peer@home"]);
+    f.db.close();
+  });
+
+  // A seat whose tmux session ended (a crash) while its row still reads running: the identity poll's session_missing
+  // verdict for its current session and pane is positive no-receiver evidence, so queued work cold-starts it. A verdict
+  // that doesn't prove the session gone (an agent that exited into its shell reads as a mismatch), or one for another pane,
+  // changes nothing.
+  const verdict = (db: Database.Database, v: { verdict: string; reason: string; pane?: string }) => new SeatIdentityStore(db).upsert({
+    nodeId: "n0", verdict: v.verdict as never, evidenceSource: "tmux_session" as never, reason: v.reason as never,
+    evidence: { registeredPane: v.pane ?? "%0" } as never, sessionName: "dev-peer@home", observedAt: new Date(Date.now() + 1000).toISOString(),
+  });
+  it("a running seat whose tmux session is confirmed gone requests the cold start", async () => {
+    const f = repo(() => {});
+    verdict(f.db, { verdict: "pane_missing", reason: "session_missing" });
+    await f.repo.maybeNudge("q-crash", "dev-peer@home");
+    expect(f.notified).toEqual(["dev-peer@home"]);
+    f.db.close();
+  });
+  it.each([
+    ["an agent that exited into its shell (mismatch)", { verdict: "mismatch", reason: "process_identity_mismatch" }],
+    ["a verdict for another pane", { verdict: "pane_missing", reason: "session_missing", pane: "%9" }],
+  ] as const)("%s isn't proof the session is gone: no cold start", async (_name, v) => {
+    const f = repo(() => {});
+    verdict(f.db, v);
+    await f.repo.maybeNudge("q-other", "dev-peer@home");
+    expect(f.notified).toEqual([]);
     f.db.close();
   });
 
