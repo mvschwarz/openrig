@@ -11,9 +11,9 @@ const servers: http.Server[] = [];
 afterEach(async () => { await Promise.all(servers.splice(0).map((s) => new Promise((r) => { s.closeAllConnections?.(); s.close(() => r(null)); }))); });
 
 /** A stand-in for whatever answers at the home's address: refuses every upgrade with `status`, and answers plain GETs as `get` says. */
-function front(status: number, get: { status: number; headers?: Record<string, string> }) {
+function front(status: number, get: { status: number; headers?: Record<string, string>; body?: string; hang?: boolean }) {
   const gets: string[] = [];
-  const server = http.createServer((req, res) => { gets.push(req.url ?? ""); res.writeHead(get.status, get.headers ?? {}); res.end(); });
+  const server = http.createServer((req, res) => { gets.push(req.url ?? ""); if (get.hang) return; res.writeHead(get.status, get.headers ?? {}); res.end(get.body ?? ""); });
   server.on("upgrade", (_req, socket) => {
     socket.on("error", () => {});
     const extra = Object.entries(get.headers ?? {}).map(([k, v]) => `${k}: ${v}\r\n`).join("");
@@ -26,8 +26,10 @@ function front(status: number, get: { status: number; headers?: Record<string, s
 const dial = (homeUrl: string) => runAttemptDial({ homeUrl, attempt: ATTEMPT, localUrl: "http://127.0.0.1:1", deadlineMs: 3_000 });
 
 describe("dial-home: a link whose connection never opened says what answered instead", () => {
-  it("a firewall's 403 in front of the home: refused, from Cloudflare, nothing reached the home, and a next step that can help", async () => {
-    const f = await front(403, { status: 403, headers: { server: "cloudflare", "cf-ray": "0000000000000000-AAA" } });
+  const CF = { server: "cloudflare", "cf-ray": "0000000000000000-AAA" };
+  const BLOCK_PAGE = "<!DOCTYPE html><title>Attention Required! | Cloudflare</title><h1>Sorry, you have been blocked</h1>";
+  it("a firewall's 403 in front of the home (Cloudflare's own block page): refused, from Cloudflare, nothing reached the home, and a next step", async () => {
+    const f = await front(403, { status: 403, headers: CF, body: BLOCK_PAGE });
     const r = await dial(f.url);
     expect(r.outcome).toBe("unreached");
     expect(r.why).toBe(`${f.url} refused the connection (HTTP 403 from Cloudflare). Nothing reached the home, so this link command is still unused. Try from another network, or ask whoever runs that machine, then run the same command again while it's under 10 minutes old.`);
@@ -60,12 +62,43 @@ describe("dial-home: a link whose connection never opened says what answered ins
     expect(elsewhere.gets).toHaveLength(1);
   });
 
-  it("an address nothing answers at couldn't be reached, with the system's reason", async () => {
+  it("an answer that only passed through Cloudflare is the home's own: its 500 or 404 is not-opened, never 'from Cloudflare'", async () => {
+    const f = await front(403, { status: 500, headers: CF, body: "upstream failed" });
+    const r = await dial(f.url);
+    expect(r.outcome).toBe("not-opened");
+    expect(r.why).toContain(`${f.url} answered HTTP 500 instead of the home's link`);
+    expect(r.why).not.toContain("Cloudflare");
+    const old = await front(404, { status: 404, headers: CF });
+    expect((await dial(old.url)).why).toContain("Check that OpenRig on the home is current");
+    // Cloudflare's own 52x and its challenge are its refusals.
+    for (const [status, headers] of [[522, CF], [403, { ...CF, "cf-mitigated": "challenge" }]] as const) {
+      const c = await front(403, { status, headers });
+      expect((await dial(c.url)).why).toContain(`refused the connection (HTTP ${status} from Cloudflare). Nothing reached the home`);
+    }
+  });
+
+  it("an address the check can't reach says it couldn't be reached, and that whether the command was used isn't known", async () => {
     const f = await front(403, { status: 403 });
     const url = f.url; await new Promise((r) => { const s = servers.pop()!; s.close(() => r(null)); });
     const r = await dial(url);
-    expect(r.outcome).toBe("unreached");
-    expect(r.why).toContain(`${url} couldn't be reached from this machine (ECONNREFUSED). Nothing reached the home, so this link command is still unused. Check the address, or try from another network`);
+    expect(r.outcome).toBe("not-opened");
+    expect(r.why).toContain(`${url} couldn't be reached from this machine (ECONNREFUSED), so the link's connection didn't open, and whether this link command was used isn't known. Check the address, or try from another network`);
+    expect(r.why).not.toContain("still unused");
+  });
+
+  it("a check cancelled by its caller learns nothing: it rejects, and the dial ends as closed", async () => {
+    const f = await front(403, { status: 403, hang: true });
+    const ac = new AbortController();
+    const check = attemptRefusal({ homeUrl: f.url, attempt: ATTEMPT, signal: ac.signal });
+    ac.abort();
+    await expect(check).rejects.toBeTruthy();
+  });
+
+  it("the check runs within the attempt's own time: a front that never answers the GET can't hold the dial past its deadline", async () => {
+    const f = await front(403, { status: 403, hang: true });
+    const started = Date.now();
+    await runAttemptDial({ homeUrl: f.url, attempt: ATTEMPT, localUrl: "http://127.0.0.1:1", deadlineMs: 1_500 });
+    expect(Date.now() - started).toBeLessThan(2_500);
   });
 
   it("the check carries only the door's pass it was given, and is never followed", async () => {
