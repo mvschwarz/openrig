@@ -1141,8 +1141,8 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
 1. `rig up <rig> --existing`. It restores the rig as a whole from its latest usable snapshot, resuming each seat's
    conversation where its restore policy allows: `resume_if_possible`, an agent seat's default. A seat set to
    `relaunch_fresh` or `checkpoint_only` starts fresh without trying.
-2. For any seat it can't bring back, `rig launch <rig> <seat>` (or `rig launch <rig> --seats a,b`). It resumes that
-   seat's recorded conversation under the same policy; after a hard kill, the same conversations came back. It needs a
+2. For any seat it can't bring back, `rig launch <rig> <seat>`, one seat per command. It resumes that seat's current
+   recorded conversation under the same policy; after a hard kill, the same conversations came back. It needs a
    usable snapshot too: if the rig has none, take one with `rig snapshot <rig>` first (launch's refusal says the same).
 3. Only for a seat with no conversation to resume: `rig seat launch <seat> --fresh --recap --reason "<why>"`, which starts a new
    conversation. It needs the seat's saved startup context and refuses without it; then the original session has to be

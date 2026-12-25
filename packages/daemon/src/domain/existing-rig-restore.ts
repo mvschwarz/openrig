@@ -23,7 +23,7 @@ import { SessionRegistry } from "./session-registry.js";
  *  context. rig launch needs a usable snapshot too, so with none it says to take one first. Words only; nothing parses them. */
 export function restoreRefusalNext(rig = "<rig>", opts: { noSnapshot?: boolean } = {}): string {
   return (opts.noSnapshot ? `rig launch needs a usable snapshot too: take one with rig snapshot ${rig}. Then bring` : "Bring")
-    + ` each seat back with: rig launch ${rig} <seat> (or --seats a,b), which resumes its recorded conversation where its restore policy allows. `
+    + ` each seat back with: rig launch ${rig} <seat>, one seat per command, which resumes its recorded conversation where its restore policy allows. `
     + "Start a seat fresh only when it has none to resume, and only if it has saved startup context (without it a fresh launch refuses): "
     + "rig seat launch <seat> --fresh --recap --reason \"<why>\"";
 }
