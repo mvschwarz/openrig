@@ -55,7 +55,11 @@ function fixture(generation: string | null = GENERATION) {
     postActivity(payload) {
       payloads.push(payload);
       if (!payload.eventFamily) pending.push(post(payload));
+      // The daemon keeps a written session file's identity and says so.
+      return payload.eventFamily === "session_identity" ? Promise.resolve({ ok: true, tokenPersisted: true }) : undefined;
     },
+    // Pi has written its session file.
+    sessionFileExists: () => true,
   };
   const core = new RunnerCore(io, { sessionName: SESSION, nodeId: NODE, generation: generation ?? undefined, launchId: "launch-not-generation" });
   return { core, payloads, post, store,

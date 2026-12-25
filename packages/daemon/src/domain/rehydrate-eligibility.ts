@@ -239,6 +239,9 @@ export function stoppedSnapshotReason(logicalId: string, rigName: string, restor
 export function assessCurrentStateRehydrateEligibility(
   db: Database.Database,
   rig: RigWithRelations,
+  /** #5224: whether a tokenless occupant's own launch named a session file Pi has written, which restore resumes
+   *  (pi-written-conversation.ts). It changes only the forecast of who waits, never the eligibility decision. */
+  writtenConversation?: (occupant: { id: string; resumeToken: string | null }, runtime: string | null) => boolean,
 ): CurrentStateRehydrateEligibility {
   const blockers: string[] = [];
 
@@ -306,9 +309,15 @@ export function assessCurrentStateRehydrateEligibility(
   const waitingWithContext = awaitsDecision && waiting.length > 0
     ? seats.filter((seat) => !seat.blocker && !seat.keptDown && seat.isAgentRuntime && awaitsDecision(seat.node))
     : [];
+  // #5224: the forecast only. A seat whose tokenless Pi occupant restore resumes from the session file Pi wrote for it
+  // starts, so it isn't named as waiting; it still counts above as restore's pre-launch rule reads its row.
+  const resumesWrittenFile = (node: RigWithRelations["nodes"][number]) => {
+    const occupant = awaitsDecision?.(node);
+    return !!occupant && !!writtenConversation?.(occupant, node.runtime ?? null);
+  };
   const awaitingDecision = [
-    ...waiting.map((seat) => `node ${seat.node.logicalId} has no persisted startup context or resume token: restore keeps its current session and leaves it unstarted, waiting for a decision; without startup context it can't be started fresh`),
-    ...waitingWithContext.map((seat) => `node ${seat.node.logicalId} has saved startup context but no resume token: restore leaves it unstarted, waiting for a decision`),
+    ...waiting.filter((seat) => !resumesWrittenFile(seat.node)).map((seat) => `node ${seat.node.logicalId} has no persisted startup context or resume token: restore keeps its current session and leaves it unstarted, waiting for a decision; without startup context it can't be started fresh`),
+    ...waitingWithContext.filter((seat) => !resumesWrittenFile(seat.node)).map((seat) => `node ${seat.node.logicalId} has saved startup context but no resume token: restore leaves it unstarted, waiting for a decision`),
   ];
   const ok = blockers.length === 0;
 
@@ -321,11 +330,11 @@ export function assessCurrentStateRehydrateEligibility(
   };
 }
 
-/** Whether a seat's current occupant, resolved exactly as the auto-rehydrate capture resolves it, is unambiguous, has
+/** A seat's current occupant, resolved exactly as the auto-rehydrate capture resolves it, when it is unambiguous, has
  *  no resume token, and restores under resume_if_possible: restore then stops the seat as awaiting-decision before any
- *  launch (the orchestrator's pre-launch stop, which restore-plan-preview forecasts). Read once per rig, and only for a
- *  rig with a seat that would otherwise block. */
-function tokenlessResumeOccupants(db: Database.Database, rig: RigWithRelations): (node: RigWithRelations["nodes"][number]) => boolean {
+ *  launch (the orchestrator's pre-launch stop, which restore-plan-preview forecasts). Null otherwise. Read once per rig,
+ *  and only for a rig with a seat that would otherwise block. */
+function tokenlessResumeOccupants(db: Database.Database, rig: RigWithRelations): (node: RigWithRelations["nodes"][number]) => { id: string; resumeToken: string | null } | null {
   const nodeIds = rig.nodes.map((node) => node.id);
   // Every row of the rig's seats, as capture records them: the occupant ladder skips superseded and exited rows
   // itself, and the restore policy reads the seat's whole recorded history.
@@ -337,9 +346,9 @@ function tokenlessResumeOccupants(db: Database.Database, rig: RigWithRelations):
   return (node) => {
     const state = occupants[node.id];
     const occupant = state?.kind === "resolved" ? rows.find((row) => row.id === state.sessionId) : undefined;
-    if (!occupant || occupant.resumeToken) return false;
+    if (!occupant || occupant.resumeToken) return null;
     const recordedSessions = rows.filter((row) => row.nodeId === node.id);
     return effectiveRestorePolicy({ declaredRestorePolicy: node.restorePolicy, savedRuntime: node.runtime, currentRuntime: node.runtime, recordedSessions }, occupant.restorePolicy)
-      === "resume_if_possible";
+      === "resume_if_possible" ? occupant : null;
   };
 }
