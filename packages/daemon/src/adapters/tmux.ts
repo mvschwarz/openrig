@@ -1770,9 +1770,12 @@ export class TmuxAdapter {
     }
   }
 
-  protected async guardedInput(target: string, write: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
+  protected async guardedInput(target: string, rawWrite: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
     const guard = this.deliveryGuard;
-    if (!guard) return write(target, () => {});
+    if (!guard) return rawWrite(target, () => {});
+    // Set once the write itself starts: an error thrown before then came from this guard's own checks, with nothing typed.
+    let writing = false;
+    const write = (pane: string, beforeWrite: () => void, nodeId?: string) => { writing = true; return rawWrite(pane, beforeWrite, nodeId); };
     try {
       const probePane = this.freshProbes.get(target);
       if (probePane && !guard.maybeTarget(target)) {
@@ -1823,8 +1826,12 @@ export class TmuxAdapter {
         return guard.input(identity, () => write(pane, () => guard.checkInput(identity), bound.nodeId));
       });
     } catch (error) {
+      // The server stopped answering during the checks before any write (the pane listing, say): nothing was typed, and the
+      // caller is told so, with the not-answering record, as for a refused buffer step.
+      const silent = !writing ? tmuxNotAnswering(error) : null;
       return { ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", message: String((error as Error).message),
-        ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}) };
+        ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}),
+        ...(silent ? { inputIssued: false, notAnswering: silent } : {}) };
     }
   }
 

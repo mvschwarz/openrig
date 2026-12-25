@@ -202,6 +202,27 @@ describe("C: the adapter's quick check", () => {
     expect(result.notAnswering).toMatchObject({ since: "2026-12-24T06:00:00.000Z" });
   });
 
+  // Under the typing guard, the pane check before any write (list-panes) is refused because the server reads not answering:
+  // nothing was typed, so the write says so (inputIssued false) and carries the not-answering record, as a refused buffer
+  // step does, instead of reading as an attempted write.
+  it("a text write whose pane check is refused before any write carries the not-answering record and says nothing was typed", async () => {
+    let check = async () => {};
+    const ran: string[] = [];
+    const t = adapterOn({ answers: () => false, call: async (argv) => { ran.push(argv[1]!); return argv[1] === "list-panes" ? "%1\t0\t/tmp\t80\t24\t1\n" : ""; } });
+    t.adapter.deliveryGuard = {
+      maybeTarget: () => true, ownsLifecycle: () => false, needsInputCheck: () => false, checkInput: () => {}, attachInputInspection: () => {},
+      target: () => ({ nodeId: "n1", session: "seat@rig", pane: "%1" }),
+      input: async (_id: string, fn: () => Promise<unknown>) => { await check(); return fn(); },
+    } as never;
+    // The server reads not answering, and a check just got no answer, as the guard's lease is taken.
+    check = async () => { t.hold(); expect(await t.adapter.answersWithin()).toBe("not_answering"); check = async () => {}; };
+    const result = await t.adapter.sendText("%1", "hello");
+    if (result.ok) throw new Error("the write should have failed");
+    expect(ran).not.toContain("paste-buffer");
+    expect(result.inputIssued).toBe(false);
+    expect(result.notAnswering).toMatchObject({ since: "2026-12-24T06:00:00.000Z" });
+  });
+
   it("a slow call whose server answers the quick check is left to finish", async () => {
     setTmuxExecTimeoutMs(1_500);
     const t = adapterOn({ answers: () => true, call: async (argv) => {

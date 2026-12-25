@@ -754,6 +754,15 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(after).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
   });
 
+  // A paste joined to a person's draft (drafts delivered), then a failed Enter: the box held text before the paste, so what's
+  // there isn't OpenRig's alone, and no leftover is recorded for the next send to take as its own.
+  it("a failed Enter after a paste joined to a person's draft records no leftover", async () => {
+    const s = seat({ draft: "my own note", failedEnters: 1 });
+    const first = await send(s, "check 20: reply pong20", undefined, () => true);
+    expect(first).toMatchObject({ ok: false });
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(0);
+  });
+
   // Unknown, so deliver and report: a box that can't be read from a server that answers settles nothing, so the next
   // message goes, and says it may have joined the earlier one, rather than being refused.
   it("a timed-out paste whose box can't be read once tmux answers: the next message is delivered and says it may have joined", async () => {
@@ -764,6 +773,19 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const after = await send(s, "check 9: reply pong9", undefined, () => true);
     expect(after).toMatchObject({ ok: true });
     expect(s.submitted).toEqual(["check 9: reply pong9"]);
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // The next message goes over an unreadable box with a warning that it may have joined the earlier one; if its own Enter
+  // then fails, the failure carries that warning too: someone deciding whether to submit or retry needs it.
+  it("a follow-up whose Enter fails after going over an unreadable leftover still says it may have joined it", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 21: reply pong21", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    s.state.failedEnters = 1;
+    const after = await send(s, "check 22: reply pong22", undefined, () => true);
+    expect(after).toMatchObject({ ok: false });
     expect(after.warning).toContain(UNSETTLED_WARNING);
   });
 

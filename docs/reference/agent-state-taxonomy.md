@@ -35,12 +35,15 @@ A recorded-running seat whose tmux server doesn't answer (a tmux call got no ans
 either) has the LIFECYCLE `not_answering`, unless it also needs attention, which keeps `attention_required`.
 `rig ps` doesn't count it as RUNNING and shows its rig's STATUS as `not answering`, and its LIFECYCLE too unless a
 seat needs attention. The node views show `no answer` in their narrow cells, `not answering` as the REASON,
-and a `Terminal` line, and `rig seat status` reads `Session: not answering` (`Session: needs attention` when the seat also
-needs attention). It isn't evidence that the seat stopped.
+and a `Terminal` line, and `rig seat status` reads `Session: not answering` (`Session: needs attention` when its
+LIFECYCLE is `attention_required`; a needs-input signal alone doesn't change it). It isn't evidence that the seat stopped.
 While it lasts, a send that hasn't typed anything yet ends and says so, and a send that meets it while typing says its
 paste or Enter is unconfirmed. For an ordinary message typed to a Claude Code or Codex seat whose input box read clear
 just before the paste, the next ordinary send to that seat reads that box before it types; a send with its own input
-rule (managed compaction, a deliberate interaction) doesn't. Otherwise (any other send, a send with its own input rule,
+rule (managed compaction, a deliberate interaction) doesn't. If that read fails while the server answers, the next
+message is typed anyway and says it may have joined the earlier one: check the box with `rig capture`. That record lives
+in the daemon's memory only, so after a daemon restart the next send doesn't know the earlier text is OpenRig's: check
+the box after a restart too. Otherwise (any other send, a send with its own input rule,
 or a box that wasn't clear, where the text may be a person's draft and, with `transport.draft_delivery` set to deliver,
 a later send can join it), check the input box (`rig capture`) before sending again. Queued work
 waits until the server answers. A slow server whose calls keep getting answers within about 10 s doesn't read as not

@@ -4106,7 +4106,13 @@ export class SessionTransport {
     let pastedOverInputBox: InputBoxAnnotation["status"] | undefined, heldInputBox: InputBoxAnnotation["status"] | undefined;
     let heldInputBoxReading: SendResult["heldInputBoxReading"];
     let overrideBeforePaste: (() => Promise<void>) | undefined;
+    // Set when this send goes over an unreadable earlier leftover of OpenRig's (below), with the warning it carries.
+    let joinedUnreadLeftover: string | undefined;
     const observe = (result: SendResult): SendResult => {
+      // This send went over an earlier leftover it couldn't read: a failure after its write began keeps that warning too.
+      if (!result.ok && joinedUnreadLeftover && (result.inputPhase === "attempted" || result.inputPhase === "written")) {
+        result = { ...result, warning: [result.warning, joinedUnreadLeftover].filter(Boolean).join(" ") };
+      }
       if (checkedIdentity) result = { ...result, checkedIdentity, identityContract: 1 };
       if (pastedOverInputBox) result = { ...result, pastedOverInputBox };
       if (heldInputBox && !result.ok) result = { ...result, heldInputBox, ...(heldInputBoxReading ? { heldInputBoxReading } : {}) };
@@ -4744,6 +4750,9 @@ export class SessionTransport {
     // was read (taken before the read): a person active at the terminal after that may have typed what's there, so it's the
     // ownership cutoff for a paste that wasn't confirmed, not the later paste time.
     let boxReadClear = false;
+    // The box was read before the paste and wasn't clear (a draft, or a reading that failed): text there afterwards isn't
+    // OpenRig's alone, so no leftover is recorded for it, whichever way the paste or Enter then fails.
+    let boxReadNotClear = false;
     let boxReadAt = this.now().getTime();
     if (boxRuntime && draftChoice) {
       boxReadAt = this.now().getTime();
@@ -4754,6 +4763,7 @@ export class SessionTransport {
         box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       }
       boxReadClear = box.status === "empty" || (box.status === "likely-suggestion" && box.confidence === "high");
+      boxReadNotClear = !boxReadClear;
       if (box.status === "typed" || box.status === "typed-with-suggestion") {
         if (draftChoice === "refuse") {
           heldInputBox = box.status;
@@ -4802,7 +4812,8 @@ export class SessionTransport {
         const silent = await notAnswering();
         if (silent) return observe({ ...silent, ...(waitMode ? waitEvidence : {}) });
         this.ownLeftovers.delete(sessionMeta.nodeId!);
-        sendAdvisory = [sendAdvisory, `OpenRig's earlier message to '${sessionName}' may still be in its input box, unsubmitted (OpenRig couldn't confirm it was submitted, and the box couldn't be read): this message may have joined it.`].filter(Boolean).join(" ");
+        joinedUnreadLeftover = `OpenRig's earlier message to '${sessionName}' may still be in its input box, unsubmitted (OpenRig couldn't confirm it was submitted, and the box couldn't be read): this message may have joined it.`;
+        sendAdvisory = [sendAdvisory, joinedUnreadLeftover].filter(Boolean).join(" ");
       } else this.ownLeftovers.delete(sessionMeta.nodeId!);
       if (callerSignal(opts)?.aborted) return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
     }
@@ -5054,7 +5065,7 @@ export class SessionTransport {
         const policyRefusal = enterWithheld(submitResult.code);
         // A refusal by the draft-aware guard keeps the guard's own record of its paste (#2429); an Enter the sender's own
         // check stopped is the sender's to deal with.
-        if (!policyRefusal && !enterStoppedByCheck) noteUnsubmitted();
+        if (!policyRefusal && !enterStoppedByCheck && !boxReadNotClear) noteUnsubmitted();
         return observe({
           ok: false,
           sessionName,
@@ -5073,7 +5084,7 @@ export class SessionTransport {
       // An adapter without the delivery guard throws the refusal instead of returning it; no key was sent.
       if (!enterIssued && error instanceof DeliveryGuardError && error.code === "recipient_binding_changed") return observe(changedRecipient(true));
       // A refusal thrown by a check (the guard's or the sender's) isn't an Enter that failed: nothing is recorded.
-      if (!enterStoppedByCheck && !(error instanceof DeliveryGuardError)) noteUnsubmitted();
+      if (!enterStoppedByCheck && !(error instanceof DeliveryGuardError) && !boxReadNotClear) noteUnsubmitted();
       if (error && typeof error === "object") Object.assign(error, { inputWritten: true, enterAttempted: enterIssued });
       throw error;
     }
