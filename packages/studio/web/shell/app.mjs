@@ -233,10 +233,18 @@ function drawHeader() {
     (dest ?? sh.shadowRoot?.querySelector('[part="switcher-button"]'))?.focus({ preventScroll: true });
   }
 }
+let stripShell = null, stripMarkup = null;
 function drawStrip() {
   const cur = parse().place.id, sh = shell();
+  const html = toolsHtml(shownPlaces(), cur, S.badges, icon);
+  if (stripShell === sh && stripMarkup === html) return;
+  // A count can change while a keyboard reader is on an icon: keep focus on the same place, as drawHeader does.
+  const active = document.activeElement;
+  const focused = active?.parentNode === sh && active.getAttribute("slot") === "tools" ? active.dataset.place : null;
   for (const el of [...sh.querySelectorAll(':scope > [slot="tools"]')]) el.remove();
-  sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", toolsHtml(shownPlaces(), cur, S.badges, icon));
+  sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", html);
+  stripShell = sh; stripMarkup = html;
+  if (focused) sh.querySelector(`:scope > [slot=tools][data-place="${focused}"]`)?.focus({ preventScroll: true });
 }
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
 // It reads a file (Files) or any kind a place declares in peekKinds (knowledge, decisions, results). Its head is

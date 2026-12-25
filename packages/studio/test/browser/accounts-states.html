@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><title>Accounts: every state (QA)</title>
 <link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
 <meta name="viewport" content="width=device-width, initial-scale=1"><style>body { display: grid; grid-template-columns: minmax(0,240px) 1fr; gap: 16px; } @media (max-width: 600px) { body { grid-template-columns: 1fr; } } #side, #main { min-width: 0; }</style></head>
-<body><div id="side"></div><div id="main"></div>
+<body class="or-app"><div id="side"></div><div id="main"></div>
 <!-- The Accounts place (web/places/accounts) under test/browse./accounts-states.mjs's window.harness (a browser or Playwright calls
      window.harness.run()). Nothing here talks to a machine: the ctx is fake and its reads and writes are the test's. -->
 <script type="module" src="./accounts-states.mjs"></script>

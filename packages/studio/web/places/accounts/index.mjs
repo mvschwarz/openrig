@@ -14,6 +14,7 @@
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
+import { installConfirm } from "../../kit/confirm.mjs";
 import { logoParts } from "../../kit/logos.mjs";
 import { esc } from "../../shell/html.mjs";
 import { sinceWords } from "../../shell/times.mjs";
@@ -506,6 +507,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       asking: /** @type {string | null} */ (null) };   // the red action whose in-place confirm is open ("codex:remove:<accountId>", "op:disconnect", "ts:leave")
     const head = () => html`<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${W.title}</h1><p class="v2-sub">${typeof ctx?.workspace === "string" && ctx.workspace.trim() ? W.ledeAt(hereName(ctx)) : W.lede}</p></div></header>`;
     draw(el, html`<div class="v2-page acct">${head()}${trusted(waiting("Reading your accounts…"))}</div>`);
+    // Every confirm here: focus goes to its Keep or Cancel, and back to the button that opened it.
+    signal.addEventListener("abort", installConfirm(el, "[data-act$='-keep'], [data-act$='-cancel']"), { once: true });
 
     const load = async () => {
       const seq = ++st.seq, fresh = { signal, fresh: true };
@@ -692,7 +695,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const anywayOffer = (p) => {
       const o = st.anyway[p]; if (!o) return nothing;
       if (!st.anywayAsk[p]) return html`<div class="or-acts">${linkBtn(W.removeAnyway, () => { st.anywayAsk[p] = true; paint(); }, "remove-anyway", true)}</div>`;
-      return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${W.removeAnywayAsk[p](o.who)}</p><div class="or-actions">${linkBtn(W.cancel, () => { delete st.anywayAsk[p]; paint(); }, "remove-anyway-cancel")}${btn(W.removeAnyway, () => {
+      return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${W.removeAnywayAsk[p](o.who)}</p><div class="or-actions">${btn(W.cancel, () => { delete st.anywayAsk[p]; paint(); }, { attr: "remove-anyway-cancel" })}${btn(W.removeAnyway, () => {
         delete st.anywayAsk[p];
         act(p, "/api/signin/signout", { provider: p, accountId: o.accountId, anyway: true }, { ok: (r) => doneNote(p, r?.signedOut, o.who, o.accountId) });
       }, { danger: true, busy: st.busy.has(p), attr: "remove-anyway-confirm" })}</div></div>`;
@@ -714,7 +717,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${ask}</p><div class="or-actions">${btn(W.signOut, () => {
         delete st.signingOut[p];
         act(p, "/api/signin/signout", { provider: p, accountId: x.accountId }, { ok: (r) => doneNote(p, r?.signedOut, who, x.accountId) });
-      }, { busy: st.busy.has(p), attr: "signout-confirm" })}${linkBtn(W.cancel, () => { delete st.signingOut[p]; paint(); }, "signout-cancel")}</div></div>`;
+      }, { busy: st.busy.has(p), attr: "signout-confirm" })}${btn(W.cancel, () => { delete st.signingOut[p]; paint(); }, { attr: "signout-cancel" })}</div></div>`;
     };
     // Signed out, with saved copies still here: said plainly, each with Sign out only (a login ended elsewhere is never put back by Use).
     // After THIS page's own Sign out, the others are ordinary saved accounts (Use and Sign out), and the "ended elsewhere"
@@ -832,7 +835,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const who = (typeof g?.account === "string" && g.account) || P.name;
       const signOutBtn = can ? btn(W.signOut, () => { st.asking = "github:signout"; paint(); }, { busy, attr: "github-signout" }) : nothing;
       const signOutAsk = st.asking !== "github:signout" ? nothing : html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${P.signOutAsk(who)}</p><div class="or-actions">${
-        btn(W.signOut, () => { st.asking = null; signOut(who); }, { busy, attr: "github-signout-confirm" })}${linkBtn(W.cancel, () => { st.asking = null; paint(); }, "github-signout-cancel")}</div></div>`;
+        btn(W.signOut, () => { st.asking = null; signOut(who); }, { busy, attr: "github-signout-confirm" })}${btn(W.cancel, () => { st.asking = null; paint(); }, { attr: "github-signout-cancel" })}</div></div>`;
       const couldnt = () => card("github", P.name, status("wait", "Couldn't check"), html`<p>${W.couldnt}</p>${say(st.notes.github)}`, { acts: btn(W.tryAgain, load) });
       // An older Sign in app without these routes answers 404: the same as not set up here.
       if (g?.ok === false && g.status === 404) return card("github", P.name, status("off", "Not set up"), html`<p>${P.notHere}</p>`);

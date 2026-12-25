@@ -254,7 +254,7 @@ for (const [name, reads, card, trigger, words, keep, verb, path, body] of [
 test("Remove from this machine anyway keeps its one confirm (Cancel, then the red action): no extra step", () => {
   const src = readFileSync(new URL("../web/places/accounts/index.mjs", import.meta.url), "utf8");
   assert.match(src, /linkBtn\(W\.removeAnyway, \(\) => \{ st\.anywayAsk\[p\] = true; paint\(\); \}, "remove-anyway", true\)/);
-  assert.match(src, /linkBtn\(W\.cancel, \(\) => \{ delete st\.anywayAsk\[p\]; paint\(\); \}, "remove-anyway-cancel"\)\}\$\{btn\(W\.removeAnyway, \(\) => \{\n\s+delete st\.anywayAsk\[p\];\n\s+act\(p, "\/api\/signin\/signout", \{ provider: p, accountId: o\.accountId, anyway: true \}/);
+  assert.match(src, /btn\(W\.cancel, \(\) => \{ delete st\.anywayAsk\[p\]; paint\(\); \}, \{ attr: "remove-anyway-cancel" \}\)\}\$\{btn\(W\.removeAnyway, \(\) => \{\n\s+delete st\.anywayAsk\[p\];\n\s+act\(p, "\/api\/signin\/signout", \{ provider: p, accountId: o\.accountId, anyway: true \}/);
   assert.doesNotMatch(src, /askBtn\([^)]*remove-anyway/);
 });
 

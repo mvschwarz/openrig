@@ -235,6 +235,12 @@ window.harness.run = async () => {
     ctrl.abort(); ctrl = new AbortController();
     await place.main(main(), { agent: "asker@team", tab: "about" }, ctx, ctrl.signal); await wait(30);
     check("restart: the line stays when the page is drawn again at the same address", said() === want, said());
+    // Remove's confirm replaces the button: focus goes to Keep it, then back to Remove as it's drawn again.
+    { const was = $("#main [data-remove]"); was.focus(); was.click(); await wait(20);
+      const keep = $("#main [data-confirm=\"remove\"] button:not([data-confirm-go])");
+      check("Remove: focus goes to Keep it", !!keep && document.activeElement === keep, document.activeElement?.outerHTML.slice(0, 80));
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await wait(20);
+      const now = $("#main [data-remove]"); check("Esc: focus is on Remove, drawn again", !!now && now !== was && document.activeElement === now, document.activeElement?.outerHTML.slice(0, 80)); }
     // Leaving the page (another address) forgets it; coming back shows no old line.
     history.pushState(null, "", "/elsewhere"); ctrl.abort(); ctrl = new AbortController();
     history.pushState(null, "", here);

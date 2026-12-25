@@ -9,6 +9,7 @@
 import { html, render, nothing, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 import { icon } from "../../kit/icons.mjs";
+import { installConfirm } from "../../kit/confirm.mjs";
 import { kindOf } from "../../kit/agent-view.mjs";   // About's Kind: the kit's one word per app, as on the network
 import { rowOf, sayOf } from "./everything.mjs";
 import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine } from "./locations.mjs";
@@ -548,6 +549,7 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
   const rig = rigOf(a) || "its rig";
   // This Studio's own lead isn't removed from here (the host refuses it too); Restart stays.
   const isLead = !!ctx.lead && a?.id === ctx.lead, leadName = ctx.lead ? String(ctx.lead).split("@")[0] : "";
+  signal.addEventListener("abort", installConfirm(el, "button:not([data-confirm-go])"), { once: true });   // the safe button: Cancel or Keep
   let ask = /** @type {null | "restart" | "fresh" | "remove" | "work"} */ (null), busy = false, said = "", lead = "";
   /** Core's forecast for a Restart, read before the confirm (its rig launch plan): only awaiting-decision or fresh-primed say it won't resume.
    *  The plan and Restart's own node launch read the same latest restore snapshot, so this forecasts what a plain Restart would do (a plain
@@ -587,7 +589,7 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
       !running && kept()?.offerFresh ? html`<button class="or-btn small" type="button" data-start-new @click=${() => act("fresh")}>${RWORDS.startNew}</button>` : nothing}${restartOnly ? nothing : folder}${
       isLead || restartOnly ? nothing : html`<button class="or-btn small danger v2a-remove" type="button" data-remove ?disabled=${running} @click=${() => { ask = "remove"; said = ""; forget(); draw(); }}>${RWORDS.remove}</button>`}`
     : html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="awq" data-confirm=${ask}><b id="awq">${ask === "restart" || ask === "fresh" ? RWORDS.restartTitle(a.name) : ask === "remove" ? RWORDS.removeTitle(a.name, rig) : RWORDS.hasWork(a.name, lead)}</b>${
-      ask === "work" ? nothing : html`<p>${ask === "restart" ? RWORDS.restartBody : ask === "fresh" ? RWORDS.cantResume(a.name) : RWORDS.removeBody}</p>`}<div class="v2a-row">${
+      ask === "work" ? nothing : html`<p>${ask === "restart" ? RWORDS.restartBody : ask === "fresh" ? RWORDS.cantResume(a.name) : RWORDS.removeBody}</p>`}<div class="or-actions">${
       ask === "restart" ? html`${btn("", RWORDS.restart, () => act("restart"), "go")}${btn("", RWORDS.cancel, () => { ask = null; draw(); })}`
       : ask === "fresh" ? html`${btn("", OFFLINE.has(a?.state) ? RWORDS.cancel : RWORDS.keepRunning, () => { ask = null; draw(); })}${btn("", RWORDS.startNew, () => act("fresh"), "go")}`
       : ask === "remove" ? html`${btn("danger", RWORDS.remove, () => act("remove"), "go")}${btn("", RWORDS.keep, () => { ask = null; draw(); })}`
