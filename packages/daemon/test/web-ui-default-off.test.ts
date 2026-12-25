@@ -150,6 +150,40 @@ describe("web UI default off (ui.enabled)", () => {
     expect((await app.request(drive, { method: "POST", headers: auth, body: "{}" })).status).toBe(503);
   });
 
+  it("rig studio's route refuses a runtime switch's retired or not-yet-committed occupant, as the seat's queue writes do", async () => {
+    let reached = 0;
+    const studio = http.createServer((req, res) => {
+      req.resume(); req.on("end", () => { reached++; res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); });
+    });
+    const port = await new Promise<number>((r) => studio.listen(0, "127.0.0.1", () => r((studio.address() as { port: number }).port)));
+    cleanups.push(() => studio.close());
+    const deps = fixture({ webUiEnabled: true, studioDaemonKey: "k-daemon",
+      studioEntry: { state: "ready", url: "http://studio.example", upstream: `http://127.0.0.1:${port}` } });
+    const app = createApp(deps);
+    const rigRepo = deps.rigRepo;
+    const rig = rigRepo.createRig("team");
+    const moved = rigRepo.addNode(rig.id, "impl", { runtime: "claude-code" });
+    const staging = rigRepo.addNode(rig.id, "qa", { runtime: "claude-code" });
+    const insert = rigRepo.db.prepare(`INSERT INTO seat_runtime_switches (id, node_id, canonical_session, staging_session, predecessor_pane,
+      successor_pane, predecessor_generation, successor_generation, from_runtime, to_runtime, phase, reason, plan_json, deadline_at, committed_at)
+      VALUES (?, ?, ?, ?, '%0', '%5', ?, ?, 'claude-code', 'codex', ?, 'limit', '{}', '2026-11-08T09:00:00Z', ?)`);
+    insert.run("sw-done", moved.id, "dev-impl@team", "openrig-switch-done", "g-old", "g-new", "committed", "2026-11-08T08:00:00Z");
+    insert.run("sw-open", staging.id, "dev-qa@team", "openrig-switch-open", "g-qa", "g-staged", "preparing", null);
+    const drive = (seat: string, generation?: string) => app.request("http://127.0.0.1/api/studio/apps/quickstart/drive", { method: "POST",
+      headers: { "X-OpenRig-Session": seat, "content-type": "application/json", ...(generation ? { "X-OpenRig-Occupant-Generation": generation } : {}) },
+      body: "{}" });
+    const retired = await drive("dev-impl@team", "g-old");
+    expect([retired.status, (await retired.json()).error]).toEqual([409, "occupant_retired_by_switch"]);
+    const staged = await drive("dev-qa@team", "g-staged");
+    expect([staged.status, (await staged.json()).error]).toEqual([409, "switch_not_committed"]);
+    expect(reached).toBe(0);
+    // The seat's current occupant, the predecessor still holding a seat mid-switch, and a request without a generation go on as before.
+    expect((await drive("dev-impl@team", "g-new")).status).toBe(200);
+    expect((await drive("dev-qa@team", "g-qa")).status).toBe(200);
+    expect((await drive("dev-impl@team")).status).toBe(200);
+    expect(reached).toBe(3);
+  });
+
   it("does not pass an extension path or unknown family to lifecycle recovery", async () => {
     const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
     let calls = 0; deps.disableStudioExtension = async () => { calls++; return { archived: "unused", ready: true }; };

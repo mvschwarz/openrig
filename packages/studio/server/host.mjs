@@ -2627,9 +2627,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     let r; try {
       r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
     } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
-    let text; try { text = await r.text(); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
+    let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
+    if (text === null) return json(res, 502, { ok: false, why: "The apps runtime's answer was too long to carry back (over 1 MB)." });
     res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC });
-    return res.end(text.slice(0, 1024 * 1024));
+    return res.end(text);
   };
   /** The agent listener: the single-use link sets a session cookie for this listener only; every other request needs that cookie. */
   const agentListener = async (req, res) => {
@@ -3950,6 +3951,23 @@ async function sendBytes(res, r, rel, { foreign = false } = {}) {
   if (base) h["content-disposition"] = inlineDisposition(base);
   res.writeHead(r.status, { ...SEC, ...h });   // studio-host's own sandbox CSP for html/svg wins over ours
   return pipeBody(res, r.body);
+}
+
+const AGENT_ANSWER_MAX = 1024 * 1024;
+
+/** A fetched body as text, read up to `max` bytes. Past that the read stops, the fetch is cancelled and the answer is null; a body that
+ *  stops partway throws. @param {ReadableStream<Uint8Array> | null} body @param {number} max @returns {Promise<string | null>} */
+export async function readCapped(body, max) {
+  if (!body) return "";
+  const rd = body.getReader(); const parts = []; let size = 0;
+  for (;;) {
+    const { done, value } = await rd.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) { rd.cancel().catch(() => {}); return null; }
+    parts.push(value);
+  }
+  return Buffer.concat(parts).toString("utf8");
 }
 
 /** A fetched body to `res`, chunk by chunk. A body that stops partway (its request's timeout, the far side closing) ends this response

@@ -11,13 +11,15 @@ const { createHost } = hostModule;
 const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
-async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false } = {}) {
+async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false } = {}) {
   const seen = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
       seen.push({ method: req.method, url: req.url, origin: req.headers.origin, body: body ? JSON.parse(body) : null });
       // cut: the runtime sends its 200 headers, then the connection drops before the body is done.
       if (cut) { res.writeHead(200, { "content-type": "application/json", "content-length": "100" }); res.write('{"ok":'); setTimeout(() => res.destroy(), 20); return; }
+      // huge: an answer longer than Studio carries back (1 MB), sent in pieces with no length given.
+      if (huge) { res.writeHead(200, { "content-type": "application/json" }); for (let i = 0; i < 17; i++) res.write("x".repeat(64 * 1024)); res.end(); return; }
       res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, gen: 1 }));
     });
   });
@@ -108,6 +110,12 @@ test("a runtime answer cut off after its headers is a failure, not an empty succ
   const h = await host(t, { cut: true });
   const r = await h.send("/api/studio/agent-write/quickstart/focus", { body: { selection: "row-3" } });
   assert.deepEqual([r.status, r.body], [502, { ok: false, why: "The apps runtime didn't finish its answer." }]);
+});
+
+test("a runtime answer longer than 1 MB is refused while it's read, not cut short and passed on", async (t) => {
+  const h = await host(t, { huge: true });
+  const r = await h.send("/api/studio/agent-write/quickstart/drive", { method: "GET" });
+  assert.deepEqual([r.status, r.body], [502, { ok: false, why: "The apps runtime's answer was too long to carry back (over 1 MB)." }]);
 });
 
 test("a browser page's own app calls are unchanged: an agent claim on that path is still refused", async (t) => {

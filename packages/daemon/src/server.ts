@@ -1,6 +1,7 @@
 import { html } from "hono/html";
 import { studioEntryLocation } from "./domain/studio-startup.js";
 import { fromThisComputer, canonicalSenderSession, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
+import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./routes/runtime-switch-custody.js";
 import type { ServeConfigState, ServedOrigins } from "./domain/studio-origins.js";
 import { hookBridgeRoutes } from "./routes/hook-bridge.js";
 import type { RunnerChannel } from "./domain/runner-channel.js";
@@ -975,6 +976,9 @@ export function createApp(deps: AppDeps): Hono {
       }
       const seat = c.req.header(SENDER_IDENTITY_HEADER)?.trim();
       if (!seat) return c.json({ ok: false, error: "actor_required", why: "Run this from an agent's seat, so Studio knows which agent it is." }, 400);
+      // A runtime switch's retired predecessor, or its staged successor before commit, doesn't act as the seat here either (as queue writes).
+      const custody = runtimeSwitchCustodyRefusal(deps.rigRepo.db, canonicalSenderSession(seat), c.req.header(OCCUPANT_GENERATION_HEADER));
+      if (custody) return c.json(custody.body, custody.status);
       const entry = deps.studioEntry;
       const studio = entry?.state === "ready" ? (entry.upstream ?? entry.url) : undefined;
       if (!studio || !deps.studioDaemonKey) return c.json({ ok: false, why: "This machine's Studio isn't running." }, 503);
