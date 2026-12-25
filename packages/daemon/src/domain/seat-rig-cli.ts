@@ -1,15 +1,17 @@
 // Which `rig` command a running seat uses, and whether it is the daemon's own.
 //
-// A seat reaches the rig CLI through a link its launch puts first on the launched agent's PATH:
-// `<OpenRig home>/run/seat-bin/<hash of the CLI's real path>/rig`, pointing to the real path of the CLI paired with the
-// daemon that launched it (SeatLaunchEnvironment.rigBin). Only the launched agent's own environment carries that PATH
-// entry. When OpenRig is upgraded to an install in another folder, seats launched afterwards get a new link, but a seat
-// that keeps running keeps its old one: it runs the old CLI against the new daemon, and once the old install folder is
-// removed its link points nowhere. This module reports that state. It refuses nothing and never repoints a link.
+// A seat's agent runs the first `rig` on its own PATH. A launch through SeatLaunchEnvironment.command() puts a seat link
+// first there: `<OpenRig home>/run/seat-bin/<hash of the CLI's real path>/rig`, pointing to the real path of the CLI
+// paired with the daemon that launched it (rigBin). A managed Claude launch (a seat with a permission mode) doesn't: its
+// PATH is the daemon's own, so its `rig` is whatever that PATH finds first. Either way the launched agent keeps that PATH
+// while it runs. When OpenRig is upgraded to an install in another folder, seats launched afterwards get the new CLI, but
+// a seat that keeps running keeps the old one: it runs the old CLI against the new daemon, and once the old install folder
+// is removed its seat link points nowhere. This module reports that state. It refuses nothing and never repoints a link.
 import fs from "node:fs";
 import path from "node:path";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { seatRestartInPlaceCommand } from "./active-occupant.js";
+import type { LaunchRigVia } from "./claude-launch-record.js";
 import { pairedRigCliPath, seatRigLinkPath } from "./seat-launch-environment.js";
 
 /** The file system reads this module makes, so a test can supply its own. Each throws when its path can't be read. */
@@ -21,6 +23,8 @@ export interface SeatRigCliOps {
   /** Doesn't follow links: throws when the path itself is gone. */
   lstat(file: string): unknown;
   readFile(file: string): string;
+  /** Whether a path leads to a file this user may execute, as a shell's PATH lookup takes one. Nothing is run. */
+  executable(file: string): boolean;
 }
 
 export const realSeatRigCliOps: SeatRigCliOps = {
@@ -29,50 +33,82 @@ export const realSeatRigCliOps: SeatRigCliOps = {
   stat: (file) => fs.statSync(file),
   lstat: (file) => fs.lstatSync(file),
   readFile: (file) => fs.readFileSync(file, "utf8"),
+  executable: (file) => {
+    try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; }
+  },
 };
+
+/** Why OpenRig can't tell a seat's rig command, for a reader that words the cause (rig doctor). */
+export type SeatRigUnknownCause = "not_recorded" | "no_rig_on_path" | "launcher" | "rig_gone" | "unreadable" | "no_daemon_cli";
 
 /** A running seat's rig command, compared with the daemon's own. `unknown` is never a pass: OpenRig couldn't tell. */
 export type SeatRigCliState =
   | { state: "current"; cli: string; version: string | null }
   | { state: "stale"; seatCli: string; seatVersion: string | null; daemonCli: string; daemonVersion: string | null; nextStep: string }
   | { state: "broken"; seatCli: string; why: string; daemonCli: string; daemonVersion: string | null; nextStep: string }
-  | { state: "unknown"; why: string };
+  | { state: "unknown"; cause: SeatRigUnknownCause; why: string };
 
-/** Why a seat whose launch recorded no rig link reads unknown. */
+/** Why a seat whose launch recorded no rig command reads unknown. */
 export const SEAT_RIG_NOT_RECORDED = "no launch record says which rig command it was given";
 
+/** The `rig` a process's own PATH leads to: a seat link its launch put there, the first `rig` file on its PATH, or neither
+ *  (with why). `rig` is the path the PATH lookup found; `cli` is the file it leads to. */
+export type SeatRigRead =
+  | { via: "seat-link"; rig: string; cli: string }
+  | { via: "path"; rig: string; cli: string }
+  | { via: "none"; cause: "no_rig_on_path" | "unreadable"; why: string };
+
 /**
- * The rig link a process's own PATH leads to, from its environment: the first PATH entry that is a folder of
- * `<openrigHome>/run/seat-bin/`, and the file that folder's `rig` link points to (made absolute against the link's folder
- * when the link is relative). Null when no PATH entry is one, or when that entry's link can't be read. On Windows a seat's
- * folder holds small scripts rather than a link, so this reads null there and the seat's rig command stays unknown.
+ * The `rig` a process runs, from its own environment: its absolute PATH entries in order, the first that has a `rig`.
+ * - A folder of `<openrigHome>/run/seat-bin/` is a seat link: taken while the link is there, even when the file it points
+ *   to is gone (that reads broken), and `cli` is the link's target made absolute.
+ * - Any other folder counts when its `rig` leads to an executable file, as a shell's lookup takes one (a link that leads
+ *   nowhere is passed over, as the shell passes over it), and `cli` is that file's real path.
+ * Nothing is executed. Relative PATH entries are skipped: they depend on the process's folder. On Windows a seat's `rig`
+ * is a small script rather than a link, so this reads none there and the seat's rig command stays unknown.
  */
 export function seatRigCliFromEnv(env: Readonly<Record<string, string | undefined>> | null | undefined, openrigHome: string,
-  ops: Pick<SeatRigCliOps, "readlink" | "realpath"> = realSeatRigCliOps): { link: string; cli: string } | null {
+  ops: Pick<SeatRigCliOps, "readlink" | "realpath" | "executable"> = realSeatRigCliOps, platform: NodeJS.Platform = process.platform): SeatRigRead {
+  if (platform === "win32") return { via: "none", cause: "unreadable", why: "OpenRig doesn't read a seat's rig command on Windows" };
   const search = env?.PATH;
-  if (!search) return null;
+  if (!search) return { via: "none", cause: "no_rig_on_path", why: "no rig on its PATH (its environment has no PATH)" };
   const root = path.resolve(openrigHome, "run", "seat-bin");
   let realRoot: string | null = null;
   try { realRoot = ops.realpath(root); } catch { /* compare the path as written */ }
   for (const entry of search.split(path.delimiter)) {
     if (!entry || !path.isAbsolute(entry)) continue;
     const dir = path.resolve(entry);
+    const rig = path.join(dir, "rig");
     const parent = path.dirname(dir);
-    if (parent !== root && parent !== realRoot) continue;
-    const link = path.join(dir, "rig");
-    try { return { link, cli: path.resolve(dir, ops.readlink(link)) }; } catch { return null; }
+    if (parent === root || parent === realRoot) {
+      try { return { via: "seat-link", rig, cli: path.resolve(dir, ops.readlink(rig)) }; } catch { continue; }
+    }
+    if (!ops.executable(rig)) continue;
+    try { return { via: "path", rig, cli: ops.realpath(rig) }; }
+    catch { return { via: "none", cause: "unreadable", why: `its rig at ${rig} couldn't be followed to a file` }; }
   }
-  return null;
+  return { via: "none", cause: "no_rig_on_path", why: "no rig on its PATH" };
 }
 
-/** The version of the OpenRig CLI whose entry file is `cliEntry`: the `version` of the nearest `package.json` above it
- *  whose `name` is `@openrig/cli`. Null when there's none to read. */
-export function cliVersionAt(cliEntry: string, ops: Pick<SeatRigCliOps, "readFile"> = realSeatRigCliOps): string | null {
-  let dir = path.dirname(cliEntry);
+/** What a launch record keeps of a read: the CLI's real path, how it was found, and for a PATH lookup the `rig` it found. */
+export function launchRigOf(read: SeatRigRead): { rigCli: string; rigVia: LaunchRigVia; rigPath?: string } | null {
+  if (read.via === "none") return null;
+  return read.via === "path" ? { rigCli: read.cli, rigVia: "path", rigPath: read.rig } : { rigCli: read.cli, rigVia: "seat-link" };
+}
+
+/** The `@openrig/cli` package a file is in: the nearest `package.json` above it named `@openrig/cli`, its version, and the
+ *  entry file its `bin.rig` names (null when it names none). */
+export interface OpenrigCliPackage { dir: string; version: string | null; entry: string | null }
+
+export function openrigCliPackageOf(file: string, ops: Pick<SeatRigCliOps, "readFile"> = realSeatRigCliOps): OpenrigCliPackage | null {
+  let dir = path.dirname(file);
   for (let i = 0; i < 8; i++) {
     try {
-      const pkg = JSON.parse(ops.readFile(path.join(dir, "package.json"))) as { name?: unknown; version?: unknown } | null;
-      if (pkg?.name === "@openrig/cli") return typeof pkg.version === "string" && pkg.version ? pkg.version : null;
+      const pkg = JSON.parse(ops.readFile(path.join(dir, "package.json"))) as { name?: unknown; version?: unknown; bin?: { rig?: unknown } | unknown } | null;
+      if (pkg?.name === "@openrig/cli") {
+        const bin = pkg.bin && typeof pkg.bin === "object" ? (pkg.bin as { rig?: unknown }).rig : undefined;
+        return { dir, version: typeof pkg.version === "string" && pkg.version ? pkg.version : null, entry: typeof bin === "string" && bin ? path.resolve(dir, bin) : null };
+      }
     } catch { /* no readable package here; keep walking up */ }
     const up = path.dirname(dir);
     if (up === dir) return null;
@@ -81,9 +117,14 @@ export function cliVersionAt(cliEntry: string, ops: Pick<SeatRigCliOps, "readFil
   return null;
 }
 
+/** The version of the OpenRig CLI whose entry file is `cliEntry`; null when it isn't in an `@openrig/cli` package. */
+export function cliVersionAt(cliEntry: string, ops: Pick<SeatRigCliOps, "readFile"> = realSeatRigCliOps): string | null {
+  return openrigCliPackageOf(cliEntry, ops)?.version ?? null;
+}
+
 /** What to run so the seat's agent starts again with the daemon's rig. An in-place restart relaunches the agent in its own
- *  pane on its own conversation, and that launch makes a fresh link to the daemon's CLI. It supports Claude Code and Codex
- *  seats; another runtime's seat is named the plain step instead. */
+ *  pane on its own conversation with the launch the daemon gives it now. It supports Claude Code and Codex seats; another
+ *  runtime's seat is named the plain step instead. */
 export function seatRigNextStep(seat: { logicalId: string; rigName: string; runtime: string | null }): string {
   return seat.runtime === "claude-code" || seat.runtime === "codex"
     ? seatRestartInPlaceCommand(seat.logicalId, seat.rigName)
@@ -92,40 +133,69 @@ export function seatRigNextStep(seat: { logicalId: string; rigName: string; runt
 
 export interface SeatRigCliInput {
   seat: { logicalId: string; rigName: string; runtime: string | null };
-  /** The CLI the seat's rig link pointed to: recorded at its launch, or read from its running process. */
-  recordedCli: string | null | undefined;
+  /** The seat's rig as its launch recorded it, or as its running process's PATH shows it now: the CLI's real path, how it
+   *  was found (absent: a seat link, as every record before PATH lookups were kept), and for a PATH lookup the `rig` found. */
+  launchRig: { rigCli: string; rigVia?: LaunchRigVia; rigPath?: string } | null | undefined;
   /** The real path of the daemon's own paired CLI; null when it couldn't be found. */
   daemonCli: string | null;
   openrigHome: string;
-  /** Versions already read in this pass, by CLI path, so a CLI's package is read once per pass. */
-  versions?: Map<string, string | null>;
+  /** Packages already read in this pass, by file, so each is read once per pass. */
+  packages?: Map<string, OpenrigCliPackage | null>;
 }
 
 /**
- * The seat's rig command against the daemon's: `unknown` when nothing names the seat's CLI or the daemon's own can't be
- * found; `broken` when the CLI the seat's link points to is gone, or the link itself is; `stale` when it is another CLI
- * than the daemon's; `current` otherwise. Reads only file metadata and the CLIs' package.json files.
+ * The seat's rig command against the daemon's:
+ * - `unknown` when nothing names the seat's rig, the daemon's own can't be found, a PATH `rig` recorded at the launch no
+ *   longer leads to a file, or the seat's rig isn't an OpenRig CLI (a launcher such as a wrapper script, which OpenRig
+ *   can't follow to a version);
+ * - `broken` when a seat link's target is gone, or the seat link itself is;
+ * - `stale` when it is another OpenRig CLI than the daemon's, `current` when it is the daemon's.
+ * Real paths are compared only when both are OpenRig CLIs. Reads only file metadata and the CLIs' package.json files.
  */
 export function seatRigCliState(input: SeatRigCliInput, ops: SeatRigCliOps = realSeatRigCliOps): SeatRigCliState {
-  const { recordedCli, daemonCli } = input;
-  if (!recordedCli) return { state: "unknown", why: SEAT_RIG_NOT_RECORDED };
-  if (!daemonCli) return { state: "unknown", why: "the daemon's own rig command couldn't be found, so there's nothing to compare this seat's with" };
-  const version = (cli: string): string | null => {
-    if (!input.versions) return cliVersionAt(cli, ops);
-    if (!input.versions.has(cli)) input.versions.set(cli, cliVersionAt(cli, ops));
-    return input.versions.get(cli) ?? null;
+  const { launchRig, daemonCli } = input;
+  if (!launchRig) return { state: "unknown", cause: "not_recorded", why: SEAT_RIG_NOT_RECORDED };
+  const packageOf = (file: string): OpenrigCliPackage | null => {
+    if (!input.packages) return openrigCliPackageOf(file, ops);
+    if (!input.packages.has(file)) input.packages.set(file, openrigCliPackageOf(file, ops));
+    return input.packages.get(file) ?? null;
   };
+  const sameFile = (a: string, b: string): boolean => { if (a === b) return true; try { return ops.realpath(a) === b; } catch { return false; } };
   const present = (file: string, read: (file: string) => unknown): boolean => { try { read(file); return true; } catch { return false; } };
-  const daemon = { daemonCli, daemonVersion: version(daemonCli), nextStep: seatRigNextStep(input.seat) };
-  if (!present(recordedCli, (file) => ops.stat(file))) {
-    return { state: "broken", seatCli: recordedCli, why: `its rig link points to ${recordedCli}, which no longer exists`, ...daemon };
+  const daemonPackage = daemonCli ? packageOf(daemonCli) : null;
+  if (!daemonCli || !daemonPackage) {
+    return { state: "unknown", cause: "no_daemon_cli", why: "the daemon's own rig command couldn't be found, so there's nothing to compare this seat's with" };
   }
-  const link = seatRigLinkPath(input.openrigHome, recordedCli);
-  if (!present(link, (file) => ops.lstat(file))) {
-    return { state: "broken", seatCli: recordedCli, why: `its rig link ${link} no longer exists`, ...daemon };
+  const daemon = { daemonCli, daemonVersion: daemonPackage.version, nextStep: seatRigNextStep(input.seat) };
+  let seatCli: string;
+  let seatPackage: OpenrigCliPackage | null;
+  if (launchRig.rigVia === "path") {
+    // The seat's shell looks rig up on its PATH each time it runs it, so what that `rig` leads to now is what it runs.
+    const rig = launchRig.rigPath ?? launchRig.rigCli;
+    try { seatCli = ops.realpath(rig); } catch {
+      return { state: "unknown", cause: "rig_gone", why: `the rig its PATH found at its launch (${rig}) no longer leads to a file, so its shell may find another one now` };
+    }
+    seatPackage = packageOf(seatCli);
+    // A `rig` someone put on PATH counts only when it is an OpenRig CLI's own entry file: a wrapper script that runs the
+    // real one names no version OpenRig can read.
+    if (!seatPackage?.entry || !sameFile(seatPackage.entry, seatCli)) {
+      return { state: "unknown", cause: "launcher", why: `its rig is a launcher OpenRig can't follow (${rig === seatCli ? rig : `${rig}, which leads to ${seatCli}`})` };
+    }
+  } else {
+    seatCli = launchRig.rigCli;
+    if (!present(seatCli, (file) => ops.stat(file))) {
+      return { state: "broken", seatCli, why: `its rig link points to ${seatCli}, which no longer exists`, ...daemon };
+    }
+    const link = seatRigLinkPath(input.openrigHome, seatCli);
+    if (!present(link, (file) => ops.lstat(file))) {
+      return { state: "broken", seatCli, why: `its rig link ${link} no longer exists`, ...daemon };
+    }
+    // Only an OpenRig daemon makes a seat link, to its own paired CLI, so any file in an @openrig/cli package counts here.
+    seatPackage = packageOf(seatCli);
+    if (!seatPackage) return { state: "unknown", cause: "launcher", why: `its rig is a launcher OpenRig can't follow (${seatCli})` };
   }
-  if (recordedCli !== daemonCli) return { state: "stale", seatCli: recordedCli, seatVersion: version(recordedCli), ...daemon };
-  return { state: "current", cli: daemonCli, version: daemon.daemonVersion };
+  if (seatCli !== daemonCli) return { state: "stale", seatCli, seatVersion: seatPackage.version, ...daemon };
+  return { state: "current", cli: daemonCli, version: daemonPackage.version };
 }
 
 /** The daemon's side of the comparison: the real path of its paired CLI (null when there's none) and its OpenRig home. */
@@ -148,8 +218,8 @@ export function setDaemonRigCliForTest(value: DaemonRigCli | null = null): void 
   daemonRigCliForTest = value;
 }
 
-/** The CLI that the rig link on a launched process's own PATH points to, for its launch record; null when none can be
- *  read. The caller reads the environment transiently; only this one path is kept from it. */
-export function launchedRigCli(env: Readonly<Record<string, string | undefined>> | null | undefined): string | null {
-  return seatRigCliFromEnv(env, daemonOpenRigHome())?.cli ?? null;
+/** What a launch record keeps of the `rig` a launched process's own PATH leads to; null when it leads to none that can be
+ *  read. The caller reads the environment transiently; only these paths are kept from it. */
+export function launchedRigRecord(env: Readonly<Record<string, string | undefined>> | null | undefined): { rigCli: string; rigVia: LaunchRigVia; rigPath?: string } | null {
+  return env ? launchRigOf(seatRigCliFromEnv(env, daemonOpenRigHome())) : null;
 }

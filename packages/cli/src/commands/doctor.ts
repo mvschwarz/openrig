@@ -26,7 +26,7 @@ import { checkProviderReadiness } from "../provider-auth.js";
 import { getOpenRigHome, readOpenRigUrl } from "../openrig-compat.js";
 import { ROUTING_REPORT_MAX_BYTES, readRoutingReport, routingReportLines, RoutingReportNotOffered, type RoutingFinding } from "../routing-report.js";
 import { readBoundedJson } from "../bounded-body.js";
-import { isSeatRigState, seatRigLine, type SeatRigState } from "../lib/seat-rig-cli.js";
+import { isSeatRigState, seatRigLine, seatRigUnknownSummary, type SeatRigState } from "../lib/seat-rig-cli.js";
 
 interface DoctorCheck {
   name: string;
@@ -908,9 +908,10 @@ function parseSeatRigCliReport(body: unknown): { daemon: { cli: string | null; v
 }
 
 /**
- * Whether each running agent seat's `rig` command is the daemon's own. A seat reaches rig through a link its launch made
- * to the daemon's CLI; a seat started before OpenRig was upgraded to an install in another folder keeps its old link, so it
- * runs the old CLI against this daemon (stale), and once the old folder is removed the link points nowhere (broken). The
+ * Whether each running agent seat's `rig` command is the daemon's own. A seat's agent runs the first `rig` on its PATH: a
+ * seat link its launch made to the daemon's CLI, or for a managed launch (a seat with a permission mode) whatever the
+ * daemon's PATH found. A seat started before OpenRig was upgraded to an install in another folder keeps that rig, so it runs
+ * the old CLI against this daemon (stale), and once the old folder is removed its seat link points nowhere (broken). The
  * daemon reads each seat's launch record, or the seat's own processes when there's none; a seat it can't read is unknown,
  * never current. Report only: it warns at most, never fails doctor, and changes nothing; a report it can't read skips.
  */
@@ -954,14 +955,16 @@ export async function buildSeatRigCliCheck(deps: DoctorDeps): Promise<DoctorChec
     unknown ? `${unknown} couldn't be checked (unknown)` : "",
   ].filter(Boolean);
   const listed = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
+  const reasons = [
+    ...(stale || broken ? ["A seat's agent runs the first rig on its PATH, which its launch set: a seat link to the daemon's CLI, or for a seat with a permission mode, whatever the daemon's PATH found. A seat started before OpenRig was upgraded to an install in another folder keeps that rig, so it runs the old rig command against this daemon, and its seat link breaks once the old folder is removed."] : []),
+    ...(unknown ? [`Unknown: ${seatRigUnknownSummary(seats).join("; ")}.`] : []),
+  ];
   return {
     name,
     status: "warn",
     message: `Of ${seats.length} running agent seat${seats.length === 1 ? "" : "s"}, ${listed}${daemonRig ? `; the daemon's is ${daemonRig}` : ""}. Report only; nothing was changed.`,
-    reason: stale || broken
-      ? "A seat reaches rig through a link its launch made to the daemon's CLI. A seat started before OpenRig was upgraded to an install in another folder keeps its old link, so it runs the old rig command against this daemon, and the link breaks once the old folder is removed."
-      : "OpenRig couldn't tell which rig command these seats use; each line below says why.",
-    ...(stale || broken ? { fix: "Run the next step on each stale or broken seat's line: it restarts the seat's agent on its own conversation, and the new launch links it to the daemon's rig command." } : {}),
+    reason: reasons.join(" "),
+    ...(stale || broken ? { fix: "Run the next step on each stale or broken seat's line: it restarts the seat's agent on its own conversation, with the launch the daemon gives it now." } : {}),
     seats,
   };
 }

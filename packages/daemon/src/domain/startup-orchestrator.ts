@@ -50,7 +50,7 @@ import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } fro
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
-import { launchedRigCli } from "./seat-rig-cli.js";
+import { launchedRigRecord } from "./seat-rig-cli.js";
 
 // Why a startup prompt's submission could not be confirmed, as told to the operator when the
 // proof line is held back.
@@ -510,12 +510,13 @@ export class StartupOrchestrator {
       // Its version counts only when the file is unchanged since the process started and across the version read.
       const { version, note } = read ? await versionOfRunningFile(read, process, (file) => this.claudeLaunchIo.readVersion(file))
         : { version: null, note: "the launch's file couldn't be established" };
-      // The rig command this Claude's own PATH leads to (seat-rig-cli.ts), which rig ps and rig doctor compare with the
-      // daemon's. Only that one path is kept from the environment.
-      const rigCli = launchedRigCli((await readLaunch())?.env);
+      // The rig command this Claude's own PATH leads to (seat-rig-cli.ts): its seat link, or for a managed launch the first
+      // rig on the PATH it was given. rig ps and rig doctor compare it with the daemon's. Only those paths are kept from
+      // the environment.
+      const rig = launchedRigRecord((await readLaunch())?.env);
       this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
         launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), ...(paneShell ? { paneShell } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString(),
-        ...(rigCli ? { rigCli } : {}) });
+        ...(rig ?? {}) });
     } catch { /* unrecorded: a later restart reports the running version as unknown */ }
   }
 

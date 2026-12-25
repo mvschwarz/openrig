@@ -727,8 +727,9 @@ function agentLivenessLine(seat: string, node: NodeEntry): string {
 }
 
 /** The lines under the nodes table for running seats whose rig command isn't the daemon's: one per stale or broken seat
- *  (its rig and the daemon's, with versions and paths, and the next step), and one counting the seats whose rig command
- *  the daemon couldn't tell from their launch records. A seat the daemon serves no `seatRig` for gets no line. */
+ *  (its rig and the daemon's, with versions and paths, and the next step), and, only beside those (an upgrade is under
+ *  way), one counting the seats whose rig command the daemon couldn't tell from their launch records. The JSON keeps every
+ *  unknown seat's state. A seat the daemon serves no `seatRig` for gets no line. */
 export function seatRigLines(nodes: NodeEntry[]): string[] {
   const lines: string[] = [];
   let unknown = 0;
@@ -738,7 +739,7 @@ export function seatRigLines(nodes: NodeEntry[]): string[] {
     const line = seatRigLine(n.canonicalSessionName ?? n.logicalId, n.seatRig);
     if (line) lines.push(line);
   }
-  if (unknown > 0) {
+  if (unknown > 0 && lines.length > 0) {
     lines.push(`Rig command: unknown for ${unknown} running seat${unknown === 1 ? "" : "s"} (rig ps reads only what a seat's launch recorded); rig doctor reads ${unknown === 1 ? "it" : "them"} live.`);
   }
   return lines;

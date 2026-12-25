@@ -18,17 +18,22 @@ function node(session: string, seatRig?: SeatRigState): NodeEntry {
 
 const stale: SeatRigState = { state: "stale", seatCli: OLD, seatVersion: "0.7.27", daemonCli: NEW, daemonVersion: "0.8.4", nextStep: NEXT };
 const broken: SeatRigState = { state: "broken", seatCli: OLD, why: `its rig link points to ${OLD}, which no longer exists`, daemonCli: NEW, daemonVersion: null, nextStep: NEXT };
-const unknown: SeatRigState = { state: "unknown", why: "no launch record says which rig command it was given" };
+const unknown: SeatRigState = { state: "unknown", cause: "not_recorded", why: "no launch record says which rig command it was given" };
 const current: SeatRigState = { state: "current", cli: NEW, version: "0.8.4" };
 
 describe("rig ps --nodes: seats whose rig command isn't the daemon's", () => {
-  it("prints one line per stale or broken seat with versions, paths and the next step, and one count for unknown seats", () => {
+  it("prints one line per stale or broken seat with versions, paths and the next step, and beside them one count for unknown seats", () => {
     expect(seatRigLines([node("worker", stale), node("review", broken), node("lead", current), node("helper", unknown), node("aide", unknown), node("old-daemon")])).toEqual([
       `Rig command (worker@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${NEXT}`,
       `Rig command (review@team): broken: its rig link points to ${OLD}, which no longer exists; the daemon's is rig (version unknown) at ${NEW}. Next step: ${NEXT}`,
       "Rig command: unknown for 2 running seats (rig ps reads only what a seat's launch recorded); rig doctor reads them live.",
     ]);
     expect(seatRigLines([node("lead", current), node("old-daemon")])).toEqual([]);
+  });
+
+  it("prints no count for unknown seats when no seat is stale or broken: no upgrade is under way", () => {
+    expect(seatRigLines([node("lead", current), node("helper", unknown), node("aide", unknown)])).toEqual([]);
+    expect(seatRigLines([node("helper", unknown)])).toEqual([]);
   });
 
   it("carries a stale, broken or unknown state in the compact JSON, and leaves a current one to --full", () => {

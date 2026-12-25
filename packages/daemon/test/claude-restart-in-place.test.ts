@@ -29,6 +29,8 @@ import type { ClaudeLauncherEvidence, ClaudeRestartIo } from "../src/domain/clau
 import { isCustomLauncherScript, launcherTarget, resolveClaudeLauncher, type ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
 import type { OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
+import { seatRigLinkPath } from "../src/domain/seat-launch-environment.js";
+import { setDaemonRigCliForTest } from "../src/domain/seat-rig-cli.js";
 
 const LSTART = "Mon Oct 12 21:00:00 2026";
 const LATER = "Mon Oct 12 21:05:00 2026";
@@ -689,6 +691,30 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(w.launchRecord()).toMatchObject({ pid: 300, startedAt: LATER, launcher: CLAUDE, executable: CLI, version: "2.1.301", by: "restart_in_place" });
     const verify = await w.service.verifyRestartInPlace({ seatRef: SEAT }) as Record<string, any>;
     expect(verify).toMatchObject({ versions: { target: "2.1.301", observedAfter: { value: "2.1.301" } } });
+  });
+
+  // The relaunch's own environment, read through readEnvironment, names the rig its PATH leads to first: here the seat link
+  // its launch put there, into a temp OpenRig home.
+  it.skipIf(process.platform === "win32")("the replacement's record names the rig its own PATH leads to: the seat link its launch put first", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-restart-rig-")));
+    try {
+      const home = nodePath.join(root, "home");
+      const pkg = nodePath.join(root, "openrig", "cli");
+      const cli = nodePath.join(pkg, "dist", "index.js");
+      fs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+      fs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+      fs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+      const link = seatRigLinkPath(home, cli);
+      fs.mkdirSync(nodePath.dirname(link), { recursive: true });
+      fs.symlinkSync(cli, link);
+      setDaemonRigCliForTest({ cli, openrigHome: home });
+      const w = world({ seatEnv: { PATH: nodePath.dirname(link) } });
+      expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 } });
+      expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place", rigCli: cli, rigVia: "seat-link" });
+    } finally {
+      setDaemonRigCliForTest();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("the native installer repointed its launcher while the old version still exists: the relaunch runs the new version, not the old file", async () => {

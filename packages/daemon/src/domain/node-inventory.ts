@@ -61,7 +61,7 @@ import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { powershellQuote } from "../adapters/windows-launch.js";
 import { providerRecoveryCommand } from "./provider-recovery-command.js";
 import { parseClaudeLaunchRecord } from "./claude-launch-record.js";
-import { daemonRigCli, SEAT_RIG_NOT_RECORDED, seatRigCliState, type DaemonRigCli, type SeatRigCliState } from "./seat-rig-cli.js";
+import { daemonRigCli, SEAT_RIG_NOT_RECORDED, seatRigCliState, type DaemonRigCli, type OpenrigCliPackage, type SeatRigCliState } from "./seat-rig-cli.js";
 
 // -- Row types for SQL results --
 
@@ -972,7 +972,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
-  const seatRig: SeatRigBuildContext = { versions: new Map() };
+  const seatRig: SeatRigBuildContext = { packages: new Map() };
 
   const rows = nodeId === undefined
     ? queryInventoryRows(db, rigId)
@@ -1191,29 +1191,31 @@ interface InventoryBuildContext {
    *  seats share one read per build instead of each reading and parsing the rig's whole fresh-launch history. */
   freshOccupantRelationsByRig: Map<string, Record<string, string | null>>;
   /** Per-inventory-build: the daemon's own rig command, read once when the first running agent seat needs it, and each
-   *  CLI's version, read once per build. */
+   *  CLI's package, read once per build. */
   seatRig: SeatRigBuildContext;
 }
 
 interface SeatRigBuildContext {
   daemon?: DaemonRigCli;
-  versions: Map<string, string | null>;
+  packages: Map<string, OpenrigCliPackage | null>;
 }
 
-/** A running agent seat's rig command against the daemon's (seat-rig-cli.ts), from the rig link its newest session's
- *  Claude launch recorded. Only the database and file metadata are read here, never a process: a seat with no such record
- *  (a Codex or Pi seat, or one launched before this was recorded) reads unknown, and `rig doctor` reads it live. */
+/** A running agent seat's rig command against the daemon's (seat-rig-cli.ts), from the `rig` its newest session's Claude
+ *  launch recorded: a seat link, or the first `rig` on a managed launch's PATH. Only the database and file metadata are
+ *  read here, never a process: a seat with no such record (a Codex or Pi seat, or one launched before this was recorded)
+ *  reads unknown, and `rig doctor` reads it live. */
 function seatRigOf(row: InventoryRow, ctx: SeatRigBuildContext): SeatRigCliState {
-  const recordedCli = parseClaudeLaunchRecord(row.session_claude_launch)?.rigCli;
+  const record = parseClaudeLaunchRecord(row.session_claude_launch);
+  const rigCli = record?.rigCli;
   // Nothing to compare: the daemon's own rig isn't read for it.
-  if (!recordedCli) return { state: "unknown", why: SEAT_RIG_NOT_RECORDED };
+  if (!record || !rigCli) return { state: "unknown", cause: "not_recorded", why: SEAT_RIG_NOT_RECORDED };
   const daemon = (ctx.daemon ??= daemonRigCli());
   return seatRigCliState({
     seat: { logicalId: row.logical_id, rigName: row.rig_name, runtime: row.runtime },
-    recordedCli,
+    launchRig: { rigCli, ...(record.rigVia ? { rigVia: record.rigVia } : {}), ...(record.rigPath ? { rigPath: record.rigPath } : {}) },
     daemonCli: daemon.cli,
     openrigHome: daemon.openrigHome,
-    versions: ctx.versions,
+    packages: ctx.packages,
   });
 }
 
@@ -1547,7 +1549,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
-  const seatRig: SeatRigBuildContext = { versions: new Map() };
+  const seatRig: SeatRigBuildContext = { packages: new Map() };
   const out = new Map<string, NodeInventoryEntry[]>();
   for (const row of rows) {
     const entry = buildInventoryEntry(db, row, {

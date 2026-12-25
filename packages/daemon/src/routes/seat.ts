@@ -223,8 +223,10 @@ seatRoutes.post("/retire-held-message/:seatRef/:id", async c => {
 });
 
 // GET /api/seat/rig-cli — every running agent seat's rig command against the daemon's own, for `rig doctor`
-// (seat-rig-cli-report.ts): from its launch record, else read from its processes now. Report only; it changes nothing
-// except adding a link it read to the Claude launch record of that same process.
+// (seat-rig-cli-report.ts): from its launch record, else read from its processes now. Report only: it refuses nothing and
+// repoints nothing. It can write one thing: when a live read is of the very process a seat's Claude launch record names
+// (pid and start time) and that record names no rig yet, the rig read is added to that record. The write is conditional
+// on the record being unchanged since it was read, and idempotent: once the record names a rig, later reads write nothing.
 seatRoutes.get("/rig-cli", async (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
   const sessionRegistry = c.get("sessionRegistry" as never) as SessionRegistry;

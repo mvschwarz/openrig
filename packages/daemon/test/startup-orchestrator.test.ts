@@ -4267,6 +4267,23 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
   });
 
+  // A managed launch's PATH is the daemon's own, with no seat link: the record names the first rig on it, followed through
+  // its bin link to the OpenRig CLI file, so rig ps can compare it with the daemon's.
+  it.skipIf(process.platform === "win32")("managed: the record names the first rig on the launched process's own PATH, its bin link and the file it leads to", async () => {
+    const n = native("2.1.300");
+    const pkg = nodePath.join(root, "openrig", "cli");
+    const cli = nodePath.join(pkg, "dist", "index.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    const bin = nodePath.join(root, "tools", "bin");
+    nodeFs.mkdirSync(bin, { recursive: true });
+    nodeFs.symlinkSync(cli, nodePath.join(bin, "rig"));
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, argv: [n.V300], env: { PATH: `${bin}:${n.PATH}` } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, rigCli: cli, rigVia: "path", rigPath: nodePath.join(bin, "rig") });
+  });
+
   // A Windows npm Claude runs as Node with the package's cli.js, and its pane reads `node`. The launch is observed as Node
   // running that script: its identity check passes, so the start completes, and its record names cli.js as Claude's
   // file. Node's version is never read as Claude's: cli.js can't run on its own there, so its version stays unknown.

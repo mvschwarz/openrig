@@ -31,7 +31,10 @@ const stale = { seat: "worker@team", runtime: "codex", read: "live", state: "sta
   daemonCli: NEW, daemonVersion: "0.8.4", nextStep: next("dev.worker@team") };
 const broken = { seat: "review@team", runtime: "claude-code", read: "launch_record", state: "broken", seatCli: OLD,
   why: `its rig link points to ${OLD}, which no longer exists`, daemonCli: NEW, daemonVersion: "0.8.4", nextStep: next("dev.review@team") };
-const unknown = { seat: "helper@team", runtime: "pi", read: "none", state: "unknown", why: "its pane's process couldn't be read, so its processes weren't checked" };
+const unknown = { seat: "helper@team", runtime: "pi", read: "none", state: "unknown", cause: "unreadable", why: "its pane's process couldn't be read, so its processes weren't checked" };
+const noRig = { seat: "bare@team", runtime: "claude-code", read: "live", state: "unknown", cause: "no_rig_on_path", why: "no rig on its PATH" };
+const launcher = { seat: "wrapped@team", runtime: "claude-code", read: "launch_record", state: "unknown", cause: "launcher",
+  why: "its rig is a launcher OpenRig can't follow (/opt/tools/bin/rig)" };
 
 async function runDoctor(report: () => Promise<Response>, json: boolean) {
   const logs: string[] = [];
@@ -84,8 +87,23 @@ describe("seat_rig_cli", () => {
     const check = await buildSeatRigCliCheck(deps(answer({ daemon, seats: [current, unknown] })));
     expect(check.status).toBe("warn");
     expect(check.message).toContain("1 couldn't be checked (unknown)");
-    expect(check.reason).toContain("each line below says why");
+    expect(check.reason).toBe("Unknown: 1 couldn't be read (each line below says why).");
     expect(check).not.toHaveProperty("fix");
+  });
+
+  it("says plainly when an unknown seat has no rig on its PATH or runs rig through a launcher it can't follow", async () => {
+    const check = await buildSeatRigCliCheck(deps(answer({ daemon, seats: [current, noRig, launcher, unknown] })));
+    expect(check.status).toBe("warn");
+    expect(check.message).toContain("3 couldn't be checked (unknown)");
+    expect(check.reason).toBe("Unknown: 1 has no rig on its PATH; 1 runs rig through a launcher OpenRig can't follow (a wrapper script, for example), "
+      + "so its version can't be read; 1 couldn't be read (each line below says why).");
+    const human = await runDoctor(answer({ daemon, seats: [current, noRig, launcher] }), false);
+    expect(human.text).toContain("       Rig command (bare@team): unknown: no rig on its PATH.");
+    expect(human.text).toContain("       Rig command (wrapped@team): unknown: its rig is a launcher OpenRig can't follow (/opt/tools/bin/rig).");
+    // Beside a stale seat, the reason gives both the cause of the stale one and the unknown ones'.
+    const mixed = await buildSeatRigCliCheck(deps(answer({ daemon, seats: [stale, noRig] })));
+    expect(mixed.reason).toContain("runs the first rig on its PATH");
+    expect(mixed.reason).toContain("Unknown: 1 has no rig on its PATH.");
   });
 
   it.each([
