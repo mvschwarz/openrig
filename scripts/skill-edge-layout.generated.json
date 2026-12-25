@@ -98,6 +98,12 @@
       ],
       "category": null
     },
+    "decisions": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "development-team": {
       "edges": [
         "canonical",
