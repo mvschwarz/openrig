@@ -15,6 +15,9 @@ import { getDaemonStatus, getDaemonUrl , statusGuardMessage } from "../daemon-li
 import { daemonMayAnswer } from "../daemon-reachability.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import { DaemonGuardError } from "../daemon-reachability.js";
+import { statusGuardCode } from "../daemon-lifecycle.js";
+import { renderDaemonGuardError } from "../cli-error.js";
 
 interface RefPiecesWire {
   ref: string;
@@ -370,7 +373,7 @@ initial record is explicitly reported as unverified delivery.`)
           console.log(`Walked ${seat} through ${pieces.length} piece(s)${verifiable ? ", each consumption-verified by effect" : " (consumption unverified — no generation record)"}.`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -381,7 +384,7 @@ initial record is explicitly reported as unverified delivery.`)
     const status = await getDaemonStatus(deps.lifecycleDeps);
     if (!daemonMayAnswer(status)) {
       // B8-1b: epistemic-matched language via the one helper (down ≠ busy).
-      const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
+      throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
     }
     return deps.clientFactory(getDaemonUrl(status));
   }
