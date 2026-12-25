@@ -14,6 +14,7 @@
 //   GET  /<machine>/<seat>/work              { ok, state: "fresh" | "stale" | "unreadable" | "older", readAt?, items: [...] }
 //   GET  /<machine>/<seat>/work/<qitemId>    { ok, item } | { ok: false, outcome, why }
 //   POST /<machine>/<seat>/work/<qitemId>    { verb, text, revision?, operationId } -> { ok, outcome: "done" | "unknown" | "refused", item?, why? }
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import machinesDefault from "./machines.mjs";
 import { relayed } from "./needs.mjs";
 import { ANSWER_ON_ROW } from "./machineask.mjs";
@@ -50,7 +51,8 @@ const actorOf = (v) => (v?.actorEntityId ? `${v.actorEntityId}@external` : v?.ac
  *  verified email, or on the local route this computer's person (human@host); null when the write already goes as them. */
 export const actedByOf = (/** @type {any} */ v, /** @type {string} */ actor) => {
   if (v?.actorEntityId || v?.actorSession) return null;
-  const who = typeof v?.admittedEmail === "string" && v.admittedEmail ? v.admittedEmail : v?.actorLocal ? "human@host" : null;
+  // Behind a door, someone with no person and no email is named as that, never left as whoever the write goes as.
+  const who = typeof v?.admittedEmail === "string" && v.admittedEmail ? v.admittedEmail : v?.actorLocal ? "human@host" : v?.actorLocal === false ? DOOR_SOMEONE : null;
   return who && who !== actor ? who : null;
 };
 

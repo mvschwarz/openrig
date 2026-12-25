@@ -8,6 +8,7 @@
 //   - in host.mjs: daemonPost lets a queue create through only in exactly this shape (studioAsk: tag studio-ask, a hostId, nudge, no other
 //     field), so no other place server can create rows.
 //   POST /<machine id>  { seat, text }  ->  { ok: true, outcome: "sent", id? } | { ok: false, outcome: "refused" | "unknown", why }
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import machinesDefault from "./machines.mjs";
 import { pairedNameOf } from "../../web/places/agents/names.mjs";   // one name per machine, as the Agents tree shows it
 
@@ -50,7 +51,8 @@ const actorOf = (v) => (v?.actorEntityId ? `${v.actorEntityId}@external` : v?.ac
  *  verified email, or on the local route this computer's person (human@host); null when the write already goes as them. */
 export const actedByOf = (/** @type {any} */ v, /** @type {string} */ actor) => {
   if (v?.actorEntityId || v?.actorSession) return null;
-  const who = typeof v?.admittedEmail === "string" && v.admittedEmail ? v.admittedEmail : v?.actorLocal ? "human@host" : null;
+  // Behind a door, someone with no person and no email is named as that, never left as whoever the write goes as.
+  const who = typeof v?.admittedEmail === "string" && v.admittedEmail ? v.admittedEmail : v?.actorLocal ? "human@host" : v?.actorLocal === false ? DOOR_SOMEONE : null;
   return who && who !== actor ? who : null;
 };
 

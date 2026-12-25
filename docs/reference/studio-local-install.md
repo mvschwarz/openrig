@@ -6,7 +6,7 @@ Studio keeps loopback Host checks and checks write Origins; it does not admit ar
 
 With the web UI enabled, OpenRig’s normal local web entry opens the managed Studio page. Core’s API keeps its existing endpoint. The UI host and SDK supervisor start and stop with the daemon. The classic UI, OpenRig's older web UI, is at `http://127.0.0.1:<daemon port>/classic/`, for a browser on this machine only; see [Moving from the classic UI](classic-ui-migration.md).
 
-Studio configuration, registered extensions and data live under `OPENRIG_HOME/studio`, or the existing `OPENRIG_STUDIO_DIR` selection. Updates use the SDK’s managed workspace and preserve owner settings and data. Code remains in the installed OpenRig package: Studio's page and its server ship inside `@openrig/cli`, and so does the Studio SDK that runs Studio's apps, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.5`).
+Studio configuration, registered extensions and data live under `OPENRIG_HOME/studio`, or the existing `OPENRIG_STUDIO_DIR` selection. Updates use the SDK’s managed workspace and preserve owner settings and data. Code remains in the installed OpenRig package: Studio's page and its server ship inside `@openrig/cli`, and so does the Studio SDK that runs Studio's apps, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.6`).
 
 ## No sign-in door
 

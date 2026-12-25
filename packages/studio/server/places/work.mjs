@@ -21,6 +21,7 @@ import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
+import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
 import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef, displaySummary } from "./lib/items.mjs";
 import { windowOf, windowed } from "./lib/window.mjs";
@@ -1036,7 +1037,13 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
       attentionMore: Math.max(0, svcItems.filter((i) => i.open && ((i.assignee?.kind === "you" && !i.fyi) || i.stuck)).length - 20),
       attention: svcItems.filter((i) => i.open && ((i.assignee?.kind === "you" && !i.fyi) || i.stuck)).slice(0, 20)
         .map((i) => ({ id: i.id, title: i.title, kind: i.stuck ? "stuck" : "you", stuck: i.stuck ?? null, from: i.from ?? null, createdAt: i.createdAt, area: areaOf(i) })),
-      docs: dir ? [] : await docsAt(roots, mdir.real, SERVICE_DOCS) };   // The project list (dir) never shows them
+      docs: dir ? [] : await docsAt(roots, mdir.real, SERVICE_DOCS),   // The project list (dir) never shows them
+      // Its schedule, on its own page: each standing duty's clock from the reminder whose id SPEC.md names, and what its agents finished
+      // in the last day. A paired machine's Core holds its own jobs (this read doesn't relay watchdog reads), so its page names that machine.
+      // Handled is counted only from a complete work read; an incomplete one is said as unknown, never "0 handled".
+      ...(dir ? {} : { ...(missionItemsKnown ? { handled: handledOf(svcItems) } : { handledUnknown: true }),
+        ...(onMachine ? { scheduleOn: machineNames.get(onMachine) ?? onMachine }
+          : await dutiesOf(mspec.text, daemon).then((d) => (d.unread ? { scheduleUnread: true } : { duties: d.list, ...(d.more ? { dutiesMore: d.more } : {}) }))) }) };
   }
   // Each slice as OpenRig projects it (Core's scopes view: stage, status, proof-contract pairing), and who's on it from the queue (owner,
   // next step and who it waits on, last movement, "No one on this"). Work's mission table, overview and sidebar read these.

@@ -1,6 +1,7 @@
 // Needs you: the place server (/api/places/needs/*).
 // Core decides what waits on the person (needs-me: /api/attention) and records every answer (mission-control). Studio keeps only the
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
 import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
@@ -641,7 +642,13 @@ export const actingAs = (/** @type {any} */ viewer, /** @type {any} */ c) => !vi
 /** Who actually acted, for the record, when the write goes as someone else: an admitted person's verified email, or on the local route
  *  this computer's unattributed person (Core's human@host). @param {any} viewer */
 export const actedByOf = (viewer) => (!viewer || !("actorEntityId" in viewer) || viewer.actorEntityId || viewer.actorSession ? null
-  : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : null);
+  : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : viewer.actorLocal === false ? DOOR_SOMEONE : null);
+/** Who acted, by name, for the records that keep a name (a workstream's createdBy, editedBy and retiredBy; a recovery card's dismissal):
+ *  who acted beside the write (actedBy), else the verified actor's own person, by name (else the email they signed in with), else, on
+ *  the local route only, the viewed person. Behind a door the view never names who acted. @param {any} viewer @param {any} c */
+export const actorName = (viewer, c) => c.actedBy
+  ?? (viewer?.actorEntityId ? viewer.people?.find((/** @type {any} */ h) => h?.id === viewer.actorEntityId)?.name ?? viewer.admittedEmail ?? viewer.actorEntityId : null)
+  ?? (c.door ? null : c.person?.name ?? null);
 /** The address a write on `it` goes as: the actor, else the item's own person, else the viewed person (never behind a door, where the
  *  view doesn't decide who acts), else Core's person at the terminal.
  *  @param {any} c @param {any} [it] @returns {string} */
@@ -1079,7 +1086,7 @@ export async function handle(req, res, args) {
   if (sub === "recovery-dismiss") {
     if (c.canWrite === false) return json(res, 403, { ok: false, why: "This Studio is read-only, so nothing was dismissed." });
     if (typeof body.id !== "string" || !body.id.startsWith("recovery:") || typeof args?.dismissRecovery !== "function") return json(res, 400, { ok: false, why: "That isn't a card Studio can dismiss." });
-    const r = args.dismissRecovery(body.id, c.actedBy ?? c.person?.name ?? null);
+    const r = args.dismissRecovery(body.id, actorName(viewer, c));
     return json(res, r.ok ? 200 : 409, r);
   }
   if (sub === "layer") {
@@ -1101,7 +1108,7 @@ export async function handle(req, res, args) {
     const cov = coversOf(body); if (cov.why) return json(res, 400, { ok: false, why: cov.why });
     const fl = fieldsOf(body); if (fl.why) return json(res, 400, { ok: false, why: fl.why });
     const by = typeof body.by === "string" && WS_SEAT.test(body.by) ? body.by : null;
-    const stamp = { editedAt: new Date().toISOString(), editedBy: c.actedBy ?? c.person?.name ?? null, ...(by ? { askedBy: by } : {}) };
+    const stamp = { editedAt: new Date().toISOString(), editedBy: actorName(viewer, c), ...(by ? { askedBy: by } : {}) };
     let status = 409;
     if (sub === "workstreams/retire") {
       // Retired: it leaves the registry; its code is never used again, so its Needs you numbers stay its own. Rows tagged with it keep the tag.
@@ -1499,11 +1506,20 @@ async function answer(c, body, { daemon, json, res }) {
     ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
 }
+/** Who a Decisions record says decided: the verified actor by id and name; anyone with no person of their own here, by the email they
+ *  signed in with. Behind a door, someone with no person here decides as themselves only: the write goes as the card's person (writerFor),
+ *  but the record never takes that person's id or name, so Decisions never names them or marks it "you" for them.
+ *  @param {any} c @param {unknown} actor @returns {{ actorId: string | null, name: string }} */
+export function decidedBy(c, actor) {
+  if (c.door && !c.verified) return { actorId: null, name: c.actedBy ?? DOOR_SOMEONE };
+  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : (c.door ? null : c.person?.entityId) ?? actor;
+  const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((/** @type {any} */ h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
+  return { actorId: /** @type {any} */ (actorId), name: String(name) };
+}
 async function decide(c, daemon, it, body, actor) {
   const { recordFromAnswer } = await import("./lib/decision-from-answer.mjs");
   // Who decided: the verified actor by name; anyone with no person of their own here, by the email they signed in with.
-  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : (c.door ? null : c.person?.entityId) ?? actor;
-  const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
+  const { actorId, name } = decidedBy(c, actor);
   return recordFromAnswer(daemon, { it, choices: body.choices, text: body.text, edit: body.decision, person: { entityId: actorId }, name, actor })
     .catch(() => ({ ok: false, why: "This decision couldn't be saved to Decisions." }));
 }

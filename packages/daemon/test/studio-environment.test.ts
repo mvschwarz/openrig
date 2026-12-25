@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { localStudioComposition, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
 import { readStudioEnvironment, type StudioEnvironment } from "../src/domain/studio-environment.js";
-import { helperPorts, serverHooksRefusal, StudioStaysOff } from "../src/domain/studio-startup.js";
+import { helperPorts, serverHooksRefusal, startManagedStudio, StudioStaysOff } from "../src/domain/studio-startup.js";
 
 const options = (): LocalStudioCompositionOptions => ({
   uiEntry: "/payload/ui/server/host.mjs", uiConfigFile: "/studio/ui.json", uiPort: 24440, sdkPort: 25550,
@@ -136,7 +136,7 @@ describe("reading the environment file", () => {
   // What can't be used keeps Studio off; an owner or mode only warns, once, and Studio runs.
   it("the door file cases: what can't be used stops it, and an owner or mode only warns", async () => {
     const { cases } = JSON.parse(readFileSync(join(__dirname, "fixtures", "door-file-cases.json"), "utf8")) as { cases: Array<{
-      name: string; file?: string; dir?: string; owner?: string; missing?: boolean; directory?: boolean; link?: boolean; ok: boolean; why?: string; warnings?: string[] }> };
+      name: string; file?: string; dir?: string; owner?: string; missing?: boolean; directory?: boolean; link?: boolean; unreadable?: boolean; ok: boolean; why?: string; warnings?: string[] }> };
     for (const c of cases) {
       const d = mkdtempSync(join(tmpdir(), "door-case-")), folder = join(d, "door"); mkdirSync(folder);
       let file = join(folder, "door.mjs");
@@ -146,6 +146,7 @@ describe("reading the environment file", () => {
       if (c.link) { const l = join(d, "link.mjs"); symlinkSync(file, l); file = l; }
       const owner = c.missing || c.directory ? 0 : statSync(file).uid;
       if (c.owner === "other" && owner === 0) continue;   // root's file is always accepted
+      if (c.unreadable && process.getuid?.() === 0) continue;   // root reads any file
       const env = join(d, "studio-environment.json"); writeFileSync(env, JSON.stringify({ door: file }));
       const lines: string[] = [];
       const uid = c.owner === "other" ? owner + 1 : owner;
@@ -194,6 +195,28 @@ describe("a studio.json that names server hooks", () => {
     expect(await serverHooksRefusal(studioJson, "door.mjs", real)).toBeUndefined();
     expect(await serverHooksRefusal(studioJson, door, real)).toBeUndefined();
     expect(await serverHooksRefusal(studioJson, "other.mjs", real)).toBeInstanceOf(StudioStaysOff);
+    // Behind a door, an empty or false value would put the SDK on local-owner admission (it reads studio.json's before Core's): refused.
+    for (const v of ["", "  ", false, 0]) expect(await serverHooksRefusal(studioJson, v, real), JSON.stringify(v)).toBeInstanceOf(StudioStaysOff);
+    expect(await serverHooksRefusal(studioJson, null, real)).toBeUndefined();
+    // With no door, an empty value changes nothing, as before.
+    for (const v of ["", false, 0]) expect(await serverHooksRefusal(studioJson, v), JSON.stringify(v)).toBeUndefined();
     expect((await serverHooksRefusal(studioJson, "door.mjs"))?.message).toContain("isn't the door in studio.environment_file");
+  });
+});
+
+describe("a saved UI port beside a declared one", () => {
+  // A declared port of 65535, saved by the last start, failed the saved pair's check on the next one (its partner would be 65536) and kept
+  // Studio off for good. A declared port wins, so the saved one isn't read; with the declaration gone, a saved 65535 is no saved port.
+  const start = (studioDir: string, environmentFile?: Partial<StudioEnvironment>) => startManagedStudio({
+    payload: { sdkRoot: join(studioDir, "no-sdk"), uiEntry: join(studioDir, "unused"), releaseDescriptor: join(studioDir, "none.json") },
+    studioDir, roots: {}, coreVersion: "0.0.0", environment: {}, ...(environmentFile ? { environmentFile } : {}),
+  } as unknown as Parameters<typeof startManagedStudio>[0]).then(() => null, (e: unknown) => e as Error);
+  const saved = (port: number) => { const d = mkdtempSync(join(tmpdir(), "studio-saved-")); mkdirSync(join(d, ".runtime/core"), { recursive: true });
+    writeFileSync(join(d, ".runtime/core/studio-ui.json"), JSON.stringify({ port })); return d; };
+  it("a declared port starts past a saved 65535; with none declared, a saved 65535 is no saved port, and an impossible one is refused", async () => {
+    expect((await start(saved(65535), { port: 65535, door: "/x/door.mjs" } as Partial<StudioEnvironment>))?.message ?? "").not.toMatch(/Saved Studio UI port is not usable/);
+    // With the declaration gone, a saved 65535 is no saved port: Studio isn't kept off by it.
+    expect((await start(saved(65535)))?.message ?? "").not.toMatch(/Saved Studio UI port is not usable/);
+    expect((await start(saved(70000)))?.message).toMatch(/Saved Studio UI port is not usable/);
   });
 });

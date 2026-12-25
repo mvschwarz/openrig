@@ -401,6 +401,8 @@ export function checkDoorFile(file, { uid = process.getuid?.(), fsi = fs, warn =
   let real; try { real = fsi.realpathSync(file); } catch { bad("can't be read"); }
   const st = fsi.statSync(real);
   if (!st.isFile()) bad("isn't a regular file");
+  // A file this process can't read (mode 000, say) would pass the checks above and then fail to load: refused here, as Core refuses it.
+  try { fsi.accessSync(real, fs.constants.R_OK); } catch { bad("can't be read"); }
   const say = (why) => warn(`[studio] warning: the door ${file} ${why}`);
   if (st.mode & 0o002) say("is writable by every user on this computer");
   if (uid !== undefined && st.uid !== uid && st.uid !== 0) say("belongs to another user");
@@ -471,21 +473,35 @@ export function admitUpgrade(door, req, socket, head, ms = DOOR_TIMEOUT_MS) {
  *  answered is closed outright. False when it may not open at all:
  *  `exp` already past or not a number, or a register that throws. A principal with neither keeps the connection as before. */
 export function holdSession(socket, principal, now = Date.now, { graceMs } = {}) {
+  return holdWhileSignedIn(principal, now, () => ({ close: closeWithFrame(socket, { graceMs }), ended: (fn) => socket.once("close", fn) }));
+}
+/** The same hold for a long HTTP answer behind a door (Live's event stream): the response is ended (destroyed) at `exp` or when the
+ *  session ends, so nothing more reaches a person whose sign-in is over. The page's EventSource then asks again, and the door answers that.
+ *  False when it may not start at all, as for holdSession. */
+export function holdResponse(res, principal, now = Date.now) {
+  return holdWhileSignedIn(principal, now, () => ({ close: () => res.destroy(), ended: (fn) => res.once("close", fn) }));
+}
+/** The one rule both holds share: `start()` is called only once the connection may open and is held, and gives close(why) and ended(fn),
+ *  which runs fn when the connection goes (its timer cleared, its session unregistered). */
+function holdWhileSignedIn(principal, now, start) {
   const hasExp = principal?.exp !== undefined && principal?.exp !== null;
   const sessions = principal?.sessions;
   const holds = sessions && typeof sessions.register === "function";
   const left = hasExp ? Number(principal.exp) * 1000 - now() : 0;
   if (hasExp && (!Number.isFinite(left) || left <= 0)) return false;
   if (!hasExp && !holds) return true;
-  const close = closeWithFrame(socket, { graceMs });
+  const { close, ended } = start();
   if (hasExp) {
-    const t = setTimeout(() => close(EXPIRED), Math.min(left, 2 ** 31 - 1));
-    socket.once("close", () => clearTimeout(t));
+    // A timer holds at most 2^31-1 ms (about 24.8 days): a later exp waits in steps, and closes only once exp has passed.
+    let t;
+    const wait = () => { const rest = Number(principal.exp) * 1000 - now(); if (rest <= 0) { close(EXPIRED); return; } t = setTimeout(wait, Math.min(rest, 2 ** 31 - 1)); };
+    t = setTimeout(wait, Math.min(left, 2 ** 31 - 1));
+    ended(() => clearTimeout(t));
   }
   if (holds) {
     let unregister;
     try { unregister = sessions.register(principal.session, (why) => close(sessionEnd(why))); } catch { return false; }
-    socket.once("close", () => { try { if (typeof unregister === "function") unregister(); } catch { /* the session's own bookkeeping */ } });
+    ended(() => { try { if (typeof unregister === "function") unregister(); } catch { /* the session's own bookkeeping */ } });
   }
   return true;
 }
@@ -1375,7 +1391,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const ASK_FIELDS = ["body", "destinationSession", "hostId", "nudge", "sourceSession", "summary", "tags"];
   const studioAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(ASK_FIELDS)
-    && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && /^acted-by:[^\s,]{1,200}$/.test(b.tags[1]))) && b.nudge === true
+    && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && (/^acted-by:[^\s,]{1,200}$/.test(b.tags[1]) || b.tags[1] === "acted-by:Someone signed in to this Studio"))) && b.nudge === true
     && typeof b.hostId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(b.hostId) && b.hostId !== "local"
     && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
     && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
@@ -2940,7 +2956,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (bad) return json(res, 403, { ok: false, why: bad });
     const viewer = viewerOf(req, cfg);
     // Live (live.mjs): a person's view through the door, never the agent port or the local socket (both answered above).
-    if (p === "/api/live/stream" && req.method === "GET") return serveLive(req, res, live);
+    // Behind a door, the stream lasts only as long as the sign-in that opened it (holdResponse), as a live socket does.
+    if (p === "/api/live/stream" && req.method === "GET") {
+      if (req.openrigPrincipal && !holdResponse(res, req.openrigPrincipal)) return doorRefusal(req, res, 403);
+      return serveLive(req, res, live);
+    }
     if (p === "/api/live/usual" && req.method === "GET") { const r = await liveReads.usual(); return json(res, r.status, r.body); }
     if (p === "/api/live/page" && req.method === "GET") { const r = await liveReads.page(new URL(req.url, "http://studio").searchParams); return json(res, r.status, r.body); }
     if (p === "/api/live/open" && req.method === "GET") { const r = await liveReads.open(); return json(res, r.status, r.body); }
@@ -3976,6 +3996,7 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       };
       filter = wsInputFilter({ allow: async (payload) => (await running()) || watchFrame(payload) });
       filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
+      socket.once("openrig-revoked", () => filter?.revoke?.());   // the sign-in ended: input still being decided doesn't reach Core
     } else {
       if (typeof paired !== "function") return refuse(socket, 404, "Not Found");
       let id, seat, t; try { id = decodeURIComponent(pm[1]); seat = decodeURIComponent(pm[2]); } catch { return refuse(socket, 400, "Bad Request"); }
@@ -3987,6 +4008,7 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
         const machineId = t.machine.id, seatId = t.seat;
         filter = wsInputFilter({ allow: async (payload) => (await typing(machineId, seatId, { stale: true }).catch(() => "unknown")) === "on" || watchFrame(payload) });
         filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
+        socket.once("openrig-revoked", () => filter?.revoke?.());
       }
     }
     // The pane's size: a viewer that asked for it (?geometry=1, as a paired terminal does) gets Core's geometry frames, which Core's

@@ -106,6 +106,9 @@ export function closeWithFrame(socket, { graceMs = CLOSE_GRACE_MS } = {}) {
     // The browser's side stops here: nothing more of it reaches the upstream. Its bytes are still read, and dropped, so its close frame
     // and its hang-up are taken. (unpipe pauses the socket; resume keeps it reading.)
     socket.unpipe();
+    // Whatever stands between the browser and the upstream (a terminal's input filter) stops delivering now too, a message it's still
+    // deciding included, independently of the grace allowed for telling the browser.
+    socket.emit("openrig-revoked");
     socket.on("data", () => {});
     socket.resume();
     if (!ws) return destroy();   // no WebSocket on it (yet): nothing to frame

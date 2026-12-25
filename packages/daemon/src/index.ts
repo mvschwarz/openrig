@@ -11,6 +11,7 @@ import { readStudioEnvironment } from "./domain/studio-environment.js";
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
+import { installStudioApp } from "./domain/studio-install-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -761,6 +762,17 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         }
       });
       // A failed request is reported to its caller; it never poisons later repair or shutdown.
+      studioRepair = operation.then(() => {}, () => {});
+      return operation;
+    };
+    // Add an app (studio-install-app.ts): the Studio's own SDK installer, then the runtime's report on it. No restart: the running SDK
+    // picks the new registration up. It waits behind any repair already under way, as a disable does.
+    deps.installStudioApp = (source, opts) => {
+      const operation = studioRepair.then(() => {
+        studioAbort.signal.throwIfAborted();
+        const workspace = process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
+        return installStudioApp({ workspace, source, ...(opts?.provider ? { provider: opts.provider } : {}), ...(opts?.replace ? { replace: true } : {}) });
+      });
       studioRepair = operation.then(() => {}, () => {});
       return operation;
     };

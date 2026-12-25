@@ -30,7 +30,7 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 
 | Key | What it does |
 |---|---|
-| `door` | Required. The absolute path of the door module. It must be a regular file (links are resolved), not writable by every user, owned by the daemon's user or root, in a folder not writable by every user. |
+| `door` | Required. The absolute path of the door module. It must be a regular file the daemon's user can read (links are resolved); anything else keeps Studio off. Its owner and modes only warn, once, and Studio runs: a module another user (not root) owns, one every user can write, or one in a folder every user can write (not a sticky one). Keep it owned by root or the daemon's user and not writable by others. |
 | `port` | Optional. A stable loopback port for the UI, from 1024 to 65535: the endpoint your tunnel or proxy points at. Without it OpenRig chooses a port, saves it and keeps it while it's free, but moves it if it's taken; a declared port never moves, and if it's taken Studio stays off and says so. Studio still listens on 127.0.0.1 only. |
 | `origins` | Optional. The https addresses people open Studio at, each exactly `https://host` or `https://host:port`. Studio accepts them as Host and Origin. |
 | `previews` | Optional. The UI's preview slots, a list of 1 to 8: each a port from 1024 to 65535, or { port, origin } with the https origin a preview on that slot is reached at (your door's own name for it, through your tunnel). They're the loopback listeners Studio opens your team's running dev servers on, one per open preview, each on its own origin. Without it they're the UI port +41 to +44. |
@@ -41,6 +41,15 @@ file can't be read, isn't JSON, names no door, or fails any check, **Studio stay
 never starts without the door it was given. Unset the setting to go back to the local Studio.
 
 A `studio.json` that names `serverHooks` is accepted only when it names this same door; any other keeps Studio off.
+
+### Admit only people you'd trust with OpenRig's user
+
+Someone your door admits can type into an agent's terminal, or ask an agent, and agents work as the same user OpenRig runs as. So
+they can change anything that user can, including the door module, its environment file and the `studio.environment_file` setting
+that names them, and the change takes effect at Studio's next start. Studio doesn't refuse edits to these files in Files, because
+that would protect nothing. Keep both files outside every folder Studio shows and out of the agents' working folders, owned by root
+and not writable by OpenRig's user, so they aren't changed by accident. But admit only people you'd trust with OpenRig's user on
+this computer.
 
 ## Writing a door
 
@@ -110,6 +119,9 @@ The principal is the contract's, `{ email?, workspace?, access?, exp?, session?,
   isn't waited for. Within 2 seconds of the close, if the frame under way hasn't finished or the browser hasn't hung up
   after the close frame, the connection is dropped (without a close frame, if none went yet). A connection whose upgrade
   hasn't been answered yet is closed outright, since there is no WebSocket to close.
+- **Live's event stream** (`/api/live/stream`, the long answer that tells an open Work, Needs you or Live page when
+  work moves) is held the same way: at `exp`, or your `onClose`, the answer ends. The page's stream then asks again,
+  and your door answers that request as it answers any other.
 
 While your sign-in's issuer can't be reached, a door that checks each sign-in with it may keep admitting a person it
 last saw signed in, until the principal's `exp`. So a sign-out, or a removal by the machine's owner, that happens during

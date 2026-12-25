@@ -9,11 +9,12 @@
 //   POST /<id>/change         { decision, reason?, title?, kind?, viewKey }  → a new record that replaces it; the citing rows are told
 //                             { reach: slice|mission|project, viewKey }      → the same decision, applying more or less widely
 //   POST /<id>/retire         { viewKey }                                     → archived; the citing rows are told
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import { normalize, personOf } from "./lib/context.mjs";
 import { historyOf, citationsOf, sentenceFor, askOf, writeRecord, archive, markRetired, noticeCiters, usedBy, DECISION_ID, cachedAll, cachedCites, invalidateDecisions } from "./lib/decisions.mjs";
 import { oneLine, REACH, reachScope, reachOf, reachesIn, areaKey, covers } from "./lib/decision-record.mjs";
 import { nodeNames } from "./work.mjs";
-import { askerArea } from "./lib/decision-area.mjs";
+import { askReach } from "./lib/decision-area.mjs";
 import { actingAs, actedByOf, writerFor } from "./needs.mjs";
 
 const PART = /^[A-Za-z0-9][\w.-]{0,120}$/;
@@ -85,19 +86,16 @@ export async function handle(req, res, args) {
 
   if (req.method === "GET" && parts[0] === "names" && parts.length === 1) {
     const qp = new URLSearchParams(query);
-    let node = Object.fromEntries(["project", "mission", "slice"].map((k) => [k, qp.get(k) ?? ""]));
-    // An ask with no work tags of its own: ?asker=<seat> names its area from the asker's open work (decision-area.mjs), the area its
-    // Decide records. No area there: no names and no reach, as for any ask without a project.
-    let area;
-    if (!node.project && qp.get("asker")) {
-      area = await askerArea(daemon, qp.get("asker"));
-      // With no area, a Standing answer reaches the asker's whole rig: say so (the card shows it and sends reach 'rig').
-      const rig = String(qp.get("asker")).split("@")[1] ?? "";
-      if (!area) return json(res, 200, { ok: true, names: PART.test(rig) ? { rig } : {}, reaches: [], area: null, ...(PART.test(rig) ? { reach: "rig" } : {}) });
-      node = { project: area.project, mission: area.mission ?? "", slice: area.slice ?? "" };
-    }
-    if (!node.project || Object.values(node).some((v) => v && !PART.test(v))) return json(res, 400, { ok: false, why: "Which work?" });
-    return json(res, 200, { ok: true, names: await nodeNames(cfg?.roots, node), reaches: reachesIn(node), ...(area ? { area } : {}) });
+    const node = Object.fromEntries(["project", "mission", "slice"].map((k) => [k, qp.get(k) ?? ""]));
+    if (Object.values(node).some((v) => v && !PART.test(v))) return json(res, 400, { ok: false, why: "Which work?" });
+    // The same askReach the Decide saves with (decision-area.mjs): the ask's own project or mission, else its asker's open work
+    // (?asker=<seat>), else none: a Standing answer then reaches the asker's whole rig, and the card shows that and sends reach 'rig'.
+    // `reach` is the level the card starts on.
+    if (!node.project && !node.mission && !qp.get("asker")) return json(res, 400, { ok: false, why: "Which work?" });
+    const rf = await askReach(daemon, { ...node, asker: qp.get("asker") ?? "" });
+    if (rf.unread) return json(res, 200, { ok: true, names: {}, reaches: [], area: null, unread: true });
+    if (!rf.area) return json(res, 200, { ok: true, names: rf.rig ? { rig: rf.rig } : {}, reaches: [], area: null, ...(rf.rig ? { reach: "rig" } : {}) });
+    return json(res, 200, { ok: true, names: await nodeNames(cfg?.roots, rf.area), reaches: rf.reaches, reach: rf.reach, ...(rf.fromAsker ? { area: rf.area } : {}) });
   }
 
   if (req.method === "GET" && parts[0] === "agent" && parts.length === 2) {
@@ -181,10 +179,11 @@ export async function handle(req, res, args) {
   const scope = reach ? { ...reachScope(area, reach), rig: old.scope.rig } : old.scope;
   const decision = only ? old.decision : oneLine(body?.decision);
   if (!decision) return json(res, 400, { ok: false, outcome: "refused", why: "Say what the decision is now." });
-  // With no work area, a Standing decision reaches the whole rig, so it's saved Standing only when
-  // the page showed that and sent reach 'rig' (the Change form does); never a reach the person wasn't shown.
+  // With no work area (no project and no mission), a Standing decision reaches the whole rig, so it's saved Standing only when
+  // the page showed that and sent reach 'rig' (the Change form does); never a reach the person wasn't shown. A mission with no
+  // project (a kernel's asks) is an area, as askReach has it, so its decision changes within that mission like any other.
   const nextKind = !only && ["standing", "one-time"].includes(body?.kind) ? body.kind : old.kind;
-  if (nextKind === "standing" && !area.project && body?.reach !== "rig") {
+  if (nextKind === "standing" && !area.project && !area.mission && body?.reach !== "rig") {
     return json(res, 400, { ok: false, outcome: "refused", why: "With no project, this would apply to all of the rig's work. Open the decision again to see that, then save." });
   }
   const title = only ? old.title : oneLine(body?.title) || `${old.title.split(":")[0]}: ${decision}`.slice(0, 120);
@@ -225,10 +224,13 @@ export async function handle(req, res, args) {
 /** Who decided, as an id: the verified actor's when the host sent the split, else the viewed person's (a Change once recorded the
  *  VIEWED person's id beside the actor's name), else the address it was written as. */
 function actorIdOf(viewer, person, actor) { return viewer?.actorEntityId || (viewer?.actorLocal === false ? null : person?.entityId) || actor; }   // behind a door the view never acts
+export { DOOR_SOMEONE };
 /** Who decided: the verified actor's name when the host sent the split; someone with no person of their own here, by the email they
  *  signed in with; else the viewed person's. */
 function nameOf(viewer, person, actedBy) {
   if (!viewer?.actorEntityId && typeof actedBy === "string" && actedBy.includes("@") && !actedBy.endsWith("@host")) return actedBy;
+  // Behind a door the view never names who acted: someone admitted with no person and no email here is said as that, never the viewed person.
+  if (viewer?.actorLocal === false && !viewer?.actorEntityId) return DOOR_SOMEONE;
   const id = viewer?.actorEntityId || person?.entityId;
   return (id && viewer?.people?.find((h) => h.id === id)?.name) || (id && id === person?.entityId ? person.name : null) || id || "Someone at this computer";
 }
