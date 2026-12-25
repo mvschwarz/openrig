@@ -180,7 +180,7 @@ commands; if the two ever differ, this step is right.
   kernel then reads as blocked on Claude's sign-in. When that happens, don't ask them to run `claude auth login`: ask
   them to run `rig daemon stop` and then `rig daemon start` in their own terminal, where their token is set, then read
   `rig status` again. You never handle the token yourself.
-  Keep it. Then check who answers OpenRig's questions ("Before the first send" below; the details are in references/joining-and-people.md) before you hand over
+  Keep the kernel. Then check who answers OpenRig's questions ("Before the first send" below; the details are in references/joining-and-people.md) before you hand over
   the goal: if no one is registered, make that offer, whether or not the start's output named it, and register only
   on the person's yes.
 - **Read OpenRig's world and the project's install:** once it's running, `rig context work-install --deliver` prints
