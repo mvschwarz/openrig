@@ -338,7 +338,9 @@ it("the reader keeps the oracle's verdicts; only a newer, generation-valid moved
 });
 
 it("the production scheduler keeps a current Claude prompt alert when an older Stop arrives later", async () => {
-  const f = fixture();
+  // The pane shows the dialog throughout: a request no dialog confirms is held for 5 minutes only (#896), and this climb
+  // runs a day.
+  const f = fixture("claude-code", async () => true);
   await f.hook("Notification", "permission_prompt", 600_000);
   const { repo } = await refuseAndClimb(f, "blocked");
   const alerts = () => repo.list({ state: ["pending", "in-progress", "blocked"], limit: 1000 })

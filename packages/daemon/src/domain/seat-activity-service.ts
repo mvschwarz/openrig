@@ -85,6 +85,11 @@ export function startSeatPollers(
 }
 /** Allow automatic review to settle before checking the visible human prompt. */
 export const PERMISSION_REQUEST_GRACE_MS = 3_000;
+/** How long a Claude permission request is held with no dialog recognized on its pane: from its notification, or from the
+ *  last read that showed a dialog. Past it, only a dialog showing now holds it, so a request whose dialog expired, or was
+ *  never recognized, stops refusing the seat's wakes (#896). About a held dialog's own lifetime, and the same as
+ *  PermissionStopObservations'. */
+export const PERMISSION_UNCONFIRMED_LIFETIME_MS = 5 * 60_000;
 
 /**
  * Slice 15 — daemon owner of the `terminal-active` primitive.
@@ -374,7 +379,12 @@ export class SeatActivityService {
         // scoped batch or turn boundary can settle their unseen notifications.
         request.seen ||= visible === true && (!claude || seat.permissions.size === 1);
         request.showing = visible === true;
-        request.confirmed = visible !== false || (claude && !request.seen);
+        if (visible === true) request.evidenceMs = this.now().getTime();
+        // Claude: a dialog showing holds it. Otherwise it's held for a bounded time from its notification or the last dialog
+        // seen: through an unreadable pane, and through a clear one while no dialog was ever attributed to it.
+        request.confirmed = claude
+          ? visible === true || (this.now().getTime() - request.evidenceMs < PERMISSION_UNCONFIRMED_LIFETIME_MS && (visible === null || !request.seen))
+          : visible !== false;
         request.nextCheckMs = this.now().getTime()
           + (visible === false && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
         if (claude && !request.confirmed) seat.permissions.delete(id);
@@ -679,7 +689,7 @@ export class SeatActivityService {
       if (claude && previousRequest && Date.parse(evidence.observedAt) < Date.parse(previousRequest.observedAt)) return;
       seat.permissionRevision++;
       if (claude || !seat.permissions.has(request.id)) {
-        seat.permissions.set(request.id, { sinceMs: this.now().getTime(), observedAt: evidence.observedAt,
+        seat.permissions.set(request.id, { sinceMs: this.now().getTime(), evidenceMs: this.now().getTime(), observedAt: evidence.observedAt,
           hookAgentId: request.hookAgentId, confirmed: claude, seen: false, showing: false, nextCheckMs: 0 });
       }
     } else if ((evidence.rung === "lifecycle-hooks" && (evidence.activity === "idle-at-prompt" || evidence.permissionResolved
@@ -1346,6 +1356,9 @@ interface SeatLadderState {
   /** `seen`: the pane has shown this request's prompt at some read (the tracker's latch). `showing`: the latest read showed it,
    *  which is what makes a confirmation verified now (permissionVerified). */
   permissions: Map<string, { sinceMs: number; observedAt: string; hookAgentId?: string | null;
+    /** The request's latest positive evidence: its notification, or the last read that showed a dialog
+     *  (PERMISSION_UNCONFIRMED_LIFETIME_MS counts from it). */
+    evidenceMs: number;
     confirmed: boolean; seen: boolean; showing: boolean; nextCheckMs: number }>;
   /** The `verified` last recorded with a held prompt (permissionPromptChanged); undefined while none is held. */
   permissionVerifiedRecorded?: boolean;

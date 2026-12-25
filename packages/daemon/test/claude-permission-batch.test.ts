@@ -151,6 +151,24 @@ describe("Claude tool-batch completion resolves its permission notification", ()
     expect(subject.count()).toBe(0);
   });
 
+  // #896 case 4: two actors pending, so the one dialog is never attributed and neither is seen. Once 5 minutes pass with no
+  // dialog recognized, neither holds the seat; while one shows, both do.
+  it("drops two unattributed actors' requests once 5 minutes pass with no dialog recognized", async () => {
+    const subject = fixture();
+    await subject.hook("Notification");
+    await subject.hook("Notification", { agent_id: "child-1" });
+    subject.reader.mockResolvedValue(true);
+    subject.advance(1_000);
+    await subject.service.pollSeat(subject.sessionName);
+    subject.reader.mockResolvedValue(false);
+    subject.advance(4 * 60_000);
+    await subject.service.pollSeat(subject.sessionName);
+    expect(subject.count()).toBe(2);
+    subject.advance(61_000);
+    await subject.service.pollSeat(subject.sessionName);
+    expect(subject.count()).toBe(0);
+  });
+
   it("uses the current node identity when a relay only carries nodeId", async () => {
     const subject = fixture();
     await subject.hook("Notification");

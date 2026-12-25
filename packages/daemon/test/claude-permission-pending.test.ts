@@ -108,6 +108,44 @@ describe("Claude permission episodes share the permission poller", () => {
     expect(subject.count()).toBe(0);
   });
 
+  // #896 (the report and reproduction are Kayhusk's): a request no dialog on the pane confirms is held for a bounded time,
+  // not forever. Case 3: never recognized, the pane clear; and a pane that can't be read at all. Each drops once 5 minutes
+  // pass with no recognized dialog, so the seat's wakes are no longer refused.
+  it.each([false, null])("drops a never-recognized request after 5 minutes with the pane reading %s", async visible => {
+    const subject = fixture();
+    subject.visible(visible);
+    subject.hook();
+    await subject.tick(0);
+    await subject.tick(4 * 60_000);
+    expect(subject.count()).toBe(1);
+    await subject.tick(61_000);
+    expect(subject.count()).toBe(0);
+    expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code", true);
+  });
+
+  // Case 2: recognized, then a screen that can't be read: held for 5 minutes from the last time the dialog was seen.
+  it("drops a recognized request 5 minutes after its dialog was last seen, when the pane can't be read since", async () => {
+    const subject = fixture();
+    subject.hook();
+    await subject.tick(0);
+    await subject.tick(2 * 60_000);
+    expect(subject.count()).toBe(1);
+    subject.visible(null);
+    await subject.tick(4 * 60_000);
+    expect(subject.count()).toBe(1);
+    await subject.tick(61_000);
+    expect(subject.count()).toBe(0);
+  });
+
+  // A dialog recognized on the pane is positive evidence: it holds however long it stays up.
+  it("holds a request whose dialog the pane keeps showing, however long", async () => {
+    const subject = fixture();
+    subject.hook();
+    await subject.tick(0);
+    for (let i = 0; i < 4; i++) await subject.tick(5 * 60_000);
+    expect(subject.count()).toBe(1);
+  });
+
   it("retains seen attention across a missing capture and only persists transitions", async () => {
     const subject = fixture();
     subject.hook();
