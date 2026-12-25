@@ -140,6 +140,11 @@ function main(argv) {
   }
   if (args[0] === "cite") {
     if (!args[1] || !args[2]) { console.error("cite <decision id> <your queue row>"); process.exit(2); }
+    // Cite only a decision that's still in force: one changed or retired meanwhile would be cited after its notice went out, and the
+    // row would never hear of it.
+    let d = null; try { d = readAll().find((x) => x.id === args[1]); } catch { /* unread: cite as asked */ }
+    if (d?.status === "changed") { console.error(`${args[1]} was changed: read ${d.replacedBy} (node decisions.mjs show ${d.replacedBy}) and cite that if it applies. Nothing was cited.`); process.exit(1); }
+    if (d?.status === "retired") { console.error(`${args[1]} was retired: agents no longer follow it. Nothing was cited.`); process.exit(1); }
     // Many rows cite one decision, so the stream's "other work is already linked" advice doesn't apply: only the outcome is printed.
     try { execFileSync(RIG, ["stream", "act", args[1], "--work", args[2]], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
     catch (e) { console.error(`Couldn't cite ${args[1]} on ${args[2]}: ${String(e?.stderr || e?.message || e).trim()}`); process.exit(1); }

@@ -62,6 +62,10 @@ The person can change or retire any decision. For each of your open rows that ci
 you did on that row against it, follow the new version from then on (cite the new id), say on that row what you changed, then close
 the notice. A changed decision's old id no longer applies.
 
+`cite` cites only a decision still in force: for a changed one it names the new id to read instead. A notice can still miss you,
+say if the person changed the decision just as you cited it, or the notice couldn't be delivered. So before you act on a decision
+again later, run the list or `show` it: a changed decision says what replaced it.
+
 A change can also move where a decision applies. If the notice says it "now applies only to <somewhere>, which doesn't include this
 row's work", it settles nothing on that row any more: don't cite it there. If the row still needs the choice, ask the person (see
 below) instead of carrying the old answer on. `show <id>` says where a Standing decision applies.

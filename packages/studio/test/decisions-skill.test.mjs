@@ -215,3 +215,22 @@ test("cite prints only its outcome; outside a seat the script says so in one lin
     assert.doesNotMatch(err, /at .*decisions\.mjs/);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
+
+// A decision changed or retired meanwhile isn't cited: its notice has gone out, so the row would never hear of it.
+test("cite refuses a changed or retired decision, naming what replaced it", () => {
+  const src = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/decisions/scripts/decisions.mjs", import.meta.url));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "decisions-stale-"));
+  try {
+    const body = (o) => JSON.stringify(JSON.stringify({ schema: "openrig.decision/v1", title: "T: x", decision: "x", kind: "one-time", decidedBy: { name: "Maya" }, at: "2026-11-23T09:10:00.000Z", scope: {}, ...o }));
+    const list = `[{"streamItemId":"decision-20261123-0910-a","streamSortKey":"1","archivedAt":null,"body":${body({ id: "decision-20261123-0910-a" })}},`
+      + `{"streamItemId":"decision-20261123-0911-b","streamSortKey":"2","archivedAt":null,"body":${body({ id: "decision-20261123-0911-b", replaces: "decision-20261123-0910-a" })}},`
+      + `{"streamItemId":"decision-20261123-0912-c","streamSortKey":"3","archivedAt":"2026-11-23 10:00:00","body":${body({ id: "decision-20261123-0912-c" })}}]`;
+    const fake = path.join(tmp, "rig");
+    fs.writeFileSync(fake, `#!/bin/sh\ncase "$1 $2" in\n  "stream list") cat <<'J'\n${list}\nJ\n ;;\n  "stream act") echo "acted $3" ;;\nesac\n`, { mode: 0o755 });
+    const env = { ...process.env, RIG_BIN: fake };
+    const run = (id) => { try { return { out: execFileSync(process.execPath, [src, "cite", id, "qitem-w"], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }), code: 0 }; } catch (e) { return { err: String(e.stderr), code: e.status }; } };
+    assert.match(run("decision-20261123-0910-a").err, /was changed: read decision-20261123-0911-b .*Nothing was cited\./);
+    assert.match(run("decision-20261123-0912-c").err, /was retired: .*Nothing was cited\./);
+    assert.equal(run("decision-20261123-0911-b").out.trim(), "Cited decision-20261123-0911-b on qitem-w.");
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});

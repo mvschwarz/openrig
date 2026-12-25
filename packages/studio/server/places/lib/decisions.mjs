@@ -174,8 +174,18 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
   // counted as not told (`skipped`), never read one by one inside the request.
   const all = [...new Set(cites.map((c) => c.qitemId))].filter((q) => QITEM.test(q)), rows = all.slice(0, max);
   let told = 0, missed = 0;
-  for (const q of rows) {
-    const one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
+  const seen = new Set();
+  for (const cited of rows) {
+    // A cited row handed on since is followed to the open row that carries its work now (8 hops at most), so the seat holding the
+    // work, not the one that handed it on, is told; work done under the old version came with it.
+    let q = cited, one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
+    for (let hop = 0; hop < 8 && one.status === 200 && (one.body?.state === "handed-off" || (one.body?.state === "done" && one.body?.closureReason === "handed_off_to")); hop++) {
+      const next = [one.body.closureTarget, one.body.handedOffTo].find((x) => typeof x === "string" && x.startsWith("qitem-") && QITEM.test(x));
+      if (!next) break;
+      q = next; one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
+    }
+    if (seen.has(q)) continue;
+    seen.add(q);
     if (one.status !== 200 || !["pending", "in-progress", "blocked"].includes(one.body?.state)) continue;
     const own = (typeof forRow === "function" && forRow(one.body)) || null, rowText = own?.text ?? text, rowSubject = own?.subject ?? subject;
     const a = await daemon.post("/api/mission-control/action", { verb: "annotate", qitemId: q, actorSession: actor, annotation: rowText, auditNotes: { operationId: `${opBase}-${q}`.slice(0, 80) } });
@@ -185,7 +195,7 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
     const what = typeof one.body.summary === "string" && one.body.summary ? ` ("${one.body.summary.slice(0, 120)}")` : "";
     const r = await daemon.post("/api/queue/create", {
       sourceSession: actor, destinationSession: owner, priority: "routine", tags: [...scope, NOTICE_TAG], summary: rowSubject.slice(0, 160),
-      body: `${rowText}\n\nYour open row ${q}${what} cited it. Check what you've done on that row against this, and say there what you changed.`,
+      body: `${rowText}\n\nYour open row ${q}${what} ${q === cited ? "cited it" : `carries work handed on from ${cited}, which cited it`}. Check what you've done on that row against this, and say there what you changed.`,
     });
     if (r.status >= 200 && r.status < 300) told++; else missed++;
   }
