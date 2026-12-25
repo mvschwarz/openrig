@@ -1628,10 +1628,10 @@ profiles:
     // (wrap-safe fragments: the source is hard-wrapped markdown)
     expect(content).toContain("A short or empty transcript can miss activity");
     expect(content).toContain("Ask for orientation if your rig hasn't provided it");
-    // The product decision to keep the boot overlay thin, pinned as absences: no operating-model SDLC and
-    // no skill-library routing may ride the default boot overlay (they are opt-in
-    // layers, delivered by profile/startup config, never hardcoded here).
-    expect(content).not.toContain("mission-slice-sop");
+    // The boot overlay stays thin: one light pointer to the mission-slice SOP skill, so continuing work is recorded where
+    // the web UI shows it, but none of the SDLC flow (no plan-lock steps) and no skill-library routing.
+    expect(content).toContain("mission-slice-sop");
+    expect(content).toContain("rig scope");
     expect(content).not.toContain("plan-lock");
     expect(content).not.toContain("openrig-user");
     expect(content).not.toContain("openrig-skills");

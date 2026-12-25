@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Network agent: reads that fail</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+</head>
+<body>
+<!-- A network agent's Conversation when one of its reads fails: an unconfirmed send stays unconfirmed until a real read settles it, and
+     an unknown request list never reads as "no messages". Driven by network-conversation-reads.mjs's window.harness; the ctx is fake. -->
+<script type="module" src="./network-conversation-reads.mjs"></script>
+</body></html>

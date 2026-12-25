@@ -66,7 +66,10 @@ These are separate projections:
 
 Situation composition selects fresh atoms for `fresh`, fresh plus handover atoms for
 `handover`, and post-compaction plus handover atoms for `post-compaction`. Runtime
-selection is Claude or Codex, with `any` atoms applicable to either. Required atoms join
+selection preserves each built-in or registered community harness's own name (`claude-code` uses the `claude`
+manifest key), with `any` atoms applicable to all.
+The request checks the daemon's existing community preset registration; unknown runtimes fail without a Claude
+fallback. Manifest validation checks name syntax independently of host registration. Required atoms join
 the selection; missing dependencies or runtime-incompatible dependencies fail composition.
 The output is ordered by atom order, then ID. Profile-only atoms are excluded from ordinary
 situation selection, but the dependency closure doesn't check that flag, so one can still join

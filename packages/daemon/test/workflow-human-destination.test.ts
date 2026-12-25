@@ -142,7 +142,9 @@ describe.each(["serial", "dependency"])("workflow registered-human selection at 
     });
     await expect(fail(i)).rejects.toMatchObject({ code: "fixture_storage_failure" });
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(exceptions()).toHaveLength(0);
+    // No failed-step item and nothing relabeled to a person: the only item is the refused projection's notice, to the
+    // declared agent owner.
+    expect(exceptions()).toMatchObject([{ destination_session: "worker@rig", tier: "mode2", tags: expect.stringContaining("exception:operation_refused") }]);
   });
   it("only an unavailable agent rig falls back to the registered human during admission", async () => {
     add("owner-one");

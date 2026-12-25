@@ -17,8 +17,9 @@ proof, verify-by-effect, honest receipts); rounds happen per-wave.
 
 ## The mechanics
 
-1. **PLAN:** wave entries in the plan of record; the planner shapes specs; the plan
-   authority locks them. Every slice gets a real workspace or proof has no home.
+1. **PLAN:** wave entries in the plan of record (the mission's `mission.yaml`
+   `arrangement.waves`, set with `rig scope mission set --wave <id> --slices <ids>`);
+   the planner shapes specs; the plan authority locks them. Every slice gets a real workspace or proof has no home.
 2. **DISPATCH:** batons fan out with EXCLUSIVE file territories. THE BRIEF IS THE
    UNIT: every assignment carries the goal, the acceptance criteria, the complete
    context routes (exact paths), the territory — and this standing grant: "Navigate
@@ -43,7 +44,9 @@ proof, verify-by-effect, honest receipts); rounds happen per-wave.
    the map off a cliff.
 3. **BUILD:** failing-test-first against a pristine base with committed final test
    bytes; freeze a single candidate revision; receipts cite the FINAL revision
-   (re-earned after any rebase).
+   (re-earned after any rebase). When the slice has QA, QA's find, fix and retest
+   loop runs inside the same assignment, before the freeze: a fix is part of the
+   build, not a new approval round. Review waits for the wave (step 5).
 4. **MERGE:** integrator-only, serially, verified at source each time (candidate
    parent equals pre-merge tip; changed files equal declared territory). Merge
    announcements are REBASE TRIGGERS for every open candidate.
@@ -73,6 +76,8 @@ fires for it alone); a big piece can even split across waves. This decouples wha
 older model conflated: mission and slice workspaces stay flexible organizational
 containers; waves are the separate layer that sequences work, assigns it, and prices
 its handling care. Care is a per-piece property, never a per-mission one.
+Risk prices that care: `sdlc-conventions.md` A5 gives the starting sizes (low,
+medium, high), and a high-risk slice is the kind that earns a wave of its own.
 
 ## When to use it
 

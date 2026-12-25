@@ -55,7 +55,7 @@ The full rules are in step 2, "Bring seat permission prompts to the person here"
   and all their words. Extra explanation doesn't turn their choice into yours. When you must decide whether an
   action meets a condition, or apply their standing rule, use the same command/tool with `reason` and `personSaid`,
   without `relay`. For example, "decide read-only git prompts" can cover `git status`: record your decision under
-  those words, not a fresh yes from them. `reason` alone doesn't record a person's own answer as a relay. Then, unless it's still running, start the background wait again before you end your turn
+  those words, not a fresh yes from them. `reason` alone doesn't record a person's own answer as a relay. Then, unless it's still running, start the next background wait before you end your turn
   (step 2), so the next prompt reaches you. Before you decide one under a standing instruction of theirs ("don't ask
   me about test runs"), read what the command touches, such as the files a test writes, and check it against what they
   asked to be asked about: if it's on that list, ask them. A relay is recorded as relayed by you, and unconfirmed,

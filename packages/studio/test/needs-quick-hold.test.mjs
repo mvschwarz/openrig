@@ -1,0 +1,133 @@
+// A on an open Needs you card holds its answer 5 s with Undo before it sends ("Answering in 5 s · Undo"): Core can't reopen an answered ask.
+// The send is the one A made before: the option the person chose, else the recommendation, the same body. Undo sends nothing and puts the
+// card back as it was. The hold lives outside the page, so moving within Studio (a new main(), the old signal aborted: another card, the
+// list) never drops it; only Undo does. A permission pick and the full form's Decide still send at once. The page's own key and click
+// handlers on fake timers; the answer is counted at the page's api.
+import test, { beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import needs, { answerTiming, ANSWER_WORDS, _dropHolds } from "../web/places/needs/index.mjs";
+import { fakeEl } from "./browser/tpl-string.mjs";
+
+let saved;
+beforeEach(() => { saved = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
+  globalThis.document = { querySelector: () => ({}) }; globalThis.location = { pathname: "/needs", search: "" }; globalThis.CSS = { escape: (s) => s }; });
+afterEach(() => { _dropHolds(); for (const [k, v] of Object.entries(saved)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v; });
+
+const q1 = { id: "q1", question: "Ship it?", options: [{ id: "yes", label: "Ship it", recommended: true }, { id: "no", label: "Not yet" }] };
+// Each test its own item and view: the page keeps a view's answers for the session.
+const decision = (id) => ({ id, title: "Ship the release?", revision: "dr-1", layer: "current", open: true, assignee: { kind: "you", address: "maya@external" },
+  from: { kind: "agent", name: "dev-build", address: "dev-build@team" }, reference: { ref: "GEN-0042" }, ask: { intent: "decision", questions: [q1], answers: {} } });
+const prompt = (id) => ({ ...decision(id), title: null, askedIn: "conversation", permission: { lead: "dev-build asks to run:", command: "npm test" },
+  ask: { intent: "decision", questions: [{ id: "q1", question: "Allow?", options: [{ id: "allow", label: "Allow once", recommended: true }, { id: "deny", label: "Deny" }] }], answers: {} } });
+const el = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelector: () => null, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; } });
+/** A Studio page source: its ctx (counting posts) and main() on a route, each call a new page (its own signal), as a navigation is. */
+function studio(view, items) {
+  const posts = [];
+  const closed = { ...items[0], open: false, ask: { ...items[0].ask, recorded: { text: "Ship it", by: { kind: "you" } } } };
+  const ctx = { api: async (/** @type {string} */ u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), { ok: true, outcome: "recorded", item: closed })
+    : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true }),
+    href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } };
+  let ac = null;
+  const open = async (/** @type {any} */ route, e = el()) => { ac?.abort(); ac = new AbortController(); await needs.main(e, { layer: "current", stream: "all", ...route }, ctx, ac.signal); return e; };
+  return { posts, open };
+}
+const settle = async () => { for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r)); };
+const headOf = (/** @type {string} */ id) => { const h = { getAttribute: (/** @type {string} */ k) => (k === "data-open" ? id : null), closest: (/** @type {string} */ s) => (s === ".hd[data-open]" ? h : null) }; return h; };
+const pressA = (e, id) => e.listeners.keydown({ key: "a", target: headOf(id), preventDefault() {} });
+const click = (e, dataset) => e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset }) } });
+const heldRow = (id) => new RegExp(`<div class="nd-quick" data-held="${id}"><span role="status" data-answering="${id}">Answering in 5 s ·</span> <button class="or-link" type="button" data-undo="${id}">Undo</button></div>`);
+const fake = (t) => t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+
+test("the words, and the production hold", () => {
+  assert.equal(`${ANSWER_WORDS.answering(5)} ${ANSWER_WORDS.undo}`, "Answering in 5 s · Undo");
+  assert.equal(answerTiming.undoMs, 5000);
+});
+
+test("A on an open card: held at once with Undo; nothing at 4999 ms; one send at 5000 ms, the same body; then answered", async (t) => {
+  fake(t);
+  const id = "qitem-hold-a", s = studio("v-a", [decision(id)]);
+  const e = await s.open({ open: id });
+  pressA(e, id); await settle();
+  assert.match(e.innerHTML, heldRow(id));
+  t.mock.timers.tick(4999); await settle();
+  assert.equal(s.posts.length, 0, "nothing before 5 s");
+  t.mock.timers.tick(1); await settle();
+  assert.equal(s.posts.length, 1, "one send");
+  const { operationId, ...rest } = s.posts[0];
+  assert.match(String(operationId), /\S/);
+  assert.deepEqual(rest, { id, revision: "dr-1", viewKey: "v-a", choices: { q1: "yes" }, decision: { kind: "one-time" } }, "A's send as before: the recommendation, one time");
+  assert.match(e.innerHTML, /chip ok">Answered<\/span><span class="sub" style="display:inline">just now/);
+  t.mock.timers.tick(30_000); await settle();
+  assert.equal(s.posts.length, 1, "never a second send");
+});
+
+test("the option the person chose goes, not the recommendation", async (t) => {
+  fake(t);
+  const id = "qitem-hold-chosen", s = studio("v-chosen", [decision(id)]);
+  const e = await s.open({ open: id });
+  await click(e, { opt: id, q: "q1", o: "no" });
+  pressA(e, id); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1);
+  assert.deepEqual(s.posts[0].choices, { q1: "no" });
+});
+
+test("Undo: nothing is sent, and the card is as it was", async (t) => {
+  fake(t);
+  const id = "qitem-hold-undo", s = studio("v-undo", [decision(id)]);
+  const e = await s.open({ open: id });
+  const before = e.innerHTML;
+  pressA(e, id); await settle();
+  t.mock.timers.tick(3000); await settle();
+  await click(e, { undo: id }); await settle();
+  assert.equal(e.innerHTML, before, "the card as it was");
+  t.mock.timers.tick(30_000); await settle();
+  assert.equal(s.posts.length, 0, "nothing sent");
+});
+
+test("a navigation (a new main(), the old signal aborted) keeps the hold: its card says so, and exactly one send at 5 s", async (t) => {
+  fake(t);
+  const id = "qitem-hold-nav", other = "qitem-hold-next", s = studio("v-nav", [decision(id), decision(other)]);
+  const e = await s.open({ open: id });
+  pressA(e, id); await settle();
+  t.mock.timers.tick(1000); await settle();
+  // Triage: the next card opens (the shell's render aborts the first page's signal and calls main() again).
+  const e2 = await s.open({ open: other });
+  assert.match(e2.innerHTML, new RegExp(`data-held="${id}"><span role="status" data-answering="${id}">Answering in 4 s ·`), "the held card says so on the new page");
+  t.mock.timers.tick(3999); await settle();
+  assert.equal(s.posts.length, 0);
+  t.mock.timers.tick(1); await settle();
+  assert.equal(s.posts.length, 1, "exactly one send");
+  assert.equal(s.posts[0].id, id);
+  assert.match(e2.innerHTML, /chip ok">Answered<\/span><span class="sub" style="display:inline">just now/, "the page now showing draws it answered");
+  t.mock.timers.tick(30_000); await settle();
+  assert.equal(s.posts.length, 1);
+});
+
+test("Undo on the page after a navigation cancels it too", async (t) => {
+  fake(t);
+  const id = "qitem-hold-nav-undo", s = studio("v-nav-undo", [decision(id)]);
+  const e = await s.open({ open: id });
+  pressA(e, id); await settle();
+  const e2 = await s.open({});
+  await click(e2, { undo: id }); await settle();
+  assert.doesNotMatch(e2.innerHTML, /data-held=/);
+  t.mock.timers.tick(30_000); await settle();
+  assert.equal(s.posts.length, 0);
+});
+
+test("unchanged: a permission pick and the full form's Decide send at once", async (t) => {
+  fake(t);
+  const pid = "qitem-hold-prompt", p = studio("v-prompt", [prompt(pid)]);
+  const pe = await p.open({ open: pid });
+  const picked = click(pe, { opt: pid, q: "q1", o: "allow" }); await settle();
+  assert.equal(p.posts.length, 1, "the pick sent with no hold");
+  await picked;
+  assert.doesNotMatch(pe.innerHTML, /Answering in/);
+  const id = "qitem-hold-decide", d = studio("v-decide", [decision(id)]);
+  const e = await d.open({ open: id });
+  await click(e, { opt: id, q: "q1", o: "no" });
+  const decided = click(e, { decide: id }); await settle(); await decided;
+  assert.equal(d.posts.length, 1, "Decide sends at once");
+  assert.deepEqual(d.posts[0].choices, { q1: "no" });
+});

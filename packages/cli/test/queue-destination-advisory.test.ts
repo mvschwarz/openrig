@@ -316,6 +316,9 @@ describe("queue create scope advisories preserve admission and output", () => {
     expect(response.status).toBe(201);
     expect(observation.forwards).toBe(1);
     expect(observation.receiverPayloads).toHaveLength(1);
+    // No scope field is added. 'remote-fixture' is a registry alias whose machine id isn't known, but no seat here is on a
+    // network, so there's no machine there it could be mistaken for, and no words about it. Red before: those words were
+    // added here, on a machine with no network binding.
     expect(actual).toEqual({ closed: JSON.parse(JSON.stringify(closed)), created: observation.receiverPayloads[0] });
   });
 
