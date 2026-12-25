@@ -84,7 +84,8 @@ it.each(["empty", "unknown-assigned", "unknown-unassigned"])("does not infer com
     q4_ladder: empty ? [] : [{ slice_id: "one" }],
   };
   const text = executionContentLines(execution, undefined, [], null, 120).map(line => line.text).join("\n");
-  expect(text).toContain("· IN PROGRESS ·");
+  // Not complete either way; a mission with no slices says so in the lesson's word rather than claim work in progress.
+  expect(text).toContain(empty ? "· NO SLICES YET ·" : "· IN PROGRESS ·");
   expect(text).toContain(`PROGRESS  0 of ${empty ? 0 : 1} slices done`);
   expect(text).toContain("LIFECYCLE unknown · separate from outcomes");
   expect(text).toContain(assigned ? "NOW       one · actual · assigned" : "NOW       Nothing in progress right now.");

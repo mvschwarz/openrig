@@ -533,7 +533,8 @@ function overviewLines(execution: ExecutionViewSnap, scopes: readonly MissionSco
   const allComplete = slices.length > 0 && done === slices.length;
   const next = slices.find(slice => nextText(slice) === "ready to start") ?? slices.find(slice => !outcomeComplete(slice) && !slice.work.length && !explicitCloseWord(slice));
   const unknown = slices.filter(slice => !slice.readiness?.configured).length;
-  const missionState = allComplete ? "DONE" : "IN PROGRESS";
+  // A mission with no slices has nothing in progress: the header says so, in the word the lesson teaches (Studio shows that lesson here).
+  const missionState = !slices.length ? "NO SLICES YET" : allComplete ? "DONE" : "IN PROGRESS";
   const missionToken: Token = problems ? "warn" : allComplete ? "ok" : "dim";
   const nowText = active.length ? active.map(slice => `${slice.id} · ${assigneeText(slice) ?? "owner unknown"} · ${stateWord(slice)}`).join("; ") : "Nothing in progress right now.";
   // The next slice, with its reason only when the view records one; Studio's Work says the same words.

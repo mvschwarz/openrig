@@ -24,6 +24,12 @@ describe("the overview's plain words", () => {
     expect(overview(working)).toMatch(/^ {2}PROGRESS {2}0 of 2 slices done · 1 working$/m);
   });
 
+  it("a mission with no slices says 'NO SLICES YET', never 'IN PROGRESS' for work that doesn't exist", () => {
+    const body = overview(execution([]));
+    expect(body).toContain("NO SLICES YET");
+    expect(body).not.toContain("IN PROGRESS");
+  });
+
   it("hides the wave label when none is recorded, and says what a slice comes after as '—' (not recorded) or 'nothing'", () => {
     const body = overview(execution([seq("one", { depends_on: "INDETERMINATE" }), seq("two")]));
     expect(body).not.toMatch(/WAVE|no wave declared/);
