@@ -25,6 +25,9 @@ export interface TextRouteReadiness {
   lastAcceptedAt: string | null;
   /** Never measured: the daemon does no network I/O to the bridge except to deliver. */
   bridgeReachable: "not measured";
+  /** Why the route's record (its join, verification and texts) couldn't be read, whatever the state: a null time above
+   *  is then unknown, never "not yet" or "none". Absent when it was read. */
+  recordUnread?: string;
   /** `indeterminate`: the route's record (its join, verification and texts) couldn't be read, so whether texts go isn't known. */
   state: "not-configured" | "paused" | "not-ready" | "awaiting-join" | "awaiting-reply" | "verified" | "indeterminate";
 }
@@ -32,7 +35,7 @@ export interface TextRouteReadiness {
 export function textRouteReadiness(home: string, db: Database.Database | undefined, person: HumanFragment, entities: readonly HumanFragment[]): TextRouteReadiness {
   const base = { joinedAt: null, verifiedAt: null, lastTextAt: null, lastAcceptedAt: null, bridgeReachable: "not measured" as const };
   const routes = readTextRoutesFile(home);
-  if (!routes.ok) return { ...base, configured: false, problem: routes.error, state: "not-ready" };
+  if (!routes.ok) return { ...base, configured: false, problem: routes.error, state: "not-ready", recordUnread: "the text routes file couldn't be read" };
   const route = routes.file.routes[person.entityId];
   if (!route) return { ...base, configured: false, state: "not-configured" };
   const bindingProblem = textRouteBindingProblem(route, person);
@@ -64,5 +67,5 @@ export function textRouteReadiness(home: string, db: Database.Database | undefin
     : !verification.joinedAt ? "awaiting-join" : !verification.verifiedAt ? "awaiting-reply" : "verified";
   const shown = problem ?? (unread !== undefined ? `the route's record couldn't be read (${unread})` : undefined);
   return { ...base, ...verification, lastTextAt, lastAcceptedAt, configured: true, route, relayProfileReady: profile?.ready ?? false,
-    ...(shown ? { problem: shown } : {}), state };
+    ...(shown ? { problem: shown } : {}), ...(unread !== undefined ? { recordUnread: unread } : {}), state };
 }

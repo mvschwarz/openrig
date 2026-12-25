@@ -87,7 +87,7 @@ export interface HumanReadinessView {
   checkedAt?: string;
   /** The person's urgent text route, reported beside the primary channel (never gating it). */
   textRoute?: { state: string; problem?: string; joinedAt: string | null; verifiedAt: string | null; lastTextAt: string | null;
-    lastAcceptedAt: string | null; bridgeReachable: string };
+    lastAcceptedAt: string | null; bridgeReachable: string; recordUnread?: string };
 }
 
 export type HumanReadinessLookup = (entityId: string) => Promise<HumanReadinessView>;
@@ -610,9 +610,13 @@ Examples:
       if (textRoute) {
         const tr = r.deliveryReadiness.textRoute;
         console.log(`  text-route: ${textRoute.connectorRef} filter=${textRoute.filter} content=${textRoute.content}${textRoute.paused ? " paused" : ""}${tr ? ` state=${tr.state}${tr.problem ? ` (${tr.problem})` : ""}` : ""}`);
-        if (tr) console.log(`  text-route-history: joined ${tr.joinedAt ?? "not yet"}, verified ${tr.verifiedAt ?? "not yet"}, last text ${tr.lastTextAt ?? "none"}, last accepted by the bridge ${tr.lastAcceptedAt ?? "none"} (accepted is custody, not arrival); bridge reachable: ${tr.bridgeReachable}`);
+        // A time the daemon couldn't read is unknown, never "not yet" or "none".
+        const unread = tr?.recordUnread !== undefined || tr?.state === "indeterminate";
+        const at = (value: string | null, none: string) => value ?? (unread ? "unknown" : none);
+        if (tr) console.log(`  text-route-history: joined ${at(tr.joinedAt, "not yet")}, verified ${at(tr.verifiedAt, "not yet")}, last text ${at(tr.lastTextAt, "none")}, last accepted by the bridge ${at(tr.lastAcceptedAt, "none")} (accepted is custody, not arrival); bridge reachable: ${tr.bridgeReachable}`);
       }
-      else if (textRoute === undefined) console.log(`  text-route: unavailable (${(textRoutes as { error: string }).error})`);
+      else if (textRoute === null) console.log("  text-route: none state=not-configured");
+      else console.log(`  text-route: unavailable (${(textRoutes as { error: string }).error})`);
     });
 
   human

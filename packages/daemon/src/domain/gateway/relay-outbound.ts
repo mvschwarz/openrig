@@ -1047,7 +1047,8 @@ export function createRelayOutboundTransport(opts: RelayOutboundTransportOpts): 
     const finalized = completeLocalGuards(decision, p, outboundSeenMap, deliveredMap);
     if (!finalized.ok) return finalized;
 
-    log(`relay delivered ${decision.decisionId}${p.qitemId ? ` (qitem ${p.qitemId})` : ""} via ${connectorRef}`);
+    // A 2xx is the bridge taking custody, so the log says hand-off, never delivered.
+    log(`relay handed ${decision.decisionId}${p.qitemId ? ` (qitem ${p.qitemId})` : ""} to the bridge for "${connectorRef}", which accepted it (custody, not arrival)`);
     return { ok: true };
   };
 

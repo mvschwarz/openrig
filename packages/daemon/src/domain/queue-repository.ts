@@ -3661,10 +3661,14 @@ export class QueueRepository {
       const resolvedNote = destClass.via === "registry-alias" && destClass.resolvedHuman
         ? ` — the human registry resolves it to registered human '${destClass.resolvedHuman}'`
         : "";
+      // A person whose primary binding is a relay is reached through that relay's bridge, so the result names both.
+      const connector = destClass.primary?.kind === "relay"
+        ? `relay connector '${destClass.primary.connectorRef}', which hands it to that relay's bridge`
+        : "Slack connector";
       return {
         classified: "indeterminate",
         nudgeResult:
-          `gateway-owned: '${destinationSession}' is a virtual ${destClass.via === "registry-alias" ? "paneless human" : "@external"} destination${resolvedNote} — delivery rides the gateway subsystem (Slack connector), whose own ledger is the delivery record; tmux was not consulted (it can never hold this address class)`,
+          `gateway-owned: '${destinationSession}' is a virtual ${destClass.via === "registry-alias" ? "paneless human" : "@external"} destination${resolvedNote} — delivery rides the gateway subsystem (${connector}), whose own ledger is the delivery record; tmux was not consulted (it can never hold this address class)`,
       };
     }
     if (destClass.class === "unroutable") {

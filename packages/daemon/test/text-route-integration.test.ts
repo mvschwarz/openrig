@@ -266,6 +266,15 @@ const sendText = (f: TextFixture, input: { eventId: string; text: string; handle
     eventId: input.eventId, sender: { handle: input.handle ?? PAT_PHONE_HANDLE }, text: input.text, ...(input.sentAt ? { sentAt: input.sentAt } : {}),
   });
 
+/** A sender_not_bound refusal on the text route names the route's own command: a secondary relay binding with the
+ *  phone's alias, set on the person, never `rig gateway human add` with a primary binding. */
+function expectTextRouteBindingFix(message: string, alias: string): void {
+  expect(message).toContain(`rig gateway human set <entityId> binding.<n> "relay:${PHONE}:file:<abs>/relay.env:secondary:handle=${alias}"`);
+  expect(message).toContain(`rig gateway human set <entityId> text-route ${PHONE}`);
+  expect(message).not.toContain("human add");
+  expect(message).not.toContain(":primary:");
+}
+
 const readiness = async (f: TextFixture) => {
   const res = await fetch(`${f.running.baseUrl}/api/gateway/human/${PAT}/readiness`);
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
@@ -377,7 +386,10 @@ describe("urgent text route beside the primary channel: whole capability through
 
       // A phone the bridge maps to no registered alias is nobody; a join through a connector that isn't pat's text route
       // is refused. Failure: either one joining (or verifying) pat's route.
-      expect(await joinRoute(f, "unknown-phone")).toMatchObject({ status: 403, body: { error: "sender_not_bound" } });
+      const unbound = await joinRoute(f, "unknown-phone");
+      expect(unbound).toMatchObject({ status: 403, body: { error: "sender_not_bound" } });
+      // Failure: the fix pointing at `human add … :primary:`, which would rewrite the person and make the bridge primary.
+      expectTextRouteBindingFix(String(unbound.body.message), "unknown-phone");
       expect(await joinRoute(f, PAT_MAIN_HANDLE, TOKENS.mainIn)).toMatchObject({ status: 409, body: { error: "text_route_not_configured" } });
 
       // The reply to the test text proves the round trip. Failure: anything but verified, or a row created for it.
@@ -558,8 +570,30 @@ describe("urgent text route beside the primary channel: whole capability through
       unreadable.mockRestore();
       // Failure: awaiting-join, which says the person hasn't joined when nobody knows.
       expect(unknown).toMatchObject({ status: 200, body: { textRoute: { configured: true, state: "indeterminate", problem: expect.stringContaining("database is locked") } } });
-      expect(await readiness(f)).toMatchObject({ body: { textRoute: { state: "verified" } } });
+      // Its null times are unknown, and the report says so. Failure: no recordUnread, so they read as "not yet" and "none".
+      expect(unknown.body.textRoute).toMatchObject({ recordUnread: "database is locked", joinedAt: null, verifiedAt: null });
+      const read = await readiness(f);
+      expect(read).toMatchObject({ body: { textRoute: { state: "verified" } } });
+      expect(read.body.textRoute).not.toHaveProperty("recordUnread");
+
+      // A paused route reads as paused first, and a record it couldn't read is still unknown. Failure: no recordUnread.
+      expect(setTextRoute(PAT, "text-route.paused", "true", OPENRIG_HOME).ok).toBe(true);
+      const pausedUnread = vi.spyOn(TextRouteStore.prototype, "verification").mockImplementation(() => { throw new Error("database is locked"); });
+      const paused = await readiness(f);
+      pausedUnread.mockRestore();
+      expect(paused.body.textRoute).toMatchObject({ state: "paused", recordUnread: "database is locked" });
     });
+
+    it("the wake result on a row to pat names pat's primary relay and its bridge, never the Slack connector", async () => {
+      const f = await setupPat();
+      const row = await f.queueRepo.create({ sourceSession: ASKER, destinationSession: PAT_ADDRESS, summary: "Ready for the cut?", body: "Ready for the cut? (woken, as any row to pat is)" });
+      await waitForCondition(() => f.queueRepo.getById(row.qitemId)!.lastNudgeResult !== null, 15_000);
+      const result = f.queueRepo.getById(row.qitemId)!.lastNudgeResult!;
+      // Failure: "(Slack connector)" for a person whose primary channel is a relay.
+      expect(result).toMatch(/^gateway-owned: /);
+      expect(result).toContain(`relay connector '${MAIN}', which hands it to that relay's bridge`);
+      expect(result).not.toContain("Slack");
+    }, 30_000);
   });
 
   describe("an exact reply: the message leads with the code", () => {
@@ -1000,7 +1034,10 @@ describe("urgent text route beside the primary channel: whole capability through
       const f = await setupPat();
       const before = rowCount(f);
       // Failure: a row naming anyone, or the words admitted as a fabricated person.
-      expect(await sendText(f, { eventId: "evt-p25", text: "yes", handle: "unknown-sender" })).toMatchObject({ status: 403, body: { error: "sender_not_bound" } });
+      const unbound = await sendText(f, { eventId: "evt-p25", text: "yes", handle: "unknown-sender" });
+      expect(unbound).toMatchObject({ status: 403, body: { error: "sender_not_bound" } });
+      // The fix is the text route's own secondary binding. Failure: `human add … :primary:`, which rewrites the person.
+      expectTextRouteBindingFix(String(unbound.body.message), "unknown-sender");
       // Pat's primary-channel handle isn't a sender on the text route either: handles are scoped to their connector.
       expect(await sendText(f, { eventId: "evt-p25-scoped", text: "yes", handle: PAT_MAIN_HANDLE })).toMatchObject({ status: 403, body: { error: "sender_not_bound" } });
       expect(rowCount(f)).toBe(before);

@@ -107,8 +107,8 @@ export function readTextRoutesFile(home: string = getOpenRigHome(), personIds?: 
 
 const FILE_HEADER =
   "# OpenRig urgent text routes: which relay binding texts each person, which items, and how much each text says.\n" +
-  "# Written by `rig gateway human set <id> text-route…` and read by OpenRig 0.8.1 and later. Older daemons don't\n" +
-  "# read this file, and person records stay in gateway/humans/, so a rollback still loads every person and Slack.\n";
+  "# Written by `rig gateway human set <id> text-route…`. Only an OpenRig release with urgent texts reads it: an older\n" +
+  "# daemon doesn't, and person records stay in gateway/humans/, so a rollback still loads every person and Slack.\n";
 
 export function textRoutesFileBody(file: TextRoutesFile): string {
   const routes = Object.fromEntries(Object.keys(file.routes).sort().map((id) => [id, file.routes[id]!]));
@@ -123,6 +123,15 @@ export function textRouteBindingProblem(route: Pick<TextRoute, "connectorRef">, 
   if (binding.role !== "secondary") return `relay binding '${route.connectorRef}' must have role secondary, so Slack stays the person's primary channel`;
   if (!binding.handle) return `relay binding '${route.connectorRef}' needs a handle (the alias the text bridge posts replies as)`;
   return null;
+}
+
+/** Why a text route's connector refused a phone's alias (403 sender_not_bound): nobody has that alias there. The fix is
+ *  the route's own secondary binding, never `rig gateway human add`, which rewrites the person's whole entry. */
+export function textRouteSenderNotBound(connectorRef: string, handle: string): string {
+  return `no person has the alias "${handle}" on the text route connector '${connectorRef}', so it was refused and nothing landed. ` +
+    `Bind it as the person's secondary relay binding: rig gateway human set <entityId> binding.<n> "relay:${connectorRef}:file:<abs>/relay.env:secondary:handle=${handle}" ` +
+    `(n: the slot of their '${connectorRef}' binding, or the number of bindings they have now to add one; rig gateway human show <entityId> lists them), ` +
+    `then rig gateway human set <entityId> text-route ${connectorRef} if their route isn't on yet.`;
 }
 
 export type UpdateTextRoutesResult = { ok: true; path: string; file: TextRoutesFile; warnings: string[] } | { ok: false; error: string };

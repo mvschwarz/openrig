@@ -28,7 +28,7 @@ import {
 import { DispatchBuffer } from "./dispatch-buffer.js";
 import { connectorHasTextRoute, correlateTextReply, landTextWords, TEXT_PROVENANCE, textInboundQitemId, type TextReplyCandidate, type TextReplyCorrelation } from "./text-route-inbound.js";
 import { stripLeadingReplyCode, TextRouteStore } from "./text-route-store.js";
-import { readTextRoutesFile } from "./text-routes.js";
+import { readTextRoutesFile, textRouteSenderNotBound } from "./text-routes.js";
 import { SeenStore, nodeStateFs, type StateFsOps } from "./slack/state-store.js";
 import type { RelayOwnerNotificationReceipt } from "../queue-transition-log.js";
 import type { QueueRepository } from "../queue-repository.js";
@@ -752,7 +752,7 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
         }
         const textSender = resolveRelayHandle(authenticatedConnectorRef, envelope.sender.handle, entities);
         if (textSender.kind !== "registered") {
-          return { status: 403, body: { error: "sender_not_bound", message: textSender.error } };
+          return { status: 403, body: { error: "sender_not_bound", message: textRouteSenderNotBound(authenticatedConnectorRef, envelope.sender.handle) } };
         }
         const textEnvelope = envelope;
         const textEventKey = computeRelayEventKey(authenticatedConnectorRef, textEnvelope.eventId);
@@ -1096,7 +1096,7 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
       try { handle = (JSON.parse(input.rawBody) as { handle?: unknown }).handle; } catch { handle = undefined; }
       if (typeof handle !== "string" || !handle) return { status: 400, body: { error: "invalid_envelope", message: "body must be { handle: <the alias the bridge mapped the phone to> }" } };
       const sender = resolveRelayHandle(connectorRef, handle, entities);
-      if (sender.kind !== "registered") return { status: 403, body: { error: "sender_not_bound", message: sender.error } };
+      if (sender.kind !== "registered") return { status: 403, body: { error: "sender_not_bound", message: textRouteSenderNotBound(connectorRef, handle) } };
       const routes = readTextRoutesFile(deps.home);
       const route = routes.ok ? routes.file.routes[sender.entityId] : undefined;
       if (!route || route.connectorRef !== connectorRef) {

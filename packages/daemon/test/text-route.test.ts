@@ -140,6 +140,11 @@ describe("the text route side file (text-routes.ts)", () => {
       expect(set.ok, set.ok ? "" : set.error).toBe(true);
       const onDisk = parseYaml(readFileSync(textRoutesPath(home), "utf8"));
       expect(onDisk).toEqual({ version: 1, routes: { pat: { connectorRef: "phone-text", filter: "urgent-only", content: "summary", paused: false } } });
+      // The header names no release number: which release first reads the file isn't known when it's written. Failure:
+      // a claim like "read by 0.8.1 and later" that an installed release without urgent texts disproves.
+      const header = readFileSync(textRoutesPath(home), "utf8").split("\n").filter((line) => line.startsWith("#")).join("\n");
+      expect(header).toContain("Only an OpenRig release with urgent texts reads it");
+      expect(header).not.toMatch(/\d+\.\d+\.\d+/);
       expect(readTextRoutesFile(home)).toMatchObject({ ok: true, exists: true, file: { routes: { pat: { connectorRef: "phone-text" } } } });
     });
 
