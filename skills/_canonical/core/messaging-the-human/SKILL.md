@@ -218,8 +218,10 @@ Studio's Needs you shows each step as a line they tick on its own, so the card
 stays partly done instead of all or nothing. Each step marked done while others
 are open sends you a reply tagged `human-answer-progress`
 ("<person> marked "<step>" done: 2 of 3 done, 1 to go."), which wakes you and
-leaves the decision open; the last step's answer is the ordinary full reply. A
-person may also answer `Already done.` for the whole card: check that the work
+leaves the decision open; the last step's answer is the ordinary full reply.
+Offer an option with id `done` only on a step: any question offering one counts
+as a step. A step changed back to Not yet before the last one isn't announced.
+A person may also answer `Already done.` for the whole card: check that the work
 really is done, then carry on, and tell them if it isn't. Check a ticked step
 the same way before you build on it.
 

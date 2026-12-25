@@ -4251,7 +4251,7 @@ export class QueueRepository {
       const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal };
       const create = { qitemId, sourceSession: input.actorSession, destinationSession: ask.sourceSession,
         summary: `Step done: ${ask.summary ?? ask.qitemId}`,
-        body: `${input.actorSession} marked ${JSON.stringify(step.question)} done: ${done} of ${steps.length} done, ${left} to go.`
+        body: `${this.personNameOf(input.actorSession)} marked ${JSON.stringify(step.question)} done: ${done} of ${steps.length} done, ${left} to go.`
           + `
 
 ---
@@ -5032,6 +5032,15 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     if (isHumanSeatSessionRef(destination)) return true;
     const registry = this.readHumanRegistry();
     return registry.ok && resolveRegisteredHumanAddress(destination, registry.entities) !== null;
+  }
+
+  /** A person as the asker reads them: the registry's display name for a registered person, else the address itself. */
+  private personNameOf(address: string): string {
+    const registry = this.readHumanRegistry();
+    if (!registry.ok) return address;
+    const canonical = resolveRegisteredHumanAddress(address, registry.entities);
+    const name = canonical ? registry.entities.find((e) => e.address === canonical)?.displayName : undefined;
+    return typeof name === "string" && name.trim() ? name.trim() : address;
   }
 
   /** The registered person an address names, so an ask back reaches them; null for anyone else, the unattributed

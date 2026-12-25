@@ -42,7 +42,7 @@ function fixture() {
     return { status: response.status, body: await response.json() as Record<string, any> };
   };
   const toAsker = (qitemId: string) => repo.list({ limit: 100 }).filter((item) => item.replyTo === qitemId && item.destinationSession === ASKER);
-  return { repo, ask, answer, toAsker };
+  return { repo, contract, ask, answer, toAsker };
 }
 
 describe("a step marked done tells the asker, and the ask stays open", () => {
@@ -57,13 +57,13 @@ describe("a step marked done tells the asker, and the ask stays open", () => {
     expect(rows[0]).toMatchObject({ state: "pending", sourceSession: PERSON });
     expect(rows[0]!.tags).toEqual(expect.arrayContaining(["human-answer-progress", "project:storage"]));
     expect(rows[0]!.tags).not.toContain("human-answer");
-    expect(rows[0]!.body).toContain(`${PERSON} marked "Connect the NAS" done: 1 of 3 done, 2 to go.`);
+    expect(rows[0]!.body).toContain(`Test person marked "Connect the NAS" done: 1 of 3 done, 2 to go.`);
     expect(one.body.answer?.createdQitemId ?? one.body.createdQitemId ?? rows[0]!.qitemId).toBe(rows[0]!.qitemId);
 
     await f.answer({ qitemId: id, questionId: "copy", optionId: "done", auditNotes: { operationId: "op-step-2" } });
     rows = f.toAsker(id);
     expect(rows).toHaveLength(2);
-    expect(rows.map((r) => r.body).join("\n")).toContain(`${PERSON} marked "Copy the archive" done: 2 of 3 done, 1 to go.`);
+    expect(rows.map((r) => r.body).join("\n")).toContain(`Test person marked "Copy the archive" done: 2 of 3 done, 1 to go.`);
     expect(f.repo.getById(id)?.state).toBe("pending");
   });
 
@@ -99,4 +99,21 @@ describe("a step marked done tells the asker, and the ask stays open", () => {
     await f.answer({ qitemId: steps, questionId: "nas", optionId: "not-yet", auditNotes: { operationId: "op-notyet" } });
     expect(f.toAsker(steps)).toHaveLength(0);
   });
+
+  it("an app's submission ticks a step inside its envelope: one progress reply; a submission whose check fails records nothing and tells nobody", async () => {
+    const f = fixture();
+    const id = await f.ask();
+    const calls: string[] = [];
+    const submission = (fail = false) => ({ verify: () => { calls.push("verify"); if (fail) throw new Error("the app's submission isn't valid"); },
+      checkpoint: () => { calls.push("checkpoint"); }, finalize: () => ({}) });
+    await f.contract.act({ verb: "answer", qitemId: id, actorSession: PERSON, questionId: "nas", optionId: "done", auditNotes: { operationId: "op-app-1" }, appSubmission: submission() } as never);
+    expect(calls).toContain("verify");
+    expect(f.repo.getById(id)).toMatchObject({ state: "pending", humanAnswers: { nas: "done" } });
+    expect(f.toAsker(id).filter((r) => r.tags?.includes("human-answer-progress"))).toHaveLength(1);
+    await expect(f.contract.act({ verb: "answer", qitemId: id, actorSession: PERSON, questionId: "copy", optionId: "done", auditNotes: { operationId: "op-app-2" },
+      appSubmission: submission(true) } as never)).rejects.toThrow();
+    expect(f.repo.getById(id)?.humanAnswers).toEqual({ nas: "done" });
+    expect(f.toAsker(id)).toHaveLength(1);
+  });
+
 });
