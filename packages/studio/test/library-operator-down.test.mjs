@@ -1,7 +1,8 @@
 // Work's library says the Operator is down, never that it's reading, while the Operator's newest start failed or ended needing
 // attention; when Core can't be read, it says Studio couldn't check, never down or reading. The Operator is found as "Not right?" finds
 // it (Core's catalog names the kernel for the library's project, then the kernel's operator.agent seat), and the reason is the one Core
-// recorded for that start. The actual server's plan reads and the actual page. Invented files and Core.
+// recorded for that start (startupError), never an earlier start's. The actual server's plan reads and the actual page. Invented files
+// and Core.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -33,16 +34,16 @@ function library() {
 }
 /** Core as Work sees it: its catalog names the kernel for the library's project, and the kernel's nodes, the Operator as given. A read
  *  given in `fail` answers as Core does when it can't be read. */
-const core = (/** @type {any} */ operator, /** @type {{ ps?: any, nodes?: any }} */ fail = {}) => async (/** @type {string} */ p) => {
+const core = (/** @type {any} */ operator, /** @type {{ catalog?: any, ps?: any, nodes?: any }} */ fail = {}) => async (/** @type {string} */ p) => {
   const u = new URL(p, "http://core");
-  if (u.pathname === "/api/scopes/projects") return { status: 200, body: { projects: [{ id: "staff", rigs: ["kernel"] }] } };
+  if (u.pathname === "/api/scopes/projects") return fail.catalog ?? { status: 200, body: { projects: [{ id: "staff", rigs: ["kernel"] }] } };
   if (u.pathname === "/api/ps") return fail.ps ?? { status: 200, body: [{ rigId: "r-kernel", rigName: "kernel" }] };
   if (u.pathname === "/api/rigs/r-kernel/nodes") return fail.nodes ?? { status: 200, body: [
     { logicalId: "advisor.lead", canonicalSessionName: "advisor-lead@kernel", nodeKind: "agent", startupStatus: "ready", storedStartupStatus: "ready", latestError: null },
     { logicalId: "operator.agent", canonicalSessionName: "operator-agent@kernel", nodeKind: "agent", ...operator }] };
   return { status: 200, body: [] };
 };
-async function read(/** @type {any} */ cfg, /** @type {string} */ q, /** @type {any} */ operator, /** @type {{ ps?: any, nodes?: any }} */ fail = {}) {
+async function read(/** @type {any} */ cfg, /** @type {string} */ q, /** @type {any} */ operator, /** @type {{ catalog?: any, ps?: any, nodes?: any }} */ fail = {}) {
   let body;
   await handle({ method: "GET", url: `http://x/api/places/work/plan?${q}` }, {}, { path: "/plan", viewer: { owner: true, entityId: "maya" }, cfg,
     json: (/** @type {any} */ _r, /** @type {any} */ _s, /** @type {any} */ b) => { body = b; return true; }, daemon: core(operator, fail) });
@@ -52,7 +53,8 @@ const words = (/** @type {string} */ h) => h.replace(/<[^>]*>/g, " ").replace(/\
 const page = (/** @type {any} */ plan) => { let out = ""; libraryHome({}, { project: "staff" }, { items: [] }, plan, ctx, (_el, t) => { out = toHtml(t); }); return out; };
 
 const REASON = "Startup requires attention: Claude is waiting for workspace trust approval";
-const DOWN = { startupStatus: "attention_required", storedStartupStatus: "attention_required", latestError: REASON, latestErrorStage: "readiness_check" };
+// startupError is the current session's own failure (Core's node inventory); latestError can be an earlier start's.
+const DOWN = { startupStatus: "attention_required", storedStartupStatus: "attention_required", latestError: REASON, startupError: REASON, latestErrorStage: "readiness_check" };
 
 test("Work shows the Operator down, not reading, while its newest start ended needing attention, with the recorded reason", async () => {
   const cfg = library();
@@ -73,7 +75,7 @@ test("Work shows the Operator down, not reading, while its newest start ended ne
 test("Work shows the Operator down when its newest start plainly failed too, with the recorded reason", async () => {
   const cfg = library();
   const failed = "Readiness timeout after 30s — harness did not become interactive: the pane returned to a shell";
-  const ms = await read(cfg, "project=staff&missions=1", { startupStatus: "failed", storedStartupStatus: "failed", latestError: failed, latestErrorStage: null });
+  const ms = await read(cfg, "project=staff&missions=1", { startupStatus: "failed", storedStartupStatus: "failed", latestError: failed, startupError: failed, latestErrorStage: null });
   assert.deepEqual(ms.library.status.down, { why: failed });
   const said = words(page(ms));
   assert.ok(said.includes(`Your Operator is down: ${failed}. New items won't appear here until it's running again.`), said);
@@ -89,12 +91,15 @@ test("a ready Operator keeps the reading line, and a library whose Operator Core
   forgetCatalog(); _forgetMissions();
   let body;
   await handle({ method: "GET", url: "http://x/api/places/work/plan?project=staff&missions=1" }, {}, { path: "/plan", viewer: { owner: true, entityId: "maya" }, cfg,
-    json: (/** @type {any} */ _r, /** @type {any} */ _s, /** @type {any} */ b) => { body = b; return true; }, daemon: async () => ({ status: 200, body: [] }) });
+    json: (/** @type {any} */ _r, /** @type {any} */ _s, /** @type {any} */ b) => { body = b; return true; },
+    // Core's catalog lists the project with no rig: Core has been read, and it names no Operator for it.
+    daemon: async (/** @type {string} */ p) => (new URL(p, "http://core").pathname === "/api/scopes/projects"
+      ? { status: 200, body: { projects: [{ id: "staff", rigs: [] }] } } : { status: 200, body: [] }) });
   const status = /** @type {any} */ (body).library.status;
   assert.equal("down" in status || "operatorUnread" in status, false, "Core names no rig for the project: no Operator, so nothing is said about it");
 });
 
-test("when Core's rigs or nodes can't be read, Work shows no reading line and says it couldn't check the Operator, never that it's down", async () => {
+test("when Core's catalog, rigs or nodes can't be read, Work shows no reading line and says it couldn't check the Operator, never that it's down", async () => {
   const cfg = library();
   for (const fail of [{ ps: { status: 503, body: null } }, { nodes: { status: 503, body: null } }]) {
     forgetCatalog(); _forgetMissions();
@@ -107,6 +112,11 @@ test("when Core's rigs or nodes can't be read, Work shows no reading line and sa
     assert.doesNotMatch(said, /reading your sessions|appear here in a minute|is down/, "neither reading nor down");
     assert.match(h, /<p class="lib-progress" role="status"><span class="or-dot unknown"/);
   }
+  // Core's catalog, which names the rig to check, unread before Studio has any copy of it: not checked either.
+  forgetCatalog(); _forgetMissions();
+  const noCatalog = await read(cfg, "project=staff&missions=1", DOWN, { catalog: { status: 503, body: null } });
+  assert.equal(noCatalog.ok, true, noCatalog.why);
+  assert.deepEqual(noCatalog.library.status, { read: 12, total: 48, reading: true, line: "12 of 48 sessions read.", operatorUnread: true }, "catalog unread");
   // Before any project is filed, that line alone.
   const first = words(toHtml(firstLookTpl({ read: 3, total: 48, reading: true, operatorUnread: true })));
   assert.ok(first.includes(LWORDS.unchecked), first);
@@ -115,8 +125,13 @@ test("when Core's rigs or nodes can't be read, Work shows no reading line and sa
 
 test("with no reason recorded, Work still says the Operator is down, and that the reason wasn't recorded", async () => {
   const cfg = library();
-  const ms = await read(cfg, "project=staff&missions=1", { startupStatus: "attention_required", storedStartupStatus: "attention_required", latestError: null, latestErrorStage: null });
+  const ms = await read(cfg, "project=staff&missions=1", { startupStatus: "attention_required", storedStartupStatus: "attention_required", latestError: null, startupError: null, latestErrorStage: null });
   assert.deepEqual(ms.library.status.down, { why: null });
+  // A start that needs attention with no failure of its own (a restore's check) says the same, never an earlier start's error.
+  forgetCatalog(); _forgetMissions();
+  const earlier = await read(cfg, "project=staff&missions=1", { startupStatus: "attention_required", storedStartupStatus: "attention_required",
+    latestError: "an earlier start's error", startupError: null, latestErrorStage: null });
+  assert.deepEqual(earlier.library.status.down, { why: null });
   assert.equal(progressWords(ms.library.status), "Your Operator is down: the reason wasn't recorded. New items won't appear here until it's running again.");
   // Before any project is filed, the down line alone: never "starting" or "in a minute".
   const first = words(toHtml(firstLookTpl({ notStarted: true, down: { why: null } })));

@@ -1,7 +1,8 @@
 // The kernel's Operator whose start fails or ends needing attention is told to its person once per episode, in Needs you: an update
 // from OpenRig at the default person's address, with the recorded stage and error and a next step that runs as written. A new Claude
-// Operator that stopped at sign-in is waiting, and OpenRig's own retry starts it once it's signed in. A later failed start in the same
-// episode updates the open item's words; a closed item is left as it is. Other seats raise nothing new. The real startup
+// Operator that stopped at sign-in is waiting, and OpenRig's own retry finishes its start once it's signed in and its terminal is idle.
+// A later failed start in the same episode updates the open item's words; a closed item is left as it is. A recovery (a ready start,
+// or attention cleared from the start) ends an episode. Other seats raise nothing new. The real startup
 // orchestrator, event bus and queue over a migrated database; the runtime and terminal are fakes, and the person is an invented
 // registry entry.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -150,11 +151,11 @@ describe("the Operator is down: one Needs-you item per episode", () => {
     expect(outcomes.map((o) => o.outcome)).toEqual(["raised", "already-raised", "updated"]);
   });
 
-  it("a closed item, done or dismissed from Needs you, is neither reopened nor rewritten by a later failed start in the same episode", async () => {
+  it("a closed item is neither reopened nor rewritten by a later failed start in the same episode", async () => {
     const op = seat("kernel", "operator.agent", "operator-agent@kernel");
     await start(op, GATE);
     const [notice] = notices();
-    // A dismiss from Needs you closes an update as done (mission control's dismiss verb).
+    // Closed as done, as mission control's dismiss closes an update. (Studio's FYI Hide is the viewer's own record and closes nothing.)
     queue.update({ qitemId: notice!.qitem_id, actorSession: "maya@external", state: "done", closureReason: "no-follow-on" });
     await start(relaunch(op), MCP);
 
@@ -174,6 +175,76 @@ describe("the Operator is down: one Needs-you item per episode", () => {
     const all = notices();
     expect(all).toHaveLength(2);
     expect(new Set(all.map((n) => n.qitem_id)).size).toBe(2);
+    expect(outcomes.map((o) => o.outcome)).toEqual(["raised", "raised"]);
+  });
+
+  /** Attention cleared as the reconciler clears it (seat-attention-reconciler: `rig seat clear-attention`): the session reads ready
+   *  and `seat.attention_cleared` names what was cleared, a startup status or only a waiting hook. */
+  function clearAttention(s: Seat, from: string) {
+    if (from !== "needs_input_hook") sessions.updateStartupStatus(s.sessionId, "ready");
+    eventBus.emit({ type: "seat.attention_cleared", rigId: s.rigId, nodeId: s.nodeId, sessionName: s.session, from, to: "ready",
+      clearedBy: "operator_attestation", reason: "fixed by hand", previousError: null });
+  }
+
+  it("a failed start after the Operator's attention was cleared is a new episode, with its own item, even after the earlier item closed", async () => {
+    const op = seat("kernel", "operator.agent", "operator-agent@kernel");
+    await start(op, GATE);
+    const [first] = notices();
+    queue.update({ qitemId: first!.qitem_id, actorSession: "maya@external", state: "done", closureReason: "no-follow-on" });
+    // The person repairs the Operator and clears its attention: the reconciler records it ready, with no node.startup_ready.
+    clearAttention(op, "attention_required");
+    await start(relaunch(op), MCP);
+
+    const all = notices();
+    expect(all).toHaveLength(2);
+    expect(all.find((n) => n.qitem_id !== first!.qitem_id)).toMatchObject({ state: "pending", summary: OPERATOR_DOWN_SUMMARY });
+    expect(outcomes.map((o) => o.outcome)).toEqual(["raised", "raised"]);
+  });
+
+  it("clearing only a waiting hook doesn't end the episode: the next failed start updates the same open item", async () => {
+    const op = seat("kernel", "operator.agent", "operator-agent@kernel");
+    await start(op, GATE);
+    clearAttention(op, "needs_input_hook");
+    await start(relaunch(op), MCP);
+
+    const [only, ...more] = notices();
+    expect(more).toEqual([]);
+    expect(only!.body).toContain("Claude is waiting for project MCP server approval");
+    expect(outcomes.map((o) => o.outcome)).toEqual(["raised", "updated"]);
+  });
+
+  it("an update whose history note can't be written changes nothing: the words and the note land together or not at all", async () => {
+    const op = seat("kernel", "operator.agent", "operator-agent@kernel");
+    await start(op, GATE);
+    const [before] = notices();
+    const transitions = queue.listTransitions(before!.qitem_id).length;
+    const update = vi.spyOn(queue, "update").mockImplementationOnce(() => { throw new Error("synthetic history failure"); });
+    await start(relaunch(op), MCP);
+
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(notices()).toEqual([before]);
+    expect(queue.listTransitions(before!.qitem_id)).toHaveLength(transitions);
+    expect(outcomes.at(-1)).toMatchObject({ outcome: "failed", qitemId: before!.qitem_id });
+  });
+
+  it("a report that throws doesn't stop the next failed start's item", async () => {
+    watch.stop();
+    let reports = 0;
+    watch = watchOperatorDown({ db, eventBus, queue, registry: () => PEOPLE, home, onOutcome: (o) => {
+      outcomes.push(o);
+      if (reports++ === 0) throw new Error("synthetic report failure");
+    } });
+    const op = seat("kernel", "operator.agent", "operator-agent@kernel");
+    sessions.updateStartupStatus(op.sessionId, "attention_required");
+    eventBus.emit({ type: "node.startup_failed", rigId: op.rigId, nodeId: op.nodeId, sessionId: op.sessionId, error: "first failure" } as never);
+    // Ready again, then a second failure: a new episode, delivered right behind the first.
+    eventBus.emit({ type: "node.startup_ready", rigId: op.rigId, nodeId: op.nodeId });
+    eventBus.emit({ type: "node.startup_failed", rigId: op.rigId, nodeId: op.nodeId, sessionId: op.sessionId, error: "second failure" } as never);
+    await watch.settled().catch(() => {});
+
+    const all = notices();
+    expect(all).toHaveLength(2);
+    expect(all.map((n) => n.body).join("\n")).toContain("second failure");
     expect(outcomes.map((o) => o.outcome)).toEqual(["raised", "raised"]);
   });
 
@@ -206,6 +277,9 @@ describe("the Operator is down: one Needs-you item per episode", () => {
     expect(notice!.body).toContain("Open your Operator's terminal and type /login there: `rig terminal open seat:kernel/operator.agent` opens it.");
     expect(notice!.body).toContain(OPERATOR_DOWN_CLAUDE_SIGN_IN_STEP);
     expect(notice!.body.endsWith(`${OPERATOR_DOWN_CLAUDE_SIGN_IN_STEP} ${OPERATOR_DOWN_RETRY_STEP}`)).toBe(true);
+    // The retry finishes the start only when the terminal is idle and empty (seat-lifecycle-service's checkAutomaticInput), so the
+    // sentence says so rather than promising a start.
+    expect(OPERATOR_DOWN_RETRY_STEP).toBe("Once it's signed in, OpenRig finishes its start when its terminal is idle with nothing typed in it.");
     expect(notice!.body).not.toContain("couldn't start again");
     expect(notice!.body).not.toMatch(/rig setup|rig daemon start/);
   });

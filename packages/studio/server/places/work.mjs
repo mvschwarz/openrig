@@ -181,7 +181,8 @@ export async function projectFolders(base) {
 // when a read fails. A Studio with Files roots of its own reads its own Core's; a fleet primary reads paired machines' folders instead.
 export const CATALOG_MS = 30_000, CATALOG_MAX = 200;
 const catalog = { at: 0, roots: /** @type {string[]} */ ([]), entries: /** @type {{ id: string, aliases: string[], rigs: string[] }[]} */ ([]),
-  flight: /** @type {Promise<void> | null} */ (null) };
+  /** Core has answered a read, so entries is what Core listed rather than nothing yet. */
+  read: false, flight: /** @type {Promise<void> | null} */ (null) };
 /** @param {any} daemon @param {number} [now] */
 export async function readCatalog(daemon, now = Date.now()) {
   if (now - catalog.at < CATALOG_MS) return;
@@ -192,24 +193,28 @@ export async function readCatalog(daemon, now = Date.now()) {
       const strs = (/** @type {unknown} */ a) => (Array.isArray(a) ? a.filter((v) => typeof v === "string" && v) : []);
       catalog.entries = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX).map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs) }));
     }
+    // Core answered: what it listed (or that it listed nothing) is known. Only a read that failed before any answer leaves the
+    // Operator unchecked (operatorNodeOf).
+    if (r?.status === 200) catalog.read = true;
     catalog.at = now;   // a failed read waits CATALOG_MS too (its last good list stands), never one retry per Work read
   })().finally(() => { catalog.flight = null; }));
 }
 /** Core's catalog entries as last read (id, aliases, the rigs Core associates with each), for the library's Operator. One read for both. */
 export const catalogEntries = () => catalog.entries;
 /** Tests: forget the catalog. */
-export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.flight = null; };
+export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.read = false; catalog.flight = null; };
 
 /** The library's filer: the kernel's Operator (its pod operator, member agent). The person's library lists the kernel under rigs. */
 export const OPERATOR = "operator.agent";
 const OPERATOR_SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
 /** The library's Operator, as Core's node list gives it: the one `operator.agent` seat of the rig Core's workspace catalog associates
  *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat; `{ unread: true }` when
- *  Core's rig list or one of those rigs' node lists couldn't be read, so whether there is one isn't known.
- *  @param {(p: string) => Promise<any>} get @param {string} project */
+ *  Core's catalog (with no earlier good copy), its rig list or one of those rigs' node lists couldn't be read, so whether there is one
+ *  isn't known. @param {(p: string) => Promise<any>} get @param {string} project */
 export async function operatorNodeOf(get, project) {
   // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
   await readCatalog(get);
+  if (!catalog.read) return { unread: true };
   const list = catalogEntries();
   const entry = list.find((x) => x.id === project) ?? list.find((x) => x.aliases.includes(project));
   const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
@@ -230,11 +235,11 @@ export async function operatorNodeOf(get, project) {
   return seats.size === 1 ? [...seats.values()][0] : null;
 }
 
-/** Why the Operator is down, from its node: the failed start's stage and error as Core recorded them, on one line, or null when none was
- *  recorded. @param {any} node */
+/** Why the Operator is down, from its node: the failed start's stage and error as Core recorded them for this start (startupError, never
+ *  latestError, which can be an earlier start's), on one line, or null when none was recorded. @param {any} node */
 function downWhy(node) {
   const line = (/** @type {unknown} */ s) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "");
-  const error = line(node?.latestError), stage = line(node?.latestErrorStage).replace(/_/g, " ");
+  const error = line(node?.startupError), stage = line(node?.latestErrorStage).replace(/_/g, " ");
   if (!error) return null;
   const why = stage ? `${stage}: ${error}` : error;
   return why.length > 240 ? `${why.slice(0, 239)}…` : why;

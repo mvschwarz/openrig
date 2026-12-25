@@ -13,7 +13,7 @@ const OPERATOR_SEAT = "operator.agent";
 
 export const OPERATOR_DOWN_TAG = "operator-down";
 export const OPERATOR_DOWN_SUMMARY = "Your Operator stopped and couldn't start again";
-/** A new Claude Operator whose first start stopped at Claude's sign-in: OpenRig starts it again once it's signed in. */
+/** A new Claude Operator whose first start stopped at Claude's sign-in: OpenRig finishes its start once it's signed in. */
 export const OPERATOR_SIGN_IN_SUMMARY = "Your Operator is waiting for you to sign in";
 /** Said in place of the reason when the failed start recorded none. */
 export const OPERATOR_DOWN_NO_REASON = "the reason wasn't recorded";
@@ -21,8 +21,10 @@ export const OPERATOR_DOWN_NO_REASON = "the reason wasn't recorded";
 export const OPERATOR_DOWN_CLAUDE_SIGN_IN_STEP = "Open your Operator's terminal and type /login there: `rig terminal open seat:kernel/operator.agent` opens it.";
 /** Codex's sign-in prompt is in the seat's own terminal. */
 export const OPERATOR_DOWN_CODEX_SIGN_IN_STEP = "Open your Operator's terminal and finish Codex's sign-in there: `rig terminal open seat:kernel/operator.agent` opens it.";
-/** Said only when the failed start recorded OpenRig's own retry after sign-in. */
-export const OPERATOR_DOWN_RETRY_STEP = "Once it's signed in, OpenRig starts it again.";
+/** Said only when the failed start recorded OpenRig's own retry after sign-in. The retry types the start's context only when the
+ *  seat reads ready, idle and with nothing typed (seat-lifecycle-service's checkAutomaticInput), so the sentence names that; when
+ *  a check fails, the start's failure is recorded again with the step to finish it, and the item takes those words. */
+export const OPERATOR_DOWN_RETRY_STEP = "Once it's signed in, OpenRig finishes its start when its terminal is idle with nothing typed in it.";
 /** The next step for any other reason: where to look. It doesn't promise a fix. */
 export const OPERATOR_DOWN_LOOK_STEP = "To see its state, run `rig ps --nodes --rig kernel` in your own terminal.";
 /** A start that ended either way leaves the Operator down. */
@@ -32,9 +34,10 @@ const OPEN_STATES = new Set(["pending", "in-progress", "blocked"]);
 /** What an Operator start that failed or ended needing attention recorded, read when its `node.startup_failed` event is
  *  delivered. */
 export interface OperatorDown {
-  /** One per down period: the Operator's node and the seq of its newest `node.startup_ready` before this failure (0 for
-   *  none). A repeat of the same failed start, or another failed start before the Operator was ready again, keeps the key;
-   *  a failure after it was ready again gets a new one. */
+  /** One per down period: the Operator's node and the seq of its newest recovery before this failure (0 for none): a
+   *  `node.startup_ready`, or a `seat.attention_cleared` that cleared a failed or attention-required start. A repeat of the
+   *  same failed start, or another failed start before the Operator recovered, keeps the key; a failure after a recovery gets
+   *  a new one. Clearing only a waiting hook isn't a recovery from the start. */
   episode: string;
   /** `<stage>: <error>` as the failed start recorded them, or OPERATOR_DOWN_NO_REASON. */
   reason: string;
@@ -65,7 +68,10 @@ export function operatorDownOf(db: Database.Database, event: PersistedEvent): Op
   const start = db.prepare("SELECT startup_status AS status FROM sessions WHERE id = ? AND node_id = ?")
     .get(event.sessionId, event.nodeId) as { status: string | null } | undefined;
   if (!DOWN_STARTS.has(start?.status ?? "")) return null;
-  const ready = db.prepare("SELECT MAX(seq) AS seq FROM events WHERE node_id = ? AND type = 'node.startup_ready' AND seq < ?")
+  // `rig seat clear-attention` records the start ready without a node.startup_ready (seat-attention-reconciler), so its clear of
+  // the start counts too; its `from` names what it cleared. Neither event type is ever pruned (queue-retention).
+  const ready = db.prepare(`SELECT MAX(seq) AS seq FROM events WHERE node_id = ? AND seq < ? AND (type = 'node.startup_ready'
+      OR (type = 'seat.attention_cleared' AND json_extract(payload, '$.from') IN ('attention_required', 'failed')))`)
     .get(event.nodeId, event.seq) as { seq: number | null } | undefined;
   const error = typeof event.error === "string" ? event.error.trim() : "";
   const stage = event.stage ? event.stage.replace(/_/g, " ") : "";
@@ -112,8 +118,9 @@ function personToTell(deps: OperatorDownDeps): { address: string } | { why: stri
 
 /** Tells the person once per episode, in Needs you, that their Operator is down: an update from OpenRig at their own
  *  address. A later failed start in the same episode updates that item's words while it's open, with no new item and no
- *  wake; a closed one (done, or dismissed from Needs you) is left as it is. Nothing here retries the start, stops
- *  anything or waits on it. */
+ *  wake; a closed one (done, as mission control's dismiss closes it) is left as it is. Studio's FYI Hide is the viewer's own
+ *  record and closes nothing, so an item hidden there is still updated and stays hidden. Nothing here retries the start,
+ *  stops anything or waits on it. */
 export async function noticeOperatorDown(deps: OperatorDownDeps, down: OperatorDown): Promise<OperatorDownOutcome> {
   const qitemId = operatorDownNoticeId(down.episode);
   const text = operatorDownText(down);
@@ -123,13 +130,15 @@ export async function noticeOperatorDown(deps: OperatorDownDeps, down: OperatorD
       if (!OPEN_STATES.has(existing.state) || (existing.summary === text.summary && existing.body === text.body)) return { outcome: "already-raised", qitemId };
       // Changed evidence updates the same open item without another wake. Its words are written only while it's still open and
       // as it was read (the stuck sweep's backlog notice rewrites its words this way), and the change is noted on its history
-      // through the queue's own update, as the compaction notices note theirs.
-      const written = deps.db.prepare("UPDATE queue_items SET summary = ?, body = ? WHERE qitem_id = ? AND body = ? AND summary IS ? AND state IN ('pending', 'in-progress', 'blocked')")
-        .run(text.summary, text.body, qitemId, existing.body, existing.summary).changes === 1;
-      if (!written) return { outcome: "already-raised", qitemId };
-      try { deps.queue.update({ qitemId, actorSession: OPENRIG_SENDER, expectState: existing.state, transitionNote: `Updated with the newest start's reason: ${down.reason}` }); }
-      catch { /* the words stand; only the note is missing */ }
-      return { outcome: "updated", qitemId };
+      // through the queue's own update, as the compaction notices note theirs. Both in one transaction, as the stuck sweep marks
+      // and closes a finding: a note that can't be written leaves the words as they were, and the failure is reported.
+      const written = deps.db.transaction(() => {
+        const changed = deps.db.prepare("UPDATE queue_items SET summary = ?, body = ? WHERE qitem_id = ? AND body = ? AND summary IS ? AND state IN ('pending', 'in-progress', 'blocked')")
+          .run(text.summary, text.body, qitemId, existing.body, existing.summary).changes === 1;
+        if (changed) deps.queue.update({ qitemId, actorSession: OPENRIG_SENDER, expectState: existing.state, transitionNote: `Updated with the newest start's reason: ${down.reason}` });
+        return changed;
+      })();
+      return written ? { outcome: "updated", qitemId } : { outcome: "already-raised", qitemId };
     }
     const person = personToTell(deps);
     if (!("address" in person)) return { outcome: "no-person", qitemId, why: person.why };
@@ -167,8 +176,11 @@ export function watchOperatorDown(deps: OperatorDownDeps & {
     try { down = operatorDownOf(deps.db, event); } catch { return; }
     if (!down) return;
     const found = down;
-    // One at a time, in event order, so a repeat finds the row the first one wrote.
-    pending = pending.then(() => noticeOperatorDown(deps, found)).then((outcome) => { deps.onOutcome?.(outcome); }, () => {});
+    // One at a time, in event order, so a repeat finds the row the first one wrote. A report that throws doesn't break the
+    // chain: the notice is written by then, and the next event's must still run.
+    pending = pending.then(() => noticeOperatorDown(deps, found)).then((outcome) => {
+      try { deps.onOutcome?.(outcome); } catch { /* only the report failed */ }
+    }, () => {});
   });
   return { stop, settled: () => pending };
 }
