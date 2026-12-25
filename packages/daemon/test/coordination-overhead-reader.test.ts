@@ -189,8 +189,19 @@ describe("readRigOverhead — per seat, team and honest unknowns", async () => {
     db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_type, resume_token, created_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run("n-fresh", "fresh@demo", "running", "claude_id", "native-both", "2026-12-24 10:00:00");
     db.prepare("INSERT INTO context_usage (node_id, transcript_path, session_id, session_name) VALUES (?, ?, ?, ?)").run("n-fresh", join(d, "copy.jsonl"), "native-both", "fresh@demo");
-    const found = seatTranscripts(db, "n-fresh", { since: "2026-12-24T00:00:00.000Z", until: null }, { env: {}, homedir: h });
-    expect(found.sources.map((s) => s.nativeId)).toEqual(["native-both"]);
+    const read = async () => (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T00:00:00Z", env: {}, homedir: h }))!
+      .seats.find((s) => s.logicalId === "fresh")!;
+    const once = createClaudeTranscriptParser();
+    for (const line of lines) once.feed(line);
+    const seat = await read();
+    expect(seat).toMatchObject({ status: "measured", transcripts: { read: 1, unreadable: 0 } });
+    expect(Object.values(seat.tally!.calls).reduce((a, b) => a + b, 0)).toBe(Object.values(tallyTurns(once.turns).calls).reduce((a, b) => a + b, 0));
+    // The session rows' copy names another conversation: the live sample's copy of this one is still read, and nothing is unreadable.
+    writeFileSync(join(h, ".claude", "projects", "proj", "native-both.jsonl"), claudeTranscript(17, { turns: 2, sessionId: "someone-else" }).join("\n") + "\n");
+    expect(await read()).toMatchObject({ status: "measured", transcripts: { read: 1, unreadable: 0 } });
+    // Neither copy reads: the conversation is unreadable once.
+    writeFileSync(join(d, "copy.jsonl"), claudeTranscript(18, { turns: 2, sessionId: "someone-else" }).join("\n") + "\n");
+    expect(await read()).toMatchObject({ status: "unknown", reason: "transcript_unreadable", transcripts: { read: 0, unreadable: 1 } });
   });
 });
 
@@ -411,6 +422,22 @@ describe("a seat is credited only with its own conversation", () => {
     expect((await new TranscriptTurnCache(256, open).read(f, "claude-code", { expectedId: "s-15" })).ok).toBe(false);
   });
 
+  it("a file cut short mid-read and refilled past where the read stopped is read again from its start, not from the old place", async () => {
+    const f = join(tmp(), "refilled.jsonl");
+    writeFileSync(f, claudeTranscript(19, { turns: 40, sessionId: "s-19" }).join("\n") + "\n");
+    let cut = true;
+    const open = async (p: string) => { const fh = await fsp.open(p, "r"); const stat = fh.stat.bind(fh);
+      (fh as unknown as { stat: unknown }).stat = async () => { const st = await stat(); if (cut) { cut = false; truncateSync(p, 2000); } return st; }; return fh; };
+    const cache = new TranscriptTurnCache(256, open);
+    expect((await cache.read(f, "claude-code", { expectedId: "s-19" })).ok).toBe(false);
+    // Rewritten in place (same inode) with other calls, longer than where the cut read stopped.
+    const fresh = claudeTranscript(20, { turns: 40, sessionId: "s-19" });
+    writeFileSync(f, fresh.join("\n") + "\n");
+    const again = await cache.read(f, "claude-code", { expectedId: "s-19" });
+    expect(again.ok).toBe(true);
+    expect(tallyTurns(again.ok ? again.turns : [])).toEqual(fullTally(fresh));
+  });
+
   it("an old transcript's identity is read once, not again on every read while it's unchanged", async () => {
     const f = join(tmp(), "old-once.jsonl");
     writeFileSync(f, claudeTranscript(16, { turns: 2 }).join("\n") + "\n");
@@ -425,6 +452,11 @@ describe("a seat is credited only with its own conversation", () => {
     expect(await cache.read(f, "claude-code", opts)).toEqual({ ok: true, turns: [] });
     expect(bytes).toBe(first);
     expect(await cache.read(f, "claude-code", { ...opts, expectedId: "another" })).toEqual({ ok: false, mismatch: true });
+    // Rewritten as another conversation (a new size and time, the same inode): its identity is read again.
+    writeFileSync(f, claudeTranscript(21, { turns: 3, sessionId: "another" }).join("\n") + "\n");
+    utimesSync(f, new Date("2026-01-02T00:00:00Z"), new Date("2026-01-02T00:00:00Z"));
+    expect(await cache.read(f, "claude-code", { ...opts, expectedId: "another" })).toEqual({ ok: true, turns: [] });
+    expect(await cache.read(f, "claude-code", opts)).toEqual({ ok: false, mismatch: true });
   });
 
   it("Codex: a rollout whose first line is empty identifies nothing, as the raw-record route reads it", async () => {

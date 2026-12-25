@@ -147,8 +147,8 @@ export class TranscriptTurnCache {
         f.rest = Buffer.from(data);
       }
       // Cut short while it was read (the file ended before the size taken at the start): not read in full, so not counted as
-      // read. The next read starts it again from the start when it's smaller than what was read.
-      if (f.offset < st.size) return { ok: false };
+      // read, and what was read of it is dropped: it may be refilled past where this read stopped, so the next read starts again.
+      if (f.offset < st.size) { this.files.delete(path); return { ok: false }; }
       f.usedAt = Date.now();
       if (opts.expectedId !== undefined) {
         const id = f.parser.nativeId;
@@ -242,9 +242,9 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
     { transcript_path: string | null; session_id: string | null; session_name: string | null; occupant_generation: string | null } | undefined;
   const runtime = (db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(nodeId) as { runtime: string | null } | undefined)?.runtime;
   // The sample's own conversation id goes with the path, so the opened file must be that conversation (a sample without one isn't used).
-  // A conversation the session rows already found is never counted again from another copy of it at another path.
+  // Another copy of a conversation the session rows found is kept as a second source for it: the read counts a conversation
+  // once, from the first of its copies that reads as it (readRigOverhead).
   if (cur?.transcript_path && cur.session_id && runtime === "claude-code" && !seen.has(cur.transcript_path)
-    && !out.sources.some((src) => src.nativeId === cur.session_id)
     && contextSampleOwnership(db, nodeId, { sessionId: cur.session_id, sessionName: cur.session_name, occupantGeneration: cur.occupant_generation }) === "current") {
     seen.add(cur.transcript_path);
     out.sources.push({ path: cur.transcript_path, runtime: "claude-code", nativeId: cur.session_id });
@@ -326,15 +326,20 @@ export async function readRigOverhead(db: Database.Database, rigRef: string, cac
     const found = transcriptsOf(n.id, window);
     let tally = emptyTally(), read = 0, unreadable = found.unreadable;
     const seatBuckets = bounds ? bounds.map(() => emptyTally()) : null;
+    // One conversation is counted once, from the first of its copies that reads as it; it's unreadable only when none does.
+    const countedIds = new Set<string>(), failedIds = new Set<string>();
     for (const src of found.sources) {
+      if (src.nativeId && countedIds.has(src.nativeId)) continue;
       needed.add(src.path);
       const r = await cache.read(src.path, src.runtime, { notBefore: Date.parse(since), ...(src.nativeId ? { expectedId: src.nativeId } : {}) });
-      if (!r.ok) { unreadable += 1; continue; }
+      if (!r.ok) { if (src.nativeId) failedIds.add(src.nativeId); else unreadable += 1; continue; }
+      if (src.nativeId) { countedIds.add(src.nativeId); failedIds.delete(src.nativeId); }
       read += 1;
       // No await between these: the total and the buckets come from the same turns.
       tally = tallyTurns(r.turns, { since, until: end }, tally);
       if (bounds && seatBuckets) bounds.forEach((b, i) => { seatBuckets[i] = tallyTurns(r.turns, { since: b.from, until: b.until }, seatBuckets[i]); });
     }
+    unreadable += failedIds.size;
     const transcripts = { read, unreadable, ...(found.truncated ? { truncated: true } : {}) };
     if (read === 0) {
       seats.push({ ...base, status: "unknown", reason: unreadable > 0 ? "transcript_unreadable" : "no_transcript_recorded", transcripts, tally: null, shares: null, series: null });
