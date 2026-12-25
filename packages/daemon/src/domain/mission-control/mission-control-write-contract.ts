@@ -834,7 +834,15 @@ export class MissionControlWriteContract {
     // A complete set whose return didn't finish (it failed, or the process stopped): sending again returns exactly those
     // recorded answers, never a bare close. A park's complete set may be an earlier park's, so a park's retry sends its choice.
     const resume = !park && !chose && !words && questions.length > 0 && unansweredQuestions(questions, ask.humanAnswers ?? {}).length === 0;
-    const answersReply = (answers: HumanAnswers) => `${formatHumanAnswers(questions, answers).join("\n")}\n\n---\nAnswers (question id → option id): ${JSON.stringify(answers)}\nIn reply to: ${input.qitemId} (its humanAnswers field holds the same)`;
+    // A set more than one person answered names who gave each answer, the home's words for a person it vouched for: never the
+    // final caller's vouch over another person's answer.
+    const byWhom = () => {
+      const who = this.queueRepo.answerContributors(input.qitemId);
+      const named = questions.filter((q) => who.has(q.id)).map((q) => { const w = who.get(q.id)!;
+        return { q, actor: w.actor, name: w.actor === input.actorSession && input.vouched ? vouchedWords(input.vouched) : w.vouchedBy ?? w.actor }; });
+      return new Set(named.map((x) => x.actor)).size > 1 ? `\nWho answered: ${named.map((x) => `${JSON.stringify(x.q.question)}: ${x.name}`).join("; ")}` : "";
+    };
+    const answersReply = (answers: HumanAnswers) => `${formatHumanAnswers(questions, answers).join("\n")}${byWhom()}\n\n---\nAnswers (question id → option id): ${JSON.stringify(answers)}\nIn reply to: ${input.qitemId} (its humanAnswers field holds the same)`;
     // A park's kept answer is its own (keptAnswer's park): an earlier park's stays in history and doesn't answer this one.
     const keptBefore = this.queueRepo.keptAnswer(input.qitemId, park?.key);
     let reply: string;
@@ -1356,7 +1364,7 @@ export class MissionControlWriteContract {
       // A person registered here answers as themselves on the ordinary path: no vouch, the home's words aside.
       if (vouched) {
         const forAsked = asked && asked !== input.actorSession ? asked : null;
-        return { input: { ...input, vouched, auditNotes: { ...input.auditNotes, asked: forAsked } },
+        return { input: { ...input, vouched, auditNotes: { ...input.auditNotes, asked: forAsked, vouchedBy: vouchedWords(vouched) } },
           note: `; by ${vouchedWords(vouched)}${forAsked ? `, on ${forAsked}'s ask` : ""}` };
       }
       // The record stays true about the hop: it came through the home this computer is linked to.

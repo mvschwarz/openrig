@@ -3923,9 +3923,32 @@ export class QueueRepository {
   /** Whether Mission Control recorded this person's act on this ask as a linked home's forward (route linked-home), which it records
    *  only after admitting the person: what a stored linked-home tag needs beside it to count. */
   private homeVouchedAct(askId: string, actor: string): boolean {
+    return this.homeVouchedWords(askId, actor) !== null;
+  }
+  /** The home's words for this person's admitted answer on this ask (Mission Control's answer record, route linked-home), "" when
+   *  the record has none, or null when there's no such record. Only an answer counts: an annotation's notes were the caller's own
+   *  on an older daemon, and the person was admitted only for an answer. */
+  private homeVouchedWords(askId: string, actor: string): string | null {
     this.hasMissionControlActions ??= !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mission_control_actions'").get();
-    return this.hasMissionControlActions && !!this.db.prepare(`SELECT 1 FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ?
-      AND json_extract(audit_notes_json, '$.route') = 'linked-home' LIMIT 1`).get(askId, actor);
+    if (!this.hasMissionControlActions) return null;
+    const row = this.db.prepare(`SELECT json_extract(audit_notes_json, '$.vouchedBy') AS words FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ?
+      AND action_verb = 'answer' AND json_extract(audit_notes_json, '$.route') = 'linked-home' ORDER BY acted_at DESC LIMIT 1`).get(askId, actor) as { words: unknown } | undefined;
+    return row ? (typeof row.words === "string" ? row.words : "") : null;
+  }
+  /** Who gave each recorded answer of an ask, by question: the person whose click or words recorded it last, with the home's words for
+   *  them when the home vouched for that answer. For a reply that names more than one person. */
+  answerContributors(askId: string): Map<string, { actor: string; vouchedBy?: string }> {
+    const out = new Map<string, { actor: string; vouchedBy?: string }>();
+    for (const t of this.transitionLog.listForQitem(askId)) {
+      const note = t.transitionNote ?? "";
+      if (!note.startsWith("human-answer-recorded: ")) continue;
+      let questionId: unknown;
+      try { questionId = (JSON.parse(note.slice("human-answer-recorded: ".length)) as { questionId?: unknown }).questionId; } catch { continue; }
+      if (typeof questionId !== "string") continue;
+      const words = this.homeVouchedWords(askId, t.actorSession);
+      out.set(questionId, { actor: t.actorSession, ...(words ? { vouchedBy: words } : {}) });
+    }
+    return out;
   }
   private hasMissionControlActions?: boolean;
 
@@ -4166,7 +4189,7 @@ export class QueueRepository {
         }
         const typedReply: TypedHumanReply = { kind: "typed-reply", text, placement: named ? "explicit" : "first-unanswered",
           unansweredCount: Math.max(0, openQuestions().length - (prior ? 0 : 1)) };
-        const answer = { by: input.actorSession, at, text, questionId,
+        const answer = { by: input.actorSession, at, text, questionId, ...(input.direct.vouchedBy ? { reportedAs: input.direct.vouchedBy } : {}),
           ...(optionId === undefined ? {} : { optionId }), ...(eventId ? { eventId } : {}) };
         const placedAnswer = { ...answer, ...(question && optionId === undefined ? { placement: typedReply.placement } : {}) };
         if (!canPlace || recovering) {
@@ -4214,7 +4237,7 @@ export class QueueRepository {
           const added = (journal.directAnswers ?? []).slice(directAnswersAtEntry);
           const updateId = humanAnswerId(ask.qitemId, `relay-return-update:${(journal.directAnswers ?? []).length}`);
           deliver(updateId, `Direct answer changed on a reopened ask: ${ask.summary ?? ask.qitemId}`,
-            `Direct answer from ${input.actorSession} on ${ask.qitemId} changed after reopen. The stored return keeps its id and history; the words now stand as:\n\n${added.map(a => `${a.questionId ?? "general"}: ${a.text}`).join("\n")}\n\nIn reply to: ${ask.qitemId}.`, "human-answer-correction");
+            `Direct answer from ${("direct" in input && input.direct.vouchedBy) || input.actorSession} on ${ask.qitemId} changed after reopen. The stored return keeps its id and history; the words now stand as:\n\n${added.map(a => `${a.questionId ?? "general"}: ${a.text}`).join("\n")}\n\nIn reply to: ${ask.qitemId}.`, "human-answer-correction");
         }
       }
       this.db.prepare("UPDATE queue_items SET relayed_answers = ?, human_answers = ?, ts_updated = ? WHERE qitem_id = ?")
@@ -7666,9 +7689,13 @@ export class QueueRepository {
         const questions = item.humanQuestions ?? [];
         const decision = questions.length && unansweredQuestions(questions, item.humanAnswers ?? {}).length === 0
           ? formatHumanAnswers(questions, item.humanAnswers ?? {}).join("; ") : humanAnswerText(winner.body);
-        const vouchedWinner = winner.tags?.includes(LINKED_HOME_TAG) === true && this.homeVouchedAct(item.qitemId, winner.sourceSession);
-        return this.closeDirectAsk(item, winner.sourceSession, decision, !vouchedWinner && !this.answersAsk(item, winner.sourceSession),
-          this.answerIdentity(winner.qitemId), vouchedWinner ? "" : null);
+        // A reply marked as from this computer's home counts as vouched only beside Mission Control's record of it. One whose record
+        // isn't there (an older daemon's row, or a close that ran before the record was written) is named for what's known, never as
+        // the primary user at the terminal.
+        const tagged = winner.tags?.includes(LINKED_HOME_TAG) === true;
+        const vouchedWinner = tagged && this.homeVouchedAct(item.qitemId, winner.sourceSession);
+        return this.closeDirectAsk(item, winner.sourceSession, decision, !tagged && !this.answersAsk(item, winner.sourceSession),
+          this.answerIdentity(winner.qitemId), vouchedWinner ? "" : null, null, tagged && !vouchedWinner);
       }
       // An answer kept on the ask (its source's rig isn't known here) is its committed answer the same way: the ask closes
       // as that person's, with their words, whoever completes it, and false tells another caller theirs didn't settle it.
@@ -7856,13 +7883,15 @@ export class QueueRepository {
   /** Close a pending direct ask (or a decision parked on a person, with that park's answer) as `actor`, with that answer's
    *  recorded identity, its typed words under the first unanswered question. Inside a transaction. */
   private closeDirectAsk(item: QueueItem, actor: string, decision: string, primaryUser: boolean,
-    identity: { provenance: string | null; principal: string | null }, vouched: string | null = null, viaHome: string | null = null) {
+    identity: { provenance: string | null; principal: string | null }, vouched: string | null = null, viaHome: string | null = null,
+    unconfirmedHome = false) {
     const asked = item.destinationSession;
     // A person this computer's home vouched for: named as the home's words name them (a winner read back by its tag has none here).
     const vouchedFor = vouched ? `${vouched} (${actor})` : actor;
     let transitionNote = vouched !== null && asked === actor ? `direct human reply received from ${vouchedFor}, a person this computer's home vouched for`
       : vouched !== null ? `reply from ${vouchedFor}, a person this computer's home vouched for, on ${asked}'s ask; not answered by ${asked}`
       : asked === actor ? "direct human reply received"
+      : unconfirmedHome ? `reply from ${actor}, marked as from this computer's home with no record of the home vouching for it, on ${asked}'s ask; not answered by ${asked}`
       : primaryUser && actor === UNATTRIBUTED_ACTOR
         ? `reply from someone at the terminal OpenRig can't name (${UNATTRIBUTED_ACTOR}), unattributed, on ${asked}'s ask; not answered by ${asked}`
       : primaryUser ? `reply from ${actor}, the primary user at the terminal, on ${asked}'s ask; not answered by ${asked}`

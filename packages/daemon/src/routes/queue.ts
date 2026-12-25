@@ -17,7 +17,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, reservedTagsIn, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, reservedTagsIn, withoutReservedTags, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -1298,7 +1298,8 @@ export function queueRoutes(opts: {
     // the source row and the successor say so; the route is never sent as a bare address the other host would read as its own.
     const carriedRoute = source.returnRoute ? hostQualifiedRoute(source.returnRoute) : null;
     const routeNotCarried = source.returnRoute && !carriedRoute ? routeNotCarriedMessage(source.returnRoute) : null;
-    const effectiveTags = withRouteNotCarriedTag(body.tags ?? source.tags ?? undefined, routeNotCarried);
+    // OpenRig's own tags never go to another daemon: an older receiver would store them as given.
+    const effectiveTags = withRouteNotCarriedTag(withoutReservedTags(body.tags ?? source.tags ?? undefined), routeNotCarried);
     const forwardBody: Record<string, unknown> = {
       qitemId: successorId,
       // 51-09 incr 4a — stamp-at-FORWARD: this forwarding daemon IS the origin,
@@ -1492,7 +1493,8 @@ export function queueRoutes(opts: {
       tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
       delivery,
     }) : null;
-    const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
+    const reserved = reservedTagAdvisory(body.tags);
+    const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []), ...(reserved ? [reserved] : []),
       ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : []),
       ...(duplicateAdvisory ? [duplicateAdvisory] : []),
       ...(absorbedDelivery ? [absorbedDelivery] : []),
@@ -1797,7 +1799,8 @@ export function queueRoutes(opts: {
         // so it stamps its OWN self-id (overriding the bare spread) before the
         // remote create() runs — else the remote would forge member@rig@RECEIVER.
         sourceSession: c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? sourceSession : stampSelfHostSuffix(sourceSession),
-        tags: crossHostProvenanceTags(withRouteNotCarriedTag(body.tags, routeNotCarried)),
+        // OpenRig's own tags never go to another daemon (an older receiver stores them as given); the response says so.
+        tags: crossHostProvenanceTags(withRouteNotCarriedTag(withoutReservedTags(body.tags), routeNotCarried)),
       };
       // #3269: a host that receives by pull is never called. The same body a push would send is staged here until that
       // host pulls and accepts it; the response says it is waiting, never that it was delivered.
@@ -1839,7 +1842,7 @@ export function queueRoutes(opts: {
           // The scope check is skipped as for any cross-host write, but this row is staged here, not forwarded.
           const advisories = [...(skippedScope && skippedScope.status === "skipped" ? [{ code: "scope_check_skipped",
             message: `queue create scope check skipped for cross-host write (${skippedScope.tags.join(", ")}); row was staged here for pull, not forwarded.` }] : []),
-            ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : [])];
+            ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : []), ...[reservedTagAdvisory(requestedReserved)].filter((a): a is NonNullable<typeof a> => a !== null)];
           return c.json({
             ...stagedPullView(staged.item),
             ...(staged.bodyNotSaved ? { createWarning: { code: "qitem_body_not_saved", message: `qitem ${mintedId} is already staged with a different body. The supplied body was not saved; the existing stage is returned unchanged.` } } : {}),
@@ -1858,6 +1861,7 @@ export function queueRoutes(opts: {
       // A same-id retry returns the row the receiver already stored: say the route wasn't carried only when it has none.
       const returnedRoute = isObjectRecord(payload) && typeof payload.returnRoute === "string";
       const added = [...(skippedScope ? [toCreateScopeAdvisory(skippedScope)] : []),
+        ...[reservedTagAdvisory(requestedReserved)].filter((a): a is NonNullable<typeof a> => a !== null),
         ...(routeNotCarried && !returnedRoute ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : [])];
       if (!parkRequested) {
         if (!isObjectRecord(payload)) return c.json(payload, fwd.status as 200);

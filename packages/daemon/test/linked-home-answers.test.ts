@@ -330,6 +330,9 @@ describe("a linked computer takes its home's forwarded act for a person the home
     // Closed on that row's words, but never as a vouched person's: a tag alone isn't the home's vouch.
     expect(last(sams.qitemId).transition_note).not.toContain("a person this computer's home vouched for");
     expect(last(sams.qitemId).transition_note).toContain("reply from rogue@team");
+    // Nor as the primary user at the terminal: a tagged row whose vouch isn't on record is named for what's known.
+    expect(last(sams.qitemId).transition_note).not.toContain("the primary user at the terminal");
+    expect(last(sams.qitemId).transition_note).toContain("marked as from this computer's home with no record of the home vouching for it");
   });
 
   it("an answer kept for the home's person closes as theirs, as the home reported them, when someone else completes the ask", async () => {
@@ -381,5 +384,47 @@ describe("a linked computer takes its home's forwarded act for a person the home
     const r = await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() }, HOME, { mark: null });
     expect(r).toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
     expect(String(r.body.message)).toContain("didn't come over this computer's link to a home");
+  });
+
+  // A set more than one person answered names who gave each answer, the home's words for its person, and never
+  // lends the final caller's name to another person's answer.
+  it("a set answered by the home's person and by someone here names who gave each answer", async () => {
+    const TWO = [...SHIP, { id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "monday", label: "Monday" }] }];
+    const sams = await ask("sam@external", { humanQuestions: TWO });
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes", auditNotes: vouch({ operationId: "op-m1" }) })).status).toBe(200);
+    expect(replies(sams.qitemId)).toHaveLength(0);
+    const done = await act({ verb: "answer", qitemId: sams.qitemId, actorSession: "sam@external", questionId: "when", optionId: "monday", auditNotes: { operationId: "op-s2" } }, null);
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    const [reply] = replies(sams.qitemId);
+    expect(reply!.body).toContain(`Who answered: "Ship the draft?": ${SAID}; "When?": sam@external`);
+    // One person answering every question reads as before, with no list.
+    const one = await ask("sam@external", { humanQuestions: TWO });
+    await act({ verb: "answer", qitemId: one.qitemId, actorSession: "sam@external", questionId: "ship", optionId: "yes", auditNotes: { operationId: "op-o1" } }, null);
+    await act({ verb: "answer", qitemId: one.qitemId, actorSession: "sam@external", questionId: "when", optionId: "now", auditNotes: { operationId: "op-o2" } }, null);
+    expect(replies(one.qitemId)[0]!.body).not.toContain("Who answered:");
+  });
+
+  // A relayed ask whose other question the home's person answers directly returns that answer as theirs, as the home
+  // reported them, in the completed return; the journal keeps the actor's address for identity and retries.
+  it("a relayed ask completed by the home's person: the return names them as the home reported them", async () => {
+    const TWO = [...SHIP, { id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "monday", label: "Monday" }] }];
+    const relayed = await ask("sam@external", { humanQuestions: TWO });
+    repo.writeRelayedAnswer({ qitemId: relayed.qitemId, actorSession: "reviewer@team", relay: { attributedTo: "sam@external", text: "Yes", channel: "meeting", questionId: "ship", optionId: "yes" } });
+    expect((await act({ verb: "answer", qitemId: relayed.qitemId, actorSession: PERSON, questionId: "when", optionId: "monday", auditNotes: vouch({ operationId: "op-r2" }) })).status).toBe(200);
+    const ret = replies(relayed.qitemId).find((r) => r.tags?.includes("relayed-answer"));
+    expect(ret!.body).toMatch(new RegExp(`Direct answer: .*Monday \\(from ${SAID.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)`));
+    const journal = repo.getById(relayed.qitemId)!.relayedAnswers!;
+    expect(journal.directAnswers?.at(-1)).toMatchObject({ by: PERSON, reportedAs: SAID });
+  });
+
+  // Architecture finding: an older daemon's records. A tagged reply beside a Mission Control row that isn't an answer (an annotation
+  // whose notes were the caller's own then) isn't the home's vouch.
+  it("a tagged reply beside an older annotation's linked-home notes isn't a vouched answer", async () => {
+    const other = await ask("sam@external");
+    const old = await repo.create({ sourceSession: "rogue@team", destinationSession: ASKER, body: "Ship it", summary: "old", nudge: false } as never);
+    db.prepare("UPDATE queue_items SET tags = ?, reply_to = ? WHERE qitem_id = ?").run(JSON.stringify(["human-answer", LINKED_HOME_TAG]), other.qitemId, old.qitemId);
+    db.prepare(`INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, audit_notes_json)
+      VALUES ('mca-legacy-1', 'annotate', ?, 'rogue@team', '2026-12-01T00:00:00.000Z', ?)`).run(other.qitemId, JSON.stringify({ route: "linked-home" }));
+    expect(repo.answersForAsk(other.qitemId)).toEqual([]);
   });
 });
