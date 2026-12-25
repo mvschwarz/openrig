@@ -23,14 +23,16 @@ const draft = (o = {}) => ({ kind: "post", id: "app-team", date: DAY, team: "app
 const page = (h, body = "<article data-story><h2>Story</h2><p>Words.</p></article>") =>
   `<!doctype html><html><head><meta charset="utf-8"><title>${h.title}</title><style>body{font:16px serif}</style></head><body>\n<script type="application/openrig-press+json">${JSON.stringify(h)}</script>\n${body}\n</body></html>\n`;
 
-test("a link goes where a reader can open it: https as is, a hosted change as its compare, a Needs you ref, a Studio path; anything else stays words", { skip }, () => {
+test("a link goes where a reader can open it: https as is, a change as its page in Studio (hosted or local), a Needs you ref, a Studio path; anything else stays words", { skip }, () => {
   assert.equal(hrefOf({ target: "https://github.com/demo/app/pull/7" }), "https://github.com/demo/app/pull/7");
-  assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}` }), `https://github.com/demo/app/compare/${BASE}...${REV}`);
+  assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}` }), `/work/change/github.com/demo/app@${BASE}..${REV}`, "the Change page offers the forge's own page");
   assert.equal(hrefOf({ target: "ND-0141" }, press), "/needs?ref=ND-0141"); assert.equal(hrefOf({ target: "ND-0141" }), null, "only Studio's own rule makes a Needs you ref");
   assert.equal(hrefOf({ target: "https://x.example/a b(c)" }), "https://x.example/a%20b%28c%29", "a ) or a space can't break the link");
   assert.equal(hrefOf({ target: "/home/2030-01-14/posts/checkout" }), "/home/2030-01-14/posts/checkout");
   assert.equal(hrefOf({ target: "decision-20300113-0900-checkout-provider" }), null, "a decision id has no address a reader opens");
-  assert.equal(hrefOf({ target: `app@${BASE}..${REV}` }), null, "a local repo has no address");
+  assert.equal(hrefOf({ target: `app@${BASE}..${REV}` }), `/work/change/app@${BASE}..${REV}`, "a local repo's change opens in Studio too");
+  assert.equal(hrefOf({ target: `app@${REV}` }), `/work/change/app@${REV}`);
+  assert.equal(hrefOf({ target: "app@nothex" }), null);
   assert.equal(hrefOf({ target: "//evil.example/x" }), null);
   assert.equal(linkWords("Merged [the change](mention:1) per [the call](mention:2).", [{ target: "https://x.example/c" }, { target: "decision-20300113-0900-x" }]),
     "Merged [the change](https://x.example/c) per the call.");
@@ -42,7 +44,7 @@ test("a finished post renders as Markdown with only the Press fields, and Studio
   const got = press.parsePiece(`${DAY}/posts/app-team.md`, text, null);
   assert.equal(got.ok, true, JSON.stringify(got.reasons));
   assert.deepEqual([got.piece.kind, got.piece.author, got.piece.title, got.piece.summary, got.piece.workstream], ["post", "builder@demo", 'Checkout is "live"', "The app team shipped checkout.", "launch"]);
-  assert.match(got.piece.body, new RegExp(`\\[the change\\]\\(https://github.com/demo/app/compare/${BASE}\\.\\.\\.${REV}\\)`));
+  assert.match(got.piece.body, new RegExp(`\\[the change\\]\\(/work/change/github\\.com/demo/app@${BASE}\\.\\.${REV}\\)`));
   assert.doesNotMatch(text, /facts|rules|notes|mention:/, "the draft's notes and mention markers never reach the file");
   // Two workstreams: the post lists both (its first the main one), so each one's journal finds it.
   const two = draft({ lines: [...draft().lines, { who: "checker@demo", workstream: "billing", what: "Checked receipts.", links: [] }] });
