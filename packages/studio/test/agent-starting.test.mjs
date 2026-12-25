@@ -19,7 +19,7 @@ test("a refusal because the agent isn't up yet waits, within three minutes; any 
   assert.equal(waitsForUp({ ok: false, status: 503, why: "This agent isn't running." }, {}, t0), false, "only a 409 refusal");
   assert.equal(UP_RETRY_MS, 5_000); assert.equal(UP_WAIT_MS, 180_000);
   assert.equal(ECHO_WORDS.startingLine("Advisor"), "Advisor is starting. Your message goes as soon as it's up.");
-  assert.equal(CONV_WHY.starting("Advisor"), "Advisor is starting. Its conversation shows here as soon as it's up, usually within a minute.");
+  assert.equal(CONV_WHY.starting({ name: "Advisor" }), "Advisor is starting. Its conversation shows here as soon as it's up, usually within a minute.");
 });
 
 test("a starting agent reads Starting everywhere it's listed, never Offline or Idle", () => {

@@ -61,7 +61,9 @@ export function cachedCites(daemon, entry, d) {
 export function derive(items) {
   const byId = new Map(items.map((x) => [x.rec.id, x]));
   const replacedBy = new Map();
-  for (const x of items) if (x.rec.replaces && byId.has(x.rec.replaces)) replacedBy.set(x.rec.replaces, x.rec.id);
+  // The first replacement written stands (the Change route archives a later rival written at the same moment), so a rival never
+  // becomes its successor, whatever order the rest are in.
+  for (const x of items) if (x.rec.replaces && byId.has(x.rec.replaces) && !replacedBy.has(x.rec.replaces)) replacedBy.set(x.rec.replaces, x.rec.id);
   const out = new Map();
   for (const x of items) {
     const next = replacedBy.get(x.rec.id) ?? null;
@@ -174,9 +176,27 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
   // counted as not told (`skipped`), never read one by one inside the request.
   const all = [...new Set(cites.map((c) => c.qitemId))].filter((q) => QITEM.test(q)), rows = all.slice(0, max);
   let told = 0, missed = 0;
-  for (const q of rows) {
-    const one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
-    if (one.status !== 200 || !["pending", "in-progress", "blocked"].includes(one.body?.state)) continue;
+  const seen = new Set(), unread = new Set();
+  for (const cited of rows) {
+    // A cited row handed on since is followed to the open row that carries its work now (8 hops at most), so the seat holding the
+    // work, not the one that handed it on, is told; work done under the old version came with it.
+    let q = cited, one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
+    // Core lays the successors over a handed-on row (GET /api/queue/:id `successors`; its handedOffTo and closureTarget name a seat).
+    // A row superseded by another (canceled, or closed, with closure reason superseded) is followed the same way to its replacement.
+    const onward = (b) => b?.state === "handed-off" || (b?.state === "done" && b?.closureReason === "handed_off_to") || b?.closureReason === "superseded";
+    for (let hop = 0; hop < 8 && one.status === 200 && onward(one.body); hop++) {
+      const succ = (Array.isArray(one.body.successors) ? one.body.successors : []).filter((x) => typeof x?.qitemId === "string" && QITEM.test(x.qitemId));
+      const next = (succ.find((x) => ["pending", "in-progress", "blocked"].includes(x.state)) ?? succ.find((x) => ["handed-off", "done", "canceled"].includes(x.state)))?.qitemId;
+      if (!next) break;
+      q = next; one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
+    }
+    // A row is set aside as seen only once it's read: one that couldn't be read is counted as not told (once), and another citation
+    // that reaches it is still tried.
+    if (one.status !== 200) { if (!unread.has(q)) { unread.add(q); missed++; } continue; }
+    if (seen.has(q)) continue;
+    seen.add(q);
+    if (unread.delete(q)) missed--;
+    if (!["pending", "in-progress", "blocked"].includes(one.body?.state)) continue;
     const own = (typeof forRow === "function" && forRow(one.body)) || null, rowText = own?.text ?? text, rowSubject = own?.subject ?? subject;
     const a = await daemon.post("/api/mission-control/action", { verb: "annotate", qitemId: q, actorSession: actor, annotation: rowText, auditNotes: { operationId: `${opBase}-${q}`.slice(0, 80) } });
     const owner = typeof one.body.destinationSession === "string" ? one.body.destinationSession : "";
@@ -185,7 +205,7 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
     const what = typeof one.body.summary === "string" && one.body.summary ? ` ("${one.body.summary.slice(0, 120)}")` : "";
     const r = await daemon.post("/api/queue/create", {
       sourceSession: actor, destinationSession: owner, priority: "routine", tags: [...scope, NOTICE_TAG], summary: rowSubject.slice(0, 160),
-      body: `${rowText}\n\nYour open row ${q}${what} cited it. Check what you've done on that row against this, and say there what you changed.`,
+      body: `${rowText}\n\nYour open row ${q}${what} ${q === cited ? "cited it" : `carries work handed on from ${cited}, which cited it`}. Check what you've done on that row against this, and say there what you changed.`,
     });
     if (r.status >= 200 && r.status < 300) told++; else missed++;
   }
