@@ -123,11 +123,14 @@ openrig-shell[narrow] .nd-page .ask-card .hd b.ttl > .chev{display:none}
 .nd-tools > .nd-searchbar{flex:1 1 360px}
 /* One press: the options answer from one row under the reading and the chat, the recommended one
    filled; "More ways to answer" ends the row and opens the own words, the switch, Decide and Decline under it. */
-.ask-card .nd-pressb{max-width:100%;white-space:normal;text-align:left;height:auto}
-.ask-card .nd-pressb .rec{margin-left:6px;color:inherit;opacity:.8;white-space:nowrap}
+/* inline-block: a long label wraps with its tag following the words, not squeezed into a column beside it. */
+.ask-card .nd-pressb{display:inline-block;max-width:100%;white-space:normal;text-align:left;height:auto}
+.ask-card .nd-pressb .rec{display:inline-block;color:inherit;opacity:.8;white-space:nowrap}
 .ask-card .nd-pressb[aria-pressed="true"]{box-shadow:0 0 0 2px var(--or-text,var(--ink))}
 .ask-card .nd-pressb:disabled:not([aria-pressed="true"]),.ask-card .opt.press:disabled:not([aria-pressed="true"]){opacity:.55}
-.ask-card .nd-ownwords{margin-left:auto}
+.ask-card .nd-ownwords{margin-left:auto;align-self:center}
+.ask-card .nd-holds{margin:-4px 0 0;text-align:right}
+.ask-card .nd-with{color:var(--or-text,var(--ink))}
 .ask-card .opt.press{cursor:pointer;text-align:left}
 .ask-card .opt.press:hover:not(:disabled),.ask-card .opt.press:focus-visible{box-shadow:inset 0 0 0 1px var(--muted)}
 .ask-card .nd-press .opt.press:has(.rec){box-shadow:inset 0 0 0 1px var(--accent-edge,var(--muted))}

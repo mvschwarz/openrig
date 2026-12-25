@@ -5,7 +5,7 @@
 // handlers on fake timers; the answer is counted at the page's api.
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import needs, { answerTiming, ANSWER_WORDS, _dropHolds } from "../web/places/needs/index.mjs";
+import needs, { answerTiming, ANSWER_WORDS, MORE_WORDS, _dropHolds } from "../web/places/needs/index.mjs";
 import { fakeEl } from "./browser/tpl-string.mjs";
 
 let saved;
@@ -166,4 +166,35 @@ test("which open cards answer in one press: one question with options; never two
     const e = await studio(`v-${it.id}`, [it]).open({ open: it.id });
     assert.equal(/data-press=/.test(e.innerHTML), presses, why);
   }
+});
+
+// A shut "More ways to answer" with words in it: a press sends the choice alone, the words stay on the card, and the card says so, by the row
+// and on the hold line; A sends the same as a press of the recommended option.
+const WORDS = "Only on weekdays";
+const withWords = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
+  querySelector: (/** @type {string} */ s) => (s.startsWith("textarea[data-own=") ? { value: WORDS, focus() {} } : null) });
+const shutWithWords = async (s, id) => { const e = await s.open({ open: id }, withWords()); await click(e, { moreFold: id }); await settle(); return e; };   // words in it open it; one press of its link shuts it
+
+test("a shut fold with words: the row says what goes with a press, the hold line says it again; the choice goes alone, the words kept", async (t) => {
+  fake(t);
+  const id = "qitem-fold-words", s = studio("v-fold-words", [decision(id)]);
+  const e = await shutWithWords(s, id);
+  assert.match(e.innerHTML, /data-more-in="qitem-fold-words" hidden/, "the fold is shut");
+  assert.match(e.innerHTML, new RegExp(`data-fold-holds="${id}">${MORE_WORDS.words}</p>`), "by the row: what goes with a press");
+  await click(e, { press: id, q: "q1", o: "no" }); await settle();
+  assert.match(e.innerHTML, new RegExp(`data-held-with>· ${MORE_WORDS.words}\\.</span>`), "and on the hold line");
+  t.mock.timers.tick(5000); await settle();
+  assert.deepEqual(s.posts[0].choices, { q1: "no" }); assert.equal(s.posts[0].text, undefined, "the words stay here");
+});
+
+test("A on a one-press card sends what a press of the recommended option sends, words kept the same way", async (t) => {
+  fake(t);
+  const a = studio("v-a-same", [decision("qitem-a-same")]), p = studio("v-p-same", [decision("qitem-p-same")]);
+  const ea = await shutWithWords(a, "qitem-a-same"), ep = await shutWithWords(p, "qitem-p-same");
+  pressA(ea, "qitem-a-same"); await click(ep, { press: "qitem-p-same", q: "q1", o: "yes" }); await settle();
+  assert.match(ea.innerHTML, /data-held-with>/, "A's hold line says what goes too");
+  t.mock.timers.tick(5000); await settle();
+  const strip = (b) => ({ ...b, id: undefined, operationId: undefined, view: undefined, revision: undefined, viewKey: undefined });
+  assert.equal(a.posts.length, 1); assert.deepEqual(strip(a.posts[0]), strip(p.posts[0]));
+  assert.equal(a.posts[0].text, undefined);
 });
