@@ -838,6 +838,37 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(after.warning).toContain(UNSETTLED_WARNING);
   });
 
+  // I744l, the sender's own check: a follow-up whose beforeWrite throws (a queue wake no longer applicable) typed nothing, so
+  // the earlier record stays and the send after it still says it may have joined.
+  it("a follow-up whose own check throws before its write keeps the earlier record", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 32: reply pong32", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    const superseded = () => { throw new DeliveryGuardError("draft_wake_superseded", "The queue notification is no longer applicable; no input written."); };
+    await send(s, "check 33: reply pong33", { beforeWrite: superseded }, () => true).catch(() => null);
+    expect(s.calls.filter((c) => c.startsWith("paste"))).toEqual(["paste-timeout:check 32: reply pong32"]);
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(1);
+    const after = await send(s, "check 34: reply pong34", undefined, () => true);
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // A paste whose write was issued and then threw, over an unreadable leftover: its "attempted" result keeps the join
+  // warning, as a returned "attempted" failure does.
+  it("a follow-up whose paste throws after its write was issued still says it may have joined it", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 35: reply pong35", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    (s.tmux as unknown as { sendText: ReturnType<typeof vi.fn> }).sendText.mockImplementationOnce(async () => { throw new Error("tmux client died"); });
+    const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.impl'").get() as { id: string }).id;
+    const occupant = (s.transport as unknown as { currentOccupant: (id: string) => string | null }).currentOccupant(nodeId);
+    Object.assign(s.tmux, { deliveryGuard: new SeatDeliveryGuard({ prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }) } as never, () => ({ nodeId, session: SEAT, pane: "%1", occupant })) });
+    const after = await send(s, "check 36: reply pong36", undefined, () => true);
+    expect(after).toMatchObject({ ok: false, inputPhase: "attempted" });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
   // I744m: a draft the readiness check already saw (drafts delivered) means the box wasn't read clear before the paste,
   // so a failed Enter records no leftover, as when the box read itself saw the draft.
   it("a failed Enter after a paste over a draft the readiness check saw records no leftover", async () => {
