@@ -55,15 +55,17 @@ start, when it launches its first seat, it also sets two server-wide options: `s
 `copy-command` (`pbcopy` on macOS; on Linux `wl-copy` or `xclip -selection clipboard -i` when one is installed,
 otherwise none, which leaves OSC 52). With the default `terminal.tmux_server inherit` that server is your own default
 one (or the one whose `TMUX` the daemon started under), so these two apply to your own tmux sessions on it too. With
-`isolated`, they stay on OpenRig's own server.
+`isolated`, they stay on OpenRig's own server. (On Windows, psmux gets `set-clipboard on` on each new seat session
+instead, and no `copy-command`.)
 
 **To remove the config block,** delete the lines from `# OpenRig managed block` through its `# End` line in
 `~/.tmux.conf`. That changes what a tmux server reads at its next start; it doesn't change a server that's already
-running. A running server keeps `mouse` and `history-limit` until it restarts, or until you set them yourself (for
-example `tmux set -g mouse off`; before tmux 3.7 a new `history-limit` reaches new panes only). The daemon's `set-clipboard` and `copy-command` don't come from the file, so
-removing the block doesn't affect them. They're set again after each daemon restart, so a change you make to them
-lasts until then. There's no setting that turns them off: to keep them off your own server, use
-`terminal.tmux_server isolated` for a new instance.
+running. A later `rig setup` writes the block back: setup has no option to leave it out. A running server keeps
+`mouse` and `history-limit` until it restarts, or until you set them yourself (for example `tmux set -g mouse off`;
+before tmux 3.7 a new `history-limit` reaches new panes only). The daemon's `set-clipboard` and `copy-command` don't
+come from the file, so removing the block doesn't affect them. They're set again after each daemon restart, so a
+change you make to them lasts until then. There's no setting that turns them off: to keep them off your own server,
+use `terminal.tmux_server isolated` for a new instance.
 
 ## Server identity and configuration
 

@@ -501,11 +501,12 @@ your context, your compaction and your replacement — and it is the only thing 
 
 **What carries over a restart, compaction or handover, and what may not.** The records always persist: queue rows,
 their history, missions and slices, snapshots and transcripts. The conversation itself is conditional:
-`rig up --existing` resumes a seat's native conversation when its resume token still works, and otherwise
-the seat starts fresh with its startup context. OpenRig's managed compaction is off by default
-(`policies.claude_compaction.enabled`). When a Claude seat compacts, the `openrig` plugin's restore packet
-helps it rebuild its working context. A Codex seat gets a refocus reminder pointing at its project's
-context after it compacts, not a restore packet. A handover passes a packet to the successor, which reads
+`rig up --existing` resumes a seat's native conversation when its resume token still works. When it doesn't,
+a seat that has run before isn't started fresh on its own: nothing is started for it, and the output names the command
+to start just that seat fresh (`rig seat launch <seat> --fresh --reason "<why>"`). OpenRig's managed compaction is off by default
+(`policies.claude_compaction.enabled`). When a Claude seat that loads the `openrig-core` plugin compacts, that
+plugin's restore packet helps it rebuild its working context. A Codex seat with that plugin gets a refocus reminder
+pointing at its project's context after it compacts, not a restore packet. A handover passes a packet to the successor, which reads
 the records again. So "it keeps its work" means the work's records, plus a resume or a rebuild that may
 not be complete. Check the queue and the slice, not only what the agent remembers.
 
@@ -2800,7 +2801,8 @@ your circumstances is configuration, and the ones that are not, another agent ca
   Keep three things apart when you report them: **tokens** (what each harness reports it used),
   **estimates** (a harness's own model-price figure, like Claude's, which isn't an invoice) and
   **subscription allowance** (how much of a plan's window is left, from `rig provider status` with usage
-  windows on). None of them is a measured bill, and OpenRig doesn't promise one. Say which you're quoting,
+  windows on). None of the three is a measured bill, and OpenRig doesn't promise one. OpenRouter's actual charge, above, is the
+  provider's own figure, for Pi only and only with that setting on. Say which you're quoting,
   and don't turn tokens into dollars or quote benchmark figures.
 - **`rig tui`** — the interactive view over rigs, pods, seats and specs. `rig` and `rig tui` open
   the status dashboard, not a conversation with an agent: talk to the operator through
