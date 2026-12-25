@@ -594,8 +594,11 @@ function buildMissionInfo(missionsRoot: string, absPath: string): MissionInfo {
 // Slice discovery
 // ---------------------------------------------------------------------
 
+/** What listing a mission's slices needs, so a folder can be listed before it has a node file. */
+type MissionLocation = Pick<MissionInfo, "name" | "absPath">;
+
 export function listSlices(
-  mission: MissionInfo,
+  mission: MissionLocation,
   state: SliceState,
 ): SliceInfo[] {
   return slicesWithStanding(mission)
@@ -615,7 +618,7 @@ export function sliceStanding(slice: SliceInfo, inClosedFolder: boolean): Exclud
 }
 
 /** Every slice in the mission (slices/ and closed/), in order, each with its standing. */
-function slicesWithStanding(mission: MissionInfo): Array<{ slice: SliceInfo; standing: Exclude<SliceState, "all"> }> {
+function slicesWithStanding(mission: MissionLocation): Array<{ slice: SliceInfo; standing: Exclude<SliceState, "all"> }> {
   const out: Array<{ slice: SliceInfo; standing: Exclude<SliceState, "all"> }> = [];
   for (const [folder, inClosedFolder] of [["slices", false], ["closed", true]] as const) {
     const root = path.join(mission.absPath, folder);
@@ -647,7 +650,7 @@ export function buildMissionDependencyGraph(mission: MissionInfo): MissionDepend
   });
 }
 
-function buildSliceInfo(mission: MissionInfo, sliceRoot: string, dirName: string): SliceInfo {
+function buildSliceInfo(mission: MissionLocation, sliceRoot: string, dirName: string): SliceInfo {
   const m = SLICE_DIRNAME_RE.exec(dirName);
   const nn = m ? Number(m[1]) : null;
   const slug = m ? m[2]! : null;
@@ -777,35 +780,15 @@ function walkToMission(root: string, slicePath: string): string | null {
 
 export { tryClaimSliceNN } from "./slice-claims.js";
 
-/** Every slice folder in the mission (slices/ and closed/) whose contract file declares an ID. */
-export function authoredSliceIds(missionAbsPath: string): Array<{ ref: string; id: string }> {
-  const out: Array<{ ref: string; id: string }> = [];
-  for (const subdir of ["slices", "closed"]) {
-    const root = path.join(missionAbsPath, subdir);
-    if (!fs.existsSync(root)) continue;
-    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !SLICE_DIRNAME_RE.test(entry.name)) continue;
-      const nodeFile = resolveNodeFile(path.join(root, entry.name));
-      const id = nodeFile ? pickIdFromFrontmatter(readFrontmatter(nodeFile)) : null;
-      if (id) out.push({ ref: `${subdir}/${entry.name}`, id });
-    }
-  }
-  return out;
-}
-
 /** Find the next available NN for a mission's slices/ folder. Scans
  *  BOTH slices/ AND closed/, including ordinal claims, so numbers are never reused (§3.2).
- *  A slice's ID is `<mission id>.<NN>` but a sibling's authored ID need not match its folder
- *  number, so the numbers already used in IDs count too. */
+ *  A sibling's recorded ID need not end in its folder number, and the new slice's ID ends in
+ *  the number returned here, so the number at the end of each recorded ID counts too. */
 export function nextSliceNN(missionAbsPath: string): number {
   let max = 0;
-  const missionNode = resolveNodeFile(missionAbsPath);
-  const missionId = missionNode ? pickIdFromFrontmatter(readFrontmatter(missionNode)) : null;
-  for (const { id } of authoredSliceIds(missionAbsPath)) {
-    const tail = /\.(\d+)$/.exec(id)?.[1];
-    // With no authored mission ID yet, any sibling's number counts.
-    if (!tail || (missionId && id !== `${missionId}.${tail}`)) continue;
-    max = Math.max(max, Number(tail));
+  for (const { id } of listSlices({ name: path.basename(missionAbsPath), absPath: missionAbsPath }, "all")) {
+    const tail = id === null ? null : /\.(\d+)$/.exec(id);
+    if (tail) max = Math.max(max, Number(tail[1]));
   }
   for (const subdir of ["slices", "closed"]) {
     const root = path.join(missionAbsPath, subdir);

@@ -465,12 +465,37 @@ describe("public slice creation ordinal claims", () => {
     for (const slice of slices) expect(Number(slice.name.split("-")[0])).toBe(Number(slice.id.split(".").pop()));
   }, batchesTimeout(1));
 
-  it("an ID that belongs to another mission does not move the number", async () => {
+  it("the number at the end of any recorded ID counts, whatever its prefix", async () => {
     sibling("slices/02-moved-in", "OPR.0.3.9.40");
-    expect(successful([await create("next")])[0]!.id).toBe("OPR.0.3.2.3");
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "41-next", id: "OPR.0.3.2.41" });
   });
 
-  it("a move into a mission with an ID ahead of its folder number does not reuse it", () => {
+  function cli(args: string[]) {
+    return JSON.parse(execFileSync(process.execPath, [
+      fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+      "scope", ...args, "--workspace", workspace, "--json",
+    ], { env: ownedEnv, encoding: "utf8", timeout: CREATE_LIMIT_MS }));
+  }
+
+  it("a second slice gets a free ID after the first one's ID is edited ahead (issue 5525 steps)", () => {
+    cli(["mission", "create", "demo"]);
+    const first = cli(["slice", "create", "demo", "first"]).slice;
+    expect(first.name).toBe("01-first");
+    expect(first.id).toMatch(/\.1$/);
+    const spec = path.join(workspace, "missions", "demo", "slices", "01-first", "SPEC.md");
+    const edited = first.id.replace(/\.1$/, ".2");
+    fs.writeFileSync(spec, fs.readFileSync(spec, "utf8").replace(first.id, edited));
+    expect(readFrontmatter(spec).id).toBe(edited);
+    const second = cli(["slice", "create", "demo", "second"]).slice;
+    expect(second.id).toBe(first.id.replace(/\.1$/, ".3"));
+    expect(second.name).toBe("03-second");
+  });
+
+  it.each([
+    ["move", "moved"],
+    ["ship", "shipped"],
+  ])("a %s into a mission with an ID ahead of its folder number does not reuse it", (verb, result) => {
     const destination = path.join(workspace, "missions", "release-0.3.3");
     fs.mkdirSync(destination, { recursive: true });
     fs.writeFileSync(path.join(destination, "README.md"), "---\nid: OPR.0.3.3\n---\n# destination\n");
@@ -479,11 +504,8 @@ describe("public slice creation ordinal claims", () => {
     execFileSync("git", [
       "-C", root, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base",
     ], { env: ownedEnv });
-    const stdout = execFileSync(process.execPath, [
-      fileURLToPath(new URL("../dist/index.js", import.meta.url)),
-      "scope", "slice", "move", "01-existing", "release-0.3.3", "--mission", "release-0.3.2",
-      "--workspace", workspace, "--json",
-    ], { env: ownedEnv, encoding: "utf8", timeout: CREATE_LIMIT_MS });
-    expect(JSON.parse(stdout).moved.to).toMatchObject({ name: "03-existing", id: "OPR.0.3.3.3" });
+    const output = cli(["slice", verb, "01-existing", "release-0.3.3", "--mission", "release-0.3.2"]);
+    expect(output[result].to).toMatchObject({ name: "03-existing", id: "OPR.0.3.3.3" });
+    expect(readFrontmatter(path.join(destination, "slices", "03-existing", "README.md")).id).toBe("OPR.0.3.3.3");
   });
 });

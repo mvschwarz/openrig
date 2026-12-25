@@ -57,7 +57,6 @@ import {
   moveSlice,
   rollbackMovedSlice,
   nextSliceNN,
-  authoredSliceIds,
   tryClaimSliceNN,
   NOTES_FILE_PRECEDENCE,
   pad2,
@@ -2894,8 +2893,9 @@ function sharedSliceIdFindings(missionDir: string): Array<{
   kind: "slice_id_shared"; severity: "low"; path: string; message: string; remediation: string;
 }> {
   const refsById = new Map<string, string[]>();
-  for (const { ref, id } of authoredSliceIds(missionDir)) {
-    refsById.set(id, [...(refsById.get(id) ?? []), ref]);
+  for (const { id, absPath, name } of listSlices({ name: path.basename(missionDir), absPath: missionDir }, "all")) {
+    if (id === null) continue;
+    refsById.set(id, [...(refsById.get(id) ?? []), `${path.basename(path.dirname(absPath))}/${name}`]);
   }
   return [...refsById]
     .filter(([, refs]) => refs.length > 1)
