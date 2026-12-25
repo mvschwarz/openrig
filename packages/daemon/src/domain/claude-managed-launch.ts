@@ -255,6 +255,21 @@ export class ClaudeManagedLaunch {
   private seatStart(nodeId: string): { executable?: string; script?: string } {
     try { return this.seatStartExecutable?.(nodeId) ?? {}; } catch { return {}; }
   }
+  /** The seat rig link's folder that every other seat launch puts first on its agent's PATH (startup wires
+   *  SeatLaunchEnvironment.seatRigBin), made if it's missing; null when it can't be made. */
+  seatRigBin?: () => string | null;
+  /** The PATH Claude is given: the seat rig link's folder first, so the seat's `rig` is the daemon's own CLI, then the
+   *  launch's PATH. Without a link the launch keeps its PATH, as a classic launch keeps its previous command. */
+  private launchPath(searchPath: string): string {
+    if (!this.seatRigBin) return searchPath;
+    let bin: string | null = null;
+    try { bin = this.seatRigBin(); } catch { bin = null; }
+    if (!bin) {
+      console.warn("[claude managed launch] Seat rig link unavailable; the launch keeps its PATH.");
+      return searchPath;
+    }
+    return `${bin}${path.delimiter}${searchPath}`;
+  }
 
   /** A launch is starting Claude without the seat's own token: record it, and return what the launch reports. */
   tokenNotApplied(nodeId: string, ref: ClaudeSeatTokenRef, reason: string): string {
@@ -517,6 +532,9 @@ export class ClaudeManagedLaunch {
     const modes = await this.readPermissionModes(cwd, context);
     assertCurrent();
     validateNativePermissionSelection("claude-code", mode, modes);
+    // What Claude is given differs from the context only in PATH: the seat rig link's folder first. Claude's executable, a
+    // wrapper and the capability query above were resolved on the context's PATH, and that stays what assertCurrent compares.
+    const childEnv: Record<string, string> = { ...context.env, PATH: this.launchPath(context.env.PATH!) };
     const generation = target.generation ?? before.generation;
     // #3328: the launch dir is the absolute folder this command cds into before Claude starts, whatever the pane holds.
     const identity: Record<string, string> = { OPENRIG_NODE_ID: target.nodeId, OPENRIG_RUNTIME: "claude-code",
@@ -525,7 +543,7 @@ export class ClaudeManagedLaunch {
       ...launchDirEnv(cwd) };
     const seatKeys = (await this.seatEnvKeys(target.nodeId, before.session ?? undefined)).filter(key => !isCredentialKey(key));
     const publicEnv = publicSeatEnvironment(this.sessionEnv, this.platform);
-    const assignments = Object.entries({ ...context.env, ...publicEnv, ...identity }).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
+    const assignments = Object.entries({ ...childEnv, ...publicEnv, ...identity }).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
     const forwarded = inherited.filter(key => !(key in identity) && !(key in publicEnv)).map(key => `export ${key}="\${${key}-}"`);
     // A declared name is forwarded only when the pane shell has it set, so a one-off name recorded on
     // the session never reaches a successor pane that was not given it. Set-but-empty stays empty.
@@ -582,7 +600,7 @@ export class ClaudeManagedLaunch {
         const allowedLaunchEnv = Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !isCredentialKey(key)));
         // The survey default, for a seat whose environment doesn't name it (CLAUDE_FEEDBACK_SURVEY_ENV).
         const survey: Record<string, string> = this.namesFeedbackSurvey([...selectedKeys, ...Object.keys(allowedLaunchEnv)]) ? {} : { [CLAUDE_FEEDBACK_SURVEY_ENV]: this.feedbackSurveyValue() };
-        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...context.env, ...publicEnv, ...identity, ...survey, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames,
+        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...childEnv, ...publicEnv, ...identity, ...survey, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames,
           // A terminal, proxy or CA name the seat selected stays even when empty, as `otherwise` keeps it on POSIX.
           selectedKeys);
       }

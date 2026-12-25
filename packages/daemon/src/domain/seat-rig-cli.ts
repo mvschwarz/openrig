@@ -1,12 +1,13 @@
 // Which `rig` command a running seat uses, and whether it is the daemon's own.
 //
-// A seat's agent runs the first `rig` on its own PATH. A launch through SeatLaunchEnvironment.command() puts a seat link
-// first there: `<OpenRig home>/run/seat-bin/<hash of the CLI's real path>/rig`, pointing to the real path of the CLI
-// paired with the daemon that launched it (rigBin). A managed Claude launch (a seat with a permission mode) doesn't: its
-// PATH is the daemon's own, so its `rig` is whatever that PATH finds first. Either way the launched agent keeps that PATH
-// while it runs. When OpenRig is upgraded to an install in another folder, seats launched afterwards get the new CLI, but
-// a seat that keeps running keeps the old one: it runs the old CLI against the new daemon, and once the old install folder
-// is removed its seat link points nowhere. This module reports that state. It refuses nothing and never repoints a link.
+// A seat's agent runs the first `rig` on its own PATH. A seat launch puts a seat link first there:
+// `<OpenRig home>/run/seat-bin/<hash of the CLI's real path>/rig`, pointing to the real path of the CLI paired with the
+// daemon that launched it (rigBin, through SeatLaunchEnvironment.command(), or seatRigBin for a managed Claude launch, one
+// with a permission mode). A managed launch by an earlier OpenRig, or one whose link couldn't be made, has the daemon's
+// own PATH, so its `rig` is whatever that PATH finds first. Either way the launched agent keeps that PATH while it runs.
+// When OpenRig is upgraded to an install in another folder, seats launched afterwards get the new CLI, but a seat that
+// keeps running keeps the old one: it runs the old CLI against the new daemon, and once the old install folder is removed
+// its seat link points nowhere. This module reports that state. It refuses nothing and never repoints a link.
 import fs from "node:fs";
 import path from "node:path";
 import { getOpenRigHome } from "../openrig-compat.js";

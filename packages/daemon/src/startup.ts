@@ -1003,6 +1003,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY,
   }, (session, key) => tmuxAdapter.getSessionEnv(session, key));
   claudeManagedLaunch.onTokenNotApplied = (event) => { eventBus.emit(event); };
+  // A managed Claude launch builds its own environment; this gives it the seat rig link every other seat launch puts first.
+  claudeManagedLaunch.seatRigBin = () => seatLaunchEnvironment.seatRigBin();
   // The executable a seat's next launch reuses (claude-code-adapter's seatStartPath): capability checks ask that one too.
   claudeManagedLaunch.seatStartExecutable = (nodeId) => {
     const start = seatStartExecutable(sessionRegistry.latestClaudeLaunch(nodeId));

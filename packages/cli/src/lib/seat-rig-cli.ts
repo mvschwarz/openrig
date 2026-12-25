@@ -1,8 +1,9 @@
 /** A running seat's `rig` command against the daemon's own, as the daemon serves it: `seatRig` on `rig ps --nodes` entries
  *  (from the seat's launch record) and each seat in `rig doctor`'s seat_rig_cli check (read live when there's no record).
- *  A seat's agent runs the first `rig` on its own PATH: a seat link its launch put there, or for a managed launch whatever
- *  the daemon's PATH found. A seat started before OpenRig was upgraded to an install in another folder keeps that `rig`:
- *  `stale` when it is another OpenRig CLI than the daemon's, `broken` when its seat link or the CLI behind it is gone.
+ *  A seat's agent runs the first `rig` on its own PATH: a seat link its launch put there, or for a managed launch without
+ *  one whatever the daemon's PATH found. A seat started before OpenRig was upgraded to an install in another folder keeps
+ *  that `rig`: `stale` when it is another OpenRig CLI than the daemon's, `broken` when its seat link or the CLI behind it
+ *  is gone.
  *  `unknown` is never a pass; `cause` says why (missing on an older daemon). */
 export type SeatRigState =
   | { state: "current"; cli: string; version: string | null }

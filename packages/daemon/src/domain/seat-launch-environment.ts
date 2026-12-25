@@ -383,6 +383,13 @@ export class SeatLaunchEnvironment {
     return bin;
   }
 
+  /** The seat rig link's folder that command() puts first on a launched agent's PATH, made if it's missing, for a launch
+   *  that builds its own environment (a managed Claude launch). Null when it can't be made: that launch keeps its PATH,
+   *  as command() falls back to the previous command. */
+  seatRigBin(): string | null {
+    try { return this.rigBin(); } catch { return null; }
+  }
+
   /** Build an identity-bound child command, scrubbing inherited credentials for a selected account home or refusing its launch. */
   async command(session: string, command: string, target: { cwd?: string; codexCwd?: string; nodeId?: string; generation?: string; runtime?: string;
     /** The seat's own CODEX_HOME when it declares one; it wins over the daemon's. */
