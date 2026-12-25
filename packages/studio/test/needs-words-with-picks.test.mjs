@@ -92,6 +92,9 @@ test("server: a retry, at the revision it was first sent with, of a partial answ
   const body = { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, operationId: "op-words-0003", choices: { q1: "change" }, text: "Only weekdays.", textFor: "q1" };
   assert.equal((await call(f.d, cfg, { method: "POST", p: "answer", body })).body.outcome, "partial");
   const sent = f.posts.length;
+  // Core moves the row's revision and tsUpdated when an answer lands, so the retry's revision is out of date: only the landed check,
+  // ahead of the revision check, can confirm it.
+  const x = f.laptop.get(ASK); f.laptop.set(ASK, { ...x, decisionRevision: "dr1-after-part", tsUpdated: "2099-01-01T00:00:00Z" });
   const again = await call(f.d, cfg, { method: "POST", p: "answer", body });   // the first reply was lost: the same body, the same revision
   assert.equal(again.body.ok, true, JSON.stringify(again.body));
   assert.equal(again.body.outcome, "already", "this person's own answer, landed (as at the current revision); the rest still waits");
