@@ -227,7 +227,8 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
     for (const k of /** @type {const} */ (["state", "activity", "lastActivity"])) if (x[k] !== undefined && (k === "state" ? a.state : a.about?.[k]) !== x[k]) { if (k === "state") a.state = x[k]; else if (a.about) a.about[k] = x[k]; moved = true; }
     // And whether its agent has dropped to its shell (Core's reading; shellBlocked where this machine offers no shell), both ways, so
     // the chip and the stopped line with Restart follow an exit, or a return, while the page is open.
-    for (const k of /** @type {const} */ (["agentGone", "shellBlocked"])) if (typeof x[k] === "boolean" && a.about && (a.about[k] === true) !== x[k]) { if (x[k]) a.about[k] = true; else delete a.about[k]; moved = true; }
+    // A live read that hasn't caught up with the terminal's own "quit" (quitAgents) doesn't take the page back to a live state.
+    for (const k of /** @type {const} */ (["agentGone", "shellBlocked"])) if (typeof x[k] === "boolean" && a.about && (a.about[k] === true) !== x[k] && !(k === "agentGone" && !x[k] && quitAgents.has(a.id))) { if (x[k]) a.about[k] = true; else delete a.about[k]; moved = true; }
     // And its usage limit (null: none now), so the page's note follows a limit reached or over while it's open.
     if (x.usageLimit !== undefined && a.about && JSON.stringify(a.about.usageLimit ?? null) !== JSON.stringify(x.usageLimit)) {
       if (x.usageLimit) a.about.usageLimit = x.usageLimit; else delete a.about.usageLimit;
@@ -268,10 +269,14 @@ export function followConversation(el, /** @type {any} */ a, /** @type {any} */ 
  *  needs a Conversation and waitForConversation stops at an offline state, so after a machine restart the page said "isn't running" until
  *  a reload. @param {any} a @param {any} ctx @param {AbortSignal} signal @param {() => void} onBack */
 export const RETURN_MS = 10_000;
+/** This machine's agents whose terminal socket said they quit (a shell in front: talk-front) before Core's reading (about.agentGone)
+ *  caught up. The page reads them as gone meanwhile; Core's reading, a return, or a Restart clears the mark. */
+export const quitAgents = new Set();
 export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: number, win?: any, busy?: () => boolean }} */ { everyMs = RETURN_MS, win = globalThis, busy = () => false } = {}) {
   // Stopped, or (no shell on this machine) dropped to its shell with Restart offered in place (about.shellBlocked): the page redraws once
   // it runs.
-  if (!(OFFLINE.has(a?.state) || a?.about?.shellBlocked === true) || signal.aborted) return;
+  // An agent dropped to its shell (about.agentGone, with or without noShell) reads Stopped too, so it's followed back the same way.
+  if (!(OFFLINE.has(a?.state) || a?.about?.shellBlocked === true || a?.about?.agentGone === true) || signal.aborted) return;
   // A page that opened stopped takes "running" as back (base's rule). One that opened shell-blocked was already "running" with a shell in
   // front, so only a confirmed reading is a return: running and Core's enrichment read it (agentGone false, never merely absent).
   const openedStopped = OFFLINE.has(a?.state);
@@ -290,7 +295,7 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
       // A failed start may leave it stopped but expose the actual sign-in requirement. Replace Restart with that action too.
       const signIn = (x) => ["claude", "codex"].includes(x?.about?.signinNeeded) ? x.about.signinNeeded : null;
       const changedSignIn = complete && cur?.about && Object.hasOwn(cur.about, "signinNeeded") && signIn(cur) !== signIn(a);
-      if (returned(cur) || changedSignIn) { back = true; if (!busy()) { onBack(); return; } }
+      if (returned(cur) || changedSignIn) { back = true; quitAgents.delete(a.id); if (!busy()) { onBack(); return; } }
       // Three complete rosters without it: it left, so the page stops asking (waitForConversation's rule).
       missing = complete && !cur ? missing + 1 : 0;
       if (missing >= 3) return;
