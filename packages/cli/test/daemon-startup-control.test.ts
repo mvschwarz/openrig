@@ -26,7 +26,7 @@ import {
   type StartupProbeDeps,
   type StartupRegistration,
 } from "../src/daemon-startup.js";
-import { buildDaemonEnv, STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { buildDaemonEnv, startDaemon, STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { DAEMON_SUPERVISOR_ENV } from "@openrig/daemon/daemon-shutdown";
 
 afterEach(() => vi.restoreAllMocks());
@@ -154,7 +154,7 @@ const blocked = () => Object.assign(new Error("fetch failed"), { cause: { code: 
 
 /** `anyPort`: this home's daemon.port is 0 with an explicit loopback bind, so the daemon the manager starts picks its own
  *  port; nothing answers on the default one. */
-function linuxWorld(over: { userManager?: boolean; startFails?: boolean; handDaemon?: boolean; anyPort?: boolean } = {}) {
+function linuxWorld(over: { userManager?: boolean; startFails?: boolean; handDaemon?: boolean; anyPort?: boolean; systemd252?: boolean } = {}) {
   const install = startupInstall({
     daemonEnv: buildDaemonEnv({ PATH: "/usr/bin:/bin", HOME: "/home/you", TZ: "UTC", OPENAI_API_KEY: SECRET, TMUX: "/tmp/tmux-1000/default,1,0", SSH_AUTH_SOCK: "/tmp/agent.1" },
       { port: over.anyPort ? 0 : 7433, ...(over.anyPort ? { host: "127.0.0.1" } : {}), db: `${HOME}/openrig.sqlite` }),
@@ -193,6 +193,10 @@ function linuxWorld(over: { userManager?: boolean; startFails?: boolean; handDae
   if (over.handDaemon) { run(5000); lifecycleFiles.set(STATE_FILE, record(5000)); }
 
   const unitText = () => files.get(unitPath)?.content;
+  // `systemd252`: a missing unit as systemd 252 and earlier answer it (nothing printed, exit 1, the reason on stderr), where
+  // 253 and later print not-found and exit 4.
+  const missingUnit = (name: string) => over.systemd252
+    ? ok("", 1, `Failed to get unit file state for ${name}: No such file or directory\n`) : ok("not-found\n", 4);
   const showUnit = () => {
     const text = unitText()!;
     const [node, entry] = text.match(/^ExecStart=(.*)$/m)![1]!.split(" ");
@@ -211,8 +215,8 @@ function linuxWorld(over: { userManager?: boolean; startFails?: boolean; handDae
       if (next) return next;
     }
     if (key === "systemctl --user show -p Version") return over.userManager === false ? ok("", 1, "Failed to connect to bus: No medium found\n") : ok("Version=259 (259-1)\n");
-    if (key === `systemctl --user is-enabled ${unit}`) return unitText() === undefined ? ok("not-found\n", 4) : ok(enabled ? "enabled\n" : "disabled\n", enabled ? 0 : 1);
-    if (key === "systemctl --user is-enabled openrig-daemon.service") return ok("not-found\n", 4);
+    if (key === `systemctl --user is-enabled ${unit}`) return unitText() === undefined ? missingUnit(unit) : ok(enabled ? "enabled\n" : "disabled\n", enabled ? 0 : 1);
+    if (key === "systemctl --user is-enabled openrig-daemon.service") return missingUnit("openrig-daemon.service");
     if (key.startsWith(`systemctl --user show ${unit} -p LoadState`)) return showUnit();
     if (key === `systemctl --user show ${unit} -p MainPID -p ActiveState`) return ok(`MainPID=${unitPid}\nActiveState=${unitPid ? "active" : "inactive"}\n`);
     if (key === "systemctl --user daemon-reload" || key === `systemctl --user reset-failed ${unit}`) return ok();
@@ -777,6 +781,22 @@ describe("rig destroy retires this home's registration with off's own steps, and
     world.files.set(world.envFile, { content: "# left\n", mode: 0o600 });
     expect(await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined })).toEqual({ lines: [`Removed ${world.envFile}.`], remaining: [] });
     expect(world.files.size).toBe(0);
+  });
+
+  it("nothing registered, on systemd 252 or earlier: nothing is said about a login unit, as on 253", async () => {
+    const world = linuxWorld({ systemd252: true });
+    expect(await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined })).toEqual({ lines: [], remaining: [] });
+    expect(world.manager.keys().filter((key) => /^systemctl --user (disable|daemon-reload)\b/.test(key))).toEqual([]);
+  });
+});
+
+describe("rig daemon start on a home with no login registration, on systemd 252 or earlier", () => {
+  it("starts the daemon by hand and says nothing about an OS manager, as on 253", async () => {
+    const said = vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld({ systemd252: true });
+    await startDaemon(world.ctx.startOptions, world.ctx.lifecycle);
+    expect(world.spawn).toHaveBeenCalledTimes(1);
+    expect(said.mock.calls.flat().join("\n")).not.toContain("OS manager");
   });
 });
 

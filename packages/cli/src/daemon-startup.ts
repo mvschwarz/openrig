@@ -688,11 +688,15 @@ async function readLaunchdLabel(deps: StartupProbeDeps, label: string): Promise<
 const ENABLE_STATES = new Set(["enabled", "enabled-runtime", "linked", "linked-runtime", "alias", "masked", "masked-runtime", "static", "indirect", "disabled", "generated", "transient", "bad"]);
 
 /** `systemctl --user is-enabled <unit>`: the word it prints, read rather than its exit status (0 also means static or
- *  generated); not-found (exit 4) means there is no unit file. A failure to reach the user manager is unknown. */
+ *  generated); not-found (exit 4) means there is no unit file. systemd 252 and earlier print no word for a missing unit:
+ *  they exit 1 and say "Failed to get unit file state for <unit>: No such file or directory" on stderr, the answer 253
+ *  prints as not-found, so that reads as not-found too. A failure to reach the user manager, or any other error, is
+ *  unknown. */
 export function readIsEnabled(run: ProbeRun): { state?: string; reason?: string } {
   if (run.failure) return { reason: ranWith(run, "systemctl --user is-enabled") };
   const word = firstLine(run.stdout);
   if (word === "not-found" || ENABLE_STATES.has(word)) return { state: word };
+  if (!word && run.code === 1 && /^Failed to get unit file state for .+: No such file or directory$/m.test(run.stderr)) return { state: "not-found" };
   return { reason: ranWith(run, "systemctl --user is-enabled") };
 }
 

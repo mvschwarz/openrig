@@ -339,6 +339,29 @@ describe("rig daemon status on Linux: the systemd user unit for this home", () =
     expect(startupStatusLines(reg)).toEqual(["Starts at login: no (no systemd user unit for this home). Turn it on with: rig daemon startup on"]);
   });
 
+  // systemd 253 added not-found. Through 252 (Ubuntu 22.04, Debian 12, RHEL 8 and 9), is-enabled prints nothing for a
+  // missing unit, exits 1, and says why on stderr, where 253 prints not-found for the same answer.
+  const missingBefore253 = (unit: string) => ok("", 1, `Failed to get unit file state for ${unit}: No such file or directory\n`);
+
+  it("not registered on systemd 252 or earlier (is-enabled prints nothing, exits 1: No such file or directory, for both names): no, as for not-found", async () => {
+    const exec = scripted({
+      [`systemctl --user is-enabled ${UNIT}`]: missingBefore253(UNIT),
+      [`systemctl --user is-enabled ${EARLIER_STARTUP_NAMES.unit}`]: missingBefore253(EARLIER_STARTUP_NAMES.unit),
+    });
+    const reg = await readStartupRegistration(probeDeps("linux", exec));
+    expect(reg).toMatchObject({ registered: false, startsAtLogin: "no" });
+    expect(startupStatusLines(reg)).toEqual(["Starts at login: no (no systemd user unit for this home). Turn it on with: rig daemon startup on"]);
+  });
+
+  it("systemd 252 or earlier failing to get the unit file state for another reason: unknown, and the earlier name isn't tried", async () => {
+    for (const why of ["Access denied", "Connection timed out"]) {
+      const exec = scripted({ [`systemctl --user is-enabled ${UNIT}`]: ok("", 1, `Failed to get unit file state for ${UNIT}: ${why}\n`) });
+      const reg = await readStartupRegistration(probeDeps("linux", exec));
+      expect(reg.startsAtLogin, why).toBe("unknown");
+      expect(exec.calls, why).toEqual([`systemctl --user is-enabled ${UNIT}`]);
+    }
+  });
+
   it("a user manager that can't be reached: unknown, never no, and the earlier name isn't tried as if this one were absent", async () => {
     const exec = scripted({ [`systemctl --user is-enabled ${UNIT}`]: BUS_FAILURE });
     const reg = await readStartupRegistration(probeDeps("linux", exec));
