@@ -1141,3 +1141,11 @@ test("ended bindings that both know their network: the newer wins in either orde
     assert.equal(r.ended?.at, "2026-12-10T09:00:00.000Z", JSON.stringify(r.ended));
   }
 });
+
+test("a pin with no binding of its own: another binding still waiting for its ids reads as unverified setup, with none of its own diagnostics", async () => {
+  const waiting = binding({ id: "netb-wait00000000000000a", networkId: null, connectionId: null, lastError: "could not read /home/ana/.openrig/network/credentials.json", held: "" });
+  const r = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [waiting] }).deps).agents();
+  assert.notEqual(r.notSetUp, true, JSON.stringify(r));
+  assert.doesNotMatch(JSON.stringify(r), /credentials\.json|could not read/, "that binding's own error never shows for the pin");
+  assert.match(r.why, /isn't confirmed yet whether it's this network/);
+});
