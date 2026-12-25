@@ -191,6 +191,26 @@ describe("TalkGate", () => {
     expect(await typed.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
   });
 
+  it("after a first Ctrl-C the composer reader may say unknown: that counts as idle, so a quick second one is still held back", async () => {
+    let t = 5_000_000;
+    const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer("❯ "), composer: async () => null }, () => t);
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    t += 0;
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
+  });
+
+  it("a foreground read that fails keeps what was last read: a shell in front stays view-only when tmux stalls", async () => {
+    let fg: string | null = "claude";
+    const g = new TalkGate({ ...probe(), foreground: async () => fg });
+    expect(await g.admit({ type: "text", text: "hi" })).toEqual({ ok: true });
+    fg = "zsh";
+    expect(await g.admit({ type: "text", text: "ls" })).toEqual({ ok: false, why: "quit" });
+    fg = null;   // unreadable now
+    expect(await g.admit({ type: "text", text: "ls" })).toEqual({ ok: false, why: "quit" });
+    // Never read at all: fails open, as before.
+    expect(await new TalkGate(probe({ fg: null })).admit({ type: "text", text: "ls" })).toEqual({ ok: true });
+  });
+
   it("Backspace releases a held ! line (nothing reached the composer), so the next line starts clean", async () => {
     const g = new TalkGate(probe());
     expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });

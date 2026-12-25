@@ -95,16 +95,18 @@ export class TalkGate {
   private sawAgent = false;
   /** When this viewer's last Ctrl-C passed. */
   private ctrlCAt = 0;
+  /** What was last read in front of the pane: a read that fails (tmux stalled under load) keeps it, so a shell in front stays view-only. */
+  private lastFront: { shell: true; why: "quit" | "plain" } | { shell: false } | null = null;
 
   constructor(private readonly probe: TalkProbe, private readonly now: () => number = Date.now) {}
 
   /** What's in front of the pane now: "shell" (view-only in Talk; why says quit or plain), "agent", or null when unreadable. */
   async front(): Promise<{ shell: true; why: "quit" | "plain" } | { shell: false } | null> {
     const fg = await this.probe.foreground().catch(() => null);
-    if (!fg) return null;
-    if (SHELL.test(fg.trim())) return { shell: true, why: this.sawAgent ? "quit" : "plain" };
+    if (!fg) return this.lastFront;
+    if (SHELL.test(fg.trim())) return (this.lastFront = { shell: true, why: this.sawAgent ? "quit" : "plain" });
     this.sawAgent = true;
-    return { shell: false };
+    return (this.lastFront = { shell: false });
   }
 
   async admit(msg: TerminalInputMessage): Promise<TalkDecision> {
@@ -149,7 +151,8 @@ export class TalkGate {
     const tail = screen ? screen.split("\n").slice(-8).join("\n") : "";
     if (tail && EXIT_ARMED.test(tail)) return true;
     const soon = this.now() - this.ctrlCAt < SECOND_CTRL_C_MS;
-    if (soon && !(tail && WORKING.test(tail)) && (await this.composer()) === "") return true;
+    // Idle: nothing typed, or the composer can't be read (after a first Ctrl-C Claude Code's footer changes, and the reader says unknown).
+    if (soon && !(tail && WORKING.test(tail)) && ((await this.composer()) ?? "") === "") return true;
     this.ctrlCAt = this.now();
     return false;
   }

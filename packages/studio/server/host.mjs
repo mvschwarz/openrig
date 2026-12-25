@@ -72,6 +72,25 @@ export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = exe
   });
 }
 
+/** The program in front of an agent's tmux pane (tmux's pane_current_command), read the same way as its size; null when it can't be read.
+ *  @param {string} seat */
+export function paneCommand(seat, { tmpdir = process.env.TMUX_TMPDIR, run = execFile, timeoutMs = 1500 } = {}) {
+  return new Promise((ok) => {
+    if (typeof seat !== "string" || !/^[^\s:]{1,240}$/.test(seat)) { ok(null); return; }
+    const env = { ...process.env, ...(tmpdir ? { TMUX_TMPDIR: tmpdir } : {}) }; delete env.TMUX;
+    try {
+      run("tmux", ["display-message", "-p", "-t", `=${seat}:`, "#{pane_current_command}"], { timeout: timeoutMs, env }, (err, out) => {
+        const c = !err ? String(out ?? "").trim() : "";
+        ok(/^[\w.+-]{1,64}$/.test(c) ? c : null);
+      });
+    } catch { ok(null); }
+  });
+}
+/** A pane's foreground program that's a shell (a login shell reads "-zsh"), as Core's Talk gate reads it. */
+const SHELL_COMMAND = /^-?(sh|bash|zsh|fish|dash|ksh|mksh|tcsh|csh|ash|nu|pwsh|login)$/;
+/** Runtimes that are agents: a shell in front of one's pane means the agent quit. */
+const AGENT_RUNTIMES = new Set(["claude-code", "codex", "pi"]);
+
 /** Core's terminal plan for one rig (GET /api/terminal/preview?view=rig:<id>&provider=herdr), as a page may see it: per page, the grid's
  *  split tree (direction right|down, the ratio) with each leaf a seat's pane ({ seat, label, runtime, readOnly, remote }) or a blank
  *  filler. The panes' tmux commands never leave the host. Bounded: 20 pages, a tree depth of 40, seats and labels at 240 characters. */
@@ -1193,6 +1212,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const homeTmux = path.join(homedir(), "tmux");
   const tmuxDir = () => cfg.tmuxTmpdir || process.env.TMUX_TMPDIR || (fs.existsSync(homeTmux) ? homeTmux : undefined);
   const geometryOfSeat = (seat) => (typeof cfg.paneGeometry === "function" ? cfg.paneGeometry : paneGeometry)(seat, { tmpdir: tmuxDir() });
+  const commandOfSeat = (seat) => (typeof cfg.paneCommand === "function" ? cfg.paneCommand : paneCommand)(seat, { tmpdir: tmuxDir() });
   // Live's one upstream to the daemon's events (live.mjs): opened only while a Live, Work or Needs you page is subscribed.
   const live = createLiveHub({ daemon: cfg.daemon, bearer: cfg.bearer, fetchImpl });
   const daemon = async (p, timeoutMs = 15000) => {
@@ -1995,16 +2015,22 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const unread = (r.groups ?? []).filter((g) => g?.why && typeof g.rig === "string" && g.rig).map((g) => ({ rig: g.rig, why: String(g.why).slice(0, 300) }));
     // One canonical form for the read time (toISOString), whatever form box-chat sent it in.
     const stale = cfg.agentRigs === "all" ? new Map(r.groups.filter(g => g.stale && iso(g.readAt)).map(g => [g.rig, new Date(g.readAt).toISOString()])) : new Map();
+    // An agent that quit to its shell: Core stops calling it available (its pane's foreground is a shell, not the agent), and its activity
+    // can still read "waiting at a prompt". Its pane is still there, so it reads Stopped (with Restart) and keeps its Terminal: Talk says it
+    // quit, Full terminal types into the shell. One tmux read per such seat, at most 20.
+    const quitSeats = new Set((await Promise.all(list.filter((a) => AGENT_RUNTIMES.has(a.runtime) && !a.available && !["stopped", "exited", "detached"].includes(a.state)).slice(0, 20)
+      .map(async (a) => (SHELL_COMMAND.test((await commandOfSeat(a.seat).catch(() => null)) ?? "") ? a.seat : null)))).filter(Boolean));
     return { list, unread, agents: list.map((a) => ({
       // The pod as Core records it, passed on by the chat provider (null: in no pod). An older provider doesn't pass it: then the logical
       // id's first part, as before.
       id: a.seat, key: a.key, name: a.seat.split("@")[0], rig: a.seat.split("@")[1], app: a.runtime,
       pod: Object.prototype.hasOwnProperty.call(a, "pod") ? (typeof a.pod === "string" ? a.pod : "") : a.logicalId?.split(".")[0] ?? "",
       ...(stale.has(a.seat.split("@")[1]) ? { readAt: stale.get(a.seat.split("@")[1]) } : {}),
-      state: ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
+      state: quitSeats.has(a.seat) ? "stopped" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
+      ...(quitSeats.has(a.seat) ? { quit: true } : {}),
       // Agents wall: Core's terminal needs only the seat's session, not a Chat record, so a running agent without one
       // (Pi) still has its own Terminal.
-      capabilities: { conversation: !!(a.available && a.conversation), terminal: !!a.available, work: true, requests: false },
+      capabilities: { conversation: !!(a.available && a.conversation), terminal: !!a.available || quitSeats.has(a.seat), work: true, requests: false },
       // Why there's no Conversation, so the tab says so instead of vanishing: not running; a runtime
       // whose conversation Studio can't read (no record, e.g. Pi); or its conversation isn't recorded yet (Core records the resume token
       // after launch, a Codex one sometimes only at its next snapshot).
@@ -3383,13 +3409,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // The roster entry here is { seat, key, … } with no id, so the session name is a.seat.
           : await seatKnowledge(a, { daemon: cfg.daemon, roots: cfg.roots, cwd: await seatCwdOf(daemon, cfg, a.seat ?? a.id).catch(() => null) }));
         // Watch: THIS agent's own screen, read through box-chat's curtain (its seat, never a generic box terminal). Typing comes next.
+        // An agent that quit to its shell isn't available to Core, but its pane is there: its terminal opens (Talk says it quit).
+        const paneLeft = async () => !a.available && AGENT_RUNTIMES.has(a.runtime) && SHELL_COMMAND.test((await commandOfSeat(a.seat).catch(() => null)) ?? "");
         if (what === "terminal") {
-          if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });
+          if (!a.available && !(await paneLeft())) return json(res, 200, { ok: false, why: "This agent isn't running." });
           // box-chat's curtain needs a bound conversation; an agent without one (Pi) is read from Core's own transcript tail, the same source.
           const curtain = (x) => x.conversation ? call(viewer, `${x.key}/curtain`, named(x))
             : daemon(`/api/transcripts/${encodeURIComponent(x.seat)}/tail?lines=200`).then((y) => [y.status, typeof y.body?.content === "string" ? { text: stripVT(y.body.content) } : null]);
           let [code, t] = await curtain(a);
           const b = await fresher(code); if (b) { a = b; [code, t] = await curtain(a); }
+          // A quit agent's screen may not read through the conversation; its socket draws the screen anyway.
+          if ((code !== 200 || typeof t?.text !== "string") && !a.available && await paneLeft()) { code = 200; t = { text: "" }; }
           if (code !== 200 || typeof t?.text !== "string") return json(res, 200, { ok: false, why: t?.reason ?? "This agent's terminal couldn't be read." });
           // No Herdr read here (its status probe waits up to 3 s behind the terminal's attach): the Terminal tab's Herdr button
           // takes its answer from /api/studio/terminal/herdr — the read the Agents page already keeps for a minute — once the terminal
@@ -3399,7 +3429,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         }
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {
-          if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });
+          if (!a.available && !(await paneLeft())) return json(res, 200, { ok: false, why: "This agent isn't running." });
           return json(res, 200, { geometry: await geometryOfSeat(a.seat) });
         }
         if (what === "conversation") {

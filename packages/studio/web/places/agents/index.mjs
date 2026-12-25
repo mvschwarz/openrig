@@ -324,7 +324,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
     if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
     const listed = agents.find((x) => x.id === route.agent);
-    const a = listed && quitAgents.has(listed.id) && !OFFLINE_STATES.has(listed.state) ? { ...listed, state: "stopped" } : listed;
+    // The roster says quit (its pane's foreground is a shell), or this page's terminal said so: Stopped, with Restart.
+    const a = listed && (listed.quit || quitAgents.has(listed.id)) && !OFFLINE_STATES.has(listed.state) ? { ...listed, state: "stopped", quit: true } : listed;
     if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
     const tabs = tabsFor(a);
@@ -424,7 +425,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     });
     // Opened while it's stopped: when Core says it runs again, the page draws afresh, no reload needed.
     // (Not for an agent its terminal says quit: Core's roster calls it running all along; the terminal says when it's back.)
-    if (!quitAgents.has(a.id)) followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
+    if (!a.quit) followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
     headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS);
     if (stopped) aboutWrites(el.querySelector("[data-restart-here]"), a, ctx, signal, { canSend, restartOnly: true, saidEl: el.querySelector("[data-restart-said]"), open: route.restart === "1", onAgent: () => { quitAgents.delete(a.id); chip(); } });
     else if (tab !== "about") restartNote(el.querySelector("[data-restart-result]"), a, signal);   // back from a restart: "Restarting…", then what happened (About says it under its own buttons)
@@ -1336,7 +1337,8 @@ export const TMODE = Object.freeze({
   turnOn: "Turn on",
   keep: "Keep Talk",
   failed: "The terminal mode couldn't be changed just now.",
-  // In Core's line for an agent that quit, the words that are the page's own Restart.
+  // An agent that quit (Core's Talk words, the same line), and in it the words that are the page's own Restart.
+  quitLine: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
   restartIt: "Restart it",
 });
 /** @param {Element | null} slot @param {any} ctx @param {AbortSignal} signal */
@@ -1422,7 +1424,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const showFront = () => {
     if (!tl) return;
     tl.classList.toggle("warn", !!frontLine);
-    const at = frontLine && quitAgents.has(a.id) ? frontLine.indexOf(TMODE.restartIt) : -1;
+    const at = frontLine && (quitAgents.has(a.id) || a.quit) ? frontLine.indexOf(TMODE.restartIt) : -1;
     if (at < 0) { tl.textContent = frontLine ?? idle(); return; }
     const b = document.createElement("button"); b.type = "button"; b.className = "or-link"; b.dataset.quitRestart = ""; b.textContent = TMODE.restartIt;
     b.onclick = () => /** @type {HTMLButtonElement | null} */ (el.ownerDocument.querySelector("[data-restart-here] button"))?.click();
@@ -1533,9 +1535,11 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         // there until the agent is back; a refusal shows for TALK_LINE_MS, and the rest of an already refused line (quiet) doesn't restart it.
         if (f.kind === "front") {
           // An agent that quit: the page reads Stopped, with Restart (drawn again once, when that's news); back again, it reads as Core says.
-          const quit = f.shell && f.why === "quit";
+          // Quit, not a plain terminal, when this seat is an agent: one socket's own history can't tell (a new socket after a redraw read
+          // "plain"), the seat's runtime can.
+          const quit = f.shell && (f.why === "quit" || ["claude-code", "codex", "pi"].includes(String(a.app ?? a.about?.runtime ?? "")));
           if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { ctx.go(location.pathname + location.search, { replace: true }); return; } }
-          frontLine = f.shell ? f.line : null;
+          frontLine = f.shell ? (quit ? TMODE.quitLine : f.line) : null;
           if (open) { clearTimeout(talkTimer); talkTimer = null; showFront(); }
           return;
         }
