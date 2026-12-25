@@ -708,7 +708,8 @@ test("a kernel ask (a mission and slice, no project): the card offers mission or
     assert.deepEqual(rec.scope, want, JSON.stringify(sent));
     if (!want.slice) {
       assert.equal(covers(rec.scope, { mission: "m1-import", slice: "s2-next", rig: "greystone" }), true, "the team's next slice is covered");
-      assert.equal(covers(rec.scope, { mission: "m1-import", slice: "s2-next", rig: "elsewhere" }), false, "a mission with no project is the rig's own");
+      assert.equal(covers(rec.scope, { mission: "m1-import", slice: "s2-next", rig: "starter" }), true, "the team the kernel started, in its own rig, is covered too");
+      assert.equal(covers(rec.scope, { mission: "m2-other", slice: "s1", rig: "starter" }), false, "another mission isn't");
     }
   }
 });
@@ -727,4 +728,24 @@ test("an untagged ask whose asker's open rows carry a mission and no project (a 
   const c2 = fakeCore(), cfg2 = cfgOf();
   untaggedAsk(c2, [["mission:m1-import"], ["project:importer", "mission:m1-import"]]);
   assert.equal((await call(decisions, c2.d, cfg2, { p: "/names?asker=dev-review%40greystone" })).body.reach, "rig");
+});
+
+// In a walk, Work's "Change where it applies" refused every kernel decision ("With no project, this would apply to all of the rig's
+// work"): the change route still read a mission with no project as no area. It changes within its mission like any other.
+test("a kernel decision (a mission, no project) can be narrowed to its slice, widened back, and reworded as Standing", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: ["mission:m1-import", "slice:s1-tests"] });
+  const r = await decideInNeeds(core, cfg, {});
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  const narrow = await call(decisions, core.d, cfg, { method: "POST", p: `/${r.body.decision.id}/change`, body: { viewKey: "maya", reach: "slice" } });
+  assert.equal(narrow.code, 200, JSON.stringify(narrow.body));
+  const nrec = JSON.parse(core.stream.find((s) => s.streamItemId === narrow.body.decision.id).body);
+  assert.deepEqual(nrec.scope, { mission: "m1-import", slice: "s1-tests", rig: "greystone" });
+  assert.equal(covers(nrec.scope, { mission: "m1-import", slice: "s2-next", rig: "starter" }), false, "narrowed, the next slice isn't covered");
+  const wide = await call(decisions, core.d, cfg, { method: "POST", p: `/${narrow.body.decision.id}/change`, body: { viewKey: "maya", reach: "mission" } });
+  assert.equal(wide.code, 200, JSON.stringify(wide.body));
+  const reworded = await call(decisions, core.d, cfg, { method: "POST", p: `/${wide.body.decision.id}/change`, body: { viewKey: "maya", kind: "standing", decision: "Postgres everywhere." } });
+  assert.equal(reworded.code, 200, JSON.stringify(reworded.body));
+  assert.deepEqual(JSON.parse(core.stream.find((s) => s.streamItemId === reworded.body.decision.id).body).scope, { mission: "m1-import", rig: "greystone" });
 });

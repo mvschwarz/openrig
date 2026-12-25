@@ -177,10 +177,11 @@ export async function handle(req, res, args) {
   const scope = reach ? { ...reachScope(area, reach), rig: old.scope.rig } : old.scope;
   const decision = only ? old.decision : oneLine(body?.decision);
   if (!decision) return json(res, 400, { ok: false, outcome: "refused", why: "Say what the decision is now." });
-  // With no work area, a Standing decision reaches the whole rig, so it's saved Standing only when
-  // the page showed that and sent reach 'rig' (the Change form does); never a reach the person wasn't shown.
+  // With no work area (no project and no mission), a Standing decision reaches the whole rig, so it's saved Standing only when
+  // the page showed that and sent reach 'rig' (the Change form does); never a reach the person wasn't shown. A mission with no
+  // project (a kernel's asks) is an area, as askReach has it, so its decision changes within that mission like any other.
   const nextKind = !only && ["standing", "one-time"].includes(body?.kind) ? body.kind : old.kind;
-  if (nextKind === "standing" && !area.project && body?.reach !== "rig") {
+  if (nextKind === "standing" && !area.project && !area.mission && body?.reach !== "rig") {
     return json(res, 400, { ok: false, outcome: "refused", why: "With no project, this would apply to all of the rig's work. Open the decision again to see that, then save." });
   }
   const title = only ? old.title : oneLine(body?.title) || `${old.title.split(":")[0]}: ${decision}`.slice(0, 120);

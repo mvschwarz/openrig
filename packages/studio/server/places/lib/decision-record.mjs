@@ -143,8 +143,9 @@ export function covers(scope, work) {
   const node = ["project", "mission", "slice"];
   if (node.some((k) => scope[k])) {
     for (const k of node) if (scope[k] && scope[k] !== work[k]) return false;
-    // Work with no project names its mission only within its rig (a kernel's), so such a scope is that rig's.
-    if (!scope.project && scope.rig && scope.rig !== work.rig) return false;
+    // A mission with no project (a kernel's) covers its work in any rig: the kernel asks from its own rig, and the team it starts for
+    // that mission runs in another (a starter's), the one "from now on" has to reach. Missions are one tree per workspace, so the id
+    // alone names one; the decisions skill's reader covers the same way.
     return true;
   }
   // (Another kind of area, one that names no work node and no rig, adds its own rule here.)
