@@ -102,6 +102,32 @@ describe.each(runtimes)("an upgrade keeps OpenRig's packaged skills on a %s seat
     expect(rehydrated.kept).toEqual([]);
   });
 
+  it("brings a copy with a file in a subfolder up to today's bytes when only its seat was stopped", () => {
+    const s = seatWithLaunch(); // rig seat stop leaves every copy in place
+    s.upgrade();
+    put(join(s.core, "skills", "claude-compaction-restore", "scripts", "precompact-hook.mjs"), "hook v2");
+    const { followed, rehydrated } = s.restore();
+    expect(followed.warnings).toEqual(["Restore: brought OpenRig's packaged skills up to the current packaged source: claude-compaction-restore, seat-continuity-and-handover"]);
+    expect(s.copy("claude-compaction-restore")).toContain("restore v2");
+    expect(s.copy("claude-compaction-restore", "scripts/precompact-hook.mjs")).toBe("hook v2");
+    expect(rehydrated.kept).toEqual([]);
+  });
+
+  it.each([
+    ["an edited file", "precompact-hook.mjs", "was edited"],
+    ["a file OpenRig didn't write", "user-hook.mjs", "is not a file OpenRig wrote"],
+  ])("keeps a packaged skill with %s in a subfolder, and names it", (_what, name, why) => {
+    const s = seatWithLaunch();
+    const file = join(s.paths.skillsRoot, "claude-compaction-restore", "scripts", name);
+    put(file, "my own hook");
+    s.upgrade();
+    const { followed } = s.restore();
+    expect(followed.warnings.join("\n")).toContain(`${file} ${why}`);
+    expect(readFileSync(file, "utf8")).toBe("my own hook");
+    expect(s.copy("claude-compaction-restore")).toContain("restore v1");
+    expect(s.copy("seat-continuity-and-handover")).toContain("handover v2");
+  });
+
   it("keeps a person's edit to a packaged skill, and names it", () => {
     const s = seatWithLaunch();
     put(join(s.paths.skillsRoot, "claude-compaction-restore", "SKILL.md"), "my own notes");
@@ -183,7 +209,7 @@ describe.each(runtimes)("an upgrade keeps OpenRig's packaged skills on a %s seat
     const write = fs.writeFileSync;
     // The second file of claude-compaction-restore fails, after its SKILL.md is in.
     const failing = vi.spyOn(fs, "writeFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-      if (String(file).includes(join("claude-compaction-restore", "scripts", "precompact-hook.mjs"))) throw new Error("ENOSPC: no space left on device");
+      if (dirname(String(file)) === join(s.paths.skillsRoot, "claude-compaction-restore", "scripts")) throw new Error("ENOSPC: no space left on device");
       return (write as (...args: unknown[]) => void)(file, ...rest);
     }) as typeof fs.writeFileSync);
     let followed: ReturnType<typeof followSeatSkills>;

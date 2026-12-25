@@ -856,7 +856,8 @@ export interface SeatSkillFollow {
   warnings: string[];
 }
 
-/** Every file below `dir` (anything not a folder, links included), relative to it; empty when it isn't there. */
+/** Every file below `dir` (anything not a folder, links included), relative to it with `/` on every platform, as
+ *  inspectSkillDirectory records them; empty when it isn't there. */
 function filesBelow(dir: string): string[] {
   const out: string[] = [];
   /** Collect relative file paths without descending through directory symlinks. */
@@ -865,7 +866,7 @@ function filesBelow(dir: string): string[] {
     for (const entry of entries) {
       const full = nodePath.join(current, entry.name);
       if (entry.isDirectory()) walk(full);
-      else out.push(nodePath.relative(dir, full));
+      else out.push(nodePath.relative(dir, full).split(nodePath.sep).join("/"));
     }
   };
   if (lexists(dir)) walk(dir);
