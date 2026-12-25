@@ -24,7 +24,7 @@ const answer = (body: unknown, status = 200): (() => Promise<Response>) => async
 
 const OLD = "/opt/openrig/0.7.27/lib/node_modules/@openrig/cli/dist/index.js";
 const NEW = "/opt/openrig/0.8.4/lib/node_modules/@openrig/cli/dist/index.js";
-const next = (seat: string) => `rig seat restart '${seat}' --keep-conversation --reason "<why>"`;
+const next = (seat: string) => `rig seat restart '${seat}' --keep-conversation --reason "<why>" --restart-anyway`;
 const daemon = { cli: NEW, version: "0.8.4" };
 const current = { seat: "lead@team", runtime: "claude-code", read: "launch_record", state: "current", cli: NEW, version: "0.8.4" };
 const stale = { seat: "worker@team", runtime: "codex", read: "live", state: "stale", seatCli: OLD, seatVersion: "0.7.27",

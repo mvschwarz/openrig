@@ -994,14 +994,17 @@ export class ClaudeInPlaceRestart {
     let recordedVersion: string | null = null;
     // The rig command the replacement's own PATH leads to (seat-rig-cli.ts): its seat link, or for a managed relaunch the
     // first rig on the PATH it was given. Read once per launched process before its record is written; only those paths
-    // are kept from the environment.
+    // are kept from the environment. The environment read is by pid: it counts only while that pid is still the launched
+    // process, read again after it, as the executable's path read below is.
     type RigRead = { pid: number; startedAt: string; rig: ReturnType<typeof launchedRigRecord> };
     let rigCliRead: RigRead | null = null;
     const readRigCli = async (launched: ClaudeLaunchedProcess): Promise<void> => {
       const known = rigCliRead as RigRead | null;
       if (known && known.pid === launched.pid && known.startedAt === launched.startedAt) return;
       const env = await this.io.readEnvironment(launched.pid).catch(() => null);
-      rigCliRead = { pid: launched.pid, startedAt: launched.startedAt, rig: launchedRigRecord(env) };
+      const still = !!env && (await Promise.resolve().then(() => this.listProcesses()).catch(() => [] as NativeProcessRow[]))
+        .some((row) => row.pid === launched.pid && (row.startedAt ?? null) === (launched.startedAt ?? null));
+      rigCliRead = { pid: launched.pid, startedAt: launched.startedAt, rig: still ? launchedRigRecord(env) : null };
     };
     const recordLaunch = (launched: ClaudeLaunchedProcess, versionNote?: string, observedVersion?: string | null) => {
       const now = this.io.statFile(launchRecord.executable);

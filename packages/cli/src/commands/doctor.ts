@@ -912,9 +912,9 @@ function parseSeatRigCliReport(body: unknown): { daemon: { cli: string | null; v
  * seat link its launch made to the daemon's CLI, or for a managed launch (a seat with a permission mode) started without
  * one, whatever the daemon's PATH found. A seat started before OpenRig was upgraded to an install in another folder keeps
  * that rig, so it runs the old CLI against this daemon (stale), and once the old folder is removed its seat link points
- * nowhere (broken). The
- * daemon reads each seat's launch record, or the seat's own processes when there's none; a seat it can't read is unknown,
- * never current. Report only: it warns at most, never fails doctor, and changes nothing; a report it can't read skips.
+ * nowhere (broken). The daemon reads each seat's launch record, or the seat's own processes when there's none or its
+ * launch found its rig as the first on its PATH; a seat it can't read is unknown, never current. Report only: it warns at
+ * most, never fails doctor, and changes nothing; a report it can't read skips.
  */
 export async function buildSeatRigCliCheck(deps: DoctorDeps): Promise<DoctorCheck> {
   const name = "seat_rig_cli";
@@ -957,7 +957,7 @@ export async function buildSeatRigCliCheck(deps: DoctorDeps): Promise<DoctorChec
   ].filter(Boolean);
   const listed = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
   const reasons = [
-    ...(stale || broken ? ["A seat's agent runs the first rig on its PATH, which its launch set: a seat link to the daemon's CLI, or for a seat with a permission mode started by an earlier OpenRig, whatever the daemon's PATH found. A seat started before OpenRig was upgraded to an install in another folder keeps that rig, so it runs the old rig command against this daemon, and its seat link breaks once the old folder is removed."] : []),
+    ...(stale || broken ? ["A seat's agent runs the first rig on its PATH, which its launch set: a seat link to the daemon's CLI, or for a seat with a permission mode started by an earlier OpenRig or whose seat link couldn't be made, whatever the daemon's PATH found. A seat started before OpenRig was upgraded to an install in another folder keeps that rig, so it runs the old rig command against this daemon, and its seat link breaks once the old folder is removed."] : []),
     ...(unknown ? [`Unknown: ${seatRigUnknownSummary(seats).join("; ")}.`] : []),
   ];
   return {

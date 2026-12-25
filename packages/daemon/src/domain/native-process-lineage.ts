@@ -753,7 +753,7 @@ function claudeBeneath(top: NativeProcessRow, byParent: Map<number, NativeProces
  *  identity check: a verified native Claude, any argv0 naming claude (including an older entry with
  *  no OS executable name), and Node with any argument naming a Claude executable or the npm
  *  package's cli.js/cli.mjs. Node's own options are not parsed, so none can hide the script. */
-function mayBeClaudeRuntime(row: NativeProcessRow): boolean {
+export function mayBeClaudeRuntime(row: NativeProcessRow): boolean {
   if (claudeProcess(row)) return true;
   const argv0 = firstToken(row.command);
   if (claudeExecutable(argv0)) return true;

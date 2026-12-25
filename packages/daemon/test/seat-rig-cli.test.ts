@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cliVersionAt, launchRigOf, seatRigCliFromEnv, seatRigCliState } from "../src/domain/seat-rig-cli.js";
+import { cliVersionAt, launchRigOf, seatRigCliFromEnv, seatRigCliState, seatRigNextStep } from "../src/domain/seat-rig-cli.js";
 import { seatRigLinkPath } from "../src/domain/seat-launch-environment.js";
 import { parseClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 
@@ -54,7 +54,7 @@ function fixture() {
 }
 
 const seat = { logicalId: "dev.impl", rigName: "team", runtime: "claude-code" };
-const NEXT_STEP = `rig seat restart 'dev.impl@team' --keep-conversation --reason "<why>"`;
+const NEXT_STEP = `rig seat restart 'dev.impl@team' --keep-conversation --reason "<why>" --restart-anyway`;
 const PATHS = (...dirs: string[]) => ({ PATH: dirs.join(path.delimiter) });
 
 describe.skipIf(process.platform === "win32")("a seat's rig command against the daemon's", () => {
@@ -154,6 +154,32 @@ describe.skipIf(process.platform === "win32")("a seat's rig command against the 
     expect(seatRigCliState({ seat, launchRig: recorded, daemonCli: NEW, openrigHome: home }))
       .toEqual({ state: "unknown", cause: "rig_gone", why: expect.stringContaining(`(${rig}) no longer leads to a file`) });
   });
+
+  it("names a restart that runs even when only the rig changed (--restart-anyway), for a Claude Code and a Codex seat", () => {
+    expect(seatRigNextStep(seat)).toBe(`rig seat restart 'dev.impl@team' --keep-conversation --reason "<why>" --restart-anyway`);
+    expect(seatRigNextStep({ ...seat, runtime: "codex" })).toBe(`rig seat restart 'dev.impl@team' --keep-conversation --reason "<why>" --restart-anyway`);
+    // A runtime without an in-place restart keeps the plain step.
+    expect(seatRigNextStep({ ...seat, runtime: "pi" })).not.toContain("rig seat restart 'dev.impl@team'");
+  });
+
+  it("is unknown, never stale or current, when a recorded PATH rig is no longer a file its shell can run", () => {
+    const { home, OLD, NEW, bin } = fixture();
+    const rig = path.join(bin("tools-bin", OLD), "rig");
+    const recorded = { rigCli: OLD, rigVia: "path" as const, rigPath: rig };
+    // It still leads to the same real file, which can no longer be executed: the shell passes over it.
+    fs.chmodSync(OLD, 0o644);
+    expect(seatRigCliState({ seat, launchRig: recorded, daemonCli: NEW, openrigHome: home }))
+      .toEqual({ state: "unknown", cause: "rig_gone", why: expect.stringContaining(`(${rig}) is no longer a file it can run`) });
+  });
+
+  it("is broken when the file the seat's link points to is no longer an executable file", () => {
+    const { home, OLD, NEW, link } = fixture();
+    link(OLD);
+    fs.chmodSync(OLD, 0o644);
+    const state = seatRigCliState({ seat, launchRig: { rigCli: OLD, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home });
+    expect(state).toMatchObject({ state: "broken", seatCli: OLD, daemonCli: NEW, nextStep: NEXT_STEP });
+    expect(state.state === "broken" && state.why).toBe(`its rig link points to ${OLD}, which is no longer an executable file`);
+  });
 });
 
 describe.skipIf(process.platform === "win32")("the rig on a process's own PATH", () => {
@@ -184,6 +210,18 @@ describe.skipIf(process.platform === "win32")("the rig on a process's own PATH",
     expect(seatRigCliFromEnv(null, home)).toMatchObject({ via: "none", cause: "no_rig_on_path" });
     // Another home's seat folder is an ordinary folder here: its rig is followed to its file.
     expect(seatRigCliFromEnv(PATHS(path.dirname(at)), path.join(root, "another-home"))).toEqual({ via: "path", rig: at, cli: OLD });
+  });
+
+  it("is none (unreadable), not a later rig, when a relative or empty PATH entry comes before any rig", () => {
+    const { home, NEW, bin, empty } = fixture();
+    const newBin = bin("new-bin", NEW);
+    // The shell looks `rig` up in the process's own folder first; that folder isn't read, so the later rig isn't certified.
+    expect(seatRigCliFromEnv(PATHS(empty("no-rig"), ".", newBin), home)).toEqual({ via: "none", cause: "unreadable",
+      why: "its PATH has a relative entry (.) before any rig, which its shell looks up from its own folder, so OpenRig can't tell which rig it runs" });
+    expect(seatRigCliFromEnv(PATHS("tools", newBin), home)).toMatchObject({ via: "none", cause: "unreadable", why: expect.stringContaining("a relative entry (tools)") });
+    expect(seatRigCliFromEnv(PATHS("", newBin), home)).toMatchObject({ via: "none", cause: "unreadable", why: expect.stringContaining("an empty entry") });
+    // After the first rig, a relative entry changes nothing.
+    expect(seatRigCliFromEnv(PATHS(newBin, "."), home)).toEqual({ via: "path", rig: path.join(newBin, "rig"), cli: NEW });
   });
 
   it("reads a CLI's version from its own package, past one that isn't the CLI's", () => {

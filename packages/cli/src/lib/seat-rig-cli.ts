@@ -49,7 +49,7 @@ export function seatRigUnknownSummary(rigs: readonly SeatRigState[]): string[] {
   const phrases: Array<[string, (n: number) => string]> = [
     ["no_rig_on_path", (n) => `${n} ${n === 1 ? "has" : "have"} no rig on ${n === 1 ? "its" : "their"} PATH`],
     ["launcher", (n) => `${n} ${n === 1 ? "runs" : "run"} rig through a launcher OpenRig can't follow (a wrapper script, for example), so its version can't be read`],
-    ["rig_gone", (n) => `${n} ${n === 1 ? "has" : "have"} a rig on ${n === 1 ? "its" : "their"} PATH that no longer leads to a file`],
+    ["rig_gone", (n) => `${n} ${n === 1 ? "has" : "have"} a rig on ${n === 1 ? "its" : "their"} PATH that no longer leads to a file it can run`],
     ["other", (n) => `${n} couldn't be read (each line below says why)`],
   ];
   return phrases.flatMap(([cause, phrase]) => counts.has(cause) ? [phrase(counts.get(cause)!)] : []);

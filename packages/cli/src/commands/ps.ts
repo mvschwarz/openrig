@@ -12,7 +12,7 @@ import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleD
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
-import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { formatSeatActivity as formatActivity } from "../lib/seat-activity.js";
@@ -729,18 +729,22 @@ function agentLivenessLine(seat: string, node: NodeEntry): string {
 /** The lines under the nodes table for running seats whose rig command isn't the daemon's: one per stale or broken seat
  *  (its rig and the daemon's, with versions and paths, and the next step), and, only beside those (an upgrade is under
  *  way), one counting the seats whose rig command the daemon couldn't tell from their launch records. The JSON keeps every
- *  unknown seat's state. A seat the daemon serves no `seatRig` for gets no line. */
-export function seatRigLines(nodes: NodeEntry[]): string[] {
+ *  unknown seat's state. A seat the daemon serves no `seatRig` for gets no line. `host`: the registered host the nodes
+ *  were read from, when it isn't this machine's daemon; a restart command then gains `--host <id>`, so it reaches that
+ *  host's daemon rather than this machine's. */
+export function seatRigLines(nodes: NodeEntry[], host?: string): string[] {
   const lines: string[] = [];
   let unknown = 0;
+  const onHost = <T extends { nextStep: string }>(rig: T): T => host && rig.nextStep.startsWith("rig seat restart ")
+    ? { ...rig, nextStep: `${rig.nextStep} --host ${shellQuote(host)}` } : rig;
   for (const n of nodes) {
     if (!isSeatRigState(n.seatRig)) continue;
     if (n.seatRig.state === "unknown") { unknown += 1; continue; }
-    const line = seatRigLine(n.canonicalSessionName ?? n.logicalId, n.seatRig);
+    const line = seatRigLine(n.canonicalSessionName ?? n.logicalId, n.seatRig.state === "current" ? n.seatRig : onHost(n.seatRig));
     if (line) lines.push(line);
   }
   if (unknown > 0 && lines.length > 0) {
-    lines.push(`Rig command: unknown for ${unknown} running seat${unknown === 1 ? "" : "s"} (rig ps reads only what a seat's launch recorded); rig doctor reads ${unknown === 1 ? "it" : "them"} live.`);
+    lines.push(`Rig command: unknown for ${unknown} running seat${unknown === 1 ? "" : "s"} (rig ps reads only what a seat's launch recorded); rig doctor${host ? ` on host ${host}` : ""} reads ${unknown === 1 ? "it" : "them"} live.`);
   }
   return lines;
 }
@@ -1798,7 +1802,7 @@ async function handleNodes(
       }
     }
   }
-  for (const line of seatRigLines(humanList as NodeEntry[])) console.log(line);
+  for (const line of seatRigLines(humanList as NodeEntry[], remoteHost)) console.log(line);
   if (humanTruncated) {
     const remaining = filtered.length - HUMAN_NODE_BUDGET;
     console.log(`... and ${remaining} more node${remaining === 1 ? "" : "s"} (truncated at ${HUMAN_NODE_BUDGET}).`);

@@ -111,6 +111,8 @@ interface WorldOptions {
   versionUnreadable?: boolean;
   /** The running Claude's environment as the OS reads it; null: unreadable. Default: readable, empty. */
   seatEnv?: Record<string, string> | null;
+  /** Once the replacement's (pid 300's) environment is read, pid 300's row has another start time: a pid reused. */
+  replacementPidReusedAtEnvRead?: boolean;
   /** What a file answers to --version when asked in the seat's environment, where that differs from `versions`. */
   versionsInSeatEnv?: Record<string, string>;
   /** #3766 slice 03: what the running Claude's launch recorded (for the verified process unless `pid` says otherwise). */
@@ -415,7 +417,10 @@ function world(options: WorldOptions = {}) {
     readVersion: async (executable, env, cwd) => (versionReads++, (options.replacementChangedDuringRead && relaunched && executable === CLAUDE ? replacementSwapped = true : false), versionAsks.push({ executable, env: !!env, cwd: cwd ?? null }), options.versionUnreadable ? null
       : env && options.versionsInSeatEnv && executable in options.versionsInSeatEnv ? options.versionsInSeatEnv[executable]!
       : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
-    readEnvironment: async () => (options.seatEnv === null ? null : options.seatEnv ?? {}),
+    readEnvironment: async (pid) => {
+      if (options.replacementPidReusedAtEnvRead && pid === 300) rows = rows.map((row) => row.pid === 300 ? { ...row, startedAt: "Mon Jan  1 00:00:00 2120" } : row);
+      return options.seatEnv === null ? null : options.seatEnv ?? {};
+    },
     statFile: (path) => options.targetCtimeMs === null ? null
       : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: replacementSwapped && path === CLAUDE ? 9
         : (options.targetReplacedAtLaunch && relaunched) || (options.targetReplacedDuringRunRead && versionReads >= 2) ? 8 : 7, size: 100 },
@@ -694,8 +699,12 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
   });
 
   // The relaunch's own environment, read through readEnvironment, names the rig its PATH leads to first: here the seat link
-  // its launch put there, into a temp OpenRig home.
-  it.skipIf(process.platform === "win32")("the replacement's record names the rig its own PATH leads to: the seat link its launch put first", async () => {
+  // its launch put there, into a temp OpenRig home. The environment is read by pid: once pid 300 is another process after
+  // that read, the record names no rig from it.
+  it.skipIf(process.platform === "win32").each([
+    ["the replacement's record names the rig its own PATH leads to: the seat link its launch put first", false],
+    ["the replacement's record names no rig when its pid is another process's after its environment was read", true],
+  ] as const)("%s", async (_name, reusedAtEnvRead) => {
     const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-restart-rig-")));
     try {
       const home = nodePath.join(root, "home");
@@ -708,9 +717,13 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
       fs.mkdirSync(nodePath.dirname(link), { recursive: true });
       fs.symlinkSync(cli, link);
       setDaemonRigCliForTest({ cli, openrigHome: home });
-      const w = world({ seatEnv: { PATH: nodePath.dirname(link) } });
+      const w = world({ seatEnv: { PATH: nodePath.dirname(link) }, replacementPidReusedAtEnvRead: reusedAtEnvRead });
       expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 } });
-      expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place", rigCli: cli, rigVia: "seat-link" });
+      if (!reusedAtEnvRead) expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place", rigCli: cli, rigVia: "seat-link" });
+      else {
+        expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place" });
+        expect(w.launchRecord()).not.toHaveProperty("rigCli");
+      }
     } finally {
       setDaemonRigCliForTest();
       fs.rmSync(root, { recursive: true, force: true });

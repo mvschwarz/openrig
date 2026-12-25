@@ -1171,7 +1171,8 @@ export interface NodeInventoryEntry {
    *  its seat link or the CLI behind it is gone, `current` when it is the daemon's, and `unknown` (with `cause`) when
    *  OpenRig can't tell: its launch recorded no rig, which `rig doctor` reads live; its rig is a launcher OpenRig can't
    *  follow; or the daemon's own CLI can't be found. Read from the newest session's Claude launch record and file
-   *  metadata only.
+   *  metadata only: the lookup the seat's launch made (a PATH `rig` it found is followed again, not looked up again;
+   *  `rig doctor` reads such a seat's PATH live).
    *  Absent for a seat that isn't a running agent. Report only: nothing is refused or repointed. */
   seatRig?: import("./seat-rig-cli.js").SeatRigCliState;
   /** OPR.0.3.4.11 — held reason derived from the latest `node.held` event.
