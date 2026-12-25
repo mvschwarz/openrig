@@ -499,6 +499,16 @@ unseen — which makes messages the one delivery channel that never gets skipped
 **Your terminal buffer is not a record and your turn is not a container.** A durable row survives
 your context, your compaction and your replacement — and it is the only thing that does.
 
+**What carries over a restart, compaction or handover, and what may not.** The records always persist: queue rows,
+their history, missions and slices, snapshots and transcripts. The conversation itself is conditional:
+`rig up --existing` resumes a seat's native conversation when its resume token still works, and otherwise
+the seat starts fresh with its startup context. OpenRig's managed compaction is off by default
+(`policies.claude_compaction.enabled`). When a Claude seat compacts, the `openrig` plugin's restore packet
+helps it rebuild its working context. A Codex seat gets a refocus reminder pointing at its project's
+context after it compacts, not a restore packet. A handover passes a packet to the successor, which reads
+the records again. So "it keeps its work" means the work's records, plus a resume or a rebuild that may
+not be complete. Check the queue and the slice, not only what the agent remembers.
+
 - **`rig queue create`** — a row with an owner, a body and a transition history. Give it a `--summary` (its
   subject wherever it is listed) and, for project work, `project:`/`mission:`/`slice:` tags. Its reply, like
   `handoff`'s, confirms the row was saved; the owner is woken after that. Before you say they were
@@ -2787,6 +2797,11 @@ your circumstances is configuration, and the ones that are not, another agent ca
   reports no cost. A missing figure reads missing, never $0, and no setting gates it. With
   `usage.pi_cost_facts` and `usage.pi_openrouter_charge` on (both off by default), Pi's estimate and
   OpenRouter's actual charge show beside each other, never added together.
+  Keep three things apart when you report them: **tokens** (what each harness reports it used),
+  **estimates** (a harness's own model-price figure, like Claude's, which isn't an invoice) and
+  **subscription allowance** (how much of a plan's window is left, from `rig provider status` with usage
+  windows on). None of them is a measured bill, and OpenRig doesn't promise one. Say which you're quoting,
+  and don't turn tokens into dollars or quote benchmark figures.
 - **`rig tui`** — the interactive view over rigs, pods, seats and specs. `rig` and `rig tui` open
   the status dashboard, not a conversation with an agent: talk to the operator through
   `rig terminal open saved:kernel --window`, which opens the dashboard and conversations together.

@@ -32,6 +32,39 @@ The `tmux` object reports `requestedMode` (read at the last startup), effective
 The settings browser shows the configured value; terminal status shows what the
 running daemon actually uses.
 
+## What OpenRig sets in tmux, and how to undo it
+
+Two parts of OpenRig change tmux, in different places.
+
+**`rig setup` writes a block to your tmux config** (`~/.tmux.conf`; on Windows, the psmux config file):
+
+```
+# OpenRig managed block
+set -g mouse on
+set -g history-limit 10000
+# End # OpenRig managed block
+```
+
+The history limit is `terminal.history_limit` (default 10000). A later `rig setup` replaces the block in place and
+leaves the rest of the file alone. tmux reads the file when a server starts, or when you run
+`tmux source-file ~/.tmux.conf`.
+
+**The daemon sets options on the tmux server it uses.** On each seat session it creates, it sets `mouse on`,
+`status` (from `terminal.status_bar`, default off) and `detach-on-destroy on`, for that session only. Once per daemon
+start, when it launches its first seat, it also sets two server-wide options: `set-clipboard on`, and a
+`copy-command` (`pbcopy` on macOS; on Linux `wl-copy` or `xclip -selection clipboard -i` when one is installed,
+otherwise none, which leaves OSC 52). With the default `terminal.tmux_server inherit` that server is your own default
+one (or the one whose `TMUX` the daemon started under), so these two apply to your own tmux sessions on it too. With
+`isolated`, they stay on OpenRig's own server.
+
+**To remove the config block,** delete the lines from `# OpenRig managed block` through its `# End` line in
+`~/.tmux.conf`. That changes what a tmux server reads at its next start; it doesn't change a server that's already
+running. A running server keeps `mouse` and `history-limit` until it restarts, or until you set them yourself (for
+example `tmux set -g mouse off`; before tmux 3.7 a new `history-limit` reaches new panes only). The daemon's `set-clipboard` and `copy-command` don't come from the file, so
+removing the block doesn't affect them. They're set again after each daemon restart, so a change you make to them
+lasts until then. There's no setting that turns them off: to keep them off your own server, use
+`terminal.tmux_server isolated` for a new instance.
+
 ## Server identity and configuration
 
 In `inherit` mode, a new instance uses the launching shell's `TMUX` socket, or the
