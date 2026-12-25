@@ -447,77 +447,38 @@ describe("rig setup", () => {
 
   // OPR.0.3.3.04.2 (AC-1): the ONE canonical ordered golden path over EXISTING
   // verbs (no mega-command), in sequence, with the durable doc reference.
-  it("AC-1: goldenPathNextSteps is the ordered sequence over existing verbs, with the durable doc", () => {
+  // An installing agent follows the person's own setup steps, else the rigs skill's step 2: setup points to them in three lines
+  // instead of a second copy that drifts (program-ux, 12-25). The manual path stays for a person at a terminal, in order, over
+  // existing verbs only.
+  it("AC-1: points an installing agent to the person's own steps or the rigs skill, and keeps the manual path's order", () => {
     const out = goldenPathNextSteps().join("\n");
-    const upIdx = out.indexOf("rig up");
-    const loginIdx = out.indexOf("claude auth status");
-    const daemonIdx = out.indexOf("rig daemon start");
-    const statusIdx = out.indexOf("rig status");
-    const offerIdx = out.indexOf("Show the person OpenRig");
-    const viewIdx = out.indexOf("rig terminal open saved:kernel");
-    const wsIdx = out.indexOf("rig workspace doctor");
-    const wfIdx = out.indexOf("rig workflow specs");
-    const scopeIdx = out.indexOf("rig scope");
-    expect(upIdx).toBeGreaterThan(-1);
-    expect(loginIdx).toBeGreaterThan(-1);
-    expect(daemonIdx).toBeGreaterThan(loginIdx);
-    expect(statusIdx).toBeGreaterThan(daemonIdx);
-    expect(offerIdx).toBeGreaterThan(statusIdx);
-    expect(viewIdx).toBeGreaterThan(offerIdx);
-    expect(upIdx).toBeGreaterThan(viewIdx);
-    expect(wsIdx).toBeGreaterThan(statusIdx);
-    expect(wfIdx).toBeGreaterThan(wsIdx);
-    expect(scopeIdx).toBeGreaterThan(wsIdx);
-    expect(out).toContain("rig up <team> --cwd . --plan");
-    for (const name of ["starter", "workshop", "factory"]) expect(out).toContain(name);
-    expect(out).not.toContain("first-project-claude");
-    expect(out).not.toContain("first-project-mixed");
+    expect(out).toContain("Installing agent: if the person gave you their own setup steps (for example openrig.ai's setup.txt), keep following those, and don't describe this part.");
+    expect(out).toContain("Otherwise, from here follow the rigs skill's step 2 (read its SKILL.md if your skill tool doesn't list rigs). It starts OpenRig, opens the view, and hands the person's goal to the operator with a return route.");
+    expect(out).toContain("Don't describe these steps to the person.");
     expect(out).toContain("Check only selected logins");
-    expect(out).toContain("Started is not ready");
-    expect(out).toContain("If they said not now: give the command to open it later");
-    expect(out).toContain("Over headless SSH: ask the person to open a new terminal/tab and give the exact connection/attach command");
-    expect(out).toContain("On a desktop, no copying or typing for the person; check the result notes, not just CLI success");
-    expect(out).toContain("rig send dev-build@starter");
-    expect(out).toContain("rig queue list --destination dev-build@starter");
-    expect(out).not.toContain("rig queue list --rig");
-    expect(out).toContain("rig tui --shared");
     expect(out).toContain("rig context get reference/getting-started.md");
-    // no magic mega-command - the path is existing verbs only
+    const manual = out.slice(out.indexOf("Manual path (without the operator)"));
+    const at = (t: string) => manual.indexOf(t);
+    expect(at("rig daemon start")).toBeGreaterThan(-1);
+    expect(at("rig status")).toBeGreaterThan(at("rig daemon start"));
+    expect(at("rig terminal open saved:kernel")).toBeGreaterThan(at("rig status"));
+    expect(at("rig up <team> --cwd . --plan")).toBeGreaterThan(at("rig terminal open saved:kernel"));
+    expect(at("rig send dev-build@starter")).toBeGreaterThan(at("rig up <team> --cwd . --plan"));
+    expect(at("rig workflow specs")).toBeGreaterThan(at("rig workspace doctor"));
+    for (const name of ["starter", "workshop", "factory"]) expect(manual).toContain(name);
+    expect(out).toContain("rig queue list --destination dev-build@starter");
+    expect(out).not.toContain("first-project-claude");
     expect(out).not.toMatch(/rig (journey|onboarding)\b/);
-    // built-in discovery surface is `rig workflow specs` (lists registered specs,
-    // built-ins tagged "(built-in)"), NOT `rig workflow list` (lists instances) -
-    // the path must point a fresh operator at the right discovery command.
-    expect(out).toContain("rig workflow specs");
     expect(out).not.toContain("rig workflow list");
   });
 
-  it("puts the openrig plugin offer after the goal's handover and its wait, apart from the questions before it", () => {
-    // Before the daemon, the offer sat beside the start, register and goal questions and was asked together with them.
+  it("doesn't repeat the rigs skill's steps: no plugin offer, view or handover walkthrough of its own, beyond the tail's one command", () => {
     const out = goldenPathNextSteps().join("\n");
-    const daemonIdx = out.indexOf("rig daemon start");
-    const waitIdx = out.indexOf("Right after the handover, start the rigs skill's background wait");
-    const pluginIdx = out.indexOf("offer its openrig plugin as its own question");
-    expect.soft(waitIdx).toBeGreaterThan(daemonIdx);
-    expect.soft(pluginIdx).toBeGreaterThan(waitIdx);
-    expect.soft(out.indexOf("offer this app's openrig plugin")).toBe(-1);
-    expect.soft(out).not.toMatch(/plugin offer is the exception/);
-    // The closing reminder names the offer's own point, not the crowded moment right after the handover.
-    // One observable trigger when the operator asks nothing, and one order: questions already put to the person, the offer, then
-    // seat prompts that came in meanwhile (in Codex, those first in the same reply, since the offer ends the turn).
-    expect(installingAgentReminderLines().join(" ")).toContain("Then offer the plugin alone, unless this app has it or, in Codex, you already "
-      + "offered it with the shared config writes before Codex seats started (after a no there, ask again only once the team's first "
-      + "question is answered and recorded): once the person's "
-      + "answers to the operator's first questions are relayed, or, at your first turn after the handover, if no question from it is waiting "
-      + "then. Finish any question you've already put to the person first. Keep the handover message to the handover; at that point the "
-      + "offer is your very next message, on its own, and seat prompts that came in meanwhile follow it (in Codex, where the offer ends "
-      + "your turn, relay those first in the same reply and put the offer last, as its own question).");
-    expect(installingAgentReminderLines().join(" ")).not.toMatch(/if it asks none|other open questions first/);
-    // CodeRabbit on #4526: in Codex the offer comes with the config writes before seats start, so the golden path's
-    // later offer skips Codex when that early offer was made, and an early no is asked again only as the skill allows.
-    expect(out).toContain("unless this app already has it or, in Codex, you already offered it with the shared config writes "
-      + "before Codex seats started (after a no there, ask again only once the team's first question is answered and recorded)");
-    expect(installingAgentReminderLines().join(" ")).not.toMatch(/after step 5's handover and wait, offer the plugin/);
-    // An agent may read only setup's tail, so the reminder carries step 5's handover command, not only its number.
+    expect(out).not.toContain("offer its openrig plugin");
+    expect(out).not.toContain("Show the person OpenRig");
+    expect(out).not.toContain("start the rigs skill's background wait");
+    expect(installingAgentReminderLines().join(" ")).not.toMatch(/offer the plugin/);
+    // An agent may read only setup's tail, so the reminder still carries the handover command, not only a pointer.
     expect(installingAgentReminderLines().join(" ")).toContain("rig queue create --destination <it> --return-route auto");
   });
 
@@ -527,9 +488,9 @@ describe("rig setup", () => {
     // A C4 leg's agent ran `rig setup | tail -40`, followed the manual path's rig send, and lost the return route.
     expect(out).toMatch(/Manual path \(without the operator\)[^\n]*no return route/);
     const reminder = lines.slice(-installingAgentReminderLines().length).join(" ");
-    expect(reminder).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
+    expect(reminder).toContain("Installing agent: the person's own setup steps, else the rigs skill's step 2, are your path, not the manual one.");
     expect(reminder).toContain("read its SKILL.md with your file-read tool");
-    expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
+    expect(out.indexOf("Installing agent: the person's own setup steps")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
   });
 
   it("prints the installing agent's reminder as setup's last lines, after the router line and the permission menu", async () => {
@@ -540,7 +501,7 @@ describe("rig setup", () => {
     const out = logs.join("\n").split("\n");
     expect(out.filter((l) => l.trim()).slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
     const at = (s: string) => out.findIndex((l) => l.includes(s));
-    const reminders = out.flatMap((l, i) => (l.includes("Installing agent: steps 1-5") ? [i] : []));
+    const reminders = out.flatMap((l, i) => (l.includes("Installing agent: the person's own setup steps") ? [i] : []));
     expect(reminders).toHaveLength(2);
     // The route (the golden path, with its reminder) still comes before the router line and the menu; the repeat comes after.
     expect(reminders[0]).toBeLessThan(at("The one line OpenRig can add"));
