@@ -237,7 +237,8 @@ configurations, as below; do not take the pin from a cached page summary.
      cached for 300 seconds). Its bundle at https://openrig.dev/rigs/workshop
      ships with broad access and non-interruptive mode, bypassing permission
      prompts and supported harness warning dialogs; its listing and
-     before-install view explain that access so they can choose it knowingly.
+     before-install view explain that access, and you say it in step 6's
+     words before launch, so they can choose it knowingly.
      Bring it up when the person asks about fewer prompts, as one of their
      choices (step 10), not as the fix. Its listing has several configurations
      (`recommended` mixes Claude Code and Codex, plus `all-claude`, `all-codex`
@@ -374,6 +375,14 @@ configurations, as below; do not take the pin from a cached page summary.
    separates project files, not that Codex home. `rig setup` lists these writes. If they'd rather keep
    their folder as it is, offer a separate copy, such as a git worktree.
    If the plan declares non-interruptive or broad access, say so plainly before asking for their yes.
+   **The workshop runs with permission prompts off** (its bundle's `builtin:yolo`), so the Auto mode
+   sentence below is never its sentence: don't say it, or carry it over from an earlier team. Just
+   before you ask for their yes, say it in these words instead:
+   "This team's agents run with permission prompts off. Without asking, and as you, they can edit or
+   delete any file you can reach, install packages and use the internet. They're told to check with
+   you before they publish anything, like pushing a branch, but with prompts off nothing on this
+   computer stops them if they don't. If you'd rather they ask before more of what they do, say
+   "turn prompts on", now or any time later. They switch between tasks."
    Before their yes, explain the team's permission defaults. A newly created
    Claude team with no explicit policy, native rules or saved choice starts in
    native Auto: OpenRig selects it explicitly, so there's no mode question.
@@ -413,6 +422,19 @@ configurations, as below; do not take the pin from a cached page summary.
      commands or another scope, such as a user-wide rule for `rig` commands,
      doesn't authorize broader changes. For a new default-Auto team, explain
      Manual without requiring another choice.
+   - **"turn prompts on" (for the workshop)** goes back from prompts off:
+     for each Claude seat `rig seat set-permissions <seat> --mode auto
+     --reason "<their words>"` ("use Manual mode" below instead, if that's
+     what they asked for), and for each Codex seat `rig seat
+     set-permissions <seat> --mode floor --reason "<their words>"` (Codex's
+     own sandbox and approval prompts). A seat's own choice takes precedence
+     over the bundle's at its next launch. Before the first launch, set it
+     through the materialize-only path in `applying-a-permission-policy`,
+     with the workshop's pinned folder (the one from its preview), so no
+     seat starts with prompts off. After launch, it takes effect as for
+     Manual: between turns, `rig down workshop` and `rig up workshop
+     --existing`. Report what `rig seat status <seat>` then shows for each
+     seat; don't say prompts are on until it does.
    - **"use Manual mode" (or "ask me first")** is their choice for the team's
      Claude seats, before or after launch. Before the first launch, preserve it
      with the materialize-only path in `applying-a-permission-policy`. After
