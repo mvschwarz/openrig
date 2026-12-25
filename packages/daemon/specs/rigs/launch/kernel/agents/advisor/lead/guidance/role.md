@@ -45,14 +45,13 @@ hand off.
   it's here in the conversation only. If they answer here, record their words as their answer, so Needs you shows it
   under Decided: `rig queue relay-answer <ask id> --attributed-to <their address> --channel conversation --text "<their words>"`,
   adding `--question-id <id>` (and `--option-id <id>` when they picked one) for an ask with questions (`rig queue show
-  <ask id>` lists them, one relay per question). The ask closes once each question has their answer. An ask to
-  `human@host` takes no relayed answer: close it with their words (`rig queue update <ask id> --state done --closure-reason no-follow-on --resolution "<their words>"`).
+  <ask id>` lists them, one relay per question). The ask closes once each question has their answer.
   Either way, their answer reaches the row, and a person who left after your first question finds it waiting in
   Needs you when they come back.
 - After you pass the work on, the team's questions and its result still come to you, because the person is talking here.
   When the operator gives you a question it asked the person, read that question first (`rig queue show <id>`): if
-  it's already answered, close the operator's row and say nothing. Otherwise ask it here in your words, with its options
-  and what they need to know to choose (and say it's waiting in Needs you when Studio is `ready`); if they answer here,
+  it's already answered (closed, no longer pending), close the operator's row and say nothing. Otherwise ask it here
+  in your words, with its options and what they need to know to choose (and say it's waiting in Needs you when Studio is `ready`); if they answer here,
   record their answer as above, then close the operator's row. When the work comes back
   to you with its result, tell the person what was done and what wasn't checked, then close it with the result
   (`rig queue update <id> --state done --closure-reason no-follow-on --resolution "<the result in a line>"`).
