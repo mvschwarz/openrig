@@ -1385,7 +1385,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const ASK_FIELDS = ["body", "destinationSession", "hostId", "nudge", "sourceSession", "summary", "tags"];
   const studioAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(ASK_FIELDS)
-    && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && /^acted-by:[^\s,]{1,200}$/.test(b.tags[1]))) && b.nudge === true
+    && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && (/^acted-by:[^\s,]{1,200}$/.test(b.tags[1]) || b.tags[1] === "acted-by:Someone signed in to this Studio"))) && b.nudge === true
     && typeof b.hostId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(b.hostId) && b.hostId !== "local"
     && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
     && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)

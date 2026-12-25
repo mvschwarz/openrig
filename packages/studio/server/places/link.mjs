@@ -21,6 +21,7 @@
 //   GET  /attempt/<id>                                   -> { ok, status, code? } | { ok: false, why }
 //   POST /feed             { machine }                    -> { ok } | { ok: false, why }: a linked machine's questions reach Needs you (on
 //                                                             approval it's done here by itself; this is for one linked before)
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -45,6 +46,7 @@ const DESKTOPS = new Set(["darwin", "win32"]);
 // Words: the confirm's are drawn by the page; these are the server's own answers, by two tests (say only what's known,
 // plus one useful next step).
 export const WORDS = {
+  notLinkedYou: "This machine hasn't linked your sign-in to a person yet, so nothing was decided. Try again in a moment.",
   badAddress: "That isn't an address this machine can link. Use the other machine's Tailscale name or address, like http://mac-mini:7433.",
   noBearer: (/** @type {string} */ m) => `${m} needs an operator token before it can be linked. On ${m}, set OPENRIG_AUTH_BEARER_TOKEN, restart OpenRig, then link again.`,
   noPerson: (/** @type {string} */ m) => `Nobody on ${m} is set up to approve a link. On ${m}, add yourself with rig gateway human add, then link again.`,
@@ -76,7 +78,7 @@ export const WORDS = {
 const str = (v, n = 200) => (typeof v === "string" ? v.trim().slice(0, n) : "");
 /** Who acted, for the record: the verified person, else the admitted person's verified email, else this computer. @param {any} viewer */
 export const whoOf = (viewer) => (viewer?.actorEntityId ? `${viewer.actorEntityId}@external` : typeof viewer?.actorSession === "string" && viewer.actorSession ? viewer.actorSession
-  : typeof viewer?.admittedEmail === "string" && viewer.admittedEmail ? viewer.admittedEmail : viewer?.actorLocal === true ? "this computer" : "an admitted person");
+  : typeof viewer?.admittedEmail === "string" && viewer.admittedEmail ? viewer.admittedEmail : viewer?.actorLocal === true ? "this computer" : DOOR_SOMEONE);
 
 /** The address to link, as Core takes it (an http(s) origin, or a bare host[:port], which Core reads as http). Never a path or credentials. */
 export function linkUrl(raw) {
@@ -303,6 +305,9 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     // checked here, not only in the page (the tailnet is the boundary, care scaled to it).
     if (decision === "approve" && DESKTOPS.has(platform) && !(await markedServer(daemon, cfg)) && body?.understood !== true) return { status: 400, body: { ok: false, why: WORDS.understand, reason: "understand" } };
     const author = viewer?.actorEntityId ? `${viewer.actorEntityId}@external` : viewer?.actorSession || null;
+    // Behind a door, a decision that lets another machine reach this one is taken only from someone this machine knows as a person: Core
+    // would record anyone else's as this computer's person. Refused in the words a local chat send uses for the same case.
+    if (viewer?.actorLocal === false && !author) return { status: 409, body: { ok: false, why: WORDS.notLinkedYou, reason: "no_person" } };
     const r = await daemon.post("/api/hosts/pair-decision", { request, decision, ...(author ? { author } : {}) });
     if (r.status === 200 && r.body?.ok === true) { noteWho(`${decision === "approve" ? "approved" : "declined"} link request ${request}`, viewer); return { status: 200, body: { ok: true, decision } }; }
     const e = String(r.body?.error ?? "");
