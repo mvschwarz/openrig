@@ -32,7 +32,7 @@ test("the in-text links and text buttons found by review use the underlined .or-
     ["web/places/apps/index.mjs", /Blank, or asking you to sign in\? <a class="or-link"/],
     ["web/places/work/plan.mjs", /Planned from: <a class="or-link"/], ["web/places/work/plan.mjs", /Deferred: \$\{s\.proofFile \? html`<a class="or-link"/],
     ["web/places/work/plan.mjs", /<p>Result: <a class="or-link"/], ["web/places/work/plan.mjs", /fileLink\(ctx, dl\.file, "Open it", "or-link"\)/],
-    ["web/places/work/plan.mjs", /\$\{whoHtml\(o\.assignee\)\}: <a class="or-link"/],
+    ["web/places/work/plan.mjs", /\$\{whoHtml\(o\.assignee, named\)\}: <a class="or-link"/],
     ["web/places/work/view.mjs", /<a class="or-link" href="\$\{u\}" target="_blank"/], ["web/places/work/view.mjs", /· <button class="or-link" type="button" data-wk-order>/],
     ["web/places/work/services.mjs", /Part of <b><a class="or-link"/],
     ["web/places/needs/index.mjs", /<button class="or-link" type="button" data-resend=/], ["web/places/needs/index.mjs", /\$\{n\.why\} <button class="or-link" type="button" data-check=/],

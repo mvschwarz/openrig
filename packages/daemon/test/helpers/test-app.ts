@@ -143,6 +143,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "124_context_usage_watchdog_units.sql": "context watchdog token and percent units, extending 074 and 075 (excluded here); migrated inline by the context-usage watchdog units suite.",
   "079_workflow_lifecycle_parallel.sql": "workflow lifecycle identity, frontier, and failure tables — workflow suites migrate the canonical workflow schema inline; the shared core fixture does not read them.",
   "238_outbox_owed_wake_intent_index.sql": "indexes outbox_entries' owed wake intents (027 is excluded); the group-claim peers read returns the same rows without it, and its plan test migrates ALL_MIGRATIONS.",
+  "239_outbox_text_scrubbed.sql": "extends outbox_entries (027 is excluded) with the send log's text-scrubbed time and its index; send-log retention suites use ALL_MIGRATIONS.",
 };
 
 /** Seam B R6: the full-fixture migration list, exported so file-backed DB-reopen tests migrate IDENTICALLY to

@@ -95,6 +95,16 @@ describe("startup consent and effect boundary", () => {
     const readback = await setup.app.request(`/api/startup/${rig.id}`);
     expect((await readback.json()).seats[0]).toMatchObject({ freshAllowed: false, prerequisite: expect.stringContaining("unauthenticated") });
   });
+  it("lets a start go on when the provider's sign-in check couldn't decide, refusing only a confirmed unavailable one", async () => {
+    const { rig, node } = seat();
+    vi.mocked(defaultProbeRuntimes).mockResolvedValue({ codex: "unconfirmed", claudeCode: "unavailable" });
+    const launch = vi.spyOn(SeatLifecycleService.prototype, "launchFresh").mockResolvedValue({ ok: true } as never);
+    const response = await post(rig.id, startupRevision(db, node));
+    expect(await response.json()).not.toMatchObject({ code: "provider_prerequisite" });
+    expect(launch).toHaveBeenCalledTimes(1);
+    const readback = await setup.app.request(`/api/startup/${rig.id}`);
+    expect((await readback.json()).seats[0]).not.toHaveProperty("prerequisite");
+  });
   it("shares one in-flight provider probe between concurrent reads and keeps a fresh probe on the start choice", async () => {
     const { rig, node } = seat();
     let settle!: () => void;

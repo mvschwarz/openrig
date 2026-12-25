@@ -154,6 +154,29 @@ The command prints one JSON report (`--json` makes it a single line):
 
 The command records who ran it from `OPENRIG_SESSION_NAME`, or from `--actor <session>` when that isn't set.
 
+## Sent-message text in the send log
+
+The send log records each message a seat sends (`rig queue outbox-list`). `retention.send_log_text_days`, 90 by default, removes a completed message's text that many days after it was sent. Completed means delivered, failed or indeterminate. The record stays, with who sent it, to whom, when, its tags, its delivery outcome and its receipt. Its text reads empty, and `textScrubbedAt` says when the text was removed. `0` keeps every message's text. The sweep at daemon start and the daily sweep apply the setting. When text is removed, the daemon log says how many messages lost it.
+
+**The first 14 days.** After you upgrade, nothing is removed for 14 days. In that time, save what you want, or keep all text with `rig config set retention.send_log_text_days 0`, using the new `rig`. The same 14 days apply to a new install, whatever the setting. The window starts when the daemon first starts with this version, and a restart doesn't move it. The daemon log gives its end date at each sweep. After the window, messages already past the setting's age lose their text at the next sweep. An explicit setting, such as `7`, also waits for the window. `0` keeps text throughout.
+
+**What keeps its text:**
+- held messages (`retained` or `retired`) and messages not yet completed (`pending` or `sending`). Records from before OpenRig tracked a delivery outcome stay `pending`, so they keep their text too;
+- the queue's own notifications to a seat: a wake for a queue row, or a message whose audit pointer names a queue row that still exists. These follow the row's own retention, above;
+- native-route requests, whose text also lives in their receipt.
+
+**Saving messages first.** Copy the messages that matter into your seat's or project's own files: `rig queue outbox-list <seat> --limit -1 --json` for one seat's sent messages, or `--rig <rig> --limit -1 --json` for everything sent from or to a rig's seats on this machine. A message sent to a seat on another computer is kept only in that computer's send log, with the sender written as `<seat>@<rig>@<computer>`, so save it there, with `--rig` and the receiving seat's rig. Before relying on the file, check its count, and check that the bodies aren't empty.
+
+**Choosing before you upgrade, if you'd rather.** The 14 days above are enough for most installs. To decide before the upgraded daemon starts: an older `rig` doesn't know `retention.send_log_text_days` and refuses it, so use one of these:
+- Install the new version. While the old daemon is still running, use the new `rig` to save messages (above) and to set `retention.send_log_text_days`. Then restart the daemon.
+- Or, before upgrading, run `rig config set retention.enabled false` with the old `rig`. This pauses every retention pass, not just this one. After the upgrade, save and inspect what you want and set `retention.send_log_text_days`. Then run `rig config set retention.enabled true` and restart the daemon, which reads `retention.enabled` when it starts. Turning retention off doesn't move the 14 days: they count from the upgrade, not from turning retention back on. If it stays off past their end, the setting applies at the first sweep after it's turned back on.
+
+**How the sweep reads.** Each step reads at most one batch (`retention.batch_size`) of completed messages, from two short ranges of an index in send order, so its work doesn't grow with the messages it always keeps or with how many share one send time. The sweep keeps its place between sweeps and across restarts; once it reaches the newest message it starts again from the oldest. A message that becomes completed behind its place is found on the next pass.
+
+**Retrying under a delivery ID.** A send with an expected conversation (`expectedIdentity`) keeps a digest of its input in its receipt. If such a send failed, a retry under its delivery ID with the same text still goes through after the text was removed, and the record holds the text again. Different text under that ID is refused, as before, and an empty text is never typed. A retried message keeps its first send time, so its text goes again at the first sweep after it completes.
+
+**Backups and rollback.** Backups and copies taken before a sweep still hold the text, until the deployment's own backup schedule expires them. Rolling back to an earlier version doesn't bring removed text back, and an earlier version can refuse a retry, under its delivery ID, of a failed send with an expected conversation whose text was removed. Send it again under a new ID.
+
 ## Restores and backups
 
 A restored database can bring erased content back: rows, copies, rig records and the erased-id records themselves. It can even bring back a row that was still open when the backup was taken and was closed and erased later. Before a restored daemon serves anyone, replay what was erased after the backup was taken:

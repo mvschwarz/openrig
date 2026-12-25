@@ -49,6 +49,7 @@ function clearEnv(): () => void {
     "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED",
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
     "OPENRIG_RETENTION_EVENTS_DAYS",
+    "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
     "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED",
     "OPENRIG_OUTPUT_REBUILD_RECAPS",
     "OPENRIG_BUNDLE_SERVICES_ENABLED",
@@ -284,6 +285,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "retention.events_days", // the history-only event types of events
       "retention.closed_content_days", // closed-work erasure: content
       "retention.closed_metadata_days", // closed-work erasure: the row, keeping its id
+      "retention.send_log_text_days", // the send log: a completed message's text
       "retention.erasure_ledger", // queue erasure's replay ledger file
       "retention.watchdog_keep_per_job",
       "retention.stream_days", // slice 22 outcome 9: stream retention
@@ -375,6 +377,27 @@ describe("SettingsStore (User Settings v0)", () => {
       delete process.env[envKey];
     }
     for (const raw of ["-1", "2.5", "30days"]) expect(() => store.set(key, raw)).toThrow(new RegExp(key.replace(".", "\\.")));
+  });
+
+  it("retention.send_log_text_days defaults to 90, resolves file then env, accepts 0 (keep) and refuses negative or non-integer values", () => {
+    const store = new SettingsStore(configPath);
+    expect(store.resolveOne("retention.send_log_text_days")).toMatchObject({ value: 90, source: "default" });
+    store.set("retention.send_log_text_days", "0");
+    expect(store.resolveOne("retention.send_log_text_days")).toMatchObject({ value: 0, source: "file" });
+    expect(JSON.parse(readFileSync(configPath, "utf-8")).retention.sendLogTextDays).toBe(0);
+    process.env.OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS = "30";
+    try {
+      expect(store.resolveOne("retention.send_log_text_days")).toMatchObject({ value: 30, source: "env" });
+    } finally {
+      delete process.env.OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS;
+    }
+    for (const raw of ["-1", "2.5", "90days"]) expect(() => store.set("retention.send_log_text_days", raw)).toThrow(/retention\.send_log_text_days/);
+  });
+
+  it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {
+    new SettingsStore(configPath).set("retention.send_log_text_days", "1000000000000000000000");
+    expect(JSON.parse(readFileSync(configPath, "utf-8")).retention.sendLogTextDays).toBe(1e21);
+    expect(new SettingsStore(configPath).resolveOne("retention.send_log_text_days")).toMatchObject({ value: 1e21, source: "file" });
   });
 
   it("retention.events_days defaults to 0 (keep), resolves file then env, accepts 0 and refuses negative or non-integer values", () => {

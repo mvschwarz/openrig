@@ -480,13 +480,18 @@ export function execCommand(deps: ExecDeps = {}): Command {
       await sleep(pollMs);
     }
   };
-  const finish = (result: ExecRun | "left", runId: string) => {
+  const printRun = (run: ExecRun, json?: boolean) => {
+    console.log(json ? JSON.stringify(printedRun(run), null, 2) : describeRun(run));
+  };
+  const finish = (result: ExecRun | "left", runId: string, json?: boolean) => {
     if (result === "left") {
-      console.log(`\n[rig exec] stopped waiting; ${runId} keeps running. rig exec status ${runId} shows it; rig exec cancel ${runId} cancels it.`);
+      const message = `\n[rig exec] stopped waiting; ${runId} keeps running. rig exec status ${runId} shows it; rig exec cancel ${runId} cancels it.`;
+      if (json) console.error(message);
+      else console.log(message);
       process.exitCode = 3;
       return;
     }
-    console.log(describeRun(result));
+    printRun(result, json);
     process.exitCode = exitFor(result);
   };
   /** Every path that holds the row's run ends here: a run that has ended exits by its outcome (0 completed, 2 any
@@ -696,12 +701,23 @@ Guide: rig context get reference/acp-agents.md`)
     .command("status <runIdOrQitemId>")
     .description("Show a run's state, the outcome as the agent reported it, usage and cost, and what still runs")
     .option("--json", "JSON output")
-    .action(async (target: string, opts: { json?: boolean }) => {
+    .option("--wait", "Wait for the outcome of this run; Ctrl-C only stops waiting")
+    .action(async (target: string, opts: { json?: boolean; wait?: boolean }) => {
       const runId = readRun(target) ? target : rowRun(target);
       const run = runId ? readRun(runId) : undefined;
       if (!run) { console.error(`No rig exec run for ${target} on this machine`); process.exitCode = 1; return; }
-      const current = await reconcileRun(run, queueFor);
-      console.log(opts.json ? JSON.stringify(printedRun(current), null, 2) : describeRun(current));
+      const waiter = armWait(opts.wait);
+      try {
+        const current = await reconcileRun(run, queueFor);
+        if (!waiter) {
+          printRun(current, opts.json);
+          return;
+        }
+        const result = current.endedAt ? current : await waitForEnd(current.runId, waiter);
+        finish(result, current.runId, opts.json);
+      } finally {
+        if (waiter) process.removeListener("SIGINT", waiter.leave);
+      }
     });
 
   cmd

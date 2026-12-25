@@ -52,7 +52,7 @@ test("Decide sends the picked options when there are any; the person's own words
   const { DECIDED_WORDS } = await import("../web/places/needs/index.mjs");
   assert.equal(DECIDED_WORDS.wordsKept, "Your choice was sent. Your own words weren't sent with it.");
   // A parked row on another machine links to its own work there, never to a home conversation.
-  assert.match(page, /: i\.parked && i\.machine \? html`<p class="muted" data-parked-there>\$\{NEXT_WORDS\.parkedThere\(whoWords\(i\.assignee\), i\.machineName \?\? i\.machine\)\} <a class="lnk" href=\$\{seatWorkHref\(i\.machine, i\.assignee\.address, i\.id\)\}>/);
+  assert.match(page, /: i\.parked && i\.machine \? html`<p class="muted" data-parked-there>\$\{NEXT_WORDS\.parkedThere\(nameIn\(i\.assignee, named, whoWords\(i\.assignee\)\), i\.machineName \?\? i\.machine\)\} <a class="lnk" href=\$\{seatWorkHref\(i\.machine, i\.assignee\.address, i\.id\)\}>/);
 });
 
 test("a Decided answer whose machine can't be read now says so, by the machine's name, and still offers Open the work", async () => {

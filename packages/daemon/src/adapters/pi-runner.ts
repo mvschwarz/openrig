@@ -835,7 +835,7 @@ export interface RunnerIo {
   postActivity(payload: Record<string, unknown>): void | Promise<Record<string, unknown> | null>;
   /** Persist the runner-state sidecar. */
   writeSidecar(state: PiRunnerState): void;
-  /** OMP can announce a path before a session file exists. */
+  /** OMP and Pi can announce a path before a session file exists. */
   sessionFileExists?(path: string): boolean;
   /** Terminate OMP when get_state cannot establish a resumable seat. */
   stopChild?(): void;
@@ -2604,9 +2604,12 @@ export class RunnerCore {
       }
       this.io.postActivity(this.activityPayload("UserPromptSubmit", "accepted", { turnId: String(this.turn) }));
     }
-    // OMP writes its JSONL lazily; re-announce identity after each turn until
-    // the daemon confirms the token. Pi's get_state identity is final.
-    if (event.type === "agent_end" && this.runtime === "omp") this.postSessionIdentity();
+    // OMP and Pi write their session file lazily; re-announce identity until
+    // the daemon confirms the token. Pi writes it at its first user message, just
+    // after reporting that message's end, so that is the earliest point to look;
+    // each turn's end and the retry tick follow until the token is stored.
+    if (event.type === "message_end" && this.runtime === "pi" && message?.role === "user") this.postSessionIdentity();
+    if (event.type === "agent_end" && (this.runtime === "omp" || this.runtime === "pi")) this.postSessionIdentity();
     if (event.type === "agent_end") {
       // A retry that never reported its end must not outlive the turn it belonged to.
       if (this.paneRetrying) {
@@ -2737,12 +2740,12 @@ export class RunnerCore {
     }
   }
 
-  /** Re-deliver OMP or managed run identity until the daemon confirms the resume token.
+  /** Re-deliver OMP, Pi or managed run identity until the daemon confirms the resume token.
    *  Called from a timer so a daemon restart during the first turn cannot
    *  leave a seat with history but no restorable token. */
   retrySessionIdentity(): void {
     if (this.runtime === "omp") void this.retryTurnResults(); // OMP has no Pi heartbeat timer.
-    if ((this.runtime === "omp" || this.identity.runId) && this.ready) this.postSessionIdentity();
+    if ((this.runtime === "omp" || this.runtime === "pi" || this.identity.runId) && this.ready) this.postSessionIdentity();
   }
 
   /** A resume that came up on another session file started a different session: the requested one stays the seat's. */
@@ -2753,8 +2756,10 @@ export class RunnerCore {
   private postSessionIdentity(): void {
     // Never the identity of a session other than the one this launch resumes: it would replace the seat's resume token.
     if (this.resumedElsewhere()) return;
-    if (this.runtime === "omp" && (!this.sessionFile || !this.io.sessionFileExists?.(this.sessionFile))) return;
-    if ((this.runtime === "omp" || this.identity.runId) && (this.identityPersisted || this.identityInFlight)) return;
+    // OMP and Pi report a session file before they write it; until then there is no conversation to name.
+    const lazyFile = this.runtime === "omp" || this.runtime === "pi";
+    if (lazyFile && (!this.sessionFile || !this.io.sessionFileExists?.(this.sessionFile))) return;
+    if ((lazyFile || this.identity.runId) && (this.identityPersisted || this.identityInFlight)) return;
     const result = this.io.postActivity({
       eventFamily: "session_identity",
       ...(this.identity.runId ? { runId: this.identity.runId } : {}),
@@ -2767,7 +2772,7 @@ export class RunnerCore {
       sessionFile: this.sessionFile ?? null,
       occurredAt: this.io.now(),
     });
-    if ((this.runtime !== "omp" && !this.identity.runId) || !result) return;
+    if ((!lazyFile && !this.identity.runId) || !result) return;
     this.identityInFlight = true;
     void result.then(
       (body) => { if (body?.tokenPersisted === true) this.identityPersisted = true; },
@@ -3549,8 +3554,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     }
     core.handlePiLine(line);
   });
-  // Re-deliver managed run identity after pending activation/cutover, and legacy OMP identity as before.
-  const identityRetry = runtime === "omp" || runId ? setInterval(() => core.retrySessionIdentity(), IDENTITY_RETRY_MS) : undefined;
+  // Re-deliver managed run identity after pending activation/cutover, and OMP and Pi identity until their file is kept.
+  const identityRetry = runtime === "omp" || runtime === "pi" || runId ? setInterval(() => core.retrySessionIdentity(), IDENTITY_RETRY_MS) : undefined;
   identityRetry?.unref();
   const heartbeatTimer = startHeartbeatTimer(core, runtime);
   // The last few stderr lines, so an OMP that exits during startup is

@@ -310,7 +310,11 @@ export class SeatStructuralActivityService {
     if (this.timer) return; // idempotent
     this.pollDb = db;
     this.pollIntervalMs = intervalMs;
-    this.timer = setInterval(() => { void this.pollAllRunningTmuxSeats(db); }, intervalMs);
+    this.timer = setInterval(() => {
+      void this.pollAllRunningTmuxSeats(db).catch((error) => {
+        console.error("[seat-structural-activity] poll failed", error);
+      });
+    }, intervalMs);
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
     }

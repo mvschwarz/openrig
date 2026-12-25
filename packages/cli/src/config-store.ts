@@ -251,6 +251,7 @@ export interface RiggedConfig {
     eventsDays: number;
     closedContentDays: number;
     closedMetadataDays: number;
+    sendLogTextDays: number;
     erasureLedger: string;
     batchSize: number;
   };
@@ -468,6 +469,7 @@ const DEFAULTS = {
     eventsDays: 0,
     closedContentDays: 0,
     closedMetadataDays: 0,
+    sendLogTextDays: 90,
     erasureLedger: "",
     batchSize: 500,
   },
@@ -662,6 +664,8 @@ export const VALID_KEYS = [
   // lockstep with the daemon twin.
   "retention.closed_content_days",
   "retention.closed_metadata_days",
+  // A completed send-log message's text goes N days after it was sent; 90 (default), 0 keeps it; lockstep with the daemon twin.
+  "retention.send_log_text_days",
   // Queue erasure's ledger file (JSON lines of erased ids and actions); empty keeps none; lockstep with the daemon twin.
   "retention.erasure_ledger",
   "stream.intake",
@@ -815,6 +819,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
+  "retention.send_log_text_days": { primary: "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS" },
   "retention.erasure_ledger": { primary: "OPENRIG_RETENTION_ERASURE_LEDGER" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
@@ -950,6 +955,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
+  "retention.send_log_text_days": ["retention", "sendLogTextDays"],
   "retention.erasure_ledger": ["retention", "erasureLedger"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
@@ -1483,6 +1489,14 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
     }
   },
+  "retention.send_log_text_days": (raw, coerced) => {
+    // A saved 1000000000000000000000 reads back from the file as the number 1e21, written "1e+21": the same whole number,
+    // so it's kept, never swapped for the 90-day default that would remove text this setting keeps.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.send_log_text_days: must be an integer >= 0 (0 keeps the text), got "${raw}"`);
+    }
+  },
   // Empty (the default) keeps no erasure ledger; otherwise an absolute file path, kept outside the backed-up data.
   "retention.erasure_ledger": (raw) => {
     const value = (raw ?? "").trim();
@@ -1794,6 +1808,7 @@ export class ConfigStore {
         eventsDays: v("retention.events_days") as number,
         closedContentDays: v("retention.closed_content_days") as number,
         closedMetadataDays: v("retention.closed_metadata_days") as number,
+        sendLogTextDays: v("retention.send_log_text_days") as number,
         erasureLedger: v("retention.erasure_ledger") as string,
         batchSize: v("retention.batch_size") as number,
       },
@@ -1851,6 +1866,31 @@ export class ConfigStore {
     const fileConfig = this.readConfigFile();
     const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
     return this.resolveOne(key, fileConfig, workspaceRoot);
+  }
+
+  /**
+   * Read a validated file declaration without environment overrides or default
+   * substitution (#5009: resolveWithSource reports only the winning layer, so an
+   * env value can hide whether the file declared anything). Same file-branch
+   * validation as the resolver; paired-key cross-validation (context pressure)
+   * remains resolveWithSource's job.
+   */
+  resolveFileValue(key: string): string | number | boolean | undefined {
+    const removedMessage = removedContextSettingMessage(key);
+    if (removedMessage) throw new Error(removedMessage);
+    const feedHost = parseFeedHostSubscriptionKey(key);
+    if (feedHost) {
+      const fileVal = getNestedValue(this.readConfigFile(), ["feed", "subscriptions", feedHost.hostId, "enabled"]);
+      return typeof fileVal === "boolean" ? fileVal : undefined;
+    }
+    if (!isValidKey(key)) {
+      throw new Error(`Unknown config key "${key}". Valid keys: ${VALID_KEYS.join(", ")}`);
+    }
+    const fileConfig = this.readConfigFile();
+    // Same workspace-root derivation as resolveWithSource, so legacy-default
+    // detection in the file branch answers identically on both paths.
+    const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
+    return this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
   }
 
   /** Resolve all valid keys with sources. Convenience for the UI. */
@@ -1940,18 +1980,29 @@ export class ConfigStore {
       }
     }
     // 2. Config file
+    const fileVal = this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
+    if (fileVal !== undefined) return { value: fileVal, source: "file", defaultValue };
+    // 3. Default
+    return { value: defaultValue, source: "default", defaultValue };
+  }
+
+  private resolveFileValueFromConfig(
+    key: ValidKey,
+    fileConfig: Record<string, unknown>,
+    workspaceRoot: string,
+  ): string | number | boolean | undefined {
     const fileVal = getNestedValue(fileConfig, KEY_TO_PATH[key]);
     if (fileVal !== undefined && fileVal !== null && fileVal !== "") {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, workspaceRoot);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
-        return { value: defaultValue, source: "default", defaultValue };
+        return undefined;
       }
       // Validate the file-source value too. Hand-edited config.json with
       // a bad threshold (e.g. thresholdPercent: 0 or "80abc") falls back
       // to default rather than poisoning the trigger contract.
       try {
         validateTypedFileValue(key, fileVal as string | number | boolean);
-        return { value: fileVal as string | number | boolean, source: "file", defaultValue };
+        return fileVal as string | number | boolean;
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         process.stderr.write(
@@ -1959,8 +2010,7 @@ export class ConfigStore {
         );
       }
     }
-    // 3. Default
-    return { value: defaultValue, source: "default", defaultValue };
+    return undefined;
   }
 
   get(key: string): string | number | boolean {

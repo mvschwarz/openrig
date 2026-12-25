@@ -112,6 +112,19 @@ export class WorkflowInstanceError extends Error {
   }
 }
 
+/** Exact selectors; every one given must match. */
+export interface WorkflowInstanceFilters {
+  status?: WorkflowInstanceStatus;
+  project?: string;
+  mission?: string;
+  slice?: string;
+  rig?: string;
+  name?: string;
+  tags?: string[];
+}
+
+export type WorkflowInstanceCounts = Record<WorkflowInstanceStatus | "total", number>;
+
 export class WorkflowInstanceStore {
   private readonly hasVersionColumn: boolean;
   private readonly hasResumeColumns: boolean;
@@ -373,7 +386,27 @@ export class WorkflowInstanceStore {
   }
 
   /** Apply selectors before the optional bound and before expensive inspection. */
-  listFiltered(filters: { status?: WorkflowInstanceStatus; project?: string; mission?: string; slice?: string; rig?: string; name?: string; tags?: string[]; limit?: number }): WorkflowInstance[] {
+  listFiltered(filters: WorkflowInstanceFilters & { limit?: number; unfinishedOnly?: boolean }): WorkflowInstance[] {
+    const { clauses, args } = this.filterClauses(filters);
+    if (filters.unfinishedOnly) clauses.push("status NOT IN ('completed', 'aborted')");
+    const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+    const limit = filters.limit === undefined ? "" : " LIMIT ?";
+    if (filters.limit !== undefined) args.push(filters.limit);
+    return (this.db.prepare(`SELECT * FROM workflow_instances${where} ORDER BY created_at ASC${limit}`).all(...args) as InstanceRow[]).map(rowToInstance);
+  }
+
+  /** How many instances match, by status, without reading the instances themselves. */
+  countByStatus(filters: WorkflowInstanceFilters): WorkflowInstanceCounts {
+    const { clauses, args } = this.filterClauses(filters);
+    const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db.prepare(`SELECT status, COUNT(*) AS n FROM workflow_instances${where} GROUP BY status`)
+      .all(...args) as Array<{ status: WorkflowInstanceStatus; n: number }>;
+    const counts: WorkflowInstanceCounts = { total: 0, active: 0, waiting: 0, completed: 0, failed: 0, aborted: 0 };
+    for (const row of rows) { counts[row.status] = row.n; counts.total += row.n; }
+    return counts;
+  }
+
+  private filterClauses(filters: WorkflowInstanceFilters): { clauses: string[]; args: Array<string | number> } {
     const clauses: string[] = [];
     const args: Array<string | number> = [];
     if (filters.status) { clauses.push("status = ?"); args.push(filters.status); }
@@ -388,10 +421,7 @@ export class WorkflowInstanceStore {
       clauses.push(this.hasScopeColumn ? "EXISTS (SELECT 1 FROM json_each(workflow_instances.scope_json, '$.tags') WHERE value = ?)" : "0");
       if (this.hasScopeColumn) args.push(tag);
     }
-    const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
-    const limit = filters.limit === undefined ? "" : " LIMIT ?";
-    if (filters.limit !== undefined) args.push(filters.limit);
-    return (this.db.prepare(`SELECT * FROM workflow_instances${where} ORDER BY created_at ASC${limit}`).all(...args) as InstanceRow[]).map(rowToInstance);
+    return { clauses, args };
   }
 
   /**

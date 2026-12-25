@@ -394,10 +394,8 @@ export function eraseExecRunEvents(db: Database.Database, qitemIds: string[], er
 export function pruneExecRunEvents(db: Database.Database, nowIso: string, days: number, limit = 500): number {
   if (!(days > 0)) return 0;
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_runs'").get()) return 0;
-  // A window reaching before any date a run can have keeps every run (and must not throw, which would stop the sweep).
-  const cutoffMs = Date.parse(nowIso) - days * 86_400_000;
-  if (!Number.isFinite(new Date(cutoffMs).getTime())) return 0;
-  const cutoff = new Date(cutoffMs).toISOString();
+  // #5282: as in queue-retention, a window past the earliest date JavaScript has keeps everything.
+  const cutoff = new Date(Math.max(-8_640_000_000_000_000, Date.parse(nowIso) - days * 86_400_000)).toISOString();
   // An erased run, ended or not, goes the same window after its erasure: its row's erasure refuses its late batches.
   const runs = db.prepare(`SELECT r.run_id FROM exec_runs r
     WHERE (r.ended_at IS NOT NULL AND r.ended_at < @cutoff) OR (r.erased_at IS NOT NULL AND r.erased_at < @cutoff) LIMIT @limit`)
