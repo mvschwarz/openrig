@@ -1999,12 +1999,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       ...(stale.has(a.seat.split("@")[1]) ? { readAt: stale.get(a.seat.split("@")[1]) } : {}),
       state: ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
       // Agents wall: Core's terminal needs only the seat's session, not a Chat record, so a running agent without one
-      // (Pi) still has its own Terminal.
-      capabilities: { conversation: !!(a.available && a.conversation), terminal: !!a.available, work: true, requests: false },
-      // Why there's no Conversation, so the tab says so instead of vanishing: not running; a runtime
-      // whose conversation Studio can't read (no record, e.g. Pi); or its conversation isn't recorded yet (Core records the resume token
-      // after launch, a Codex one sometimes only at its next snapshot).
-      ...(a.available && a.conversation ? {} : { conversationWhy: !a.available ? "not-running" : CHAT_RUNTIMES.has(a.runtime) ? "pending" : "no-record" }),
+      // (Pi) still has its own Terminal. #5102: a Conversation is offered only for a runtime whose conversation box-chat can
+      // read (CHAT_RUNTIMES): a Pi seat carries a resume token, but a token alone doesn't make its conversation readable here,
+      // so the tab says why instead of offering a read that can only fail.
+      capabilities: { conversation: !!(a.available && a.conversation && CHAT_RUNTIMES.has(a.runtime)), terminal: !!a.available, work: true, requests: false },
+      // Why there's no Conversation, so the tab says so instead of vanishing: not running; a runtime whose conversation
+      // Studio can't read (no record — e.g. Pi, even one holding a resume token); or a chat runtime whose conversation isn't
+      // recorded yet (Core records the resume token after launch, a Codex one sometimes only at its next snapshot).
+      ...(a.available && a.conversation && CHAT_RUNTIMES.has(a.runtime) ? {} : { conversationWhy: !a.available ? "not-running" : CHAT_RUNTIMES.has(a.runtime) ? "pending" : "no-record" }),
     })) };
   };
 
