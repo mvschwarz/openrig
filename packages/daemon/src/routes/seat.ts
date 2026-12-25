@@ -975,7 +975,7 @@ export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
       // empty box while its turn runs, and that turn shows in the pane's frame or in its fresh runtime hook.
       if (opts.paneOnly) {
         const box = await transport.claudeComposerEmpty(sessionName);
-        if (!box.empty) return { state: "draft", detail: box.detail };
+        if (!box.empty) return { state: "draft", detail: box.detail, ...(box.unrecordedVersion ? { unrecordedVersion: box.unrecordedVersion } : {}) };
         const again = await readPane();
         if (!again.ok) return { state: again.activity.state, detail: again.error };
       }

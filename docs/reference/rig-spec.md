@@ -1343,7 +1343,10 @@ Following and cancelling restart nothing, so they don't take `--keep-conversatio
   seat's pane is read once more under its lease before anything stops, and its input box must read empty: a draft,
   or a box that can't be read, isn't idle (Claude's faint suggestion is an empty box). Text typed after that reading
   isn't seen.
-  Seats never seen idle are reported as not restarted. Without it, activity is shown, not refused, as for one seat.
+  Seats never seen idle are reported as not restarted. So is an idle seat whose pane still shows the banner of a
+  Claude Code version OpenRig hasn't recorded, since its input box can't be read; the result names that version.
+  Restart that seat on its own, after checking it for unsent text: the single-seat restart doesn't look for any.
+  Without it, activity is shown, not refused, as for one seat.
 - **`--cancel <handle>`** starts no further seat in that run. A restart already under way finishes.
 - **`--plan`** may be given to the plan form. Beside `--apply` or `--cancel` it is refused, so a command that reads
   as a preview never acts.

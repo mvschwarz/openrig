@@ -87,6 +87,29 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
   });
 
+  // #5480: a frame that names a Claude version OpenRig hasn't recorded isn't read, so an idle seat still showing its welcome
+  // banner isn't seen empty. `empty` and `detail` stay as they were (the continuation after a sign-in uses them too); the
+  // version is said beside them.
+  it("an empty box under an unrecorded version's banner: not empty, with that version; the detail is unchanged", async () => {
+    const banner = (version: string) => ["", ` ▐▛███▛█   Claude Code v${version}`, "▝▜██████▀  Opus 5.5 · Claude Max", " ▝▝   ▝▝   /work", ""].join("\n");
+    const unread = { empty: false, detail: "the input box doesn't read empty (unrecognized)" };
+    plain = banner("2.1.300") + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ ...unread, unrecordedVersion: "2.1.300" });
+    // The fleet's readiness under the lease, as the route wires it: the pane itself reads idle.
+    expect(await transport.waitUntilIdle("worker@my-rig", 2_000, undefined, { singleObservation: true, readinessFromPaneOnly: true }))
+      .toMatchObject({ ok: true });
+    expect(await fleetDeps({ get: (key: never) => context[key as string] }).readiness!("worker@my-rig", { paneOnly: true }))
+      .toEqual({ state: "draft", detail: unread.detail, unrecordedVersion: "2.1.300" });
+    // Two banners, a relaunch over an older one: the lower is the running one.
+    plain = banner("2.1.300") + banner("2.1.330") + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ ...unread, unrecordedVersion: "2.1.330" });
+    // The recorded version's banner, and a box that isn't recognized for another reason, name no version.
+    plain = banner("2.1.296") + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
+    plain = banner("2.1.296") + "● Done.\n\n" + ACCEPT_EDITS + "\n";
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual(unread);
+  });
+
   // PR #4488 review, round 5 (4816367521): a short reply streaming with Claude's status row hidden, above an empty box. On
   // the pane alone this is the same screen as a finished reply, so it reads idle. What reads it busy is the running hook:
   // the UserPromptSubmit hook is synchronous and is recorded before the prompt reaches the model, so before any reply row.

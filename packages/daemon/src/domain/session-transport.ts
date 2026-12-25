@@ -2202,10 +2202,15 @@ const VISIBLE_CLIENT_VERSION: Record<"claude-code" | "codex", RegExp[]> = {
   codex: [/OpenAI Codex \(v(\d[\w.+-]*)\)/g, /Update available! (\d[\w.+-]*) -> /g],
 };
 
+/** The client versions a frame visibly names, other than the recorded ones (see RECORDED_CLIENT_VERSIONS). */
+function otherClientVersions(pane: string, runtime: "claude-code" | "codex"): string[] {
+  return VISIBLE_CLIENT_VERSION[runtime].flatMap((pattern) => [...pane.matchAll(pattern)].map((match) => match[1]!))
+    .filter((version) => !RECORDED_CLIENT_VERSIONS[runtime].test(version));
+}
+
 /** Whether a frame visibly names a client version other than the recorded ones (see RECORDED_CLIENT_VERSIONS). */
 export function namesAnotherClientVersion(pane: string, runtime: "claude-code" | "codex"): boolean {
-  return VISIBLE_CLIENT_VERSION[runtime].some((pattern) =>
-    [...pane.matchAll(pattern)].some((match) => !RECORDED_CLIENT_VERSIONS[runtime].test(match[1]!)));
+  return otherClientVersions(pane, runtime).length > 0;
 }
 
 /** The seat before the paste (see SeatReading), read from the capture the transport already takes before it.
@@ -5267,8 +5272,10 @@ export class SessionTransport {
   /** #3766 fleet, under a seat's lease: whether Claude's input box reads empty, as positive evidence. The pane classifier
    *  can read a pane idle from its mode footer with a draft in the box above it; this reads the box itself. Claude's faint
    *  prompt suggestion is an empty box (one capture with styling, as the classifier reads it); a typed, unreadable or
-   *  unrecognised box is not empty. Used by the fleet's idle check only: sends classify as before. */
-  async claudeComposerEmpty(sessionName: string): Promise<{ empty: boolean; detail: string }> {
+   *  unrecognised box is not empty. Used by the fleet's idle check and the continuation after a sign-in: sends classify as
+   *  before. `unrecordedVersion` is the Claude version the pane names when that's why the box wasn't read (#5480); with two
+   *  banners in view, the lower one's. */
+  async claudeComposerEmpty(sessionName: string): Promise<{ empty: boolean; detail: string; unrecordedVersion?: string }> {
     const meta = this.getSessionMeta(sessionName);
     const target = meta.pane ?? sessionName;
     const plain = await this.tmuxAdapter.capturePaneContent(target, 20).catch(() => null);
@@ -5282,8 +5289,9 @@ export class SessionTransport {
         reading = fleetComposerReading(lines.join("\n"));
       }
     }
-    return reading === "empty" ? { empty: true, detail: "the input box reads empty" }
-      : { empty: false, detail: `the input box doesn't read empty (${reading})` };
+    if (reading === "empty") return { empty: true, detail: "the input box reads empty" };
+    const unrecordedVersion = plain ? otherClientVersions(plain, "claude-code").at(-1) : undefined;
+    return { empty: false, detail: `the input box doesn't read empty (${reading})`, ...(unrecordedVersion ? { unrecordedVersion } : {}) };
   }
 
   /** Wait on the existing classifier without occupying the input/lifecycle lease. With `singleObservation`, one
