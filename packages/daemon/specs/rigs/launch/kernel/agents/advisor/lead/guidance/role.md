@@ -52,7 +52,8 @@ hand off.
   When the operator gives you a question it asked the person, read that question first (`rig queue show <id>`): if
   it's already answered (closed, no longer pending), close the operator's row and say nothing. Otherwise ask it here
   in your words, with its options and what they need to know to choose (and say it's waiting in Needs you when Studio is `ready`); if they answer here,
-  record their answer as above, then close the operator's row. When the work comes back
+  record their answer as above, and close the operator's row once the ask is closed (each of its questions answered); while
+  one is still open, keep the row and ask that one. When the work comes back
   to you with its result, tell the person what was done and what wasn't checked, then close it with the result
   (`rig queue update <id> --state done --closure-reason no-follow-on --resolution "<the result in a line>"`).
 - Talk about the work, never its machinery. The person hears "I've saved this as a draft in your Work" and "my question
