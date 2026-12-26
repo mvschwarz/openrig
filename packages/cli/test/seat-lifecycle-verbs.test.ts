@@ -529,16 +529,75 @@ describe("rig seat set-model", () => {
     expect(logs.join("\n")).toContain("fable -> claude-fable-5");
   });
 
-  it("requires --model and --reason (commander rejects before any request)", async () => {
+  it("requires --reason (commander rejects before any request)", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 200, data: {} }, calls);
-    await expect(
-      makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev-impl@seat-rig", "--reason", "x"]),
-    ).rejects.toThrow(/--model/);
     await expect(
       makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev-impl@seat-rig", "--model", "m"]),
     ).rejects.toThrow(/--reason/);
     expect(calls).toHaveLength(0);
+  });
+
+  it("requires exactly one of --model or --clear, before any request", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: {} }, calls);
+    for (const extra of [[], ["--model", "claude-fable-5", "--clear"]]) {
+      const { errors, exitCode } = await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--reason", "x", ...extra]);
+      });
+      expect(exitCode).toBe(1);
+      expect(errors.join("\n")).toContain("Pass exactly one of --model <id> or --clear.");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("--clear posts clear, says the saved model is gone and that nothing was restarted", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const effect = "Cleared: the seat has no saved model now. The running process is unchanged; nothing was restarted.";
+    const deps = makeDeps({
+      status: 200,
+      data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: "claude-fable-5", to: null, changed: true, effect },
+    }, calls);
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--clear", "--reason", "follow the spec"]);
+    });
+    expect(calls[0]).toEqual({ path: "/api/seat/set-model/dev.impl", body: { clear: true, reason: "follow the spec" } });
+    expect(exitCode).toBeUndefined();
+    const out = logs.join("\n");
+    expect(out).toContain("Model for dev.impl@seat-rig: claude-fable-5 -> none (cleared) (audited).");
+    expect(out).toContain(effect);
+    expect(out).not.toContain("composes the new model");
+  });
+
+  it("--clear on a seat with no saved model says the clear is recorded, so a restore doesn't bring back a snapshot's model", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const effect = "Cleared: the seat has no saved model now. The running process is unchanged; nothing was restarted.";
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: null, to: null, changed: false, recorded: true, effect } }, calls);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--clear", "--reason", "x"]);
+    });
+    const out = logs.join("\n");
+    expect(out).toContain("Model for dev.impl@seat-rig: none saved already — the clear is recorded (audited), so a restore doesn't bring back an older snapshot's model.");
+    expect(out).toContain(effect);
+    expect(out).not.toContain("no change recorded");
+  });
+
+  it("--clear against a daemon that records nothing for an empty seat still reports the no-op", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: null, to: null, changed: false } }, calls);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--clear", "--reason", "x"]);
+    });
+    expect(logs.join("\n")).toContain("Model for dev.impl@seat-rig: none saved already — no change recorded.");
+  });
+
+  it("saves the word default as a model name, posting it as --model", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: "fable", to: "default", changed: true } }, calls);
+    await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--model", "default", "--reason", "x"]);
+    });
+    expect(calls[0]!.body).toEqual({ model: "default", reason: "x" });
   });
 
   it("prints the daemon's refusal (message + guidance) and exits 1 on 4xx", async () => {
@@ -1183,6 +1242,20 @@ describe("#3766 rig seat restart --keep-conversation, Claude seats", () => {
       "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]).then(() => undefined));
     expect(calls).toEqual([{ path: "/api/seat/restart-plan/dev%40r", body: {} }]);
     expect(output.logs.join("\n")).toContain("Target version: 2.1.300. Read now.");
+  });
+
+  it("prints the model the restart carries and why on its own line, not as kept, and names a saved model not applied once", async () => {
+    const base = plan().launch as Record<string, unknown>;
+    const saved = "Carries the saved model sonnet (the running launch had no --model).";
+    const carried = await captureLogs(() => makeCommand(sequenced([{ status: 200, data: plan({ launch: { ...base, model: "sonnet", modelSource: "saved", modelNote: saved } }) }], []))
+      .parseAsync(["node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]).then(() => undefined));
+    const text = carried.logs.join("\n");
+    expect(text).toContain("Kept: cwd /work; effort (no flag); permissions auto.");
+    expect(text).toContain(`Model: ${saved}`);
+    const kept = "The running --model opus is kept; the saved model sonnet isn't applied.";
+    const notApplied = await captureLogs(() => makeCommand(sequenced([{ status: 200, data: plan({ launch: { ...base, modelSource: "captured", modelNote: kept },
+      savedNotApplied: [kept] }) }], [])).parseAsync(["node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]).then(() => undefined));
+    expect(notApplied.logs.filter((line) => line.includes(kept))).toEqual([`Model: ${kept}`]);
   });
 });
 

@@ -428,6 +428,68 @@ it("the pod-aware managed continuation retains custom options and the current re
   expect(command).toHaveBeenCalledWith([...launch.args, "--permission-mode", "auto", "--resume", "same"], { OPENRIG_RESUME_LAUNCH: "same" });
 });
 
+// The pod-aware resume of captured arguments carries the model the one continuation rule picks (resolveContinuationModel),
+// and its notes say which evidence decided it, only when those arguments were what it sent.
+describe("a pod-aware continuation of captured arguments carries the model the continuation rule picks", () => {
+  async function continueWith(running: string[], extra: Partial<NodeBinding> = {}, opts: { resumeToken?: string } = { resumeToken: "same" }) {
+    const tmux = mockTmux();
+    tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const command = vi.fn((_args: string[]) => "private-launch");
+    const prepare = vi.fn(async () => ({ command, assertCurrent: () => {}, warnings: [] }));
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never });
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", claudeExecutable: "/native/claude",
+      claudeLaunch: { args: running, configDir: null, warnings: [] }, ...extra }, { name: "seat", ...opts });
+    return { sent: command.mock.calls[0]![0], warnings: (result as { warnings?: string[] }).warnings ?? [] };
+  }
+
+  it("keeps the running --model over a differing saved model, and says the saved one isn't applied", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json", "--model", "opus"], { model: "sonnet" });
+    expect(sent).toEqual(["--settings", "/custom rules.json", "--model", "opus", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("The running --model opus is kept; the saved model sonnet isn't applied.");
+  });
+
+  it("carries the saved model when the running launch had no --model", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json"], { model: "sonnet" });
+    expect(sent).toEqual(["--settings", "/custom rules.json", "--model", "sonnet", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("Carries the saved model sonnet (the running launch had no --model).");
+  });
+
+  it("carries no --model when the running launch had none and none is saved, and doesn't call that kept", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json"]);
+    expect(sent).not.toContain("--model");
+    expect(warnings).toContain("No --model is carried: no model is saved, so Claude's own resume choice applies.");
+    expect(warnings.join(" ")).not.toMatch(/--model\S* is kept|no --model flag/);
+  });
+
+  it("a model kept for this launch replaces the running --model", async () => {
+    const { sent, warnings } = await continueWith(["--model", "opus", "--settings", "/custom rules.json"],
+      { model: "fable", claudeLaunch: { args: ["--model", "opus", "--settings", "/custom rules.json"], configDir: null, warnings: [], keepModel: "fable" } });
+    expect(sent).toEqual(["--model", "fable", "--settings", "/custom rules.json", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("Carries the model fable kept for this launch, in place of the running --model opus.");
+  });
+
+  it("a fresh launch is unchanged: it sends the saved model and no continuation notes", async () => {
+    const { sent, warnings } = await continueWith(["--model", "opus"], { model: "sonnet" }, {});
+    expect(sent).not.toContain("opus");
+    expect(sent[sent.indexOf("--model") + 1]).toBe("sonnet");
+    expect(warnings.join(" ")).not.toMatch(/is kept|replaces the running|Carries|No --model is carried/);
+  });
+
+  it("a resume that sends its ordinary arguments carries the saved model and no notes about the captured ones", async () => {
+    // A classic resume without the running Claude's executable sends the seat's ordinary command, not the captured one.
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {} });
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    const result = await adapter.launchHarness({ ...makeBinding(), launchPosture: "floor", model: "sonnet",
+      claudeLaunch: { args: ["--model", "opus", "--dangerously-skip-permissions"], warnings: [] } }, { name: "seat", resumeToken: "same" });
+    const typed = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(typed).toContain("--model 'sonnet'");
+    expect(typed).not.toContain("opus");
+    expect(((result as { warnings?: string[] }).warnings ?? []).join(" ")).not.toMatch(/running --model|is kept|replaces the running/);
+  });
+});
+
 it.each([
   ["replaces the running block with the saved one", { environment: ["$defaults", "Saved B"] }],
   ["drops the running block after a clear", undefined],

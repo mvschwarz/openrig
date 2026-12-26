@@ -1155,6 +1155,12 @@ to set or clear) and what is `unknown`.
 - Unknown is never equality: a version that couldn't be established, or a launcher that couldn't be, makes the restart
   go ahead.
 
+**The model.** The restart keeps the running launch's own `--model`, and a model saved since with `rig seat set-model`
+is listed as not applied. A running launch with no `--model` gets the seat's saved model, so a shared default can't
+pick another one; with no saved model either, it sends none and Claude's own resume choice applies. The plan's
+`launch.modelSource` (`captured`, `saved` or `none`) and `launch.modelNote` say which. Carrying the saved model isn't a
+reason to restart on its own.
+
 **Applying a saved permission mode.** A Claude mode saved with `rig seat set-permissions <seat> --mode <mode>`
 applies at the next managed launch, including a restore that resumes the conversation. An in-place restart uses the launch-time
 arguments, even with `--restart-anyway`: permission flags apply again; with none, Claude’s own resume decides the mode. For a stopped seat, `rig launch <rig> <node> --plan` previews

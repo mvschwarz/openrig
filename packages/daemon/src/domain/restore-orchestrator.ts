@@ -140,6 +140,7 @@ import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
 import { piWrittenConversation } from "./pi-written-conversation.js";
+import { parseSqliteUtcMs } from "./sqlite-time.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -989,8 +990,9 @@ export class RestoreOrchestrator {
    *  first effect, `compensated` when every shell it started was stopped (tmux confirmed it) and the seat's prior state
    *  was put back. Without either, its shell may still be running: that result names it, left in place with its session
    *  record and binding. It asks for nothing fresh: the seat comes back as any launch would bring it back.
-   *  `keepModel`, without `keepPane`: launch with that model (the one the seat's original process ran) in place of the
-   *  seat's saved one, for this launch only; it isn't saved, and the result's `keptModel` says what it replaced. */
+   *  `keepModel`: launch with that model (the one the seat's original process ran) in place of the seat's saved one, for
+   *  this launch only; it isn't saved, and the result's `keptModel` says what it replaced. With `keepPane` and a captured
+   *  Claude launch, it replaces the captured --model too (resolveContinuationModel). */
   async launchSingleNode(rigId: string, logicalId: string, opts?: {
     adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>;
     fsOps?: { exists(path: string): boolean };
@@ -1155,11 +1157,15 @@ export class RestoreOrchestrator {
       if (opts.keepPane) {
         // followCurrentSession: a keep_alive relaunch in the seat's own pane (#888) resumes its current conversation, as its
         // relaunch in a new terminal does. An explicit snapshot (a provider switch's) never follows.
-        launched.push(await this.restoreNodeWithCompensation({ node }, rigId, snapshot.id, snapshot.data,
+        // A kept model reaches this branch too: it's the one with captured Claude arguments, where it replaces their --model.
+        let keptModel: KeptModel | undefined;
+        const result = await this.restoreNodeWithCompensation({ node }, rigId, snapshot.id, snapshot.data,
           { adapters: opts.adapters, fsOps: opts.fsOps, keepPane: true, keepClaudeLaunch: opts.keepClaudeLaunch, resumePeriodicCarry, followCurrentSession,
             ...(opts.emptyShellPane ? { emptyShellPane: opts.emptyShellPane } : {}),
             ...(opts.keepEffort ? { keepEffort: opts.keepEffort } : {}), ...(opts.onLaunchEffort ? { onLaunchEffort: opts.onLaunchEffort } : {}),
-            ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings));
+            ...(opts.keepModel ? { keepModel: opts.keepModel, onKeptModel: (kept: KeptModel) => { keptModel = kept; } } : {}),
+            ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings);
+        launched.push(keptModel ? { ...result, keptModel } : result);
         // The seat's own result goes with the refusal: it says whether the relaunch left anything behind.
         if (refusedForShutdown) return { ...shuttingDown, launched };
         continue;
@@ -1982,7 +1988,9 @@ export class RestoreOrchestrator {
     }
     // Read before takeover ends the process. An unavailable witness keeps normal launch resolution unchanged.
     const continuation = keptPane && node.runtime === "claude-code" ? await this.claudeContinuationExecutable(keptPane, opts?.keepClaudeLaunch, this.sessionRegistry.getBindingForNode(seatNodeId)?.tmuxSession ?? undefined, seatNodeId) : undefined;
-    const claudeExecutable = continuation?.executable, claudeLaunch = continuation?.launch, claudeLauncher = continuation?.launcher;
+    // A model this launch was given (`keepModel`) goes with the captured launch, whose --model it replaces.
+    const claudeExecutable = continuation?.executable, claudeLauncher = continuation?.launcher;
+    const claudeLaunch = continuation?.launch && opts?.keepModel ? { ...continuation.launch, keepModel: opts.keepModel } : continuation?.launch;
     if (opts?.keepClaudeLaunch && keptPane && node.runtime === "claude-code") warnings?.push(...(claudeLaunch?.warnings ?? ["Running Claude launch capture unavailable; using ordinary launch settings."]));
 
     // Clear stale state so NodeLauncher doesn't see already_bound. A kept pane keeps its binding through the takeover: the
@@ -2255,7 +2263,7 @@ export class RestoreOrchestrator {
     // A fresh replacement refused for a shutdown undoes its own shells, and says how here.
     const shutdownRollback: { outcome?: ShutdownRollback } = {};
     const restored = await this.postLaunchRestore(entry, rigId, data, launchResult.sessionName, launchResult,
-      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
+      { ...opts, snapshotId, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation, ...(earlyRejections.length ? { earlyCatalogRejections: earlyRejections } : {}),
         ...(beforeNativeDispatch ? { beforeNativeDispatch, shutdownRollback } : {}) }, warnings, priorState, seatRehydration, resumeSession,
       activityHookGaps, restoredSkillCatalog);
     if (refusedBeforeNative) {
@@ -2649,7 +2657,9 @@ export class RestoreOrchestrator {
       shutdownRollback?: { outcome?: ShutdownRollback };
       /** #4475 r2: the early catalog scan's rejection notes, exactly as added to `warnings`. */
       earlyCatalogRejections?: string[];
-      codexGuidance?: CodexGuidanceObservation },
+      codexGuidance?: CodexGuidanceObservation;
+      /** The snapshot this restore reads: a model cleared after it was taken isn't brought back from it. */
+      snapshotId?: string },
     warnings?: string[],
     priorState?: { binding: import("./types.js").Binding | null; sessions: PriorSession[] },
     seatRehydration?: SeatSkillRehydration,
@@ -2688,7 +2698,7 @@ export class RestoreOrchestrator {
     let restoreModel: string | null | undefined;
     const modelForRestore = (): string | null => {
       if (restoreModel === undefined) {
-        const otherwise = this.liveModel(rigId, node, selected?.nodeId);
+        const otherwise = this.liveModel(rigId, node, selected?.nodeId, opts?.snapshotId, warnings);
         const kept = opts?.keepModel;
         restoreModel = kept ?? otherwise;
         if (kept) {
@@ -2697,7 +2707,10 @@ export class RestoreOrchestrator {
               ? `${otherwise}, the model it would otherwise use` : "the model it would otherwise resolve (none is recorded on the seat)"}; the seat's saved model is unchanged.`);
           }
           opts?.onKeptModel?.({ model: kept, insteadOf: otherwise });
-        } else if (node.model && restoreModel !== node.model) {
+        } else if (node.model && restoreModel === null) {
+          warnings?.push(`Restore: ${node.logicalId}: the seat's saved model was cleared after the snapshot, so this restore doesn't bring back ${node.model} from it.`);
+        } else if (node.model && restoreModel !== node.model && !opts?.claudeLaunch?.args) {
+          // Captured Claude arguments decide their own --model (resolveContinuationModel), and the launch's notes say which.
           warnings?.push(`Restore: ${node.logicalId}: this restore launched the seat's saved model ${restoreModel}, not ${node.model} from the snapshot.`);
         }
       }
@@ -3693,14 +3706,42 @@ export class RestoreOrchestrator {
 
   /** The live seat's current model: `rig seat set-model` saves it on the live node after the snapshot, and every
    *  managed resume reads it at call time, so an older snapshot can't bring back the model it replaced. Found by logical
-   *  id, as effort's restore does; a seat with no live row, or no model on it, keeps the snapshot's. */
-  private liveModel(rigId: string, node: { logicalId: string; model?: string | null }, selectedNodeId?: string): string | null {
+   *  id, as effort's restore does; a seat with no live row, or no model on it, keeps the snapshot's, unless the live
+   *  seat's model was cleared (`rig seat set-model --clear`) after the snapshot was taken. When that can't be read, the
+   *  snapshot's model is kept as before, and a warning says so. */
+  private liveModel(rigId: string, node: { logicalId: string; model?: string | null }, selectedNodeId?: string, snapshotId?: string,
+    warnings?: string[]): string | null {
     const row = this.db.prepare(selectedNodeId
-      ? "SELECT model FROM nodes WHERE id = ? AND rig_id = ? AND logical_id = ?"
-      : "SELECT model FROM nodes WHERE rig_id = ? AND logical_id = ?")
+      ? "SELECT id, model FROM nodes WHERE id = ? AND rig_id = ? AND logical_id = ?"
+      : "SELECT id, model FROM nodes WHERE rig_id = ? AND logical_id = ?")
       .get(...(selectedNodeId ? [selectedNodeId, rigId, node.logicalId] : [rigId, node.logicalId])) as
-      { model: string | null } | undefined;
-    return row?.model ?? node.model ?? null;
+      { id: string; model: string | null } | undefined;
+    if (row?.model != null) return row.model;
+    if (!row || !node.model) return node.model ?? null;
+    const cleared = this.modelClearedAfterSnapshot(row.id, snapshotId);
+    if (cleared === true) return null;
+    if (cleared !== false) {
+      warnings?.push(`Restore: ${node.logicalId}: couldn't tell whether the seat's saved model was cleared after the snapshot (${cleared.unknown}), so it uses ${node.model} from the snapshot.`);
+    }
+    return node.model;
+  }
+
+  /** Whether this node's saved model was cleared (a node.model_changed event to null, from `rig seat set-model --clear`)
+   *  at or after the snapshot was taken; why that can't be told, when it can't. The event and snapshot times are both
+   *  SQLite's whole seconds, so a clear in the snapshot's own second counts: a snapshot that still holds a model was
+   *  taken before it. */
+  private modelClearedAfterSnapshot(nodeId: string, snapshotId: string | undefined): boolean | { unknown: string } {
+    try {
+      const snapshot = snapshotId ? this.db.prepare("SELECT created_at FROM snapshots WHERE id = ?").get(snapshotId) as { created_at: string } | undefined : undefined;
+      if (!snapshot) return { unknown: "the snapshot's time isn't recorded" };
+      const taken = parseSqliteUtcMs(snapshot.created_at);
+      if (Number.isNaN(taken)) return { unknown: "the snapshot's time can't be read" };
+      const changes = this.db.prepare("SELECT payload, created_at FROM events WHERE node_id = ? AND type = 'node.model_changed' ORDER BY seq")
+        .all(nodeId) as Array<{ payload: string; created_at: string }>;
+      return changes.some(change => parseSqliteUtcMs(change.created_at) >= taken && (JSON.parse(change.payload) as { to?: unknown }).to === null);
+    } catch (error) {
+      return { unknown: `its model changes couldn't be read: ${error instanceof Error ? error.message : String(error)}` };
+    }
   }
 
   /** The live seat's current Codex profile: a setter change made after the snapshot is the newer choice, so an older

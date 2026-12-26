@@ -8,7 +8,8 @@ import { withHookBridge } from "../adapters/kernel-authority.js";
  * #3766 — the arguments a Claude seat restarted in place is launched with: the running Claude's own mapped options, in
  * their order, with only OpenRig's own settings entries set or cleared to what OpenRig selects now. Everything else in
  * the running launch (model, effort, permission mode, custom settings and hooks, MCP and plugin options) is kept as it
- * runs; a saved choice that differs is the caller's to show, never applied here.
+ * runs; a saved choice that differs is the caller's to show, never applied here. The caller adds the seat's saved model
+ * when the running launch has no --model (resolveContinuationModel).
  *
  * OpenRig's own entries are matched by their command words, never a substring: the hook bridge's waiter and turn hooks.
  * A settings file OpenRig can't read keeps the running settings as they are, and the bridge, when selected, is reported

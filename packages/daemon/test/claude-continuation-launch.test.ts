@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { continuationArguments, captureClaudeContinuation, resumedClaudeArguments, continuationPermission, continuationChoiceNotes } from "../src/domain/claude-continuation-launch.js";
+import { continuationArguments, captureClaudeContinuation, resumedClaudeArguments, continuationPermission, continuationChoiceNotes,
+  capturedClaudeModel, continuationModelNote, resolveContinuationModel } from "../src/domain/claude-continuation-launch.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { readNativeProcessLaunch } from "../src/domain/native-process-arguments.js";
 
@@ -68,8 +69,25 @@ describe.skipIf(!["linux", "darwin"].includes(process.platform))("native launch 
   }, 15_000);
 });
 
-it("carries a required option value beginning with a dash", () => {
-  expect(continuationArguments(["claude", "--settings", "-rules.json", "--model", "opus"], help).args).toEqual(["--settings", "-rules.json", "--model", "opus"]);
+it("carries a required option value beginning with a dash, joined to its option", () => {
+  expect(continuationArguments(["claude", "--settings", "-rules.json", "--model", "opus"], help).args).toEqual(["--settings=-rules.json", "--model", "opus"]);
+});
+
+it("never reads another option's value as the running --model: a prompt that says --model=opus stays the prompt", () => {
+  const withPrompt = `${help}\n  --append-system-prompt <prompt>  Prompt\n  -x, --extra <value>  Extra\n  --dirs <dirs...>  Dirs`;
+  const launch = continuationArguments(["claude", "--append-system-prompt", "--model=opus", "--effort", "high"], withPrompt);
+  expect(capturedClaudeModel(launch.args)).toBeNull();
+  const saved = resolveContinuationModel({ captured: launch.args, saved: "sonnet" });
+  expect(saved).toMatchObject({ model: "sonnet", source: "saved", running: null });
+  expect(resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], saved))
+    .toEqual(["--append-system-prompt=--model=opus", "--effort", "high", "--model", "sonnet", "--resume", "same"]);
+  // A model kept for this launch is added; the prompt is left as it ran.
+  expect(resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [],
+    resolveContinuationModel({ captured: launch.args, keep: "fable", saved: "sonnet" })))
+    .toEqual(["--append-system-prompt=--model=opus", "--effort", "high", "--model", "fable", "--resume", "same"]);
+  // A short option's dash-led value goes with its long name; a list's further values follow under the same name.
+  expect(continuationArguments(["claude", "-x", "--model", "--dirs", "-a", "b", "--model", "opus"], withPrompt).args)
+    .toEqual(["--extra=--model", "--dirs=-a", "--dirs", "b", "--model", "opus"]);
 });
 
 it("selected posture replaces a running bypass while the running model is retained", () => {
@@ -77,13 +95,86 @@ it("selected posture replaces a running bypass while the running model is retain
   expect(resumedClaudeArguments(launch, [], "same", "high", "--permission-mode acceptEdits")).toEqual(["--model", "opus", "--effort", "high", "--permission-mode", "acceptEdits", "--resume", "same"]);
 });
 
-it("names saved posture and model differences without changing the model", () => {
+it("names saved posture differences and the model the continuation carries, with the evidence that decided it", () => {
   const launch = { args: ["--dangerously-skip-permissions", "--model", "opus"], warnings: [] };
-  expect(continuationChoiceNotes(launch, "--permission-mode acceptEdits", "sonnet")).toEqual([
+  expect(continuationChoiceNotes(launch, "--permission-mode acceptEdits", resolveContinuationModel({ captured: launch.args, saved: "sonnet" }))).toEqual([
     "The saved permission posture --permission-mode acceptEdits replaces the running --dangerously-skip-permissions.",
-    "The running model opus is kept instead of the saved model sonnet.",
+    "The running --model opus is kept; the saved model sonnet isn't applied.",
   ]);
-  expect(continuationChoiceNotes({ args: [], warnings: [] }, "--permission-mode acceptEdits", "sonnet")).toContain("The running model (no --model flag) is kept instead of the saved model sonnet.");
+  const none = { args: [] as string[], warnings: [] };
+  expect(continuationChoiceNotes(none, "--permission-mode acceptEdits", resolveContinuationModel({ captured: none.args, saved: "sonnet" })))
+    .toContain("Carries the saved model sonnet (the running launch had no --model).");
+  const unpinned = continuationChoiceNotes(none, "", resolveContinuationModel({ captured: none.args, saved: null }));
+  expect(unpinned).toEqual(["No --model is carried: no model is saved, so Claude's own resume choice applies."]);
+  // Never "(no --model flag) is kept": an absent flag isn't a model anything kept.
+  expect(unpinned.join(" ")).not.toMatch(/is kept/);
+  // No captured arguments: nothing about them to report.
+  expect(continuationChoiceNotes({ warnings: [] }, "--permission-mode acceptEdits", resolveContinuationModel({ captured: [], saved: "sonnet" }))).toEqual([]);
+});
+
+describe("the one rule for the model a Claude continuation carries", () => {
+  it("decides in order: the model kept for this launch, the running --model, the saved model when the running launch had none, then none", () => {
+    expect(resolveContinuationModel({ captured: ["--model", "opus"], keep: "fable", saved: "sonnet" })).toEqual({ model: "fable", source: "keep", running: "opus", saved: "sonnet" });
+    expect(resolveContinuationModel({ captured: ["--model", "opus"], saved: "sonnet" })).toEqual({ model: "opus", source: "captured", running: "opus", saved: "sonnet" });
+    expect(resolveContinuationModel({ captured: ["--model=opus"], saved: "sonnet" })).toMatchObject({ model: "opus", source: "captured" });
+    expect(resolveContinuationModel({ captured: ["--effort", "high"], saved: "sonnet" })).toEqual({ model: "sonnet", source: "saved", running: null, saved: "sonnet" });
+    expect(resolveContinuationModel({ captured: ["--effort", "high"], saved: null })).toEqual({ model: null, source: "none", running: null, saved: null });
+    expect(resolveContinuationModel({ captured: [], keep: " ", saved: "  " })).toMatchObject({ model: null, source: "none" });
+  });
+
+  it("reads the last --model in either spelling, as Claude does", () => {
+    expect(capturedClaudeModel(["--model", "opus", "--model=sonnet"])).toBe("sonnet");
+    expect(capturedClaudeModel(["--model=sonnet", "--model", "opus"])).toBe("opus");
+    expect(capturedClaudeModel(["--settings", "{}"])).toBeNull();
+  });
+
+  it.each(["default", "inherit"])("treats the word %s as a model name, never as an unset", word => {
+    expect(resolveContinuationModel({ captured: [], saved: word })).toMatchObject({ model: word, source: "saved" });
+    expect(resumedClaudeArguments({ args: [], warnings: [] }, [], "same", undefined, undefined, undefined, undefined, undefined, [], [],
+      resolveContinuationModel({ captured: [], saved: word }))).toEqual(["--model", word, "--resume", "same"]);
+  });
+
+  it("keeps a captured explicit --model over a differing saved model, sending the arguments as they ran", () => {
+    const launch = { args: ["--settings", "/my rules/settings.json", "--model", "opus"], warnings: [] };
+    const choice = resolveContinuationModel({ captured: launch.args, saved: "sonnet" });
+    expect(resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], choice))
+      .toEqual(["--settings", "/my rules/settings.json", "--model", "opus", "--resume", "same"]);
+    expect(continuationModelNote(choice)).toBe("The running --model opus is kept; the saved model sonnet isn't applied.");
+    expect(continuationModelNote(resolveContinuationModel({ captured: launch.args, saved: "opus" }))).toBe("The running --model opus is kept.");
+  });
+
+  it("carries the saved model for a captured launch with no --model, and no --model when none is saved", () => {
+    const launch = { args: ["--settings", "/my rules/settings.json"], warnings: [] };
+    const pinned = resolveContinuationModel({ captured: launch.args, saved: "sonnet" });
+    expect(resumedClaudeArguments(launch, [], "same", "high", undefined, undefined, undefined, undefined, [], [], pinned))
+      .toEqual(["--settings", "/my rules/settings.json", "--model", "sonnet", "--effort", "high", "--resume", "same"]);
+    expect(continuationModelNote(pinned)).toBe("Carries the saved model sonnet (the running launch had no --model).");
+    const unpinned = resolveContinuationModel({ captured: launch.args, saved: null });
+    expect(resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], unpinned))
+      .toEqual(["--settings", "/my rules/settings.json", "--resume", "same"]);
+    expect(continuationModelNote(unpinned)).toBe("No --model is carried: no model is saved, so Claude's own resume choice applies.");
+    expect(launch.args).toEqual(["--settings", "/my rules/settings.json"]);
+  });
+
+  it("puts a model kept for this launch in place of the captured --model, in either spelling, or adds it", () => {
+    const keep = (args: string[]) => resumedClaudeArguments({ args, warnings: [] }, [], "same", undefined, undefined, undefined, undefined, undefined, [], [],
+      resolveContinuationModel({ captured: args, keep: "fable", saved: "sonnet" }));
+    expect(keep(["--model", "opus", "--effort", "low"])).toEqual(["--model", "fable", "--effort", "low", "--resume", "same"]);
+    expect(keep(["--model=opus", "--chrome", "--model", "haiku"])).toEqual(["--model", "fable", "--chrome", "--resume", "same"]);
+    expect(keep(["--chrome"])).toEqual(["--chrome", "--model", "fable", "--resume", "same"]);
+    expect(continuationModelNote(resolveContinuationModel({ captured: ["--model", "opus"], keep: "fable" })))
+      .toBe("Carries the model fable kept for this launch, in place of the running --model opus.");
+    expect(continuationModelNote(resolveContinuationModel({ captured: [], keep: "fable" })))
+      .toBe("Carries the model fable kept for this launch (the running launch had no --model).");
+    expect(continuationModelNote(resolveContinuationModel({ captured: ["--model", "fable"], keep: "fable" })))
+      .toBe("Carries the model fable kept for this launch, as the running launch had it.");
+  });
+
+  it("an unavailable capture sends the ordinary arguments, whatever the model choice", () => {
+    const fallback = ["--model", "sonnet", "--resume", "same"];
+    expect(resumedClaudeArguments({ warnings: ["unavailable"] }, fallback, "same", undefined, undefined, undefined, undefined, undefined, [], [],
+      resolveContinuationModel({ captured: [], keep: "fable", saved: "sonnet" }))).toEqual(fallback);
+  });
 });
 
 it("adds OpenRig's own Read grants to a captured launch with --allowedTools, just before --resume", () => {

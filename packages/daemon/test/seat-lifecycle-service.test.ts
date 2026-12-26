@@ -410,6 +410,58 @@ describe("SeatLifecycleService", () => {
     expect(after.nodeRow).toEqual({ ...(before.nodeRow as Record<string, unknown>), model: "claude-fable-5" });
   });
 
+  it("set-model --clear (model: null) clears nodes.model with one audited event, touching nothing else and restarting nothing", async () => {
+    const { rig, node, sessionName } = seatFixture("s5-rig", "dev.impl", { model: "fable" });
+    const before = lineageSnapshot(db, node.id);
+    const columns = () => db.prepare("SELECT * FROM nodes WHERE id = ?").get(node.id) as Record<string, unknown>;
+    const fullBefore = columns();
+
+    const result = await service.setModel({ seatRef: sessionName, model: null, reason: "follow the spec's model again", operator: "worker@my-team" });
+
+    expect(result).toMatchObject({ ok: true, from: "fable", to: null, changed: true,
+      effect: expect.stringContaining("The running process is unchanged; nothing was restarted.") });
+    expect(rigRepo.getRig(rig.id)!.nodes.find((n) => n.id === node.id)!.model).toBeNull();
+    expect(eventsOfType(db, "node.model_changed")).toEqual([expect.objectContaining({
+      rigId: rig.id, nodeId: node.id, logicalId: "dev.impl", from: "fable", to: null, reason: "follow the spec's model again", operator: "worker@my-team",
+    })]);
+    // Only nodes.model changed; the session, its occupant and its tmux are untouched.
+    expect(columns()).toEqual({ ...fullBefore, model: null });
+    const after = lineageSnapshot(db, node.id);
+    expect(after.sessionRows).toEqual(before.sessionRows);
+    expect(after.tenureCount).toBe(before.tenureCount);
+    expect(tmux.killed).toEqual([]);
+
+    // Already cleared: nothing changes, but the clear is recorded again, so a restore can tell it from a model never saved.
+    const again = await service.setModel({ seatRef: sessionName, model: null, reason: "again" });
+    expect(eventsOfType(db, "node.model_changed")).toEqual([expect.objectContaining({ from: "fable", to: null }),
+      expect.objectContaining({ from: null, to: null, reason: "again" })]);
+    expect(again).toMatchObject({ ok: true, from: null, to: null, changed: false, recorded: true });
+    expect(columns()).toEqual({ ...fullBefore, model: null });
+  });
+
+  it("set-model --clear on a seat with no saved model records the clear, changing nothing else", async () => {
+    const { node, sessionName } = seatFixture("s5-rig", "dev.impl");
+    db.prepare("UPDATE nodes SET model = NULL WHERE id = ?").run(node.id);
+    const columns = () => db.prepare("SELECT * FROM nodes WHERE id = ?").get(node.id) as Record<string, unknown>;
+    const fullBefore = columns();
+    expect(fullBefore["model"]).toBeNull();
+    const result = await service.setModel({ seatRef: sessionName, model: null, reason: "never bring the snapshot's back" });
+    expect(eventsOfType(db, "node.model_changed")).toEqual([expect.objectContaining({ nodeId: node.id, from: null, to: null })]);
+    expect(result).toMatchObject({ ok: true, from: null, to: null, changed: false, recorded: true,
+      effect: expect.stringContaining("nothing was restarted") });
+    expect(columns()).toEqual(fullBefore);
+    expect(tmux.killed).toEqual([]);
+  });
+
+  it.each(["default", "inherit"])("set-model saves %s as a model name, not as a clear", async (word) => {
+    const { rig, node, sessionName } = seatFixture("s5-rig", "dev.impl", { model: "fable" });
+    const result = await service.setModel({ seatRef: sessionName, model: word, reason: "a model named this" });
+    expect(result).toMatchObject({ ok: true, from: "fable", to: word, changed: true });
+    expect(result.ok && "effect" in result).toBe(false);
+    expect(rigRepo.getRig(rig.id)!.nodes.find((n) => n.id === node.id)!.model).toBe(word);
+    expect(eventsOfType(db, "node.model_changed")).toEqual([expect.objectContaining({ from: "fable", to: word })]);
+  });
+
   it("set-model refusals are loud and mutation-free", async () => {
     const { rig, node, sessionName } = seatFixture("s5-rig", "dev.impl", { model: "fable" });
 

@@ -728,11 +728,14 @@ const setPolicyHandler = async (c: Context) => {
 seatRoutes.post("/set-policy/:seatRef", setPolicyHandler);
 seatRoutes.post("/set-policy/node/:nodeId", setPolicyHandler);
 
+// Save (or, with clear: true, remove) one seat's model id, as set-effort does for its effort choice.
 const setModelHandler = async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  const clear = body["clear"] === true;
+  if (clear && body["model"] !== undefined) return c.json({ ok: false, code: "invalid_model", message: "Pass a model or clear, not both." }, 400);
   const result = await seatLifecycleService(c).setModel({
     ...settingTarget(c),
-    model: typeof body["model"] === "string" ? body["model"] : "",
+    model: clear ? null : typeof body["model"] === "string" ? body["model"] : "",
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: transportSenderSession(c) ?? (typeof body["operator"] === "string" ? body["operator"] : null),
   });
