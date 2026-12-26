@@ -200,7 +200,7 @@ window.harness = { run: async () => {
     document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
     const q = document.querySelector("[data-search-q]"); q.value = "wombat"; q.dispatchEvent(new Event("input"));
     document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
-    document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector("[data-search-note]"));
+    document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector("[data-search-note]") || document.querySelector(".v2a-hit"));
     return { mid: document.querySelector(".v2a-hit")?.getAttribute("data-mid") ?? null, note: document.querySelector("[data-search-note]")?.textContent ?? "" };
   };
   const wake = { id: "qa-wake", from: "other", event: true, text: "Woken by a queue handoff", at: "2026-12-19T10:02:00.000Z" };
@@ -211,6 +211,40 @@ window.harness = { run: async () => {
   r = await toolCase([{ ...m(1), at: "2026-12-19T10:01:00.000Z" }, { ...m(2), at: "2026-12-19T10:02:00.000Z" }], { offset: 150, from: "tool", snippet: "wombat" });
   check("a tool hit with no time outlines nothing and says only that tool output isn't shown", r.mid === null && r.note === "Tool output isn't shown in the thread.", JSON.stringify(r));
   api.read = readBefore;
+  // Folded and too-long hits: a too-long hit opened far back outlines its own notice row, with no tool words; a hit inside a closed fold
+  // opens the fold and outlines that row; a hit clicked while the first page's fill is reading opens once it lands.
+  mode = "paging"; start = 100; end = 120; api.read = readBefore;
+  const later0 = api.later;
+  api.later = async (p) => p.forward === 3500 ? { ok: true, messages: [{ from: "agent", text: "", skipped: "too_long", bytes: 2000000 }, m(36), m(37)], laterFrom: 3800 } : later0(p);
+  api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 3500, from: "agent", skipped: "too_long" }], done: true });
+  await open(); await until(() => numbers().length === 20);
+  document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q9 = document.querySelector("[data-search-q]"); q9.value = "huge"; q9.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector(".v2a-hit"));
+  check("a too-long hit far back outlines its own notice row, with no tool words", document.querySelector(".v2a-hit")?.hasAttribute("data-skipped-message") && !document.querySelector("[data-search-note]"), document.querySelector(".v2a-hit")?.outerHTML.slice(0, 80));
+  api.later = later0;
+  const identity = { id: "qa-id", from: "other", sender: "OpenRig", text: "OpenRig-generated identity context (not a project task): …", at: "2026-12-19T10:00:00.000Z" };
+  const startup = { id: "qa-start", from: "me", text: "# Your first move (Chief of staff)\n\n1. Your FIRST action is this command…", at: "2026-12-19T10:00:01.000Z" };
+  const setup = { id: "qa-setup", from: "agent", text: "rig watchdog list --json returned []", at: "2026-12-19T10:00:02.000Z" };
+  r = await toolCase([identity, startup, setup, { id: "qa-promise", from: "agent", text: "Your first projects appear in Work soon.", at: "2026-12-19T10:00:03.000Z" }], { offset: 120, id: "qa-setup", from: "agent", at: "2026-12-19T10:00:02.000Z", snippet: "watchdog" });
+  const hit10 = document.querySelector(".v2a-hit");
+  check("a hit inside a closed fold opens the fold and outlines its own row", hit10?.getAttribute("data-mid") === "qa-setup" && !!hit10?.closest("details[open]") && !document.querySelector("[data-search-note]"), hit10?.outerHTML.slice(0, 80));
+  api.read = readBefore;
+  // A hit clicked while the first page's fill is reading: held, then opened when the read lands.
+  let releaseFill; const older0 = api.older;
+  api.older = (p) => new Promise((res) => { releaseFill = () => res(older0(p)); });
+  api.firstPage = undefined;
+  api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 11000, id: "qa-110", from: "agent", snippet: "History message 110: …" }], done: true });
+  await open(); await until(() => numbers().length === 20 && releaseFill);
+  document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q11 = document.querySelector("[data-search-q]"); q11.value = "message 110"; q11.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector("[data-search-waiting]"));
+  check("a hit clicked during the first page's fill says it will open", !!document.querySelector("[data-search-waiting]"));
+  releaseFill(); await until(() => document.querySelector(".v2a-hit"));
+  check("and opens once the fill lands", document.querySelector(".v2a-hit")?.getAttribute("data-mid") === "qa-110" && !document.querySelector("[data-search-waiting]"), document.querySelector(".v2a-hit")?.getAttribute("data-mid"));
+  api.older = older0; api.firstPage = 0;
   // A tool-output hit far back: the page opens at it, and its first message (never a day line) is outlined, "just after it".
   mode = "paging"; start = 100; end = 120;
   api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 3500, from: "tool", at: "2026-12-19T09:00:00.000Z", snippet: "wombat.txt" }], done: true });

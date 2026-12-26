@@ -1205,17 +1205,25 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       const r = /** @type {HTMLElement | null} */ (cv.querySelector(`[data-mid="${CSS.escape(mid)}"], [data-mid^="${CSS.escape(mid)}:"]`));
       return r && !r.closest("details:not([open])") ? r : null;
     };
+    // The hit's own row, opening any closed fold around it (a message folded under OpenRig's notices is still the one found).
+    const ownRow = (/** @type {string} */ mid) => {
+      const r = /** @type {HTMLElement | null} */ (cv.querySelector(`[data-mid="${CSS.escape(mid)}"], [data-mid^="${CSS.escape(mid)}:"]`));
+      for (let d = r?.closest("details:not([open])"); d; d = d.parentElement?.closest("details:not([open])")) /** @type {HTMLDetailsElement} */ (d).open = true;
+      return r;
+    };
+    const tool = hit.from === "tool";
     let near = /** @type {HTMLElement | null} */ (null);
-    if (!hit.id && !opened && typeof hit.at === "string") {
+    if (tool && !hit.id && !opened && typeof hit.at === "string") {
       // The last message written at or before the hit, within what holds it, that has a row of its own: walk back past events and folds.
       const t = Date.parse(hit.at), list = page ? page.messages : newest ? shown : [];
       for (const m of list.filter((x) => typeof x?.id === "string" && Date.parse(x.at ?? "") <= t).reverse()) if ((near = rowOf(m.id))) break;
     }
     // The first message row of what holds the hit (never a day line): only where the hit is known to sit before it.
     const firstOf = (/** @type {HTMLElement | null | undefined} */ box) => /** @type {HTMLElement | null} */ (box?.querySelector(".msg[data-mid]") ?? null);
-    const after = !hit.id && !near && (opened ? firstOf(blocks.get(page.id)?.el) : newest && typeof hit.at === "string" && shown.length && Date.parse(shown[0]?.at ?? "") > Date.parse(hit.at) ? firstOf(frame?.newest) : null);
-    const el = hit.id ? rowOf(hit.id) ?? (page ? firstOf(blocks.get(page.id)?.el) : null) : near ?? after;
-    search.note = hit.id ? "" : near ? SEARCH_WORDS.toolNear : after ? SEARCH_WORDS.toolAfter : SEARCH_WORDS.toolOnly;
+    const after = tool && !hit.id && !near && (opened ? firstOf(blocks.get(page.id)?.el) : newest && typeof hit.at === "string" && shown.length && Date.parse(shown[0]?.at ?? "") > Date.parse(hit.at) ? firstOf(frame?.newest) : null);
+    // Not tool output: the hit's own row; with no id (a message too long to show), the opened page's first row, which is its notice.
+    const el = !tool ? (hit.id ? ownRow(hit.id) : null) ?? (page ? /** @type {HTMLElement | null} */ (blocks.get(page.id)?.el.querySelector(".msg") ?? null) : null) : near ?? after;
+    search.note = !tool ? "" : near ? SEARCH_WORDS.toolNear : after ? SEARCH_WORDS.toolAfter : SEARCH_WORDS.toolOnly;
     renderSearch();
     if (!el) return;
     el.classList.add("v2a-hit");
@@ -1235,8 +1243,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const remark = () => { if (marked && search.hitId === (marked.id ?? "") && cv.querySelector(".v2a-hit mark[data-hit]") === null) markHit(marked, false); };
   const jumpTo = async (/** @type {any} */ hit) => {
     if (!searching) return;
-    if (!older.loaded) { waitingHit = hit; search.err = ""; renderSearch(); return; }
-    if (older.busy) return;
+    // Before the first read, or while one is in flight (the first page's fill, a press): opened once it lands.
+    if (!older.loaded || older.busy) { waitingHit = hit; search.err = ""; renderSearch(); return; }
     if (search.gen && older.gen && search.gen !== older.gen) { searchEnded(); return; }   // found in a record that's since been replaced
     waitingHit = null;
     // Loaded with no place further back: the whole conversation is on the page, so the hit is already there.
@@ -1540,6 +1548,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (nsig !== newestSig) { drawBlock(f.newest, parts[ends.length]); newestSig = nsig; }
     render(olderBar(), f.earlier); render(hello, f.hello); render(laterBar(), f.later);
     remark();
+    // A hit that waited for a read in flight opens now that the paging is idle again.
+    if (waitingHit && older.loaded && !older.busy) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
     render(view.length || state.echoes.length || flow.some((e) => e.ask) ? html`${echo}${working}`
       : hello === nothing && !(paging && (older.from !== undefined || older.above.length)) ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing, f.tail);
     previous = next;
