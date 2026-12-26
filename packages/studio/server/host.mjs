@@ -1288,6 +1288,10 @@ export function deliveredBlocks(text, { person = null } = {}) {
   return out;
 }
 
+/** Live's viewer read: at most this long, so the open requests never wait on a slow people read. */
+const LIVE_VIEWER_MS = 2_000;
+/** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
+const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
 export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null, previews: previewsOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
@@ -2063,6 +2067,24 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return actorOf(req);
   };
   const personId = async (req) => (await personOf(req)).id;
+  // Live's viewer ("waiting on you" is the person looking): their person address and every person's name by address, so a
+  // request to someone else reads "waiting on Maya". With no one registered, this machine's one person is the viewer of every person
+  // request (Core's unattributed view); with people registered but none resolved for this browser, the viewer is unknown: neutral words.
+  // One short budget for all of it (LIVE_VIEWER_MS): the open requests never wait on a slow people read; the read goes on and fills the
+  // cache for next time. A list that can't be read is an unknown viewer at once (its null isn't cached, so resolving the person would read it
+  // twice more); a list read is cached, and the pick, the config person and the only person resolve from it.
+  const liveViewer = (req) => soonOr(liveViewerOf(req), LIVE_VIEWER_MS, { viewer: { known: false }, people: {} });
+  const liveViewerOf = async (req) => {
+    let list = null, id = null;
+    try { list = await humans(); if (!Array.isArray(list)) return { viewer: { known: false }, people: {} }; id = await personId(req); } catch { return { viewer: { known: false }, people: {} }; }
+    // People the config hides (routing-only) are never published; whether anyone is registered still counts them.
+    const hidden = new Set(cfg.hiddenPeople ?? []);
+    const people = Object.fromEntries(list.filter((h) => !hidden.has(h.id)).map((h) => [`${h.id}@external`, h.name || h.id]));
+    // No one registered (a configured person who isn't registered included): the machine's one person.
+    if (list.length === 0) return { viewer: { known: true, everyone: true }, people };
+    const me = id && !hidden.has(id) && list.some((h) => h.id === id) ? `${id}@external` : null;
+    return { viewer: me ? { known: true, address: me, name: people[me] ?? null } : { known: false }, people };
+  };
   const actorId = async (req) => (await actorOf(req)).id;
   // Who a conversation send (and the read that marks "You") is made as. Without a door: this computer's owner on its own page, box-chat's
   // trusted local caller (the configured customer seat). Behind a door: the admitted person as their own registered person, through
@@ -2917,7 +2939,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       return json(res, 403, { ok: false, why: "This machine isn't open here." });
     }
-    // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz is answered before it.
+    // An agent's request carried by this machine's OpenRig with the key it gave Studio at start: past the exposure and Funnel checks above,
+    // and before the human door, as without a door. The key shows it came through OpenRig, so it never meets a door's sign-in (or its
+    // redirect, which would carry the key away).
+    { const p0 = new URL(req.url ?? "/", "http://x").pathname;
+      if (p0.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade && sameSecret(req.headers["x-openrig-daemon-key"], cfg.daemonKey)) return agentWrite(req, res, new URL(req.url, "http://x")); }
+    // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz and the key-carried
+    // agent request above are answered before it.
     if (theDoor) {
       const principal = await admitHttp(theDoor, req, res, doorMs);
       if (!principal) return;
@@ -2963,7 +2991,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     if (p === "/api/live/usual" && req.method === "GET") { const r = await liveReads.usual(); return json(res, r.status, r.body); }
     if (p === "/api/live/page" && req.method === "GET") { const r = await liveReads.page(new URL(req.url, "http://studio").searchParams); return json(res, r.status, r.body); }
-    if (p === "/api/live/open" && req.method === "GET") { const r = await liveReads.open(); return json(res, r.status, r.body); }
+    if (p === "/api/live/open" && req.method === "GET") {
+      const r = await liveReads.open();
+      return json(res, r.status, r.status === 200 && r.body && typeof r.body === "object" ? { ...r.body, ...(await liveViewer(req)) } : r.body);
+    }
     if (p === "/api/live/stuck" && req.method === "GET") { const r = await liveReads.stuck(); return json(res, r.status, r.body); }
     if (p === "/api/live/seen" && req.method === "GET") return json(res, 200, liveReads.seen());
     if (p === "/api/live/seen" && req.method === "PUT") {

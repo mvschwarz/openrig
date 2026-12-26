@@ -1014,8 +1014,11 @@ export function createApp(deps: AppDeps): Hono {
           method: c.req.method,
           headers: { "content-type": "application/json", "x-openrig-daemon-key": deps.studioDaemonKey, "x-openrig-session": canonicalSenderSession(seat) },
           ...(body !== undefined ? { body } : {}),
+          // Never followed: the request carries OpenRig's key and the seat, and a redirect (a door's sign-in page) would carry them elsewhere.
+          redirect: "manual",
           signal: AbortSignal.timeout(15_000),
         });
+        if (res.status >= 300 && res.status < 400) return c.json({ ok: false, why: "This machine's Studio sent the agent's request elsewhere instead of taking it, so nothing was sent." }, 502);
         return new Response(await res.text(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } });
       } catch {
         return c.json({ ok: false, why: "This machine's Studio didn't answer." }, 502);
