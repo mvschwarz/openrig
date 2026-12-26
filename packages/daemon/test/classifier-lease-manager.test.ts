@@ -57,6 +57,11 @@ describe("ClassifierLeaseManager (PL-004 Phase B; L2 lease lifecycle)", () => {
     }
   });
 
+  it("lease_held names the reclaim command in the form the CLI takes", () => {
+    mgr.acquire("alice@rig");
+    expect(() => mgr.acquire("bob@rig")).toThrow("reclaim via 'rig project reclaim-classifier --session <session>' if needed");
+  });
+
   it("heartbeat extends expires_at and updates last_heartbeat", () => {
     const fakeNow = (() => {
       let t = new Date("2026-05-03T00:00:00.000Z").getTime();

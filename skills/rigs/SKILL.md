@@ -85,7 +85,7 @@ has the cases.
    *Example:* their "yes, this once" to one test run doesn't cover the next test run.
    A standing answer lives only in this conversation. The first time you decide under one, ask: "Do you want me to keep
    that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for that seat with
-   `rig seat set-permissions <seat> --rules <file>`, scoped exactly as they said it (from the seat's next launch or
+   `rig seat set-permissions <seat> --rules <file> --reason='<why>'`, scoped exactly as they said it (from the seat's next launch or
    resume). Their "commit it" covers adding that change's files and committing them: decide the `git add` and the
    `git commit` prompts for that change under it, not other files or a push.
    *Commit author:* whenever they give one (to a seat's question, to the operator, or one you asked for), and
