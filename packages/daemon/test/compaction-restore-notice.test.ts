@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as humanSelection from "../src/domain/workflow-human-destination.js";
 import * as queueOwner from "../src/domain/queue-owner.js";
+import * as escalationOwner from "../src/domain/escalation-owner.js";
 import { makeTopologyDestinationCheck } from "../src/domain/queue-destination-check.js";
 import { KERNEL_OPERATOR_SESSION } from "../src/domain/default-receiver.js";
 import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
@@ -164,6 +165,210 @@ it("a restore whose uptake is unknown tells the seat's owner once, with its map,
     expect(row.evidenceRef).toBe("/maps/attempt-up/RESTORE-MAP.md");
     expect(row.tags).toEqual(expect.arrayContaining(["restore-uptake", "attempt:attempt-up"]));
     expect(send).toHaveBeenCalledTimes(1);
+  } finally { db.close(); }
+});
+
+it("routes an uptake notice to a cross-rig escalates_to agent before the registered person", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const human = { entityId: "alice", class: "human", displayName: "Owner", address: "alice@external",
+      connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+    vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const rigA = rigs.createRig("a");
+    const rigB = rigs.createRig("b");
+    const seat = (rig: string, name: string, session: string) => {
+      const node = rigs.addNode(rig.id, name, { runtime: "claude-code" });
+      const row = sessions.registerSession(node.id, session);
+      sessions.updateBinding(node.id, { tmuxSession: session });
+      sessions.updateStatus(row.id, "running");
+      return node;
+    };
+    const writer = seat(rigA, "writer", "writer@a");
+    const advisor = seat(rigB, "advisor", "advisor@b");
+    rigs.addEdge(rigA.id, writer.id, "advisor@b", "escalates_to");
+    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const queue = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [human] }), transport: { send },
+    });
+    const unknown = { sessionName: "writer@a", attemptId: "esc-up", mapPath: "/maps/esc-up/RESTORE-MAP.md",
+      doneAt: "2026-12-18T00:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown);
+    const row = queue.getById("qitem-compaction-uptake-esc-up")!;
+    expect(row.destinationSession).toBe("advisor@b");
+    expect(row.evidenceRef).toBe("/maps/esc-up/RESTORE-MAP.md");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]![0]).toBe("advisor@b");
+    expect(row.body).toContain("escalates_to");
+    expect(row.body).not.toContain("goes to the registered person");
+  } finally { db.close(); }
+});
+
+it("keeps the person route when a routed escalation owner is recorded unable", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const human = { entityId: "alice", class: "human", displayName: "Owner", address: "alice@external",
+      connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+    vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const rigA = rigs.createRig("a");
+    const rigB = rigs.createRig("b");
+    const seat = (rig: string, name: string, session: string) => {
+      const node = rigs.addNode(rig.id, name, { runtime: "claude-code" });
+      const row = sessions.registerSession(node.id, session);
+      sessions.updateBinding(node.id, { tmuxSession: session });
+      sessions.updateStatus(row.id, "running");
+      return node;
+    };
+    const writer = seat(rigA, "writer", "writer@a");
+    seat(rigB, "advisor", "advisor@b");
+    rigs.addEdge(rigA.id, writer.id, "advisor@b", "escalates_to");
+    const queue = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [human] }),
+    });
+    const unknown = { sessionName: "writer@a", attemptId: "esc-unable", mapPath: "/maps/esc-unable/RESTORE-MAP.md",
+      doneAt: "2026-12-18T00:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown, (candidate) =>
+      candidate === "advisor@b" ? "advisor is at capacity" : null);
+    const row = queue.getById("qitem-compaction-uptake-esc-unable")!;
+    expect(row.destinationSession).toBe("alice@external");
+    expect(row.evidenceRef).toBeNull();
+    expect(row.body).toContain("advisor@b can't act on it now: advisor is at capacity");
+    expect(row.body).toContain("the escalated owner advisor@b could not take the notice");
+  } finally { db.close(); }
+});
+
+it("keeps the person route when the escalates_to target has no running session", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const human = { entityId: "alice", class: "human", displayName: "Owner", address: "alice@external",
+      connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+    vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const rigA = rigs.createRig("a");
+    const rigB = rigs.createRig("b");
+    const writer = rigs.addNode(rigA.id, "writer", { runtime: "claude-code" });
+    const advisor = rigs.addNode(rigB.id, "advisor", { runtime: "claude-code" });
+    const writerRow = sessions.registerSession(writer.id, "writer@a");
+    sessions.updateBinding(writer.id, { tmuxSession: "writer@a" });
+    sessions.updateStatus(writerRow.id, "running");
+    const advisorRow = sessions.registerSession(advisor.id, "advisor@b");
+    sessions.updateBinding(advisor.id, { tmuxSession: "advisor@b" });
+    sessions.updateStatus(advisorRow.id, "exited");
+    rigs.addEdge(rigA.id, writer.id, "advisor@b", "escalates_to");
+    const queue = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [human] }),
+    });
+    const unknown = { sessionName: "writer@a", attemptId: "esc-down", mapPath: "/maps/esc-down/RESTORE-MAP.md",
+      doneAt: "2026-12-18T00:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown);
+    const row = queue.getById("qitem-compaction-uptake-esc-down")!;
+    expect(row.destinationSession).toBe("alice@external");
+    expect(row.evidenceRef).toBeNull();
+    expect(row.body).toContain("escalates_to unavailable");
+  } finally { db.close(); }
+});
+
+it("tries a cross-rig escalates_to owner when the single delegates parent is rejected as unable", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const human = { entityId: "alice", class: "human", displayName: "Owner", address: "alice@external",
+      connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+    vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const rigA = rigs.createRig("a");
+    const rigB = rigs.createRig("b");
+    const seat = (rig: string, name: string, session: string) => {
+      const node = rigs.addNode(rig.id, name, { runtime: "claude-code" });
+      const row = sessions.registerSession(node.id, session);
+      sessions.updateBinding(node.id, { tmuxSession: session });
+      sessions.updateStatus(row.id, "running");
+      return node;
+    };
+    const owner = seat(rigA, "owner", "owner@a");
+    const writer = seat(rigA, "writer", "writer@a");
+    const advisor = seat(rigB, "advisor", "advisor@b");
+    rigs.addEdge(rigA.id, owner.id, writer.id, "delegates_to");
+    rigs.addEdge(rigA.id, writer.id, "advisor@b", "escalates_to");
+    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const queue = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [human] }), transport: { send },
+    });
+    const unknown = { sessionName: "writer@a", attemptId: "esc-after-parent", mapPath: "/maps/esc-after-parent/RESTORE-MAP.md",
+      doneAt: "2026-12-18T00:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown, (candidate) =>
+      candidate === "owner@a" ? "owner is at capacity" : null);
+    const row = queue.getById("qitem-compaction-uptake-esc-after-parent")!;
+    expect(row.destinationSession).toBe("advisor@b");
+    expect(send.mock.calls[0]![0]).toBe("advisor@b");
+    expect(row.body).toContain("escalates_to routed");
+  } finally { db.close(); }
+});
+
+it("leaves the person note unchanged for ambiguous delegates parents with no escalates edge", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const human = { entityId: "alice", class: "human", displayName: "Owner", address: "alice@external",
+      connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+    vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("a");
+    const seat = (name: string, session: string) => {
+      const node = rigs.addNode(rig.id, name, { runtime: "claude-code" });
+      const row = sessions.registerSession(node.id, session);
+      sessions.updateBinding(node.id, { tmuxSession: session });
+      sessions.updateStatus(row.id, "running");
+      return node;
+    };
+    const owner1 = seat("owner1", "owner1@a");
+    const owner2 = seat("owner2", "owner2@a");
+    const writer = seat("writer", "writer@a");
+    rigs.addEdge(rig.id, owner1.id, writer.id, "delegates_to");
+    rigs.addEdge(rig.id, owner2.id, writer.id, "delegates_to");
+    const queue = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [human] }),
+    });
+    const unknown = { sessionName: "writer@a", attemptId: "amb-parent", mapPath: "/maps/amb-parent/RESTORE-MAP.md",
+      doneAt: "2026-12-18T00:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown, (candidate) =>
+      candidate === "owner1@a" || candidate === "owner2@a" ? "owner at capacity" : null);
+    const row = queue.getById("qitem-compaction-uptake-amb-parent")!;
+    expect(row.destinationSession).toBe("alice@external");
+    expect(row.body).not.toContain("delegates_to ambiguous");
+    expect(row.body).not.toContain("escalates_to");
+  } finally { db.close(); }
+});
+
+it("records that escalation lookup failed but still routes the notice to the person", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const human = { entityId: "alice", class: "human", displayName: "Owner", address: "alice@external",
+      connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+    vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+    vi.spyOn(escalationOwner, "resolveEscalationOwner").mockImplementation(() => {
+      throw new Error("topology boom");
+    });
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("a");
+    const writer = rigs.addNode(rig.id, "writer", { runtime: "claude-code" });
+    const row = sessions.registerSession(writer.id, "writer@a");
+    sessions.updateBinding(writer.id, { tmuxSession: "writer@a" });
+    sessions.updateStatus(row.id, "running");
+    const queue = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [human] }),
+    });
+    const unknown = { sessionName: "writer@a", attemptId: "esc-throw", mapPath: "/maps/esc-throw/RESTORE-MAP.md",
+      doneAt: "2026-12-18T00:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown);
+    const notice = queue.getById("qitem-compaction-uptake-esc-throw")!;
+    expect(notice.destinationSession).toBe("alice@external");
+    expect(notice.body).toContain("escalation owner lookup failed");
   } finally { db.close(); }
 });
 
