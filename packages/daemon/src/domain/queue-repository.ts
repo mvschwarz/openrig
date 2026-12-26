@@ -6115,7 +6115,19 @@ export class QueueRepository {
     const { result, staged, followUpEvents } = this.db.transaction(() => {
       const result = this.updateInTransactionalContext(input);
       const late = input.state === "done" || input.reopen ? this.lateAnswerRecord("question_id", input.qitemId) : undefined;
-      if (late) return { result, ...this.reconcileLateAnswer(this.getByIdOrThrow(input.qitemId), late, true) };
+      if (late) {
+        const item = this.getByIdOrThrow(input.qitemId);
+        try {
+          return { result, ...this.reconcileLateAnswer(item, late, true) };
+        } catch (error) {
+          // Retention of the manual follow-up must not undo a verified lead answer when gateway staging fails.
+          // Keep delivery manual-required and the tombstone intact. A stop still reports its missing follow-up.
+          if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_erased"
+            || erasedIdKind(this.db, `${late.delivery_id}-follow-up`) === undefined
+            || this.authorizedLateAnswer(item, late) === null) throw error;
+          return { result, staged: undefined, followUpEvents: [] };
+        }
+      }
       const delivery = this.lateAnswerForDelivery(input.qitemId);
       const followUpEvents = delivery?.queued
         ? this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(delivery.question_id), delivery, true) : [];
