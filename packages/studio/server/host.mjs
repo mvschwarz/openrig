@@ -1148,6 +1148,23 @@ export function deliveredBlocks(text, { person = null } = {}) {
 
 /** markNotices' bounds: rows read per conversation read, each read's time, and ids remembered. */
 const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000, NOTICE_UNMARKED_MS = 60_000;
+/** How long the send route refuses a starting agent, from the first refused send: the pages wait the same three minutes (UP_WAIT_MS). */
+export const STARTING_HOLD_MS = 180_000;
+/** How long the lead with no recorded first turn reads as Starting (from when the host first saw it so): a startup takes seconds. */
+export const FIRST_TURN_MAX_MS = 10 * 60_000;
+/** A lead signed in whose team Core still doesn't list after this long is said as slow, not "a moment" forever. */
+export const LEAD_SLOW_MS = 3 * 60_000;
+/** How long a sign-in this host saw land (after-sign-in) counts as "signed in" for the team-starting words, while the shared sign-in answer
+ *  lags it (Core can restart right after the credentials land). leadSlow still takes over after LEAD_SLOW_MS. */
+export const SIGNIN_LANDED_MS = 10 * 60_000;
+/** How long a page's agents read waits for this host's first roster (none kept yet) before it answers that it's still reading, and the page
+ *  asks again: the first read can sit behind a Core restart, and the page must never stand blank meanwhile. */
+export const FIRST_ROSTER_WAIT_MS = 4_000;
+export const STILL_READING = "Studio is still reading your agents.";
+/** A Studio with a lead whose roster answered nobody and no reason (a Core just restarted): its team wasn't read. */
+export const TEAM_UNREAD = "The Studio's team couldn't be read.";
+/** How long a still-reading answer waits for Core's word on the lead before using what was last known. */
+export const LEAD_RT_BRIEF_MS = 1_000;
 /** Live's viewer read: at most this long, so the open requests never wait on a slow people read. */
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
@@ -2008,6 +2025,33 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!chat) return [503, { reason: "Conversations aren't set up on this machine." }];
     return chat.handle({ method, headers, viewer, socket: {} }, verb, body, rosterLookup ? { rosterLookup } : {});
   };
+  // An agent's state for the page. Starting: Core runs the session but the agent's startup is still pending (the chat provider passes Core's
+  // startupStatus), or Studio itself is restarting it (a sign-in's relaunch); the page says so and holds a message until it's up.
+  // Any up state counts while startup is pending: Core reports a session that has its startup input typed but not yet taken as "idle", and
+  // a message typed then would go into that input, as one turn with it.
+  // And the lead, when it's a kernel seat (…@kernel: Core always gives it startup input at launch) on Claude Code whose conversation isn't
+  // recorded yet, hasn't taken that input: its first turn is what records it. Only the lead, the agent people talk to first, and only
+  // Claude Code: a Codex seat can record its conversation late, long after its first turn, so a first send to a Codex queue worker would
+  // wait the whole hold. Every other seat goes by startupStatus alone.
+  // Bounded: within FIRST_TURN_MAX_MS of when this host first saw the seat owe it. A seat whose conversation Core never records (a failed
+  // startup turn) then reads as its own state again, never Starting forever. Seen up with a conversation, it's cleared.
+  // Core's "attached" is a running session someone has attached to (node-inventory sessionStatus): running.
+  /** Seat -> when a send first found it starting (the send route's bounded refusal). */
+  const startingSince = new Map();
+  const owedSince = new Map();
+  const firstTurnOwed = (/** @type {any} */ a) => {
+    const owes = typeof a.seat === "string" && a.seat === cfg.lead && /@kernel$/.test(a.seat) && a.runtime === "claude-code" && !a.conversation;
+    if (!owes) { owedSince.delete(a.seat); return false; }
+    const since = owedSince.get(a.seat) ?? now(); owedSince.set(a.seat, since);
+    return now() - since < FIRST_TURN_MAX_MS;
+  };
+  // Core's own startup state for each seat's node, from the last read that joined Core's nodes (kept 30 s): the same Starting the page shows,
+  // for a chat provider whose roster entry doesn't pass startupStatus. One rule for the page and the send route.
+  const nodeStartup = new Map();
+  const startupOfSeat = (/** @type {any} */ a) => a.startupStatus ?? ((k) => (k && now() - k.at < 30_000 ? k.status : undefined))(nodeStartup.get(a.seat));
+  const agentState = (/** @type {any} */ a) => ["running", "attached", "idle", "working", "waiting"].includes(a.state) && (startupOfSeat(a) === "pending" || firstTurnOwed(a)) ? "starting"
+    : restartBusy(a.seat) && ["detached", "stopped", "exited"].includes(a.state) ? "starting"
+    : a.state === "attached" ? "running" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown";
   const roster = async (viewer, rosterLookup) => {
     const [code, r] = await call(viewer, "roster", { rosterLookup });
     // failed: anything but box-chat's own answer with a why (its "isn't configured" on a Studio with no lead), so a roster read that failed
@@ -2019,13 +2063,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const unread = (r.groups ?? []).filter((g) => g?.why && typeof g.rig === "string" && g.rig).map((g) => ({ rig: g.rig, why: String(g.why).slice(0, 300) }));
     // One canonical form for the read time (toISOString), whatever form box-chat sent it in.
     const stale = cfg.agentRigs === "all" ? new Map(r.groups.filter(g => g.stale && iso(g.readAt)).map(g => [g.rig, new Date(g.readAt).toISOString()])) : new Map();
+    // A seat any roster read finds up starts its next startup's bound afresh: a hold the person left (no retry landed) never carries over.
+    for (const a of list) if (agentState(a) !== "starting") startingSince.delete(a.seat);
     return { list, unread, agents: list.map((a) => ({
       // The pod as Core records it, passed on by the chat provider (null: in no pod). An older provider doesn't pass it: then the logical
       // id's first part, as before.
       id: a.seat, key: a.key, name: a.seat.split("@")[0], rig: a.seat.split("@")[1], app: a.runtime,
       pod: Object.prototype.hasOwnProperty.call(a, "pod") ? (typeof a.pod === "string" ? a.pod : "") : a.logicalId?.split(".")[0] ?? "",
       ...(stale.has(a.seat.split("@")[1]) ? { readAt: stale.get(a.seat.split("@")[1]) } : {}),
-      state: ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
+      state: agentState(a),
       // Agents wall: Core's terminal needs only the seat's session, not a Chat record, so a running agent without one
       // (Pi) still has its own Terminal. #5102: a Conversation is offered only for a runtime whose conversation box-chat can
       // read (CHAT_RUNTIMES): a Pi seat carries a resume token, but a token alone doesn't make its conversation readable here,
@@ -2034,7 +2080,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // Why there's no Conversation, so the tab says so instead of vanishing: not running; a runtime whose conversation
       // Studio can't read (no record — e.g. Pi, even one holding a resume token); or a chat runtime whose conversation isn't
       // recorded yet (Core records the resume token after launch, a Codex one sometimes only at its next snapshot).
-      ...(a.available && a.conversation && CHAT_RUNTIMES.has(a.runtime) ? {} : { conversationWhy: !a.available ? "not-running" : CHAT_RUNTIMES.has(a.runtime) ? "pending" : "no-record" }),
+      ...(a.available && a.conversation && CHAT_RUNTIMES.has(a.runtime) ? {} : { conversationWhy: !a.available ? (agentState(a) === "starting" ? "starting" : "not-running") : CHAT_RUNTIMES.has(a.runtime) ? "pending" : "no-record" }),
     })) };
   };
 
@@ -2131,7 +2177,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
-          return { ...a, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          // Core's own startup state for the node: an up seat whose startup is still pending reads as starting, also with a chat provider
+          // that doesn't pass startupStatus on its roster entry.
+          if (typeof about.startupStatus === "string") nodeStartup.set(a.id, { status: about.startupStatus, at: now() }); else nodeStartup.delete(a.id);
+          const starting = about.startupStatus === "pending" && ["running", "idle", "working", "waiting"].includes(a.state);
+          return { ...a, ...(starting ? { state: "starting" } : {}), ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
@@ -2178,6 +2228,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // while Core lists no node for it, or its node has no session yet or is still "pending" (Core creates a node before it launches it);
   // null when Core's nodes couldn't be read, or its state says neither (attention_required, failed, or a Core that doesn't say).
   let leadRt = { lead: "", at: 0, ttl: 0, v: /** @type {"claude" | "codex" | null} */ (null), up: /** @type {boolean | null} */ (null), exists: /** @type {boolean | null} */ (null) };
+  /** When this host first saw the lead's team starting but not listed (0: not now). */
+  let leadStartingSince = 0;
+  /** When a sign-in landed, per runtime: the after-sign-in POST (the person's Sign-ins page, right after a sign-in finished) found it signed
+   *  in. The shared sign-in answer can lag it; this is the positive event. */
+  const signinLanded = new Map();
   // Whether Core's kernel (the machine's team) couldn't start because no coding agent is signed in: Core's own state
   // (GET /api/kernel/status kernel_state "auth_blocked", kernel-boot-tracker.ts), never inferred from an empty roster. Core checks this
   // only when its daemon starts, so a sign-in alone doesn't start the team: the page says to start OpenRig again (Core's own fix text).
@@ -2247,17 +2302,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const rt = node?.runtime ?? cfg.leadRuntime;
     const v = rt === "codex" ? "codex" : rt === "claude-code" ? "claude" : null;
     // Whether Core lists the lead's node at all (exists), apart from whether its agent is ready (up): a node that exists but is still
-    // starting means the team has started. A lead with no node yet, or one still starting, is read again in 10 s (as a failed read is),
-    // so Home's "starting" gives way soon after it's ready.
+    // starting means the team has started. A lead still starting is read again in 10 s (as a failed read is), so Home's "starting" gives way
+    // soon after it's ready. One Core doesn't list yet is read again in 5 s: right after a first sign-in its team starts within seconds, and
+    // Agents waits on this to stop saying "Your team starts once its lead is signed in".
     const exists = !Array.isArray(nodes) ? null : !!node;
     const up = !Array.isArray(nodes) ? null : !node ? false : startupUp(node);
-    leadRt = { lead, at: now(), ttl: node && up !== false ? 60_000 : 10_000, v, up, exists };
+    leadRt = { lead, at: now(), ttl: node && up !== false ? 60_000 : exists === false ? 5_000 : 10_000, v, up, exists };
     return v;
   };
   // maxAge: the oldest kept roster this caller takes while the refresh runs behind. Older than that (and within AGENTS_KEEP_MS), it waits
   // for the one shared refresh, and a failed refresh answers the kept roster saying why. Team recovery passes its own window, so a
   // condition read never builds on a roster older than itself.
-  const servedAgents = async (viewer, signin = undefined, { maxAge = AGENTS_KEEP_MS } = {}) => {
+  // firstWait: only the page's agents read passes it (FIRST_ROSTER_WAIT_MS). Every other caller acts on the roster (the after-sign-in
+  // relaunch, Restart, Remove, notes) and waits for the whole first read: a stand-in "still reading" roster would read as no agents (the
+  // relaunch would skip the lead as unreadable).
+  const servedAgents = async (viewer, signin = undefined, { maxAge = AGENTS_KEEP_MS, firstWait = Infinity } = {}) => {
     const age = now() - agentsServed.at;
     // readFailed: the kept roster answers because the last refresh failed, so it's an unread roster on any Studio, lead or not.
     const kept = () => ({ ...agentsServed.good, ...(agentsServed.why ? { why: agentsServed.why } : {}), ...(agentsServed.failed ? { readFailed: true } : {}) });
@@ -2269,7 +2328,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (maxAge < AGENTS_KEEP_MS) nodesFloor = Math.max(nodesFloor, now() - maxAge);
       return { body: await refreshAgents(viewer, signin).catch(() => kept()) };
     }
-    return { body: await refreshAgents(viewer, signin) };
+    // No roster kept yet: the page waits a moment for the first one, then says it's still being read (never a blank page behind a slow
+    // Core); the read goes on behind, and the page's next ask gets it.
+    const first = refreshAgents(viewer, signin);
+    if (!Number.isFinite(firstWait)) return { body: await first };
+    let t;
+    const slow = new Promise((ok) => { t = setTimeout(() => ok({ agents: [], why: STILL_READING, stillReading: true }), firstWait); });
+    first.catch(() => {});
+    return { body: await Promise.race([first, slow]).finally(() => clearTimeout(t)) };
   };
   // After this Studio changes an agent (Restart, Remove), the next page must read the roster as it is now,
   // not the served copy from before the change, or a removed agent would stay in the lists. A read
@@ -3148,7 +3214,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p === "/api/studio/agents" && req.method === "GET") {
         // Serve the last good roster at once and refresh it behind (as Needs does), so a first visit never waits on a slow roster read;
         // only a host with no good roster yet waits.
-        const t0 = performance.now(), { body, servedAt } = await servedAgents(viewer);
+        const t0 = performance.now(), { body: served, servedAt } = await servedAgents(viewer, undefined, { firstWait: FIRST_ROSTER_WAIT_MS });
         if (servedAt) res.setHeader("x-studio-served", servedAt);
         res.setHeader("server-timing", `agents;dur=${(performance.now() - t0).toFixed(1)};desc="${servedAt ? "served" : "read"}"`);
         // noLead: this Studio has no lead configured, so the roster's why is that (the chat provider's own words for it), not a failed
@@ -3156,12 +3222,37 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // ownRigs: whether this machine's own Core runs rigs the roster can't list (no conversations set up here), so a machine with
         // seats of its own says so instead of looking empty. Read only then, and kept a minute.
         // A lead whose roster lists no agent (it couldn't be read): its runtime from Core, so the sign-in asked for is the lead's own.
-        const listed = Array.isArray(body?.agents) && body.agents.length > 0;
-        const leadApp = cfg.lead && !listed ? await leadRuntime().catch(() => null) : null;
+        const listed = Array.isArray(served?.agents) && served.agents.length > 0;
+        // A still-reading answer waits for Core's word on the lead only briefly (a slow Core must not hold the 4 s answer much longer), then
+        // uses what was last known; the read goes on and the next ask has it.
+        const leadApp = !cfg.lead || listed ? null : served?.stillReading
+          ? await within(leadRuntime(), LEAD_RT_BRIEF_MS).catch(() => (leadRt.lead === String(cfg.lead) ? leadRt.v : null))
+          : await leadRuntime().catch(() => null);
         // leadNotUp: Core read fine and lists no node for the lead: its team hasn't started (before the first sign-in, where
         // Core starts the kernel only then). Said as that, with Sign-ins, never as a roster that couldn't be read. A node that exists
         // but is still starting isn't that: its team has started, so the roster's own reason stands (leadUp says it isn't ready yet).
         const leadNotUp = !!cfg.lead && !listed && leadRt.lead === String(cfg.lead) && leadRt.exists === false;
+        // A Studio with a lead whose roster lists nobody and gives no reason (a Core that has just restarted answers an empty roster for a
+        // few seconds) hasn't read its team: said as a roster that couldn't be read, so every page keeps following it (and a lead Core
+        // already lists reads as starting, below), never as a team with nobody in it. The kept roster itself is never changed.
+        const body = cfg.lead && !listed && !leadNotUp && served && !served.why && !served.stillReading ? { ...served, why: TEAM_UNREAD } : served;
+        // And whether the lead's own coding agent is signed in already (the sign-in answer Sign-ins shows): then its team is starting, and
+        // the page says so, not "starts once its lead is signed in" with Sign-ins. Unknown is never signed in. A sign-in this host saw land
+        // for the lead's runtime (after-sign-in) counts while that answer catches up.
+        const leadRtName = leadApp === "claude" ? "claude-code" : leadApp;
+        const landed = !!cfg.lead && !listed && !!leadApp && now() - (signinLanded.get(leadRtName) ?? -Infinity) < SIGNIN_LANDED_MS;
+        const leadSignedIn = leadNotUp && !!leadApp && (landed || (await signedInRuntimes(viewer).catch(() => null))?.yes?.has(leadRtName) === true);
+        // leadStarting: the team is coming up but the roster can't list it yet. Either the lead is signed in and Core lists no node for it
+        // yet (above), or Core already lists the lead's own node while the roster still can't read the team (its agents' first run). Said as
+        // starting, never as a failed read, and bounded (leadSlow). A roster still being read (no roster kept yet) on a team whose lead is up
+        // isn't "starting": a Studio restart reads a running team, so it's said as still reading.
+        const leadStarting = !!cfg.lead && !listed && (landed || (leadRt.lead === String(cfg.lead) && (leadSignedIn || (leadRt.exists === true && !!body?.why && !body.stillReading))));
+        // Bounded: starting and still not listed after LEAD_SLOW_MS (a launch that failed) says so.
+        if (!leadStarting) leadStartingSince = 0; else if (!leadStartingSince) leadStartingSince = now();
+        const leadSlow = leadStarting && now() - leadStartingSince >= LEAD_SLOW_MS;
+        // leadListed: Core lists the lead's own node while the roster still can't read the team, so its sign-in isn't what's slow: the slow
+        // line says Studio keeps trying instead of sending the person to Sign-ins.
+        const leadListed = leadStarting && leadRt.lead === String(cfg.lead) && leadRt.exists === true;
         // leadUp, for Home: whether the lead is ready, from Core's own readiness facts, never from a node or a roster entry merely existing
         // (Core creates a node before it launches it). The kernel (a lead @kernel, the Advisor and Operator): Core's kernel_state, true
         // only on "ready", false while it's still starting (kernelStarting). Any other lead: its node's startupStatus (leadRuntime's up). Left out
@@ -3191,8 +3282,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const failedKernel = KERNEL_FAILED.has(String((!cfg.lead ? ksNoLead : kernelLead ? ks : null) ?? ""));
         // The lead this answer is for, so an open page that drew before the lead was configured can aim its Ask (its address, as info says it).
         const leadOf = cfg.lead ? { lead: String(cfg.lead) } : {};
-        return json(res, 200, !cfg.lead && body?.why && !body.readFailed ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
-          : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
+        return json(res, 200, !cfg.lead && body?.why && !body.readFailed && !body.stillReading ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
+          : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadSignedIn ? { leadSignedIn: true } : {}), ...(leadStarting ? { leadStarting: true } : {}), ...(leadSlow ? { leadSlow: true } : {}), ...(leadListed ? { leadListed: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
       }
       // Follow the work: the agents on a mission, slice or task, from Core's own terminal view resolution
       // (GET /api/terminal/preview?view=<kind>:<id>, read-only; members = current obligation owners). Recorded membership only; an
@@ -3290,6 +3381,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // signinCurrent's null (no Sign in app) falls back to the login files (signedInRuntimes). Never "signed in" from nothing.
         const current = await signinCurrent(cfg, { fetchImpl });
         if (!(await signedInRuntimes(viewer, current)).yes.has(runtime)) return json(res, 200, { ok: true, relaunched: [], why: "not signed in yet" });
+        signinLanded.set(runtime, now());   // the team-starting words read it while the shared sign-in answer catches up
         const actor = (await actorOf(req).catch(() => null))?.id ?? null;
         // The wake is a send, so it's attributed as Send's is: this computer's owner on its own page.
         viewer.email = null;
@@ -3577,6 +3669,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const oneLine = (t, n) => String(t ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, n);
           const line = ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + String(ab.title).slice(0, 160) : ""}\n\n`
             : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "";
+          // A starting agent (running, its startup input still going in) is refused before anything is typed, in the words every page's send
+          // already waits on (waitsForUp: "isn't running"): typed now, the message would go into that input and be recorded inside it as one
+          // turn, never as the person's. A cached row that says starting is read again first: startup ends in seconds.
+          // Bounded: from the first send it refused for this seat, STARTING_HOLD_MS (the pages' own three minutes). A startup that never
+          // reports done must not refuse every message for good: past that, the send is typed, as it was before this rule.
+          if (agentState(a) === "starting") {
+            const fresh = await roster(viewer, { key: a.key, seat: id }), up = rosterReadWhy(fresh, id) ? null : fresh.list?.find((x) => x.seat === id);
+            if (!up || agentState(up) === "starting") {
+              const since = startingSince.get(id) ?? now();
+              startingSince.set(id, since);
+              if (now() - since < STARTING_HOLD_MS) return json(res, 409, { ok: false, starting: true, why: "This agent isn't running yet: it's starting. Your message is kept." });
+              console.error(`studio-ui: ${id} has read as starting for over ${Math.round(STARTING_HOLD_MS / 60_000)} minutes; a message to it is sent anyway`);
+            } else { a = up; startingSince.delete(id); }
+          } else startingSince.delete(id);
           if ((line + text).length > 4000) return json(res, 400, { ok: false, why: `This message is too long. The limit is 4,000 characters${ab ? ", including an attached item" : slice ? ", including the proposal's folder" : ""}. Shorten it and try again.` });
           const [code, s] = await call(viewer, a.key, { method: "POST", body: { text: line + text, request_id: randomUUID().replace(/-/g, ""), conversation: a.conversation ?? null }, ...named(a) });   // null, never dropped by JSON: a first send names no conversation
           if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery });

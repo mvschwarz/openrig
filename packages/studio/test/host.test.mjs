@@ -5,7 +5,8 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHost, viewerOf, filesBridge, registeredApps, projectAppOrigin, pageSec, accountLink, loadConfig, inlineDisposition } from "../server/host.mjs";
+import { createHost, viewerOf, filesBridge, registeredApps, projectAppOrigin, pageSec, accountLink, loadConfig, inlineDisposition, STARTING_HOLD_MS, FIRST_TURN_MAX_MS } from "../server/host.mjs";
+import { UP_WAIT_MS } from "../web/places/agents/index.mjs";
 // uiCommit is "unknown" in the source (checkout or archive) and the real commit in a packaged copy: either reads as known here.
 // uiBuild (the page's code by its content, server/host.mjs webBuildOf) is 16 hex; it's checked here and then left out of the exact shapes.
 const withCommit = (j) => { assert.match(String(j?.uiBuild), /^[0-9a-f]{16}$/); const { uiBuild: _b, ...rest } = j; return { ...rest, ...(typeof j?.uiCommit === "string" && /^[0-9a-f]{40}$/.test(j.uiCommit) ? { uiCommit: "unknown" } : {}) }; };
@@ -574,6 +575,179 @@ test("this Studio has no sign-in of its own, so it offers no OpenRig sign-out", 
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   const info = await (await get("/api/studio/info")).json();
   assert.equal(info.signOut, undefined);
+});
+
+// Right after a sign-in the lead's session can run 40-60 s before its agent is up: Core's startupStatus "pending" (passed on by the chat
+// provider) reads as Starting; ready, or no startupStatus (an older chat provider), reads as before.
+test("an agent whose startup is still pending reads as starting; ready or unreported, as before", async (t) => {
+  const roster = [{ ...AGENTS[0], startupStatus: "pending" }, { ...AGENTS[0], key: "agent-ccc", seat: "ops@team", startupStatus: "ready" }, { ...AGENTS[0], key: "agent-ddd", seat: "old@team" }];
+  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: roster }] }] : [200, { messages: [] }]) };
+  const get = await serve(t, CFG, { boxChat: chat });
+  const { agents } = await (await get("/api/studio/agents")).json();
+  assert.deepEqual(agents.map((a) => [a.id, a.state]), [["lead@team", "starting"], ["ops@team", "running"], ["old@team", "running"]]);
+});
+
+// A message sent while the lead's startup was pending would be typed into that startup input and recorded inside it as one turn, never as
+// the person's. A send to a starting agent is refused before anything is typed, in the words every page waits on (waitsForUp: "isn't
+// running"), after one fresh read of that agent; once it isn't starting, the send goes.
+const KERNEL = { ...CFG, lead: "advisor-lead@kernel" };
+test("the lead (a Claude Code kernel seat) whose first turn isn't recorded yet (no conversation) is starting, whatever startupStatus says; any other seat isn't", async (t) => {
+  // The hold is keyed on the lead's first turn done: Core always gives a kernel seat startup input at launch. Only the lead, and only
+  // Claude Code: a Codex queue worker can record its conversation late, and its first message must not wait for that; another kernel seat
+  // goes by startupStatus alone.
+  const roster = [{ ...AGENTS[0], seat: "advisor-lead@kernel", key: "agent-k1", runtime: "claude-code", state: "idle", startupStatus: "ready", conversation: null },
+    { ...AGENTS[0], seat: "operator-agent@kernel", key: "agent-k2", runtime: "claude-code", state: "idle", startupStatus: "ready", conversation: "conv-op" },
+    { ...AGENTS[0], seat: "queue-worker@kernel", key: "agent-k3", runtime: "codex", state: "idle", startupStatus: "ready", conversation: null },
+    { ...AGENTS[0], seat: "helper@kernel", key: "agent-k4", runtime: "claude-code", state: "idle", startupStatus: "ready", conversation: null },
+    { ...AGENTS[0], seat: "builder@team", key: "agent-b", runtime: "claude-code", state: "idle", startupStatus: "ready", conversation: null }];
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: roster }] }] : [200, { messages: [] }] };
+  const { agents } = await (await (await serve(t, KERNEL, { boxChat: chat }))("/api/studio/agents")).json();
+  assert.deepEqual(agents.map((a) => [a.id, a.state]),
+    [["advisor-lead@kernel", "starting"], ["operator-agent@kernel", "idle"], ["queue-worker@kernel", "idle"], ["helper@kernel", "idle"], ["builder@team", "idle"]],
+    "the Advisor before its first turn; the Operator after it; a Codex queue worker and any other seat go by startupStatus alone");
+});
+
+test("a Codex lead isn't held for its first turn (its conversation can record late); startup pending still holds it", async (t) => {
+  for (const [startupStatus, want] of [["ready", "idle"], ["pending", "starting"]]) {
+    const roster = [{ ...AGENTS[0], seat: "advisor-lead@kernel", key: "agent-k1", runtime: "codex", state: "idle", startupStatus, conversation: null }];
+    const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: roster }] }] : [200, { messages: [] }] };
+    const { agents } = await (await (await serve(t, KERNEL, { boxChat: chat }))("/api/studio/agents")).json();
+    assert.equal(agents[0].state, want, startupStatus);
+  }
+});
+
+test("the first-turn rule is bounded: a kernel seat whose conversation is never recorded reads as its own state after FIRST_TURN_MAX_MS", async (t) => {
+  let clock = 5_000_000;
+  const roster = [{ ...AGENTS[0], seat: "advisor-lead@kernel", key: "agent-k1", runtime: "claude-code", state: "idle", startupStatus: "ready", conversation: null }];
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: roster }] }] : [200, { messages: [] }] };
+  const get = await serve(t, KERNEL, { boxChat: chat, now: () => clock });
+  // The roster is served last-good and refreshed behind: the second read has this moment's.
+  const state = async () => { await get("/api/studio/agents"); await new Promise((r) => setTimeout(r, 150)); return (await (await get("/api/studio/agents")).json()).agents[0].state; };
+  assert.equal(await state(), "starting");
+  clock += FIRST_TURN_MAX_MS - 1; assert.equal(await state(), "starting");
+  clock += 60_000; assert.equal(await state(), "idle", "past the bound (and the served roster's own freshness): never Starting forever");
+});
+
+test("startup pending reads as starting in any up state Core reports (idle, working, waiting too), and a send then waits", async (t) => {
+  // Core can report "idle" while the startup is still pending: a message then would go into its startup input.
+  const posts = [];
+  for (const state of ["idle", "working", "waiting", "attached", "running"]) {
+    const chat = { handle: async (req, verb, body) => verb === "roster" ? [200, { groups: [{ agents: [{ ...AGENTS[0], state, startupStatus: "pending" }] }] }]
+      : req.method === "POST" ? (posts.push(body), [200, { result: "accepted", delivery: "delivered" }]) : [200, { messages: [] }] };
+    const get = await serve(t, CFG, { boxChat: chat });
+    const { agents } = await (await get("/api/studio/agents")).json();
+    assert.equal(agents[0].state, "starting", state);
+    assert.equal((await get("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "hi" }) })).status, 409, `${state}: refused before typing`);
+  }
+  assert.deepEqual(posts, [], "nothing typed");
+  for (const state of ["exited", "stopped"]) {
+    const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: [{ ...AGENTS[0], state, startupStatus: "pending" }] }] }] : [200, { messages: [] }] };
+    const { agents } = await (await (await serve(t, CFG, { boxChat: chat }))("/api/studio/agents")).json();
+    assert.equal(agents[0].state, state, `${state} with a stale pending stays ${state}`);
+  }
+});
+
+test("a send to a starting agent is refused before anything is typed, as not running yet; once it's up, it goes", async (t) => {
+  let pending = true; const posts = [];
+  const chat = { handle: async (req, verb, body) => {
+    if (verb === "roster") return [200, { groups: [{ agents: [{ ...AGENTS[0], ...(pending ? { startupStatus: "pending" } : { startupStatus: "ready" }) }] }] }];
+    if (req.method === "POST") { posts.push(body); return [200, { result: "accepted", delivery: "delivered" }]; }
+    return [200, { messages: [] }];
+  } };
+  const post = await serve(t, CFG, { boxChat: chat });
+  await post("/api/studio/agents");   // the page's roster read (the served list the send route starts from)
+  const send = () => post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "Where do I find Writing?" }) });
+  const r = await send(), b = await r.json();
+  assert.equal(r.status, 409); assert.equal(b.starting, true);
+  assert.match(b.why, /isn't running/, "the words the pages' wait (waitsForUp) recognises");
+  assert.deepEqual(posts, [], "nothing typed while it starts");
+  pending = false;   // its startup input is in: the served row still says starting, the fresh read doesn't
+  const ok = await send();
+  assert.equal(ok.status, 200); assert.equal(posts.length, 1); assert.equal(posts[0].text, "Where do I find Writing?");
+});
+
+test("the refusal is bounded: a seat still reading as starting three minutes after the first refused send gets the message anyway", async (t) => {
+  let clock = 1_000_000; const posts = [];
+  const chat = { handle: async (req, verb, body) => {
+    if (verb === "roster") return [200, { groups: [{ agents: [{ ...AGENTS[0], startupStatus: "pending" }] }] }];   // a startup that never reports done
+    if (req.method === "POST") { posts.push(body); return [200, { result: "accepted", delivery: "delivered" }]; }
+    return [200, { messages: [] }];
+  } };
+  const post = await serve(t, CFG, { boxChat: chat, now: () => clock });
+  const send = () => post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "still there?" }) });
+  assert.equal((await send()).status, 409);
+  clock += STARTING_HOLD_MS - 1; assert.equal((await send()).status, 409, "within three minutes of the first refusal");
+  assert.equal(posts.length, 0);
+  clock += 1; assert.equal((await send()).status, 200, "past it: sent, as before the rule"); assert.equal(posts.length, 1);
+  assert.equal(STARTING_HOLD_MS, UP_WAIT_MS, "the same three minutes the pages wait");
+});
+
+test("a hold the person left behind never shortens the seat's next startup: a roster read that finds it up starts the bound afresh", async (t) => {
+  let clock = 1_000_000, pending = true; const posts = [];
+  const chat = { handle: async (req, verb, body) => {
+    if (verb === "roster") return [200, { groups: [{ agents: [{ ...AGENTS[0], startupStatus: pending ? "pending" : "ready" }] }] }];
+    if (req.method === "POST") { posts.push(body); return [200, { result: "accepted", delivery: "delivered" }]; }
+    return [200, { messages: [] }];
+  } };
+  const post = await serve(t, CFG, { boxChat: chat, now: () => clock });
+  const send = () => post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "hi" }) });
+  assert.equal((await send()).status, 409);   // refused, and the person leaves: no retry lands
+  pending = false; await post("/api/studio/agents");   // it came up; a page read the roster
+  clock += 3 * 86_400_000; pending = true;   // days later, a sign-in relaunch
+  assert.equal((await send()).status, 409, "its new startup is refused again, not past the bound at once");
+  assert.equal(posts.length, 0);
+});
+
+test("a send whose served row still says starting, while the agent has come up since, goes at once (one fresh read)", async (t) => {
+  let pending = true; const posts = [];
+  const chat = { handle: async (req, verb, body) => {
+    if (verb === "roster") return [200, { groups: [{ agents: [{ ...AGENTS[0], startupStatus: pending ? "pending" : "ready" }] }] }];
+    if (req.method === "POST") { posts.push(body); return [200, { result: "accepted", delivery: "delivered" }]; }
+    return [200, { messages: [] }];
+  } };
+  const post = await serve(t, { ...CFG, agentRigs: "all" }, { boxChat: chat });   // all rigs: the send starts from the served row
+  const { agents } = await (await post("/api/studio/agents")).json(); assert.equal(agents[0].state, "starting", "the page saw it starting");
+  pending = false;
+  const r = await post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "hello" }) });
+  assert.equal(r.status, 200); assert.equal(posts.length, 1, "sent on the first try");
+});
+
+test("Core's own startup state for the node makes an up agent read as starting, also when the chat provider's roster doesn't pass it", async (t) => {
+  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: [{ ...AGENTS[0] }] }] }] : [200, { messages: [] }]) };
+  const fetchImpl = async (url) => {
+    const p = new URL(String(url)).pathname;
+    if (p === "/api/ps") return new Response(JSON.stringify([{ rigId: "rig-1", name: "team" }]), { status: 200 });
+    if (p === "/api/rigs/rig-1/nodes") return new Response(JSON.stringify([{ canonicalSessionName: AGENTS[0].seat, runtime: "claude-code", sessionStatus: "running", startupStatus: "pending" }]), { status: 200 });
+    return new Response("{}", { status: 404 });
+  };
+  const get = await serve(t, CFG, { boxChat: chat, fetchImpl });
+  let agents = [];
+  for (let i = 0; i < 20 && !agents.some((a) => a.about); i++) { agents = (await (await get("/api/studio/agents")).json()).agents ?? []; if (!agents.some((a) => a.about)) await new Promise((r) => setTimeout(r, 50)); }
+  const lead = agents.find((a) => a.id === AGENTS[0].seat);
+  assert.equal(lead?.about?.startupStatus, "pending", JSON.stringify(lead));
+  assert.equal(lead?.state, "starting");
+});
+
+test("a send is refused while Core's own node says the agent is starting, also when the chat provider's roster doesn't pass startupStatus", async (t) => {
+  const posts = []; let pending = true;
+  const chat = { handle: async (req, verb, body) => {
+    if (verb === "roster") return [200, { groups: [{ agents: [{ ...AGENTS[0] }] }] }];   // no startupStatus on the roster entry
+    if (req.method === "POST") { posts.push(body); return [200, { result: "accepted", delivery: "delivered" }]; }
+    return [200, { messages: [] }];
+  } };
+  const fetchImpl = async (url) => {
+    const p = new URL(String(url)).pathname;
+    if (p === "/api/ps") return new Response(JSON.stringify([{ rigId: "rig-1", name: "team" }]), { status: 200 });
+    if (p === "/api/rigs/rig-1/nodes") return new Response(JSON.stringify([{ canonicalSessionName: AGENTS[0].seat, runtime: "claude-code", sessionStatus: "running", startupStatus: pending ? "pending" : "ready" }]), { status: 200 });
+    return new Response("{}", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: chat, fetchImpl });
+  let agents = [];
+  for (let i = 0; i < 20 && !agents.some((a) => a.about); i++) { agents = (await (await post("/api/studio/agents")).json()).agents ?? []; if (!agents.some((a) => a.about)) await new Promise((r) => setTimeout(r, 50)); }
+  assert.equal(agents[0]?.state, "starting", "the page shows Starting from Core's node");
+  const r = await post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "Where do I find Writing?" }) });
+  assert.equal(r.status, 409, "the send route sees the same Starting"); assert.equal((await r.json()).starting, true);
+  assert.deepEqual(posts, [], "nothing typed while it starts");
 });
 
 // #5102: a runtime whose conversation Studio can't read (Pi) says so instead of trying. A resume token alone doesn't make the

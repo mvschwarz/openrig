@@ -7,9 +7,10 @@
 <link rel="stylesheet" href="/kit/tokens.css">
 <link rel="stylesheet" href="/kit/components.css">
 <link rel="stylesheet" href="/shell/studio.css">
+<style>.boot-slow{visibility:hidden;animation:boot-slow 0s linear 10s forwards}@keyframes boot-slow{to{visibility:visible}}</style>
 </head>
 <body>
-<div id="studio" class="dev"><div class="boot-wait or-wait" role="status" aria-live="polite"><span class="or-wait-mark" aria-hidden="true"><i></i><i></i><i></i></span><span class="boot-what">Loading OpenRig Studio…</span></div></div>
+<div id="studio" class="dev"><div class="boot-wait or-wait" role="status" aria-live="polite"><span class="or-wait-mark" aria-hidden="true"><i></i><i></i><i></i></span><span class="boot-what">Loading OpenRig Studio…</span><span class="boot-slow">Studio is taking longer than usual to load. <a href="">Reload</a></span></div></div>
 <noscript><p class="empty">Studio needs JavaScript.</p></noscript>
 <script type="module" src="/shell/app.mjs"></script>
 </body>

@@ -45,8 +45,8 @@ test("a conversation that can't be read still shows a message sent meanwhile, th
 
 test("a refused message is kept across a reload, Not sent with its reason; never while its Retry is on its way", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /state\.echoes\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
-  assert.match(src, /\(phase === "failed" \? \{ text, at, before, phase, why: why \?\? "" \} : \{ text, at, before \}\)/, "a refused one keeps its phase and reason");
+  assert.match(src, /state\.echoes\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed" \|\| e\.phase === "waitUp"\)/, "kept: unconfirmed, refused, and held (agent-starting.test)");
+  assert.match(src, /: phase === "failed" \? \{ text, at, before, phase, why: why \?\? "" \} : \{ text, at, before \}\)\);/, "a refused one keeps its phase and reason");
   assert.match(src, /e\.phase === "failed" \? \{ id: \+\+echoIds, text: e\.text, at: e\.at, before: e\.before, phase: "failed", why:/, "restored as Not sent, with Retry");
   assert.match(src, /const wasFailed = again\?\.phase === "failed";\n\s+Object\.assign\(echo, \{ at: Date\.now\(\), phase: "sending" \}\);[^\n]*\n[^\n]*\n\s+if \(wasFailed\) keepUnconfirmed\(\);/, "while its Retry is on its way it isn't kept");
 });

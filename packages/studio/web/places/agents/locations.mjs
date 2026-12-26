@@ -72,6 +72,12 @@ export const LWORDS = Object.freeze({
   agentsUnread: (/** @type {string} */ name) => `Couldn't read ${name}'s agents. Try again.`,
   // Before the lead's first sign-in its team hasn't started (Core starts it then): what's true, and the one step, not "couldn't be read".
   leadNotUp: "Your team starts once its lead is signed in.", openSignins: "Go to Sign-ins",
+  // The lead is signed in and its team is starting (Core lists it within seconds): no step to take, so no Sign-ins link.
+  leadStarting: "Your team is starting. It's here in a moment.",
+  // Still not started minutes after a working sign-in (a launch that failed): said, with Sign-ins to look.
+  leadSlow: "Your team is taking longer than usual to start.", checkSignins: "Check Sign-ins",
+  // The lead is up but its team can't be read yet: not a sign-in to check.
+  leadSlowUp: "Your team is taking longer than usual to start. Studio tries again by itself.",
   netBounded: "Showing the first of more agents.",
   ownUnlisted: "This machine's own agents aren't listed here: conversations aren't set up on it. Meanwhile: run rig ps on it to see them.", rigsUnread: (/** @type {string[]} */ rigs) => `Agents in ${rigs.join(", ")} couldn't be read just now. They show as last seen.`,
 });
@@ -145,7 +151,7 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
  * is "Connected"; an agent on a machine Studio can't reach is "Last seen <time>", greyed, never Offline or green.
  * Pi agents get the same words.
  * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null }} s
- * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string }}
+ * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active" | "starting", cls: string, line: string, words: string, detail?: string }}
  */
 export function stateOf(s, now = Date.now()) {
   const at = (/** @type {string} */ w, /** @type {any} */ iso) => { const a = agoShort(iso, now); return a ? `${w} · ${a}` : w; };
@@ -172,6 +178,8 @@ export function stateOf(s, now = Date.now()) {
     if (s.app === "openrig") return { kind: "disconnected", cls: "offline", line: "", words: `Last seen ${agoWords(t, now)}` };
     return { kind: "idle", cls: "idle", line: "", words: idleWords(new Date(t).toISOString(), new Date(now)) };
   }
+  // Starting: its session is coming up (a sign-in's relaunch, a restart). A message sent now goes once it's up (the Conversation holds it).
+  if (s.kind === "starting") return { kind: "starting", cls: "waiting", line: "", words: "Starting", detail: "Its session is starting. A message sent now goes as soon as it's up." };
   if (s.kind === "offline") return { kind: "offline", cls: "offline", line: "", words: "Offline" };
   if (s.kind === "prompt") return { kind: "prompt", cls: "waiting", line: "", words: at("Waiting at a prompt", s.last) };
   if (s.kind === "asked") return { kind: "asked", cls: "waiting", line: "", words: at("Needs you", s.askAt) };
@@ -449,7 +457,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   // While this Studio's machines aren't known yet, a no-lead roster's why isn't said either (it would flash before they answer).
   const primaryOnly = roster?.noLead === true && (othersPending || others.some((/** @type {any} */ o) => !!o?.machine?.id));
   // Its own seats, where its Core runs rigs but conversations aren't set up here: said with the step, never an empty machine.
-  const notes = [primaryOnly ? (roster?.ownRigs === true ? LWORDS.ownUnlisted : "") : roster?.leadNotUp === true ? { words: LWORDS.leadNotUp, href: "/accounts", go: LWORDS.openSignins } : roster?.why, Array.isArray(roster?.unreadRigs) && roster.unreadRigs.length ? LWORDS.rigsUnread(roster.unreadRigs.map((/** @type {any} */ u) => u.rig ?? u)) : "",
+  const notes = [primaryOnly ? (roster?.ownRigs === true ? LWORDS.ownUnlisted : "") : roster?.leadNotUp === true || roster?.leadStarting === true ? (roster?.leadSlow === true ? (roster?.leadListed === true ? LWORDS.leadSlowUp : { words: LWORDS.leadSlow, href: "/accounts", go: LWORDS.checkSignins }) : roster?.leadSignedIn === true || roster?.leadStarting === true ? LWORDS.leadStarting : { words: LWORDS.leadNotUp, href: "/accounts", go: LWORDS.openSignins }) : roster?.why, Array.isArray(roster?.unreadRigs) && roster.unreadRigs.length ? LWORDS.rigsUnread(roster.unreadRigs.map((/** @type {any} */ u) => u.rig ?? u)) : "",
     net && net.ok === false && net.status !== 404 ? LWORDS.netCant : "", net && net.ok !== false && net.why && !net.notSetUp && !(primaryOnly && net.ended) ? NWORDS.asOf(String(net.why), stale ? hhmm(stale) : "") : "",   // "Showing the list as of" only when it shows one
     // The machine list itself failed (otherMachinesAgents' listWhy): said, never this machine alone as if there were no others.
     typeof (/** @type {any} */ (others))?.listWhy === "string" ? /** @type {any} */ (others).listWhy : "",
