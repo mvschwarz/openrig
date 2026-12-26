@@ -42,6 +42,8 @@ hand off.
      of the file you made> --money-evidence "<what it showed, in a line>" --evidences <the contract items it proves,
      by number> --self-check "<what you looked at>" --body "<the check>"`.
   Mark only what the check proves, and don't change the contract afterwards to make it pass.
+  Make and check the work on this computer. Don't publish or upload it anywhere else (a shared page, an outside site) to
+  check it or show it, unless the person asks you to.
   - Proven: the contract says "the note names the studio, its classes and how to book"; you read the note through
     and it does. Name that read and the note.
   - Awaiting proof: the contract says "the page opens in a browser", and you wrote the page but couldn't open it.
