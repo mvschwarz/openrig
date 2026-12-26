@@ -2264,7 +2264,14 @@ export class ClaudeCompactionEnforcer {
    *  the existing retry of unsaved records not current for their seat (unsavedCancels), so it's retried on later polls. */
   private settleYieldedRecords(): void {
     for (const [file, held] of this.yieldedRecords) {
-      if (held.replacement.dirty) continue;
+      if (held.replacement.dirty) {
+        // A replacement that is no longer the seat's current record (another attempt took its place, or its occupant was
+        // invalidated) is still written: it joins the same retry as other unsaved records not current for their seat.
+        if (this.records.get(held.session) !== held.replacement && !this.unsavedCancels.has(held.replacement.file)) {
+          this.unsavedCancels.set(held.replacement.file, { session: held.session, holder: held.replacement });
+        }
+        continue;
+      }
       this.yieldedRecords.delete(file);
       held.holder.record = { ...held.holder.record, phase: "ended", reason: "restore_superseded", continuationOwed: undefined,
         lateSignalWatchUntil: undefined, daemon: this.daemonInstance, updatedAt: this.now() };
@@ -3524,6 +3531,8 @@ export class ClaudeCompactionEnforcer {
   private writeRecord(holder: { file: string; record: CompactionRecord; dirty?: boolean }): void {
     const temporary = `${holder.file}.${process.pid}.tmp`;
     try {
+      // A retry after the attempt's folder couldn't be created (its first write failed there) creates it now.
+      fs.mkdirSync(path.dirname(holder.file), { recursive: true });
       fs.writeFileSync(temporary, `${JSON.stringify(holder.record)}\n`, { mode: 0o600 });
       fs.renameSync(temporary, holder.file);
       holder.dirty = false;

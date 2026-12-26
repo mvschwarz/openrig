@@ -434,6 +434,29 @@ it('a replacement whose record can\'t be saved leaves the earlier step owed on d
   expect(restarted.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary', mapPath: first.mapPath});
 });
 
+it('a replacement whose record can\'t be saved, then loses its place, is still saved later, and the earlier record ends after it', async () => {
+  const f = fixture(); const first = await owedPastBound(f);
+  const seatFolder = dirname(dirname(first.mapPath));
+  lock(seatFolder);
+  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  const replacement = first.e.getPreparationState(seat)!;
+  expect(first.e.hasUnsavedRecord(seat)).toBe(true);
+  // While that record is unsaved, a person cancels it and asks for a compaction: a new attempt takes its place.
+  first.e.cancelPreparation(seat);
+  f.busy(false);
+  const manual = first.e.startManualCompact({sessionName: seat, runtime: 'claude-code', usedPercentage: 95, sessionId: 'native-one', transcriptPath: f.transcript.path}, {operatorInitiated: true});
+  expect(manual).toHaveProperty('attemptId');
+  expect(first.e.getPreparationState(seat)?.attemptId).not.toBe(replacement.attemptId);
+  expect(readRecord(first.record).phase).not.toBe('ended');
+  unlock(seatFolder);
+  first.e.reconcilePreparations();
+  first.e.reconcilePreparations();
+  expect(readRecord(join(dirname(replacement.mapPath), 'COMPACTION-STATE.json'))).toMatchObject({attemptId: replacement.attemptId,
+    supersedes: {attemptId: first.attemptId}});
+  expect(readRecord(first.record)).toMatchObject({phase: 'ended', reason: 'restore_superseded'});
+  expect(first.e.hasUnsavedRecord(seat)).toBe(false);
+});
+
 it('an earlier record whose ended state can\'t be written is retried on later polls until it is', async () => {
   const f = fixture(); const first = await owedPastBound(f);
   lock(dirname(first.mapPath)); // the earlier attempt's own folder
