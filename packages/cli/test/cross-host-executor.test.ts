@@ -565,3 +565,85 @@ describe("runCrossHostCommand timeoutMs (#3269)", () => {
     expect(result).toMatchObject({ ok: true, stdout: "{}\n" });
   });
 });
+
+// ---------------------------------------------------------------------------
+// #3628: onStdout, for a remote command that waits (a sign-in)
+// ---------------------------------------------------------------------------
+
+describe("runCrossHostCommand onStdout", () => {
+  it("hands each stdout chunk over as it arrives, before the command ends, and still returns the whole stdout", async () => {
+    let child: MockChild | undefined;
+    const spawn = (() => {
+      child = makeMockChild();
+      return child as never;
+    }) as SpawnFn;
+    const seen: string[] = [];
+    const running = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, onStdout: (text) => seen.push(text) });
+    await new Promise((resolve) => setImmediate(resolve));
+    child!.stdout.emit("data", Buffer.from("state: waiting\n", "utf-8"));
+    expect(seen).toEqual(["state: waiting\n"]);
+    child!.stdout.emit("data", Buffer.from("outcome: saved\n", "utf-8"));
+    child!.emit("close", 0);
+    const result = await running;
+    expect(seen).toEqual(["state: waiting\n", "outcome: saved\n"]);
+    expect(result).toMatchObject({ ok: true, stdout: "state: waiting\noutcome: saved\n" });
+  });
+});
+
+describe("runCrossHostCommand signal (CodeRabbit on #5251)", () => {
+  it("stops the ssh process when the caller's signal aborts, and reports that the remote command may still run", async () => {
+    let child: (MockChild & { kill: (s: string) => boolean }) | undefined;
+    const kills: string[] = [];
+    const spawn = (() => {
+      child = Object.assign(makeMockChild(), { kill: (s: string) => { kills.push(s); queueMicrotask(() => child!.emit("close", null)); return true; } });
+      return child as never;
+    }) as SpawnFn;
+    const stop = new AbortController();
+    const running = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, signal: stop.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    stop.abort();
+    const result = await running;
+    expect(kills).toEqual(["SIGTERM"]);
+    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
+    expect((result as { sshStderr: string }).sshStderr).toContain("stopped here; the remote command may still be running");
+  });
+});
+
+describe("runCrossHostCommand signal, round 2 (CodeRabbit on #5251)", () => {
+  it("an error after the caller's SIGTERM (a failed signal) keeps the forced SIGKILL and stream cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean; unref: () => void };
+      const killed: Array<string | undefined> = [];
+      const destroyed: string[] = [];
+      child.kill = (signal?: string) => {
+        killed.push(signal);
+        if (signal === "SIGTERM") queueMicrotask(() => child.emit("error", new Error("kill EPERM")));
+        return signal !== "SIGTERM";
+      };
+      child.unref = vi.fn();
+      Object.assign(child.stdin, { destroy: () => destroyed.push("stdin") });
+      Object.assign(child.stdout, { destroy: () => destroyed.push("stdout") });
+      Object.assign(child.stderr, { destroy: () => destroyed.push("stderr") });
+      const spawn = (() => child) as unknown as SpawnFn;
+      const stop = new AbortController();
+      let settled = false;
+      const pending = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, signal: stop.signal })
+        .then((r) => { settled = true; return r; });
+      await vi.advanceTimersByTimeAsync(1);
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(killed).toEqual(["SIGTERM"]);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(settled).toBe(true);
+      expect(killed).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(destroyed.sort()).toEqual(["stderr", "stdin", "stdout"]);
+      expect(child.unref).toHaveBeenCalledTimes(1);
+      const result = await pending;
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^stopped here; the remote command may still be running[\s\S]*kill EPERM/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -966,7 +966,9 @@ path, exactly like a saved subscription login. Prepare it using native `codex lo
 with the key on stdin, then `rig auth save <name> --codex-home <home>` (with `--host <id>`, on that registered machine over its
 SSH entry; the login stays there); never put a key in argv.
 Use the seat's existing home. Preparing a login replaces that home's active credentials, so do it
-before running seats there, or prepare/import a native auth profile separately. Switches preserve
+before running seats there, or prepare/import a native auth profile separately. For a subscription login, `rig auth login <name> --codex-home <home>`
+(with `--host <id>` on another registered machine) signs in in a fresh home of its own and saves only that login as the
+named profile, leaving the home's active credentials and its running seats as they are; it activates nothing. Switches preserve
 an outgoing credential copy and report peers sharing the home. A native keyring or administrator
 policy can override `auth.json`; the report remains unverified until native account verification.
 
