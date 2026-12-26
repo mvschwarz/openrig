@@ -99,6 +99,8 @@ export interface SeatContextInput {
   projectionEntries: Array<Record<string, unknown>>;
   /** The seat's own skills (seat storage), as the runtime lists them. */
   seatSkills: Array<{ id: string; description: string; file: string }>;
+  /** The seat's skills folder isn't there now while it's running: it has none of its own skills, and none are listed. */
+  seatSkillsFolderMissing?: boolean;
   /** The seat's skills folder isn't there now (its seat was taken down), so seatSkills come from the record of its last start. */
   seatSkillsFromRecord?: boolean;
   /** OpenRig's own asset folder: a block whose source lives here is built into OpenRig. */
@@ -356,6 +358,7 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
   const runtimeName = input.runtime === "claude-code" ? "Claude Code" : input.runtime === "codex" ? "Codex" : input.runtime ?? "its runtime";
 
   if (!input.launchedAt) notes.push("This seat has no launch record on this daemon yet, so only the files on disk are shown. Its next start records what it is told.");
+  if (input.seatSkillsFolderMissing) notes.push("This seat is running, but its skills folder isn't there now, so it has none of its own skills to load. Its next start writes them again.");
   if (input.seatSkillsFromRecord) notes.push("This seat isn't running, so its own skills folder isn't there now: its skills are listed from the record of its last start, each from its source. Its next start writes them again.");
 
   // 1. Guidance files the runtime loads on its own, before the seat's own file.
@@ -646,6 +649,7 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
   const guidanceFile = cwd ? seatGuidanceFile(runtime, cwd, new RigRepository(db).getRigClaudeManagedBlockFile(rigId), row?.guidance_file ?? null) : null;
   let seatSkills: Array<{ id: string; description: string; file: string }> = [];
   let seatSkillsFromRecord = false;
+  let seatSkillsFolderMissing = false;
   try {
     let paths = seatSkillPathsForNode(db, detail.nodeId);
     // Taken down, a seat's plugin (or catalog) is gone, so its storage isn't found the ordinary way; the record of what its start
@@ -660,8 +664,10 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
       // Taken down, a seat keeps only the record of the skills its start wrote: list those from their sources, so a stopped
       // seat isn't said to lack skills it gets at every start. Only when its skills folder is gone: a folder that's there with no
       // skill in it (or only refused ones) is what the seat has, and stays empty (#5439).
+      // Only a seat that isn't running: a running one whose folder is gone lost its skills, and the record would hide that.
       if (seatSkills.length === 0 && scan.rejected.length === 0 && !fs.existsSync(paths.skillsRoot)) {
-        seatSkills = skillsFromProjectionRecord(paths); seatSkillsFromRecord = seatSkills.length > 0;
+        if (detail.sessionStatus === "running" || detail.sessionStatus === "attached") seatSkillsFolderMissing = true;
+        else { seatSkills = skillsFromProjectionRecord(paths); seatSkillsFromRecord = seatSkills.length > 0; }
       }
       if (runtime === "claude-code") {
         // A Claude seat reads its own skills through its seat plugin, listed as <plugin>:<skill>, its router among them.
@@ -692,6 +698,7 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
     projectionEntries: parseJson(row?.projection_entries_json, []),
     seatSkills,
     ...(seatSkillsFromRecord ? { seatSkillsFromRecord } : {}),
+    ...(seatSkillsFolderMissing ? { seatSkillsFolderMissing } : {}),
     assetsRoot: opts.assetsRoot ?? OPENRIG_ASSETS_ROOT,
     ...(opts.home ? { home: opts.home } : {}),
     ...(runtimeHome ? { runtimeHome } : {}),
