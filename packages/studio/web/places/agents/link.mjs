@@ -6,6 +6,7 @@
 //   - incomingLinks: on the machine BEING LINKED, the confirm, with the interim
 //     lines that are true until Core can keep terminal typing out of a link and unlink one Studio alone.
 import { html, render, nothing, mount } from "../../shell/tpl.mjs";
+import { installConfirm } from "../../kit/confirm.mjs";
 
 const POLL_MS = 3000;
 export const LOCKDOWN_GUIDE = "https://openrig.ai/help/tailscale/";
@@ -346,7 +347,7 @@ function confirmCard(/** @type {any} */ q, /** @type {any} */ here, /** @type {s
 export function forgetTpl(/** @type {{ name: string, ask: boolean, dial?: boolean, busy?: boolean, said?: string, cls?: string, onAsk?: () => void, onKeep?: () => void, onGo?: () => void }} */ o) {
   const said = o.said ? html`<p class=${o.cls || "muted"} role="status" data-forget-said>${o.said}</p>` : nothing;
   if (!o.ask) return html`${said}<p><button class="or-btn small danger" type="button" data-forget @click=${o.onAsk}>${KWORDS.forget}</button></p>`;
-  return html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="fgq" data-forget-confirm><b id="fgq">${KWORDS.forgetTitle(o.name)}</b>${o.dial ? html`<p data-forget-dial>${KWORDS.forgetDial(o.name)}</p>` : html`<p>${KWORDS.forgetLine(o.name)} <a class="or-link" href=${LOCKDOWN_GUIDE} target="_blank" rel="noopener">${KWORDS.forgetRules}</a>.</p>`}<div class="v2a-row"><button class="or-btn small" type="button" data-forget-keep ?disabled=${!!o.busy} @click=${o.onKeep}>${KWORDS.keep}</button><button class="or-btn small danger" type="button" data-forget-go ?disabled=${!!o.busy} aria-busy=${o.busy ? "true" : "false"} @click=${o.onGo}>${KWORDS.forgetGo(o.name)}</button></div>${said}</div>`;
+  return html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="fgq" data-forget-confirm><b id="fgq">${KWORDS.forgetTitle(o.name)}</b>${o.dial ? html`<p data-forget-dial>${KWORDS.forgetDial(o.name)}</p>` : html`<p>${KWORDS.forgetLine(o.name)} <a class="or-link" href=${LOCKDOWN_GUIDE} target="_blank" rel="noopener">${KWORDS.forgetRules}</a>.</p>`}<div class="or-actions"><button class="or-btn small" type="button" data-forget-keep ?disabled=${!!o.busy} @click=${o.onKeep}>${KWORDS.keep}</button><button class="or-btn small danger" type="button" data-forget-go ?disabled=${!!o.busy} aria-busy=${o.busy ? "true" : "false"} @click=${o.onGo}>${KWORDS.forgetGo(o.name)}</button></div>${said}</div>`;
 }
 
 /** Forget, on a linked machine's own location (the home Studio, for anyone admitted): one button, then the confirm in place. Wired once per slot;
@@ -356,6 +357,7 @@ export async function forgetSlot(/** @type {HTMLElement | null} */ slot, /** @ty
   if (slot.dataset) slot.dataset.wired = id;
   if (signal.aborted) return;
   const st = { ask: false, busy: false, said: "", cls: "muted" }, root = mount(slot);
+  signal.addEventListener("abort", installConfirm(slot, "[data-forget-keep]"), { once: true });
   const draw = () => { if (!signal.aborted) render(forgetTpl({ name, dial, ...st, onAsk: () => { st.ask = true; st.said = ""; draw(); }, onKeep: () => { st.ask = false; draw(); }, onGo: () => { go(); } }), root); };
   async function go() {
     st.busy = true; st.said = ""; draw();

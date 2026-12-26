@@ -3,6 +3,7 @@
 //   2. The card you just decided reads as sentences: "Green. Answered as you.", never "Green. as you." or "Green. you.".
 //   3. A on an open card holds its answer: "Answering in 5 s · Undo", Undo focused, counting down; opening another card keeps the hold;
 //      Undo sends nothing; left alone, it answers once.
+//   4. A refused answer leaves keyboard focus on the choice that was pressed, or where the person has moved on to meanwhile.
 import needs, { answerTiming } from "/web/places/needs/index.mjs";
 
 const fx = await (await fetch("./needs-fixtures.json")).json();
@@ -22,6 +23,7 @@ let answers = 0;
 const ID = data.items[0].id, ID2 = data.items[1].id;
 const byId = (id) => data.items.find((x) => x.id === id);
 let down = false;   // the host is unreachable
+let refuse = false;   // the server refuses the answer
 let recordedBy = { kind: "you", address: "owner@external" }, provenance = null;
 const store = new Map();
 const ctx = {
@@ -32,10 +34,12 @@ const ctx = {
     if (path.startsWith("/api/places/needs/items")) return down ? { ok: false, why: "The daemon can't be reached." } : clone(data);
     if (path.startsWith("/api/places/needs/answer")) {
       answers++;
+      if (refuse) { await wait(60); return { ok: false, status: 403, outcome: "refused", why: "Not yours to answer." }; }
       const it = byId(opts.body?.id) ?? data.items[0];
       const done = { ...clone(it), open: false, ask: { ...clone(it.ask), recorded: { by: recordedBy, at: "2026-11-22T03:00:00Z", provenance, choices: opts.body?.choices ?? null, text: opts.body?.text ?? null } } };
       return { ok: true, outcome: "recorded", item: done, sentTo: "builder1@team" };
     }
+    if (path.startsWith("/api/places/decisions/names")) return { ok: true, names: { mission: "Launch", project: "Atlas" }, reaches: ["mission", "project"] };
     return { ok: true, items: [] };
   },
 };
@@ -113,7 +117,26 @@ window.harness.run = async () => {
     check("left alone, it answers once, after the navigation, and the page shows it answered", answers === 1
       && [...host().querySelectorAll(".ask-card")].some((c) => /Answered/.test(c.textContent) && /just now/.test(c.textContent) && /third colour/.test(c.textContent)), `${answers}`);
   } finally { answerTiming.undoMs = was; }
-  leave();
+  // 4. A refused answer.
+  const ID5 = "qitem-harness-refused", on = () => document.activeElement, where = () => on()?.outerHTML.slice(0, 120);
+  data.items.push(...["qitem-harness-other", ID5].map((id) => ({ ...clone(data.items[3]), id, title: `Pick for ${id}` })));   // two alike, so the wrong card's choice would show
+  leave(); refuse = true; CTX = { ...ctx }; await go("");
+  const pick = () => host().querySelector(`[data-pick="${ID5}"][data-o="b"]`);
+  pick().focus(); pick().click(); await wait(200);
+  check("a refused answer says why, and focus is on the same choice", /Not yours to answer\./.test(host().textContent) && !!pick() && on() === pick(), where());
+  await go(ID5);
+  const own5 = () => host().querySelector(`textarea[data-own="${ID5}"]`);
+  host().querySelector(`[data-opt="${ID5}"][data-o="b"]`).click(); host().querySelector(`[data-decide="${ID5}"]`).click();
+  type(own5(), "Blue, but"); own5().setSelectionRange(4, 4); await wait(200);
+  check("refused while the person types: they're still in the box, at their caret", on() === own5() && own5().selectionStart === 4, `${where()} at ${own5()?.selectionStart}`);
+  Object.assign(byId(ID5), { project: "atlas", ask: { ...byId(ID5).ask, proposal: { kind: "standing" } } });
+  leave(); CTX = { ...ctx }; await go(ID5);
+  const reach = (v) => host().querySelector(`input[data-dreach="${ID5}"][value="${v}"]`);
+  host().querySelector(`[data-dreachopen="${ID5}"]`)?.click();
+  host().querySelector(`[data-opt="${ID5}"][data-o="b"]`).click(); host().querySelector(`[data-decide="${ID5}"]`).click();
+  reach("project")?.focus(); reach("project")?.click(); await wait(200);
+  check("refused while the person picks what it applies to: they're still on that choice", !!reach("project") && on() === reach("project") && on().checked, where());
+  refuse = false; leave();
   return out;
 };
 window.harnessReady = true;

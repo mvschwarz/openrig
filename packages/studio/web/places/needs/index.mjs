@@ -1479,12 +1479,24 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A refused send is drawn again here, from this page's read, never by entering the view again: a fresh read could be refused
     // too (the write emptied the shared cache), and the card and its words would go with it.
     // A fresh root, so a button the click changed ("Sending…", disabled) comes back as drawn.
-    const keepHere = () => { if (signal.aborted) return; root = mount(el); draw(); };
+    // The fresh root would drop keyboard focus, so it goes back to the same control: the pressed choice, or whatever in this list the
+    // person moved on to while the answer was being sent (with their caret). A draw that focused the next card keeps that.
+    let clicked = /** @type {any} */ (null);
+    const keepHere = (/** @type {any} */ button) => { if (signal.aborted) return;
+      const doc = globalThis.document, now = /** @type {any} */ (doc?.activeElement), at = now && now !== doc.body ? (el.contains(now) ? now : null) : button;
+      const keyed = (/** @type {any} */ x) => JSON.stringify({ ...x?.dataset, ...(x?.type === "radio" ? { value: x.value } : {}) });   // a group's radios share their data
+      const key = keyed(at);
+      root = mount(el); draw();
+      if (key === "{}" || doc?.activeElement !== doc?.body) return;
+      const same = /** @type {any} */ ([...(el.querySelectorAll?.(at.localName) ?? [])].find((x) => keyed(x) === key));
+      same?.focus({ preventScroll: true });
+      if (typeof at.selectionStart === "number") same?.setSelectionRange(at.selectionStart, at.selectionEnd);
+    };
     // After an answer, the card changes in place (no blank list and no wait on a fresh read from Core before it shows): a fresh
     // root, so the pressed button comes back as drawn, the card drawn from what the answer recorded, then a quiet re-read behind it (reread
     // draws in place and never over a newer write).
     let nextOpen = /** @type {string | null} */ (null);
-    const act = async (fn) => { const res = await fn(); fresh(); keepHere();
+    const act = async (fn) => { const button = clicked; const res = await fn(); fresh(); keepHere(button);
       // The next card opens (its body is read on entry); with none left, the answered one just closes, in place.
       if (nextOpen !== null && !signal.aborted) { const k = nextOpen; nextOpen = null; if (k) { reenter(ctx.href({ needs: { ...r, open: k } })); return res; } filterTo({ open: "" }); }
       void reread(); return res; };
@@ -1663,6 +1675,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const sum = /** @type {HTMLElement | null} */ (at.closest?.("summary[data-bg]") ?? null);
       if (sum?.dataset?.bg !== undefined && sum.parentElement && el.contains(sum)) { const k = sum.dataset.bg ?? "", wasOpen = /** @type {HTMLDetailsElement} */ (sum.parentElement).open; wasOpen ? bgOpen.delete(k) : bgOpen.add(k); return; }
       const t = /** @type {HTMLButtonElement} */ (/** @type {Element} */ (e.target).closest("button,[data-open]")); if (!t || !el.contains(t)) return;
+      clicked = t;
       // A link in a card's head (its workstream, a mission) goes where it says; it doesn't also open the card.
       if (t.dataset.open !== undefined && /** @type {Element} */ (e.target).closest?.("a")) return;
       const ds = t.dataset;

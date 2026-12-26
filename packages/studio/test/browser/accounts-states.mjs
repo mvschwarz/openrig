@@ -151,6 +151,23 @@ window.harness = { run: async () => {
     $(`#main [data-act='${trig}']`).click(); await wait();
     const box = $("#main .acct-confirm"), cardR = box?.closest(".acct-card").getBoundingClientRect(), over = box ? $$("button, p", box).filter((e) => e.getBoundingClientRect().right > cardR.right + 1).length : -1;
     check(`${trig}: its confirm fits its card at ${innerWidth} px`, !!box && over === 0, over); c.abort(); }
+  // Keyboard focus around a confirm (web/kit/confirm.mjs): in to its safe button, back to the button that opened it, and left alone by a redraw.
+  { const s = SCENARIOS["signed-in-several"]; let signin = s["/api/signin"];
+    const { c } = await draw({ ...s, "/api/signin": () => signin }, (path) => { if (path.endsWith("/signout")) signin = OUT; return { ok: true }; });
+    const act = (a) => $(`#acct-claude [data-act='${a}']`), on = () => document.activeElement, ask = () => $("#acct-claude .acct-confirm");
+    const words = () => `${on()?.dataset?.act ?? on()?.tagName}`, esc = () => on().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    act("signout").focus(); act("signout").click(); await wait();
+    check("Sign out: its confirm is named by its question", ask()?.getAttribute("aria-labelledby") && document.getElementById(ask().getAttribute("aria-labelledby")) === $("p", ask()));
+    check("Sign out: focus goes to Cancel", on() === act("signout-cancel"), words());
+    { const ring = getComputedStyle(on()), reach = parseFloat(ring.outlineWidth) + parseFloat(ring.outlineOffset), gap = on().getBoundingClientRect().left - act("signout-confirm").getBoundingClientRect().right;
+      check("Cancel's focus ring stays clear of the button beside it", ring.outlineStyle === "solid" && reach < gap, `${reach} px ring, ${gap} px gap`); }
+    act("signout-confirm").focus(); $$("#acct-ts button").find((b) => b.textContent.trim() === "Use an auth key instead").click(); await wait();
+    check("a redraw with the confirm open leaves focus alone", !!$("#acct-ts-key") && on() === act("signout-confirm"), words());
+    esc(); await wait(); check("Esc closes it and focus is back on Sign out", !ask() && on() === act("signout"), words());
+    act("remove").focus(); act("remove").click(); await wait(); check("Remove: focus goes to Keep it, never the red button", on() === act("remove-keep"), words());
+    on().click(); await wait(); check("Keep it: focus is back on Remove", !ask() && on() === act("remove"), words());
+    act("signout").focus(); act("signout").click(); await wait(); act("signout-confirm").focus(); act("signout-confirm").click(); await wait(80);
+    check("signed out: focus is on the card's Sign in with Claude, never lost", on()?.textContent.trim() === "Sign in with Claude", words()); c.abort(); }
   // Phone width: nothing wider than the screen, in every scenario.
   for (const [name, sc] of Object.entries(SCENARIOS)) { const { c } = await draw(sc);
     const over = $$("#main *").filter((e) => { const r = e.getBoundingClientRect(); return r.width && r.right > innerWidth + 1; }).map((e) => e.tagName + "." + (e.className || "")).slice(0, 3);

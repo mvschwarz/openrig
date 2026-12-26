@@ -14,6 +14,7 @@ Design record: kept by the product team. Edit here, then re-pin the consumers.
 - `openrig-shell.mjs`: `<openrig-shell>`, the app frame (header, tool strip, sidebar, main, drawer); its header comment is its contract.
 - `tabs.mjs`, `tree.mjs`, `copy.mjs`, `sparkline.mjs` (1.8.0): the behaviour behind the Studio app components: a real tablist, the sidebar
   tree's disclosures, one-click copy (the ref chip), and a metric tile's sparkline as an SVG string.
+- `confirm.mjs`: keyboard focus for a confirmation asked in place (`.or-notice.confirm`): its name, its safe button, Esc, and the way back.
 - `topology.mjs` (1.20.0): the one Agents tree model (`buildTopology`): machines, rigs, pods and seats, the viewer's own agents by where they run, people and Shared,
   with one order, one name per seat, one count and each action's reach from this entrance. Every entrance builds its tree from it.
 - `button-feel.mjs`: the button feel's behaviour (`installButtonFeel(window)`), for native form posts and button-styled links.
