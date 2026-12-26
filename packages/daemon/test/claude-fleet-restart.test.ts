@@ -13,8 +13,10 @@ interface Seat {
   outcome?: "restarted" | "not_started" | "incomplete" | "native_unknown";
   /** Successive send-readiness readings (the last repeats). */
   readiness?: string[];
-  /** Successive pane-only readings under the lease (the last repeats). */
+  /** Successive pane-only readings under the lease (the last repeats). `timed_out`, here or above: none completed in time. */
   pane?: string[];
+  /** #5480: the Claude version a `draft` pane-only reading names, when OpenRig hasn't recorded it. */
+  unrecordedVersion?: string;
   activity?: string;
   /** Held until released: a restart under way. */
   hold?: Promise<void>;
@@ -120,7 +122,8 @@ describe("fleet restart (#3766)", () => {
         const s = seats.get(seat)!;
         if (!opts.paneOnly) { clock += s.readingMs ?? 0; s.reads = (s.reads ?? 0) + 1; s.onReading?.(s.reads); } else { clock += s.paneMs ?? 0; s.onPane?.(); }
         const state = opts.paneOnly ? next(s.pane, "idle") : next(s.readiness, "idle");
-        return { state, detail: state };
+        if (state === "timed_out") return { state: "unknown", detail: "no observation completed", timedOut: true };
+        return { state, detail: state, ...(opts.paneOnly && state === "draft" && s.unrecordedVersion ? { unrecordedVersion: s.unrecordedVersion } : {}) };
       },
     };
   }
@@ -412,6 +415,57 @@ describe("fleet restart (#3766)", () => {
     expect(seats.get("d-claude@delta")!.fingerprint).toBe("fd");
     expect(runD!.results.map((r) => [r.seat, r.kind, r.detail])).toEqual([["d-claude@delta", "not_restarted_waiting",
       "not restarted: it read idle only after the wait ended"]]);
+  });
+
+  // #5480: a seat whose input box couldn't be read, because its pane shows a Claude version OpenRig hasn't recorded, was
+  // reported as busy. It reads idle, so nobody could tell why it was passed over.
+  const waited = async (name: string, waitForIdle: number, set: Seat, atRun: Partial<Seat> = {}) => {
+    fleetRuns.reset(); calls = []; seats = new Map();
+    db?.close(); db = createFullTestDb();
+    rig(name, [["a.claude", "claude-code"]]);
+    seats.set(`a-claude@${name}`, set);
+    const planned = await planFleet(deps(), { rigs: [name], waitForIdle });
+    if (!planned.ok) throw new Error(planned.message);
+    Object.assign(set, { reads: 0 }, atRun);
+    const accepted = fleetRuns.accept(deps(), { rigs: [name], digest: planned.plan.digest, reason: "update", waitForIdle });
+    if (!accepted.ok) throw new Error(accepted.message);
+    const run = await fleetRuns.settled(accepted.run.handle);
+    expect(run!.results).toHaveLength(1);
+    return { ...run!.results[0]!, singleSeatCommand: planned.plan.rows[0]!.singleSeatCommand };
+  };
+  const unrecordedOn = (rigName: string) => "not restarted: the pane shows Claude Code v2.1.300, a version OpenRig hasn't recorded, so its input box "
+    + "couldn't be read as empty. It wasn't seen busy then; check its input box for unsent text "
+    + `(\`rig capture a-claude@${rigName}\`), then restart it on its own.`;
+
+  it("idle-only: a seat showing an unrecorded Claude version is reported as that, not as busy, with its own restart command; a draft is as before", async () => {
+    const unrecorded = await waited("alpha", 60, { fingerprint: "fa", applies: true, pane: ["draft"], unrecordedVersion: "2.1.300" });
+    expect([unrecorded.kind, unrecorded.detail]).toEqual(["not_restarted_waiting", unrecordedOn("alpha")]);
+    expect(unrecorded.singleSeatCommand).toContain("rig seat restart a-claude@alpha");
+    expect(unrecorded.recovery).toEqual({ command: unrecorded.singleSeatCommand });
+    const draft = await waited("beta", 60, { fingerprint: "fb", applies: true, pane: ["draft"] });
+    expect([draft.kind, draft.detail]).toEqual(["not_restarted_waiting",
+      "not restarted: busy under the lease when the wait ended (unknown means not seen idle)"]);
+  });
+
+  it("idle-only: the unrecorded version is the reason only while it's what the last reading found", async () => {
+    // Seen busy after it: busy is the reason. (Reads: the run's own re-plan, its first pass, then its next.)
+    const busy = await waited("alpha", 60, { fingerprint: "fa", applies: true, pane: ["draft"], unrecordedVersion: "2.1.300" },
+      { readiness: ["idle", "idle", "running"] });
+    expect(busy.detail).toBe("not restarted: running when the wait ended (unknown means not seen idle)");
+    // The next idle reading outlasts the wait: the version is still why it wasn't restarted, not the wait.
+    const slow: Seat = { fingerprint: "fb", applies: true, pane: ["draft"], unrecordedVersion: "2.1.300" };
+    expect((await waited("beta", 60, slow, { onReading: (n) => { if (n === 2) slow.readingMs = 60_000; } })).detail).toBe(unrecordedOn("beta"));
+    // Every later reading times out, before the lease or under it: that says nothing about the seat, so the version stays.
+    expect((await waited("delta", 60, { fingerprint: "fd", applies: true, pane: ["draft"], unrecordedVersion: "2.1.300" },
+      { readiness: ["idle", "idle", "timed_out"] })).detail).toBe(unrecordedOn("delta"));
+    expect((await waited("epsilon", 60, { fingerprint: "fe", applies: true, pane: ["draft", "timed_out"], unrecordedVersion: "2.1.300" })).detail).toBe(unrecordedOn("epsilon"));
+    // A completed reading that can't tell (its session is gone, say) does take its place.
+    expect((await waited("zeta", 60, { fingerprint: "ff", applies: true, pane: ["draft"], unrecordedVersion: "2.1.300" },
+      { readiness: ["idle", "idle", "unknown"] })).detail).toBe("not restarted: unknown when the wait ended (unknown means not seen idle)");
+    // The banner scrolled away, and the box read empty only once the wait had ended.
+    const cleared: Seat = { fingerprint: "fc", applies: true, pane: ["draft", "idle"], unrecordedVersion: "2.1.300" };
+    expect((await waited("gamma", 60, cleared, { onPane: () => { if (cleared.pane!.length === 2) cleared.paneMs = 60_000; } })).detail)
+      .toBe("not restarted: it read idle only after the wait ended");
   });
 
   // PR #4488 review, round 4 (4813864344): a cancel accepted while a seat's idle reading is under way, or while its pane
