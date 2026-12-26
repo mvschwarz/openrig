@@ -13,7 +13,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { checkSeat, readRepair, repairAsk, wireContextRepairAnswers } from "../src/domain/context-check-service.js";
+import { checkSeat, readRepair, repairAsk, repairsDir, wireContextRepairAnswers } from "../src/domain/context-check-service.js";
 import { contextCheckRoutes } from "../src/routes/context-check.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -106,6 +106,26 @@ describe("a context repair in Needs you", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(readRepair(deps(), repairId)!.applied).toBeUndefined();
     expect((await answerRow(qitemId))?.resolution).toMatch(new RegExp(`^Accepted, but repair ${repairId} wasn't applied: .*changed`));
+  });
+
+  it("a seat that proposed the card learns the outcome on the answer that comes back to it, applied or not (#5439)", async () => {
+    const { qitemId, repairId } = await card(ASKER);
+    fs.appendFileSync(guidance, "A line someone added since the check.\n");
+    repo.writeRelayedAnswer({ qitemId, actorSession: "dev2-qa@acme", identityProvenance: "transport:v1", writerRuntime: undefined,
+      relay: { attributedTo: PERSON, text: "Yes, apply it", channel: "terminal", questionId: "repair", optionId: "accept" } } as never);
+    await new Promise((r) => setTimeout(r, 20));
+    const back = db.prepare("SELECT qitem_id AS id, state FROM queue_items WHERE reply_to = ? AND destination_session = ?").get(qitemId, ASKER) as { id: string; state: string };
+    expect(back.state, "the seat's answer stays the seat's to act on").toBe("pending");
+    expect(notes(back.id).join("\n")).toMatch(new RegExp(`Repair ${repairId} wasn't applied: .*changed`));
+  });
+
+  it("an Accept for a repair no longer kept here says so on its answer, not just that the history says why (#5439)", async () => {
+    const { qitemId, repairId } = await card();
+    fs.rmSync(path.join(repairsDir(path.join(root, "openrig")), `${repairId}.json`));
+    repo.writeRelayedAnswer({ qitemId, actorSession: ASKER, identityProvenance: "transport:v1", writerRuntime: undefined,
+      relay: { attributedTo: PERSON, text: "Yes, apply it", channel: "terminal", questionId: "repair", optionId: "accept" } } as never);
+    await new Promise((r) => setTimeout(r, 20));
+    expect((await answerRow(qitemId))?.resolution).toBe(`Accepted, but repair ${repairId} wasn't applied: That repair isn't kept on this machine. Run the check again for a current one.`);
   });
 
   it("changes nothing when the relayed answer is Not now", async () => {
