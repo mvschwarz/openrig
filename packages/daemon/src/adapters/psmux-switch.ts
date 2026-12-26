@@ -105,10 +105,14 @@ async function unhold(servers: string, pid: string, owner: string) {
   await retry(() => rmdir(join(servers, pid))).catch(() => {});
 }
 
-/** The servers whose folder has owner file `owner`. */
+/** The servers whose folder has owner file `owner`. Fails when it can't tell. */
 async function heldBy(servers: string, owner: string) {
-  const pids = (await readdir(servers).catch(() => [] as string[])).filter(pid => /^\d+$/.test(pid));
-  const held = await Promise.all(pids.map(pid => stat(join(servers, pid, owner)).then(() => true, () => false)));
+  const absent = (codes: string[]) => (error: unknown) => {
+    if (codes.includes(code(error) ?? "")) return null;
+    throw error;
+  };
+  const pids = ((await readdir(servers).catch(absent(["ENOENT"]))) ?? []).filter(pid => /^\d+$/.test(pid));
+  const held = await Promise.all(pids.map(pid => stat(join(servers, pid, owner)).catch(absent(["ENOENT", "ENOTDIR"]))));
   return pids.filter((_, i) => held[i]);
 }
 
@@ -176,12 +180,16 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
       const state = slots.map(s => s?.role ?? "-").join("");
       const index = states.indexOf(state);
       // Either end of an exchange, or one with the staged process gone: no rename of this pair is half done.
-      final = ["ON-", "NO-", "O--", "N--"].includes(state);
-      if (expected !== undefined && expected !== index) throw new Error("Unexpected runtime switch state " + state);
-      if (index === want || (direction !== "commit" && state === states[want]![0] + "--")) {
+      const steady = ["ON-", "NO-", "O--", "N--"].includes(state);
+      final = steady;
+      // After a wait the order is read afresh: a session may have exited, or a late rename landed.
+      if (expected !== undefined && !settled && expected !== index) throw new Error("Unexpected runtime switch state " + state);
+      if (index === want || ((direction !== "commit" || settled) && state === states[want]![0] + "--")) {
         // A rename psmux answered before making it may still land, sent here or for an earlier call: while this pair
-        // holds a server, wait, then read again.
-        if (!settled && (await heldBy(servers, owner)).length) { await io.settle(); settled = true; continue; }
+        // holds a server, or may, wait, then read again.
+        if (!settled && await heldBy(servers, owner).then(held => held.length > 0, () => true)) {
+          await io.settle(); settled = true; continue;
+        }
         return { current: io.address(canonical, slots[0]!.pane),
           retiring: slots[1] ? io.address(staging, slots[1].pane) : null };
       }
@@ -193,8 +201,10 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
       const [a, b] = loneOld ? [state.indexOf("O"), 0] as const : moves[forward ? index : index - 1]!;
       const [from, to] = forward || loneOld ? [a, b] : [b, a];
       const values = slots[from]!.values;
-      // Only a detached session with one pane is renamed.
-      if (values.slice(6).join("|") !== "0|1|1") throw new Error("Expected the exact detached single-pane session " + names[from]);
+      // Only a detached session with one pane is renamed, and a commit renames each one it finds.
+      for (const [i, slot] of slots.entries())
+        if (slot && (i === from || direction === "commit") && slot.values.slice(6).join("|") !== "0|1|1")
+          throw new Error("Expected the exact detached single-pane session " + names[i]);
       const condition = fields.map((f, i) => "#{==:#{" + f + "}," + values[i] + "}")
         .reduceRight((right, left) => "#{&&:" + left + "," + right + "}");
       const bodies = await pidBodies(registry);
@@ -207,7 +217,10 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
       settled = false;
       const result = await io.run(["-t", "=" + names[from], "if-shell", "-F", condition,
         "rename-session " + names[to], "display-message -p switch-refused"]);
-      if (result.includes("switch-refused")) { renamed = before; throw new Error("The native session changed before rename."); }
+      if (result.includes("switch-refused")) {
+        renamed = before; final = steady;
+        throw new Error("The native session changed before rename.");
+      }
       expected = loneOld ? undefined : index + (forward ? 1 : -1);
     }
     throw new Error("Incomplete native session exchange.");
@@ -217,7 +230,7 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
     // In any other order a rename may still land: the holds stay until this pair's recovery reads a final one. In a
     // final order they go, including any this call placed before a hold or the lease failed.
     if (final) {
-      const held = await heldBy(servers, owner);
+      const held = await heldBy(servers, owner).catch(() => [] as string[]);
       // Even with no rename sent here: one psmux queued for an earlier call may still be landing.
       if (held.length && !settled) await io.settle();
       for (const pid of held) await unhold(servers, pid, owner).catch(() => {});

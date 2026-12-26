@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { rmdir, unlink } from "node:fs/promises";
+import { readdir, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { arrangeSessions, dropLeakedHolds, type NativeSwitch } from "../src/adap
 // hold one open.
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, unlink: vi.fn(actual.unlink), rmdir: vi.fn(actual.rmdir) };
+  return { ...actual, unlink: vi.fn(actual.unlink), rmdir: vi.fn(actual.rmdir), readdir: vi.fn(actual.readdir) };
 });
 const busy = () => Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
 
@@ -37,7 +37,7 @@ function fixture() {
   mkdirSync(servers);
   const file = (name: string, extension: string) => join(registry, `test__${name}.${extension}`);
   type Markers = Record<string, string | Record<string, string>>;
-  const flags = { fail: 0, late: 0, count: 0, attached: 0, wrong: false, badPid: false, refuse: 0,
+  const flags = { fail: 0, late: 0, count: 0, attached: 0, attachedTo: "", wrong: false, badPid: false, refuse: 0,
     landing: undefined as (() => void) | undefined,
     gaps: [] as Markers[], readHeld: [] as Markers[], settled: [] as Markers[] };
   const publish = (name: string, id: number) => {
@@ -66,7 +66,7 @@ function fixture() {
       const entry = entries.get(name)!;
       if (args[2] === "display-message") {
         return [name, "$" + entry.id, 100 + entry.id, 11, "%1", flags.badPid && flags.count ? 999 : 300 + entry.id,
-          flags.attached, 1, 1].join("|");
+          flags.attachedTo === name ? 1 : flags.attached, 1, 1].join("|");
       }
       expect(args[2]).toBe("if-shell");
       expect(args[4]).toContain("#{==:#{session_name}," + name + "}");
@@ -137,6 +137,43 @@ describe("Windows session exchange", () => {
     expect(await arrangeSessions(pair, "rollback", io)).toEqual({ current: pair.oldPane, retiring: null });
     expect([...entries.keys()]).toEqual([canonical]);
     expect(entries.get(canonical)!.gen).toBe("first");
+  });
+  it("accepts the predecessor alone when the successor exits during the rollback's wait", async () => {
+    const { entries, io, flags } = fixture();
+    await arrangeSessions(pair, "commit", io);
+    flags.landing = () => { entries.delete(staging); };
+    expect(await arrangeSessions(pair, "rollback", io)).toEqual({ current: pair.oldPane, retiring: null });
+    expect([...entries.keys()]).toEqual([canonical]);
+    expect(entries.get(canonical)!.gen).toBe("first");
+  });
+  it("commits with the successor alone when the predecessor exits during the commit's wait", async () => {
+    const { entries, io, flags, markers } = fixture();
+    flags.landing = () => { entries.delete(staging); };
+    expect(await arrangeSessions(pair, "commit", io)).toEqual({ current: pair.oldPane, retiring: null });
+    expect([...entries.keys()]).toEqual([canonical]);
+    expect(entries.get(canonical)!.gen).toBe("second");
+    expect(markers()).toEqual({});
+  });
+  it("checks every session a commit renames before its first rename", async () => {
+    const { io, flags, markers } = fixture();
+    flags.attachedTo = staging;
+    const commit = arrangeSessions(pair, "commit", io);
+    await expect(commit).rejects.toMatchObject({ renamed: false, message: expect.stringContaining(staging) });
+    expect(flags.count).toBe(0);
+    expect(markers()).toEqual(bothClaimed);
+  });
+  it("releases its holds, after a wait, when psmux refuses its first rename", async () => {
+    const { io, flags, markers } = fixture();
+    flags.refuse = 1;
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toMatchObject({ renamed: false });
+    expect(flags.settled).toEqual([bothHeld]);
+    expect(markers()).toEqual({});
+  });
+  it("waits before accepting the original order when it can't read which servers it holds", async () => {
+    const { io, flags } = fixture();
+    vi.mocked(readdir).mockRejectedValueOnce(Object.assign(new Error("EIO: i/o error"), { code: "EIO" }));
+    expect(await arrangeSessions(pair, "rollback", io)).toEqual({ current: pair.oldPane, retiring: pair.nextPane });
+    expect(flags.settled).toHaveLength(1);
   });
   it.each(["rollback", "finish"] as const)("accepts an attached seat when its %s has nothing to rename", async direction => {
     const { io, flags } = fixture();

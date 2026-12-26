@@ -397,12 +397,13 @@ describe("live seat runtime switch", () => {
       expect(openSwitch()).toMatchObject({ phase: "abandoned" });
     });
     it("the renamed successor keeps the fresh-pane standing its launch gave it, as a swapped tmux pane keeps its id", async () => {
-      const guard = { ownsLifecycle: vi.fn(() => true), rebindLifecycle: vi.fn(), noteFreshLifecyclePane: vi.fn() };
+      const guard = { ownsLifecycle: vi.fn(() => true), rebindLifecycle: vi.fn(), moveFreshLifecyclePane: vi.fn() };
       const native = nativeTmux(async () => ({ ok: true, pane: "psmux:seat:%1" }), guard);
       const svc = service({ tmuxAdapter: native }); successorConfirms(svc);
       expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x" })).toMatchObject({ ok: true, changed: true });
-      expect(guard.noteFreshLifecyclePane).toHaveBeenCalledWith(nodeId, "psmux:seat:%1");
-      expect(guard.rebindLifecycle.mock.invocationCallOrder[0]).toBeLessThan(guard.noteFreshLifecyclePane.mock.invocationCallOrder[0]!);
+      // From the staged pane its launch noted (%5) to the renamed one: the guard moves a note only if there is one.
+      expect(guard.moveFreshLifecyclePane).toHaveBeenCalledWith(nodeId, "%5", "psmux:seat:%1");
+      expect(guard.rebindLifecycle.mock.invocationCallOrder[0]).toBeLessThan(guard.moveFreshLifecyclePane.mock.invocationCallOrder[0]!);
     });
   });
 
@@ -2434,6 +2435,19 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true });
       expect(native.arrangeSwitch).toHaveBeenCalledWith(expect.objectContaining({ staging: "openrig-switch-sw1" }), "rollback");
       expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
+    });
+
+    it("on native Windows, a successor left alone at the seat isn't taken for the predecessor whose pane number it shares", async () => {
+      record("confirmed");
+      panes.clear();
+      // psmux numbers each server's panes from %1, so the successor under the seat's name reads as the predecessor's pane.
+      panes.set(SEAT, "%0");
+      clock = Date.parse("2026-10-24T03:00:01Z");
+      const native = nativeTmux(async () => ({ ok: false, message: "Cannot reconcile native sessions in state N--", renamed: false }));
+      expect(await service({ tmuxAdapter: native }).recover(nodeId))
+        .toMatchObject({ ok: false, code: "runtime_switch_pending", message: expect.stringMatching(/Cannot reconcile/) });
+      expect(openSwitch()).toMatchObject({ phase: "confirmed" });
+      expect(fakeTmux.killSession).not.toHaveBeenCalled();
     });
 
     it.each(["openrig-switch-sw1", "openrig-switch-sw1-hold"])("on native Windows, a switch that can't be put back while %s is left stays for recovery", async left => {

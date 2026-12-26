@@ -798,9 +798,9 @@ export class SeatRuntimeSwitchService {
       return abandon(`The commit failed: ${(error as Error).message}.`);
     }
     tmux.deliveryGuard?.rebindLifecycle(node.id);
-    // psmux addresses a pane by its session's name: the renamed successor is still the fresh pane its launch noted, as a
-    // swapped tmux pane keeps its id.
-    if (native) tmux.deliveryGuard?.noteFreshLifecyclePane(node.id, boundPane);
+    // psmux addresses a pane by its session's name: the renamed successor keeps the fresh standing its launch noted,
+    // as a swapped tmux pane keeps its id.
+    if (native) tmux.deliveryGuard?.moveFreshLifecyclePane(node.id, successorPane!, boundPane);
     for (const step of committed.afterCommit) { try { step(); } catch { /* the committed record is authoritative */ } }
     try { this.deps.activityOracle?.declareOccupantSwap(node.id, successorGeneration); } catch { /* the committed record is authoritative */ }
     for (const event of [...committed.notifications, committed.event]) this.deps.eventBus.notifySubscribers(event);
@@ -1110,9 +1110,10 @@ export class SeatRuntimeSwitchService {
         oldGeneration: row.predecessor_generation, nextGeneration: row.successor_generation,
         oldPane: row.predecessor_pane, nextPane: row.successor_pane }, row.committed_at ? "finish" : "rollback");
       if (!settled.ok) {
-        // Before commit, with neither of the switch's own sessions left (a restart took them, say), there is no rename to
-        // undo: the checks below decide, as on any other platform.
-        const left = row.committed_at ? [] : await Promise.all([row.staging_session, parkingName(row.staging_session)]
+        // Before commit, with none of the three sessions left (a restart took them, say), there is no rename to undo: the
+        // checks below decide, as on any other platform. Not with the seat's session left: psmux numbers each server's
+        // panes from %1, so a successor alone under the seat's name would pass for the predecessor's pane.
+        const left = row.committed_at ? [] : await Promise.all([row.canonical_session, row.staging_session, parkingName(row.staging_session)]
           .map((name) => tmux.probeSession(name).then((probe) => probe.state, () => "unknown")));
         if (row.committed_at || left.some((state) => state !== "absent")) return stuck(settled.message);
       } else if (row.committed_at) committedPane = settled.pane;
