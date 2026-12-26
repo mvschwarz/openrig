@@ -811,11 +811,14 @@ export class SuccessorSessionLauncher {
    *  hard-coded set here false-refused AFTER the destructive cutover). One bounded retry absorbs
    *  shell spawn latency; a null probe counts as unverified (refuse, never assume). */
   private async verifyPaneIsBlankShell(paneId: string, expectedShell: string): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+    // On native Windows OpenRig's loader is Windows PowerShell, so that name may be the loader before its shell starts.
+    const named = (name: string | null) => !!name && isShellForeground(name, expectedShell)
+      && !(this.tmuxAdapter.isNativeWindows && name.toLowerCase() === "powershell");
     let observed = await this.tmuxAdapter.getPaneCommand(paneId);
-    if (observed && isShellForeground(observed, expectedShell)) return { ok: true };
+    if (named(observed)) return { ok: true };
     await this.sleep(this.exitPollMs);
     observed = await this.tmuxAdapter.getPaneCommand(paneId);
-    if (observed && isShellForeground(observed, expectedShell)) return { ok: true };
+    if (named(observed)) return { ok: true };
     if (this.tmuxAdapter.isNativeWindows) return this.verifyWindowsPaneIsBlankShell(paneId, observed);
     return { ok: false, observed };
   }
