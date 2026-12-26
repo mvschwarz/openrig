@@ -185,10 +185,11 @@ window.harness = { run: async () => {
   // The first page is a screenful: a newest window with fewer than ~20 exchanges fills itself once, right after it paints.
   mode = "paging"; start = 100; end = 120; api.firstPage = undefined;
   const reads0 = olderCalls;
-  await open(); await until(() => numbers().length > 20);
-  check("the first page fills itself once to a screenful, after its first paint", numbers()[0] === 90 && numbers().length === 30 && olderCalls === reads0 + 1, `${numbers()[0]}..${numbers().at(-1)}, ${olderCalls - reads0} page reads`);
+  await open(); await until(() => numbers().length >= 40);
+  // Pages of 10 messages, 5 of them the person's: 10 in the newest window, then two presses reach 20.
+  check("the first page fills itself to ~20 exchanges after its first paint, pressing again while short", numbers()[0] === 80 && numbers().length === 40 && olderCalls === reads0 + 2, `${numbers()[0]}..${numbers().at(-1)}, ${olderCalls - reads0} page reads`);
   await wait(300);
-  check("and only once", olderCalls === reads0 + 1 && numbers()[0] === 90, `${olderCalls - reads0} page reads`);
+  check("and stops there", olderCalls === reads0 + 2 && numbers()[0] === 80, `${olderCalls - reads0} page reads`);
   api.firstPage = 0;
   // A wake event and an early hit: a wake event just before a tool hit is the row outlined; a hit before every shown message outlines the first one,
   // "just after it"; a hit with no time outlines nothing and says only that tool output isn't shown.
@@ -238,8 +239,9 @@ window.harness = { run: async () => {
   check("a hit on an OpenRig notice opens its fold and outlines that line", hit12?.getAttribute("data-mid") === "qa-notice" && !!hit12?.closest("details[open]"), hit12?.outerHTML.slice(0, 80));
   api.read = readBefore;
   // A hit clicked while the first page's fill is reading: held, then opened when the read lands.
-  let releaseFill; const older0 = api.older;
-  api.older = (p) => new Promise((res) => { releaseFill = () => res(older0(p)); });
+  // Only the fill's first read is held; once released, the fill's further presses read at once.
+  let releaseFill, held = true; const older0 = api.older;
+  api.older = (p) => (held ? new Promise((res) => { releaseFill = () => { held = false; res(older0(p)); }; }) : older0(p));
   api.firstPage = undefined;
   api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 11000, id: "qa-110", from: "agent", snippet: "History message 110: …" }], done: true });
   await open(); await until(() => numbers().length === 20 && releaseFill);
