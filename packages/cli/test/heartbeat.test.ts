@@ -83,6 +83,39 @@ describe("rig heartbeat", () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    { checkout: "11:59:45", proof: null, expected: "checked-out" },
+    { checkout: "11:59:45", proof: "11:59:00", expected: "checked-out" },
+    { checkout: "11:50:00", proof: "11:49:00", expected: "unproven" },
+    { checkout: "11:59:45", proof: "11:59:50", expected: "proven-active" },
+  ])("scopes heartbeat to the current checkout: $expected, prior proof $proof", ({ checkout, proof, expected }) => {
+    writeQueue(root, "alpha", "dev", "impl", queue([
+      entry({ id: "reclaimed", state: "in-progress", body: [
+        "2026-04-24T08:00:00Z - in-progress",
+        "2026-04-24T09:00:00Z - pending",
+        ...(proof ? [`2026-04-24T${proof}Z - proof: updated src/task.ts`] : []),
+        `2026-04-24T${checkout}Z - in-progress`,
+      ].join("\n") }),
+    ]));
+    const [item] = analyzeHeartbeat({ sharedDocsRoot: root, now: NOW, firstProofSeconds: 60, heartbeatSeconds: 3600 }).items;
+    expect(item?.checkoutAt).toBe(`2026-04-24T${checkout}Z`);
+    expect(item?.executionState).toBe(expected);
+    if (expected === "proven-active") expect(item?.lastProof?.at).toBe(`2026-04-24T${proof}Z`);
+    else expect(item?.lastProof).toBeNull();
+  });
+
+  it("does not restart a checkout when a proof note repeats in-progress", () => {
+    writeQueue(root, "alpha", "dev", "impl", queue([
+      entry({ id: "continuous", state: "in-progress", body: [
+        "2026-04-24T08:00:00Z - in-progress",
+        "2026-04-24T11:59:00Z - in-progress; proof: updated src/task.ts",
+      ].join("\n") }),
+    ]));
+    const [item] = analyzeHeartbeat({ sharedDocsRoot: root, now: NOW }).items;
+    expect(item?.checkoutAt).toBe("2026-04-24T08:00:00Z");
+    expect(item?.executionState).toBe("proven-active");
+  });
+
   it("keeps the task after an entry with no body", () => {
     writeQueue(root, "alpha", "dev", "impl", queue([
       "---", "id: previous", "state: done", "---",
