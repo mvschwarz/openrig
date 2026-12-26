@@ -841,6 +841,15 @@ describe("GET /api/sessions/:sessionName/generation-record — the consumption-b
       expect(body.scannedAt).toBe("2026-12-15T08:00:00.000Z");   // line 5: 5 % 20 = 5
     });
 
+    it("takes the next line's time when the line it stopped at has none", async () => {
+      const dated = (n: number) => JSON.stringify({ type: "user", sessionId: "gen-find", timestamp: `2026-12-${String(10 + n).padStart(2, "0")}T08:00:00.000Z`, message: { role: "user", content: `${n}: zebra` } }) + "\n";
+      const undated = (n: number) => JSON.stringify({ type: "user", sessionId: "gen-find", message: { role: "user", content: `${n}: zebra` } }) + "\n";
+      const lines = Array.from({ length: 65 }, (_, i) => (i === 5 ? undated(i) : dated(i % 20)));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const body = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found & { scannedAt?: string };
+      expect(body.scannedAt).toBe("2026-12-16T08:00:00.000Z");   // line 5 has none; line 6's
+    });
+
     it("answers a line too long to send by its offset, size and head, never skipping it", async () => {
       const long = JSON.stringify({ type: "assistant", sessionId: "gen-find", message: { role: "assistant", content: [{ type: "text", text: "x".repeat(300 * 1024) + " zebra" }] } }) + "\n";
       const lines = [say(0, "zebra"), long, say(2, "horse")];

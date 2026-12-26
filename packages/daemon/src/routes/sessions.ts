@@ -1038,8 +1038,9 @@ async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { 
     await new Promise((r) => setImmediate(r));
   }
   const scannedFrom = Math.max(e, o.since);
-  // When the line the scan stopped at was written (its "timestamp", in its first bytes), so a page can say how far back it has looked.
-  const at = scannedFrom > o.since ? /"timestamp"\s*:\s*"([0-9T:.+\-Z]{10,40})"/.exec((await read(scannedFrom, Math.min(o.end, scannedFrom + FIND_HEAD))).toString("latin1"))?.[1] : undefined;
+  // When the line the scan stopped at was written, so a page can say how far back it has looked: the first "timestamp" from there on, in
+  // the next 64 KiB (a line with none, a tool result say, takes the next line's).
+  const at = scannedFrom > o.since ? /"timestamp"\s*:\s*"([0-9T:.+\-Z]{10,40})"/.exec((await read(scannedFrom, Math.min(o.end, scannedFrom + 16 * FIND_HEAD))).toString("latin1"))?.[1] : undefined;
   return { hits, scannedFrom, done: e <= o.since, ...(at && Number.isFinite(Date.parse(at)) ? { scannedAt: at } : {}) };
 }
 
