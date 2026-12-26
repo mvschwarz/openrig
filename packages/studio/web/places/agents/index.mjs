@@ -1562,6 +1562,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // A phone's character that xterm drops (iOS Safari's keyCode 229 order) still goes; no suggestion bar fills xterm's input.
       term.textarea?.setAttribute("autocomplete", "off");
       typedFallback({ root: tv, textarea: term.textarea, count: () => conn.typed, send: (d) => conn.input(d), signal });
+      // A paste goes as text, never as a key (a pasted "1" doesn't pick option 1): marked before xterm's own paste handler runs.
+      tv?.addEventListener("paste", () => conn.pasted(), { capture: true, signal });
     }
     // Fit to my phone (./term-fit-phone.mjs): offered while typing; whoever holds it is shown to every viewer, with a way to give it back.
     const tfit = el.querySelector("#tfit");

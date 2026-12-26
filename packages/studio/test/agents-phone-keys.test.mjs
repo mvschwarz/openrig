@@ -313,7 +313,7 @@ test("All agents on a phone: the locations fold into one row, so the agents show
   assert.match(pinned, /data-key="pinned"[\s\S]*<details/, "pinned agents keep their own row, above the fold"); assert.match(pinned, /<summary>[\s\S]*or-dot waiting[\s\S]*<\/summary>/, "what needs you inside shows on the folded row");
   const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
   assert.match(css, /openrig-shell\[narrow\] \.v2-chips\{flex-wrap:nowrap;overflow-x:auto/, "the chips keep to one line"); assert.match(css, /openrig-shell\[narrow\] \.v2-chips > \.v2-chip-zero\{display:none\}/);
-  assert.match(css, /\.v2-chips > \.or-chip\[aria-pressed="true"\]\{position:sticky;left:0;right:0/, "the picked chip stays in sight (dev1)");
+  assert.match(css, /\.v2-chips > \.or-chip\[aria-pressed="true"\]\{position:sticky;left:0;right:0/, "the picked chip stays in sight");
 });
 
 test("the main view: the search above the chips; typing narrows the cards and the chips' counts; nothing found says what was typed", async () => {
@@ -329,4 +329,26 @@ test("the main view: the search above the chips; typing narrows the cards and th
   const nothing = await drawMain("zzz");
   assert.ok(nothing.includes(`<p class="v2-none" role="status" data-main-none>No agents match 'zzz'</p>`), "nothing found says what was typed");
   assert.equal(VWORDS.noneFound("zzz"), "No agents match 'zzz'");
+});
+
+test("a paste is never a key press: one pasted digit goes as text, while a typed one picks", async () => {
+  const term = fakeTerm(), ws = fakeSocket();
+  const conn = termConnection({ connect: () => ws, term, typing: true, onState: () => {} });
+  ws.readyState = 1; ws.onopen();
+  conn.pasted(); term.type("1");
+  assert.deepEqual(ws.sent, [{ type: "text", text: "1" }], "a clipboard holding '1' doesn't choose option 1");
+  await new Promise((r) => setTimeout(r, 5));
+  term.type("1");
+  assert.deepEqual(ws.sent.at(-1), { type: "keys", keys: ["1"] }, "after the paste, a typed digit is a key again");
+  assert.equal(conn.typed, 2);
+});
+
+test("two overlapping touches on the key row: each swallows its own click, so neither key goes twice", () => {
+  const row = fakeRow(), sent = [];
+  wireKeyRow(row, (d) => sent.push(d));
+  row.fire("pointerdown", row.ev(row.button("down"))); row.fire("pointerdown", row.ev(row.button("enter")));
+  row.fire("click", row.ev(row.button("down"))); row.fire("click", row.ev(row.button("enter")));
+  assert.deepEqual(sent, ["\x1b[B", "\r"], "two presses, two keys, never a third");
+  row.fire("click", row.ev(row.button("tab")));
+  assert.deepEqual(sent, ["\x1b[B", "\r", "\t"], "a keyboard's click afterwards still sends");
 });

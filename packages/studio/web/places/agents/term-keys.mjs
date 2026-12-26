@@ -36,12 +36,14 @@ export function wireKeyRow(row, send, signal) {
   if (!row || typeof row.addEventListener !== "function") return;
   const opts = signal ? { signal } : {};
   const dataOf = (/** @type {any} */ e) => { const b = e?.target?.closest?.("[data-term-key]"); return b && !b.disabled ? KEY_ROW.find((k) => k.key === b.dataset.termKey) ?? null : null; };
-  let pressed = false;   // a pointer press already sent; its click is swallowed
-  row.addEventListener("pointerdown", (/** @type {any} */ e) => { const k = dataOf(e); if (!k) return; e.preventDefault(); pressed = true; send(k.data); }, opts);
-  row.addEventListener("pointercancel", () => { pressed = false; }, opts);
+  // Pointer presses already sent, whose clicks are still to come and are swallowed, one each: a count, so two overlapping touches (two
+  // thumbs, ↓ then Enter) each swallow their own click and neither key goes twice.
+  let pressed = 0;
+  row.addEventListener("pointerdown", (/** @type {any} */ e) => { const k = dataOf(e); if (!k) return; e.preventDefault(); pressed++; send(k.data); }, opts);
+  row.addEventListener("pointercancel", () => { pressed = Math.max(0, pressed - 1); }, opts);
   // The mouse event a pointer press brings would move the focus too.
   row.addEventListener("mousedown", (/** @type {any} */ e) => { if (dataOf(e)) e.preventDefault(); }, opts);
-  row.addEventListener("click", (/** @type {any} */ e) => { const k = dataOf(e); if (!k) return; e.preventDefault(); if (pressed) { pressed = false; return; } send(k.data); }, opts);
+  row.addEventListener("click", (/** @type {any} */ e) => { const k = dataOf(e); if (!k) return; e.preventDefault(); if (pressed) { pressed--; return; } send(k.data); }, opts);
 }
 
 /** While the phone keyboard covers this much of the screen or more, it's up. */

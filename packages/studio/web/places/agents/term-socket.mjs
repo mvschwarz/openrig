@@ -68,8 +68,13 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
   // The phone's key row and the characters a phone's keyboard got past xterm (./term-keys.mjs) come in through the same door (input), so
   // they follow the same rule. typed: how many times xterm handed input on (typedFallback tells from it whether xterm took a character).
   let typed = 0;
-  const input = (/** @type {string} */ d) => { if (typing && state === "open" && ws?.readyState === OPEN) ws.send(JSON.stringify(frameFor(d))); };
-  if (typing) term.onData((d) => { typed++; input(d); });
+  const open1 = () => typing && state === "open" && ws?.readyState === OPEN;
+  const input = (/** @type {string} */ d) => { if (open1()) ws.send(JSON.stringify(frameFor(d))); };
+  // A paste is never a key press: what xterm hands on inside a paste event (pasted(), from the page's capture-phase paste listener) goes as
+  // text, even one lone digit, so a "1" on the clipboard never picks option 1 at a menu. xterm hands a paste on within that same event, and
+  // the mark lasts until the next task.
+  let pasting = false;
+  if (typing) term.onData((d) => { typed++; if (pasting) { if (open1()) ws.send(JSON.stringify({ type: "text", text: d })); } else input(d); });
   open();
   return {
     /** A new socket (the old one, if any, is let go first and can't change the state any more). */
@@ -78,6 +83,8 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     send(frame) { if (state === "open" && ws?.readyState === OPEN) ws.send(JSON.stringify(frame)); },
     /** Input from outside xterm (the key row, a character xterm dropped): sent as xterm's own would be, only in Type and while open. */
     input,
+    /** A paste event is starting in the terminal: what xterm hands on until the next task is a paste, sent as text. */
+    pasted() { pasting = true; setTimeout(() => { pasting = false; }, 0); },
     get typed() { return typed; },
     /** The tab is going away: let the socket go quietly. */
     close() { gen++; try { ws?.close(); } catch { /* closed */ } },
