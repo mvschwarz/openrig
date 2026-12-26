@@ -75,6 +75,9 @@ export type ArgvExecFn = ((argv: string[], options?: {
   env?: Readonly<Record<string,string|undefined>>;
   /** A shorter deadline for this one call; the command is ended at it, as at the usual one. */
   timeoutMs?: number;
+  /** Ends the command when the signal fires (as at a timeout), so a caller's own deadline
+   *  can end an in-flight read without waiting out the exec's usual budget. */
+  signal?: AbortSignal;
 }) => Promise<string>) & {
   supportsEnvironment?: true;
 };
@@ -210,6 +213,24 @@ export interface TmuxClient {
   session: string;
 }
 
+/** A tmux client with its terminal size, for seat-pin drift reporting. `width`/`height` are the
+ *  client terminal's cells — the tile shell reads the same pair as `stty size` — and are null when
+ *  tmux reports no readable size. `flags` is tmux's own comma list (`client_flags`). */
+export interface TmuxClientSize {
+  name: string;
+  pid: number | null;
+  session: string;
+  /** The attached session's instance id: the pin report matches clients to windows by it, so a
+   *  session recreated under the same name between reads cannot cross instances. */
+  sessionId: string;
+  /** The tmux server's pid: with sessionId, the full instance identity (a restart reuses $N). */
+  serverPid: string;
+  width: number | null;
+  height: number | null;
+  readOnly: boolean;
+  flags: string;
+}
+
 /**
  * Result of a classified session probe (OPR.0.5.4.2). `absent` carries
  * positive tmux evidence; `transport_unavailable` means the tmux server could
@@ -270,6 +291,41 @@ const CLIENT_FORMAT = [
   "#{client_name}",
   "#{client_session}",
 ].join(TMUX_FIELD_SEPARATOR);
+/** The fields `parseClientSizeLine` reads, one `list-clients -F` line each. */
+export const CLIENT_SIZE_FORMAT = [
+  "#{client_name}",
+  "#{client_pid}",
+  "#{client_session}",
+  "#{session_id}",
+  "#{client_width}",
+  "#{client_height}",
+  "#{client_readonly}",
+  "#{client_flags}",
+  // The server's pid: with session_id, the full instance identity — a restarted server reuses
+  // $N session ids, so the pin report must not match a client snapshot to a new server's window.
+  "#{pid}",
+].join(TMUX_FIELD_SEPARATOR);
+
+export function parseClientSizeLine(line: string): TmuxClientSize | null {
+  const parts = line.split(TMUX_FIELD_SEPARATOR);
+  if (parts.length < 9) return null;
+  // The session runs to the six trailing fields, so a separator inside a session
+  // name stays part of it (the same assumption CLIENT_FORMAT makes the other way).
+  const session = parts.slice(2, -6).join(TMUX_FIELD_SEPARATOR);
+  if (session === "") return null;
+  const number = (value: string): number | null => (/^\d+$/.test(value) ? Number(value) : null);
+  return {
+    name: parts[0]!,
+    pid: number(parts[1]!),
+    session,
+    sessionId: parts.at(-6) ?? "",
+    serverPid: parts.at(-1) ?? "",
+    width: number(parts.at(-5)!),
+    height: number(parts.at(-4)!),
+    readOnly: parts.at(-3) === "1",
+    flags: parts.at(-2) ?? "",
+  };
+}
 const CURSOR_FORMAT = [
   "#{cursor_x}",
   "#{cursor_y}",
@@ -3949,6 +4005,19 @@ export class TmuxAdapter {
       return n;
     } catch {
       return null;
+    }
+  }
+
+  /** The server's clients with their terminal sizes, for seat-pin drift reporting. VIEW-ONLY:
+   *  `list-clients` and nothing else. A server that is not running yields [] like `listClients`. */
+  async listClientSizes(): Promise<TmuxClientSize[]> {
+    try {
+      const output = await this.run(["tmux", "list-clients", "-F", CLIENT_SIZE_FORMAT],
+        `tmux list-clients -F "${CLIENT_SIZE_FORMAT}"`);
+      return parseLines(output, parseClientSizeLine);
+    } catch (err) {
+      if (isNoServerError(err) || isTmuxTransportAbsentError(err)) return [];
+      throw err;
     }
   }
 

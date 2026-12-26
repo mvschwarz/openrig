@@ -130,6 +130,13 @@ fix later would be taken for OpenRig's pin. A seat an
 older tile had already shrunk is pinned at that size; to pin it at another
 size, set the record and the size together:
 `tmux set-window-option -t <window> @openrig-pin-width 160 \; set-window-option -t <window> @openrig-pin-height 50 \; resize-window -t <window> -x 160 -y 50`.
+`rig terminal status --json` reports each pinned seat's drift in its `pins` array: the
+recorded pin, the comparable tiles' single size when there is exactly one, and a `state` of
+`in-sync`, `drift` (one size, different from the pin), `ambiguous` (two or more sizes — never
+picking one), or `unknown` (no comparable tile). A layout change can therefore be seen before
+it is fixed. Windows someone sized by hand (`manual` with no pin record) are only counted, in
+`handFixed`, and never reported as drift. The report is strictly read-only — it never changes
+an option, a hook or a size.
 A Herdr tile leaves a window someone else made `manual` (no `@openrig-pin-width`)
 as it is, hooks included. While a seat is pinned, a readable capture reads it as
 it is instead of resizing it for the read (and names the command that drops

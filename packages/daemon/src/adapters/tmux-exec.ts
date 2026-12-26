@@ -153,7 +153,7 @@ export const execArgvCommand: ArgvExecFn = async (argv, options): Promise<string
       if(value===undefined)delete env[key];else env[key]=value;
     }
   }
-  const opts = { ...tmuxExecOptions(), env };
+  const opts = { ...tmuxExecOptions(), env, ...(options?.signal ? { signal: options.signal } : {}) };
   if (options?.timeoutMs !== undefined) opts.timeout = Math.max(1, Math.min(opts.timeout, options.timeoutMs));
   const run = async (file: string | null) => {
     const command = process.platform === "win32" ? { file: file ?? bin, args } : tmuxServerStartCommand(mayStartTmuxServer(args) ? bin : file ?? bin, args);
