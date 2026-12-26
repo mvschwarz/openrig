@@ -62,6 +62,9 @@ on:
       - packages/daemon/src/adapters/omp-seat-protocol.ts
       - packages/daemon/src/adapters/omp-tui-resume.ts
       - packages/daemon/src/adapters/omp-tui-runtime-adapter.ts
+      - packages/daemon/src/adapters/codex-runtime-adapter.ts
+      - packages/daemon/src/domain/model-divergence/current-generation-record.ts
+      - packages/daemon/src/domain/resume-metadata-refresher.ts
       - packages/daemon/src/adapters/psmux.ts
       - packages/daemon/src/adapters/tmux.ts
       - packages/daemon/src/domain/native-process-lineage.ts
@@ -69,6 +72,8 @@ on:
       - packages/daemon/test/omp-runner-native-dispatch.test.ts
       - packages/daemon/test/omp-tui-native-launch.test.ts
       - packages/daemon/test/pi-runner-native-dispatch.test.ts
+      - packages/daemon/test/process-descendants.test.ts
+      - packages/daemon/test/process-descendants-probe.mjs
       - packages/daemon/test/pi-community-native-dispatch.test.ts
       - packages/daemon/test/pi-community-native-runner.test.ts
       - packages/daemon/test/windows-owned-text-temp.test.ts
@@ -134,3 +139,5 @@ jobs:
           npm run test -w packages/daemon --
           test/pi-community-native-dispatch.test.ts
           test/pi-community-native-runner.test.ts
+      - name: Test process walks over reused Windows process IDs
+        run: npm run test -w packages/daemon -- test/process-descendants.test.ts
