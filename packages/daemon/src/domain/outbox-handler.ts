@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ExpectedActivity, ExpectedConversation } from "./expected-conversation.js";
+import { HOOK_BRIDGE_CHANNEL } from "./hook-bridge.js";
 import type { GuardTarget, WithheldPaste } from "./seat-delivery-guard.js";
 import type Database from "better-sqlite3";
 
@@ -1122,11 +1123,15 @@ export function standingWithheldPaste(db: Database.Database, nodeId: string, ses
     const ids = Array.isArray(receipt.ids) && receipt.ids.every(id => typeof id === "string") ? receipt.ids as string[] : [row.outbox_id];
     // Another delivery reached the input after this paste, so the input was clear then: one first recorded after the
     // paste, and delivered or recorded as written. One recorded before the paste proves nothing either way, even one
-    // delivered after it: its delivered time is when its send settled, which can come after a later paste.
+    // delivered after it: its delivered time is when its send settled, which can come after a later paste. Nor does a
+    // message the seat's hook bridge handed over: it goes into Claude's context at a turn boundary with nothing typed, so
+    // it says nothing about the input. `IS NOT`, so a receipt with no channel (a typed one) still counts, and a CASE, so one
+    // that isn't JSON does too.
     const reached = db.prepare(`SELECT 1 FROM outbox_entries WHERE json_extract(guard_binding,'$.nodeId')=?
       AND outbox_id NOT IN (SELECT value FROM json_each(?)) AND ts_dispatched > ?
-      AND (delivery_state='delivered' OR (json_valid(guard_delivery) AND json_extract(guard_delivery,'$.result.sent')=1)) LIMIT 1`)
-      .get(nodeId, JSON.stringify([...new Set([...ids, row.outbox_id])]), since);
+      AND (delivery_state='delivered' OR (json_valid(guard_delivery) AND json_extract(guard_delivery,'$.result.sent')=1))
+      AND CASE WHEN json_valid(guard_delivery) THEN json_extract(guard_delivery,'$.channel') IS NOT ? ELSE 1 END LIMIT 1`)
+      .get(nodeId, JSON.stringify([...new Set([...ids, row.outbox_id])]), since, HOOK_BRIDGE_CHANNEL);
     if (reached) return null;
     const heldBehind = (db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state='retained' AND rowid > ?
       AND json_extract(guard_binding,'$.nodeId')=? AND json_valid(guard_delivery)
