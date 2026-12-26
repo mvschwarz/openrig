@@ -199,18 +199,20 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
   const enc = encodeURIComponent, base = `/api/studio/machines/${enc(who.machine)}/agents/${enc(who.seat)}`;
   const talk = `/api/places/machinetalk/${enc(who.machine)}/${enc(who.seat)}/talk`;
   let canSend = /** @type {boolean | null} */ (null), session = /** @type {string | null} */ (null), typedAs = /** @type {string | null} */ (null);
+  // Why it can't be typed into, as machinetalk said: "off" (this Studio doesn't type into it) or "unknown" (its machine couldn't be read).
+  let typing = /** @type {string | null} */ (null);
   return {
     read: async (/** @type {any} */ o) => {
       const [c, t] = await Promise.all([Promise.resolve(ctx.api(`${base}/current`, o)).catch(() => null),
         canSend !== true ? Promise.resolve(ctx.api(`${talk}?only=typing`, o)).catch(() => null) : null]);
-      if (t) { canSend = t.typing === "on"; if (typeof t.typedAs === "string") typedAs = t.typedAs; }
+      if (t) { canSend = t.typing === "on"; typing = typeof t.typing === "string" ? t.typing : null; if (typeof t.typedAs === "string") typedAs = t.typedAs; }
       if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
       const now = c.none === true ? "none" : "live";
       if (session !== null && session !== now) onSession?.();
       session = now;
       const messages = Array.isArray(c.messages) ? c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)) : [];
-      return { canSend: canSend === true, messages };
+      return { canSend: canSend === true, ...(canSend !== true && (typing === "off" || typing === "unknown") ? { typing, machine: who.machineName ?? who.machine } : {}), messages };
     },
     send: async (/** @type {{ text: string }} */ { text }) => {
       const r = await Promise.resolve(ctx.api(talk, { method: "POST", body: { text } })).catch(() => null);

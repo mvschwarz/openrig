@@ -217,7 +217,7 @@ test("typing off: Talk's refusal and the page's line say what's possible and whe
 test("the page reads the server's typing word: the Conversation sends only when it's on; Work points to the chat box's request", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/machine-seat.mjs", import.meta.url), "utf8");
   assert.match(src, /ctx\.api\(`\$\{talk\}\?only=typing`, o\)/, "the Conversation reads it with its first read");
-  assert.match(src, /if \(t\) \{ canSend = t\.typing === "on"; if \(typeof t\.typedAs === "string"\) typedAs = t\.typedAs; \}/);
+  assert.match(src, /if \(t\) \{ canSend = t\.typing === "on"; typing = typeof t\.typing === "string" \? t\.typing : null; if \(typeof t\.typedAs === "string"\) typedAs = t\.typedAs; \}/);
   // Work's own Ask box is gone; it points to the chat box's "Send as a queue request" (the same machineask send, machines.mjs).
   assert.match(src, /data-seat-ask-pointer/); assert.doesNotMatch(src, /<form class="card" data-seat-ask/);
 });
@@ -286,7 +286,10 @@ test("pairedConversationApi read: its current session through home's Core, the p
 
   for (const typing of ["off", "unknown"]) {
     const off = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing }]]), pairedWho);
-    assert.equal((await off.read({})).canSend, false, typing);
+    const read = await off.read({});
+    assert.equal(read.canSend, false, typing);
+    // Why it's request-only goes with the read, so the locked box can say it (protected, or its machine can't be checked).
+    assert.equal(read.typing, typing, `the read says why: ${typing}`);
   }
   const unread = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, new Error("down")]]), pairedWho);
   assert.equal((await unread.read({})).canSend, false, "a typing word that can't be read: no Send");
@@ -428,4 +431,12 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "avery@example.com").byName, AT_THIS_COMPUTER);
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, null).byName, AT_THIS_COMPUTER, "typedAs unknown: still never the address");
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
+});
+
+test("a locked request box's tooltip says why: its machine doesn't let Studio type, or can't be checked; else none", async () => {
+  const { requestOnlyHint, CWORDS } = await import("../web/places/agents/index.mjs");
+  assert.equal(requestOnlyHint("off", "lead", "Build VM"), CWORDS.requestOnlyOff("lead", "Build VM"));
+  assert.match(requestOnlyHint("off", "lead", "Build VM"), /^Build VM doesn't let Studio type to its agents, so this goes as a queue request\. lead picks it up/);
+  assert.match(requestOnlyHint("unknown", "lead", "Build VM"), /^Studio can't check Build VM right now, so this goes as a queue request\./);
+  assert.equal(requestOnlyHint(null, "lead", "Build VM"), "", "not locked for a reason: no tooltip");
 });
