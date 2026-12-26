@@ -7,8 +7,9 @@ import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
-import { syncNetworkDecisions } from "../src/domain/network/network-decisions.js";
-import { readHubDecisions, HubError, type HubDecision } from "../src/domain/network/hub-client.js";
+import { syncNetworkDecisions, networkDecisionId } from "../src/domain/network/network-decisions.js";
+import { readHubDecisions, hubDecision, HubError, type HubDecision } from "../src/domain/network/hub-client.js";
+import { STREAM_BODY_CAP_BYTES } from "../src/domain/stream-store.js";
 import { streamSubscriptionsSchema } from "../src/db/migrations/130_stream_subscriptions.js";
 import { pruneStreamItems } from "../src/domain/queue-retention.js";
 
@@ -122,17 +123,28 @@ describe("a network's decisions in this machine's stream", () => {
       until: "2027-01-31T00:00:00.000Z" });
   });
 
-  it("says so when another network's decision already has the id, and keeps the first", async () => {
+  // A decision id is unique within its network only. Another network's decision (or a local record) may already hold it: this network's
+  // copy is then kept under an id of its own network (the id with -n<8 hex of the network id>), so neither network loses its decision.
+  it("keeps a decision under its own network's id when another network's decision already has the id", async () => {
     const lines: string[] = [];
-    await syncNetworkDecisions(stream, { networkId: "netbbbbbbbbbbbbbbbbbbbbbbbbbb", localSession: "s@r" },
-      hubOf([record(1, { scope: { network: "netbbbbbbbbbbbbbbbbbbbbbbbbbb" }, decision: "Keep it at 14 days" })]));
+    const B = "netbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    await syncNetworkDecisions(stream, { networkId: B, localSession: "s@r" }, hubOf([record(1, { scope: { network: B }, decision: "Keep it at 14 days" })]));
     await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([record(1)]), () => true, (l) => lines.push(l));
-    expect(lines).toEqual([`network decision ${record(1).id} from ${NET} wasn't copied: the stream already has a different item with that id`]);
     expect(JSON.parse(stream.getById(record(1).id)!.body).decision).toBe("Keep it at 14 days");
-    // The same decision again is no news.
-    await syncNetworkDecisions(stream, { networkId: "netbbbbbbbbbbbbbbbbbbbbbbbbbb", localSession: "s@r" },
-      hubOf([record(1, { scope: { network: "netbbbbbbbbbbbbbbbbbbbbbbbbbb" }, decision: "Keep it at 14 days" })]), () => true, (l) => lines.push(l));
-    expect(lines).toHaveLength(1);
+    const own = networkDecisionId(record(1).id, NET);
+    expect(own).toMatch(/^decision-20261225-1001-refund-window-n[0-9a-f]{8}$/);
+    const body = JSON.parse(stream.getById(own)!.body);
+    expect(body).toMatchObject({ id: own, decision: "Keep the refund window at 30 days", scope: { network: NET }, source: { network: NET, decision: record(1).id } });
+    expect(lines).toEqual([]);
+    // Again, after a restart too: the same two items, nothing new and nothing said.
+    await syncNetworkDecisions(new StreamStore(db, new EventBus(db)), { networkId: NET, localSession: "s@r" }, hubOf([record(1)]), () => true, (l) => lines.push(l));
+    expect(stream.list({ hintTag: "decision" })).toHaveLength(2);
+    expect(lines).toEqual([]);
+    // Both ids already held by something else (only a deliberate local write does that): said, and nothing taken as this one.
+    const C = "netcccccccccccccccccccccccccc";
+    stream.emit({ streamItemId: networkDecisionId(record(1).id, C), sourceSession: "lead@lab", body: "{}", format: "json" });
+    await syncNetworkDecisions(stream, { networkId: C, localSession: "s@r" }, hubOf([record(1, { scope: { network: C } })]), () => true, (l) => lines.push(l));
+    expect(lines).toEqual([`network decision ${record(1).id} from ${C} wasn't copied: the stream already has different items with its id and its network's id`]);
   });
 
   it("stops when a full page doesn't move past the cursor, and reads at most 50 pages a pass", async () => {
@@ -140,7 +152,7 @@ describe("a network's decisions in this machine's stream", () => {
     const same = Array.from({ length: 200 }, (_, n) => record(0, { id: `decision-20261225-1000-s${n}` }));
     let calls = 0;
     const stuck = { decisions: async () => { calls++; return same; } };
-    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, stuck, () => true, (l) => lines.push(l))).toBe(400);
+    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, stuck, () => true, (l) => lines.push(l))).toBe(200);   // each decision once
     expect(calls).toBe(2);   // the first page moves the cursor; the second, the same page again, doesn't
     expect(lines).toEqual([`network decisions from ${NET}: the hub's page didn't move past ${record(0).at}, so reading stopped this pass`]);
     // A hub with more than 50 full pages, each moving on: 50 pages this pass, then it stops and says so.
@@ -168,11 +180,77 @@ describe("a network's decisions in this machine's stream", () => {
 
 describe("rig_decisions' answer", () => {
   it("keeps what reads as a decision and leaves the rest out; an answer with no list can't be read", () => {
-    expect(readHubDecisions({ decisions: [record(1), { schema: "other", id: "decision-x" }, { ...record(2), id: "../etc" }, null] })).toEqual([record(1)]);
+    // The list as the hub sent it (the sync pages on it), and each entry read on its own.
+    const raw = [record(1), { schema: "other", id: "decision-x" }, { ...record(2), id: "../etc" }, null];
+    expect(readHubDecisions({ decisions: raw })).toEqual(raw);
+    expect(raw.map(hubDecision)).toEqual([record(1), null, null, null]);
     // One check with Studio's record: a minute-stamped id, a kind and who decided. Otherwise the skill and Studio could disagree.
     const { kind: _k, ...noKind } = record(3);
-    expect(readHubDecisions({ decisions: [{ ...record(2), id: "decision-kettle" }, noKind, { ...record(4), decidedBy: {} }, { ...record(5), kind: "forever" }, record(6)] }))
-      .toEqual([record(6)]);
+    expect([{ ...record(2), id: "decision-kettle" }, noKind, { ...record(4), decidedBy: {} }, { ...record(5), kind: "forever" }, record(6)].map(hubDecision))
+      .toEqual([null, null, null, null, record(6)]);
     expect(() => readHubDecisions({ text: "no" })).toThrow(HubError);
+  });
+});
+
+// Studio's record check (decision-record.mjs validate) and the decisions skill must agree on every copied record: Studio refuses a title
+// over 120 characters, a decision or reason over 600, a name over 120, words over 4000, and an at or until that isn't an ISO time,
+// measuring text after folding its whitespace. A record Studio would refuse isn't copied, where the skill would still list it.
+describe("one check with Studio's record, before a decision is copied", () => {
+  it("leaves out what Studio would refuse, and measures text as Studio does", () => {
+    const long = (n: number) => "x".repeat(n);
+    for (const bad of [{ title: long(121) }, { decision: long(601) }, { reason: long(601) }, { decidedBy: { name: long(121) } }, { words: long(4001) },
+      { at: "yesterday" }, { until: "soon" }, { reason: 5 }, { words: ["a"] }])
+      expect(hubDecision(record(1, bad as Partial<HubDecision>))).toBeNull();
+    // Folded whitespace is what counts: a title of 120 characters with doubled spaces is one Studio takes.
+    const spaced = `${long(60)}   \n  ${long(59)}`;
+    expect(hubDecision(record(1, { title: spaced, words: `  ${long(4000)}  ` }))).not.toBeNull();
+    expect(hubDecision(record(1, { until: "2027-01-31T00:00:00.000Z" }))).not.toBeNull();
+  });
+});
+
+describe("a copy the stream can keep whole, from a live binding, read to the end", () => {
+  let db: Database.Database;
+  let stream: StreamStore;
+  beforeEach(() => { db = createDb(); migrate(db, [coreSchema, eventsSchema, streamItemsSchema]); stream = new StreamStore(db, new EventBus(db)); });
+  afterEach(() => db.close());
+
+  // Studio's limits count characters; the stream keeps 16 KiB of bytes and cuts a longer body (no longer JSON, and never written again).
+  it("shortens the person's words, by whole characters, so a record of multibyte text stays whole JSON", async () => {
+    const wide = (n: number) => "\u6c7a".repeat(n);
+    const big = record(1, { title: wide(120), decision: wide(600), reason: wide(600), decidedBy: { name: wide(120) }, words: wide(4000) });
+    expect(hubDecision(big)).not.toBeNull();
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([big]));
+    const item = stream.getById(big.id)!;
+    expect(Buffer.byteLength(item.body)).toBeLessThanOrEqual(STREAM_BODY_CAP_BYTES);
+    const body = JSON.parse(item.body);
+    expect([body.title, body.decision, body.reason, body.decidedBy.name]).toEqual([big.title, big.decision, big.reason, wide(120)]);
+    expect(body.words.length).toBeLessThan(4000);
+    expect((big.words as string).startsWith(body.words)).toBe(true);
+  });
+
+  it("writes nothing, and keeps its place, when the binding ends while a page is read", async () => {
+    let alive = true;
+    const hub = { asked: [] as Array<string | undefined>, decisions: async (since?: string) => { hub.asked.push(since); alive = false; return [record(1)]; } };
+    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hub, () => alive)).toBe(0);
+    expect(stream.list({ hintTag: "decision" })).toHaveLength(0);
+    alive = true;
+    const again = hubOf([record(1)]);
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, again, () => alive);
+    expect(again.asked).toEqual([undefined]);   // the cursor didn't move past the page it never wrote
+  });
+
+  it("reads on past a full page of records it can't take", async () => {
+    const junk = Array.from({ length: 200 }, (_, n) => ({ schema: "openrig.decision/v1", id: `bad-${n}`, at: new Date(Date.UTC(2026, 11, 25, 9, 0, n)).toISOString() }));
+    const hub = hubOf([...junk as never[], record(1)]);
+    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hub)).toBe(1);
+    expect(stream.getById(record(1).id)).not.toBeNull();
+  });
+
+  // The hub answers what was recorded after `since`. Two decisions at the same time on either side of a full page's end: the next page
+  // starts before that time, so the second is read too (the copy is idempotent, so the one read twice is written once).
+  it("never loses a decision that shares its time with the last one on a full page", async () => {
+    const all = Array.from({ length: 201 }, (_, n) => record(0, { id: `decision-20261225-1000-t${n}`, at: new Date(Date.UTC(2026, 11, 25, 10, 0, Math.min(n, 199))).toISOString() }));
+    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf(all))).toBe(201);
+    expect(stream.list({ hintTag: "decision", limit: 500 })).toHaveLength(201);
   });
 });
