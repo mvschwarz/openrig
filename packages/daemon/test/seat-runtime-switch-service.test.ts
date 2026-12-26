@@ -2442,12 +2442,24 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       panes.clear();
       // psmux numbers each server's panes from %1, so the successor under the seat's name reads as the predecessor's pane.
       panes.set(SEAT, "%0");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: "g-next" });
       clock = Date.parse("2026-10-24T03:00:01Z");
       const native = nativeTmux(async () => ({ ok: false, message: "Cannot reconcile native sessions in state N--", renamed: false }));
       expect(await service({ tmuxAdapter: native }).recover(nodeId))
         .toMatchObject({ ok: false, code: "runtime_switch_pending", message: expect.stringMatching(/Cannot reconcile/) });
       expect(openSwitch()).toMatchObject({ phase: "confirmed" });
       expect(fakeTmux.killSession).not.toHaveBeenCalled();
+    });
+
+    it("on native Windows, a seat restored under its own name after a restart settles the switch as on any other platform", async () => {
+      record("confirmed");
+      panes.clear();
+      panes.set(SEAT, "%0");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: predecessorGeneration });
+      clock = Date.parse("2026-10-24T03:00:01Z");
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true });
+      expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
     });
 
     it.each(["openrig-switch-sw1", "openrig-switch-sw1-hold"])("on native Windows, a switch that can't be put back while %s is left stays for recovery", async left => {

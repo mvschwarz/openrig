@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { readdir, rmdir, unlink } from "node:fs/promises";
+import { readdir, rmdir, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { arrangeSessions, dropLeakedHolds, type NativeSwitch } from "../src/adap
 // hold one open.
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, unlink: vi.fn(actual.unlink), rmdir: vi.fn(actual.rmdir), readdir: vi.fn(actual.readdir) };
+  return { ...actual, unlink: vi.fn(actual.unlink), rmdir: vi.fn(actual.rmdir), readdir: vi.fn(actual.readdir), stat: vi.fn(actual.stat) };
 });
 const busy = () => Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
 
@@ -38,7 +38,7 @@ function fixture() {
   const file = (name: string, extension: string) => join(registry, `test__${name}.${extension}`);
   type Markers = Record<string, string | Record<string, string>>;
   const flags = { fail: 0, late: 0, count: 0, attached: 0, attachedTo: "", wrong: false, badPid: false, refuse: 0,
-    landing: undefined as (() => void) | undefined,
+    landing: undefined as (() => void) | undefined, onRename: undefined as ((count: number) => void) | undefined,
     gaps: [] as Markers[], readHeld: [] as Markers[], settled: [] as Markers[] };
   const publish = (name: string, id: number) => {
     writeFileSync(file(name, "pid"), `${100 + id}:${born}`);
@@ -89,6 +89,7 @@ function fixture() {
       // psmux answered this rename before making it, and the reply was lost: it lands during the next wait.
       if (flags.count === flags.late) { flags.landing = land; throw new Error("reply lost"); }
       land();
+      flags.onRename?.(flags.count);
       if (flags.count === flags.fail) throw new Error("reply lost");
       return "";
     },
@@ -153,6 +154,31 @@ describe("Windows session exchange", () => {
     expect([...entries.keys()]).toEqual([canonical]);
     expect(entries.get(canonical)!.gen).toBe("second");
     expect(markers()).toEqual({});
+  });
+  it.each([2, 3])("commits with the successor alone when the predecessor exits just after rename %i", async n => {
+    const { entries, io, flags } = fixture();
+    // After rename 2 the predecessor is parked; after rename 3 it is under the staging name.
+    flags.onRename = count => { if (count === n) entries.delete(n === 2 ? staging + "-hold" : staging); };
+    expect(await arrangeSessions(pair, "commit", io)).toEqual({ current: pair.oldPane, retiring: null });
+    expect([...entries.keys()]).toEqual([canonical]);
+    expect(entries.get(canonical)!.gen).toBe("second");
+  });
+  it("finishes a commit when a client attaches to the seat after the successor took its name", async () => {
+    const { entries, io, flags } = fixture();
+    flags.onRename = count => { if (count === 2) flags.attachedTo = canonical; };
+    expect(await arrangeSessions(pair, "commit", io)).toEqual({ current: pair.oldPane, retiring: pair.nextPane });
+    expect(entries.get(canonical)!.gen).toBe("second");
+  });
+  it("releases its own holds when another server's folder can't be read", async () => {
+    const { io, markers, registry } = fixture();
+    const other = join(registry, "servers", "999"), owner = "openrig-switch-" + "z".repeat(26) + ".home-b";
+    mkdirSync(other);
+    writeFileSync(join(other, owner), "999:" + born);
+    const real = vi.mocked(stat).getMockImplementation()!;
+    vi.mocked(stat).mockImplementation((path, options) => String(path).startsWith(other)
+      ? Promise.reject(Object.assign(new Error("EIO: i/o error"), { code: "EIO" })) : real(path, options));
+    try { await arrangeSessions(pair, "commit", io); } finally { vi.mocked(stat).mockImplementation(real); }
+    expect(markers()).toEqual({ "999": { [owner]: "999:" + born } });
   });
   it("checks every session a commit renames before its first rename", async () => {
     const { io, flags, markers } = fixture();

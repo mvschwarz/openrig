@@ -1110,12 +1110,15 @@ export class SeatRuntimeSwitchService {
         oldGeneration: row.predecessor_generation, nextGeneration: row.successor_generation,
         oldPane: row.predecessor_pane, nextPane: row.successor_pane }, row.committed_at ? "finish" : "rollback");
       if (!settled.ok) {
-        // Before commit, with none of the three sessions left (a restart took them, say), there is no rename to undo: the
-        // checks below decide, as on any other platform. Not with the seat's session left: psmux numbers each server's
-        // panes from %1, so a successor alone under the seat's name would pass for the predecessor's pane.
+        // Before commit, with neither temporary session left (a restart took them, say), there is no rename to undo:
+        // the checks below decide, as on any other platform, unless the successor holds the seat's name. psmux numbers
+        // each server's panes from %1, so only its occupant generation tells it from the predecessor; one that can't
+        // be read counts as the successor's.
         const left = row.committed_at ? [] : await Promise.all([row.canonical_session, row.staging_session, parkingName(row.staging_session)]
           .map((name) => tmux.probeSession(name).then((probe) => probe.state, () => "unknown")));
-        if (row.committed_at || left.some((state) => state !== "absent")) return stuck(settled.message);
+        const successorAtSeat = left[0] === "unknown" || (left[0] === "present"
+          && await tmux.getSessionEnv(row.canonical_session, "OPENRIG_OCCUPANT_GENERATION").then((generation) => generation === row.successor_generation, () => true));
+        if (row.committed_at || successorAtSeat || left.slice(1).some((state) => state !== "absent")) return stuck(settled.message);
       } else if (row.committed_at) committedPane = settled.pane;
     }
     let canonicalPane: string | null = null;
