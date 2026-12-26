@@ -238,7 +238,7 @@ export function changeLink(cr) {
   const r = String(cr.repo ?? "");
   // an https, ssh or scp-style remote (host, owner and name); never a local path.
   const m = /^[a-z][\w+.-]*:\/\/(?:[^@/]+@)?([\w.-]+)(?::\d+)?\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(r) || /^[\w.-]+@([\w.-]+):([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(r);
-  const repo = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : path.basename(r || "repo").replace(/\.git$/, "");
+  const repo = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : (path.basename(r || "repo").replace(/\.git$/, "").replace(/[^\w.-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 80) || "repo");
   return { kind: "change", target: `${repo}@${cr.base}..${cr.revision}`, text: "The change" };
 }
 

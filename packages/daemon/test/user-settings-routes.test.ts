@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync, existsSync, mkdirSync, readFileSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { ConfigStore } from "../../cli/src/config-store.js";
 import { configRoutes } from "../src/routes/config.js";
 
 function clearEnv(): () => void {
@@ -26,7 +27,7 @@ function clearEnv(): () => void {
     "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER", "OPENRIG_RETENTION_RECAPS_KEEP",
     "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
-    "OPENRIG_BUNDLE_SERVICES_ENABLED",
+    "OPENRIG_BUNDLE_SERVICES_ENABLED", "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_THRESHOLD_PERCENT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PRE_COMPACT_INSTRUCTION",
@@ -328,6 +329,25 @@ describe("config routes (User Settings v0)", () => {
     // Disk persisted
     expect(JSON.parse(readFileSync(configPath, "utf-8")).workspace.slicesRoot).toBe("/custom/slices");
   });
+
+  it.each([["3", 3], [" 007 ", 7]] as const)(
+    "round-trips a live terminal limit of %j through the API and CLI",
+    async (value, limit) => {
+      const app = buildApp();
+      const key = "ui.terminal.max_live_terminals";
+      const res = await app.request(`/api/config/${key}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value }),
+      });
+      expect(res.status).toBe(200);
+      const saved = { value: limit, source: "file" };
+      expect(new ConfigStore(configPath).resolveWithSource(key)).toMatchObject(saved);
+      const read = await app.request(`/api/config/${key}`);
+      expect(await read.json()).toMatchObject(saved);
+      expect(JSON.parse(readFileSync(configPath, "utf-8")).ui.terminal.maxLiveTerminals).toBe(limit);
+    },
+  );
 
   it("POST /api/config/:key 400s without value field", async () => {
     const app = buildApp();

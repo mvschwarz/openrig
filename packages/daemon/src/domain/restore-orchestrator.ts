@@ -868,8 +868,12 @@ export class RestoreOrchestrator {
     fsOps?: { exists(path: string): boolean };
     holdReason?: string;
     snapshotId?: string;
+    /** The seats a person named (rig launch <rig> --seats a,b): each is launched as launchSingleNode launches it, so with an
+     *  automatic snapshot it resumes its current conversation, not an older one the snapshot recorded. */
+    namedSeats?: boolean;
   }): Promise<NarrowLaunchResult> {
-    return this.launchNodeTargets(rigId, logicalIds, { ...opts, nonTargetMode: "detach_and_hold" });
+    const { namedSeats, ...rest } = opts ?? {};
+    return this.launchNodeTargets(rigId, logicalIds, { ...rest, ...(namedSeats ? { followNamedSeats: true } : {}), nonTargetMode: "detach_and_hold" });
   }
 
   planNodeSubset(rigId: string, logicalIds: string[], opts?: {
@@ -1065,6 +1069,9 @@ export class RestoreOrchestrator {
     selectedHistory?: SelectedRestoreHistory;
     requireCurrentOccupant?: boolean;
     namedAgent?: boolean;
+    /** rig launch --seats: follow each named seat's current conversation as a one-seat launch does, where the snapshot
+     *  recorded an occupant for it (an older one). A seat the snapshot recorded with no running occupant keeps its decision. */
+    followNamedSeats?: boolean;
     keepAlive?: boolean | { shouldContinue?: () => boolean };
     emptyShellPane?: string;
     onSessionLaunched?: (nodeId: string, sessionId: string) => void;
@@ -1089,8 +1096,11 @@ export class RestoreOrchestrator {
       && snapshotSelection.mode === "automatic";
     // An explicit relaunch of a seat returns to its current conversation even when the automatic snapshot predates it.
     // Cold start keeps its stop for a decision (requireCurrentOccupant); an explicit snapshot or history keeps the choice.
-    const followCurrentSession = opts.namedAgent === true && snapshotSelection.mode === "automatic"
+    const followCurrentSession = (opts.namedAgent === true || opts.followNamedSeats === true) && snapshotSelection.mode === "automatic"
       && !opts.requireCurrentOccupant && !opts.selectedHistory;
+    // A --seats launch follows only a snapshot occupant that is older than the seat's current session; a stopped seat (no
+    // running occupant in the snapshot) keeps the decision it asks for.
+    const followResolvedOnly = followCurrentSession && opts.namedAgent !== true;
     if (opts.selectedHistory && (opts.snapshotId !== snapshot.id || !opts.selectedHistory.beforeEffect())) {
       return { ok: false, code: "selection_changed", message: "The selected history or seat changed. Refresh the review." };
     }
@@ -1160,7 +1170,7 @@ export class RestoreOrchestrator {
         // A kept model reaches this branch too: it's the one with captured Claude arguments, where it replaces their --model.
         let keptModel: KeptModel | undefined;
         const result = await this.restoreNodeWithCompensation({ node }, rigId, snapshot.id, snapshot.data,
-          { adapters: opts.adapters, fsOps: opts.fsOps, keepPane: true, keepClaudeLaunch: opts.keepClaudeLaunch, resumePeriodicCarry, followCurrentSession,
+          { adapters: opts.adapters, fsOps: opts.fsOps, keepPane: true, keepClaudeLaunch: opts.keepClaudeLaunch, resumePeriodicCarry, followCurrentSession, followResolvedOnly,
             ...(opts.emptyShellPane ? { emptyShellPane: opts.emptyShellPane } : {}),
             ...(opts.keepEffort ? { keepEffort: opts.keepEffort } : {}), ...(opts.onLaunchEffort ? { onLaunchEffort: opts.onLaunchEffort } : {}),
             ...(opts.keepModel ? { keepModel: opts.keepModel, onKeptModel: (kept: KeptModel) => { keptModel = kept; } } : {}),
@@ -1288,7 +1298,7 @@ export class RestoreOrchestrator {
       }
       let keptModel: KeptModel | undefined;
       const result = await this.restoreNodeWithCompensation(
-        planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, followCurrentSession, requireCurrentOccupant: opts.requireCurrentOccupant,
+        planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, followCurrentSession, followResolvedOnly, requireCurrentOccupant: opts.requireCurrentOccupant,
           ...(neverStarted ? { freshOnMissingConversation: true } : {}),
           ...(opts.keepModel ? { keepModel: opts.keepModel, onKeptModel: (kept: KeptModel) => { keptModel = kept; } } : {}),
           ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings,
@@ -1712,7 +1722,7 @@ export class RestoreOrchestrator {
     rigId: string,
     snapshotId: string,
     data: SnapshotData,
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; keepModel?: string; onKeptModel?: (kept: KeptModel) => void; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat }; codexGuidance?: CodexGuidanceObservation },
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; onSessionLaunched?: (nodeId: string, sessionId: string) => void; automaticReplacements?: AutomaticSeatReplacement[]; keepPane?: boolean; emptyShellPane?: string; keepClaudeLaunch?: boolean; keepEffort?: string; keepModel?: string; onKeptModel?: (kept: KeptModel) => void; onLaunchEffort?: (selected: LaunchEffortSelection) => void; selectedHistory?: SelectedRestoreHistory; resumePeriodicCarry?: boolean; followCurrentSession?: boolean; followResolvedOnly?: boolean; requireCurrentOccupant?: boolean; standby?: StandbyStop; beforeDispatch?: () => boolean; kernelSeat?: { attemptId: number; seat: KernelRestoreSeat }; codexGuidance?: CodexGuidanceObservation },
     warnings?: string[],
     preserveStoppedCurrent = false,
   ): Promise<RestoreNodeResult> {
@@ -1798,7 +1808,7 @@ export class RestoreOrchestrator {
     // The seat's current session, when the snapshot's choice (its occupant, else its carried source) predates it.
     let currentSession: Session | undefined;
     // A carried source that names another agent is a contradictory record: its own decision below stands.
-    if (opts?.followCurrentSession && !selectedHistory && !freshRequested && liveNode?.id === nodeId
+    if (opts?.followCurrentSession && !(opts.followResolvedOnly && occupantResolution.kind !== "resolved") && !selectedHistory && !freshRequested && liveNode?.id === nodeId
       && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible" && !(snapshotCarry && snapshotCarry.nodeId !== nodeId)) {
       const snapshotSource = occupantResolution.kind === "resolved" ? occupantResolution.session
         : snapshotCarry?.nodeId === nodeId ? snapshotCarry : null;
