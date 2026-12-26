@@ -320,11 +320,11 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         const recsOf = Array.isArray(h.directory) ? h.directory.filter((d) => d && typeof d === "object") : [];
         const its = recsOf.map((d) => d.networkId).filter((n) => typeof n === "string" && n);
         if (netsOf.has(h.machineId)) { for (const n of its) netsOf.get(h.machineId).add(n); continue; }
-        if (routedIds.has(h.machineId)) continue;
+        // Past the 20 listed, the loop goes on only to gather later entries' networks for a machine already listed.
+        if (routedIds.has(h.machineId) || unrouted.length >= MAX_MACHINES) continue;
         const name = (typeof h.name === "string" ? h.name : "").replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60);
         routedIds.add(h.machineId); netsOf.set(h.machineId, new Set(its));
         unrouted.push({ id: h.machineId, machineId: h.machineId, name: name || UNNAMED_MACHINE, ...(name ? {} : { unnamed: true }), kind: recsOf.some((d) => d.kind === "hosted") ? "hosted" : "own" });
-        if (unrouted.length >= MAX_MACHINES) break;
       }
       const value = { machines: out, ...(unrouted.length ? { unrouted } : {}), ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [UNROUTED_NETS]: netsOf };
       list = { at: now(), value };
