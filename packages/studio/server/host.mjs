@@ -3258,7 +3258,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const ag = typeof mp?.agents === "function" ? await within(mp.agents(get, mach.id).catch(() => null)) : null;
           mark("agents");
           if (ag === LATE || ag?.status !== 200 || !Array.isArray(ag?.body?.agents)) return tooSlow();
-          if (!ag.body.agents.some((x) => x?.seat === seat)) { pairedSeen.delete(seenKey); return json(res, 404, { ok: false, why: "That agent isn't on that machine now." }); }
+          // Listed (a fresh read or a kept one): there. Not listed: gone only when the read was fresh and whole. The machines place answers a
+          // failed read as an empty list with a why, a kept one with readAt (or slow), a part-read or cut one with unreadRigs or truncated; none of those says gone.
+          const whole = !ag.body.why && !ag.body.readAt && !ag.body.slow && !ag.body.truncated && !(Array.isArray(ag.body.unreadRigs) && ag.body.unreadRigs.length);
+          if (!ag.body.agents.some((x) => x?.seat === seat)) {
+            if (!whole) return tooSlow();
+            pairedSeen.delete(seenKey); return json(res, 404, { ok: false, why: "That agent isn't on that machine now." });
+          }
           if (pairedSeen.size > 500) pairedSeen.clear();
           pairedSeen.set(seenKey, { at: Date.now(), mach });
         }

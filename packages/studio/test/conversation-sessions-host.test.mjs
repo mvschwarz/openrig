@@ -152,6 +152,9 @@ test("a paired agent: a list that fails or is slow says the link is too slow, ne
       if (agentsMode === "fail") throw new Error("unreachable");
       if (agentsMode === "status") return { status: 503, body: { why: "That machine couldn't be read." } };
       if (agentsMode === "hang") return never();
+      if (agentsMode === "failedEmpty") return { status: 200, body: { machine: { id: "peer" }, agents: [], why: "peerwork can't be reached right now." } };
+      if (agentsMode === "partRead") return { status: 200, body: { machine: { id: "peer" }, agents: [{ seat: "someone@peerwork" }], unreadRigs: ["peerwork"] } };
+      if (agentsMode === "kept") return { status: 200, body: { machine: { id: "peer" }, agents: [{ seat: "work-builder@peerwork" }], readAt: "2026-12-26T22:00:00.000Z", why: "As of 10:00 PM." } };
       return { status: 200, body: { machine: { id: "peer" }, agents: agentsMode === "absent" ? [{ seat: "someone@peerwork" }] : [{ seat: "work-builder@peerwork" }] } }; } };
   const cfg = { origins: [], dataDir: null, ...CFG, pairedPressMs: 300, pairedOpenMs: 400 };
   const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) }); const srv = http.createServer(h);
@@ -167,6 +170,15 @@ test("a paired agent: a list that fails or is slow says the link is too slow, ne
   let t0 = Date.now();
   assert.deepEqual(await get(base), slowOpen, "a list that never answers: the same, at the deadline");
   assert.ok(Date.now() - t0 < 1500, `within the deadline (${Date.now() - t0} ms)`);
+  // The machines place answers a failed read as an empty list with a why, a part-read machine with unreadRigs: neither says gone.
+  for (const mode of ["failedEmpty", "partRead"]) {
+    forgetPairedSessions(); agentsMode = mode;
+    assert.deepEqual(await get(base), slowOpen, `${mode}: the link is too slow, never "isn't on that machine"`);
+    forgetPairedSessions(); agentsMode = mode;
+    assert.deepEqual(await get(`${base}?before=1000`), { ok: false, why: PAIRED_SLOW.press, error: "read_too_slow", current: true }, `${mode}, a press: the same`);
+  }
+  forgetPairedSessions(); agentsMode = "kept";
+  assert.equal((await get(base)).ok, true, "a kept list that has the seat: there");
   forgetPairedSessions(); agentsMode = "absent";
   assert.deepEqual(await get(base), { ok: false, why: "That agent isn't on that machine now." }, "only a list read in full without the seat says it isn't there");
   // A read that works: the record gets what's left of the deadline.
