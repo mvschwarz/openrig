@@ -119,3 +119,31 @@ test("a bare folder path with a dot in its name links to the folder in Files", a
   assert.match(out, /<a class="lnkin" href="\/files\/work\/site\.v2">/, out);
   assert.doesNotMatch(out, /\/home\/ana/, "no server path left");
 });
+
+// Each code form on its own, and the compositions a fragment-by-fragment split lost: backticks inside an indented code line, and a fence
+// left open to the end of the message (Marked reads it as code to the end).
+test("paths inside every code form stay as written, each case on its own", async (t) => {
+  const cases = {
+    "closed ~~~ fence": "Run this:\n\n~~~\ncat /home/ana/seed-swap/index.html\n~~~",
+    "4-space indented block": "Run this:\n\n    cat /home/ana/seed-swap/index.html\n",
+    "tab indented block": "Run this:\n\n\tcat /home/ana/seed-swap/index.html\n",
+    "indented line with a backtick span before the path": "Run this:\n\n    echo `pwd` /home/ana/seed-swap/index.html\n",
+    "~~~ fence open to the end": "Run this:\n\n~~~sh\ncat /home/ana/seed-swap/index.html",
+    "``` fence open to the end": "Run this:\n\n```sh\ncat /home/ana/seed-swap/index.html",
+    "indented block with a blank line inside": "Run this:\n\n    cd /tmp\n\n    cat /home/ana/seed-swap/index.html\n",
+  };
+  for (const [name, src] of Object.entries(cases)) await t.test(name, async () => {
+    const out = await markdown(src, { ctx, pathLinks: true });
+    assert.doesNotMatch(out, /lnkin|\]\(&lt;|\]\(</, out);
+    assert.match(out, /<code[^>]*>[^]*\/home\/ana\/seed-swap\/index\.html/, out);
+  });
+  // After a closed fence, prose links again; a fence of the other kind inside doesn't close it.
+  const after = await markdown("~~~\n```\ncat /home/ana/a.txt\n~~~\n\nYour page is /home/ana/seed-swap/index.html now.", { ctx, pathLinks: true });
+  assert.match(after, />index\.html in Seed swap<\/a>/);
+  assert.doesNotMatch(after, /\]\(&lt;\/home\/ana\/a\.txt/);
+  // Triple backticks closed on the same line are inline code, not a fence: the next line's prose still links.
+  const inline = await markdown("```cat /home/ana/a.txt```\nYour page is /home/ana/seed-swap/index.html now.", { ctx, pathLinks: true });
+  assert.match(inline, />index\.html in Seed swap<\/a>/);
+  assert.doesNotMatch(inline, /\]\(&lt;\/home\/ana\/a\.txt/);
+});
+
