@@ -2,6 +2,8 @@
 // request was not delivered. A real refused connection (a closed port that isn't blocked) keeps its outcome.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DaemonClient, DaemonConnectionError, requestMayHaveArrived } from "../src/client.js";
@@ -36,6 +38,7 @@ describe("DaemonClient at a port fetch refuses", () => {
     expect(requestMayHaveArrived(err)).toBe(false);
     expect(err.message).toContain(`port ${port} is one Node's fetch refuses to connect to`);
     expect(err.message).toContain("OPENRIG_URL");
+    expect(err.message).toContain("daemon.port");
     const e = rendered(err);
     expect(e.code).toBe("daemon_unreachable");
     expect(e.outcome).toBe("not_delivered");
@@ -47,6 +50,21 @@ describe("DaemonClient at a port fetch refuses", () => {
     const err = await failure("http://127.0.0.1:9");
     expect(err.causeCode).toBe("ERR_FETCH_BAD_PORT");
     expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  it("an address that redirects to a blocked port keeps the outcome unknown: that address may have taken the request", async () => {
+    const server = http.createServer((_req, res) => { res.writeHead(307, { Location: "http://127.0.0.1:9/healthz" }); res.end(); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const err = await failure(`http://127.0.0.1:${port}`);
+      expect(err.causeCode).not.toBe("ERR_FETCH_BAD_PORT");
+      expect(requestMayHaveArrived(err)).toBe(true);
+      expect(err.message).not.toContain("refuses to connect to");
+      expect(rendered(err)).toMatchObject({ code: "daemon_connection_lost", outcome: "unknown" });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("control: a closed port that isn't blocked is a refused connection, as before", async () => {

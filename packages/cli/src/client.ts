@@ -153,6 +153,22 @@ function isFetchBadPort(err: unknown): boolean {
   return cause !== undefined && cause !== null && cause.message === "bad port" && cause.code === undefined;
 }
 
+/** Whether fetch refuses the port of `url` itself. A GET that doesn't follow redirects is refused before any connection when
+ *  that port is on fetch's blocked list, and otherwise reaches the address, whose answer is ignored. After a "bad port"
+ *  failure, this tells a blocked address from one that redirected to a blocked port. */
+async function fetchRefusesPortOf(fetchImpl: typeof fetch, url: string, signal?: AbortSignal | null): Promise<boolean> {
+  const timeout = AbortSignal.timeout(1_000);
+  try {
+    const response = await fetchImpl(new URL("/healthz", url), {
+      method: "GET", redirect: "manual", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    await response.body?.cancel().catch(() => {});
+    return false;
+  } catch (probeError) {
+    return isFetchBadPort(probeError);
+  }
+}
+
 // Connection failures that prove the request never reached the target daemon. Codes the kernel can also report on a
 // socket that already sent the request (route loss, an interface going down, a firewall change mid-flow: EHOSTUNREACH,
 // ENETUNREACH, EHOSTDOWN, ENETDOWN, EPERM, EACCES) are left out, so they read as an unknown outcome.
@@ -784,7 +800,9 @@ export class DaemonClient {
       // Headers prove that the daemon received the request, but not that a write
       // finished. A dropped body must preserve unknown-outcome guidance.
       if (responseStatus !== undefined) throw new DaemonResponseError(responseStatus, "");
-      if (!init.signal?.aborted && isFetchBadPort(err)) {
+      // A redirect to a blocked port fails with the same cause, though the address given may have taken the request, so the
+      // blocked-port diagnosis (not delivered) needs that address's own port to be the one fetch refuses.
+      if (!init.signal?.aborted && isFetchBadPort(err) && await fetchRefusesPortOf(fetchImpl, url, init.signal)) {
         const port = new URL(url).port;
         throw new DaemonConnectionError(
           `Cannot connect to the OpenRig daemon at ${this.baseUrl}: port ${port} is one Node's fetch refuses to connect to; pick another port in OPENRIG_URL or daemon.port`,
