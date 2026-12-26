@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { exitedRecoveryText } from "../src/lib/exited-recovery.js";
+import { adoptedExitedText, exitedRecoveryText } from "../src/lib/exited-recovery.js";
 
 // The steps an exited agent's line names: a snapshot now, while the seat is recorded running (it records the seat's current
 // conversation), a check just before the stop that the agent is still exited, the stop, then that snapshot's launch.
@@ -12,5 +12,10 @@ describe("exited agent recovery words", () => {
   });
   it("keeps a local seat's words as they are", () => {
     expect(exitedRecoveryText({ seat: "dev-impl@lab", rig: "lab", logicalId: "dev.impl" })).not.toContain("This seat is on");
+  });
+  it("names the machine an adopted remote seat is on, and keeps a local one's words", () => {
+    expect(adoptedExitedText("dev-impl@lab", "build-vm")).toBe("This seat is on build-vm: run these steps there (rig unclaim acts on the daemon it runs on, and the process and tmux session are that machine's). "
+      + "It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim dev-impl@lab (it releases the session from OpenRig and leaves its process running), then end that process and its tmux session.");
+    expect(adoptedExitedText("dev-impl@lab")).not.toContain("This seat is on");
   });
 });

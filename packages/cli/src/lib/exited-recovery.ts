@@ -12,8 +12,11 @@ export function exitedRecoveryText(input: { seat: string; rig: string; logicalId
     + `Then rig seat stop ${seat} --reason "<why>", and rig launch ${rig} ${logicalId} --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows (a seat set to relaunch_fresh starts a new one).`;
 }
 
-/** An adopted seat (origin=claimed): OpenRig didn't launch it, so rig seat stop refuses it, and rig unclaim releases it. */
-export function adoptedExitedText(seat: string): string {
-  return `It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim ${seat} `
+/** An adopted seat (origin=claimed): OpenRig didn't launch it, so rig seat stop refuses it, and rig unclaim releases it. A seat
+ *  read from another machine names it: rig unclaim acts on the daemon it runs on (it has no --host), and the process and tmux
+ *  session are that machine's. */
+export function adoptedExitedText(seat: string, host?: string): string {
+  return `${host ? `This seat is on ${host}: run these steps there (rig unclaim acts on the daemon it runs on, and the process and tmux session are that machine's). ` : ""}`
+    + `It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim ${seat} `
     + `(it releases the session from OpenRig and leaves its process running), then end that process and its tmux session.`;
 }
