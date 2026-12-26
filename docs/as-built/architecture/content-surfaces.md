@@ -7,13 +7,13 @@ domains: [engineering-advisor, operating-advisor]
 applies-when: |
   Tracing allowlisted file access, conflict-checked writes, progress indexing,
   steering composition, or the daemon health-summary endpoints.
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: e3172a4d1bce3599dba6d0d054204818b94a617a
+last-updated: 2026-12-24
 ---
 
 # Content Surfaces — Files, Progress, Steering, and Health
 
-Source snapshot: `e8f0ab340db773392ec8be75b072d1c0f3068a50`. This describes the source at that commit;
+Source snapshot: `e3172a4d1bce3599dba6d0d054204818b94a617a`. This describes the source at that commit;
 it does not establish the version or behavior of a running daemon.
 
 The daemon exposes filesystem content through the files, progress, and
@@ -95,25 +95,32 @@ daemon startup overrides it with the active OpenRig home as described above.
 
 [`server.ts`](../../../packages/daemon/src/server.ts) mounts these families.
 All of them sit behind the daemon's `/api/*` browser boundary
-(`middleware/browser-boundary.ts`), which accepts only known host names, and
-browser `Origin`s only from the daemon's own UI or `OPENRIG_ALLOWED_ORIGINS`;
-the file allowlist is a separate check.
+(`middleware/browser-boundary.ts`), which accepts only known host names (a valid bearer token waives that check),
+and browser `Origin`s only from the daemon's own UI (while `ui.enabled` is on) or the allowed-origins list
+(`OPENRIG_ALLOWED_ORIGINS`, else the saved `daemon.allowed_origins` setting); the file allowlist is a separate check.
 [`filesRoutes`](../../../packages/daemon/src/routes/files.ts) implements:
 
 | Method and path | Result / important behavior |
 |---|---|
 | `GET /api/files/roots` | Configured roots; an empty list carries a setup hint. |
 | `GET /api/files/list?root=…&path=…` | Directory entries with metadata, including dotfiles. |
-| `GET /api/files/read?root=…&path=…` | `readAllowedFile` result. |
-| `GET /api/files/asset?root=…&path=…` | Raw asset; single byte-range support (`206`, invalid range `416`), five-minute cache. HTML and source files default to plain text and unknown types to `application/octet-stream`; `render=1` opts into HTML rendering. SVG is served as `image/svg+xml`. A `render=1` HTML preview or an SVG is served with no content-security or frame headers, so it can run script in the daemon's origin (`routes/files.ts:153–157`). |
-| `POST /api/files/write` | Requires root, path, string content, expected mtime and hash. Stale reads return `409 write_conflict`; an absent write service returns `503`. |
+| `GET /api/files/read?root=…&path=…` | `readAllowedFile` result; with `rev=…`, an earlier version from Studio Files (`400 not_versioned` for a file Studio doesn't keep). |
+| `GET /api/files/versions?root=…&path=…` | A file's saved versions from this machine's Studio Files service; a file Studio doesn't keep returns `{ store: null, versions: [] }`. |
+| `GET /api/files/asset?root=…&path=…` | Raw asset; single byte-range support (`206`, invalid range `416`), five-minute cache. HTML and source files default to plain text and unknown types to `application/octet-stream`; `render=1` opts into HTML rendering. SVG is served as `image/svg+xml`. A `render=1` HTML preview or an SVG is served with no content-security or frame headers, so it can run script in the daemon's origin (`routes/files.ts:273–277`). |
+| `POST /api/files/write` | Requires root, path, string content, expected mtime and hash (a root that is itself a Studio folder takes `baseMtime` instead). Stale reads return `409 write_conflict`; an absent write service returns `503`. |
+
+When the `files.studio_socket` setting names this machine's Studio Files service, startup also injects a
+`StudioFilesClient` (`domain/files/studio-files.ts`). A write to a file inside a folder Studio serves goes to Studio
+Files instead of `writeAtomic` and never falls back to Core's write: if Studio doesn't answer, the save returns
+`503 studio_files_unavailable` (or `502 studio_files_indeterminate` when the outcome is unknown). The daemon still
+appends an audit row (`via: "studio-files"`); a failed append there is only logged. Reads, lists and assets stay Core's.
 
 Writes resolve actor/provenance through `resolveActorWithDeferral`. Missing
 route dependencies return `503`; unknown roots and invalid paths return
 `400`. A failed stat returns `404` on reads, lists and assets; on a write, a
 missing or unreadable target returns `500 stat_failed`, because
 `POST /api/files/write` only replaces existing files
-(`domain/files/file-write-service.ts:120–128`; `routes/files.ts:264–265`). An
+(`domain/files/file-write-service.ts:120–128`; `routes/files.ts:479–480`). An
 audit failure can return `500` even though the file write succeeded, so an
 error is not proof of no effect.
 
@@ -126,8 +133,8 @@ collects regular `PROGRESS.md` and `STEERING.md` files. Unreadable directories
 and files are skipped. Consequently, an empty scan does not prove all files
 were readable.
 
-The parser skips frontmatter, takes the first H1 as the title, turns
-H2–H4 headings into hierarchy rows, and reads checkbox rows as `[x]`/`[X]`
+The parser skips frontmatter, fenced code blocks and HTML comments that open a line, takes the first H1 as the
+title, turns H2–H4 headings into hierarchy rows, and reads checkbox rows as `[x]`/`[X]`
 = done, `[~]` = blocked, and `[ ]` = active. Checkbox depth uses two-space
 indentation; headings use heading depth. Per-file and aggregate counts cover
 checkbox rows. This is a progress-text projection, not proof readiness.
@@ -146,7 +153,7 @@ combines resolved workspace settings with `OPENRIG_STEERING_WORKSPACE`,
 |---|---|
 | `priorityStack` | Verbatim `STEERING.md`, mtime, and byte count. |
 | `roadmapRail` | `roadmap/PROGRESS.md` `[ ]`/`[x]` rows (`[~]` rows are not read); the first unchecked row is marked next. |
-| `laneRails` | Every `PROGRESS.md` and `STEERING.md` under `delivery-ready`, using a depth-3 `ProgressIndexer` (lane ID `mode-N` for `mode-N/PROGRESS.md`, else the relative path); first non-done/non-blocked checkbox is next pull. Default top 3 prefers non-done rows, then fills with done rows. |
+| `laneRails` | Every `PROGRESS.md` and `STEERING.md` under `delivery-ready`, using a depth-3 `ProgressIndexer` (lane ID `mode-N` for `mode-N/PROGRESS.md`, else the relative path minus a trailing `/PROGRESS.md`); first non-done/non-blocked checkbox is next pull. Default top 3 prefers non-done rows, then fills with done rows. |
 
 Missing/unreadable sections become `unavailableSources`. `isReady` means at
 least one path resolves; it does not guarantee that every read succeeds.
@@ -166,7 +173,7 @@ exposes four reads under `/api/health-summary`:
 | Suffix | Source |
 |---|---|
 | `/nodes` | `computeNodeHealthSummary`: node inventory aggregated across rigs, grouped by session/lifecycle status, with an attention-required count. |
-| `/context` | `computeContextHealthSummary`: `context_usage` rows grouped by urgency and sample freshness. |
+| `/context` | `computeContextHealthSummary`: `context_usage` rows (Claude's compaction figure where a row has one, else the full-window percentage) grouped by urgency and sample freshness. |
 | `/version` | `getDaemonVersion`: the build-stamped version, else the daemon package version, else `unknown`; always `200`. |
 | `/gateway` | The injected gateway subsystem's `status()`; `503` if unavailable. |
 

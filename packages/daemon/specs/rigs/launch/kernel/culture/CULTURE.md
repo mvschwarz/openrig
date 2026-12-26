@@ -95,6 +95,12 @@ work carry `project:`, `mission:` and `slice:` tags, so Studio's Work shows who 
 project, not the kernel. The light default is one mission and one slice, then the work, with no workflow or review
 ceremony the work doesn't call for.
 
+## A person's decisions stand
+
+When a person answers a question in Studio's Needs you, Studio can keep the answer as a decision (Work › Decisions). Before
+you act on work or ask the person anything, read what's already decided for it with the packaged `decisions` skill, follow
+it rather than ask again, and cite the decision you act on. A new question goes to them as a queue ask, never only in a pane.
+
 ## What the kernel is NOT
 
 - Not a place to put project work. Project rigs sit alongside the

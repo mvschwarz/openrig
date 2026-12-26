@@ -12,8 +12,9 @@ OpenRig that changes it.
   too, or to the same page under `/classic/` when no Studio is packaged with this install.
 - **The classic UI has its own address:** `http://127.0.0.1:<daemon port>/classic/`. `rig ui open --classic` opens
   it, and takes `--print` and `--json` like `rig ui open`.
-- **It opens only on that computer.** The daemon serves the classic UI only to a browser on the same computer. It
-  decides by the connection, not by the host name in the address. A request that comes through a proxy adding a
+- **It opens only on that computer.** The daemon serves the classic UI only to a browser on the same computer,
+  connecting over loopback (`127.0.0.1` or `::1`): the same computer reached by its LAN or tailnet address gets a
+  403 too. It decides by the connection, not by the host name in the address. A request that comes through a proxy adding a
   forwarding header (such as `X-Forwarded-For` or `Forwarded`) counts as coming from another computer. A proxy or
   tunnel on this computer that adds none, such as an SSH port forward, makes a request from elsewhere look local, and
   the classic UI opens through it, so don't let other people reach the daemon that way. From another computer:
@@ -41,7 +42,9 @@ instead, in one of two ways:
 
 In 0.8.0 the classic UI's source, in `packages/ui`, changes only in the base path it's served under, `/classic/`. That
 path is set in `packages/ui/vite.config.ts` (`base: "/classic/"`), `packages/ui/src/lib/app-path.ts` and the router's
-base path in `packages/ui/src/routes.tsx`, so merging 0.8.0 into your fork should give small conflicts only there.
+base path in `packages/ui/src/routes.tsx`, and six components wrap their links in `appPath()` (`BundleInspector.tsx`,
+`mission-control/components/CompactStatusRow.tsx`, and `review/FleetBand.tsx`, `FleetPage.tsx`,
+`MissionReviewTab.tsx` and `RigAgentsPage.tsx`). Merging 0.8.0 into your fork should give small conflicts only there.
 After the merge:
 
 1. Build and install your fork the way you do today.
@@ -51,7 +54,7 @@ After the merge:
 ## Rebuilding your changes in Studio
 
 The classic UI will be removed in a later release (see below), so plan where each of your changes goes. You build for
-Studio with the Studio SDK, the `@openrig/studio` npm package, at the exact version OpenRig pins (`0.9.0-pre.5`). A change
+Studio with the Studio SDK, the `@openrig/studio` npm package, at the exact version OpenRig pins (`0.9.0-pre.6`). A change
 can become a Studio app, or a surface in Studio.
 
 Until a change is rebuilt, keep running your fork at the classic UI's address.

@@ -342,7 +342,7 @@ Examples:
     .action(async (opts: { dryRun?: boolean; force?: boolean; json?: boolean }) => {
       try {
         const client = await getClient();
-        const dryRun = opts.dryRun !== false && !opts.force;
+        const dryRun = !!opts.dryRun || !opts.force;
         const res = await client.post<PruneWire>("/api/agent-images/prune", {
           dryRun,
           force: !!opts.force,
@@ -364,6 +364,7 @@ Examples:
               console.log(`  ${p.imageName} v${p.imageVersion}: ${p.reasons.join(", ")}`);
               for (const ref of p.references) console.log(`    ↪ ${ref}`);
             }
+            if (opts.force) console.log("  Without --dry-run, --force deletes these too.");
           }
           if (evictable.length > 0) {
             console.log("");

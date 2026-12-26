@@ -290,8 +290,9 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
   timer = setTimeout(read, everyMs);
 }
 
-/** Where Herdr opens for this viewer ('desktop', 'forwarded' or null), read once per Studio and kept HERDR_KEEP_MS (every tab
- *  switch redrew the header and asked again, a status read of up to 3 s). A read that failed isn't kept. @param {any} ctx */
+/** Where Herdr opens for this viewer ('desktop', 'forwarded' or null), and whether this Studio lists the Herdr app (app: then
+ *  "Open all terminals" opens it here, in Studio), read once per Studio and kept HERDR_KEEP_MS (every tab switch redrew the header and
+ *  asked again, a status read of up to 3 s). A read that failed isn't kept. -> { at, app } @param {any} ctx */
 export const HERDR_KEEP_MS = 60_000;
 const herdrKept = new WeakMap();
 export function herdrWhere(ctx) {
@@ -299,24 +300,30 @@ export function herdrWhere(ctx) {
   if (k && Date.now() - k.at < HERDR_KEEP_MS) return k.p;
   const p = (async () => {
     const h = await ctx.api("/api/studio/terminal/herdr").catch(() => null);
-    if (!h || h.ok === false) { herdrKept.delete(ctx); return null; }
-    if (h.herdr === "desktop") return "desktop";
-    if (h.herdr !== "forwarded") return null;
+    if (!h || h.ok === false) { herdrKept.delete(ctx); return { at: null, app: false }; }
+    const app = h.app === true;
+    if (h.herdr === "desktop") return { at: "desktop", app };
+    if (h.herdr !== "forwarded") return { at: null, app };
     const place = await ctx.api("/api/studio/place").catch(() => null);
-    return place?.team === "/team/" ? "forwarded" : null;
+    return { at: place?.team === "/team/" ? "forwarded" : null, app };
   })();
   herdrKept.set(ctx, { at: Date.now(), p });
   return p;
 }
+/** The Herdr app's address for a rig (and an agent in it): Studio's own page, so no new tab. */
+export const herdrAppHref = (/** @type {string} */ rig, /** @type {string} */ seat = "") =>
+  `/apps/herdr#${new URLSearchParams({ ...(rig ? { rig } : {}), ...(seat ? { seat } : {}) })}`;
 /** The header's Pop out and '<Rig> rig in Herdr' actions, into el. herdr words come from index.mjs. @param {HTMLElement | null} el */
-export async function headActions(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {{ label: string, tip: string, desktopTip: (w: string) => string, opened: (w: string) => string, openedSome: (w: string) => string, down: (w: string) => string, failed: (why: unknown) => string }} */ HW) {
+export async function headActions(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {{ label: string, tip: string, appTip: string, desktopTip: (w: string) => string, opened: (w: string) => string, openedSome: (w: string) => string, down: (w: string) => string, failed: (why: unknown) => string }} */ HW) {
   if (!el) return;
   const pop = a?.capabilities?.terminal ? html`<a class="or-btn small" data-pop-out href=${ctx.href({ agent: a.id, tab: "term" })} target="_blank" rel="noopener">${PWORDS.popOut}</a>` : nothing;
   render(pop, el);
   const rig = a?.about?.rigName || a?.rig || "";
   if (!rig || !a?.capabilities?.terminal) return;
-  const at = await herdrWhere(ctx); if (signal.aborted) return;
+  const { at, app } = await herdrWhere(ctx); if (signal.aborted) return;
   const where = ctx.workspace || "this computer";
+  // The Herdr app on this Studio: the rig's terminals here, on this agent. Herdr itself (the desktop or /team/) is no longer offered here.
+  if (app) { render(html`${pop}<a class="or-btn small" data-herdr-rig href=${herdrAppHref(rig, a.id)} title=${HW.appTip}>${PWORDS.herdrRig(rig)}</a>`, el); return; }
   if (!at) return;
   let busy = false, said = "";
   const draw = () => render(html`${pop}${at === "forwarded"

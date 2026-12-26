@@ -21,7 +21,7 @@ Five edge kinds are accepted by both the pod-aware and legacy flat-node validato
 
 | Kind | Accepted | Has Runtime Behavior | Description |
 |------|----------|---------------------|-------------|
-| `delegates_to` | yes | **yes — launch order and queue escalation** | Source delegates work to target |
+| `delegates_to` | yes | **yes — launch order, queue escalation and the rig's representative** | Source delegates work to target |
 | `spawned_by` | yes | **yes — affects launch order** | Source was spawned by target |
 | `can_observe` | yes | no | Source can observe target's output |
 | `collaborates_with` | yes | no | Peer collaboration |
@@ -36,7 +36,7 @@ Only `delegates_to` and `spawned_by` constrain the order in which nodes are laun
 - **`delegates_to`**: source launches BEFORE target. The delegator must be up before the delegate.
 - **`spawned_by`**: target (parent) launches BEFORE source (child). The parent must be up before the child it spawned.
 
-This ordering is enforced in both `PodRigInstantiator` (initial launch) and `RestoreOrchestrator` (restore from snapshot). The code uses topological sort over the dependency graph — if there's a cycle, instantiation fails with `cycle_error` before the rig is created. A `delegates_to` or `spawned_by` edge from a member to itself counts as a cycle. Restore uses the same sort but has no cycle check of its own.
+This ordering is enforced in both `PodRigInstantiator` (initial launch) and `RestoreOrchestrator` (restore from snapshot). The code uses topological sort over the dependency graph — if there's a cycle, instantiation fails with `cycle_error` (`instantiate_error` for a legacy flat spec) before the rig is created, and `rig edge add` refuses an edge that would make one (`edge_cycle`). A `delegates_to` or `spawned_by` edge from a member to itself counts as a cycle. Restore uses the same sort but has no cycle check of its own.
 
 All other edge kinds (`can_observe`, `collaborates_with`, `escalates_to`) do NOT constrain launch order.
 
@@ -93,6 +93,10 @@ On an existing rig, use `rig edge add <rig> work.lead review-advisor@coord --kin
 The receipt's target node ID is null for a deferred address. Remove it with the exact edge ID returned by add.
 A rig-local graph omits deferred targets, since those seats are outside that graph; the raw topology and export retain them.
 
+### The rig's representative
+
+A rig's representative is its one `delegates_to` root: the seat that delegates to others and that nothing delegates to. A person's top-level message in the rig's Slack channel goes to it, and `rig edge` reports it. A rig with no such root, or more than one, has no representative, and the message goes to the channel's configured destination instead.
+
 ### Graph visualization
 
 Local-node edges are rendered in the UI topology graph; deferred cross-rig targets are omitted. They create visual connections between nodes, helping the operator understand the team structure. Pod-local edges appear within the pod group; cross-pod edges connect across groups.
@@ -110,8 +114,9 @@ node, in creation order, whose session is running, or else the first node with a
 
 Edges do NOT currently:
 
-- **Route messages** — `rig send` can target any session, regardless of edges (queue escalation, above, is the one
-  daemon path that follows `delegates_to` or fallback `escalates_to`)
+- **Route messages** — `rig send` can target any session, regardless of edges (queue escalation and the rig's
+  representative, above, are the daemon paths that follow `delegates_to`, and queue escalation also follows a fallback
+  `escalates_to`)
 - **Enforce delegation** — an agent can communicate with any peer, not just its edge targets
 - **Control permissions** — there's no edge-based access control
 - **Affect transport** — `rig capture`, `rig broadcast`, etc. work based on session identity, not edge topology
@@ -178,4 +183,4 @@ If none fit, `can_observe` is the safest default — it documents the relationsh
 2. Pod-local edges use unqualified member IDs — both endpoints must exist in the same pod, except a named `escalates_to` target as above.
 3. Cross-pod edges use `pod.member` format — both endpoints must resolve to actual members, except a named `escalates_to` target as above.
 4. Cross-pod edges must reference different pods (same-pod edges should use the pod-local syntax)
-5. Self-edges are not validated at the schema level but are not meaningful
+5. Self-edges are not meaningful. The legacy flat-node validator refuses them (`self-edge not allowed`); the pod-aware validator doesn't check them

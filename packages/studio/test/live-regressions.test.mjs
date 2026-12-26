@@ -126,7 +126,7 @@ test("the Live page says no team is quieter than usual while its recent history 
   };
   const failed = await run(() => null);
   assert.doesNotMatch(failed, /quieter than usual/, "the history page failed: the last hour isn't known, so no zero-step comparison");
-  assert.match(failed, /Behind live\. 1 open\./, "and the page says it's behind live");
+  assert.match(failed, /Behind live\. 1 open</, "and the page says it's behind live");
   const whole = await run(() => ({ events: [], next: 0, more: false }));
   assert.match(whole, /The demo team is quieter than usual: 0 steps in the last hour, usually 10/, "read whole and truly quiet: said");
   assert.doesNotMatch(whole, /Behind live/);
@@ -170,9 +170,9 @@ test("the Live feed needs the stream's own up: attached to a shared client that'
   await liveMain(el, { href: () => "/", api }, ac.signal, { win, now: () => NOW });
   assert.match(el.innerHTML, /Not live right now/, "down, as the shared client is");
   win.l.pagehide(); win.l.pageshow(); for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
-  assert.doesNotMatch(el.innerHTML, /<p class="q">0 open\.<\/p>/, "a gap read through with no up from the stream: not shown as current");
+  assert.doesNotMatch(el.innerHTML, /<p class="q">0 open<\/p>/, "a gap read through with no up from the stream: not shown as current");
   es.listeners.status({ data: JSON.stringify({ status: "up" }) }); for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
-  assert.match(el.innerHTML, /<p class="q">0 open\.<\/p>/, "up, and read through: current");
+  assert.match(el.innerHTML, /<p class="q">0 open<\/p>/, "up, and read through: current");
 });
 
 test("the Live feed that was current, hidden and shown again, isn't current after a whole catch-up until the reopened stream says up", async (t) => {
@@ -183,11 +183,11 @@ test("the Live feed that was current, hidden and shown again, isn't current afte
   await liveMain(el, { href: () => "/", api }, ac.signal, { win, now: () => NOW });
   const tick = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0)); };
   es.listeners.status({ data: JSON.stringify({ status: "up" }) }); await tick();
-  assert.match(el.innerHTML, /<p class="q">0 open\.<\/p>/, "current");
+  assert.match(el.innerHTML, /<p class="q">0 open<\/p>/, "current");
   win.l.pagehide(); win.l.pageshow(); await tick();
-  assert.match(el.innerHTML, /Behind live\. 0 open\./, "reopened, the gap read whole, no up yet: behind");
+  assert.match(el.innerHTML, /Behind live\. 0 open</, "reopened, the gap read whole, no up yet: behind");
   es.listeners.status({ data: JSON.stringify({ status: "up" }) }); await tick();
-  assert.match(el.innerHTML, /<p class="q">0 open\.<\/p>/, "up again: current");
+  assert.match(el.innerHTML, /<p class="q">0 open<\/p>/, "up again: current");
 });
 
 // Two agents with one short name in different teams (here one on another machine) read apart in the feed, by the drawer's own rule:

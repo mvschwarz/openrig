@@ -252,6 +252,26 @@ describe("rig host dial-home: the status's HTTP answer, and only this attempt's 
         expect(r.err).toContain("make a new link command on the home machine: this one was used");
       } finally { await done(); }
     });
+
+    it("a link whose connection never opened says what refused it and that the command is unused, or what answered instead", async () => {
+      const unreached = "https://home.example refused the connection (HTTP 403 from Cloudflare). Nothing reached the home, so this link command is still unused. Try from another network, or ask whoever runs that machine, then run the same command again while it's under 10 minutes old.";
+      const notOpened = "The home answered, but the link's connection didn't open. This link command may have been used or expired (make a new one on the home), or something in front of the home doesn't pass WebSocket connections (ask whoever runs it).";
+      for (const [outcome, why, said] of [["unreached", unreached, `The link didn't start: ${unreached}`], ["not-opened", notOpened, `The link didn't start: ${notOpened}`]] as const) {
+        let reads = 0;
+        const done = await home((app) => {
+          app.post("/api/hosts/dial-home", (c) => c.json({ state: "linking" }, 202));
+          app.get("/api/hosts/dial-home", (c) => c.json(++reads === 1 ? { state: "off", config: null, setup: { operatorToken: "configured", approver: null, unspent: UNSPENT } }
+            : { state: "off", config: null, lastLink: { outcome, at: "2026-12-12T10:00:00Z", attempt, why } }));
+        });
+        try {
+          const r = await rig(["dial-home", "https://home.example", "--attempt", attempt, "--bearer", "the-one"]);
+          expect(r.exitCode).toBe(1);
+          expect(r.err).toContain(said);
+          expect(r.err).not.toContain("(closed)");
+          expect(r.err).not.toContain("this machine refused the pairing");
+        } finally { await done(); }
+      }
+    });
   });
 
   it("the waiter never shows another attempt's code; this attempt's outcome comes from lastLink", async () => {

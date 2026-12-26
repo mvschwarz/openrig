@@ -726,7 +726,15 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       const sessionFile = stringOrNull(body.sessionFile);
       const validation = isPi ? validateResumeToken("pi", sessionFile) : validateSessionFileFormat(sessionFile, resolved.runtime ?? "community");
       const resumeType = isPi ? "pi_session_file" : `community:${resolved.runtime}`;
-      if (validation.ok) {
+      // Pi reports its session file's path before it writes the file at the first user message. As for OMP above,
+      // persist only materialized history and answer with the stored state, so the runner re-announces until it's kept.
+      // A pi-rpc community harness keeps its format-checked write: its write timing isn't checked.
+      let tokenPersisted: boolean = validation.ok;
+      if (validation.ok && isPi) {
+        tokenPersisted = existsSync(validation.token)
+          && (sessionRegistry.updateResumeToken(resolved.sessionId, resumeType, validation.token, "hook")
+            || sessionRegistry.resumeTokenMatches(resolved.sessionId, resumeType, validation.token));
+      } else if (validation.ok) {
         sessionRegistry.updateResumeToken(resolved.sessionId, resumeType, validation.token, "hook");
       }
       eventBus.emit({
@@ -738,7 +746,7 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
         sessionId,
         provenance: "rpc",
       });
-      return c.json({ ok: true, sessionId, provenance: "rpc", tokenPersisted: validation.ok });
+      return c.json({ ok: true, sessionId, provenance: "rpc", tokenPersisted });
     }
 
     // The resume-type label derives from the RUNTIME, never a fixed default: this line used to stamp

@@ -138,7 +138,7 @@ describe("what still reads as before", () => {
   };
 
   it("a self-routed conversation's wake record says it reads its own queue; before it routes to itself, as today", async () => {
-    expect(teachingOf(CONVERSATION)).toMatch(/^unroutable: .*Fix the address/);
+    expect(teachingOf(CONVERSATION)).toMatch(/^unroutable: .*Otherwise fix the address\.$/);
     await repo.create({ sourceSession: CONVERSATION, destinationSession: "lead@lead", body: "goal", nudge: false,
       returnRoute: CONVERSATION, returnRouteBasis: "caller" });
     expect(teachingOf(CONVERSATION)).toBe(selfRoutedConversationTeaching(CONVERSATION));
@@ -149,7 +149,7 @@ describe("what still reads as before", () => {
     const carried = await repo.create({ sourceSession: "lead@lead", destinationSession: "lead@lead", body: "carried", nudge: false });
     db.prepare("UPDATE queue_items SET return_route = ?, return_route_basis = 'caller' WHERE qitem_id = ?").run(remote, carried.qitemId);
     expect(repo.isSelfRoutedConversation(remote)).toBe(false);
-    expect(teachingOf(remote)).toMatch(/^unroutable: .*Fix the address/);
+    expect(teachingOf(remote)).toMatch(/^unroutable: .*Otherwise fix the address\.$/);
   });
 
   it("with no topology, a conversation that routed work to itself reads as one, and any other address fails open as before", async () => {
@@ -181,18 +181,46 @@ describe("what still reads as before", () => {
       returnRoute: "sam@client3", returnRouteBasis: "caller" });
     const teaching = (r: QueueRepository) => { const cls = r.classifyDestinationOf("sam@client3"); return cls.class === "unroutable" ? cls.teaching : cls.class; };
     // Sam may be a registered person: neither reading is established, so it reads as it did before the conversation reading.
-    expect(teaching(repoWith({ loadHumanRegistry: () => ({ ok: false, error: "registry unreadable" }) }))).toMatch(/^unroutable: .*Fix the address/);
-    expect(teaching(repoWith({ loadHumanRegistry: () => ({ ok: true, entities: [] }), hostedRosterUnavailable: () => true }))).toMatch(/^unroutable: .*Fix the address/);
+    expect(teaching(repoWith({ loadHumanRegistry: () => ({ ok: false, error: "registry unreadable" }) }))).toMatch(/^unroutable: .*Otherwise fix the address\.$/);
+    expect(teaching(repoWith({ loadHumanRegistry: () => ({ ok: true, entities: [] }), hostedRosterUnavailable: () => true }))).toMatch(/^unroutable: .*Otherwise fix the address\.$/);
     // Nobody registered is a registry that was read.
     expect(teaching(repoWith({ loadHumanRegistry: () => ({ ok: false, error: "no human configured", noHumans: true }) })))
       .toBe(selfRoutedConversationTeaching("sam@client3"));
+  });
+
+  // An address naming nobody gets the general teaching, which points to the registered people
+  // first, names the default only when there is one (a way to find the recipient, not proof the address means them), and
+  // never asks for a made-up person. Nothing is registered or rerouted.
+  it("the general teaching points to the registered people, naming the default only when there is one", () => {
+    const owner = ["owner", "external"].join("@");
+    const person = { entityId: "owner", class: "human", displayName: "Owner", address: owner, connectorBindings: [], prefs: {} };
+    const teachingWith = (loadHumanRegistry: () => unknown) => {
+      const cls = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: loadHumanRegistry as never })
+        .classifyDestinationOf(CONVERSATION);
+      return cls.class === "unroutable" ? cls.teaching : cls.class;
+    };
+    const checked = `unroutable: '${CONVERSATION}' has no terminal transport on this daemon and names no registered human — `
+      + "no transport can hold this address (checked: tmux bindings + the human registry). ";
+    // Can't read the registry: point to it, name nobody.
+    expect(teachingWith(() => ({ ok: false, error: "registry unreadable" }))).toBe(checked
+      + "If it's meant for a person, `rig gateway human list --json` lists who's registered, with their addresses; use the one you mean. Otherwise fix the address.");
+    // One person registered: that's the default.
+    expect(teachingWith(() => ({ ok: true, entities: [person] }))).toBe(checked
+      + `If it's meant for a person, \`rig gateway human list --json\` lists who's registered, with their addresses; the default person is ${owner}, which finds a `
+      + `recipient but doesn't prove '${CONVERSATION}' means them. Otherwise fix the address.`);
+    // Nobody registered: say so, and that registering is the operator's setup step, not a name to make up.
+    for (const empty of [() => ({ ok: true, entities: [] }), () => ({ ok: false, error: "no human configured", noHumans: true })]) {
+      expect(teachingWith(empty)).toBe(checked + "If it's meant for a person, `rig gateway human list --json` shows nobody registered here yet. "
+        + "Registering one is the operator's setup step (`rig gateway human add <id> --display-name \"<name>\" --delivery-class <A|B|C|D> --default`; "
+        + "Studio does it for the person who installs it), not a new name to make up for this address. Otherwise fix the address.");
+    }
   });
 
   it("a route someone else named isn't the address naming itself", async () => {
     await repo.create({ sourceSession: "lead@team", destinationSession: "worker@team", body: "goal", nudge: false,
       returnRoute: CONVERSATION, returnRouteBasis: "named" });
     expect(repo.isSelfRoutedConversation(CONVERSATION)).toBe(false);
-    expect(teachingOf(CONVERSATION)).toMatch(/^unroutable: .*Fix the address/);
+    expect(teachingOf(CONVERSATION)).toMatch(/^unroutable: .*Otherwise fix the address\.$/);
   });
 
   it("a person's address that once routed to itself is still the gateway's to classify", async () => {
