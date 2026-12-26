@@ -28,6 +28,7 @@ export const hereName = (ctx) => (typeof ctx?.workspace === "string" && ctx.work
 /** The paired page's tab names, the local page's own (index.mjs TABS). */
 export const PWORDS = Object.freeze({ conversation: "Conversation", work: "Work" });
 export const MWORDS = {
+  reading: (/** @type {string} */ seat) => `Reading ${seat}…`,
   loading: "Loading…",
   // A machine's group while its agents are read (say what it's waiting on, "Reading your Mac mini…").
   reading: (/** @type {string} */ machine) => `Reading ${machine}…`,
@@ -199,6 +200,14 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     el.dataset.copyWired = "1"; const off = installCopy(el);
     signal.addEventListener("abort", () => { off(); delete el.dataset.copyWired; }, { once: true });
   }
+  // The page paints at once, whatever the reads below cost (a paired machine's list crosses to that machine): the seat's name and the one
+  // waiting line, until the list answers and the page draws over it. A page already showing (a redraw) keeps what it shows meanwhile.
+  if (typeof el?.querySelector === "function" && !el.querySelector(".agentview"))
+    render(html`<div class="agentview" data-machine-reading><div class="ahead2"><div class="row sb"><span class="who"><span><b style="font-size:20px">${seat.split("@")[0]}</b></span></span></div></div>${trusted(waiting(MWORDS.reading(seat.split("@")[0])))}</div>`, mount(el));
+  // The Conversation's first question to that machine (can it serve the conversation here?) needs only the machine and the seat, so it
+  // goes with the list read, not after it: on a paired machine each is a read that crosses to it.
+  const convFirst = !["term", "work", "knows", "about"].includes(route.tab)
+    ? Promise.resolve(ctx.api(`/api/studio/machines/${encodeURIComponent(machine)}/agents/${encodeURIComponent(seat)}/sessions`, { signal })).catch(() => null) : null;
   // The state words and the machine's name are the Agents pages' own (locations.mjs stateOf over everything.mjs rowOf, pairedName), loaded
   // here because those modules import this one.
   const [r, { rowOf }, { stateOf, asksFrom, pairedName }] = await Promise.all([readKept(ctx, `/api/places/machines/${encodeURIComponent(machine)}/agents`, signal),
@@ -307,7 +316,9 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     // command to open it on that machine.
     const slot = el.querySelector("[data-conv-slot]");
     const gap = () => { if (slot) render(html`<div class="v2a-note" role="status" data-conv-gap><p>${MWORDS.convGap(a.name, name)}</p>${stepThere(a, r.machine, name)}</div>`, mount(slot)); };
-    const probe = await Promise.resolve(ctx.api(`/api/studio/machines/${encodeURIComponent(machine)}/agents/${encodeURIComponent(seat)}/sessions`, { signal })).catch(() => null);
+    // The conversation's own waiting line while that machine says whether it can serve the conversation here (a read that crosses to it).
+    if (slot) render(trusted(waiting(`Reading ${a.name}'s conversation…`)), mount(slot));
+    const probe = await (convFirst ?? Promise.resolve(ctx.api(`/api/studio/machines/${encodeURIComponent(machine)}/agents/${encodeURIComponent(seat)}/sessions`, { signal })).catch(() => null));
     if (signal.aborted) return;
     if (!probe || probe.ok === false || probe.supported !== true || typeof ui?.conversation !== "function") { gap(); return; }
     // The seat stopping or starting while the tab is open enters the page again: its chip, its conversation and its earlier sessions are
