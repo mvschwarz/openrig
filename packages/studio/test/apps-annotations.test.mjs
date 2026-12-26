@@ -119,8 +119,15 @@ function api({ capable = true, persistence = "file", saveOk = true, readOk = tru
     if (p === "/api/annotations") {
       if (!saveOk) return { ok: false, status: 400, why: "annotations write names no scope" };
       if (gate) await gate;
-      held.set(init.body.scope, copy(init.body.records));
-      return { ok: true, scope: init.body.scope, records: init.body.records };
+      // As this Studio's host does (pageBoardSave): a save with its base is applied to the board as it is now, in the board's turn; one
+      // whose board can't be read is refused and nothing is written.
+      const { scope, base, records } = init.body;
+      if (Array.isArray(base)) {
+        if (!readOk) return { ok: false, status: 502, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." };
+        const { mergeBoard } = await host();
+        held.set(scope, copy(mergeBoard(held.has(scope) ? held.get(scope) : [M1], base, records)));
+      } else held.set(scope, copy(records));
+      return { ok: true, scope, records: held.get(scope) };
     }
     return { ok: false, status: 404 };
   };
@@ -166,7 +173,9 @@ test("the store is this Studio's /api/annotations: a fresh scoped read, a write 
   assert.equal(read.path, "/api/annotations?scope=board"); assert.equal(read.fresh, true, "never the shared cache"); assert.equal(read.method, undefined);
   await s.layer.seen.opts.store.save("board", [{ id: "m2", shape: "circle" }]);
   const write = s.api.calls.find((c) => c.path === "/api/annotations");
-  assert.equal(write.method, "POST"); assert.deepEqual(write.body, { scope: "board", records: [{ id: "m2", shape: "circle" }] });
+  assert.equal(write.method, "POST");
+  assert.deepEqual(write.body, { scope: "board", base: [{ id: "m1", source: "agent", by: "builder@team", note: "Tighten this" }], records: [{ id: "m2", shape: "circle" }] },
+    "the save carries what this page last read, and this Studio applies it in the board's turn");
   const { annotationStore } = await host();
   const refused = annotationStore(/** @type {any} */ ({ api: api({ saveOk: false, boards: { "": [] } }).fn }));
   await assert.rejects(refused.save("", []), /names no scope/);
@@ -531,11 +540,11 @@ test("a page's save applies only what it changed since its last read: an agent's
   s.handle.destroy();
 });
 
-test("a save whose board can't be read first throws and writes nothing", async () => {
+test("a save whose board can't be read throws, and nothing is written", async () => {
   const { annotationStore } = await host();
   const a = api({ readOk: false }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
-  await assert.rejects(store.save("board", [{ id: "h1" }]), /couldn't be read/);
-  assert.deepEqual(a.writes(), [], "never a blind write over marks it couldn't see");
+  await assert.rejects(store.save("board", [{ id: "h1" }]), /couldn't say which marks it holds/);
+  assert.equal(a.board("board"), undefined, "never a blind write over marks it couldn't see");
 });
 
 // ---- the app's area resizing ---------------------------------------------------------------------------------------------------------------
@@ -555,4 +564,37 @@ test("when the app's area resizes (the chat opening beside it), marks are re-mea
   await s.advance(500);
   assert.equal(s.layer.seen.refreshCalls, 1, "a pending re-measure is dropped on destroy");
   assert.equal(ro.disconnected, true, "and the watch ends");
+});
+
+// A board read that fails isn't an empty board: the marks this page last held for it stay shown (and stay its base), and only an answer
+// that says the board is empty is one.
+test("a load whose read fails keeps the marks this page last held; only a real empty answer is an empty board", async () => {
+  const { annotationStore } = await host();
+  let ok = true, records = [{ id: "m1", source: "agent", note: "Tighten this" }];
+  const store = annotationStore(/** @type {any} */ ({ api: async (p) => (p.startsWith("/api/annotations?") ? (ok ? { ok: true, records } : { ok: false, status: 502 }) : { ok: false }) }));
+  assert.deepEqual(await store.load("board"), records);
+  ok = false;
+  assert.deepEqual(await store.load("board"), records, "a failed read keeps the last good marks");
+  assert.deepEqual(store.held("board"), records, "and they stay the base for the next save");
+  ok = true; records = [];
+  assert.deepEqual(await store.load("board"), [], "a board that really is empty reads empty");
+  ok = false;
+  assert.deepEqual(await store.load("other"), [], "never read: nothing to keep");
+  assert.equal(store.held("other"), null, "and no empty base is recorded for it");
+});
+
+// A declaration belongs to the document that sent it: a reload keeps the frame element but not its document, so the default board comes
+// back until the new document declares. And one recorded before any layer is up (declare) is what the layer reads when it attaches.
+test("an app's declared context is its document's: a reload goes back to the default board; one made before the layer starts is kept", async () => {
+  const H = await host();
+  const docA = { id: "A" }, docB = { id: "B" };
+  const el = frame(`${ORIGIN}/surfaces/board.html`, docA);
+  assert.equal(H.declare("board", el, { t: "annotation-context", id: "page-2" }), true);
+  const s = await setup({ frames: { board: el } });
+  assert.equal(s.layer.seen.shell.scope(), "board\u0000page-2", "declared before the layer was up, read when it attaches");
+  el.contentDocument = docB;   // the app reloaded: same element, a new document
+  assert.equal(s.layer.seen.shell.scope(), "board", "the old document's context no longer applies");
+  s.handle.message({ t: "annotation-context", id: "page-3" }, el.contentWindow);
+  assert.equal(s.layer.seen.shell.scope(), "board\u0000page-3", "the new document's own declaration does");
+  s.ac.abort(); H.forgetDeclared("board");
 });

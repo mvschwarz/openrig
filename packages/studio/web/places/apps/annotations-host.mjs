@@ -37,9 +37,33 @@ export const RESIZE_SETTLE_MS = 150;
 // a visited app's frame and attaches a new layer each time the app is shown again, and a kept app doesn't load again, so it never declares
 // again. Read only for the frame it was declared in: a new frame is a new document that hasn't declared anything yet. Apps drops it with
 // the frame (forgetDeclared).
-/** @type {Map<string, { frame: HTMLIFrameElement | null, context: string | null, target: string | null }>} */ const declared = new Map();
+// It's also tied to the document that sent it: a reload keeps the frame element but not its document, and the new document hasn't
+// declared anything yet (an app that declares nothing is on its default board).
+/** @type {Map<string, { frame: HTMLIFrameElement | null, doc: unknown, context: string | null, target: string | null }>} */ const declared = new Map();
 /** The app's frame is gone (Apps dropped it): what it declared goes with it. */
 export const forgetDeclared = (/** @type {string} */ id) => { declared.delete(id); };
+/** The document a frame holds now, where this page can see it (an app on this Studio's own origin, the only ones heard), else null. */
+const docOf = (/** @type {any} */ frame) => { try { return frame?.contentDocument ?? null; } catch { return null; } };
+/** What the app's frame declares for its marks now, if it's still that frame and document. */
+const heldFor = (/** @type {string | null} */ id, /** @type {any} */ frame) => { const d = id ? declared.get(id) : null; return d && d.frame === frame && d.doc === docOf(frame) ? d : null; };
+/**
+ * An app's annotation-context or annotation-target message, recorded for it from the document that sent it: whether a layer is up or
+ * not, and whether the app is on screen or kept hidden (Apps calls this for every such message from one of its frames). The document is
+ * read when the message comes (doc), never later. -> true when what it declares changed.
+ * @param {string} id @param {any} frame @param {any} data @param {unknown} [doc]
+ */
+export function declare(id, frame, data, doc = docOf(frame)) {
+  const t = data?.t;
+  if (!id || !frame || (t !== "annotation-target" && t !== "annotation-context")) return false;
+  const key = t === "annotation-target" ? "target" : "context", raw = t === "annotation-target" ? data.frame : data.id;
+  const value = typeof raw === "string" && raw ? raw : null;
+  const cur = declared.get(id), d = cur && cur.frame === frame && cur.doc === doc ? cur : { frame, doc, context: null, target: null };
+  // The same declaration again is a no-op on purpose (annotation-refresh is the nudge); a change is the same event as a new app.
+  if (d === cur && d[key] === value) return false;
+  d[key] = value;
+  if (d.context || d.target) declared.set(id, d); else declared.delete(id);
+  return true;
+}
 
 const markId = (/** @type {any} */ r) => (r && typeof r === "object" && typeof r.id === "string" ? r.id : null);
 /** JSON with its keys sorted, so two marks with the same fields compare equal whatever order they were written in. */
@@ -80,10 +104,11 @@ export function mergeBoard(board, base, mine) {
  * like one that worked.
  *
  * The layer saves its whole list, and that list is only what this page has seen: written as it is, it would erase a mark an agent
- * added since. So a save reads the board again and applies only this page's own changes to it (mergeBoard), and a save whose read
- * fails throws rather than writing blind. The store keeps, per board, what this page holds (the list it last read or saved): the base
- * for the next save, and what the open-board poll compares the stored board with. held(), busy() and read() are this module's; the
- * layer uses load and save.
+ * added since. So a save sends what this page last read (base) with its list, and this Studio applies only this page's own changes
+ * (mergeBoard) to the board as it is, in the board's own turn, the one every agent write to it takes too (host.mjs pageBoardSave): no
+ * write lands between that read and the save. One whose board can't be read is refused, never written blind. The store keeps, per
+ * board, what this page holds (the list it last read or saved): the base for the next save, and what the open-board poll compares the
+ * stored board with. held(), busy() and read() are this module's; the layer uses load and save.
  * @param {import("../../types").PlaceCtx} ctx @param {AbortSignal} [signal]
  */
 export function annotationStore(ctx, signal) {
@@ -96,16 +121,17 @@ export function annotationStore(ctx, signal) {
   };
   return {
     load: async (/** @type {string} */ scope) => {
-      const records = (await read(scope)) ?? [];
+      // A read that failed isn't an empty board: the marks this page last held for it stay shown, and stay its base. Only an answer that
+      // says the board is empty is one; a board never read stays without a base.
+      const records = await read(scope);
+      if (!records) return copy(held.get(scope) ?? []);
       held.set(scope, copy(records));
       return records;
     },
     save: async (/** @type {string} */ scope, /** @type {unknown[]} */ records) => {
       saving++;
       try {
-        const board = await read(scope);
-        if (!board) throw new Error("annotations save failed: the board couldn't be read first");
-        const r = await ctx.api("/api/annotations", { method: "POST", body: { scope, records: mergeBoard(board, held.get(scope) ?? [], records) } });
+        const r = await ctx.api("/api/annotations", { method: "POST", body: { scope, base: held.get(scope) ?? [], records } });
         if (r?.ok !== true) throw new Error(r?.why || r?.error || "annotations save failed");
         held.set(scope, copy(records));
       } finally { saving--; }
@@ -147,7 +173,7 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
   const timers = win && typeof win.setTimeout === "function" ? win : globalThis;
   const later = (/** @type {() => void} */ fn, /** @type {number} */ ms) => timers.setTimeout(fn, ms);
   const cancel = (/** @type {any} */ t) => { if (t != null) timers.clearTimeout(t); };
-  const said = (/** @type {string | null} */ id) => { const d = id ? declared.get(id) : null; return d && d.frame === frameOf(id) ? d : null; };
+  const said = (/** @type {string | null} */ id) => heldFor(id, id ? frameOf(id) : null);
   const each = (/** @type {Set<Function>} */ set, ...args) => { for (const fn of [...set]) { try { fn(...args); } catch (err) { console.error(err); } } };
 
   // The overlay host sits over the stage; the stage is its positioned parent.
@@ -338,14 +364,7 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
       if (t === "open-markup") { setMarkup(data.on !== false); return true; }
       // Re-measure without reloading the board or touching undo.
       if (t === "annotation-refresh") { each(refreshListeners); return true; }
-      const key = t === "annotation-target" ? "target" : "context", raw = t === "annotation-target" ? data.frame : data.id;
-      const value = typeof raw === "string" && raw ? raw : null;
-      const d = said(id) ?? { frame, context: null, target: null };
-      // The same declaration again is a no-op on purpose (annotation-refresh is the nudge); a change is the same event as a new app.
-      if (d[key] === value) return true;
-      d[key] = value;
-      if (d.context || d.target) declared.set(id, d); else declared.delete(id);
-      each(surfaceListeners, id);
+      if (declare(id, frame, data)) each(surfaceListeners, id);
       return true;
     },
     destroy() {

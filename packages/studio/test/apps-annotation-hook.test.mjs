@@ -10,8 +10,8 @@ const NOTES = { id: "notes", name: "Notes", frame: "/surfaces/notes.html", archi
 const TERM = { id: "term", name: "Terminal", frame: "/surfaces/term.html", archived: false, unmountOnBlur: true };
 /** A stand-in layer module: records each attach, the messages it's passed, setActive and destroy. */
 function standIn() {
-  const calls = [];
-  return { calls, attachAnnotations: async (o) => {
+  const calls = [], declares = [];
+  return { calls, declares, declare: (id, _frame, data) => { declares.push([id, data.t, data.id ?? data.frame ?? null]); return true; }, attachAnnotations: async (o) => {
     const c = { o, messages: [], active: [], destroyed: 0, slot: undefined };
     o.onMarkupButton((el) => { c.slot = el; });
     calls.push(c);
@@ -90,4 +90,17 @@ test("no layer module, or one that fails: the app opens and works as before", as
       assert.equal(p.part("#apptitle").textContent, "STILL");
     } finally { p.done(); console.warn = warn; }
   }
+});
+
+// What an app declares for its marks (its context or target) is kept for it however it's showing: on screen, kept hidden while another app
+// is shown, or before a layer is up. Only the app on screen's messages also reach the layer.
+test("an app's annotation context is kept for it whether it's on screen or kept hidden", async (t) => {
+  const mod = standIn(), p = page([BOARD, NOTES], { annotations: mod }); t.after(() => p.done());
+  await p.open("board"); const board = p.frame("Board").contentWindow;
+  await p.open("notes"); const notes = p.frame("Notes").contentWindow;
+  p.send(board, { t: "annotation-context", id: "page-3" });   // Board is kept, hidden behind Notes
+  p.send(notes, { t: "annotation-target", frame: "inner" });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(mod.declares, [["board", "annotation-context", "page-3"], ["notes", "annotation-target", "inner"]]);
+  assert.deepEqual(mod.calls.at(-1).messages, [["annotation-target", notes]], "only the app on screen's message reaches the layer");
 });

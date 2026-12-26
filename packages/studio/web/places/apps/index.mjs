@@ -489,6 +489,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
           ctx.go(ctx.href({ app: keyOf(t, apps) }));
           return;
         }
+        // What an app declares for its marks is kept for it from any of its frames, shown or kept hidden, and before a layer is up
+        // (annotations-host declare, read with its document now); the app on screen's message also reaches the layer, below.
+        if (e.data.t === "annotation-context" || e.data.t === "annotation-target") {
+          const from = st ? [...st.frames].find(([, f]) => f.el.contentWindow === e.source) : e.source === frame.contentWindow ? [a.id, { el: frame }] : null;
+          if (from) { const [fid, { el: fel }] = from, data = e.data; let doc = null; try { doc = fel.contentDocument ?? null; } catch { doc = null; }
+            void annotationsHost().then((m) => m?.declare?.(fid, fel, data, doc)); }
+        }
         if (e.source !== frame.contentWindow || e.origin !== location.origin) return;
         const h = headerState(e.data);
         if (h) {

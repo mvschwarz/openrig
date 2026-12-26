@@ -36,6 +36,7 @@ import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
+import { mergeBoard } from "../web/places/apps/annotations-host.mjs";
 import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
@@ -2678,6 +2679,38 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     boardTurns.set(key, tail); tail.then(() => { if (boardTurns.get(key) === tail) boardTurns.delete(key); });
     return run;
   };
+  /** The marks the runtime holds for one board (its scope), or null when it couldn't say. */
+  const readBoard = async (/** @type {string} */ scope) => {
+    const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
+    if (scope) read.searchParams.set("scope", scope);
+    try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; return Array.isArray(j?.records) ? j.records : null; } catch { return null; }
+  };
+  /** A page's save of a board (Apps' annotation layer): what that page last read (base) and its list now. It's applied in the board's
+   *  turn, the same one agent writes take, to the board as it is then (mergeBoard), so a mark an agent or another page made since that
+   *  page's read stays. A save with no base goes to the runtime as it came. */
+  const pageBoardSave = async (/** @type {any} */ req, /** @type {any} */ res, /** @type {URL} */ url) => {
+    const viewer = viewerOf(req, cfg);
+    const raw = await readBody(req, 4 * 1024 * 1024).catch(() => null);
+    if (raw === null) return json(res, 413, { ok: false, why: "That request is too large." });
+    let b = null; try { b = raw ? JSON.parse(raw) : null; } catch { b = null; }
+    if (!b || typeof b !== "object" || !Array.isArray(b.base) || !Array.isArray(b.records)) return sdkProxy(req, res, cfg, url, viewer, undefined, raw);
+    const bad = requestGuard(req, cfg, { write: true });
+    if (bad) return json(res, 403, { ok: false, why: bad });
+    if (!viewer?.admitted) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
+    const scope = typeof b.scope === "string" ? b.scope : "";
+    return inBoardTurn(scope, async () => {
+      const held = await readBoard(scope);
+      if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." });
+      const { base: _base, ...rest } = b;
+      let r; try {
+        r = await fetch(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ...rest, scope, records: mergeBoard(held, b.base, b.records) }), redirect: "manual", signal: AbortSignal.timeout(15000) });
+      } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
+      const text = await readCapped(r.body, AGENT_ANSWER_MAX).catch(() => null);
+      if (text === null) return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." });
+      res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC }); res.end(text);
+    });
+  };
   const agentWrite = async (req, res, url) => {
     const key = req.headers["x-openrig-daemon-key"];
     if (!sameSecret(key, cfg.daemonKey)) return json(res, 403, { ok: false, why: "Only this machine's OpenRig can carry an agent's request to its apps." });
@@ -2721,12 +2754,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             ids.add(r.id);
           }
         }
-        turn = `${app}\u0000${typeof b.scope === "string" ? b.scope : ""}`;
+        // The board is its scope alone, as the runtime stores it: every writer to one board (any app's route, and the page) shares its turn.
+        turn = typeof b.scope === "string" ? b.scope : "";
         merge = async () => {
-          const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
-          if (typeof b.scope === "string" && b.scope) read.searchParams.set("scope", b.scope);
-          let held = null;
-          try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; held = Array.isArray(j?.records) ? j.records : null; } catch { held = null; }
+          const held = await readBoard(turn);
           if (!held) return { fail: [502, "The apps runtime couldn't say which marks it holds."] };
           const idOf = (/** @type {any} */ x) => (x && typeof x === "object" && typeof x.id === "string" ? x.id : null);
           const mine = (/** @type {any} */ x) => Boolean(x && typeof x === "object" && x.by === seat);
@@ -2822,6 +2853,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p.startsWith("/surfaces/") && !(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.frame === p)) return json(res, 404, { ok: false, why: "That page isn't one of this machine's apps." });
       // Herdr in the browser (the SDK's /team/): only where this host can also carry its socket (herdrForwarded).
       if (p.startsWith("/team/") && !herdrForwarded(cfg)) return json(res, 404, { ok: false, why: "Side-by-side terminals aren't available on this machine yet." });
+      if (p === "/api/annotations" && req.method === "POST") return pageBoardSave(req, res, url);
       return sdkProxy(req, res, cfg, url, viewerOf(req, cfg));
     }
     if (!p.startsWith("/api/")) {
@@ -3725,7 +3757,7 @@ export function sameSecret(given, want) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o)) {
+async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o), /** @type {string | undefined} */ preread = undefined) {
   const bad = guard(req, { write: req.method !== "GET" && req.method !== "HEAD" });
   if (bad) return json(res, 403, { ok: false, why: bad });
   const agent = typeof viewer?.agent === "string" ? viewer.agent : null;
@@ -3740,7 +3772,7 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
   // sign-in.
   const headers = forwardHeaders(req, SDK_FORWARD);
-  const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 4 * 1024 * 1024).catch(() => null);
+  const body = req.method === "GET" || req.method === "HEAD" ? undefined : preread !== undefined ? preread : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
   // The time limit is for the runtime's answer, not its body: an app's live stream (/api/events) runs as long as the page keeps it, and
   // pipeBody cancels it when the page goes. (A limit on the whole fetch cut every app's stream at 30 s, and the app fell to polling.)

@@ -208,3 +208,21 @@ test("a browser page's own app calls are unchanged: an agent claim on that path 
   assert.equal(r.status, 403, "no Origin: the page's rule");
   assert.deepEqual(h.seen, []);
 });
+
+// A page's save and an agent's write go through one turn per board, and the page's save is merged on this side, in that turn: so a mark
+// an agent added after the page last read the board stays, and so do both when they arrive at once. The board is the scope alone, as the
+// runtime stores it, so two app routes naming one scope share the turn too.
+test("annotations: a page's save is merged in the board's turn, so an agent's mark made after the page's read, or at the same time, stays", async (t) => {
+  const h = await host(t, { live: [SEAT, "dev-qa@team"], liveBoard: true, writeMs: 40 });
+  const page = (base, records) => fetch(`http://127.0.0.1:${h.cfg.port}/api/annotations`, { method: "POST",
+    headers: { "content-type": "application/json", origin: `http://127.0.0.1:${h.cfg.port}` }, body: JSON.stringify({ scope: "quickstart", base, records }) }).then((r) => r.status);
+  const agent = (seat, id) => h.send("/api/studio/agent-write/quickstart/annotations", { seat, body: { scope: "quickstart", records: [{ id, source: "agent", note: id }] } });
+  // The page read an empty board; an agent then marks it; the page saves its own mark against what it read.
+  assert.equal((await agent(SEAT, "a1")).status, 200);
+  assert.equal(await page([], [{ id: "p1", source: "person", note: "p1" }]), 200);
+  assert.deepEqual(h.board().map((r) => r.id).sort(), ["a1", "p1"], "the agent's mark made after the page's read stays");
+  // At the same time: a page save and another agent's write both keep their marks.
+  const [p, b] = await Promise.all([page([{ id: "p1", source: "person", note: "p1" }], [{ id: "p1", source: "person", note: "p1" }, { id: "p2", source: "person", note: "p2" }]), agent("dev-qa@team", "b1")]);
+  assert.deepEqual([p, b.status], [200, 200]);
+  assert.deepEqual(h.board().map((r) => r.id).sort(), ["a1", "b1", "p1", "p2"]);
+});
