@@ -73,6 +73,7 @@ on:
       - packages/daemon/test/pi-community-native-runner.test.ts
       - packages/daemon/test/windows-owned-text-temp.test.ts
       - packages/daemon/test/windows-scoped-launch-cwd.test.ts
+      - packages/daemon/test/windows-shared-process-table.test.ts
       - packages/daemon/test/windows-in-memory-add-type-temp.test.ts
       - packages/daemon/src/windows-*.ts
       - packages/daemon/src/adapters/windows-*.ts
@@ -124,6 +125,7 @@ jobs:
           npm run test -w packages/daemon --
           test/windows-owned-text-temp.test.ts
           test/windows-scoped-launch-cwd.test.ts
+          test/windows-shared-process-table.test.ts
           test/pi-runner-native-dispatch.test.ts
           test/omp-runner-native-dispatch.test.ts
           test/omp-tui-native-launch.test.ts
