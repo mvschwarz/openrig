@@ -67,7 +67,8 @@ describe("needs-notes: gather", () => {
     const text = gatherText(result);
     expect(text).toContain("# Maya (maya): due, 2 new signals over 16 days");
     expect(text).toContain("Their notes now (revision abc123, 34 bytes; last changed 2026-12-10T00:00:00.000Z by maya@external, person):");
-    expect(text).toContain("Lines they wrote themselves (keep each exactly as it is, its evidence too):\n- (maya) Refunds come to me.");
+    expect(text).toContain("Lines they wrote themselves (keep each exactly as it is, its evidence too):\n## Bring me\n- Refunds over $500.\n\n");
+    expect(text).toContain("- (maya) Refunds come to me.");
     expect(text).toContain(`- "README edit" (decision from dev-build@lab, project:shop): chose "Merge it"; after 40s; fewer like this: "README edits never need me"`);
     expect(text).toContain(`- "Old ask" (update from dev-build@lab): left open over a week`);
     expect(text).toContain(`rig gateway human notes set maya --distill --file <notes> --archive-file <archive> --expect "abc123" --reason "<one sentence>"`);

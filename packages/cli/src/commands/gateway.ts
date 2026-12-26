@@ -413,6 +413,9 @@ Examples:
   // A person's Needs you notes: what OpenRig learned to bring them (gateway/notes/<id>.md, beside their policy). Written through the
   // daemon, which decides whose edit it is from who's acting and tells the person once about a change they didn't make.
   const notes = human.command("notes").description("A person's Needs you notes: what to bring them, how, and what not to, learned from what they did with past cards. Agents read them before raising a card");
+  /** Whether the person heard of a change: the update's id, or, when it couldn't be filed, that they need telling another way. */
+  const toldWords = (entityId: string, told: unknown): string =>
+    typeof told === "string" && told ? `; ${entityId} was told (${told})` : told === false ? `; ${entityId} wasn't told: the update to them couldn't be filed, so tell them another way` : "";
   const notesPath = (entityId: string, suffix = "") => `/api/gateway/human/${encodeURIComponent(entityId)}/notes${suffix}`;
   notes
     .command("show <entityId>")
@@ -443,7 +446,7 @@ Examples:
       // --expect "" (notes not written yet) is an expectation too: refused if someone wrote them meanwhile.
       await daemonCall("put", notesPath(entityId), { text, ...(opts.distill ? { kind: "distill" } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.expect !== undefined ? { expect: opts.expect } : {}),
         ...(archive !== undefined ? { archive } : {}), ...actorBody(opts) }, opts.json, (d) => {
-        console.log(d.changed ? `${entityId} notes: changed (revision ${d.revision}, was ${d.previous || "none"})${d.told ? `; ${entityId} was told (${d.told})` : ""}`
+        console.log(d.changed ? `${entityId} notes: changed (revision ${d.revision}, was ${d.previous || "none"})${toldWords(entityId, d.told)}`
           : `${entityId} notes: unchanged (revision ${d.revision})`);
       });
     });
@@ -455,7 +458,7 @@ Examples:
     .option("--json", "The daemon's answer as JSON")
     .action(async (entityId: string, opts: { of: string; actor?: string; json?: boolean }) => {
       await daemonCall("post", notesPath(entityId, "/undo"), { of: opts.of, ...actorBody(opts) }, opts.json,
-        (d) => console.log(`${entityId} notes: undone (revision ${d.revision}, was ${d.previous})`));
+        (d) => console.log(`${entityId} notes: undone (revision ${d.revision}, was ${d.previous})${toldWords(entityId, d.told)}`));
     });
 
   human

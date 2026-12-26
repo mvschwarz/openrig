@@ -318,7 +318,9 @@ export function gatewayRoutes(opts: {
         const status = result.code === "stale" || result.code === "nothing_to_undo" ? 409 : result.code === "too_long" ? 413 : result.code === "bad_id" ? 400 : 503;
         return c.json({ ok: false, error: result.code, message: result.error }, status);
       }
-      let told: string | null = null;
+      // The update's id; false when it couldn't be filed (the change stands, and the one making it is told to tell them another way);
+      // null when nobody needs telling (the person's own change, or nothing changed).
+      let told: string | false | null = null;
       const person = `${entityId}@external`;
       if (result.changed && actor !== person) {
         const queue = c.get("queueRepo" as never) as Pick<QueueRepository, "create"> | undefined;
@@ -327,8 +329,8 @@ export function gatewayRoutes(opts: {
           const row = await queue?.create({ sourceSession: actor, destinationSession: person, humanIntent: "update", summary: reason,
             body: `${reason}\n\nUndo it here, or change it yourself in What I bring you.`,
             tags: ["person-notes", `person-notes-revision:${result.revision}`] });
-          told = row?.qitemId ?? null;
-        } catch { told = null; }
+          told = row?.qitemId ?? false;
+        } catch { told = false; }
       }
       return c.json({ ok: true, entityId, changed: result.changed, revision: result.revision, previous: result.previous, ...(result.kind ? { kind: result.kind } : {}), told });
     };

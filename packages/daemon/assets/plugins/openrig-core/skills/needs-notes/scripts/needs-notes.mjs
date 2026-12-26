@@ -26,6 +26,21 @@ export function signalCount(read) {
   const cards = Array.isArray(read?.cards) ? read.cards : [];
   return cards.filter((c) => c.answer || (c.closed && c.acts?.length) || c.stale || c.signals?.length).length;
 }
+/** The lines of their notes now that they wrote: a line a version they saved added (not in the version before it), or, past the
+ *  versions kept, a line of their last own edit. Errs toward keeping: a version whose predecessor isn't kept counts all its lines. */
+export function ownLines(n) {
+  const versions = [...(Array.isArray(n?.history) ? n.history : []), ...(n?.last ? [{ ...n.last, text: n.text ?? "" }] : [])];
+  const own = new Set();
+  versions.forEach((v, i) => {
+    if (v?.kind !== "person") return;
+    const before = new Set(String(versions[i - 1]?.text ?? "").split("\n"));
+    for (const l of String(v.text ?? "").split("\n")) if (l.trim() && !before.has(l)) own.add(l);
+  });
+  if (n?.own?.text && !versions.some((v) => v?.kind === "person" && v.revision === n.own.revision)) {
+    for (const l of String(n.own.text).split("\n")) if (l.trim()) own.add(l);
+  }
+  return String(n?.text ?? "").split("\n").filter((l) => own.has(l));
+}
 /** When the notes were last looked at: the later of their last change and the last distill that kept them as they were. */
 const lastLook = (notes) => [notes?.last?.at, notes?.observedAt].map((t) => (typeof t === "string" ? Date.parse(t) : NaN)).filter(Number.isFinite).sort((a, b) => b - a)[0] ?? null;
 
@@ -88,8 +103,9 @@ export function gatherText(result, { all = false } = {}) {
     out.push(`# ${p.name} (${p.person}): ${p.due ? `due, ${p.why}` : `not due (${p.why})`}`, "");
     out.push(n.text ? `Their notes now (revision ${n.revision}, ${n.bytes} bytes${n.last ? `; last changed ${n.last.at} by ${n.last.by}, ${n.last.kind}` : ""}):` : "They have no notes yet (revision \"\": pass --expect \"\").");
     if (n.text) out.push("", n.text.trimEnd(), "");
-    // Their own words win, however many versions ago they wrote them: Core keeps their last own edit apart from the history.
-    if (n.own?.text?.trim()) out.push(`Their own last edit (${n.own.at}). Keep these lines as they wrote them:`, "", n.own.text.trimEnd(), "");
+    // Their own words win, however many versions ago they wrote them (Core keeps their last own edit apart from the history).
+    const own = ownLines(n);
+    if (own.length) out.push("Lines they wrote themselves (keep each exactly as it is, its evidence too):", ...own, "");
     else if ((n.history ?? []).some((h) => h.kind === "person") || n.last?.kind === "person") out.push("They've edited their notes themselves: keep their own lines as they wrote them.", "");
     const policy = (p.policy ?? []).filter((x) => x?.text).map((x) => `- (${x.source ?? x.from ?? "policy"}) ${x.text}`);
     if (policy.length) out.push("Their own policy (it wins over any note):", ...policy, "");
