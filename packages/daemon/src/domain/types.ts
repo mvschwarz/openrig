@@ -1113,6 +1113,13 @@ export interface NodeInventoryEntry {
     lastSwap: { generation: string; at: string } | null;
     /** A typed usage limit ended the last turn (the activity reads unknown): when it was seen and its stated reset. */
     usageLimit?: { rung: string; observedAt: string; resetsAt: string | null };
+    /** The agent is idle at its prompt and its own trusted report says a background shell is still running (#2661),
+     *  from when it was first seen. Present only while that holds; it names no command and says nothing about success.
+     *  Not /healthz's `backgroundWork`, which lists processes left behind by a seat whose pane is gone. */
+    backgroundWork?: { rung: string; observedAt: string };
+    /** Beside `backgroundWork` only: when the seat last read its own queue, while that's within the 2-minute listening
+     *  window, and when that window ends. A read of its queue, never a claim about what the background shell is. */
+    queueCheck?: { at: string; until: string };
   } | null;
   /**
    * ARCH RULING 3a947fb1 (FR-7 additive) — the seat's RAW `lastActivityAt`

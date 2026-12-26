@@ -693,6 +693,15 @@ export function stuckOf(row, now = Date.now()) {
   if (!p && row.state === "blocked" && !(due >= now) && Number.isFinite(ms(row.tsUpdated)) && now - ms(row.tsUpdated) > DAY_MS) return { kind: "blocked", since: row.tsUpdated };   // a wake ahead is waiting
   return null;
 }
+/** Core's pickup record on a row, for Work's line and item page (#5293): its state, a named grace (e.g. "background-shell": its agent is idle
+ *  at its prompt with a background command active) and Core's own evidence, as Core words it. null when Core sent none, or nothing past its
+ *  state. @param {any} row */
+export function pickupOf(row) {
+  const p = row?.pickup; if (!p || typeof p !== "object") return null;
+  const s = (/** @type {unknown} */ v, /** @type {number} */ n) => (typeof v === "string" && v.trim() ? v.trim().slice(0, n) : null);
+  const evidence = s(p.evidence, 400), grace = s(p.grace, 40);
+  return evidence || grace ? { state: s(p.state, 40), ...(grace ? { grace } : {}), ...(evidence ? { evidence } : {}) } : null;
+}
 /** "Unclaimed past its backstop" needs a waiting row's next backstop, which Core's compact rows leave out. Work takes it from the host's
  *  one shared read of the waiting rows (args.stuckRead: the read behind Live's /api/live/stuck, made every few minutes and shared by every
  *  tab), so Work and Live name the same stuck items and no page pays for a full read of its own. The same contract as Live's
@@ -877,6 +886,7 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     if (!i) { if (!systemRow(r)) unreadableRows++; return null; }
     i.gates = tagValues(r.tags, "gate"); i.slices = tagValues(r.tags, "slice"); i.missions = tagValues(r.tags, "mission");
     const st = waitingOf?.has(r.qitemId) ? stuckOf({ ...r, waiting: waitingOf.get(r.qitemId) }) : judge.of(r); if (st) i.stuck = st;
+    const pk = pickupOf(r); if (pk) i.pickup = pk;   // Core's evidence for it, as on the other item paths (#5293)
     // A row with no project tag is marked, so a lead can see which rows need one.
     if (!tagValues(r.tags, "project").length) i.noProject = true;
     if (!Object.hasOwn(STATE_WORDS, i.state)) i.unknownState = true;
@@ -1538,6 +1548,7 @@ export async function handle(req, res, args) {
     it.stream = c.stream(it.workstream);
     // Work's item page: Core's own stuck record and where the item is in its workflow, as the list says them (stuckOf, stepsFor).
     const stuck = stuckOf(one.body); if (stuck) it.stuck = stuck;
+    const pickup = pickupOf(one.body); if (pickup) it.pickup = pickup;   // and Core's evidence for it (#5293)
     await stepsFor(at, [it], [one.body], c).catch(() => {});
     const tr = await at(`/api/queue/${encodeURIComponent(arg)}/transitions`);
     const hist = tr.status === 200 ? (Array.isArray(tr.body) ? tr.body : Array.isArray(tr.body?.transitions) ? tr.body.transitions : null) : null;
@@ -1770,7 +1781,7 @@ export async function handle(req, res, args) {
     const fold = route.view !== "needs-you";
     // Work's "Stuck": Core's own pickup record on the row (stuckOf, the services' rule), never a guess from its age alone.
     const judge = route.view === "done" ? judgedAsIs : await /** @type {any} */ (c).judge();
-    for (const r of rows) { const it = c.item(r); if (it) { const st = judge.of(r); if (st) it.stuck = st; if (fold && workBookkeeping(r, c.who)) { folded.push(it); continue; } items.push(it); } else if (!systemRow(r)) unreadable++; }
+    for (const r of rows) { const it = c.item(r); if (it) { const st = judge.of(r); if (st) it.stuck = st; const pk = pickupOf(r); if (pk) it.pickup = pk; if (fold && workBookkeeping(r, c.who)) { folded.push(it); continue; } items.push(it); } else if (!systemRow(r)) unreadable++; }
     let shown = items, shownFolded = folded;
     if (route.view === "not-in-a-slice") { shown = items.filter((i) => !i.mission && !i.slice); shownFolded = folded.filter((i) => !i.mission && !i.slice); }
     // A workstream's list: the rows in it by the rule, as its main workstream or as one it's also in.

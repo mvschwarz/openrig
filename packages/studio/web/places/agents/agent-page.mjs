@@ -157,7 +157,7 @@ export function promptRef(d, a) {
 export function headState(a, asks = null, now = Date.now()) {
   const at = new Map([...(asks ?? new Map())].map(([k, v]) => [k, v?.at ?? ""]));
   const r = rowOf(a, { machine: "", machineId: null, asks: at });
-  return stateOf({ kind: r.kind, last: r.last, askAt: r.ask }, now);
+  return stateOf({ kind: r.kind, last: r.last, askAt: r.ask, background: !!r.background }, now);
 }
 /** Is the agent waiting for its coding agent to be signed in (Core's signinNeeded)? Then it can't work, whatever else it reports. @param {any} a */
 export const needsSignIn = (a) => { const r = recoveryOf(a); return r?.reason === "signin" && !r.checking; };
@@ -226,6 +226,11 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
     // And its usage limit (null: none now), so the page's note follows a limit reached or over while it's open.
     if (x.usageLimit !== undefined && a.about && JSON.stringify(a.about.usageLimit ?? null) !== JSON.stringify(x.usageLimit)) {
       if (x.usageLimit) a.about.usageLimit = x.usageLimit; else delete a.about.usageLimit;
+      moved = true;
+    }
+    // And its background command (null: none now, #5293), so the chip and the page's note follow it starting and ending.
+    if (x.background !== undefined && a.about && JSON.stringify(a.about.background ?? null) !== JSON.stringify(x.background)) {
+      if (x.background) a.about.background = x.background; else delete a.about.background;
       moved = true;
     }
     if (moved) onState?.();

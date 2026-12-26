@@ -334,6 +334,35 @@ window.harness.run = async () => {
     c.abort(); main().replaceChildren();
     H.roster = H.roster.filter((x) => x.id !== "sleeper@team");
   }
+
+  // #5293: an idle agent with a background command active. Its card and its page say so, the page explains it, a recent queue check is
+  // said as a read on its own line (never "waiting for work"), and once the shell ends no background line is left.
+  {
+    const now = Date.now(), WHY = "Idle at its prompt with a background command active. OpenRig cannot identify the command or tell whether it is making progress.";
+    H.roster = [agent("runner", "team", { about: { activity: "idle", lastActivity: new Date(now - 30 * 60_000).toISOString(),
+      background: { queueCheck: { at: new Date(now - 40_000).toISOString(), until: new Date(now + 80_000).toISOString() } } } })];
+    H.conv = [];
+    let c = new AbortController();
+    await place.main(main(), { agent: "", in: "", view: "cards", size: "" }, fresh(), c.signal);
+    const card = () => $('#main article.or-agent-card[data-agent="runner@team"] .or-agent-card-state');
+    for (let t = 0; t < 3000 && !card(); t += 100) await wait(100);
+    check("#5293: the card says 'Idle · background command active', still Idle", card()?.textContent.trim() === "Idle · background command active" && card()?.classList.contains("idle"), card()?.textContent);
+    check("#5293: the card's hover says why, and the queue check as a read", (card()?.getAttribute("title") ?? "").startsWith(`${WHY} Queue checked `), card()?.getAttribute("title"));
+    c.abort(); c = new AbortController();
+    await place.main(main(), { agent: "runner@team", tab: "about" }, fresh(), c.signal);
+    for (let t = 0; t < 3000 && !$("#main [data-background]"); t += 100) await wait(100);
+    const chipEl = $("#main [data-true-state]");
+    check("#5293: the page's chip says it, as the card does", chipEl?.getAttribute("data-true-state") === "idle" && chipEl?.textContent.includes("Idle · background command active"), chipEl?.textContent);
+    check("#5293: the page's note explains it", $("#main [data-background] p")?.textContent === WHY, $("#main [data-background]")?.textContent);
+    check("#5293: the queue check is its own line, with its seconds", /^Queue checked \d+ seconds ago\.$/.test($("#main [data-queue-check]")?.textContent ?? ""), $("#main [data-queue-check]")?.textContent);
+    check("#5293: nothing says it waits for work", !/waiting for work/i.test(main().textContent));
+    c.abort();
+    H.roster = H.roster.map((x) => ({ ...x, about: { ...x.about, background: undefined } }));   // the shell ended
+    c = new AbortController();
+    await place.main(main(), { agent: "runner@team", tab: "about" }, fresh(), c.signal); await wait(150);
+    check("#5293: once the shell ends, no background line is left", !$("#main [data-background]") && !main().textContent.includes("background command"), main().textContent.slice(0, 200));
+    c.abort(); main().replaceChildren();
+  }
   return out;
 };
 window.harnessReady = true;

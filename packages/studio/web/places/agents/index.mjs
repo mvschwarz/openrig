@@ -30,6 +30,7 @@ import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch 
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
+import { followBackground } from "./background.mjs";   // idle with a background command still running (#5293)
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
@@ -340,7 +341,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const stopped = !need && canSend && OFFLINE_STATES.has(a.state);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
-    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
+    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div><div data-background-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
       !stopped ? html`<p class="v2a-note" role="status" data-restart-result hidden></p>` : nothing}${
       // While the host checks a sign-in it just acted on, the line says so and offers no Sign in.
       need && a.about?.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking>${checkingLine(need, hereName(ctx))}</p>`
@@ -352,6 +353,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const limitSlot = el.querySelector("[data-limit-slot]");
     // The sign-in it waits on is read live (a.about.signinNeeded, cleared once it's done), never only as it was when the page opened.
     const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line && !a.about?.signinNeeded ? html`<p class="v2a-note" role="status" data-limit>${line}</p>` : nothing, limitSlot); }, signal);
+    // Idle with a background command still running (#5293): why the chip says no more, and its last queue check while Core's window holds
+    // (followBackground keeps the seconds current and takes the line off when the window ends). Only while the state is Idle.
+    const bgSlot = el.querySelector("[data-background-slot]"), idleNow = () => headState(a, asks).kind === "idle";
+    const drawBackground = followBackground(a, (note) => { if (bgSlot) render(note ? html`<div class="v2a-note" role="status" data-background><p>${note.why}</p>${
+      note.queue ? html`<p class="sub" data-queue-check>${note.queue}</p>` : nothing}</div>` : nothing, bgSlot); }, signal, idleNow);
     // The header's sign-in line goes once Accounts reads that provider as signed in (the Conversation's own line reads the same answer), and
     // again whenever a sign-in happens anywhere, without a reload. A sign-in that stopped working follows Core instead: the
     // Sign in app can still read an expired login as signed in, so the line goes when Core no longer reports it (it's cleared once the agent
@@ -378,14 +384,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // when the Now read finds Core's state moved, the chip follows, and the open tab hears it (the Terminal's LIVE line).
     const chip = () => { const c = el.querySelector("#achip"); if (c) render(stateChip(a, asks), c); };
     chip();
-    needs.then((d) => { if (signal.aborted || askRead > 0) return; asks = asksFrom(d); chip(); });
+    needs.then((d) => { if (signal.aborted || askRead > 0) return; asks = asksFrom(d); chip(); drawBackground(); });
     // An inline answer or Later changes Needs you without leaving this page. Read its current result: an answer may leave another
     // question open, so neither deleting the ask locally nor keeping the original snapshot says the truth.
     let askRead = 0, onAsks = (/** @type {any} */ _d) => {};
     const refreshAsks = async () => {
       const read = ++askRead, d = await ctx.api("/api/places/needs/items", { signal, fresh: true }).catch(() => null);
       if (signal.aborted || read !== askRead || d?.ok === false || !Array.isArray(d?.items)) return;
-      asks = asksFrom(d); chip(); onAsks(d);
+      asks = asksFrom(d); chip(); onAsks(d); drawBackground();
     };
     // Its asks follow live (a card stayed "Asking you" after Allow once, and a new prompt's card waited for a reload): read again when
     // Core's state moves (onState below) and on Needs you's own clock while the page is visible (10 s in use, 30 s idle). The host serves
@@ -413,7 +419,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // over then (it stayed until a reload: 3+ min on a fresh Codex seat). The first box's words carry over as its draft (firstSend).
       onConversation: () => { drawTabs(); el.querySelector("[data-signin-hint]")?.remove(); if (tab === "conv" && el.querySelector("[data-conv-why]")) ctx.go(location.pathname + location.search, { replace: true }); },
       onState: () => {
-        chip(); refreshAsks(); drawLimit();
+        chip(); refreshAsks(); drawLimit(); drawBackground();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
         if (!stopped && !need && OFFLINE_STATES.has(a.state)) { refreshStopped(); return; }

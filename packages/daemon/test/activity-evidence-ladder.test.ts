@@ -469,6 +469,33 @@ describe("#2661 (b) — a background shell is a fact beside activity, never an a
     }
   });
 
+  it("#5293: a shell's start and its end each push one change notification, still without moving seq or changedAt", () => {
+    const clock = { now: 2_000_000 };
+    const pushed: Array<{ type: string; seq: number }> = [];
+    const svc = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null }, defaultWindowSeconds: 3, now: () => new Date(clock.now),
+      eventBus: { emit: (e: { type: string; seq: number }) => { pushed.push(e); } } as never });
+    svc.declareRungInventory({ seatNodeId: SEAT, sessionName: SESSION }, CLAUDE_INVENTORY);
+    const changes = () => pushed.filter((e) => e.type === "seat.activity_changed").length;
+    svc.reportEvidence(ev(clock, "self-report", "claude:pid-json", "idle-at-prompt"));
+    const idle = svc.getSeatState(SEAT)!, before = changes();
+    clock.now += 5_000;
+    svc.reportEvidence(ev(clock, "self-report", "claude:pid-json", "idle-at-prompt", { backgroundWork: true }));
+    expect(svc.getSeatState(SEAT)!.backgroundWork).toBeTruthy();
+    expect(changes()).toBe(before + 1);
+    clock.now += 5_000;
+    svc.reportEvidence(ev(clock, "self-report", "claude:pid-json", "idle-at-prompt", { backgroundWork: true }));
+    svc.getSeatState(SEAT);
+    expect(changes()).toBe(before + 1);   // the same shell again: nothing new to say
+    clock.now += 5_000;
+    svc.reportEvidence(ev(clock, "self-report", "claude:pid-json", "idle-at-prompt"));
+    const ended = svc.getSeatState(SEAT)!;
+    expect(ended.backgroundWork ?? null).toBeNull();
+    expect(changes()).toBe(before + 2);
+    expect(ended.seq).toBe(idle.seq);
+    expect(ended.changedAt).toBe(idle.changedAt);
+    expect(pushed.at(-1)).toMatchObject({ type: "seat.activity_changed", seq: idle.seq });
+  });
+
   it("a seat without the self-report rung never carries it", () => {
     const other = "node-codex-1";
     h.svc.declareRungInventory({ seatNodeId: other, sessionName: "codex@r" }, CODEX_INVENTORY);

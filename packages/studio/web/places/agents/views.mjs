@@ -513,7 +513,7 @@ export function cardTpl(r, /** @type {any} */ ctx, /** @type {string} */ locName
   // carries the address (the place's href).
   return html`<article class="or-agent-card ${cls}" data-agent=${r.id}><div class="or-agent-card-head">${cardMark(r.app)}<div class="or-agent-card-who"><a class="or-agent-card-name" href=${agentHref(ctx, r.id)}><span class="or-cover-text">${r.name}</span></a>${cardAddress(r.address)}<div class="or-agent-card-meta">${cardMeta(r, locName)}</div>${
     r.whatFor ? html`<div class="or-agent-card-for" data-what-for>${r.whatFor}</div>` : nothing}</div></div>${
-    html`<div class="or-agent-card-state ${r.line || r.cls}"><span class="or-dot ${r.cls}"></span>${r.detail || r.words}</div>`}${
+    html`<div class="or-agent-card-state ${r.line || r.cls}" title=${r.stateTitle ?? nothing}><span class="or-dot ${r.cls}"></span>${r.detail || r.words}</div>`}${
     // Its open ask to you, else only what the agent really said last (the latest read); with neither, no line at all (never filler words).
     text ? html`<p class="or-agent-card-says" ?data-ask=${!!r.askText}>${text}${r.notes ? html` ${notesAction(r, ctx)}` : nothing}</p>` : nothing}${log}${links}</article>`;
 }
@@ -582,7 +582,7 @@ const teachKernel = () => {
 export function tableTpl(/** @type {any} */ model, /** @type {import("./locations.mjs").Row[]} */ rows, /** @type {ReturnType<typeof parseScope>} */ scope, /** @type {any} */ ctx) {
   const byKey = new Map(model.locations.map((/** @type {any} */ l) => [l.key, l]));
   if (!rows.length) return html`<p class="v2-none">${scope.kind === "pinned" ? VWORDS.pinnedNone : VWORDS.noneMatch}</p>`;
-  const state = (/** @type {any} */ r) => html`<span class="or-status v2-state ${r.line || r.cls}">${r.viewOnly && !r.cls ? nothing : html`<span class="or-dot ${r.cls}"></span>`}${r.words}</span>`;
+  const state = (/** @type {any} */ r) => html`<span class="or-status v2-state ${r.line || r.cls}" title=${r.stateTitle ?? nothing}>${r.viewOnly && !r.cls ? nothing : html`<span class="or-dot ${r.cls}"></span>`}${r.words}</span>`;
   // A view-only agent's name is plain text (nothing here opens it), with where it's seen from on hover.
   const who = (/** @type {any} */ r) => html`<span class="v2-who">${cardMark(r.app)}${r.viewOnly ? html`<span data-view-only title=${LWORDS.seenThrough}>${r.name}</span>` : html`<a class="or-row-link" href=${agentHref(ctx, r.id)}>${r.name}</a>`}</span>`;
   const byPod = scope.kind === "rig" || scope.kind === "pod";
@@ -802,6 +802,11 @@ async function readLatest(/** @type {any} */ ctx, /** @type {AbortSignal} */ sig
     for (const k of ["state", "activity", "lastActivity"]) {
       const v = x[k]; if (v === undefined) continue;
       if (k === "state" ? a.state !== v : a.about?.[k] !== v) { if (k === "state") a.state = v; else { a.about = { ...(a.about ?? {}), [k]: v }; } moved = true; }
+    }
+    // Its background command (null: none now, #5293), so a card's line clears when the command ends, between roster reads.
+    if (x.background !== undefined && a.about && JSON.stringify(a.about.background ?? null) !== JSON.stringify(x.background)) {
+      const { background: _was, ...about } = a.about;
+      a.about = x.background ? { ...about, background: x.background } : about; moved = true;
     }
     const c = x.chat ?? {}; if (c.cursor) cursors.set(x.id, c.cursor);
     if (c.changed && Array.isArray(c.messages)) { const s = saysOf(c.messages), was = said.get(x.id); if (was?.says !== s.says || JSON.stringify(was?.log) !== JSON.stringify(s.log)) { said.set(x.id, s); moved = true; } }
