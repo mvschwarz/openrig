@@ -729,6 +729,37 @@ test("a network-only machine shows while a paired machine's read is still out", 
   forgetMachines();
 });
 
+// A refresh that fails (Studio didn't answer for that machine) keeps the machine's last good agents, said as of when, never blanks them;
+// a good read with no agents still clears them.
+test("a failed refresh of another machine keeps its last good agents; a good empty read clears them", async () => {
+  forgetMachines();
+  let clock = 0, mode = "good", failedReads = 0;
+  const ac = new AbortController();
+  const realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+  try {
+    const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }] }
+      : p === "/api/places/machines/box-1/agents" ? (mode === "good" ? { agents: [box("box-lead")] } : mode === "empty" ? { agents: [] } : (failedReads++, { ok: false, why: "Studio didn't answer." }))
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({});
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/box-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /box-lead/);
+    mode = "failing";
+    for (let i = 0; i < 300 && failedReads < 3; i++) await new Promise((r) => realSet(r, 5));
+    await new Promise((r) => realSet(r, 20));
+    assert.ok(failedReads >= 3, `the failing reads happened (${failedReads})`);
+    assert.match(el.innerHTML, /box-lead/, "its last good agents stay after failed refreshes");
+    mode = "empty";
+    for (let i = 0; i < 300 && /box-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    ac.abort(); await p.catch(() => {});
+    assert.doesNotMatch(el.innerHTML, /box-lead/, "a good read with no agents clears them");
+  } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+});
+
 test("multi-machine regressions: an added machine's page adds no location; another machine's unread rigs are named; a failed machine list is said", async () => {
   const { buildModel } = await import("../web/places/agents/locations.mjs");
   const m = buildModel({ hereName: "desk", agents: [], others: [{ machine: { id: "m2", name: "box two" }, agents: [], unreadRigs: ["research", "ops"] }] });
