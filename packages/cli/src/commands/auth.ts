@@ -61,6 +61,8 @@ function ensureRuntime(runtime: string): boolean {
   return true;
 }
 
+const WITHOUT_LOCK_NOTE = "note: another command may be saving this profile; this save didn't wait for it to finish, so check which login the profile holds.";
+
 export function authCommand(depsOverride?: AuthCommandDeps): Command {
   const env = depsOverride?.env ?? process.env;
   // A named home is resolved against this process's folder (over SSH, the entry's login folder), so the home printed is
@@ -142,7 +144,7 @@ the login stays on that machine.`)
       console.log(`replaced_profile: ${r.replaced ? "yes" : "no"}`);
       console.log(`profile_path: ${r.path}`);
       console.log(`profile_mode: ${r.mode}`);
-      if (r.withoutLock) console.log("note: another command may be saving this profile; this save didn't wait for it to finish, so check which login the profile holds.");
+      if (r.withoutLock) console.log(WITHOUT_LOCK_NOTE);
     });
 
   withHome(withRuntime(auth.command("login <profile>")))
@@ -155,7 +157,9 @@ asking Codex to keep that login in a file, and shows only the verification link 
 done it copies only that attempt's login into the named profile, with rig auth save's protections, and removes the
 attempt. The home's active login, its configuration and its running seats stay as they are: rig auth switch activates
 the profile. A profile of the same name is replaced, and it says so before the code; one that changes while it waits
-isn't overwritten, and the staged login is kept for you to decide. A login an earlier run left is reconciled first.
+isn't overwritten, and the staged login is kept for you to decide. It waits briefly for another command saving that
+profile; if it goes ahead without it, a note says so and the staged login is kept too. A login an earlier run left is
+reconciled first.
 
 With --host, it runs on that machine, over its SSH entry, and the sign-in, its login and Codex's own output stay there.
 What comes back is this command's output from there: the link, the code and the result, including that machine's Codex
@@ -204,6 +208,7 @@ home, account name, profile path, the switch to activate it and, when one is kep
             else if (event.state === "signed_in") console.log("state: signed in");
             else if (event.state === "earlier_attempt") {
               console.log(`earlier_attempt: ${event.name ?? "unnamed"} ${event.outcome}${event.attemptDir ? ` (kept: ${event.attemptDir})` : ""}`);
+              if (event.withoutLock) console.log(WITHOUT_LOCK_NOTE);
             }
           },
         });
@@ -217,7 +222,10 @@ home, account name, profile path, the switch to activate it and, when one is kep
           console.log(`activate_with: rig auth switch ${shellWord(r.name)}${via} --codex-home ${shellWord(home.codexHome)}`);
           if (r.storeNote) console.log(`note: ${r.storeNote}`);
           console.log("note: Nothing was activated and no seat was restarted.");
-          if (r.attemptDir) {
+          if (r.withoutLock) {
+            console.log(WITHOUT_LOCK_NOTE);
+            console.log(`note: This sign-in's login is kept as well; the next rig auth login here removes it if the profile holds it: ${r.attemptDir}`);
+          } else if (r.attemptDir) {
             console.log(`note: The sign-in's own folder couldn't be removed; the next rig auth login here removes it: ${r.attemptDir}`);
           }
           return;

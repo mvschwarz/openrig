@@ -408,21 +408,27 @@ export type AuthSaveResult =
 /** Snapshot the active auth file into a named profile (0600 file in the 0700 profile dir). Byte-copy
  *  via copyFileSync — contents never enter JS memory; result reports name/path/mode only. This is the one write path for
  *  saved profiles, and it holds the profile's lock from its checks through the rename. A caller that needs the profile to
- *  be in some state says so with `expected`, which is checked under that lock: "absent" refuses a name that is taken. */
+ *  be in some state says so with `expected`, which is checked under that lock: "absent" refuses a name that is taken, and
+ *  a state seen earlier refuses a profile that has changed since. */
 export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult;
 export function authSave(paths: CodexAuthPaths, name: string, expected: "absent"): AuthSaveResult | { ok: false; reason: "name_taken" };
-export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent"): AuthSaveResult | { ok: false; reason: "name_taken" } {
+export function authSave(paths: CodexAuthPaths, name: string, expected: ProfileState | undefined): AuthSaveResult | { ok: false; reason: "profile_changed" };
+export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent" | ProfileState): AuthSaveResult | { ok: false; reason: "name_taken" | "profile_changed" } {
   if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
   const target = path.join(paths.profileDir, `${name}.json`);
-  const refused = (): { ok: false; reason: "name_taken" | "io_error" } | null => {
-    if (expected !== "absent") return null;
+  const refused = (): { ok: false; reason: "name_taken" | "profile_changed" | "io_error" } | null => {
+    if (expected === undefined) return null;
+    if (expected !== "absent") {
+      const now = profileState(target);
+      return now !== null && sameProfileState(now, expected) ? null : { ok: false, reason: "profile_changed" };
+    }
     try {
       return fs.lstatSync(target, { throwIfNoEntry: false }) ? { ok: false, reason: "name_taken" } : null;
     } catch {
       return { ok: false, reason: "io_error" };
     }
   };
-  // A taken name is refused even with no login to save. The check that decides is the one under the lock.
+  // A taken name or a changed profile is refused even with no login to save. The check that decides is the one under the lock.
   const early = refused();
   if (early) return early;
   const activeStat = sourceStat(paths.activeAuth);
@@ -744,7 +750,7 @@ export type AuthLoginEvent =
   | { state: "heartbeat" }
   | { state: "signed_in" }
   /** An attempt an earlier run left, reconciled before this one signs in, so it's said before the code. */
-  | { state: "earlier_attempt"; name: string | null; outcome: AuthLoginOutcome; attemptDir?: string };
+  | { state: "earlier_attempt" } & EarlierAttempt;
 
 export type AuthLoginOutcome =
   | "saved"
@@ -756,12 +762,17 @@ export type AuthLoginOutcome =
   | "unknown"
   | "refused";
 
+interface EarlierAttempt { name: string | null; outcome: AuthLoginOutcome; attemptDir?: string; withoutLock?: true }
+
 export interface AuthLoginResult {
   outcome: AuthLoginOutcome;
   name: string;
   /** Saved: a profile of that name was there before, and the login replaced it. */
   replaced?: boolean;
   profilePath?: string;
+  /** Saved without the profile's lock (see AuthSaveResult): another command may still put its login there, so the attempt
+   *  home is kept. */
+  withoutLock?: true;
   /** The attempt home, kept for the person to decide about when the login was not saved but may hold a sign-in. */
   attemptDir?: string;
   /** The command that would activate the profile. Nothing is activated by the login. */
@@ -773,7 +784,7 @@ export interface AuthLoginResult {
   /** Refused: the name or a path was unsafe. Failed: codex could not be started. */
   reason?: "invalid_profile" | "unsafe_path" | "codex_unavailable";
   /** Earlier attempts reconciled first, other than the one returned. */
-  earlierAttempts?: Array<{ name: string | null; outcome: AuthLoginOutcome; attemptDir?: string }>;
+  earlierAttempts?: EarlierAttempt[];
 }
 
 export interface AuthLoginOptions {
@@ -792,7 +803,7 @@ export interface AuthLoginOptions {
 }
 
 /** A profile file's state when a login started, to tell at import time whether something else changed it. */
-type ProfileState = { absent: true } | { dev: number; ino: number; size: number; mtimeMs: number; sha256: string };
+export type ProfileState = { absent: true } | { dev: number; ino: number; size: number; mtimeMs: number; sha256: string };
 
 /** attempt.json: what a later run needs to reconcile an attempt it finds left over. Holds no secret. */
 interface AttemptRecord {
@@ -811,7 +822,7 @@ interface CodexExit {
   started: boolean;
 }
 
-type Reconciled = Pick<AuthLoginResult, "outcome" | "replaced" | "profilePath" | "attemptDir">;
+type Reconciled = Pick<AuthLoginResult, "outcome" | "replaced" | "profilePath" | "attemptDir" | "withoutLock">;
 
 function replacesNote(name: string): string {
   return `This replaces the existing profile ${name}. Any provider account that refers to this profile by name will use the replacement when it next reads it.`;
@@ -908,10 +919,9 @@ function removeAttemptHome(attemptDir: string): boolean {
   return lstatSafe(attemptDir) === null;
 }
 
-/** The attempt's login and the profile hold the same bytes: authSave copies them unchanged, so that save happened. Only
- *  the hashes are compared; the copy is a new file, so its inode and times differ. */
-function alreadySaved(paths: CodexAuthPaths, attemptDir: string, name: string): boolean {
-  const staged = profileState(path.join(attemptDir, "auth.json"));
+/** The attempt's login (`staged`, its state) and the profile hold the same bytes: authSave copies them unchanged, so that
+ *  save happened. Only the hashes are compared; the copy is a new file, so its inode and times differ. */
+function alreadySaved(paths: CodexAuthPaths, staged: ProfileState | null, name: string): boolean {
   const saved = profileState(path.join(paths.profileDir, `${name}.json`));
   return staged !== null && saved !== null && !("absent" in staged) && !("absent" in saved) && staged.sha256 === saved.sha256;
 }
@@ -951,13 +961,19 @@ function reconcileAttempt(
     return { outcome: exit.code === 0 ? "signed_in_not_saved" : "failed" };
   }
   if (name === null) return { outcome: "unknown", attemptDir };
-  if (start !== undefined) {
-    const now = profileState(path.join(paths.profileDir, `${name}.json`));
-    if (now === null || !sameProfileState(now, start)) return { outcome: "not_saved_profile_changed", attemptDir };
+  const staged = profileState(login);
+  const saved = authSave({ ...paths, activeAuth: login }, name, start);
+  // Another run may have saved this same login first, and may have removed the attempt since.
+  if (!saved.ok && !alreadySaved(paths, staged, name)) {
+    return { outcome: saved.reason === "profile_changed" ? "not_saved_profile_changed" : "unknown", attemptDir };
   }
-  const saved = authSave({ ...paths, activeAuth: login }, name);
-  if (!saved.ok) return { outcome: "unknown", attemptDir };
-  const done = { outcome: "saved" as const, replaced: saved.replaced, profilePath: saved.path };
+  const done = {
+    outcome: "saved" as const,
+    replaced: saved.ok ? saved.replaced : start !== undefined && !("absent" in start),
+    profilePath: path.join(paths.profileDir, `${name}.json`),
+  };
+  // Without the lock, the other command's login may still replace this one: the attempt then holds the only copy.
+  if (saved.ok && saved.withoutLock) return { ...done, withoutLock: true, attemptDir };
   return removeAttemptHome(attemptDir) ? done : { ...done, attemptDir };
 }
 
@@ -978,7 +994,7 @@ function reconcileLeftovers(paths: CodexAuthPaths, loginRoot: string): Array<Rec
     const name = validateProfileName(record?.name) ? record.name : null;
     // An earlier save whose folder couldn't be removed (its login is already the profile, byte for byte), or that
     // removal's empty remains: nothing left to report.
-    if ((name !== null && alreadySaved(paths, attemptDir, name)) || (record === null && dirIsEmpty(attemptDir))) {
+    if ((name !== null && alreadySaved(paths, profileState(path.join(attemptDir, "auth.json")), name)) || (record === null && dirIsEmpty(attemptDir))) {
       removeAttemptHome(attemptDir);
       continue;
     }
@@ -1101,7 +1117,8 @@ export async function authLogin(paths: CodexAuthPaths, name: string, options: Au
   if (loginRoot === null) return result({ outcome: "refused" }, { reason: "unsafe_path" });
   const earlier = reconcileLeftovers(paths, loginRoot);
   const same = earlier.find((r) => r.name === name && r.outcome === "saved");
-  const others = earlier.filter((r) => r !== same).map(({ name: n, outcome, attemptDir }) => ({ name: n, outcome, ...(attemptDir ? { attemptDir } : {}) }));
+  const others = earlier.filter((r) => r !== same).map(({ name: n, outcome, attemptDir, withoutLock }): EarlierAttempt => (
+    { name: n, outcome, ...(attemptDir ? { attemptDir } : {}), ...(withoutLock ? { withoutLock } : {}) }));
   const earlierAttempts = others.length > 0 ? { earlierAttempts: others } : {};
   for (const other of others) emit({ state: "earlier_attempt", ...other });
   if (same) {

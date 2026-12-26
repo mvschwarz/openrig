@@ -94,6 +94,21 @@ describe("rig auth login", () => {
     expect(lines).toContain("replaced_profile: yes");
   });
 
+  it("says when it saved without waiting for another command saving that profile, and names the login it kept (#5262)", async () => {
+    const lock = path.join(home, "auth-profiles", "work.json.lock");
+    fs.mkdirSync(lock, { recursive: true });
+    const ahead = new Date(Date.now() + 60_000);
+    fs.utimesSync(lock, ahead, ahead); // never taken for a stale one
+    const r = await login("save");
+    const kept = path.join(home, "auth-login", fs.readdirSync(path.join(home, "auth-login"))[0]!);
+    const lines = r.out.split("\n");
+    expect(r.code ?? 0).toBe(0);
+    expect(lines).toContain("outcome: saved");
+    expect(lines).toContain("note: another command may be saving this profile; this save didn't wait for it to finish, so check which login the profile holds.");
+    expect(lines.filter((l) => l.includes(kept))).toEqual([expect.stringMatching(/^note: This sign-in's login is kept as well/)]);
+    expect(fs.existsSync(path.join(kept, "auth.json"))).toBe(true);
+  });
+
   it("reports signed in, not saved, and fails, with a non-zero exit and nothing saved", async () => {
     const notSaved = await login("nofile");
     expect(notSaved.out.split("\n")).toContain("outcome: signed_in_not_saved");
