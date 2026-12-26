@@ -215,10 +215,10 @@ window.harness.run = async () => {
   const req = () => document.querySelector("#send [data-as-request]"), sendBtn = () => document.querySelector("#send button[type=submit]");
   H.messages = [msg(1)]; H.canSend = false; h.leave(); _forgetConversations(); await h.open({ request });
   check("typing off: the box and Send are usable", !h.ta().disabled && !sendBtn().disabled, `${h.ta().disabled} ${sendBtn().disabled}`);
-  check("typing off: 'Send as a queue request' is ticked and locked, and the hint says why", req()?.checked && req()?.disabled && document.querySelector("#send .v2a-chint")?.textContent === "Answers show in Work", document.querySelector("#send .v2a-chint")?.textContent);
+  check("typing off: 'Send as a queue request' is ticked and locked, and the hint says why", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && document.querySelector("#send .v2a-chint")?.textContent === "Answers show in Work", document.querySelector("#send .v2a-chint")?.textContent);
   const sentBeforeReq = H.sent.length; h.ta().value = "Please look at the label"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
   check("typing off: Send goes as a request, never into the conversation", H.requests.at(-1) === "Please look at the label" && H.sent.length === sentBeforeReq && h.ta().value === "", `${JSON.stringify(H.requests)} ${H.sent.length - sentBeforeReq}`);
-  check("typing off: still ticked and locked after a send", req()?.checked && req()?.disabled);
+  check("typing off: still ticked and locked after a send", req()?.checked && req()?.getAttribute("aria-disabled") === "true");
   H.canSend = true; h.leave(); _forgetConversations(); await h.open({ request });
   check("typing on: 'Send as a queue request' is there, unticked and free", !!req() && !req().checked && !req().disabled);
   const reqBefore = H.requests.length; h.ta().value = "plain hello"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);

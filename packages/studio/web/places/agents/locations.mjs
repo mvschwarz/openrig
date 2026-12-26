@@ -188,7 +188,7 @@ export function stateOf(s, now = Date.now()) {
  *   machine's page, a rig's reach check, or the primary that reaches it, by hostId), for the row's one way in. notes: started without its
  *   setup notes (Core never delivered its held startup)
  * @typedef {{ key: string, name: string, sub: string, kind: "here" | "machine" | "hosted" | "rig" | "chat" | "coding" | "personal" | "elsewhere" | "internet",
- *   rows: Row[], why: string, page: string, reach: null | { id: string, addresses: any }, readAt: string | null, reached?: Far[], via?: string, link?: string, services?: Svc[], team?: string,
+ *   rows: Row[], why: string, page: string, reach: null | { id: string, addresses: any }, readAt: string | null, slow?: boolean, busy?: { load?: number, cpu?: number }, reached?: Far[], via?: string, link?: string, services?: Svc[], team?: string,
  *   theirs?: boolean, machineId?: string }} Loc  team: a Hosted machine's team (its rig's name)  via: a paired machine's primary (this machine), which it nests under
  *   machineId: a paired machine's own id (Core's), which the network's entry for the same computer joins
  *   theirs: a computer of the network's owner, on a network the viewer is a member of (never "your computer")
