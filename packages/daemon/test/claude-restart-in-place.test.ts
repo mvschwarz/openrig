@@ -1600,8 +1600,12 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as { ok: false; code: string; message: string; guidance?: string };
     expect(result).toMatchObject({ ok: false, code: "resume_binding_unverified" });
     expect(result.message).toBe(`${SEAT}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`);
-    expect(result.guidance).toContain(`rig seat stop ${SEAT} --reason "<why>", then `);
-    expect(result.guidance).toContain(withSnapshot ? `rig launch r dev.claude --snapshot-id ${snapshotId}` : "rig snapshot r, then rig launch r dev.claude --plan shows that snapshot, and rig launch r dev.claude --snapshot-id <snapshot>");
+    const tail = "(the stop closes the pane; the launch resumes the conversation the snapshot records, or says what it would do instead).";
+    // With no usable snapshot, one is taken before the stop: a snapshot taken after it records the seat absent.
+    expect(result.guidance).toBe(withSnapshot
+      ? `To bring it back on its conversation: rig seat stop ${SEAT} --reason "<why>", then rig launch r dev.claude --snapshot-id ${snapshotId} ${tail}`
+      : "To bring it back on its conversation: rig snapshot r now, before the stop, and use the id it prints (a snapshot taken after the stop records "
+        + `this seat absent, and its launch asks instead of resuming); then rig seat stop ${SEAT} --reason "<why>", then rig launch r dev.claude --snapshot-id <snapshot> ${tail}`);
     expect(effects(w.calls)).toEqual([]);
   });
 

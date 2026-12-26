@@ -629,13 +629,16 @@ export class ClaudeInPlaceRestart {
       if (await verifyPaneEmptyShell({ target: pane, tmux: { getPanePid: (p) => this.deps.tmux.getPanePid(p) },
         ...(this.injectedListProcesses ? { listProcesses: this.injectedListProcesses } : {}) }).catch(() => false)) {
         const selected = new SnapshotRepository(this.deps.db).selectRestoreUsable(target.seat.rigId);
-        const launch = selected.ok ? `rig launch ${target.seat.rigName} ${target.seat.logicalId} --snapshot-id ${selected.snapshot.id}`
-          // No usable snapshot: one is taken, then launched by its id, since a plain launch of a seat outside a pod starts a new conversation.
-          : `rig snapshot ${target.seat.rigName}, then rig launch ${target.seat.rigName} ${target.seat.logicalId} --plan shows that snapshot, and `
-            + `rig launch ${target.seat.rigName} ${target.seat.logicalId} --snapshot-id <snapshot>`;
+        // The snapshot is chosen before the stop. With none usable, one is taken first, while the seat is still recorded running:
+        // a snapshot taken after the stop records it absent, and its launch asks for a decision instead of resuming.
+        const { rigName, logicalId } = target.seat;
+        const steps = selected.ok
+          ? `rig seat stop ${target.sessionName} --reason "<why>", then rig launch ${rigName} ${logicalId} --snapshot-id ${selected.snapshot.id}`
+          : `rig snapshot ${rigName} now, before the stop, and use the id it prints (a snapshot taken after the stop records this seat absent, `
+            + `and its launch asks instead of resuming); then rig seat stop ${target.sessionName} --reason "<why>", then rig launch ${rigName} ${logicalId} --snapshot-id <snapshot>`;
         return { ok: false, code: "resume_binding_unverified",
           message: `${target.sessionName}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`,
-          guidance: `To bring it back on its conversation: rig seat stop ${target.sessionName} --reason "<why>", then ${launch} `
+          guidance: `To bring it back on its conversation: ${steps} `
             + `(the stop closes the pane; the launch resumes the conversation the snapshot records, or says what it would do instead).` };
       }
       return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line couldn't be read as a Claude resume of that conversation: an option OpenRig doesn't recognise, another id, or none, with no recorded rotation covering it). Nothing was stopped." };

@@ -909,10 +909,9 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
           await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
         })).logs.join("\n");
         expect(out).toContain(`Liveness (ops-codex@openrig-build): recorded running, agent exited: the pane holds an idle zsh `
-          + `with nothing running in it (identity check at ${at}). To bring it back: rig seat stop ops-codex@openrig-build `
-          + `--reason "<why>", then rig launch openrig-build ops.codex --plan shows the snapshot it would use, and `
-          + "rig launch openrig-build ops.codex --snapshot-id <snapshot> brings back the conversation that snapshot records. "
-          + "If --plan shows no usable snapshot, run rig snapshot openrig-build first. "
+          + `with nothing running in it (identity check at ${at}). To bring it back: rig launch openrig-build ops.codex --plan shows the snapshot a launch would use. `
+          + "If it shows none usable, run rig snapshot openrig-build now, before the stop, and use the id it prints (a snapshot taken after the stop records this seat absent, and its launch asks instead of resuming). "
+          + "Then rig seat stop ops-codex@openrig-build --reason \"<why>\", and rig launch openrig-build ops.codex --snapshot-id <snapshot> brings back the conversation that snapshot records. "
           + "An adopted seat refuses rig seat stop: rig seat status ops-codex@openrig-build names its steps instead.");
         expect(out).not.toContain("rig seat restart");
       }

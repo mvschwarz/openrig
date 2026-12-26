@@ -801,10 +801,9 @@ describe("rig seat status", () => {
       await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
     })).logs;
     expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
-      + "2026-11-27T12:15:30.000Z). To bring it back: rig seat stop dev-impl@seat-rig --reason \"<why>\", then "
-      + "rig launch seat-rig dev.impl --plan shows the snapshot it would use, and "
-      + "rig launch seat-rig dev.impl --snapshot-id <snapshot> brings back the conversation that snapshot records. "
-      + "If --plan shows no usable snapshot, run rig snapshot seat-rig first.");
+      + "2026-11-27T12:15:30.000Z). To bring it back: rig launch seat-rig dev.impl --plan shows the snapshot a launch would use. "
+      + "If it shows none usable, run rig snapshot seat-rig now, before the stop, and use the id it prints (a snapshot taken after the stop records this seat absent, and its launch asks instead of resuming). "
+      + "Then rig seat stop dev-impl@seat-rig --reason \"<why>\", and rig launch seat-rig dev.impl --snapshot-id <snapshot> brings back the conversation that snapshot records.");
     expect(shown.join("\n")).not.toContain("rig seat restart");
   });
 
