@@ -599,6 +599,13 @@ seat, plugin, and release lifecycle actions remain agent-owned.
   and other versions are untested. On a Mac with Apple
   silicon, use Node.js 22: see the [compatibility history](docs/releases/v0.5.15.md#known-compatibility-limitation).
 - tmux
+- Memory: plan about 0.5 GiB for each Claude Code seat, and about 0.6 GiB for the daemon and Studio together, plus
+  what the seats' own work runs (builds, test runs, browsers). On a small VPS, 2 GiB holds the daemon, Studio and one
+  Claude Code seat doing light work; give it 4 GiB for two seats, or if they build or test. Measured on Linux with Claude Code
+  2.1.330 and OpenRig 0.8.4: one long-running Claude Code seat's process was about 500 MiB resident, the daemon about 250 MiB, and
+  Studio's processes about 320 MiB in all. That's resident set size from `ps`, which counts shared pages, on one machine and
+  one seat after two days of use. If the machine runs out of memory, see
+  [Incomplete setup and restart](docs/reference/getting-started.md#incomplete-setup-and-restart).
 - macOS or Linux. On Windows, use WSL2, the Windows route OpenRig supports; native
   Windows isn't supported. OpenRig's automated tests don't run on WSL2 yet; one user's
   working setup is in the [getting-started guide](docs/reference/getting-started.md#wsl2-a-reported-working-setup)
