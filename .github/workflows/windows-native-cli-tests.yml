@@ -66,11 +66,13 @@ on:
       - packages/daemon/src/adapters/tmux.ts
       - packages/daemon/src/domain/native-process-lineage.ts
       - packages/daemon/src/domain/seat-launch-environment.ts
+      - packages/daemon/src/domain/seat-skill-storage.ts
       - packages/daemon/test/omp-runner-native-dispatch.test.ts
       - packages/daemon/test/omp-tui-native-launch.test.ts
       - packages/daemon/test/pi-runner-native-dispatch.test.ts
       - packages/daemon/test/pi-community-native-dispatch.test.ts
       - packages/daemon/test/pi-community-native-runner.test.ts
+      - packages/daemon/test/seat-skill-packaged-follow.test.ts
       - packages/daemon/test/windows-owned-text-temp.test.ts
       - packages/daemon/test/windows-scoped-launch-cwd.test.ts
       - packages/daemon/test/windows-in-memory-add-type-temp.test.ts
@@ -119,11 +121,12 @@ jobs:
           npm run test -w packages/cli --
           test/acp-cancel-identity.test.ts test/exec.test.ts
           --testNamePattern 'rig acp cancel|relative PATH entry|starting connector discoverable|cancel asks the agent|Ctrl-C'
-      - name: Test native file replacement, seat working directories and Pi and OMP runner launches
+      - name: Test native file replacement, seat working directories, packaged skill restore and Pi and OMP launches
         run: >
           npm run test -w packages/daemon --
           test/windows-owned-text-temp.test.ts
           test/windows-scoped-launch-cwd.test.ts
+          test/seat-skill-packaged-follow.test.ts
           test/pi-runner-native-dispatch.test.ts
           test/omp-runner-native-dispatch.test.ts
           test/omp-tui-native-launch.test.ts
