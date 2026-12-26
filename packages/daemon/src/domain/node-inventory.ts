@@ -21,7 +21,7 @@ import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startu
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import type { TranscriptStore } from "./transcript-store.js";
-import type { AgentActivityStore } from "./agent-activity-store.js";
+import { isRunnerExit, type AgentActivityStore } from "./agent-activity-store.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { deriveDisplayActivity, type ArbitratedSeatState, type EvidenceRungId } from "./activity-taxonomy.js";
@@ -50,7 +50,7 @@ import {
 import { readFreshOccupantRelations, readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
 import { daemonTmuxAttachCommand, daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { communityHarnessLabel } from "./community-harness-presets.js";
-import { communityHarnessOf } from "./built-in-runtimes.js";
+import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { claudeMcpArgs, readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper } from "./launch-wrapper.js";
@@ -2031,7 +2031,7 @@ export function attachTerminalActivityAndWork(
     const arbitratedNeedsInput = arbitratedNeedsInputSignal(arb);
     const latest = !sessionMissing && entry.agentActivity == null && entry.canonicalSessionName
       ? deps.agentActivity?.getLatestForNode({ nodeId: entry.nodeId, sessionName: entry.canonicalSessionName, now,
-        order: entry.runtime === "claude-code" ? "source" : "arrival" }) ?? null : null;
+        order: hookReadOrder(entry.runtime) }) ?? null : null;
     const hook = !sessionMissing && entry.agentActivity == null
       ? retainedProviderFailure(deps.agentActivity, { nodeId: entry.nodeId, sessionName: entry.canonicalSessionName,
         runtime: entry.runtime, now }, latest) ?? latest : latest;
@@ -2226,6 +2226,12 @@ export function hookOrPaneActivity(
   idleYieldsToFrame = false,
   runtime?: string | null,
 ): { source: "hook" | "limit" | "pane"; activity: AgentActivity } | null {
+  // A verified process exit outranks a pane sample taken before that exit. A later pane observation can still win.
+  if (hookActivity?.rawEvent === "Stop" && isRunnerExit(hookActivity.rawSubtype, runtime ?? null)
+    && hookActivity.generationProvenance === "resolved" && hookActivity.stale !== true
+    && !(Date.parse(structural?.captureStartedAt ?? "") > Date.parse(hookActivity.eventAt ?? ""))) {
+    return { source: "hook", activity: hookActivity };
+  }
   // A current hook-review menu can follow Stop without posting another lifecycle hook. Only a capture begun after
   // that idle hook replaces it; running/needs_input hooks keep their meaning. The structural cache owns freshness.
   const newerHookReview = runtime === "codex" && structural?.state === "attention" && structural.reason === "hook_trust_gate"
@@ -2285,6 +2291,11 @@ function withCodexApprovalCommand(hook: AgentActivity, structural: StructuralObs
   return { ...hook, evidence: structural.evidence };
 }
 
+function hookReadOrder(runtime: string | null | undefined): "source" | "arrival" {
+  // A community preset's own exit hook can arrive after a newer working post.
+  return runtime === "claude-code" || isCommunityHarnessRuntime(runtime) ? "source" : "arrival";
+}
+
 /** A seat's activity now from a live hook, else the cached pane reading (hookOrPaneActivity), without terminal motion.
  *  Capture-free. Prompt wakes read it; readSeatActivityAsRigPs adds the motion rig ps applies. */
 export function readCurrentSeatActivity(sources: {
@@ -2295,7 +2306,7 @@ export function readCurrentSeatActivity(sources: {
   const runtime = sources.runtimeOf(sessionName);
   const structural = sources.structural.getStructuralActivity(sessionName);
   const resolved = hookOrPaneActivity(sources.hooks.getLatestForNode({ sessionName,
-    order: runtime === "claude-code" ? "source" : "arrival" }), structural, false, runtime);
+    order: hookReadOrder(runtime) }), structural, false, runtime);
   return { activity: resolved?.activity ?? null, runtime, structural };
 }
 
@@ -2313,7 +2324,7 @@ export function readSeatActivityAsRigPs(sources: {
 }, sessionName: string): AgentActivity {
   const now = sources.now?.() ?? new Date();
   const runtime = sources.runtimeOf(sessionName);
-  const hookActivity = sources.hooks.getLatestForNode({ sessionName, now, order: runtime === "claude-code" ? "source" : "arrival" });
+  const hookActivity = sources.hooks.getLatestForNode({ sessionName, now, order: hookReadOrder(runtime) });
   const { activity, withMotion } = capturelessSeatActivity({ sessionName, runtime, hookActivity,
     structural: sources.structural.getStructuralActivity(sessionName), motion: sources.motion.getSeatActivity(sessionName), now,
     providerFailure: retainedProviderFailure(sources.hooks, { sessionName, runtime, now }, hookActivity) });
@@ -2522,7 +2533,7 @@ export async function attachAgentActivity(
       nodeId: entry.nodeId,
       sessionName: entry.canonicalSessionName,
       now: sampledAt,
-      order: entry.runtime === "claude-code" ? "source" : "arrival",
+      order: hookReadOrder(entry.runtime),
     }) : null;
     const structural = entry.canonicalSessionName
       ? deps.structuralActivity?.getStructuralActivity(entry.canonicalSessionName) ?? null

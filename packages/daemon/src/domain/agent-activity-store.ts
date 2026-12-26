@@ -602,7 +602,14 @@ export class AgentActivityStore {
     const nodeId = input.nodeId ?? (input.sessionName ? this._resolveSession({ sessionName: input.sessionName })?.node_id : null);
     if (!nodeId) return null;
 
-    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
+    const record = input.order === "source" ? (() => {
+      const newest = this.latestBySourceOrder(nodeId, input.sessionName ?? null);
+      let occupant: string | null | undefined;
+      try { occupant = this.resolveOccupantGeneration?.(nodeId); } catch { occupant = null; }
+      return occupant && newest?.payload?.activity?.generation !== occupant
+        ? this.latestBySourceOrder(nodeId, input.sessionName ?? null, payload => payload?.activity?.generation === occupant) ?? newest
+        : newest;
+    })() : (() => {
       const row = this.db.prepare(
         "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
       ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
@@ -1086,7 +1093,7 @@ export function hookEventState(rawEvent: string | null | undefined, rawSubtype: 
     if (rawSubtype === "permission_prompt" || rawSubtype === "elicitation_dialog" || ((seatRuntime === "omp" || seatRuntime === "omp-tui" || piRpc) && rawSubtype === "runtime_error")) return "needs_input";
     return rawSubtype === "idle_prompt" ? "idle" : "unknown";
   }
-  // The runner posts Stop when its child process exits: nothing is at a prompt, so it isn't idle.
+  // An exit Stop means the process ended, including for a plain community preset's own hooks.
   if (rawEvent === "Stop" && isRunnerExit(rawSubtype, seatRuntime, communityRunner)) return "unknown";
   if (rawEvent === "Stop" || rawEvent === "SessionEnd" || rawEvent === "stop" || rawEvent === "idle") return "idle";
   return "unknown";
@@ -1102,11 +1109,11 @@ export function hookPrecedes(a: { eventAt?: string | null; sourceSequence?: numb
   return !!a.sourceSequence && !!b.sourceSequence && a.sourceSequence < b.sourceSequence;
 }
 
-/** The runner's Stop for its child's process exit (`pi_exited`, `omp_exited`), on that runtime's seat. A community app's
- *  `<runtime>_exited` means the same only on a session recorded as launched for a runner; any other seat keeps its
- *  existing reading. */
+/** An exact exit Stop for this seat's runtime. Community presets can post one from their own hooks even without a
+ *  runner; a normal end-of-turn Stop remains idle. */
 export function isRunnerExit(rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false): boolean {
-  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui" || (communityRunner && !!seatRuntime))
+  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui"
+    || isCommunityHarnessRuntime(seatRuntime) || (communityRunner && !!seatRuntime))
     && rawSubtype === `${seatRuntime}_exited`;
 }
 
