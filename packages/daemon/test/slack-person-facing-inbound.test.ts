@@ -25,7 +25,7 @@ import { setOrganization, setSharedChannel, sharedChannelAddresses } from "../sr
 const SUPPORT = "support@test-rig", ANA = "ana@external";
 const QUESTION = "Ana: does the customer's invoice go out as PDF or Markdown?";
 const AGENT_CONTEXT = ["Added by OpenRig", "Shared channel:", "Sent by:", "Policy (readable context", "Never promise a delivery date",
-  "Source: slack", "In reply to:", "Routed by openrig slack-inbound"];
+  "Source: slack", "In reply to:", "To answer", "rig queue create", "Routed by openrig slack-inbound"];
 const FOOTER = "\n\n---\nSource: slack channel=CACME user=U1 ts=8.8\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.";
 // The digest a person's Slack message records of the body it was created with (queue-access.ts).
 const bodyTag = (body: string) => `slack-body:${createHash("sha256").update(body).digest("hex").slice(0, 16)}`;
@@ -79,6 +79,9 @@ describe("a person asked about a Slack message sees the question and the message
     for (const added of ["Added by OpenRig", "Never promise a delivery date", "Source: slack", "Routed by openrig slack-inbound"]) {
       expect(ask.row.body).toContain(added);
     }
+    // The agent's row says how to answer the channel; the person's post never does.
+    expect(ask.row.body).toContain("\nTo answer acme-customers@external there (closing this item sends them nothing), write the answer in a file and run: "
+      + "rig queue create --destination acme-customers@external --human-intent update");
   });
 
   it("a customer who types a look-alike of OpenRig's blocks keeps every word; only OpenRig's own last blocks are left out", async () => {
@@ -192,9 +195,13 @@ describe("a person asked about a Slack message sees the question and the message
 
 // A handoff can keep the origin tags while it replaces or extends the body: then the body isn't the one OpenRig wrote, and
 // it's shown whole (the agent context may show; no authored words are lost). One that keeps the body is projected as before.
+// The footer's line telling the agent how to answer is the exception: a body that begins with the one OpenRig wrote (its
+// recorded digest) still leaves out that line, and only OpenRig's own, so a person quoting the same command keeps it.
 describe("after a handoff, only the body OpenRig wrote is projected", () => {
+  // OpenRig's line on a row: the one in the footer, after the last "---".
+  const answerLine = (body: string) => body.slice(body.lastIndexOf("\n\n---\n")).split("\n").find((line) => line.startsWith("To answer "))!;
   for (const mode of ["replace", "append"] as const) {
-    it(`a ${mode}d body keeps every authored word`, async () => {
+    it(`a ${mode}d body keeps every authored word${mode === "append" ? ", and the person's post leaves out the line telling the agent how to answer" : ""}`, async () => {
       const block = "FILE TRANSFER FAILED: sample.txt — unavailable";
       const words = `The customer quoted this:\n\n${block}`;
       const f = await fixture({ stored: [], failed: [{ name: "sample.txt", error: "unavailable" }] });
@@ -205,12 +212,50 @@ describe("after a handoff, only the body OpenRig wrote is projected", () => {
       expect(handed.created.tags).toEqual(original.row.tags);
       f.repo.update({ qitemId: handed.created.qitemId, actorSession: "triage@test-rig", state: "blocked", blockedOn: ANA, transitionNote: "follow up on customer" });
       const alert = (await f.alerts()).find((item) => item.qitemId === handed.created.qitemId)!;
-      expect(alert.body).toBe(newBody);
       const post = buildOutboundMessage(alert, { sourceLabel: "test" });
-      if (mode === "replace") expect(post.text).toContain(block);
-      else expect(post.text).toContain("The customer adds: please send PDF, not Markdown.");
+      if (mode === "replace") {
+        expect(alert.body).toBe(newBody);
+        expect(post.text).toContain(block);
+        return;
+      }
+      // Everything else is shown as before (OpenRig's other footer lines too); the generated line is in the row, not the post.
+      const line = answerLine(original.row.body!);
+      expect(line).toContain("rig queue create --destination acme-customers@external");
+      expect(alert.body).toBe(newBody.replace(`\n${line}`, ""));
+      expect(handed.created.body).toContain(line);
+      for (const rendered of [JSON.stringify(post.blocks), post.text]) {
+        expect(rendered).toContain("The customer adds: please send PDF, not Markdown.");
+        expect(rendered).toContain("The customer quoted this:");
+        expect(rendered).not.toContain("To answer");
+        expect(rendered).not.toContain("rig queue create");
+        expect(rendered).not.toContain("--reply-to");
+      }
     });
   }
+
+  it("control: the person's own words and the handoff's added text quoting the same line keep it; only OpenRig's is left out", async () => {
+    const f = await fixture();
+    const ts = "92.2";
+    const id = `qitem-slack-inbound-${createHash("sha256").update(`CACME:${ts}`).digest("hex").slice(0, 20)}`;
+    // The exact line OpenRig writes for this message, which the person quotes back word for word.
+    const quoted = `To answer acme-customers@external there (closing this item sends them nothing), write the answer in a file and run: `
+      + `rig queue create --destination acme-customers@external --human-intent update --summary "<subject>" --body-file <answer-file> --reply-to ${id} --verify`;
+    const words = `Your bot told the agent this, right?\n${quoted}`;
+    const original = await f.askAna("UCUSTOMER", "CACME", ts, words);
+    expect(original.row.qitemId).toBe(id);
+    expect(answerLine(original.row.body!)).toBe(quoted);
+    expect(original.alert.body).toBe(words);
+    const added = `\n\nThe agent's note quotes it too:\n${quoted}`;
+    const newBody = `${original.row.body}${added}`;
+    const handed = await f.repo.handoff({ qitemId: original.row.qitemId, fromSession: SUPPORT, toSession: "triage@test-rig", body: newBody, summary: QUESTION, nudge: false });
+    f.repo.update({ qitemId: handed.created.qitemId, actorSession: "triage@test-rig", state: "blocked", blockedOn: ANA, transitionNote: "follow up on customer" });
+    const alert = (await f.alerts()).find((item) => item.qitemId === handed.created.qitemId)!;
+    const footer = original.row.body!.slice(original.row.body!.lastIndexOf("\n\n---\n"));
+    expect(alert.body).toBe(`${original.row.body!.slice(0, original.row.body!.lastIndexOf("\n\n---\n"))}${footer.replace(`\n${quoted}`, "")}${added}`);
+    expect(alert.body!.split(quoted)).toHaveLength(3); // the person's and the note's, not OpenRig's
+    const post = buildOutboundMessage(alert, { sourceLabel: "test" });
+    expect(post.text.split("rig queue create --destination acme-customers@external")).toHaveLength(3);
+  });
 
   it("a handoff that keeps the body still leaves out OpenRig's context", async () => {
     const f = await fixture();

@@ -474,9 +474,11 @@ unseen — which makes messages the one delivery channel that never gets skipped
   `rig slack verify` warns when the scope is missing. A long ask is posted in numbered thread parts; one that
   still can't be posted comes back to the asking seat as a `slack-undeliverable` task. Replies
   sent with “Also send to #channel” reach the seat like any other thread reply. A person's reply
-  inside a thread OpenRig opened is answered in that thread: answer with `rig queue create
-  --human-intent update --summary "<subject>" --reply-to <the inbound reply's row>`; a top-level message is answered
-  top-level. A person's new message in a rig's own mapped channel reaches that rig's representative,
+  inside a thread OpenRig opened is answered in that thread, and a new top-level message under it. Write the answer in a
+  file and send it with
+  `rig queue create --destination <the person> --human-intent update --summary "<subject>" --body-file <answer-file> --reply-to <the inbound reply's row>`.
+  Closing the row alone sends the person nothing. A person's new message in a rig's own mapped channel reaches that
+  rig's representative,
   or the seat named with `channel-map set <match> <channel> --inbound <seat>`, and the reached
   seat's `--reply-to` answer lands in the person's thread; posts name the machine they came from.
   Since 0.7.30 a machine's name is `host.name` if set, else its hostname (unless that's empty or

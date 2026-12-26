@@ -7,7 +7,7 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { InboundRouter, type SlackEvent } from "../src/domain/gateway/slack/inbound.js";
+import { InboundRouter, slackAnswerCommand, type SlackEvent } from "../src/domain/gateway/slack/inbound.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { SeenStore, DeadLetterStore } from "../src/domain/gateway/slack/state-store.js";
 
@@ -28,7 +28,13 @@ it("keeps complete short and long human briefs durable while bounding summaries 
       const result = await router.route(event);
       expect(result.disposition).toBe("accepted");
       const row = repo.getById(result.qitemId!)!;
-      expect(row.body).toBe(`${text}\n\n---\nSource: slack channel=C-FIXTURE user=U-FIXTURE ts=${event.ts}\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.`);
+      // The footer says how to answer the person: closing the row alone sends them nothing. The command ends its line, as
+      // slackAnswerCommand gives it (the CLI's queue tests run that command through `rig queue create`).
+      expect(row.body).toBe(`${text}\n\n---\nSource: slack channel=C-FIXTURE user=U-FIXTURE ts=${event.ts}`
+        + "\nTo answer human-fixture@external there (closing this item sends them nothing), write the answer in a file and run: "
+        + `rig queue create --destination human-fixture@external --human-intent update --summary "<subject>" --body-file <answer-file> --reply-to ${result.qitemId} --verify`
+        + "\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.");
+      expect(row.body).toContain(`run: ${slackAnswerCommand("human-fixture@external", result.qitemId!)}\nRouted by`);
       expect(row.summary).toBe(`human-fixture@external via Slack: ${text.slice(0, 90)}`);
       expect(seen.load().has(`${event.channel}:${event.ts}`)).toBe(true);
       expect((await router.route(event)).disposition).toBe("ignored");

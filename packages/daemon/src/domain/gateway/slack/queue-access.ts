@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { ANSWER_NOT_RETURNED_PREFIX, humanAnswerId, isTerminalState, type QueueRepository, type QueueItem as RepoQueueItem } from "../../queue-repository.js";
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, type LoadResult, type HumanFragment } from "../human-registry.js";
 import { sharedChannelAddresses } from "../participants.js";
-import { SLACK_ATTACHMENTS_HEADINGS, SLACK_ATTACHMENTS_TAG_PREFIX } from "./inbound.js";
+import { SLACK_ANSWER_LINE_PREFIX, SLACK_ATTACHMENTS_HEADINGS, SLACK_ATTACHMENTS_TAG_PREFIX } from "./inbound.js";
 import type { HumanAnswers, HumanQuestion } from "@openrig/work-rules/human-questions";
 import type { RelayAnswerWrite, RelayJournal, RelayedAnswerReceipt } from "../../relayed-answers.js";
 import { ownerNotificationLevelAtLeast, type OwnerNotificationLevel, type QueueTransition } from "../../queue-transition-log.js";
@@ -154,9 +154,11 @@ const tagsWithBody = (tags: string[], body: string): string[] => tags.includes("
  *  on the row, and anything the sender typed that looks like them comes earlier and is kept. The attachments block is
  *  left out only by its recorded length. All of this holds only for the body OpenRig wrote, so it's done only while the
  *  row's body is still that one (its recorded digest): a body a handoff replaced or extended, or a row recorded before
- *  the digest, is shown whole. The durable row keeps the whole body for the agent. */
+ *  the digest, is shown whole, except for the footer's line telling the agent how to answer (below). The durable row keeps
+ *  the whole body for the agent. */
 function personFacingBody(body: string | null, tags: readonly string[] | null): string | null {
-  if (body === null || !tags?.includes("inbound") || !tags.includes("founder-slack") || !tags.includes(slackBodyTag(body))) return body;
+  if (body === null || !tags?.includes("inbound") || !tags.includes("founder-slack")) return body;
+  if (!tags.includes(slackBodyTag(body))) return withoutAnswerLine(body, tags);
   let text = body;
   const footer = text.lastIndexOf("\n\n---\n");
   if (footer >= 0 && /\nRouted by openrig slack-inbound[^\n]*$/.test(text.slice(footer))) text = text.slice(0, footer);
@@ -176,6 +178,21 @@ function personFacingBody(body: string | null, tags: readonly string[] | null): 
     }
   }
   return text;
+}
+
+/** A body a handoff extended still begins with the body OpenRig wrote, which the recorded digest recognizes. That body's
+ *  footer is OpenRig's own, so the line in it telling the agent how to answer the person is left out, and only that line:
+ *  the person's words, the rest of the footer and what the handoff added are shown as before, even where they quote the
+ *  same command. A body that doesn't begin with OpenRig's (one a handoff replaced) is shown whole. */
+function withoutAnswerLine(body: string, tags: readonly string[]): string {
+  for (const routed of body.matchAll(/\nRouted by openrig slack-inbound[^\n]*/g)) {
+    const written = body.slice(0, routed.index + routed[0].length);
+    if (!tags.includes(slackBodyTag(written))) continue;
+    const footer = written.lastIndexOf("\n\n---\n");
+    const line = footer < 0 ? -1 : written.indexOf(`\n${SLACK_ANSWER_LINE_PREFIX}`, footer);
+    return line < 0 ? body : body.slice(0, line) + body.slice(written.indexOf("\n", line + 1));
+  }
+  return body;
 }
 
 function project(q: RepoQueueItem, transition: QueueTransition, entities: readonly HumanFragment[], channels: ReadonlyArray<{ address: string }> = []): QueueItem | null {

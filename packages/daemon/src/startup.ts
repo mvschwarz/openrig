@@ -3741,6 +3741,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       queueRepo: queueRepoInstance,
       resolveHumanReply: makeHumanReplyResolver(queueRepoInstance, deps.missionControlWriteContract, effectiveOpenRigHome),
       filesAllowlist: () => deps.filesAllowlist ?? [],
+      // A person's answer goes out soon after its row, not at the next 30 s sweep.
+      outboundChangeSweeps: true,
       log: (m) => console.log(`[gateway] ${m}`),
     }),
     log: (m) => console.log(`[gateway] ${m}`),
