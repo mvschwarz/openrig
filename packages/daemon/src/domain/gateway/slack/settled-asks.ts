@@ -8,7 +8,7 @@ import { resolveRegisteredHumanAddress } from "../human-registry.js";
 import { callWebApi, type FetchImpl, type WebApiResult } from "./slack-api.js";
 import { budgetLeft, HISTORY, REPLIES, MethodBackoff, newRecoveryBudget } from "./recovery-budget.js";
 import { parsePostedStamp } from "./thread-seat-map.js";
-import { TYPED_REPLY_HINT, CHANNEL_REPLY_HINT, HUMAN_REQUIRED_REPLY_HINT, QUESTION_BLOCK_PREFIX, SLACK_SECTION_CAP, recommendationLabel, escapeSlackText, redactSecrets } from "./message.js";
+import { TYPED_REPLY_HINT, CHANNEL_REPLY_HINT, HUMAN_REQUIRED_REPLY_HINT, QUESTION_BLOCK_PREFIX, SLACK_SECTION_CAP, SLACK_TEXT_CAP, recommendationLabel, escapeSlackText, redactSecrets } from "./message.js";
 import { chosenAnswers, type HumanAnswers, type HumanQuestion } from "@openrig/work-rules/human-questions";
 import { askedAgainUnanswered } from "./queue-access.js";
 
@@ -21,7 +21,7 @@ const UNAVAILABLE = "slack-ask-settle-unavailable";
 const goneErrors = new Set(["message_not_found", "thread_not_found", "original message unavailable"]);
 const STATUS_BLOCK = "or-settled";
 const permanentErrors = new Set(["missing_scope", "not_in_channel", "channel_not_found", "is_archived",
-  "cant_update_message", "invalid_blocks", "message_not_found", "thread_not_found", "original message unavailable"]);
+  "cant_update_message", "invalid_blocks", "msg_too_long", "message_not_found", "thread_not_found", "original message unavailable"]);
 const hints = new Set([TYPED_REPLY_HINT, CHANNEL_REPLY_HINT, HUMAN_REQUIRED_REPLY_HINT]);
 const terminal = new Set(["done", "canceled", "denied", "failed", "handed-off"]);
 const field = (note: string, key: string) => note.split(/\s+/).find((part) => part.startsWith(`${key}=`))?.slice(key.length + 1);
@@ -46,6 +46,16 @@ function handledMessage(message: { text: string; blocks: Block[] }, status: stri
     if (at >= 0) text = text.slice(0, at) + text.slice(at + hint.length + 1);
     return [];
   });
+  // The status and the original fallback each fit alone; together they can exceed what Slack accepts (msg_too_long).
+  // The status stays whole and the original is shortened, never inside a code point, an escaped entity or a <link>.
+  if (status.length + 1 + text.length > SLACK_TEXT_CAP) {
+    let kept = "";
+    for (const character of text) {
+      if (status.length + 1 + kept.length + character.length >= SLACK_TEXT_CAP) break;
+      kept += character;
+    }
+    text = kept.replace(/&[^&;\s]*$/, "").replace(/<[^<>]*$/, "") + "…";
+  }
   // plain_text, as the settled labels below are: a chosen label's `*`, `_` or `~` shows as written, not as styling.
   return { text: status + "\n" + text,
     blocks: [{ type: "context", block_id: STATUS_BLOCK, elements: [{ type: "plain_text", text: status }] }, ...blocks] };

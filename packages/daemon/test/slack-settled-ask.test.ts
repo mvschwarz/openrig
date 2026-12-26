@@ -149,6 +149,37 @@ describe("posted asks follow settlement outside Slack", () => {
     expect(repo.listTransitions(item.qitemId).some((transition) => transition.transitionNote === note)).toBe(true);
   });
 
+  it("bounds the settled fallback text when the status and a long original fallback don't fit together", async () => {
+    const item = await postAsk();
+    // A fallback that fit when posted, near the post-time budget.
+    messages[0]!.text = "&lt;" + "brief ".repeat(640) + messages[0]!.text;
+    const original = messages[0]!.text;
+    repo.update({ qitemId: item.qitemId, actorSession: "author@rig", state: "done",
+      closureReason: "no-follow-on", transitionNote: "Closed after review. ".repeat(45) });
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+    const text = String(updates[0]!.text);
+    const blocks = updates[0]!.blocks as Array<{ block_id?: string; elements?: Array<{ text: string }> }>;
+    const status = blocks.find((block) => block.block_id === "or-settled")!.elements![0]!.text;
+    expect(text.length).toBeLessThanOrEqual(3900);
+    expect(text.startsWith(status + "\n&lt;brief brief")).toBe(true);
+    expect(text.endsWith("…")).toBe(true);
+    expect(original.startsWith(text.slice(status.length + 1, -1))).toBe(true);
+  });
+
+  it("doesn't retry an edit Slack refused as msg_too_long until a restart", async () => {
+    const item = await postAsk();
+    apiHook = (method) => method === "chat.update" ? response({ ok: false, error: "msg_too_long" }) : undefined;
+    repo.update({ qitemId: item.qitemId, actorSession: "author@rig", state: "done", closureReason: "no-follow-on" });
+    await vi.waitFor(() => expect(logs.join("\n")).toContain("msg_too_long"));
+    const edits = () => methods.filter((m) => m === "chat.update").length;
+    repo.update({ qitemId: item.qitemId, actorSession: "author@rig", transitionNote: "Follow-up note." });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(edits()).toBe(1);
+    expect(wire.status?.()).toMatchObject({ settlement: { pending: 0 } });
+    wire.stop(); apiHook = undefined; start();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+  });
+
   it("labels a done denial as Denied while retaining its stored closure reason", async () => {
     const item = await postAsk();
     repo.update({ qitemId: item.qitemId, actorSession: human, state: "done", closureReason: "denied" });
