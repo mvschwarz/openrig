@@ -2,9 +2,29 @@ import { Command } from "commander";
 import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
+import { positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { rigIdForHandle } from "../rig-handle.js";
 import { snapshotRigIds } from "../snapshot-rig-handle.js";
+
+/** The daemon reads every snapshot it would delete before it answers; a rig can have thousands. */
+const PRUNE_TIMEOUT_MS = 120_000;
+/** How many of the snapshots to delete the text output names; --json has them all. */
+const PRUNE_ROWS_SHOWN = 20;
+
+const KEEP_REASONS: Record<string, string> = {
+  newest: "one of the newest",
+  restore_attempt: "an unfinished restore of this rig uses it",
+  newest_restore_usable: "the newest one that can be restored",
+  seat_comeback: "a seat needs it to come back",
+};
+
+interface PruneResult {
+  applied: boolean;
+  counts: { manual: number; delete: number; retain: number; deleted: number };
+  delete: Array<{ id: string; createdAt: string }>;
+  retain: Array<{ id: string; createdAt: string; reason: string }>;
+}
 
 export function snapshotCommand(depsOverride?: StatusDeps): Command {
   const cmd = new Command("snapshot").description("Manage rig snapshots");
@@ -108,6 +128,60 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
       const line = (cells: string[]) => cells.map((cell, i) => (i < cells.length - 1 ? cell.padEnd(widths[i]!) : cell)).join("  ");
       console.log(line(header));
       for (const row of rows) console.log(line(row));
+    });
+
+  // rig snapshot prune <rig> --keep <n>
+  cmd
+    .command("prune <rig>")
+    .description("Delete a rig's older manual snapshots, keeping the newest N; a preview unless --apply")
+    .requiredOption("--keep <n>", "How many of the newest manual snapshots to keep", positiveIntArg)
+    .option("--apply", "Delete. Without it the command shows what would be deleted and kept, and changes nothing")
+    .option("--json", "JSON output for agents, with every snapshot and the reason each kept one stays")
+    .addHelpText("after", [
+      "",
+      "Only snapshots of kind manual are deleted; without this command they are kept for good. More than N can stay:",
+      "also kept are the newest one that can be restored, those a seat needs to come back, and the one an unfinished",
+      "restore uses. --apply checks all of that again and doesn't rely on an earlier preview. If it can't be read,",
+      "nothing is deleted. The freed space is reused inside the database; the file doesn't shrink by itself.",
+      "For a rig that has been removed, give its id: its snapshots are still there.",
+    ].join("\n"))
+    .action(async (rig: string, opts: { keep: number; apply?: boolean; json?: boolean }) => {
+      const deps = getDeps();
+      const client = await getClient(deps);
+      if (!client) { process.exitCode = 1; return; }
+
+      const target = await rigIdForHandle(client, rig);
+      if (!target.ok) { console.error(target.message); process.exitCode = 1; return; }
+
+      const res = await client.post<PruneResult & { error?: string }>(
+        `/api/rigs/${encodeURIComponent(target.id)}/snapshots/prune`,
+        { keep: opts.keep, apply: opts.apply === true },
+        { timeoutMs: PRUNE_TIMEOUT_MS },
+      );
+      if (res.status >= 400) {
+        if (opts.json) console.log(JSON.stringify(res.data));
+        else console.error(`Snapshot prune failed: ${res.data?.error ?? `HTTP ${res.status}`}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (opts.json) { console.log(JSON.stringify(res.data, null, 2)); return; }
+
+      const { applied, counts, delete: gone, retain } = res.data;
+      console.log(applied
+        ? `Deleted ${counts.deleted} of ${counts.manual} manual snapshots of rig '${rig}'; kept ${counts.retain}.`
+        : `Preview for rig '${rig}': ${counts.delete} of ${counts.manual} manual snapshots would be deleted and ${counts.retain} kept.`);
+      const extra = retain.filter((row) => row.reason !== "newest");
+      console.log(`Kept as the newest: ${retain.length - extra.length} (--keep ${opts.keep})`);
+      if (extra.length > 0) {
+        console.log(`Kept although older: ${extra.length}`);
+        for (const row of extra) console.log(`  ${row.id}  ${row.createdAt}  ${KEEP_REASONS[row.reason] ?? row.reason}`);
+      }
+      if (gone.length > 0) {
+        console.log(applied ? "Deleted:" : "Would be deleted:");
+        for (const row of gone.slice(0, PRUNE_ROWS_SHOWN)) console.log(`  ${row.id}  ${row.createdAt}`);
+        if (gone.length > PRUNE_ROWS_SHOWN) console.log(`  ... and ${gone.length - PRUNE_ROWS_SHOWN} more (--json lists them all)`);
+      }
+      if (!applied && gone.length > 0) console.log("Nothing was deleted. Run it again with --apply to delete; it checks again first.");
     });
 
   return cmd;

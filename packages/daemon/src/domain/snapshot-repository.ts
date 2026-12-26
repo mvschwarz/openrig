@@ -24,6 +24,22 @@ export interface ComebackSnapshotSelection {
   failed: Array<{ snapshotId: string; condition: 1 | 2 | 3; unknown?: { candidateIds: string[]; detail: string } }>;
 }
 
+/** Why a manual snapshot prune keeps a snapshot, the first that applies: one of the newest N; named by the rig's unfinished
+ *  restore; the newest restore-usable one when none of the newest N is; or what a seat comes back from
+ *  (snapshotsStillNeeded). */
+export type ManualSnapshotKeepReason = "newest" | "restore_attempt" | "newest_restore_usable" | "seat_comeback";
+
+/** What a manual snapshot prune of one rig deletes and keeps, newest first. `deleted` is the number of rows this call
+ *  removed: 0 for a preview. */
+export interface ManualSnapshotPrune {
+  applied: boolean;
+  delete: Array<{ id: string; createdAt: string }>;
+  retain: Array<{ id: string; createdAt: string; reason: ManualSnapshotKeepReason }>;
+  deleted: number;
+}
+
+type RetentionSplit = Pick<ManualSnapshotPrune, "delete" | "retain">;
+
 interface ListOptions {
   kind?: string;
   limit?: number;
@@ -353,23 +369,75 @@ export class SnapshotRepository {
    *  (snapshotsStillNeeded): a pool comeback's source for each node, and any snapshot a live pool attempt names. When that
    *  can't be told, it deletes nothing. Other kinds and other rigs are never touched. Returns how many were deleted. */
   pruneSnapshotsByKindKeepingUsable(rigId: string, kind: string, keepCount: number): number {
+    const split = this.retentionSplit(rigId, kind, keepCount);
+    return split === null ? 0 : this.deleteByIds(split.delete.map((row) => row.id));
+  }
+
+  /** #5237: an explicit prune of one rig's manual snapshots, which no automatic retention touches. It keeps the newest
+   *  `keepCount`, and past them whatever the shared retention check still needs or the rig's unfinished restore names, so
+   *  `keepCount` is a target and not a cap. Without `apply` it only reports. With it, the check runs again and the delete
+   *  follows in one write transaction, so nothing recorded as in use is missed; no earlier preview is consulted. A restore
+   *  that has chosen its snapshot but not recorded `restore.started` yet can't be seen. Returns null, with nothing deleted,
+   *  when what is still in use can't be read. */
+  pruneManualSnapshots(rigId: string, keepCount: number, opts: { apply: boolean }): ManualSnapshotPrune | null {
+    const run = this.db.transaction((): ManualSnapshotPrune | null => {
+      const inRestore = this.unfinishedRestoreSnapshotId(rigId);
+      if (inRestore === undefined) return null;
+      const split = this.retentionSplit(rigId, "manual", keepCount, inRestore);
+      if (split === null) return null;
+      return { applied: opts.apply, ...split, deleted: opts.apply ? this.deleteByIds(split.delete.map((row) => row.id)) : 0 };
+    });
+    return opts.apply ? run.immediate() : run.deferred(); // a preview only reads, so it takes no write lock
+  }
+
+  /** The one keep/delete calculation behind both prunes above: which rows of the kind go and which stay, with the first
+   *  reason each one stays for, or null when what is still needed can't be told. `inRestore` is a snapshot to keep because
+   *  a restore is running from it. Read only. */
+  private retentionSplit(rigId: string, kind: string, keepCount: number, inRestore: string | null = null): RetentionSplit | null {
     const effectiveKeep = Math.max(1, keepCount);
-    const ids = (this.db.prepare("SELECT id FROM snapshots WHERE rig_id = ? AND kind = ? ORDER BY created_at DESC, rowid DESC")
-      .all(rigId, kind) as Array<{ id: string }>).map((row) => row.id);
-    if (ids.length <= effectiveKeep) return 0;
-    const keep = new Set(ids.slice(0, effectiveKeep));
-    const usable = (id: string) => { const row = this.rowById(id); return !!row && this.restoreUsableRow(row) !== null; };
-    if (!ids.slice(0, effectiveKeep).some(usable)) {
-      const older = ids.slice(effectiveKeep).find(usable);
-      if (older) keep.add(older);
+    const rows = this.db.prepare("SELECT id, created_at AS createdAt FROM snapshots WHERE rig_id = ? AND kind = ? ORDER BY created_at DESC, rowid DESC")
+      .all(rigId, kind) as Array<{ id: string; createdAt: string }>;
+    const ids = rows.map((row) => row.id);
+    const keep = new Map<string, ManualSnapshotKeepReason>(ids.slice(0, effectiveKeep).map((id) => [id, "newest"]));
+    if (ids.length > effectiveKeep) {
+      if (inRestore !== null && !keep.has(inRestore)) keep.set(inRestore, "restore_attempt");
+      const usable = (id: string) => { const row = this.rowById(id); return !!row && this.restoreUsableRow(row) !== null; };
+      if (!ids.slice(0, effectiveKeep).some(usable)) {
+        const older = ids.slice(effectiveKeep).find(usable);
+        if (older && !keep.has(older)) keep.set(older, "newest_restore_usable");
+      }
+      const doomed = ids.filter((id) => !keep.has(id));
+      if (doomed.length > 0) {
+        const needed = this.snapshotsStillNeeded(rigId, doomed);
+        if (needed === null) return null;
+        for (const id of needed) keep.set(id, "seat_comeback");
+      }
     }
-    const doomed = ids.filter((id) => !keep.has(id));
-    if (doomed.length === 0) return 0;
-    const needed = this.snapshotsStillNeeded(rigId, doomed);
-    if (needed === null) return 0;
-    const deletable = doomed.filter((id) => !needed.has(id));
-    return deletable.length === 0 ? 0
-      : this.db.prepare("DELETE FROM snapshots WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(deletable)).changes;
+    return {
+      delete: rows.filter((row) => !keep.has(row.id)),
+      retain: rows.flatMap((row) => { const reason = keep.get(row.id); return reason ? [{ ...row, reason }] : []; }),
+    };
+  }
+
+  private deleteByIds(ids: readonly string[]): number {
+    return ids.length === 0 ? 0
+      : this.db.prepare("DELETE FROM snapshots WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(ids)).changes;
+  }
+
+  /** The snapshot the rig's unfinished whole-rig restore runs from: the one its newest `restore.started` names while no
+   *  `restore.completed` follows it, whether that restore is still running or was cut off. null: none is unfinished.
+   *  undefined: it can't be told. */
+  private unfinishedRestoreSnapshotId(rigId: string): string | null | undefined {
+    try {
+      const started = this.db.prepare("SELECT seq, payload FROM events WHERE rig_id = ? AND type = 'restore.started' ORDER BY seq DESC LIMIT 1")
+        .get(rigId) as { seq: number; payload: string } | undefined;
+      if (!started) return null;
+      if (this.db.prepare("SELECT 1 FROM events WHERE rig_id = ? AND type = 'restore.completed' AND seq > ? LIMIT 1").get(rigId, started.seq)) return null;
+      const snapshotId = (JSON.parse(started.payload) as { snapshotId?: unknown } | null)?.snapshotId;
+      return typeof snapshotId === "string" && snapshotId ? snapshotId : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**

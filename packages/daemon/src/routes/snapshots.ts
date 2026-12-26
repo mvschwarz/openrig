@@ -91,6 +91,46 @@ restoreRoutes.get("/status/:attemptId", (c) => {
   return c.json(receipt);
 });
 
+// POST /api/rigs/:rigId/snapshots/prune { keep, apply? } — #5237: what pruning this rig's manual snapshots to the newest
+// `keep` would delete and retain; `apply: true` works that out again and deletes. It takes no snapshot ids, so an old
+// preview can't be replayed.
+snapshotsRoutes.post("/prune", async (c) => {
+  const rigId = c.req.param("rigId")!;
+  const parsed: unknown = await c.req.json().catch(() => null);
+  const body = (parsed !== null && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
+  const keep = body["keep"];
+  if (typeof keep !== "number" || !Number.isSafeInteger(keep) || keep < 1) {
+    return c.json({ error: "keep must be a positive integer: how many of the newest manual snapshots to keep", code: "invalid_keep" }, 400);
+  }
+  if (body["apply"] !== undefined && typeof body["apply"] !== "boolean") {
+    return c.json({ error: "apply must be true or false", code: "invalid_apply" }, 400);
+  }
+  const { snapshotRepo, rigRepo } = getDeps(c);
+  try {
+    const result = snapshotRepo.pruneManualSnapshots(rigId, keep, { apply: body["apply"] === true });
+    if (!result) {
+      return c.json({
+        error: "Can't read which snapshots a seat or a restore still needs, so nothing was deleted.",
+        code: "snapshot_dependencies_unreadable",
+      }, 409);
+    }
+    const manual = result.delete.length + result.retain.length;
+    // A removed rig's snapshots stay under its id, so only an id with neither a rig nor manual snapshots is unknown.
+    if (manual === 0 && !rigRepo.getRig(rigId)) return c.json({ error: `Rig ${rigId} not found`, code: "rig_not_found" }, 404);
+    return c.json({
+      rigId, keep, applied: result.applied,
+      counts: {
+        manual, delete: result.delete.length,
+        retain: result.retain.length, deleted: result.deleted,
+      },
+      delete: result.delete, retain: result.retain,
+    });
+  } catch (err) {
+    // The delete is one transaction: an error rolls it back.
+    return c.json({ error: `Snapshot prune failed, nothing was deleted: ${err instanceof Error ? err.message : String(err)}`, code: "snapshot_prune_failed" }, 500);
+  }
+});
+
 // GET /api/rigs/:rigId/snapshots
 snapshotsRoutes.get("/", (c) => {
   const rigId = c.req.param("rigId")!;

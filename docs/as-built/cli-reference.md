@@ -195,6 +195,7 @@ address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same pu
 |---|---|---|
 | `rig snapshot <rig>` | — | `--intended-seats <ids>` |
 | `rig snapshot list <rig>` | — | — |
+| `rig snapshot prune <rig>` | — | `--keep <n>` (required)<br>`--apply`<br>`--json` |
 
 ### restore
 

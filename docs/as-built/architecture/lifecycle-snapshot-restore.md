@@ -410,6 +410,28 @@ cited here by number with the code that carries them):
   `no_handover_to_recover`, 409 `handover_attempt_superseded` and
   `successor_identity_unproven`, 501 `recover_runtime_unsupported`.
 
+### Pruning manual snapshots
+
+Automatic retention never deletes a snapshot of kind `manual`. `rig snapshot prune <rig> --keep <n>`
+(`POST /api/rigs/:rigId/snapshots/prune`) deletes one rig's older ones on request; the rig can be
+active, or already removed (then by its id).
+
+- Without `--apply` it shows what it would delete and keep, and changes nothing. With `--apply` it works that out
+  again and deletes in the same write transaction. It takes no snapshot ids and doesn't use an earlier preview.
+- `--keep` is a target, not a cap. Besides the newest N it keeps, with the reason in the result:
+  `newest_restore_usable` (the newest that can be restored, when none of the newest N can), `seat_comeback` (a seat
+  would come back from it, or a running pool attempt names it) and `restore_attempt` (the rig's newest
+  `restore.started` names it and no `restore.completed` follows).
+- If any of that can't be read, it deletes nothing and answers 409 `snapshot_dependencies_unreadable`. Any other failure
+  answers 500 `snapshot_prune_failed`, also with nothing deleted.
+- A restore chooses its snapshot shortly before it records `restore.started`. An older snapshot chosen by id can be
+  pruned in that moment; the restore then runs from what it already read, or reports `snapshot_not_found`.
+- The daemon reads each snapshot it would delete, so a prune of thousands keeps it busy meanwhile. The space is
+  reused inside the database; the file doesn't shrink by itself.
+
+The calculation is `retentionSplit` in `packages/daemon/src/domain/snapshot-repository.ts`, which the retention of
+event snapshots uses too.
+
 ## 5. Daemon-side restore-check and CLI restore-packet
 
 ### 5.1 `rig restore-check` — readiness probe
