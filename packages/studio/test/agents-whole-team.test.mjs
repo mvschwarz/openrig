@@ -174,3 +174,69 @@ test("the name match counts every machine, read or not: a paired machine with th
   const named = buildModel({ hereName: "Maya's Mac", agents: HERE, net: addressed, others: [{ ...paired, machine: { ...paired.machine, name: "Lab box" } }, unrouted("box-b", "Twin")] });
   assert.equal(named.locations.find((l) => l.unrouted)?.rows.length, 0, "its address names the paired machine: never placed under another by name");
 });
+
+// The client keeps the directory's own id rule (up to 128 characters), as the server lists them.
+test("a network-only machine with a directory id up to 128 characters is shown", async () => {
+  forgetMachines();
+  const long = "a".repeat(128);
+  const out = await otherMachinesAgents({ api: async (/** @type {string} */ p) => (p === "/api/places/machines/" ? { machines: [], unrouted: [{ id: long, name: "Avery's box", kind: "own" }, { id: "b".repeat(129), name: "Too long" }] } : null) }, undefined);
+  assert.deepEqual(out.map((o) => o.machine.id), [`directory:${long}`]);
+  forgetMachines();
+});
+
+// A read Studio never answers ends on its own: the next refresh after it asks again, never the stalled read for good, and a late answer
+// from the stalled one doesn't replace the newer one.
+test("a shared machine read that never answers is given up and read again, and its late answer is not kept", async () => {
+  forgetMachines();
+  const realNow = Date.now; let clock = 0; Date.now = () => realNow() + clock;
+  try {
+    /** @type {any[]} */ const calls = [];
+    const api = (/** @type {string} */ p, /** @type {any} */ init) => {
+      if (p !== "/api/places/machines/") return Promise.resolve(null);
+      const n = calls.length;
+      return new Promise((res) => { calls.push({ init, res }); if (n > 0) res({ machines: [{ id: "box-2", name: "Rosa's box" }] }); });
+    };
+    const bound = new AbortController();
+    const first = otherMachinesAgents({ api }, bound.signal);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.ok(calls[0].init?.signal instanceof AbortSignal, "the shared read has its own end");
+    bound.abort(); await first;
+    clock += 60_000;
+    const second = await otherMachinesAgents({ api }, undefined);
+    assert.equal(calls.length, 2, "asked again");
+    assert.deepEqual(second.map((o) => o.machine.id), ["box-2"]);
+    calls[0].res({ machines: [{ id: "old", name: "Old" }] }); await new Promise((r) => setTimeout(r, 5));
+    const third = await otherMachinesAgents({ api }, undefined);
+    assert.equal(calls.length, 2, "the newer read is kept, not the stalled one's late answer");
+    assert.deepEqual(third.map((o) => o.machine.id), ["box-2"]);
+  } finally { Date.now = realNow; forgetMachines(); }
+});
+
+// A good read carries when the server read it (readTime), under READ_TIME so redraw comparisons never see it, and "Showing what it had
+// at" uses it.
+test("a machine's good read carries its read time, and the kept agents are said as of it", async () => {
+  forgetMachines();
+  const { READ_TIME } = await import("../web/places/agents/machines.mjs");
+  const { goodTimeOf } = await import("../web/places/agents/views.mjs");
+  const readTime = ago(1);
+  const out = await otherMachinesAgents({ api: async (/** @type {string} */ p) => (p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }] }
+    : p === "/api/places/machines/box-1/agents" ? { agents: [seat("box-lead", "box")], readTime } : null) }, undefined);
+  assert.equal(out[0][READ_TIME], readTime);
+  assert.equal(JSON.stringify(out[0]).includes(readTime), false, "never part of what's compared");
+  assert.equal(goodTimeOf(out[0]), readTime);
+  assert.ok(Math.abs(Date.parse(goodTimeOf({ machine: { id: "x" } })) - Date.now()) < 5_000, "without one: now");
+  forgetMachines();
+});
+
+// The machine list failing keeps the machines shown from before, so their rows are from before too: none of them hides the network's
+// live entry for the same seat, which may be the one way to talk to it now.
+test("after the machine list fails, a paired machine's kept rows hide no network entry", () => {
+  const comp = { machine: { id: "lane-comp", name: "lane-comp", machineId: "host-8f6866f4", link: "connected" },
+    agents: [{ ...seat("dev-late", "late"), id: "m:lane-comp:dev-late@late", seat: "dev-late@late" }] };
+  const net = { network: { id: "net1", name: "Maya's network" }, agents: [{ id: "n2", name: "dev-late", app: "openrig", place: "lane-comp", address: "dev-late@late@host-8f6866f4", lastCallAt: ago(1) }] };
+  const failedList = Object.assign([comp], { listWhy: MWORDS.listFailed });
+  const m = buildModel({ hereName: "lane-home", agents: HERE, net, others: failedList });
+  assert.ok(m.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.address === "dev-late@late@host-8f6866f4"));
+  const ok = buildModel({ hereName: "lane-home", agents: HERE, net, others: [comp] });
+  assert.equal(ok.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.address === "dev-late@late@host-8f6866f4") ?? false, false, "a current list: listed once");
+});

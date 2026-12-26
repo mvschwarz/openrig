@@ -487,9 +487,48 @@ test("unrouted: only the shown network's machines when Core holds directories fo
   const ids = (/** @type {any} */ v) => (v.unrouted ?? []).map((/** @type {any} */ m) => m.id);
   assert.deepEqual(ids(await call(async () => "neta")), ["h1", "both"], "network A's machines only: never B's, nor one no network claims");
   assert.deepEqual(ids(await call(async () => "netb")), ["m2", "both"]);
-  assert.deepEqual(ids(await call(async () => null)), ["h1", "m2", "both", "loose"], "unknown: as before");
-  assert.deepEqual(ids(await call(async () => "other")), ["h1", "m2", "both", "loose"], "an id not among them: all");
-  assert.deepEqual(ids(await call(undefined)), ["h1", "m2", "both", "loose"]);
+  // The shown network not established (its lookup failed, timed out or isn't offered) or not among Core's: none, never every network's.
+  assert.deepEqual(ids(await call(async () => null)), [], "unknown: withheld");
+  assert.deepEqual(ids(await call(async () => { throw new Error("hub down"); })), [], "a failed lookup: withheld");
+  assert.deepEqual(ids(await call(async () => "other")), [], "an id not among them: withheld");
+  assert.deepEqual(ids(await call(undefined)), []);
+  // The Hosted names keep their fallback (names only, as before).
+  assert.deepEqual((await call(async () => null)).hostedInNetwork, ["Hosted machine 1"]);
+});
+
+// A network that holds only this machine is one of Core's networks too: its records are Core's self, and every network is in its
+// top-level networks. Showing that network lists none of another network's machines.
+test("unrouted: a network that holds only this machine counts, so its Studio lists no other network's machines", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const hosts = [{ id: "directory:m2", machineId: "m2", name: "June's mac", transport: null, status: "unrouted", directory: [{ networkId: "netb", kind: "own" }] }];
+  for (const body of [{ hosts, networks: [{ id: "neta" }, { id: "netb" }] }, { hosts, self: { id: "me", machineId: "me", directory: [{ networkId: "neta", kind: "own", self: true }] } }]) {
+    const handle = make({ now: () => 1 });
+    const call = async (desk) => { let out; await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body } : { status: 404, body: null }), deskNetwork: async () => desk, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } }); return out; };
+    assert.equal("unrouted" in (await call("neta")), false, "network A shows none of B's machines");
+    assert.deepEqual((await call("netb")).unrouted.map((/** @type {any} */ m) => m.id), ["m2"]);
+  }
+});
+
+// The network directory's machine ids run to 128 characters (Core's directory contract); the listed id is the directory's, not a route alias.
+test("unrouted: a directory id up to 128 characters is listed; longer, or not an id, is not", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const long = "a".repeat(128), over = "b".repeat(129);
+  const hosts = [long, over].map((id) => ({ id: `directory:${id}`, machineId: id, name: "Avery's box", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "own" }] }));
+  let out; await make({ now: () => 1 })({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+  assert.deepEqual(out.unrouted.map((/** @type {any} */ m) => m.id), [long]);
+});
+
+// A good read served again from the server's short cache says when it was read (readTime), so a later failure's "Showing what it had at"
+// names that read, not the moment it was served.
+test("a machine's agents say when they were read, also when served again from the cache", async (t) => {
+  const s = state();
+  const { get } = await serve(t, s);
+  const first = await get("/api/places/machines/laptop/agents");
+  assert.equal(first.body.readTime, new Date(s.t).toISOString());
+  const at = s.t; s.t += 5_000;
+  const again = await get("/api/places/machines/laptop/agents");
+  assert.equal(again.body.readTime, new Date(at).toISOString(), "the first read's time");
+  assert.equal("readAt" in again.body, false, "a good read is no kept one");
 });
 
 // Past the list's 20 machines, a listed machine's later directory entries still count: one listed first for network B, whose entry for
