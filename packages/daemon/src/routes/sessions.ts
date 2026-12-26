@@ -933,8 +933,8 @@ function recordByteWindow(c: Context): { since: number; sinceRaw: string | undef
     omit = [...new Set(types)];
   }
   const find = c.req.query("find");
-  if (find !== undefined && (sinceRaw === undefined || !find || find.length > FIND_MAX || omit)) {
-    return c.json({ error: "invalid_find", message: `find must be 1-${FIND_MAX} characters, needs sinceBytes, and can't be combined with omit.` }, 400);
+  if (find !== undefined && (sinceRaw === undefined || !find || find.length > FIND_MAX || /[\r\n]/.test(find) || omit)) {
+    return c.json({ error: "invalid_find", message: `find must be 1-${FIND_MAX} characters with no line break (a record's lines hold none), needs sinceBytes, and can't be combined with omit.` }, 400);
   }
   const untilRaw = c.req.query("untilBytes");
   if (untilRaw === undefined) return { since, sinceRaw, until: undefined, omit, ...(find !== undefined ? { find } : {}) };
@@ -975,6 +975,9 @@ function omitLines(buf: Buffer, fromRecordStart: boolean, omit: Set<string>): Bu
 /** At most two record scans at once on this daemon; a third waits up to 10 s for a slot, then is told the daemon is busy. */
 const findSlots = createScanSlots(2, 10_000);
 const FIND_MAX = 256, FIND_CHUNK = 4 * 1024 * 1024, FIND_HITS = 60, FIND_MS = 2000, FIND_LINE = 256 * 1024, FIND_HEAD = 4096;
+/** At most this many bytes of lines in one find answer (like MAX_SUFFIX_BYTES for reads): a paired machine's slow link carries a step
+ *  in seconds, and the scan goes on from where the budget stopped it. */
+const FIND_BYTES = 4 * 1024 * 1024;
 /** A pattern over a latin1 decoding of the bytes (one char per byte): each byte of the literal as itself, ASCII letters as [xX]. */
 function findPattern(literal: string): RegExp {
   let src = "";
@@ -990,9 +993,12 @@ type FindHit = { offset: number; bytes: number; line?: string; head?: string; lo
  *  a longer one by its offset, size and first FIND_HEAD bytes (long). -> hits, scannedFrom (the line start down to which every
  *  line was examined: the next scan ends there), done (since reached). `end` must be a line start or the record's end. */
 async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { since: number; end: number; literal: string;
-  maxHits?: number; maxMs?: number; now?: () => number }): Promise<{ hits: FindHit[]; scannedFrom: number; done: boolean; scannedAt?: string }> {
+  maxHits?: number; maxMs?: number; maxBytes?: number; now?: () => number }): Promise<{ hits: FindHit[]; scannedFrom: number; done: boolean; scannedAt?: string }> {
   const pattern = findPattern(o.literal), width = Buffer.byteLength(o.literal), now = o.now ?? Date.now, t0 = now();
-  const maxHits = o.maxHits ?? FIND_HITS, maxMs = o.maxMs ?? FIND_MS, hits: FindHit[] = [];
+  const maxHits = o.maxHits ?? FIND_HITS, maxMs = o.maxMs ?? FIND_MS, maxBytes = o.maxBytes ?? FIND_BYTES, hits: FindHit[] = [];
+  let sent = 0;
+  const full = () => hits.length >= maxHits || sent >= maxBytes;
+  const keep = (h: FindHit) => { hits.push(h); sent += h.line !== undefined ? h.bytes : FIND_HEAD; };
   const read = async (from: number, to: number) => { const b = Buffer.alloc(to - from); const { bytesRead } = await handle.read(b, 0, b.length, from); return b.subarray(0, bytesRead); };
   const hit = async (start: number, stop: number, buf?: Buffer): Promise<FindHit> => {
     const bytes = stop - start;
@@ -1000,7 +1006,7 @@ async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { 
     return { offset: start, bytes, head: (await read(start, start + FIND_HEAD)).toString("utf8"), long: true };
   };
   let e = o.end, chunks = 0;
-  while (e > o.since && hits.length < maxHits) {
+  while (e > o.since && !full()) {
     if (chunks++ && now() - t0 >= maxMs) break;
     const s = Math.max(o.since, e - FIND_CHUNK), buf = await read(s, e);
     // The first line start inside the chunk; its last byte is the newline that ends the line before e, which starts no line in it.
@@ -1018,25 +1024,31 @@ async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { 
         from = a;
         await new Promise((r) => setImmediate(r));
       }
-      if (found) hits.push(await hit(start, e));
+      if (found) keep(await hit(start, e));
       e = start;
       continue;
     }
     // Whole lines from the chunk's first line start (or since) to e; the cut line before it is read again with the next chunk.
-    const first = nl < 0 ? 0 : nl + 1, text = buf.toString("latin1", first), found: FindHit[] = [];
+    // Where each matching line starts and ends (numbers only: a chunk dense with matches costs no strings), then the newest ones taken.
+    const first = nl < 0 ? 0 : nl + 1, text = buf.toString("latin1", first), found: number[] = [];
     let lastLine = -1;
     for (let m = pattern.exec(text); m; m = pattern.exec(text)) {
       const a = text.lastIndexOf("\n", m.index) + 1;
       if (a === lastLine) continue;
       lastLine = a;
       const z = text.indexOf("\n", m.index), b = z < 0 ? text.length : z;
-      found.push(await hit(s + first + a, s + first + b, buf.subarray(first + a, first + b)));
+      found.push(a, b);
       pattern.lastIndex = b + 1;
     }
     pattern.lastIndex = 0;
-    // Every line in [s + first, e) is examined. At the hit cap, the next scan ends at the line after the newest hit not taken.
+    // Every line in [s + first, e) is examined. At the hit cap or the byte budget, the next scan ends at the line after the newest one
+    // not taken.
     let next = s === o.since ? o.since : s + first;
-    for (const h of found.reverse()) { if (hits.length >= maxHits) { next = h.offset + h.bytes + 1; break; } hits.push(h); }
+    for (let k = found.length - 2; k >= 0; k -= 2) {
+      const a = found[k]!, b = found[k + 1]!;
+      if (full()) { next = s + first + b + 1; break; }
+      keep(await hit(s + first + a, s + first + b, buf.subarray(first + a, first + b)));
+    }
     e = next;
     await new Promise((r) => setImmediate(r));
   }
@@ -1126,8 +1138,7 @@ async function findAnswer(c: Context, o: { fs: typeof import("node:fs"); path: s
     return c.json({ generationId: o.generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes: o.totalBytes, ...o.receipt,
       find: o.find, hits: found.hits, scannedFrom: found.scannedFrom, done: found.done, ...(found.scannedAt ? { scannedAt: found.scannedAt } : {}) });
   } finally {
-    await handle.close();
-    release();
+    try { await handle.close(); } finally { release(); }
   }
 }
 

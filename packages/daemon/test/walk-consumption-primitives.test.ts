@@ -850,6 +850,25 @@ describe("GET /api/sessions/:sessionName/generation-record — the consumption-b
       expect(body.scannedAt).toBe("2026-12-16T08:00:00.000Z");   // line 5 has none; line 6's
     });
 
+    it("keeps one answer within 4 MiB of lines (a slow link carries it in seconds) and goes on from there; nothing lost or twice", async () => {
+      const big = (n: number) => JSON.stringify({ type: "user", sessionId: "gen-find", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: `deploy ${n} ` + "x".repeat(250 * 1024) }] } }) + "\n";
+      const lines = Array.from({ length: 40 }, (_, i) => big(i));
+      const at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const seen: number[] = [];
+      let until: number | undefined, answers = 0;
+      for (;;) {
+        const body = await (await app.request(url(`?sinceBytes=0${until !== undefined ? `&untilBytes=${until}` : ""}&find=deploy`))).json() as Found;
+        answers++;
+        expect(body.hits.reduce((n, h) => n + (h.line !== undefined ? h.bytes : 4096), 0)).toBeLessThanOrEqual(4 * 1024 * 1024 + 256 * 1024);
+        seen.push(...body.hits.map((h) => h.offset));
+        if (body.done) break;
+        until = body.scannedFrom;
+      }
+      expect(seen).toEqual(Array.from({ length: 40 }, (_, k) => at(39 - k)));
+      expect(answers).toBeGreaterThan(1);
+    });
+
     it("answers a line too long to send by its offset, size and head, never skipping it", async () => {
       const long = JSON.stringify({ type: "assistant", sessionId: "gen-find", message: { role: "assistant", content: [{ type: "text", text: "x".repeat(300 * 1024) + " zebra" }] } }) + "\n";
       const lines = [say(0, "zebra"), long, say(2, "horse")];
@@ -875,6 +894,8 @@ describe("GET /api/sessions/:sessionName/generation-record — the consumption-b
       ["empty", "?sinceBytes=0&find="],
       ["too long", `?sinceBytes=0&find=${"z".repeat(257)}`],
       ["with omit", "?sinceBytes=0&omit=attachment&find=zebra"],
+      ["with a line break", `?sinceBytes=0&find=${encodeURIComponent("zeb\nra")}`],
+      ["with a carriage return", `?sinceBytes=0&find=${encodeURIComponent("zeb\rra")}`],
     ])("refuses a find %s with 400 invalid_find", async (_label, query) => {
       seedSidecar(seat, "gen-find", say(0, "zebra"));
       const res = await app.request(url(query));

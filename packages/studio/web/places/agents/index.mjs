@@ -31,7 +31,7 @@ import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 export { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead, forwardPage, jumpHistory } from "./history-pages.mjs";
-import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
+import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory, trimToWindow } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
 /** @typedef {import("./history-pages.mjs").Page} HistoryPage @typedef {import("./history-pages.mjs").Window} HistoryWindow */
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
@@ -611,6 +611,8 @@ export const SEARCH_WORDS = Object.freeze({
   show: "Show results",
   // A hit clicked before the thread's first read has come back: it opens as soon as it does.
   waiting: "Opening it once the conversation has loaded…",
+  // The agent started a new conversation: hits found in the old one no longer lead anywhere.
+  ended: "This conversation started again since that search. Search again to look through it.",
 });
 /** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
 export const SEARCH_ON_MS = 30_000;
@@ -1053,6 +1055,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   const olderReset = (/** @type {number | undefined} */ from, /** @type {string} */ gen, /** @type {any[]} */ newest = shown) => {
     const gone = older.pages;
+    // A new record (the agent started a new conversation): a search made in the old one, its hits and the place Back returns to, end here.
+    if (gen !== older.gen && older.gen) searchEnded();
     Object.assign(older, { pages: [], above: [], below: [], from, frontier: from, gen, err: "", retry: false, laterErr: "", reading: null, next: null, epoch: older.epoch + 1, v: older.v + 1 });
     forget(gone, newest);
   };
@@ -1145,6 +1149,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Going on by itself while nothing has matched (until SEARCH_ON_MS from the first scan); where it has got to, and the record's size.
     on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined), folded: false };
   const searchEl = /** @type {HTMLElement | null} */ (root.querySelector("#csearch"));
+  function searchEnded() {
+    if (!search.asked && !search.saved) return;
+    Object.assign(search, { hits: [], gen: "", until: undefined, done: true, on: false, saved: null, hitId: "", folded: false, err: search.asked ? SEARCH_WORDS.ended : "" });
+    waitingHit = null; marked = null;
+    renderSearch();
+  }
   const searchRun = async (/** @type {boolean} */ more, /** @type {boolean} */ itself = false) => {
     if (!searching || search.busy) return;
     if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false, on: true, onUntil: Date.now() + SEARCH_ON_MS, at: "", total: undefined, folded: false }); }
@@ -1200,6 +1210,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!searching) return;
     if (!older.loaded) { waitingHit = hit; search.err = ""; renderSearch(); return; }
     if (older.busy) return;
+    if (search.gen && older.gen && search.gen !== older.gen) { searchEnded(); return; }   // found in a record that's since been replaced
     waitingHit = null;
     // Loaded with no place further back: the whole conversation is on the page, so the hit is already there.
     if (older.frontier === undefined) { search.err = ""; search.hitId = hit.id ?? ""; search.folded = true; renderSearch(); markHit(hit); return; }
@@ -1208,7 +1219,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { search.folded = true; renderSearch(); markHit(hit); return; }
     const epoch = older.epoch, frontier = older.frontier;
     older.busy = "later"; older.v++; renderSearch(); draw({ local: true });
-    const p = await Promise.resolve(api.later?.({ forward: hit.offset, forwardUntil: frontier, ...(older.gen ? { generation: older.gen } : {}) }, { signal })).catch(() => null);
+    const gen = search.gen || older.gen;   // the record the hit was found in; a replaced one is refused (record_changed)
+    const p = await Promise.resolve(api.later?.({ forward: hit.offset, forwardUntil: frontier, ...(gen ? { generation: gen } : {}) }, { signal })).catch(() => null);
     if (signal.aborted) return;
     older.busy = ""; older.v++;
     if (epoch !== older.epoch || frontier !== older.frontier || !p?.ok) { if (!p?.ok) search.err = SEARCH_WORDS.openCant; renderSearch(); draw({ local: true }); return; }
@@ -1228,9 +1240,17 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     search.saved = null; search.hitId = ""; marked = null; search.folded = false;
     const gone = older.pages;
     // What the newest window moved on over while the person was away stays to be read (Show later messages), never a silent hole.
-    const below = older.frontier !== undefined && was.frontier < older.frontier ? joinWindows(was.below, [{ from: was.frontier, to: older.frontier, n: 0, open: true }]) : was.below;
-    Object.assign(older, { pages: was.pages, above: was.above, below, from: was.from, err: "", laterErr: "", epoch: older.epoch + 1, v: older.v + 1 });
-    forget(gone.filter((x) => !was.pages.includes(x)));
+    let pages = was.pages, below = was.below;
+    if (older.frontier !== undefined && was.frontier < older.frontier) below = joinWindows(was.below, [{ from: was.frontier, to: older.frontier, n: 0, open: true }]);
+    else if (older.frontier !== undefined && older.frontier < was.frontier) {
+      // The newest window widened back over what the person had (a burst of new messages): trim the kept history to where it now starts,
+      // or, where that can't be placed, start again from the newest window. Never the same messages twice.
+      const t = trimToWindow({ pages: was.pages, below: was.below }, older.frontier, shown[0]?.id);
+      if (!t) { olderReset(older.frontier, older.gen); forget(gone); renderSearch(); await draw({ local: true }); return; }
+      ({ pages, below } = t);
+    }
+    Object.assign(older, { pages, above: was.above, below, from: was.from, err: "", laterErr: "", epoch: older.epoch + 1, v: older.v + 1 });
+    forget(gone.filter((x) => !pages.includes(x)));
     renderSearch();
     await draw({ local: true });
     scrollViewport().scrollTop = was.top;
@@ -1256,7 +1276,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       ${search.asked && !search.err && !search.on && !(search.busy && !search.hits.length) ? html`<p class="sub" role="status" data-search-count>${search.hits.length ? SEARCH_WORDS.count(search.hits.length, search.done) : search.done ? SEARCH_WORDS.none : search.busy ? SEARCH_WORDS.searching : SEARCH_WORDS.noneSoFar}</p>` : nothing}
       ${search.hits.length ? html`<ul class="v2a-search-hits" data-search-hits>${list}</ul>` : nothing}
       ${search.on && !search.err ? html`<p class="sub" role="status" data-search-further>${SEARCH_WORDS.further(search.at ? when(search.at) : "", search.total !== undefined && search.until !== undefined ? sizeWords(search.total - search.until) : "", search.total !== undefined ? sizeWords(search.total) : "")} <button class="or-link" type="button" data-search-stop @click=${() => { search.on = false; renderSearch(); }}>${SEARCH_WORDS.stop}</button></p>`
-        : search.asked && !search.done && !search.err ? html`<p class="sub"><button class="or-link" type="button" data-search-more ?disabled=${search.busy} @click=${() => searchRun(true)}>${search.busy ? SEARCH_WORDS.moreBusy : SEARCH_WORDS.more}</button></p>` : nothing}`, searchEl);
+        : search.asked && !search.done && search.gen ? html`<p class="sub"><button class="or-link" type="button" data-search-more ?disabled=${search.busy} @click=${() => searchRun(true)}>${search.busy ? SEARCH_WORDS.moreBusy : SEARCH_WORDS.more}</button></p>` : nothing}`, searchEl);
   }
   renderSearch();
   const olderBar = () => (!paging ? nothing : older.err

@@ -8,6 +8,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (f) => { for (let n = 0; n < 300; n++) { if (f()) return; await wait(20); } throw Error("browser condition timed out"); };
 const m = (i) => ({ id: "qa-" + i, from: i % 2 ? "agent" : "me", text: `History message ${i}: — 🐢 ${"words ".repeat(30)}`, at: "2026-12-19T10:00:00.000Z" });
 const GEN = "0123456789abcdef";
+let readGen = GEN;   // the record's generation the newest read says (a new conversation: another one)
 let start = 100, end = 120, fail = false, single = false, reads = 0, olderCalls = 0, mode = "paging", ctrl;
 const ctx = { workspace: "qa-history", lead: null, href: () => "#", store: { get: (_k, d) => d, set: () => {} }, api: async () => ({ ok: false }) };
 /** The window ending at before (stopped at after): ten messages, or one with `single`. */
@@ -17,7 +18,7 @@ const window_ = (p, per) => {
 };
 const api = {
   latest: null, plainMs: 100,
-  read: async () => { reads++; return { ok: true, canSend: true, messages: Array.from({ length: end - start }, (_, i) => m(start + i)), ...(mode === "old" ? {} : { olderFrom: start * 100, generation: GEN }) }; },
+  read: async () => { reads++; return { ok: true, canSend: true, messages: Array.from({ length: end - start }, (_, i) => m(start + i)), ...(mode === "old" ? {} : { olderFrom: start * 100, generation: readGen }) }; },
   sessions: async () => (mode === "refusal" || mode === "earlier" ? { ok: true, supported: true, current: { continuity: "resumed" }, earlier: [{ id: "01OLD" }] } : { ok: true, supported: false }),
   // An earlier session of 30 messages: its newest window holds 20-29, and it pages back ten at a time.
   earlier: async (_id, _o, page) => (mode === "refusal" ? { ok: false, error: "unsupported_runtime" } : page ? window_(page, 10)
@@ -144,6 +145,31 @@ window.harness = { run: async () => {
   await until(() => slowRead); slowRead(); await until(() => numbers().includes(37));
   check("and opens once the thread has loaded", numbers()[0] === 37 && !document.querySelector("[data-search-waiting]"), numbers().slice(0, 3).join());
   api.read = read0;
+  // Back after the newest window widened back over what the person had: never the same messages twice.
+  mode = "paging"; start = 100; end = 120; single = false; fail = false;
+  api.search = async (ask) => { const k = Number(/message (\d+)/.exec(ask.find)?.[1]); return { ok: true, generation: GEN, hits: [{ offset: k * 100, id: "qa-" + k, from: "agent", snippet: `History message ${k}: …` }], done: true }; };
+  api.later = async (p) => { const lo = p.forward / 100, until = (p.forwardUntil ?? end * 100) / 100, hi = Math.min(until, lo + 10);
+    return { ok: true, messages: Array.from({ length: hi - lo }, (_, i) => m(lo + i)), ...(hi < until ? { laterFrom: hi * 100 } : {}) }; };
+  await open(); await until(() => numbers().length === 20);
+  document.querySelector("[data-older-show]").click(); await until(() => numbers()[0] === 90);
+  document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q5 = document.querySelector("[data-search-q]"); q5.value = "message 37"; q5.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  document.querySelector("[data-search-hit]").click(); await until(() => numbers()[0] === 37);
+  start = 95; const r5 = reads; await until(() => reads > r5 + 1); await wait(150);   // the newest window now starts at 95
+  document.querySelector("[data-search-back]").click(); await until(() => numbers()[0] === 90);
+  const ns5 = numbers();
+  check("Back after the newest window widened back: no message twice, nothing missing", new Set(ns5).size === ns5.length && ns5.join() === Array.from({ length: 30 }, (_, i) => 90 + i).join(), ns5.join());
+  // A new conversation while on a hit: the search ends, its hits and Back go, and only the new record shows.
+  start = 100; end = 120; await open(); await until(() => numbers().length === 20);
+  document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q6 = document.querySelector("[data-search-q]"); q6.value = "message 37"; q6.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  document.querySelector("[data-search-hit]").click(); await until(() => numbers()[0] === 37);
+  const r6 = reads; readGen = "fedcba9876543210"; start = 1002; end = 1004;
+  await until(() => reads > r6 + 1); await wait(150);
+  check("a new conversation ends the search: no hits, no Back, its words say so, only the new record shows", !document.querySelector("[data-search-hit]") && !document.querySelector("[data-search-back]") && /started again/.test(document.querySelector("#csearch")?.textContent ?? "") && numbers().join() === "1002,1003", `${numbers().join()} | ${document.querySelector("#csearch")?.textContent}`);
+  readGen = GEN; start = 100; end = 120;
   // A short conversation (its newest window is all of it: no olderFrom): a hit is marked in place, a message shown in parts by its first part.
   const read2 = api.read;
   api.read = async () => ({ ok: true, canSend: true, generation: "0123456789abcdef", messages: [m(1), m(2), { ...m(3), id: "qa-3:0" }, { ...m(3), id: "qa-3:1", text: "the second part" }, m(4)] });
