@@ -296,6 +296,81 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
     expect(fs._store["/home/test/.openrig/plugins/nonexistent-plugin/anything"]).toBeUndefined();
   });
 
+  describe("skills.core_leave_out", () => {
+  const TARGET = "/home/test/.openrig/plugins/openrig-core";
+  const withMove = (fs: ReturnType<typeof mockFs>) => ({
+    ...fs,
+    rename: (from: string, to: string) => {
+      for (const k of Object.keys(fs._store)) {
+        if (k === from || k.startsWith(from + "/")) { fs._store[to + k.slice(from.length)] = fs._store[k]!; delete fs._store[k]; }
+      }
+    },
+  });
+  const service = (fs: ReturnType<typeof mockFs>, logger = vi.fn()) =>
+    new PluginVendorService({ vendoredAssetsDir: "/asset-root", userPluginsDir: "/home/test/.openrig/plugins", fs, logger });
+  const kept = (fs: ReturnType<typeof mockFs>) =>
+    Object.keys(fs._store).filter((k) => /^\/home\/test\/\.openrig\/backups\/managed-refresh\/[^/]+\/skills\//.test(k));
+
+  it("a fresh copy never writes a listed skill and copies everything else", async () => {
+    const fs = withMove(mockFs(VENDORED_OPENRIG_CORE));
+    await service(fs).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(Object.keys(fs._store).filter((k) => k.startsWith(`${TARGET}/skills/openrig-user`))).toEqual([]);
+    expect(fs._store[`${TARGET}/skills/openrig-skills/SKILL.md`]).toBe("# openrig-skills index");
+    expect(fs._store[`${TARGET}/hooks/claude.json`]).toBe('{"hooks":{}}');
+    expect(kept(fs)).toEqual([]);
+  });
+
+  it("a copy made before the list was set loses the skill at the next start, kept in backups; a later start changes nothing", async () => {
+    const fs = withMove(mockFs(VENDORED_OPENRIG_CORE));
+    await service(fs).ensureVendored("openrig-core");
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBe("# openrig-user vendored");
+    const logger = vi.fn();
+    await service(fs, logger).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBeUndefined();
+    expect(kept(fs).map((k) => fs._store[k])).toEqual(["# openrig-user vendored"]);
+    expect(logger.mock.calls.flat().join("\n")).toMatch(/left out skill 'openrig-user' \(skills\.core_leave_out\)/);
+    const again = vi.fn();
+    await service(fs, again).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(kept(fs)).toHaveLength(1);
+    expect(again.mock.calls.flat().join("\n")).not.toMatch(/left out/);
+  });
+
+  it("an upgrade to a newer bundled version still leaves the listed skill out", async () => {
+    const fs = withMove(mockFs({
+      ...VENDORED_OPENRIG_CORE,
+      "/asset-root/openrig-core/.claude-plugin/plugin.json": '{"name":"openrig-core","version":"0.2.0"}',
+      "/asset-root/openrig-core/.codex-plugin/plugin.json": '{"name":"openrig-core","version":"0.2.0","description":"v"}',
+      [`${TARGET}/.claude-plugin/plugin.json`]: '{"name":"openrig-core","version":"0.1.0"}',
+      [`${TARGET}/skills/openrig-user/SKILL.md`]: "# openrig-user 0.1.0",
+    }));
+    await service(fs).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(JSON.parse(fs._store[`${TARGET}/.claude-plugin/plugin.json`]!).version).toBe("0.2.0");
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBeUndefined();
+    expect(kept(fs).map((k) => fs._store[k])).toEqual(["# openrig-user 0.1.0"]);
+  });
+
+  it("only plain skill names act: anything else never moves a folder; spaces around a name are fine", async () => {
+    const fs = withMove(mockFs(VENDORED_OPENRIG_CORE));
+    await service(fs).ensureVendored("openrig-core");
+    await service(fs).ensureVendored("openrig-core", ["../hooks", "", "skills/openrig-skills", " openrig-user "]);
+    expect(fs._store[`${TARGET}/hooks/claude.json`]).toBe('{"hooks":{}}');
+    expect(fs._store[`${TARGET}/skills/openrig-skills/SKILL.md`]).toBe("# openrig-skills index");
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBeUndefined();
+  });
+
+  it("a folder with no version authority is not Core's to change, and without a move the skill stays and the log says so", async () => {
+    const foreign = withMove(mockFs({ [`${TARGET}/skills/openrig-user/SKILL.md`]: "# someone else's" }));
+    await service(foreign).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(foreign._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBe("# someone else's");
+    const fs = mockFs(VENDORED_OPENRIG_CORE);
+    await service(fs).ensureVendored("openrig-core");
+    const logger = vi.fn();
+    await service(fs, logger).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBe("# openrig-user vendored");
+    expect(logger.mock.calls.flat().join("\n")).toMatch(/can't leave out openrig-user here/);
+  });
+  });
+
   it("projects a plugin seed skill into both harness-global skill roots", async () => {
     const fs = mockFs(VENDORED_OPENRIG_CORE);
     const svc = new PluginVendorService({

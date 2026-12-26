@@ -57,8 +57,7 @@ machine and have things happen.
   via the agent-driven workflow.
 - **Honest auth-block, not silent fallback.** If neither Claude Code
   nor Codex is authenticated, the daemon refuses to boot the kernel
-  and surfaces a 3-part error (fact / reason / fix) per the
-  building-agent-software skill discipline. No best-effort
+  and surfaces a 3-part error (fact / reason / fix). No best-effort
   half-booted state.
 - **Use the current upgrade path.** The operator loads `openrig-upgrade`,
   follows the supported migration guidance for the installed version,
@@ -75,12 +74,31 @@ machine and have things happen.
 Under the team's default permissions, `rig` commands and simple read-only commands such as `ls`, `cat` and `grep`
 usually run without asking. Other commands, and anything that looks like hidden shell code, can stop for the person's
 approval. So keep commands plain:
+- Run one command per tool call. In a chain (`&&`, `;` or `|`) every part must already be allowed, or the whole command
+  asks, and Claude Code can't check a subshell (`( … )` or `$( … )`) before it runs, so that asks too. To look around
+  before you start, use separate read-only commands (`pwd`, `ls`, `git status`) and your file-reading tool, not one
+  combined survey.
 - Run `rig` commands as they are: don't pipe their output into `python3` or another program, and don't put
   `$VARIABLES` in them.
 - Run one `rig queue` command per tool call. Put long or multi-line text in a file with your file-writing tool and pass
   it with `--body-file`, rather than quoting it on the command line.
 - Write files with your file-writing tool, not a shell heredoc. A file outside the project folder may still ask: tell
   the person first.
+
+## A person's goal becomes a mission
+
+When a person's goal is real continuing work, it is recorded in their project as a mission and slice with `rig scope`,
+following the packaged `mission-slice-sop` skill: `## Intent`, `## Mini-requirements` and `## Proof contract` in plain
+words. Look for an existing mission first (`rig scope mission ls`), so new work joins its history. Queue rows for the
+work carry `project:`, `mission:` and `slice:` tags, so Studio's Work shows who is on it. The records live in the
+project, not the kernel. The light default is one mission and one slice, then the work, with no workflow or review
+ceremony the work doesn't call for.
+
+## A person's decisions stand
+
+When a person answers a question in Studio's Needs you, Studio can keep the answer as a decision (Work › Decisions). Before
+you act on work or ask the person anything, read what's already decided for it with the packaged `decisions` skill, follow
+it rather than ask again, and cite the decision you act on. A new question goes to them as a queue ask, never only in a pane.
 
 ## What the kernel is NOT
 
@@ -103,7 +121,9 @@ with care. The consequences below help you understand your role, your power and
 how to exercise it responsibly.
 
 Kernel launch defaults permit routine operations without adding approval steps.
-Claude launches in `acceptEdits` with launch-only allowances for `rig`, `tmux`,
+A new seat on Claude starts in Claude's own mode (Auto where it's available,
+unless the person's settings choose another); one created before keeps
+`acceptEdits`. Either way it has launch-only allowances for `rig`, `tmux`,
 operational command families, Skill and file tools. The file-tool grants are not
 limited to the workspace: Claude can write anywhere the OS user can, and read
 under the user's home, without prompts; a read elsewhere may still ask.

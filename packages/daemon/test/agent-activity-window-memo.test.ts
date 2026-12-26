@@ -62,6 +62,43 @@ describe("AgentActivityStore window memo", () => {
     expect(windowReads).toBe(2);
   });
 
+  it("arrival reads recheck time and occupant and observe a new event", () => {
+    const { node, sessionName, store, post } = seed();
+    post("UserPromptSubmit", 1, "2026-04-24T11:59:00.000Z");
+    const latest = (now = NOW) => store.getLatestForNode({ nodeId: node.id, sessionName, now, order: "arrival" });
+    expect(latest()).toMatchObject({ rawEvent: "UserPromptSubmit", stale: false });
+    expect(latest()).toMatchObject({ rawEvent: "UserPromptSubmit", stale: false });
+    expect(latest(new Date("2026-04-24T12:10:00.000Z"))).toMatchObject({ stale: true });
+    live = "gen-2";
+    expect(latest()).toMatchObject({ reason: "generation_mismatch" });
+    live = "gen-1";
+    post("Stop", 2, "2026-04-24T11:59:30.000Z");
+    expect(latest()).toMatchObject({ rawEvent: "Stop" });
+  });
+
+  it("arrival reads observe a noted rewrite and deletion, and never retain rolled-back rows", () => {
+    const { node, sessionName, store, post } = seed();
+    const latest = () => store.getLatestForNode({ nodeId: node.id, sessionName, now: NOW, order: "arrival" });
+    post("UserPromptSubmit", 1, "2026-04-24T11:59:00.000Z");
+    expect(latest()).toMatchObject({ rawEvent: "UserPromptSubmit" });
+    db.prepare("UPDATE events SET payload = json_set(payload, '$.activity.rawEvent', 'Erased') WHERE node_id = ? AND type = 'agent.activity'").run(node.id);
+    noteEventsRewritten();
+    expect(latest()).toMatchObject({ rawEvent: "Erased" });
+    post("Stop", 2, "2026-04-24T11:59:30.000Z");
+    const newest = latest()!;
+    expect(newest.rawEvent).toBe("Stop");
+    db.prepare("DELETE FROM events WHERE seq = ?").run(newest.eventSeq);
+    noteEventsRewritten();
+    expect(latest()).toMatchObject({ rawEvent: "Erased" });
+    expect(() => db.transaction(() => {
+      post("Stop", 3, "2026-04-24T11:59:45.000Z");
+      expect(latest()).toMatchObject({ rawEvent: "Stop" });
+      throw new Error("roll back");
+    })()).toThrow("roll back");
+    post("PermissionRequest", 3, "2026-04-24T11:59:45.000Z");
+    expect(latest()).toMatchObject({ rawEvent: "PermissionRequest" });
+  });
+
   it("keeps the emitter's order when an older record arrives after the window was read", () => {
     const { post, latest } = seed();
     post("Stop", 2, "2026-04-24T11:59:30.000Z");

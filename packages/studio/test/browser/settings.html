@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Settings: a machine's OpenRig settings, read only</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css"></head>
+<body><nav id="side"></nav><main id="main"></main>
+<!-- The Settings place drawn by its real sidebar and main from recorded-shaped answers (no daemon). The e2e gate runs window.harness.run(). -->
+<script type="module">
+import place, { SWORDS } from "/web/places/settings/index.mjs";
+const answers = {
+  "/api/places/machines/": { machines: [{ id: "laptop", name: "Rosa's laptop" }] },
+  "/api/places/settings/": { ok: true, machine: null, observedAt: "2026-12-16T22:40:00.000Z", sources: [{ id: "general", state: "present", path: "~/.openrig/config.json" }],
+    groups: [{ id: "daemon", entries: [{ key: "daemon.port", group: "daemon", value: 7433, defaultValue: 7433, source: "default", visibility: "shown", restart: true }] },
+      { id: "ui", entries: [{ key: "ui.timezone", group: "ui", value: "America/Los_Angeles", defaultValue: "UTC", source: "file", visibility: "shown" }] },
+      { id: "slack", entries: [{ key: "slack.botToken", group: "slack", value: null, source: "file", visibility: "withheld", reason: "Credential contents are withheld." }] }],
+    exclusions: ["Provider credentials and private runtime files are outside CONFIG."] },
+  "/api/places/settings/m/laptop": { ok: false, machine: { id: "laptop", name: "Rosa's laptop" }, why: "Rosa's laptop's settings show in Rosa's laptop's own Studio. This version of OpenRig can't show them here yet." },
+};
+const ctx = { workspace: "harbor-box", api: async (u) => answers[u] ?? null,
+  href: (t) => (t.settings?.machine ? `/settings/m/${encodeURIComponent(t.settings.machine)}` : "/settings") };
+const until = async (f, ms = 3000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 20)); };
+window.harness = {
+  async run() {
+    const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail) });
+    const side = document.getElementById("side"), main = document.getElementById("main");
+    await place.sidebar(side, {}, ctx, new AbortController().signal);
+    const links = [...side.querySelectorAll("a[data-settings-machine]")];
+    check("the sidebar: one Locations heading, this computer, then each paired machine, this one current", links.map((a) => a.textContent.trim()).join("|") === "harbor-box|Rosa's laptop"
+      && links[0].getAttribute("aria-current") === "true" && links[1].getAttribute("href") === "/settings/m/laptop", side.textContent);
+    await place.main(main, {}, ctx, new AbortController().signal);
+    await until(() => !!main.querySelector("[data-settings-group]"));
+    const t = main.textContent;
+    check("the heading, the machine and the one command that changes a setting", t.includes(SWORDS.title) && t.includes(SWORDS.lede("harbor-box")) && t.includes(`${SWORDS.change} ${SWORDS.command} ${SWORDS.on("harbor-box")}`), t.slice(0, 300));
+    check("Core's groups in Core's order", [...main.querySelectorAll("[data-settings-group]")].map((s) => s.dataset.settingsGroup).join(",") === "daemon,ui,slack");
+    const tz = main.querySelector('[data-setting="ui.timezone"]')?.textContent ?? "";
+    check("a value that differs from its default names the default, and where it comes from", tz.includes("America/Los_Angeles") && tz.includes("Default: UTC") && tz.includes("Settings file"), tz);
+    const tok = main.querySelector('[data-setting="slack.botToken"]');
+    check("a withheld setting says Withheld and why, with no value", !!tok && tok.textContent.includes(SWORDS.withheld) && tok.textContent.includes("Credential contents are withheld.") && !tok.querySelector("[data-value]"), tok?.textContent);
+    const find = main.querySelector("input[data-settings-find]");
+    find.value = "timezone"; find.dispatchEvent(new Event("input", { bubbles: true }));
+    await until(() => main.querySelectorAll("[data-settings-group]").length === 1);
+    check("the search keeps only matching settings", [...main.querySelectorAll("[data-settings-group]")].map((s) => s.dataset.settingsGroup).join(",") === "ui");
+    find.value = "no-such-thing"; find.dispatchEvent(new Event("input", { bubbles: true }));
+    await until(() => !!main.querySelector("[data-settings-none]"));
+    check("nothing matching says so", !!main.querySelector("[data-settings-none]"));
+    const m2 = document.createElement("main"); document.body.append(m2);
+    await place.main(m2, { machine: "laptop" }, ctx, new AbortController().signal);
+    await until(() => !!m2.querySelector("[data-settings-why]"));
+    check("a paired machine's settings say where they show, never an empty page", (m2.querySelector("[data-settings-why]")?.textContent ?? "").includes("own Studio") && m2.textContent.includes("Rosa's laptop"), m2.textContent);
+    return out;
+  },
+};
+</script></body></html>

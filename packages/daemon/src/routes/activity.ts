@@ -20,6 +20,7 @@ import type { StreamStore } from "../domain/stream-store.js";
 import { verifyStartupProof } from "../domain/startup-proof.js";
 import { ActivityGrantStore, grantGeneration, type ActivityGrant } from "../domain/activity-grants.js";
 import { RunnerPermissions, parseRunnerPermissionRequest, stagedSuccessorGeneration, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
+import { RUNNER_PERMISSION_POLICY_ENV } from "../domain/runner-permission-policy.js";
 import { daemonStopping } from "../daemon-shutdown.js";
 import { RigRepository } from "../domain/rig-repository.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -725,7 +726,15 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       const sessionFile = stringOrNull(body.sessionFile);
       const validation = isPi ? validateResumeToken("pi", sessionFile) : validateSessionFileFormat(sessionFile, resolved.runtime ?? "community");
       const resumeType = isPi ? "pi_session_file" : `community:${resolved.runtime}`;
-      if (validation.ok) {
+      // Pi reports its session file's path before it writes the file at the first user message. As for OMP above,
+      // persist only materialized history and answer with the stored state, so the runner re-announces until it's kept.
+      // A pi-rpc community harness keeps its format-checked write: its write timing isn't checked.
+      let tokenPersisted: boolean = validation.ok;
+      if (validation.ok && isPi) {
+        tokenPersisted = existsSync(validation.token)
+          && (sessionRegistry.updateResumeToken(resolved.sessionId, resumeType, validation.token, "hook")
+            || sessionRegistry.resumeTokenMatches(resolved.sessionId, resumeType, validation.token));
+      } else if (validation.ok) {
         sessionRegistry.updateResumeToken(resolved.sessionId, resumeType, validation.token, "hook");
       }
       eventBus.emit({
@@ -737,7 +746,7 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
         sessionId,
         provenance: "rpc",
       });
-      return c.json({ ok: true, sessionId, provenance: "rpc", tokenPersisted: validation.ok });
+      return c.json({ ok: true, sessionId, provenance: "rpc", tokenPersisted });
     }
 
     // The resume-type label derives from the RUNTIME, never a fixed default: this line used to stamp
@@ -1135,6 +1144,7 @@ function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<
         && body.livenessSeconds > 0 && body.livenessSeconds <= 3600 ? body.livenessSeconds : null,
     resetsAt: limitResetsAt(body),
     sessionId: stringOrNull(body.sessionId),
+    permissionMode: stringOrNull(body.permissionMode),
   });
 
   if (!result.ok) {
@@ -1274,7 +1284,9 @@ function permissionContext(c: Context, installTokenAccepted: boolean): Permissio
     ownerOf: (nodeId) => rigRepo.getNodePermissionsTo(nodeId),
     currentGeneration: (nodeId) => registry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     stream: c.get("streamStore" as never) as StreamStore | undefined,
-    stopping: (c.get("daemonStopping" as never) as Promise<void> | undefined) ?? daemonStopping });
+    policyOf: (nodeId) => rigRepo.getEffectiveSeatEnv(nodeId)[RUNNER_PERMISSION_POLICY_ENV],
+    stopping: (c.get("daemonStopping" as never) as Promise<void> | undefined) ?? daemonStopping,
+    studioUrl: c.get("studioUrl" as never) as (() => string | undefined) | undefined });
   return { store, grant: principal.grant, registry, permissions };
 }
 
@@ -1344,7 +1356,8 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
   // Claimed tags remain deny-only withdrawal hints, never positive native-turn authority.
   const correlation = correlationUnverified ? { correlation: "unverified", warning: "Native turn correlation is unavailable; this ask is uncorrelated." } : {};
   const result = await ctx.permissions.submit(seat, parsed.request);
-  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message }, PERMISSION_REFUSAL_STATUS[result.code] ?? 409);
+  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message,
+    ...("refusalSource" in result ? { refusalSource: result.refusalSource } : {}) }, PERMISSION_REFUSAL_STATUS[result.code] ?? 409);
   // No one to ask: permitted at once with the agent's own allow. Nothing waits on a person, so nothing reads needs input.
   if ("state" in result) return c.json({ ...result, ...correlation });
   // A native ask's seat is at the harness's own prompt, whose own notification records it (Claude's permission_prompt): the

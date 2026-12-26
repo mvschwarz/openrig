@@ -31,6 +31,7 @@ import { deriveRigLifecycleState, deriveRigLifecycleFromInventory } from "../dom
 import { identityVerdictConfirmsSessionMissing } from "../domain/types.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows } from "../domain/restore-plan-preview.js";
+import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
 import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
 import { composeRigStatus, type SeatLifecycleInput } from "../domain/rig-status-compose.js";
@@ -47,6 +48,8 @@ import type { EdgeOpOutcome } from "../domain/rig-edge-ops.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
 import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
+import { projectRigNodesPayload } from "./sessions.js";
+import { restoreRefusalNext } from "../domain/existing-rig-restore.js";
 
 export const rigsRoutes = new Hono();
 
@@ -163,6 +166,56 @@ rigsRoutes.get("/summary", (c) => {
   });
 });
 
+// GET /api/rigs/nodes — bulk node inventory projection across rigs (optional ?ids=a,b).
+// Must be registered before /:id to avoid Hono resolving "nodes" as a rig ID.
+// Selection rules:
+// - Omitted or whitespace-only ?ids= selects all non-archived rigs (or includes archived when ?includeArchived=true).
+// - Non-empty ?ids= splits on ',', trims, drops empty tokens, deduplicates preserving first-seen order
+//   (so ?ids=, selects none), omits unknown rig IDs, and includes existing empty or archived rigs by ID.
+rigsRoutes.get("/nodes", observeInventoryHandler, async (c) => {
+  const repo = getRepo(c);
+  const refresh = c.req.query("refresh") === "true";
+  if (refresh) {
+    const monitor = c.get("contextMonitor" as never) as { pollOnce(): Promise<void> } | undefined;
+    if (monitor) {
+      try {
+        await monitor.pollOnce();
+      } catch (err) {
+        return c.json({
+          error: "Context refresh failed. Stale data may be returned.",
+          code: "context_refresh_failed",
+          detail: err instanceof Error ? err.message : String(err),
+        }, 502);
+      }
+    }
+  }
+  const idsParam = c.req.query("ids");
+  let rigIds: string[];
+  if (idsParam !== undefined && idsParam.trim() !== "") {
+    const requested = [...new Set(idsParam.split(",").map((id) => id.trim()).filter(Boolean))];
+    if (requested.length === 0) {
+      rigIds = [];
+    } else {
+      const existing = new Set(
+        (repo.db.prepare(`SELECT id FROM rigs WHERE id IN (${requested.map(() => "?").join(",")})`).all(...requested) as Array<{ id: string }>)
+          .map((row) => row.id),
+      );
+      rigIds = requested.filter((id) => existing.has(id));
+    }
+  } else {
+    const includeArchived = c.req.query("includeArchived") === "true";
+    rigIds = repo.listRigs({ includeArchived }, observeInventoryQuery(c)).map((r) => r.id);
+  }
+  const full = c.req.query("full") === "true" || refresh;
+  const skipModel = c.req.query("model") === "false";
+  const assignedByDest = rigIds.length > 0 ? readAssignedWorkBySession(repo.db) : undefined;
+  const rigs: Record<string, unknown[]> = {};
+  for (const rigId of rigIds) {
+    rigs[rigId] = await projectRigNodesPayload(c, rigId, { full, skipModel, assignedByDest });
+  }
+  return c.json({ rigs });
+});
+
 // OPR.0.4.3.22 — GET /api/rigs/:id/status — the composed rig-status object.
 // A pure FOLD (composeRigStatus) of four SHIPPED signals: ps-lifecycle +
 // restore-plan (read-only forecast) + restore-check readiness + kernel-status
@@ -177,7 +230,8 @@ rigsRoutes.get("/:id/status", (c) => {
   const snapshotRepo = c.get("snapshotRepo" as never) as SnapshotRepository;
   const snapshot = snapshotRepo.findLatestRestoreUsable(rig.rig.id) ?? null;
   // Read-only per-seat forecast (mutated:false) — the restore-plan signal.
-  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)));
+  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
+    piWrittenConversationForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined));
 
   // ps-lifecycle — per-node lifecycleState (never from pane text).
   const nodes: SeatLifecycleInput[] = getNodeInventory(repo.db, rig.rig.id).map((e) => ({
@@ -190,7 +244,7 @@ rigsRoutes.get("/:id/status", (c) => {
   // contributes nothing (fold still reads plan + lifecycle) rather than 500-ing.
   let recovery: RecoveryPlan | null = null;
   try {
-    recovery = createRestoreCheckService(repo, snapshotRepo)
+    recovery = createRestoreCheckService(repo, snapshotRepo, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined)
       .check({ rig: rig.rig.name, noQueue: true, noHooks: true, recoveryOnly: true })
       .recovery;
   } catch {
@@ -230,7 +284,8 @@ rigsRoutes.post("/:id/launch-plan", async (c) => {
   const snapshotRepo = c.get("snapshotRepo" as never) as SnapshotRepository;
   const snapshot = snapshotRepo.findLatestRestoreUsable(rig.rig.id) ?? null;
   return c.json(
-    buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id))),
+    buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
+    piWrittenConversationForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined)),
     200,
   );
 });
@@ -355,6 +410,8 @@ rigsRoutes.get("/:id/graph", async (c) => {
     inProgressWorkCount: n.inProgressWorkCount ?? 0,
     blockedWorkCount: n.blockedWorkCount ?? 0,
     identityVerdict: n.identityVerdict ?? null,
+    sessionStatus: n.sessionStatus,
+    intentionallyStopped: n.intentionallyStopped ?? false,
   }));
   const projectedPods: Pod[] = pods.map((pod) => ({
     id: pod.id,
@@ -619,7 +676,7 @@ rigsRoutes.post("/:id/up", async (c) => {
     const eligibility = assessCurrentStateRehydrateEligibility(repo.db, rig);
     if (!eligibility.ok) {
       return c.json({
-        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. Start fresh with: rig up <spec-path>`,
+        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${restoreRefusalNext(rig.rig.name, { noSnapshot: !staleSnapshot })}`,
         code: "no_snapshot",
         blockers: eligibility.blockers,
       }, 404);
@@ -629,7 +686,8 @@ rigsRoutes.post("/:id/up", async (c) => {
   // OPR.0.3.4.4 — read-only plan gate BEFORE the auto-rehydrate capture
   // (the capture is itself a mutation) and before restoreOrch.restore().
   if (plan) {
-    return c.json(buildRestorePlanPreview(rig, snapshot ?? null, collectPreviewSessionRows(repo.db, rig, snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id))), 200);
+    return c.json(buildRestorePlanPreview(rig, snapshot ?? null, collectPreviewSessionRows(repo.db, rig, snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
+    piWrittenConversationForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined)), 200);
   }
 
   if (!snapshot) {
@@ -668,17 +726,19 @@ async function renderExplorerRestore(
   const joinedWarning = joined ? [JOINED_AUTOMATIC_RESTORE_WARNING] : [];
   if (!result.ok) {
     if (result.code === "restore_unavailable") return c.json({ error: result.message }, 500);
-    if (result.code === "pre_restore_validation_failed") {
+    if (result.code === "pre_restore_validation_failed" || result.code === "service_boot_failed") {
+      const validationFailed = result.code === "pre_restore_validation_failed";
       return c.json({
-        status: "not_attempted",
+        status: result.result.rigResult,
         rigId,
         rigName,
         error: result.message,
         code: result.code,
         snapshotKind: snapshot.kind,
         ...result.result,
-        remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [],
-      }, 409);
+        ...(joined ? { warnings: [...result.result.warnings, ...joinedWarning] } : {}),
+        ...(validationFailed ? { remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [] } : {}),
+      }, validationFailed ? 409 : 400);
     }
     return c.json({ error: result.message, code: result.code, ...(joined ? { warnings: joinedWarning } : {}) }, result.code === "rig_not_stopped" ? 409 : 400);
   }

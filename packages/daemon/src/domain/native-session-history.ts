@@ -256,8 +256,19 @@ function restartsInPlace(db: Database.Database, nodeId: string, rows: Row[], gro
 
 /** A native record of this seat's, by the native id Core recorded for one of its sessions: found in the seat's runtime home. */
 export function seatNativeRecord(db: Database.Database, nodeId: string, runtime: "claude-code" | "codex", nativeId: string,
-  opts: { env?: NodeJS.ProcessEnv; homedir?: string } = {}): string | "absent" | "unknown" {
-  return findNativeRecord(seatRecordHome(db, nodeId, runtime, opts.env ?? process.env, opts.homedir ?? os.homedir()), runtime, nativeId);
+  opts: { env?: NodeJS.ProcessEnv; homedir?: string; startedAt?: string } = {}): string | "absent" | "unknown" {
+  return findNativeRecord(seatRecordHome(db, nodeId, runtime, opts.env ?? process.env, opts.homedir ?? os.homedir()), runtime, nativeId,
+    opts.startedAt ? { startedAt: opts.startedAt } : {});
+}
+
+/** Whether Claude has never saved the conversation `nativeId` names in a seat's records: its projects folder is there and
+ *  readable, and holds no file for that id. A missing projects folder (records kept somewhere OpenRig doesn't know) or an
+ *  unreadable one is never read as "never saved". Claude saves a conversation once it takes a prompt. */
+export function claudeConversationNeverSaved(db: Database.Database, nodeId: string, nativeId: string,
+  opts: { env?: NodeJS.ProcessEnv; homedir?: string } = {}): boolean {
+  const home = seatRecordHome(db, nodeId, "claude-code", opts.env ?? process.env, opts.homedir ?? os.homedir());
+  try { if (!fs.statSync(path.join(home, "projects")).isDirectory()) return false; } catch { return false; }
+  return findNativeRecord(home, "claude-code", nativeId) === "absent";
 }
 
 /** The home a seat's records live in: the seat's own, else the daemon's, else the runtime's native default. */
@@ -290,10 +301,11 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
       fs.statSync(sessions); // no sessions folder at all: absent (ENOENT, below)
       for (const offset of [0, -1, 1]) {
         const date = new Date(day + offset * 86_400_000).toISOString().slice(0, 10).split("-");
-        let names: string[];
-        try { names = fs.readdirSync(path.join(sessions, ...date)); } catch { continue; }
-        const name = names.find((n) => n.startsWith("rollout-") && n.endsWith(suffix));
-        if (name) return path.join(sessions, ...date, name);
+        let entries: fs.Dirent[];
+        try { entries = fs.readdirSync(path.join(sessions, ...date), { withFileTypes: true }); } catch { continue; }
+        // Only a file is a record, as the walk below reads them: a folder with a rollout's name doesn't hide the real one.
+        const entry = entries.find((e) => e.isFile() && e.name.startsWith("rollout-") && e.name.endsWith(suffix));
+        if (entry) return path.join(sessions, ...date, entry.name);
       }
       return "unknown";
     }
@@ -321,7 +333,8 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
 /** An earlier session of this node, by the id its native-sessions entry carries (its earliest row): the native id and
  *  runtime Core recorded for it, and where its record is. Null when that row isn't this node's, or isn't the first row of a
  *  native session (an entry id is never a later row's). */
-export function nativeSessionRecord(db: Database.Database, nodeId: string, entryId: string, opts: { env?: NodeJS.ProcessEnv; homedir?: string } = {}):
+export function nativeSessionRecord(db: Database.Database, nodeId: string, entryId: string,
+  opts: { env?: NodeJS.ProcessEnv; homedir?: string; byStartDate?: boolean } = {}):
   { nativeId: string | null; runtime: string | null; record: string | "absent" | "unknown" | null } | null {
   const rows = db.prepare(`SELECT ${ROW_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY created_at, rowid`).all(nodeId) as Row[];
   const group = foldNativeSessions(rows).find((g) => g.rows[0]!.id === entryId);
@@ -329,5 +342,8 @@ export function nativeSessionRecord(db: Database.Database, nodeId: string, entry
   const last = group.rows[group.rows.length - 1]!;
   const runtime = runtimeOfRow(last.resume_type, last.agent_app);
   if (!last.resume_token?.trim() || (runtime !== "claude-code" && runtime !== "codex")) return { nativeId: last.resume_token?.trim() || null, runtime, record: null };
-  return { nativeId: last.resume_token, runtime, record: seatNativeRecord(db, nodeId, runtime, last.resume_token, opts) };
+  // byStartDate: a Codex record is looked up in the folders its start date puts it in, as the native-sessions list does, never by
+  // walking the whole home (a polling reader asks this every few seconds).
+  return { nativeId: last.resume_token, runtime, record: seatNativeRecord(db, nodeId, runtime, last.resume_token,
+    { env: opts.env, homedir: opts.homedir, ...(opts.byStartDate ? { startedAt: group.rows[0]!.created_at } : {}) }) };
 }

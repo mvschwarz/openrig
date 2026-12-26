@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { HOOK_BRIDGE_TIMEOUT_SECONDS } from "../domain/hook-bridge.js";
+import { vendoredCorePluginDir } from "../domain/claude-core-plugin-env.js";
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../../assets/claude-permission-policies.cjs";
@@ -71,13 +72,52 @@ function withIdleCompactionOff(args: string[], on: boolean): string[] {
   return [...args.slice(0, at + 1), JSON.stringify({ ...settings, idleCompaction: false }), ...args.slice(at + 2)];
 }
 
+/** The Press writer's own operations, so an installed Press duty (the daily post, a workstream's journal, the front page) runs
+ *  without asking each time: the bundled digests script's draft and write of each, by the vendored plugin's absolute path, as
+ *  the digests skill runs them (`node <skill folder>/scripts/digests.mjs draft post --out <absolute path>/draft.json`). Exactly
+ *  these, never node itself or a wildcard command. None when digests isn't vendored (left out), or when the path holds a
+ *  character that would change the rule's meaning. */
+const PRESS_OPERATIONS = ["draft post", "write post", "draft journal", "write journal", "draft front-page", "write front-page"];
+function teamPressAllow(): string[] {
+  const plugin = vendoredCorePluginDir();
+  const script = plugin && path.join(plugin, "skills", "digests", "scripts", "digests.mjs");
+  if (!script || !existsSync(script)) return [];
+  let real = script;
+  try { real = realpathSync(script); } catch { /* the path as vendored */ }
+  return [...new Set([script, real])].filter(at => !/[\s*()]/.test(at))
+    // Bare as well as with arguments: the duty passes --pod, and a lead running one by hand may pass nothing.
+    .flatMap(at => PRESS_OPERATIONS.flatMap(operation => [`Bash(node ${at} ${operation})`, `Bash(node ${at} ${operation} *)`]));
+}
+
+/** The decisions reader's own commands, so a team seat reads the person's decisions for its work before acting or asking, and cites
+ *  the one it acts on, without stopping for a prompt: the bundled script bare (the list), with --json, `show <id>` and `cite <id> <row>`,
+ *  by the vendored plugin's absolute path, as the decisions skill runs them. Exactly these, never node itself or a wildcard command.
+ *  None when the skill isn't vendored, or when the path holds a character that would change the rule's meaning. */
+function teamDecisionsAllow(): string[] {
+  const plugin = vendoredCorePluginDir();
+  const script = plugin && path.join(plugin, "skills", "decisions", "scripts", "decisions.mjs");
+  if (!script || !existsSync(script)) return [];
+  let real = script;
+  try { real = realpathSync(script); } catch { /* the path as vendored */ }
+  return [...new Set([script, real])].filter(at => !/[\s*()]/.test(at))
+    .flatMap(at => [`Bash(node ${at})`, `Bash(node ${at} --json)`, `Bash(node ${at} show *)`, `Bash(node ${at} cite *)`]);
+}
+
+/** The team default's Claude allowances: the shared list, then the Press writer's operations, then the decisions reader's. The team's roster file comes with
+ *  the launch itself (teamRosterEditRules), which replaced this line's earlier roster-folder rule. */
+export function teamClaudeAllow(): string[] {
+  return [...TEAM_CLAUDE_ALLOW, ...teamPressAllow(), ...teamDecisionsAllow()];
+}
+
 /** Selects a built-in hook policy; keeps native allow/ask settings when the optional hook is absent. */
 function claudeCommandSettings(kind: "kernel" | "team"): string[] {
-  const allow = kind === "kernel" ? KERNEL_CLAUDE_ALLOW : TEAM_CLAUDE_ALLOW;
+  // The hook's presence first: reading the roster folder's setting below reads files too.
+  const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
+  const hookPresent = existsSync(hook);
+  const allow = kind === "kernel" ? KERNEL_CLAUDE_ALLOW : teamClaudeAllow();
   const ask = kind === "kernel" ? [] : TEAM_CLAUDE_ASK;
   const permissions = { allow, ...(ask.length ? { ask } : {}) };
-  const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
-  if (!existsSync(hook)) return ["--settings", JSON.stringify({ permissions })];
+  if (!hookPresent) return ["--settings", JSON.stringify({ permissions })];
   const command = [durableNodeExecutable(), hook, kind].map(shellQuote).join(" ");
   return ["--settings", JSON.stringify({
     permissions: { allow },

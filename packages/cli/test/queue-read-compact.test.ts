@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import type { QueueDeps } from "../src/commands/queue.js";
 import { createProgram } from "../src/index.js";
@@ -99,6 +100,28 @@ describe("queue show and transitions (output.compact, P2/P3)", () => {
 
   const showRoute = (data: unknown = row()) => ({ [`GET /api/queue/${ID}`]: { status: 200, data } });
   const transitionsRoute = (data: unknown = LOG) => ({ [`GET /api/queue/${ID}/transitions`]: { status: 200, data } });
+
+  it.skipIf(process.platform !== "win32")("read commands round-trip a custom queue id through Windows PowerShell", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "1");
+    const id = "qitem-editor’s copy";
+    const url = `/api/queue/${encodeURIComponent(id)}`;
+    const shown = JSON.parse(await run(["show", id, "--json"], {
+      [`GET ${url}`]: { status: 200, data: row({ qitemId: id }) },
+    }));
+    await run(["transitions", id, "--json"], { [`GET ${url}/transitions`]: { status: 200, data: LOG } });
+    const notice = errors.find(line => line.includes("full log: "))!;
+    const commands = [
+      [shown.readView.fullCommand, ["queue", "show", id, "--full", "--json"]],
+      [shown.body.match(/; (rig queue show .+)\]$/u)![1], ["queue", "show", id, "--full"]],
+      [notice.split("full log: ")[1], ["queue", "transitions", id, "--full", "--json"]],
+    ] as const;
+    for (const [command, argv] of commands) {
+      const script = `$ProgressPreference = 'SilentlyContinue'; function rig { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $args -Compress))) }; ${command}`;
+      const encoded = Buffer.from(script, "utf16le").toString("base64");
+      const result = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { encoding: "utf8" });
+      expect(JSON.parse(Buffer.from(result.trim(), "base64").toString("utf8"))).toEqual(argv);
+    }
+  });
 
   describe("P2 queue show", () => {
     it("switch off: today's preview, every field kept, no notice", async () => {

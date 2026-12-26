@@ -9,7 +9,7 @@ import { SessionRegistry, sessionCommunityHarnessSelect, sessionCommunityRunnerS
 import { COMMUNITY_HARNESS_RUNG_INVENTORY, COMMUNITY_RUNNER_RUNG_INVENTORY, runtimeRungInventory } from "../src/domain/activity-taxonomy.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { StartupOrchestrator, COMMUNITY_FIRST_INPUT_BUDGET_BYTES, getLatestStartupFailedEvent, isRecoverableStartupFailure, type StartupInput, type StartupResult } from "../src/domain/startup-orchestrator.js";
+import { StartupOrchestrator, COMMUNITY_FIRST_INPUT_BUDGET_BYTES, TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, getLatestStartupFailedEvent, isRecoverableStartupFailure, type StartupInput, type StartupResult } from "../src/domain/startup-orchestrator.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -41,6 +41,7 @@ import { Hono } from "hono";
 import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
+import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
 // -- Mocks --
 
@@ -645,7 +646,9 @@ describe("StartupOrchestrator", () => {
       path, absolutePath: `/fixture/${path}`, ownerRoot: "/fixture", deliveryHint: "send_text" as const, required: true,
       appliesOn: ["fresh_start" as const],
     }));
-    const read = (path: string) => `Contents of ${nodePath.basename(path)}`;
+    // role.md fills the first input to its size budget, so a.md stays a later startup input.
+    const read = (path: string) => nodePath.basename(path) === "role.md"
+      ? `Contents of role.md\n${"r".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES)}` : `Contents of ${nodePath.basename(path)}`;
     const submitted: string[] = [];
     let composer = "";
     const footer = "                                                    Not logged in · Run /login";
@@ -688,6 +691,51 @@ describe("StartupOrchestrator", () => {
     expect(served[0]).toMatchObject({ startupStatus: "attention_required", needsAttention: true,
       latestError: expect.stringMatching(/logs in/) });
     expect(compactNodeProjection(served)[0]).toMatchObject({ needsAttention: true, latestError: expect.stringMatching(/logs in/) });
+  });
+
+  // Claude's prompt for one new project MCP server (a folder with its own .mcp.json) waits on the person: startup stops at
+  // the first read and says which server, as the seat's attention and in `rig ps`, never a readiness timeout, and nothing is
+  // typed into the prompt. The pane's command is "claude", or the version-named file Claude's native installer runs.
+  it.each([
+    ["pane command claude, 2.1.316 screen", "claude", CLAUDE_MCP_SERVER_PROMPT],
+    ["pane command 2.1.316, 2.1.316 screen", "2.1.316", CLAUDE_MCP_SERVER_PROMPT],
+    ["pane command claude, numbered screen", "claude", CLAUDE_MCP_SERVER_PROMPT_NUMBERED],
+  ])("the prompt for one project MCP server needs the person, not a readiness timeout (%s)", async (_label, command, pane) => {
+    const seed = seedSession();
+    const t = mockTmux({ getPaneCommand: vi.fn(async () => command), capturePaneContent: vi.fn(async () => pane) });
+    const real = new ClaudeCodeAdapter({ tmux: t, sleep: async () => {} });
+    const adapter = mockAdapter({ checkReady: vi.fn(binding => real.checkReady(binding)) });
+    const result = await createOrchestrator({ tmux: t }).startNode(makeInput(seed, { adapter, readinessTimeoutMs: 1_000 }));
+
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+    expect(adapter.checkReady).toHaveBeenCalledTimes(1);
+    expect(t.sendText).not.toHaveBeenCalled();
+    expect(t.sendKeys).not.toHaveBeenCalled();
+    const inventory = getNodeInventory(db, seed.rigId)[0];
+    expect(inventory).toMatchObject({ startupStatus: "attention_required", lifecycleState: "attention_required" });
+    expect(inventory?.latestError).toContain(`Startup requires attention: ${MINE_PROMPT_REASON}`);
+    expect(inventory?.latestError).not.toContain("Readiness timeout");
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigRepo);
+      c.set("tmuxAdapter" as never, t);
+      await next();
+    });
+    app.route("/api/rigs/:rigId/nodes", nodesRoutes);
+    const served = await (await app.request(`/api/rigs/${seed.rigId}/nodes`)).json();
+    expect(served[0]).toMatchObject({ startupStatus: "attention_required", needsAttention: true, latestError: expect.stringContaining(MINE_PROMPT_REASON) });
+    expect(compactNodeProjection(served)[0]).toMatchObject({ needsAttention: true, latestError: expect.stringContaining(MINE_PROMPT_REASON) });
+  });
+
+  // The control: Claude's ordinary input box, with no MCP prompt, is ready as before.
+  it("a Claude at its ordinary input box is ready, as before", async () => {
+    const seed = seedSession();
+    const composer = `Claude Code v2.1.316\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)`;
+    const t = mockTmux({ getPaneCommand: vi.fn(async () => "claude"), capturePaneContent: vi.fn(async () => composer) });
+    const real = new ClaudeCodeAdapter({ tmux: t, sleep: async () => {} });
+    const adapter = mockAdapter({ checkReady: vi.fn(binding => real.checkReady(binding)) });
+    const result = await createOrchestrator({ tmux: t }).startNode(makeInput(seed, { adapter, readinessTimeoutMs: 1_000 }));
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
   });
 
   it("a Claude that never draws its TUI still ends in the generic readiness timeout", async () => {
@@ -1704,9 +1752,11 @@ describe("StartupOrchestrator", () => {
     }));
     const LOGIN: ReadinessResult = { ready: false, code: "login_required", reason: "Claude refused the request: Login expired · Please run /login" };
     const CONTINUE = "The seat hasn't read its startup context. Continuing delivers the whole startup again, the refused turn included.";
+    // role.md fills the first input to its size budget, so a.md and b.md stay later startup inputs: a fresh start folds
+    // every startup file that fits into its first input.
     const read = (path: string) => {
       if (path.endsWith("unreadable.md")) throw new Error("EACCES: permission denied");
-      return `Contents of ${nodePath.basename(path)}`;
+      return nodePath.basename(path) === "role.md" ? `Contents of role.md\n${"r".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES)}` : `Contents of ${nodePath.basename(path)}`;
     };
     const sent = (typed: string[]) => typed.map((text) => text.match(/Contents of (\S+)/)?.[1] ?? text);
     // The adapter's own loop: read each file, send it through the orchestrator's checked send, and collect a required
@@ -2284,15 +2334,14 @@ describe("StartupOrchestrator", () => {
       const first = firstInput ? content : typed[0];
       expect(first).toContain("OpenRig-generated identity context");
       expect(first).toContain("first role\n'quoted' $literal\n");
-      // A launch-time first input carries every send_text file in order; other routes fold only the first.
-      if (firstInput) expect(first!.indexOf("first role")).toBeLessThan(first!.indexOf("second role"));
-      expect(first!.includes("second role")).toBe(firstInput);
+      // A first input carries every send_text file in order, launched with it or typed; empty.md is typed after it.
+      expect(first!.indexOf("first role")).toBeLessThan(first!.indexOf("second role"));
       expect(first).toContain("read durable obligations with rig queue list");
       expect(first).toContain("startup orientation challenge");
       expect(typed).toHaveLength(uncertain ? 0 : firstInput ? 1 : 2);
       if (!uncertain) {
         expect(typed.at(-1)).toBe("later action");
-        expect(delivery.mock.calls.flatMap(([files]) => files.map(file => file.path))).toEqual(firstInput ? ["empty.md"] : ["second.txt", "empty.md"]);
+        expect(delivery.mock.calls.flatMap(([files]) => files.map(file => file.path))).toEqual(["empty.md"]);
       }
       const records = db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_first_input_passed'").all(seed.nodeId) as { payload: string }[];
       expect(records).toHaveLength(firstInput ? 1 : 0);
@@ -2717,6 +2766,75 @@ describe("StartupOrchestrator", () => {
 
   // A fresh session that should know what came before gets the earlier session's recap, read from that session's own
   // record, as its last startup input; its row records only what was seen of the send (migration 210).
+  // A typed start (Claude, Codex and other terminal seats) gives the seat its whole startup in its first input. With each
+  // file after the first typed as its own turn, a seat answered the first before reading the next: a kernel operator
+  // narrated and greeted with seat names before its startup context arrived, then greeted again.
+  describe("a typed start's first input", () => {
+    type Composed = { prompt: string; remainingFiles: ResolvedStartupFile[]; overBudget?: ResolvedStartupFile[] };
+    const compose = (files: [string, string | null][]): Composed => {
+      const contents = new Map(files.map(([name, text]) => [`/${name}`, text]));
+      const orchestrator = createOrchestrator({ readFile: (path: string) => {
+        const text = contents.get(path);
+        if (text === null) throw new Error("EACCES: permission denied");
+        return text ?? "";
+      } });
+      const resolved: ResolvedStartupFile[] = files.map(([name]) => ({ path: name, absolutePath: `/${name}`, ownerRoot: "/",
+        deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }));
+      return (orchestrator as never as { composeInitialSessionPrompt: (...args: unknown[]) => Composed }).composeInitialSessionPrompt(
+        { binding: { tmuxSession: "worker-a@team" }, isRestore: false }, makeIdentityAction(), resolved, null, false);
+    };
+    const paths = (files: ResolvedStartupFile[]) => files.map((file) => file.path);
+
+    it("carries the identity block and every startup file, in order, so nothing is typed after it", () => {
+      const first = compose([["guidance/role.md", "Role guidance."], ["startup/context.md", "Startup context."]]);
+      expect(first.prompt.startsWith("OpenRig-generated identity context")).toBe(true);
+      expect(first.prompt.indexOf("Role guidance.")).toBeLessThan(first.prompt.indexOf("Startup context."));
+      expect(first.remainingFiles).toEqual([]);
+      expect(first.overBudget).toBeUndefined();
+    });
+
+    it("takes its first file whatever its size, and types a later one that doesn't fit after it, with the files after that", () => {
+      const first = compose([["a.md", "a".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES)], ["b.md", "b"], ["c.md", "c"]]);
+      expect(first.prompt).toContain("a".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES));
+      expect(paths(first.remainingFiles)).toEqual(["b.md", "c.md"]);
+      expect(first.overBudget).toBeUndefined();
+    });
+
+    // Claude Code can leave a large pasted first input unsubmitted (about 70 KB), while about 62 KB goes through.
+    it("folds a later file only while the whole input stays within the typed budget, well under that", () => {
+      expect(TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES).toBe(48 * 1024);
+      const fits = compose([["a.md", "a".repeat(20 * 1024)], ["b.md", "b".repeat(20 * 1024)]]);
+      expect(fits.remainingFiles).toEqual([]);
+      const over = compose([["a.md", "a".repeat(40 * 1024)], ["b.md", "b".repeat(10 * 1024)]]);
+      expect(paths(over.remainingFiles)).toEqual(["b.md"]);
+      expect(Buffer.byteLength(over.prompt, "utf8")).toBeLessThan(TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES);
+      expect(over.overBudget).toBeUndefined();
+    });
+
+    it.each([["empty", ""], ["unreadable", null]] as const)("stops at an %s later file, typed after it with the files after it", (_name, text) => {
+      const first = compose([["a.md", "first file"], ["b.md", text], ["c.md", "third file"]]);
+      expect(first.prompt).toContain("first file");
+      expect(first.prompt).not.toContain("third file");
+      expect(paths(first.remainingFiles)).toEqual(["b.md", "c.md"]);
+    });
+
+    it("on a fresh start, types one input holding both files, and no later startup file", async () => {
+      const seed = seedSession();
+      const files: ResolvedStartupFile[] = ["guidance/role.md", "startup/context.md"].map((path) => ({ path, absolutePath: `/fixture/${path}`,
+        ownerRoot: "/fixture", deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const, "restore" as const] }));
+      const typed: string[] = [];
+      const t = mockTmux({ sendText: vi.fn(async (_session: string, text: string) => { typed.push(text); return { ok: true as const }; }) });
+      const adapter = mockAdapter();
+      const orchestrator = createOrchestrator({ tmux: t, readFile: (path: string) => `Contents of ${path}` });
+      const result = await orchestrator.startNode(makeInput(seed, { adapter, resolvedStartupFiles: files, startupActions: [makeIdentityAction()] }));
+      expect(result.ok).toBe(true);
+      expect(typed).toHaveLength(1);
+      expect(typed[0]).toContain("OpenRig-generated identity context");
+      expect(typed[0]!.indexOf("Contents of /fixture/guidance/role.md")).toBeLessThan(typed[0]!.indexOf("Contents of /fixture/startup/context.md"));
+      expect(vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([pending]) => pending.map((file) => file.path))).toEqual([]);
+    });
+  });
+
   describe("an earlier session's recap on a fresh start", () => {
     let codexHome: string;
     let savedCodexHome: string | undefined;

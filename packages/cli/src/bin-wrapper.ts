@@ -136,17 +136,40 @@ export async function run(argv = process.argv, io: RunProgramIo = {}): Promise<v
   }
 
   const entryPath = resolveBinEntry(normalizedArgv[1], import.meta.url);
+  const dist = path.dirname(entryPath);
+  const first = normalizedArgv[2];
+  const single = normalizedArgv.length === 3;
+  const pipedBare = normalizedArgv.length === 2 && !(process.stdin.isTTY && process.stdout.isTTY);
+  const rootHelp = pipedBare || (single && (first === "--help" || first === "-h" || first === "help"));
+  const rootVersion = single && (first === "--version" || first === "-V");
+  if (rootHelp || rootVersion) {
+    try {
+      process.exitCode = undefined;
+      if (rootVersion) {
+        const { CLI_VERSION } = await import(pathToFileURL(path.join(dist, "version.js")).href) as typeof import("./version.js");
+        process.stdout.write(CLI_VERSION + "\n");
+      } else {
+        const { outputRootHelp } = await import(pathToFileURL(path.join(dist, "root-help.js")).href) as typeof import("./root-help.js");
+        outputRootHelp(pipedBare);
+      }
+    } catch (error) {
+      await failedToLoad(normalizedArgv, error, io);
+    }
+    return;
+  }
   // A named command loads only its own module (lazy-program.ts), which ships beside the entry.
   if (normalizedArgv.length > 2) {
-    const lazyPath = path.join(path.dirname(entryPath), "lazy-program.js");
-    let lazy: {
-      createLazyProgram: (first: string | undefined) => Promise<import("commander").Command | null>;
-      runProgram: (program: import("commander").Command, argv: string[], io?: RunProgramIo) => Promise<number>;
-    };
+    const lazyPath = path.join(dist, "lazy-program.js");
+    let lazy: typeof import("./lazy-program.js");
     let program: import("commander").Command | null;
     try {
       lazy = await import(pathToFileURL(lazyPath).href) as typeof lazy;
-      program = await lazy.createLazyProgram(normalizedArgv[2]);
+      // Only known command names can use the one-command tree for `help <command>`.
+      const helpTarget = normalizedArgv[3];
+      const command = first === "help" && normalizedArgv.length === 4 && helpTarget && lazy.COMMAND_LOADERS.has(helpTarget)
+        ? helpTarget
+        : first;
+      program = await lazy.createLazyProgram(command);
     } catch (error) {
       await failedToLoad(normalizedArgv, error, io);
       return;

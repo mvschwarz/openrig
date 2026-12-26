@@ -26,12 +26,25 @@ export class NotifyEnvelopeError extends Error {
 interface ActiveEnvelope {
   persisted: Set<PersistedEvent>;
   registered: Set<PersistedEvent>;
+  /** The events emit() stored inside this envelope, in emission order, each as it was asked to be stored. */
+  announced: Announcement[];
+}
+
+interface Announcement {
+  /** Its seq when stored. A savepoint that rolls back gives the seq to a later event, so the seq alone proves nothing. */
+  seq: number;
+  /** The payload as stored: with the seq, what the log must still hold for the announcement to have survived. Also
+   *  what a recovery stores again: the caller's object may have changed since, and a commit would have kept this. */
+  payload: string;
 }
 
 /** The SQL condition leaving `omit` out, bound as parameters: empty when there's nothing to leave out. */
 function typesLeftOut(omit: readonly string[]): string {
   return omit.length ? ` AND type NOT IN (${omit.map(() => "?").join(", ")})` : "";
 }
+
+/** How far seqAtOrAfter walks back over events written out of time order (a clock that stepped back). */
+export const SEQ_WALK_BACK = 64;
 
 export class EventBus {
   private subscribers = new Set<Subscriber>();
@@ -60,9 +73,22 @@ export class EventBus {
   /**
    * Persist an event and notify subscribers. Use this for standalone emit
    * outside of a caller-managed transaction.
+   *
+   * Reached inside a notify envelope (a read that announces what it observed, during a writer's transaction), the event
+   * joins the envelope: it is registered with it and delivered from the log after the envelope commits, in seq order,
+   * never to a subscriber before then. It is the emitter's announcement, not the writer's work, so the writer's rollback
+   * doesn't lose it: when the envelope ends, every announcement the log no longer holds as stored (the envelope rolled
+   * back, or any savepoint inside it did, a caught one included) is stored and delivered again on its own, in emission
+   * order. Outside an envelope nothing changes.
    */
   emit(event: RigEvent): PersistedEvent {
+    const envelope = this.activeEnvelope;
     const persisted = this.persistWithinTransaction(event);
+    if (envelope) {
+      this.registerPersistedWithinActiveEnvelope(persisted);
+      envelope.announced.push({ seq: persisted.seq, payload: JSON.stringify(event) });
+      return persisted;
+    }
     this.notifySubscribers(persisted);
     return persisted;
   }
@@ -139,9 +165,10 @@ export class EventBus {
    * Every token persisted through EventBus during the callback must be
    * registered before the outer callback returns. The exact object-identity
    * sets are compared before commit; committed rows are then delivered from
-   * the log.
+   * the log. `immediate` begins the outer transaction with BEGIN IMMEDIATE, so a writer that reads before it writes holds
+   * the write reservation from its first read; a nested caller already runs inside its outer transaction's mode.
    */
-  withNotifyEnvelope<T>(callback: (register: NotifyRegister) => T): T {
+  withNotifyEnvelope<T>(callback: (register: NotifyRegister) => T, options?: { immediate?: boolean }): T {
     if (this.activeEnvelope) {
       const envelope = this.activeEnvelope;
       const queuedBefore = this.pendingTransient.length;
@@ -154,7 +181,7 @@ export class EventBus {
       }
     }
 
-    const envelope: ActiveEnvelope = { persisted: new Set(), registered: new Set() };
+    const envelope: ActiveEnvelope = { persisted: new Set(), registered: new Set(), announced: [] };
     const register: NotifyRegister = (token) => {
       envelope.registered.add(token);
     };
@@ -179,16 +206,45 @@ export class EventBus {
     const queuedBefore = this.pendingTransient.length;
     let result: T;
     try {
-      result = txn();
+      result = options?.immediate ? txn.immediate() : txn();
     } catch (err) {
       // Drop only what this rolled-back transaction published; transients queued before it (by an enclosing fan-out)
       // stay queued for that fan-out.
       this.pendingTransient.length = queuedBefore;
+      this.announceAgain(envelope.announced);
       throw err;
     }
     this.drainNotifyRowsToQuiescence(this.notifyDrainStatus.watermark);
     if (this.pendingTransient.length > 0 && !this.notifyingSubscribers) this.flushTransientOutsideFanout();
+    this.announceAgain(this.announcementsNotStored(envelope.announced));
     return result;
+  }
+
+  /** The announcements a committed envelope's log doesn't hold as stored: a savepoint inside it rolled them back. A seq a
+   *  rolled-back one held may since hold a later one, so each stored row answers for one announcement only, the latest
+   *  stored at that seq. */
+  private announcementsNotStored(announced: readonly Announcement[]): Announcement[] {
+    if (announced.length === 0) return [];
+    const stored = this.db.prepare("SELECT 1 FROM events WHERE seq = ? AND payload = ?");
+    const answered = new Set<number>();
+    const lost: Announcement[] = [];
+    for (const announcement of [...announced].reverse()) {
+      if (!answered.has(announcement.seq) && stored.get(announcement.seq, announcement.payload)) answered.add(announcement.seq);
+      else lost.unshift(announcement);
+    }
+    return lost;
+  }
+
+  /** Store and deliver again, each on its own and in emission order, the emit() events a rollback took back. A failure
+   *  is logged, never thrown over the caller's own result or error. */
+  private announceAgain(taken: readonly Announcement[]): void {
+    for (const { payload } of taken) {
+      try {
+        this.emit(JSON.parse(payload) as RigEvent);
+      } catch (err) {
+        console.error("EventBus: an announcement a rollback took back could not be stored again:", err);
+      }
+    }
   }
 
   getNotifyDrainStatus(): NotifyDrainStatus {
@@ -394,6 +450,36 @@ export class EventBus {
     } finally {
       this.drainingNotifyRows = false;
     }
+  }
+
+  /** The first seq at or after a time, found by halving over seq (there's no time index): about 20 primary-key reads for a million
+   *  events. created_at is "YYYY-MM-DD HH:MM:SS" (UTC). Live's catch-up and replay pages start here. Best effort: created_at isn't assumed
+   *  to rise with seq (a clock that stepped back; queue-retention.ts says the same), so after the halving it walks back over the
+   *  SEQ_WALK_BACK events before it, across any dip, and starts at the earliest one at or after the time: a page may then hold an event
+   *  from before the time (the dip's own), never a gap. Past that bound it's best effort. */
+  seqAtOrAfter(atMs: number): number {
+    const at = new Date(atMs).toISOString().replace("T", " ").slice(0, 19);
+    const first = this.db.prepare("SELECT created_at FROM events WHERE seq >= ? ORDER BY seq LIMIT 1");
+    let lo = 0, hi = this.maxSeq() + 1;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2), row = first.get(mid) as { created_at: string } | undefined;
+      if (row && row.created_at < at) lo = mid + 1; else hi = mid;
+    }
+    const before = this.db.prepare("SELECT seq, created_at FROM events WHERE seq < ? ORDER BY seq DESC LIMIT 1");
+    let start = lo, cursor = lo;
+    for (let i = 0; i < SEQ_WALK_BACK; i++) {
+      const row = before.get(cursor) as { seq: number; created_at: string } | undefined;
+      if (!row) break;
+      cursor = row.seq;
+      if (row.created_at >= at) start = row.seq;
+    }
+    return start;
+  }
+
+  /** The events retention floor: events at or below it may have been pruned (opt-in events retention; 0 when none ran). */
+  retentionFloor(): number {
+    try { return (this.db.prepare("SELECT low_water_seq AS n FROM events_retention_marks WHERE id = 1").get() as { n: number } | undefined)?.n ?? 0; }
+    catch { return 0; }
   }
 
   /** The newest stored event's seq, 0 for an empty log. */
