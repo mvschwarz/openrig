@@ -3522,6 +3522,9 @@ export function queueRoutes(opts: {
       listLocalAttention: () => repo.listAttention({ state: ["pending", "in-progress", "blocked"] }) as unknown as AttentionItem[],
       listSubscriptions: () => (store ? store.listFeedHostSubscriptions() : []),
       loadRegistry: registryLoader,
+      // The request's remote fetch, as every other cross-machine read takes it: a machine that dialed in (linked without Tailscale) is
+      // in the registry above at its channel URL, which only this fetch reaches, so with the bare fetch its people's questions never came.
+      fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
     }, c.req.query("host"));
     return c.json(payload);
   });
