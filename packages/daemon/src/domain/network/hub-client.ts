@@ -36,6 +36,8 @@ export interface HubItem {
   updatedAt?: string | null;
   /** rig_queue_show's: the person who answered, by the id this machine registered them under (only to the machine that did). */
   answeredByPersonId?: string | null;
+  /** rig_queue_show's: who answered, by the name they chose (left out when they chose none). */
+  answeredBy?: string | null;
 }
 
 /** A file a hub keeps with an item's answer: its id (the same bytes on the same item are the same file), name, type as
@@ -278,7 +280,8 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
       const files = hubAttachments(shown?.attachments);
       return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}),
-        ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}) };
+        ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}),
+        ...(typeof shown?.answeredBy === "string" && shown.answeredBy.trim() ? { answeredBy: shown.answeredBy.trim() } : {}) };
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
