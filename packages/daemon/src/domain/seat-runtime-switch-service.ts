@@ -25,6 +25,7 @@ import type { QueueRepository } from "./queue-repository.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { PsmuxAdapter } from "../adapters/psmux.js";
 import { parkingName } from "../adapters/psmux-switch.js";
+import { SeatIdentityStore } from "./seat-identity-store.js";
 import type { RuntimeAdapter, PreparedInput } from "./runtime-adapter.js";
 import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
@@ -881,6 +882,8 @@ export class SeatRuntimeSwitchService {
       db.prepare("UPDATE bindings SET tmux_pane = ?, tmux_window = NULL, updated_at = datetime('now') WHERE node_id = ?").run(ctx.successorPane, node.id);
       // Before the registration below activates it: a psmux rename gave the successor's pane a new address.
       if (ctx.activityGrantId) new ActivityGrantStore(db).movePendingPane(ctx.activityGrantId, ctx.stagedPane, ctx.successorPane);
+      // That address was the predecessor's, and the seat's identity record of it is of the predecessor's process.
+      new SeatIdentityStore(db).forgetPane(node.id, ctx.successorPane);
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
       db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);

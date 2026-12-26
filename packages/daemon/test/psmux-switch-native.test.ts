@@ -40,7 +40,7 @@ function sandbox(prefix: string) {
 }
 
 // A seat is bound to member@rig, a legacy r00- name or a kept one (session-name.ts).
-it.runIf(native).each([canonical, "r00-demo-worker", "dev.impl@demo"])(
+it.runIf(native).each([canonical, "r00-demo-worker", "dev.impl@demo", "_dev@demo"])(
   "exchanges detached psmux sessions with the seat named %s and restores both processes after a refused commit", async seat => {
     const { p, command, start, close } = sandbox("openrig-native-switch-");
     const identity = (name: string) => command("-t", "=" + name, "display-message", "-p",

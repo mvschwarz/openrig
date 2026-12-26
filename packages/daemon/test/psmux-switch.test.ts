@@ -284,7 +284,7 @@ describe("Windows session exchange", () => {
     expect(flags.count).toBe(0);
   });
   // A seat is bound to a legacy flat-rig name or a kept, adopted one as well as to member@rig (session-name.ts).
-  it.each(["r00-demo-worker", "build-box", "dev.impl@demo"])("exchanges a seat whose session is named %s", async seat => {
+  it.each(["r00-demo-worker", "build-box", "dev.impl@demo", "_dev@demo"])("exchanges a seat whose session is named %s", async seat => {
     const { entries, io } = fixture(seat);
     const named = { ...pair, canonical: seat, oldPane: address(seat, "%1") };
     expect(await arrangeSessions(named, "commit", io)).toEqual({ current: named.oldPane, retiring: pair.nextPane });
@@ -293,7 +293,7 @@ describe("Windows session exchange", () => {
     expect(entries.get(seat)!.gen).toBe("first");
   });
   // The seat's name goes into psmux's command line and its formats as it is.
-  it.each(["my seat", "a;b", "-lead", "x'y", "a|b", "a}b", "#{pid}"])("refuses before renaming a seat named %j", async seat => {
+  it.each(["my seat", "a;b", "-lead", "x'y", "a|b", "a}b", "#{pid}", "dev.impl@demo.", "con.impl@demo", "openrig-native-v1-dev@demo"])("refuses before renaming a seat named %j", async seat => {
     const { io, flags } = fixture();
     const commit = arrangeSessions({ ...pair, canonical: seat, oldPane: address(seat, "%1") }, "commit", io);
     await expect(commit).rejects.toMatchObject({ renamed: false, message: expect.stringMatching(/Unrecognized native switch names/) });

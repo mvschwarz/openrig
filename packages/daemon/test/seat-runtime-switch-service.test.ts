@@ -52,6 +52,7 @@ import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js"
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { PsmuxAdapter } from "../src/adapters/psmux.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { ensureSeatSkillPlugin, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
@@ -414,6 +415,10 @@ describe("live seat runtime switch", () => {
         const staged = grants.issue({ nodeId, generation: binding.launchGeneration!, issuedBy: "runner-launch", run: { runId: "staged",
           binding: { runtime: "claude-code", runner: 1, pane: binding.tmuxPane!, panePid: 200 } } });
         stagedId = staged.grantId;
+        // While the successor starts, the identity sweep records the predecessor's process at the seat's address.
+        new SeatIdentityStore(db).upsert({ nodeId, verdict: "unconfirmed", evidenceSource: "pane_process", reason: null, sessionName: SEAT,
+          observedAt: new Date().toISOString(), evidence: { registeredPane: "psmux:seat:%1", observedPid: 100, observedPanePid: 100,
+            observedCommand: "codex", matchedLayer: null } });
         return { ok: true, activityGrantId: stagedId };
       });
       const native = nativeTmux(async () => ({ ok: true, pane: "psmux:seat:%1" }));
@@ -423,6 +428,28 @@ describe("live seat runtime switch", () => {
       expect(grants.get(stagedId)!.binding).toEqual({ runtime: "claude-code", runner: 1, pane: "psmux:seat:%1", panePid: 200 });
       expect(grants.standing(stagedId)).toBe("current");
     });
+    it("an OMP terminal seat switched by rename finds its successor's storage again after an adoption", async () => {
+      const at = (session: string) => `psmux:${Buffer.from(session).toString("base64url")}:%1`;
+      const native = nativeTmux(async () => ({ ok: true, pane: at(SEAT) }));
+      // psmux addresses each pane under its session's name.
+      Object.assign(native, { createSession: vi.fn(async (name: string, _cwd?: string, env?: Record<string, string>) => {
+        panes.set(name, at(name)); sessionEnvs.set(name, { ...env }); return { ok: true };
+      }) });
+      const svc = service({ tmuxAdapter: native }); successorConfirms(svc);
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "omp-tui", reason: "x" })).toMatchObject({ ok: true, changed: true });
+      const staging = (openSwitch() as unknown as { staging_session: string }).staging_session;
+      sessionRegistry.registerClaimedSession(nodeId, SEAT, "adopt");
+      expect(ompSeatLocation(db, SEAT)).toMatchObject({ storageSession: SEAT, pendingAdoption: { storageSession: staging, pane: at(SEAT) } });
+    });
+  });
+
+  it("a tmux switch keeps the seat's identity record, which names the predecessor's own pane", async () => {
+    new SeatIdentityStore(db).upsert({ nodeId, verdict: "unconfirmed", evidenceSource: "pane_process", reason: null, sessionName: SEAT,
+      observedAt: new Date(clock).toISOString(), evidence: { registeredPane: "%0", observedPid: 100, observedPanePid: 100,
+        observedCommand: "codex", matchedLayer: null } });
+    const svc = service(); successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x" })).toMatchObject({ ok: true, changed: true });
+    expect(new SeatIdentityStore(db).getForNode(nodeId)?.evidence.registeredPane).toBe("%0");
   });
 
   it.each([

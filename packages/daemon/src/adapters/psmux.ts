@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, NativeSwitchError, releaseHolds, type NativeSwitch } from "./psmux-switch.js";
+import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, NativeSwitchError, psmuxPaneAddress, releaseHolds, type NativeSwitch } from "./psmux-switch.js";
 import { mkdir as fsMkdir } from "node:fs/promises";
 import { basename as pathBaseName, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path";
 import { promisify } from "node:util";
@@ -272,7 +272,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   protected override runResolved(argv: string[]): Promise<string> { return this.nativeRaw(argv); }
 
   protected override paneAddress(session: string, pane: string): string {
-    return `psmux:${Buffer.from(session).toString("base64url")}:${pane}`;
+    return psmuxPaneAddress(session, pane);
   }
 
   /** psmux's kill-session doesn't end a session named `=name:` (it reports the session still present); `=name` does. */

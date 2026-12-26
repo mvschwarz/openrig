@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { bindNativeSessionName } from "../domain/terminal/native-session-name.js";
 
 // Native psmux has one server per session. A rename preserves the server,
 // processes and launch environment. A cross-server swap-pane is unsupported.
@@ -159,13 +160,25 @@ export async function dropLeakedHolds(registry: string, alive: (pid: number) => 
   }
 }
 
+/** psmux numbers panes per session server, so a pane's address names its session. */
+export function psmuxPaneAddress(session: string, pane: string): string {
+  return `psmux:${Buffer.from(session).toString("base64url")}:${pane}`;
+}
+
+/** Where an exchange left the staged pane: under the seat's name on psmux. A tmux pane id is its server's, and stays. */
+export function exchangedPaneAddress(stagedPane: string, staging: string, canonical: string): string {
+  const staged = psmuxPaneAddress(staging, "");
+  return stagedPane.startsWith(staged) ? psmuxPaneAddress(canonical, stagedPane.slice(staged.length)) : stagedPane;
+}
+
 /** Every prefix has an inverse. Re-read both generations after every rename,
  * including a lost reply. No removal is safe until the final state is proved. */
 export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | "rollback" | "finish", io: Transport) {
   const { canonical, staging, node, oldGeneration, nextGeneration } = pair;
-  // The seat's name goes into psmux's command line and formats as it is. A seat can be bound to member@rig, a legacy
-  // r00- name or a kept one (session-name.ts).
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/.test(canonical) || !/^openrig-switch-[a-z0-9]{26}$/.test(staging)
+  // The seat's name goes into psmux's command line and formats as it is, so it must be the name psmux keeps the
+  // session under. A seat can be bound to member@rig, a legacy r00- name or a kept one (session-name.ts).
+  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(canonical) || bindNativeSessionName(canonical).physical !== canonical
+      || !/^openrig-switch-[a-z0-9]{26}$/.test(staging)
       || !oldGeneration || !nextGeneration || oldGeneration === nextGeneration)
     throw new NativeSwitchError("Unrecognized native switch names or generations.", false);
   const parking = parkingName(staging);
