@@ -372,9 +372,9 @@ export function _resetNeedsCache() { for (const e of kept.values()) e.stop?.(); 
 // newest 50, so every Decided read spent its 20 item reads on them (on one real Core: 31 such asks, 0 kept). A DONE ask's facts are
 // kept for an hour (viewer-free: the row as Core gave it), so each is read about once an hour and the 20 reads reach further back.
 const followed = new Map();   // `${dataDir}\n${daemon}\n${daemonId}\n${askId}` -> { at, row }
-const FOLLOW_TTL = 3_600_000, FOLLOW_KEEP = 5000, FOLLOW_READS = 20, OPEN_LATER_MS = 5 * 60_000;
-/** Asks a History read just found still open (by daemon and id -> when): read after the others for a few minutes, so a bounded read
- *  moves past them to a newly answered one instead of rereading the same open asks every visit. */
+const FOLLOW_TTL = 3_600_000, FOLLOW_KEEP = 5000, FOLLOW_READS = 20;
+/** When a History read last checked an ask it couldn't settle (still open, or unreadable), by daemon and id: the next reads take the
+ *  never-checked asks first, then the longest unchecked, so every one gets its turn within a few visits whatever the gap between them. */
 const stillOpen = new Map();   // tests: as after a restart
 /** After a write that changes what waits (an answer, Later, Withdraw): nothing read before it is served, and no warm read runs on the old context. */
 function forgetWaiting(c, cfg) { const e = kept.get(keyOf(c, cfg)); if (e) { e.good = null; e.failedAt = 0; e.inflight = null; e.last = null; e.gen++; } }
@@ -937,21 +937,22 @@ export async function handle(req, res, args) {
         const it = c.item(row); if (it?.ask?.recorded) forOthers.push({ ...it, stream: c.stream(it.workstream), answeredFor: classify(row.destinationSession, c.who) });
       };
       for (const id of cands) { const row = known(id); if (row) consider(row); }
-      // Asks just found still open go last (for OPEN_LATER_MS), so the bound reaches the others first.
-      const openLately = (/** @type {string} */ id) => { const at = stillOpen.get(fkey(id)); return at !== undefined && Date.now() - at < OPEN_LATER_MS; };
-      const unread = cands.filter((id) => !known(id)), toRead = [...unread.filter((id) => !openLately(id)), ...unread.filter(openLately)], askIds = toRead.slice(0, FOLLOW_READS);
+      // Never checked first, then the longest unchecked (stable otherwise), so the bound moves through every ask in turn.
+      const lastChecked = (/** @type {string} */ id) => stillOpen.get(fkey(id)) ?? -1;
+      const toRead = cands.filter((id) => !known(id)).map((id, i) => ({ id, i })).sort((x, y) => lastChecked(x.id) - lastChecked(y.id) || x.i - y.i).map((x) => x.id), askIds = toRead.slice(0, FOLLOW_READS);
       if (toRead.length > FOLLOW_READS) extra = { ...extra, answeredForBounded: true };   // more asks than one read follows: said, never silent
       let ai = 0;
       await Promise.all(Array.from({ length: Math.min(8, askIds.length) }, async () => {
         for (;;) {
           const id = askIds[ai++]; if (!id) return;
-          let one; try { one = await daemon(`/api/queue/${encodeURIComponent(id)}`); } catch { continue; }
+          const checked = () => { stillOpen.delete(fkey(id)); stillOpen.set(fkey(id), Date.now()); if (stillOpen.size > FOLLOW_KEEP) stillOpen.delete(stillOpen.keys().next().value); };
+          let one; try { one = await daemon(`/api/queue/${encodeURIComponent(id)}`); } catch { checked(); continue; }
           const row = one?.status === 200 && one.body?.qitemId === id ? one.body : null;
-          if (!row) continue;
+          if (!row) { checked(); continue; }   // unreadable: its turn comes round again after the others
           if (row.state === "done") {   // an open ask can still be answered or closed: read again next time
             followed.delete(fkey(id)); followed.set(fkey(id), { at: Date.now(), row }); stillOpen.delete(fkey(id));
             if (followed.size > FOLLOW_KEEP) followed.delete(followed.keys().next().value);
-          } else { stillOpen.set(fkey(id), Date.now()); if (stillOpen.size > FOLLOW_KEEP) stillOpen.delete(stillOpen.keys().next().value); }
+          } else checked();
           consider(row);
         }
       }));

@@ -712,9 +712,9 @@ test("a card answered through the mirror reads 'answered on the network by <name
   assert.notEqual(s.ask.recorded.via, "network"); assert.doesNotMatch(recordedAnswerAttribution(s), /network/);
 });
 
-// History reads at most FOLLOW_READS of the asks copied the "ask" way per visit. Asks it just found still open go last for a few minutes,
-// so twenty open copies never keep a newly answered one out of its answerer's History.
-test("twenty open ask-way copies never keep a card answered on the network out of its answerer's History", async (t) => {
+// History reads at most FOLLOW_READS of the asks copied the "ask" way per visit, never-checked first and then the longest unchecked, so
+// twenty open copies never keep a newly answered one out of its answerer's History, however far apart the visits are.
+async function historyStarvation(t, { unreadable = false } = {}) {
   _resetNeedsCache(); t.after(() => { _resetAgents(); _resetNeedsCache(); });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-mirror-hist-")); t.after(() => { _closeStores(); fs.rmSync(dir, { recursive: true, force: true }); });
   const cfg = { dataDir: dir, daemon: "http://f-hist", daemonId: "daemon-hist-01", roots: { work: dir } };
@@ -745,6 +745,17 @@ test("twenty open ask-way copies never keep a card answered on the network out o
     await needsPlace({ method: "GET", url: "http://x/api/places/needs/items?layer=decided", headers: {} }, {}, { path: "items", viewer: { entityId: "sam", people: PEOPLE.map((p) => ({ id: p.entityId, name: p.displayName })) }, daemon, cfg,
       json: (/** @type {any} */ _r, /** @type {number} */ c, /** @type {any} */ b) => { r.code = c; r.body = b; return true; }, readBody: async () => "{}" });
     return (r.body?.items ?? []).map((/** @type {any} */ i) => i.id); };
+  if (unreadable) for (const c of openIds) delete rows[c];   // the twenty can't be read at all
+  return { visit, done };
+}
+test("twenty open ask-way copies never keep a card answered on the network out of its answerer's History, ten minutes between visits", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-26T09:00:00Z") });
+  const { visit, done } = await historyStarvation(t);
+  const seen = [await visit()]; t.mock.timers.tick(10 * 60_000); seen.push(await visit()); t.mock.timers.tick(10 * 60_000); seen.push(await visit());
+  assert.ok(seen.some((ids) => ids.includes(done)), "within three visits ten minutes apart, Sam's History has the card Sam answered on the network");
+});
+test("twenty unreadable ask-way copies don't stay ahead of an answered one", async (t) => {
+  const { visit, done } = await historyStarvation(t, { unreadable: true });
   const seen = [await visit(), await visit()];
-  assert.ok(seen.some((ids) => ids.includes(done)), "within two visits, Sam's History has the card Sam answered on the network");
+  assert.ok(seen.some((ids) => ids.includes(done)), "the unreadable copies take their turn behind it");
 });
