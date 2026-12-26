@@ -156,12 +156,13 @@ window.harness.run = async () => {
     && [...main.querySelectorAll(".fl-table a")].map((a) => a.getAttribute("href")).join(" ") === "#/files/work/ #/files/media/" && !/Choose a file/.test(main.textContent));
 
   // 9. Leaving: an aborted draw draws nothing more and reads nothing more.
-  side = fresh("side"); const lc = new AbortController(); let rel; const g = new Promise((r) => { rel = r; });
+  side = fresh("side"); const lc = new AbortController(), leavingReads = []; let rel; const g = new Promise((r) => { rel = r; });
+  // Other viewers can finish their media-error probes here; count only this aborted sidebar's own reads.
   H.reads = [];
-  const pending = files.sidebar(side, { root: "work", path: "docs" }, ctxOf(async (u) => { await g; return tree([{ name: "x", dir: false }])(u); }), lc.signal);
-  await wait(10); lc.abort(); rel(); await pending; const n = H.reads.length; await wait(200);
+  const pending = files.sidebar(side, { root: "work", path: "docs" }, ctxOf(async (u) => { leavingReads.push(u); await g; return tree([{ name: "x", dir: false }])(u); }), lc.signal);
+  await wait(10); lc.abort(); rel(); await pending; const n = leavingReads.length; await wait(200);
   check("leaving: nothing is drawn after the route's signal aborts", /Reading the files…/.test(side.textContent) && !side.querySelector(".or-tree"), side.textContent);
-  check("leaving: no reads after the route's signal aborts", H.reads.length === n && n === 1, `${n} -> ${H.reads.length}`);
+  check("leaving: no reads after the route's signal aborts", leavingReads.length === n && n === 1, `${n} -> ${leavingReads.length}: ${JSON.stringify(leavingReads)}`);
   // 10. Another machine's file, in a folder its Core lists as taking changes: Edit, type, Save goes through this Studio's write with the
   // version it was opened at, and the machine holds one new version. A change made there since: the save is refused (nothing saved) and the
   // person's text stays. A save that may have gone through keeps Save off. A folder that doesn't take changes stays read only.

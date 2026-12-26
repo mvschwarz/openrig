@@ -217,6 +217,10 @@ test("another machine's bytes: an open-ended range is one bounded chunk; a slow,
   assert.deepEqual(await call("bytes=0-"), { status: 404, body: { ok: false, why: "This file isn't available on Rosa's laptop." } });
   answer = failed(502, { error: "remote_read_failed", failureClass: "auth-failed" });
   assert.deepEqual(await call("bytes=0-"), { status: 502, body: { ok: false, why: "This Studio couldn't sign in to Rosa's laptop's OpenRig just now." } });
+  for (const contentType of ["application/json", "text/html"]) {
+    answer = () => new Response(contentType === "application/json" ? '{"error":"unauthorized"}' : "Sign in required", { status: 401, headers: { "content-type": contentType } });
+    assert.deepEqual(await call("bytes=0-"), { status: 502, body: { ok: false, why: "This Studio couldn't sign in to Rosa's laptop's OpenRig just now." } }, "an origin or its authentication door's own 401 is sign-in refused, regardless of its body type");
+  }
   answer = failed(503, { error: "files_routes_unavailable" });
   assert.deepEqual(await call("bytes=0-"), { status: 503, body: { ok: false, why: "Rosa's laptop's OpenRig doesn't share files." } });
   answer = failed(500, { error: "read_failed" });
@@ -345,4 +349,14 @@ test("the mirror check: per machine, plain files only, an unreadable copy reads 
   const racing = { get: async () => { const f = path.join(d, "Q/y.txt"), later = new Date("2026-12-20T10:00:09.000Z"); fs.writeFileSync(f, "BBBB"); fs.utimesSync(f, later, later);
     return { status: 200, body: { entries: [{ name: "y.txt", type: "file", size: 4, mtime: iso }] } }; }, raw: async () => new Response("far") };
   assert.equal((await run(createMachineFiles({ machines: TWO }), racing, "a", "y.txt", path.join(d, "Q"))).body, "far");
+});
+
+
+test("an origin authentication door's own 401 says sign-in refused on folder and text reads too", async () => {
+  const { readFailureOf } = await import("../server/places/machinefiles.mjs");
+  assert.equal(readFailureOf({ status: 401, body: { error: "unauthorized" } }), "refused");
+  const { call } = setup(() => ({ status: 401, body: { error: "unauthorized" } }));
+  for (const path of ["/laptop/roots", "/laptop/tree?root=m:laptop:work&path=docs", "/laptop/read?root=m:laptop:work&path=a.md", "/laptop/versions?root=m:laptop:work&path=a.md", "/laptop/resolve?target=/work/a.md"]) {
+    assert.deepEqual(await call(path), { status: 502, body: { ok: false, status: 502, why: "This Studio couldn't sign in to Rosa's laptop's OpenRig just now." } }, path);
+  }
 });

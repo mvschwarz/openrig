@@ -63,6 +63,8 @@ const boundedRange = (range) => {
 export const machineRootOf = (id) => { const m = /^m:([^:]{1,64}):([^:]{1,120})$/.exec(String(id ?? "")); return m && HOST_ID.test(m[1]) && ROOT.test(m[2]) ? { machine: m[1], root: m[2] } : null; };
 /** The forward's own failure class (Core read-through's 502 body). @param {any} r */
 const failureOf = (r) => String(r?.body?.failureClass ?? "");
+/** An origin or its authentication door's own 401, or Core's wrapped failure to sign in there. @param {any} r */
+const refusedSignIn = (r) => r?.status === 401 || failureOf(r) === "auth-failed";
 /** Core's refusal of the read-through itself (an older Core, before files crossed). @param {any} r */
 const older = (r) => r?.status === 403 && /read_through/.test(String(r.body?.error ?? ""));
 const unreachable = (/** @type {any} */ r) => !r || r.status === 0 || ((r.status === 502 || r.status === 504) && failureOf(r) !== "auth-failed");
@@ -70,7 +72,7 @@ const unreachable = (/** @type {any} */ r) => !r || r.status === 0 || ((r.status
  *  "unreachable" (no answer, or Core couldn't reach it), "older" (a Core on either side that doesn't carry files across), "refused" (this
  *  Studio's OpenRig couldn't sign in there), "none" (that OpenRig shares no files), else "answer" (the machine answered no: not there, or
  *  outside what it shares). @param {any} r */
-export const readFailureOf = (r) => unreachable(r) ? "unreachable" : older(r) ? "older" : failureOf(r) === "auth-failed" ? "refused"
+export const readFailureOf = (r) => unreachable(r) ? "unreachable" : older(r) ? "older" : refusedSignIn(r) ? "refused"
   : r.status === 503 && r.body?.error === "files_routes_unavailable" ? "none" : "answer";
 
 /** @param {{ machines?: any }} [o] */
@@ -94,7 +96,7 @@ export function createMachineFiles({ machines = machinesDefault } = {}) {
     const down = known.reach === "unreachable";
     const fail = (/** @type {any} */ r) => down || unreachable(r) ? json(503, { ok: false, status: 503, why: MWORDS.unreachable(name) })
       : older(r) ? json(409, { ok: false, status: 409, older: true, why: MWORDS.older(name) })
-      : failureOf(r) === "auth-failed" ? json(502, { ok: false, status: 502, why: MWORDS.refused(name) })
+      : refusedSignIn(r) ? json(502, { ok: false, status: 502, why: MWORDS.refused(name) })
       : r.status === 503 && r.body?.error === "files_routes_unavailable" ? json(200, { ok: false, none: true, why: MWORDS.noFiles(name) })
       : json(r.status === 400 || r.status === 403 || r.status === 404 ? 404 : 502, { ok: false, why: MWORDS.notHere(name) });
     if (verb === "roots") {
@@ -199,6 +201,11 @@ export function createMachineFiles({ machines = machinesDefault } = {}) {
       // reached, or an older Core; only that machine's own "no" is a 404.
       // A start past the end is that machine's own 416, passed on with its Content-Range (taken before any failure's body is read).
       if (r?.status === 416 && typeof bytes === "function") { await bytes(r, rel); return true; }
+      // An origin's authentication door may answer 401 itself (JSON or HTML), passed through by Core without a failure-class wrapper.
+      if (refusedSignIn(r)) {
+        await r.body?.cancel().catch(() => {});
+        return json(502, { ok: false, why: MWORDS.refused(name) }), true;
+      }
       if (r && !r.ok && r.status !== 206 && r.status !== 404) {
         const b = await r.json().catch(() => null), failed = { status: r.status, body: b };
         if (down) return json(503, { ok: false, why: MWORDS.unreachable(name) }), true;
@@ -207,7 +214,7 @@ export function createMachineFiles({ machines = machinesDefault } = {}) {
         // That machine's own answer (a path outside its folders, a file it couldn't read, no files shared) and a sign-in refused there are
         // said as its other reads say them (fail, above), never as "couldn't be reached"; a read of bytes never answers 200 here.
         if (typeof b?.error === "string") {
-          const refused = failureOf(failed) === "auth-failed", none = r.status === 503 && b.error === "files_routes_unavailable";
+          const refused = refusedSignIn(failed), none = r.status === 503 && b.error === "files_routes_unavailable";
           return json(refused ? 502 : none ? 503 : r.status === 400 || r.status === 403 ? 404 : 502, { ok: false, why: refused ? MWORDS.refused(name) : none ? MWORDS.noFiles(name) : MWORDS.notHere(name) }), true;
         }
       }
