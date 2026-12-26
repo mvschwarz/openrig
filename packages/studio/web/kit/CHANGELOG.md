@@ -1,5 +1,15 @@
 # OpenRig UI kit: changelog
 
+## 1.33.0 (2026-12-26)
+
+- **A text field's border can be seen (tokens.css `--or-field-ring`, `--or-field-edge`):** in the app scope, `.or-input`, the bare fields in
+  `.or-form` (a plain select too) and `.or-search` draw their border at 3:1 or more on the base, panel and raised surfaces, where the control
+  ring gave about 1.5:1. Buttons and `.or-select` keep the control ring, and public pages keep their values.
+- **More contrast when the system asks for it (tokens.css, `prefers-contrast: more`):** in the app scope, the quiet lines and
+  rings take the field ring's value, and field borders and quiet text go up a step.
+- **The selected tree row's count (components.css):** `.or-tree-count` and `.or-tree-meta` are in the muted ink there, since the placeholder
+  ink is 4.40:1 on the selected surface.
+
 ## 1.32.1 (2026-12-21)
 
 - **An agent's full address makes a link (`crossing.mjs` `networkAgentHref`):** the agent it names may be its whole address,

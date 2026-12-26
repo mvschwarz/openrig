@@ -27,7 +27,7 @@ export const COMPONENTS_CSS = `/* OpenRig UI kit: THE component rules. One field
 }
 .or-input, :where(.or-form) :where(input:not([type="checkbox"], [type="radio"], [type="hidden"], [type="submit"], [type="button"], [type="file"], [type="range"], [type="color"]), select, textarea) {
   box-sizing: border-box; min-height: var(--or-target); padding: 12px 14px; margin: 0;
-  background: var(--or-panel); color: var(--or-text); border: 0; border-radius: var(--or-radius-control); box-shadow: var(--or-edge);
+  background: var(--or-panel); color: var(--or-text); border: 0; border-radius: var(--or-radius-control); box-shadow: var(--or-field-edge, var(--or-edge));
   font: var(--or-data-weight, 400) var(--or-data-size)/var(--or-data-lh) var(--or-sans); appearance: none;   /* the body font
   (names and emails are words), the design system's data size, 48px tall like its buttons */
 }
@@ -448,7 +448,7 @@ button.or-link { appearance: none; margin: 0; padding: 0; border: 0; background:
 :where(openrig-shell, .or-app) .or-search { width: 100%; margin: 0; }
 :where(openrig-shell, .or-app) .or-search > :is(.or-icon, or-icon):first-child { position: absolute; left: 9px; width: 14px; height: 14px; color: var(--or-placeholder); pointer-events: none; }
 :where(openrig-shell, .or-app) .or-search input { height: 30px; min-height: 30px; padding: 0 30px 0 29px; background: none; border-radius: var(--or-radius-control);
-  box-shadow: var(--or-edge); font: 400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans); }
+  box-shadow: var(--or-field-edge); font: 400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans); }
 :where(openrig-shell, .or-app) .or-search.lg input { height: 34px; min-height: 34px; padding-left: 32px; font-size: var(--or-label-size); }
 :where(openrig-shell, .or-app) .or-search.lg > :is(.or-icon, or-icon):first-child { left: 10px; }
 :where(openrig-shell, .or-app) .or-search .or-search-clear { right: 3px; width: 24px; height: 24px; color: var(--or-placeholder); }
@@ -549,6 +549,7 @@ button.or-link { appearance: none; margin: 0; padding: 0; border: 0; background:
 .or-tree-sub { color: var(--or-muted); }   /* "· OpenRig hosts" after a location's name */
 .or-tree-count, .or-tree-meta { flex: none; margin-left: 6px; color: var(--or-placeholder); font-size: var(--or-tag-size); line-height: var(--or-tag-lh); }
 .or-tree-count { font-variant-numeric: tabular-nums; }
+.or-tree-row:is(.selected, :has(> .or-tree-item:is([aria-current="page"], [aria-current="true"], [aria-selected="true"]))) :is(.or-tree-count, .or-tree-meta) { color: var(--or-muted); }   /* --or-placeholder is 4.40:1 on the selected surface */
 /* An open row's count and dot give way to the rows it shows; a closed row keeps them (1.15.0). */
 .or-tree-row:has(> .or-tree-toggle[aria-expanded="true"]) > .or-tree-item > :is(.or-tree-count, .or-dot) { display: none; }
 .or-tree-item > .or-dot { margin: 0 1px 0 8px; }

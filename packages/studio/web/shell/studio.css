@@ -18,11 +18,14 @@
   --featured:#1d1c16; --route:#735538; --prop:#8fb7ff; --prop-s:#17202e; --term:#0c0d0b; --term-ink:#cfd3c6;
   color-scheme:dark;
 }
+/* The names above resolve on :root, outside the kit's app scope, so its higher-contrast values are taken here. */
+@media (prefers-contrast:more){openrig-shell{--edge:var(--or-line);--dim:var(--or-dim)}}
 *{box-sizing:border-box}
 p,li{text-wrap:pretty}
 html,body{background:var(--bg);color:var(--ink)}
 body{font:400 16px/24px var(--sans);-webkit-font-smoothing:antialiased}
 button,input,textarea{font:inherit;color:inherit}
+.ask-card textarea::placeholder,.v2a-cbox textarea::placeholder{color:var(--or-placeholder)}   /* the browser's own grey is under 4.5:1 here */
 button{cursor:pointer;background:none;border:0;padding:0;text-align:inherit}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -200,7 +203,9 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 .stt[aria-pressed="true"]{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
 .stt .n{font:400 21px/28px var(--sans);font-variant-numeric:tabular-nums}
 .ask-card{border-radius:var(--r8);background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge)}
-.ask-card.open{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
+/* The open card stands out on its own (ring, raised surface, shadow); nothing around it fades. */
+.ask-card.open{box-shadow:inset 0 0 0 2px var(--or-accent-edge),var(--or-shadow-1);background:var(--or-raised)}
+@media (forced-colors:active){.ask-card.open{outline:2px solid Highlight;outline-offset:-2px}}
 .ask-card .hd{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:16px 16px;cursor:pointer}
 .ask-card .hd b{font-weight:500;font-size:16px;line-height:24px;display:block}
 .meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:4px}
@@ -224,7 +229,7 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 .st8{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);align-self:flex-end}
 .composer{padding:12px 12px 12px;box-shadow:inset 0 1px 0 var(--edge);display:flex;flex-direction:column;gap:8px}
 .composer .box{display:flex;gap:8px;align-items:flex-end}
-.composer textarea{flex:1;min-height:44px;max-height:120px;resize:none;border:0;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--bg);padding:12px 12px;font-size:14px;line-height:24px}
+.composer textarea{flex:1;min-height:44px;max-height:120px;resize:none;border:0;border-radius:var(--r4);box-shadow:var(--or-field-edge);background:var(--bg);padding:12px 12px;font-size:14px;line-height:24px}
 
 /* Command palette */
 .scrim{position:absolute;inset:0;background:rgba(8,9,7,.6);z-index:20;display:flex;justify-content:center;align-items:flex-start;padding-top:72px}
@@ -1071,7 +1076,7 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 .v2a-tabs{margin-top:4px}
 /* The chat box: one rounded box, the words on top, its bar inside (the request option, how to send, Send); a quiet ring on focus, never a
    thick one around the textarea alone. */
-.v2a-composer .box.v2a-cbox{display:flex;flex-direction:column;align-items:stretch;gap:0;border-radius:12px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);transition:box-shadow .15s ease}
+.v2a-composer .box.v2a-cbox{display:flex;flex-direction:column;align-items:stretch;gap:0;border-radius:12px;background:var(--or-panel);box-shadow:var(--or-field-edge);transition:box-shadow .15s ease}
 .v2a-composer .box.v2a-cbox:focus-within{box-shadow:inset 0 0 0 1px var(--or-muted),0 0 0 3px color-mix(in srgb,var(--or-signal) 18%,transparent)}
 .v2a-composer .v2a-cbox textarea{flex:none;width:100%;min-height:44px;max-height:240px;field-sizing:content;padding:12px 16px 4px;border:0;border-radius:12px 12px 0 0;background:none;box-shadow:none;resize:none;color:var(--or-text);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
 .v2a-composer .v2a-cbox textarea:focus,.v2a-composer .v2a-cbox textarea:focus-visible{outline:none;box-shadow:none}

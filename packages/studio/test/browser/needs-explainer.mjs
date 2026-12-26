@@ -1,4 +1,4 @@
-// The explainer-first Needs you in a real browser. Open a card (the rest dims), see
+// The explainer-first Needs you in a real browser. Open a card (it stands out; nothing fades), see
 // how it came up, ask the owner inside the card, read the answer there, decide, and see today's session when nothing is left.
 import needs from "/web/places/needs/index.mjs";
 
@@ -73,11 +73,11 @@ window.harness.run = async () => {
   await open(A);
   const opened = $(".ask-card.open"), other = $$(".ask-card").find((c) => !c.classList.contains("open"));
   const side = document.getElementById("slot-side");
-  // Wait for the actual dim, bounded: a loaded headless browser may paint the transition after a fixed 300 ms has already elapsed.
-  await until(() => Number(getComputedStyle(other).opacity) < 0.6 && Number(getComputedStyle(side).opacity) < 0.6, 2000);
-  check("an open card dims the rest of the list", !!$(".feed.focus") && Number(getComputedStyle(other).opacity) < 0.6 && getComputedStyle(opened).opacity === "1", other && getComputedStyle(other).opacity);
-  check("the dimmed card is still reachable (no inert, no aria-hidden)", !other.closest("[inert],[aria-hidden=true]"));
-  check("the Needs you sidebar dims too", Number(getComputedStyle(side).opacity) < 0.6, getComputedStyle(side).opacity);
+  await wait(400);   // past the card's transitions
+  const look = (el) => { const s = getComputedStyle(el); return { bg: s.backgroundColor, ring: s.boxShadow, opacity: s.opacity }; };
+  check("an open card stands out: its own surface and ring", look(opened).bg !== look(other).bg && look(opened).ring !== look(other).ring, JSON.stringify([look(opened), look(other)]));
+  check("the other cards and the sidebar stay at full strength", look(other).opacity === "1" && look(side).opacity === "1", `${look(other).opacity} ${look(side).opacity}`);
+  check("the other cards stay reachable (no inert, no aria-hidden)", !other.closest("[inert],[aria-hidden=true]"));
   check("a closed card has no settled count", !other.textContent.includes("settled"));
   check("the card says how it came up", opened.textContent.includes("Came up through builder → payments-lead · 3 already settled below you"), $(".path")?.textContent);
   const ask = $("[data-tstart]");
@@ -178,7 +178,7 @@ window.harness.run = async () => {
   check("the answer carries decision { title, kind, reach }", JSON.stringify(H.answers[0].decision) === JSON.stringify({ title: "Refund limit: US$200", kind: "standing", reach: "project" }), JSON.stringify(H.answers[0].decision));
   check("the closed card says 'Saved to Decisions →'", await until(() => [...host().querySelectorAll("a.lnk")].some((a) => a.textContent === "Saved to Decisions →")));
   // Deciding moves on to the next card (click through), or brings the list back when none is left.
-  check("deciding moves on: the next card opens, or the list comes back", await until(() => !$(".feed.focus") || /"open":"(?!B)/.test(decodeURIComponent(String(H.went ?? "")))), H.went);
+  check("deciding moves on: the next card opens, or the list comes back", await until(() => !$(".ask-card.open") || /"open":"(?!B)/.test(decodeURIComponent(String(H.went ?? "")))), H.went);
   // The last card, then nothing is waiting: the session line.
   await open(B); $("[data-opt][data-o='b']").click(); await wait(50); $("[data-decide]").click();
   check("the session line when nothing waits", await until(() => /2 decisions · 1 minute · 0 waiting on you/.test(host().textContent)), host().textContent.slice(0, 300));

@@ -14,7 +14,7 @@ section.sec .lnkin{color:var(--ink);text-decoration:underline;text-underline-off
 section.sec .gone{color:var(--dim)}
 /* Needs you: answering in your own words, withdrawing, and observed outcomes. */
 .ask-card label.own{display:flex;flex-direction:column;gap:4px;min-height:0;box-shadow:none;background:none;padding:0}
-.ask-card textarea,.ask-card .withdraw input{width:100%;background:var(--bg);color:var(--ink);border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);border:0;padding:8px 12px;font:400 16px/24px var(--sans);resize:vertical}
+.ask-card textarea,.ask-card .withdraw input{width:100%;background:var(--bg);color:var(--ink);border-radius:var(--r4);box-shadow:var(--or-field-edge);border:0;padding:8px 12px;font:400 16px/24px var(--sans);resize:vertical}
 .ask-card textarea:focus-visible,.ask-card .withdraw input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .ask-card .withdraw{display:flex;flex-direction:column;gap:8px}
 .ask-card .why p{margin:0 0 8px;color:var(--muted);font-size:16px;line-height:24px;max-width:54ch}
@@ -37,12 +37,7 @@ section.sec .latest-rows .lnkin{text-decoration:none}
 section.sec .latest-rows .lnkin:hover,section.sec .latest-rows .lnkin:focus-visible{text-decoration:underline}
 .latest-rows .sub{white-space:nowrap}
 
-/* Focus while deciding (visual only, the other cards stay reachable), the owner's thread inside the
-   card, the path a question came up through and today's session when nothing is waiting. */
-.feed.focus>.ask-card:not(.open){opacity:.45;transition:opacity .2s ease}
-.feed.focus>.ask-card:not(.open):hover,.feed.focus>.ask-card:not(.open):focus-within{opacity:.85}
-/* The same specificity as the dim above (:not(.open)), or reduced motion never applied (computed 0.2s under reduce). */
-@media (prefers-reduced-motion: reduce){ .feed.focus>.ask-card,.feed.focus>.ask-card:not(.open){transition:none} }
+/* The owner's thread inside the card, the path a question came up through and today's session when nothing is waiting. */
 .ask-card .thread{display:flex;flex-direction:column;gap:10px;padding:4px 0}
 .ask-card .tmsg{display:flex;flex-direction:column;gap:2px;min-width:0;max-width:85%;align-self:flex-start}
 .ask-card .tmsg.me{align-self:flex-end;align-items:flex-end}
@@ -52,9 +47,6 @@ section.sec .latest-rows .lnkin:hover,section.sec .latest-rows .lnkin:focus-visi
 .ask-card .tmsg .tx p{margin:0 0 4px;color:var(--ink)}
 .ask-card .tmsg.me .tx{background:var(--or-raised, var(--panel));box-shadow:inset 0 0 0 1px var(--edge);padding:6px 12px;border-radius:var(--r8);white-space:pre-wrap}
 .ask-card .path{display:block;margin:0}
-#slot-side.needs-dim{opacity:.45;transition:opacity .2s ease}
-#slot-side.needs-dim:hover,#slot-side.needs-dim:focus-within{opacity:.85}
-@media (prefers-reduced-motion: reduce){ #slot-side.needs-dim{transition:none} }
 .session{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;padding:16px 0}
 /* Trust over time: small single-series bar charts on the same days, from zero; recessive axis, ink bars. */
 .trust-chart{margin:8px 0 0;display:flex;flex-direction:column;gap:4px}
@@ -96,7 +88,7 @@ section.sec .latest-rows .lnkin:hover,section.sec .latest-rows .lnkin:focus-visi
 .ask-card textarea[data-own]{field-sizing:content;min-height:44px;max-height:240px}
 .ask-card .nd-term{margin:0}
 .ask-card .dsave p{margin:0}
-.ask-card .dsave input[type="text"]{width:100%;background:var(--bg);color:var(--ink);border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);border:0;padding:6px 10px;font:400 15px/22px var(--sans)}
+.ask-card .dsave input[type="text"]{width:100%;background:var(--bg);color:var(--ink);border-radius:var(--r4);box-shadow:var(--or-field-edge);border:0;padding:6px 10px;font:400 15px/22px var(--sans)}
 .ask-card .dkind{display:flex;gap:8px;align-items:center;min-height:0;box-shadow:none;background:none;padding:0;font-size:14px}
 /* The front page: a masthead, the decisions strip, a lead story, a card per
    workstream, Headlines only with mark-as-read, and the sidebar's map. Visual pass: a
@@ -169,7 +161,7 @@ section.sec .latest-rows .lnkin:hover,section.sec .latest-rows .lnkin:focus-visi
    the decision row set apart, a focus ring you can see from across the room, and a session line that reads as the finish. Visual only:
    no data-*, role or aria-* changes. */
 .feed{gap:10px}
-.feed>.ask-card{transition:box-shadow .18s ease,background-color .18s ease,opacity .2s ease}
+.feed>.ask-card{transition:box-shadow .18s ease,background-color .18s ease}
 .feed>.ask-card:not(.open):hover{box-shadow:inset 0 0 0 1px var(--muted)}
 .feed>.ask-card:not(.open) .hd:hover{background:none}
 .ask-card .hd{padding:14px 16px}

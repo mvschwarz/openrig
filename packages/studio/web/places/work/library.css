@@ -29,7 +29,7 @@
 .lib-menu > .lib-back{color:var(--or-muted)}
 .lib-menuhead{margin:0;padding:4px 8px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 .lib-menu.editing{min-width:min(360px,70vw);gap:8px;padding:8px}
-.lib-edit{width:100%;box-sizing:border-box;padding:6px 8px;border:0;border-radius:var(--r4);background:var(--or-base);color:var(--or-text);box-shadow:inset 0 0 0 1px var(--or-line);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.lib-edit{width:100%;box-sizing:border-box;padding:6px 8px;border:0;border-radius:var(--r4);background:var(--or-base);color:var(--or-text);box-shadow:var(--or-field-edge);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
 .lib-edit:focus-visible{outline:var(--or-focus);outline-offset:2px}
 .lib-editacts{display:flex;align-items:center;gap:12px}
 @media (max-width:560px){.lib-row{grid-template-columns:minmax(0,1fr)}.lib-fix{align-items:flex-start}}
