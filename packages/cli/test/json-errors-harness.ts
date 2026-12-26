@@ -7,11 +7,15 @@ import path from "node:path";
 import { createProgram } from "../src/index.js";
 import { runProgram } from "../src/cli-error.js";
 
-export async function runRig(args: string[]): Promise<{ out: string; err: string; code: number }> {
+/** `seed` writes into the fresh OPENRIG_HOME before the command runs (a run record, say). */
+export async function runRig(args: string[], opts: { seed?: (home: string) => void } = {}): Promise<{ out: string; err: string; code: number }> {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "json-errors-"));
   vi.stubEnv("OPENRIG_HOME", home); vi.stubEnv("HOME", home);
   vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:59999"); vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
   vi.stubEnv("OPENRIG_SESSION_NAME", ""); vi.stubEnv("RIGGED_SESSION_NAME", ""); vi.stubEnv("TMUX", ""); vi.stubEnv("TMUX_PANE", "");
+  // A headers file inherited from the shell that can't be read would leave the daemon unverified before the closed port is probed.
+  vi.stubEnv("OPENRIG_HEADERS_FILE", "");
+  opts.seed?.(home);
   const out: string[] = []; const err: string[] = [];
   const log = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { out.push(a.join(" ")); });
   const error = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { err.push(a.join(" ")); });
