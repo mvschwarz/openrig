@@ -46,6 +46,8 @@ const EXPECTED_SKILLS = [
   "loading-addressable-markdown",
   "messaging-the-human",
   "mission-slice-sop",
+  // A person's Needs you notes, distilled from what they did with their cards (the Operator's daily reminder).
+  "needs-notes",
   "openrig-operating-model",
   "openrig-skills",
   "openrig-user",

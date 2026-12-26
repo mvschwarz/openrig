@@ -1,0 +1,112 @@
+// The needs-notes skill's script against a fake `rig` that answers as Core does: the participants view, a person's notes and their
+// signals, the watchdog list and register, and config get. Names are invented.
+import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+// @ts-expect-error the packaged skill's script is plain JavaScript
+import { activeReminders, cardLine, ensureReminder, gather, gatherText, isDue, signalCount } from "../assets/plugins/openrig-core/skills/needs-notes/scripts/needs-notes.mjs";
+
+const NOW = Date.parse("2026-12-26T12:00:00.000Z");
+const card = (o: Record<string, unknown> = {}) => ({ qitemId: "q", title: "A card", asker: "dev-build@lab", kind: "decision", tags: {}, createdAt: "2026-12-25T10:00:00.000Z",
+  open: false, stale: false, acts: [], signals: [], ...o });
+const read = (cards: unknown[], extra: Record<string, unknown> = {}) => ({ ok: true, since: "2026-12-20T00:00:00.000Z", cards, truncated: false,
+  counts: { cards: cards.length, answered: 0, open: 0, stale: 0, more: 0, fewer: 0, later: 0, declined: 0, "already-done": 0 }, ...extra });
+
+function fakeRig(o: { people?: unknown[]; notes?: Record<string, unknown>; signals?: Record<string, unknown>; jobs?: unknown; operator?: string | null; registered?: string[][] } = {}) {
+  return (args: string[]) => {
+    const a = args.join(" ");
+    if (a === "gateway participants --json") return { participants: o.people ?? [] };
+    if (a.startsWith("gateway human notes show ")) return o.notes?.[args[4]!] ?? { ok: true, text: "", revision: "", bytes: 0, last: null, history: [] };
+    if (a.startsWith("gateway human signals ")) return o.signals?.[args[3]!] ?? read([]);
+    if (a === "watchdog list --json --full") { if (o.jobs === "fail") throw new Error("daemon down"); return o.jobs ?? []; }
+    if (a === "config get agents.operator_session --json") return { value: o.operator ?? null, source: "default" };
+    if (args[0] === "watchdog" && args[1] === "register") { o.registered?.push(args); return { jobId: "job-1" }; }
+    throw new Error(`unexpected rig ${a}`);
+  };
+}
+const maya = { id: "maya", kind: "person", displayName: "Maya", policy: [{ source: "maya", text: "Refunds come to me." }] };
+
+describe("needs-notes: who's due", () => {
+  it("counts each answered or closed card, each card left open a week, and each signal", () => {
+    expect(signalCount(read([card({ answer: { choices: ["Yes"] }, signals: [{ signal: "fewer" }] }), card({ open: true, stale: true }), card({ open: true })]))).toBe(3);
+  });
+
+  it("is due at 10 new signals, or after a week with at least one; never with none", () => {
+    const ten = read(Array.from({ length: 10 }, () => card({ answer: { words: "ok" } })));
+    expect(isDue(ten, { last: { at: "2026-12-26T00:00:00.000Z" } }, NOW)).toMatchObject({ due: true, signals: 10 });
+    expect(isDue(read([card({ answer: { words: "ok" } })]), { last: { at: "2026-12-18T00:00:00.000Z" } }, NOW)).toMatchObject({ due: true, signals: 1 });
+    expect(isDue(read([card({ answer: { words: "ok" } })]), { last: { at: "2026-12-24T00:00:00.000Z" } }, NOW)).toMatchObject({ due: false });
+    // Before the first distill, the week counts from the oldest card.
+    expect(isDue(read([card({ answer: { words: "ok" }, createdAt: "2026-12-10T00:00:00.000Z" })]), { last: null }, NOW)).toMatchObject({ due: true });
+    expect(isDue(read([]), { last: { at: "2026-01-01T00:00:00.000Z" } }, NOW)).toMatchObject({ due: false, why: "nothing new" });
+  });
+});
+
+describe("needs-notes: gather", () => {
+  it("prints each person due: their notes and revision, their own policy, each card, and the exact save command", () => {
+    const signals = { maya: read([
+      card({ title: "README edit", answer: { choices: ["Merge it"] }, answeredAfterSeconds: 40, tags: { project: "shop" }, signals: [{ signal: "fewer", words: "README edits never need me" }] }),
+      card({ title: "Old ask", kind: "update", open: true, stale: true }),
+    ], { counts: { cards: 2, answered: 1, open: 1, stale: 1, more: 0, fewer: 1, later: 0, declined: 0, "already-done": 0 } }) };
+    const notes = { maya: { ok: true, text: "## Bring me\n- Refunds over $500.\n", revision: "abc123", bytes: 34, last: { at: "2026-12-10T00:00:00.000Z", by: "maya@external", kind: "person" }, history: [] } };
+    const result = gather(fakeRig({ people: [maya, { id: "ops", kind: "shared-channel" }], notes, signals }), { now: NOW });
+    expect(result.people.map((p: { person: string }) => p.person)).toEqual(["maya"]);
+    const text = gatherText(result);
+    expect(text).toContain("# Maya (maya): due, 3 new signals over 16 days");
+    expect(text).toContain("Their notes now (revision abc123, 34 bytes; last changed 2026-12-10T00:00:00.000Z by maya@external, person):");
+    expect(text).toContain("They've edited their notes themselves: keep their own lines as they wrote them.");
+    expect(text).toContain("- (maya) Refunds come to me.");
+    expect(text).toContain(`- "README edit" (decision from dev-build@lab, project:shop): chose "Merge it"; after 40s; fewer like this: "README edits never need me"`);
+    expect(text).toContain(`- "Old ask" (update from dev-build@lab): left open over a week`);
+    expect(text).toContain(`rig gateway human notes set maya --file <notes> --archive-file <archive> --expect "abc123" --reason "<one sentence>"`);
+  });
+
+  it("says nobody is due when nobody is, and names why for each", () => {
+    const text = gatherText(gather(fakeRig({ people: [maya] }), { now: NOW }));
+    expect(text).toBe("Nobody is due a distill. You're done.\nNot due: maya (nothing new).");
+  });
+
+  it("a person named that isn't registered, or an unreadable participants view, is an error", () => {
+    expect(gather(fakeRig({ people: [maya] }), { person: "rosa" })).toEqual({ error: "rosa isn't a registered person" });
+    expect(gather(() => { throw new Error("daemon down"); })).toMatchObject({ error: expect.stringContaining("daemon down") });
+  });
+
+  it("a card line says what the person did in their terms", () => {
+    expect(cardLine(card({ title: "Rerun", closed: { state: "done", as: "dismissed", at: "x" }, signals: [{ signal: "already-done" }] }))).toBe(`- "Rerun" (decision from dev-build@lab): dismissed it; already done`);
+    expect(cardLine(card({ answer: { words: "Later" }, answeredAfterSeconds: 900 }))).toBe(`- "A card" (decision from dev-build@lab): said "Later"; after 15 min`);
+  });
+});
+
+describe("needs-notes: the daily reminder", () => {
+  it("registers one for the Operator (agents.operator_session, else operator-agent@kernel), and nothing when one is active", () => {
+    const registered: string[][] = [], written: Array<[string, string]> = [];
+    const write = (f: string, t: string) => { written.push([f, t]); };
+    expect(ensureReminder(fakeRig({ registered }), { specDir: "/s", write })).toEqual({ ok: true, existing: false, jobId: "job-1", target: "operator-agent@kernel" });
+    expect(registered[0]).toEqual(["watchdog", "register", "--spec", "/s/needs-notes-daily.yaml", "--policy", "periodic-reminder", "--target-session", "operator-agent@kernel",
+      "--interval-seconds", "86400", "--registered-by", "operator-agent@kernel", "--json"]);
+    expect(written[0]![1]).toMatch(/^policy: periodic-reminder\ntarget:\n  session: operator-agent@kernel\nmessage: ".*needs-notes\.mjs gather.*"\n$/);
+    expect(ensureReminder(fakeRig({ operator: "ops-agent@home", registered }), { specDir: "/s", write, by: "openrig-studio" })).toMatchObject({ target: "ops-agent@home" });
+    expect(registered[1]).toContain("openrig-studio");
+
+    const jobs = [{ jobId: "job-9", policy: "periodic-reminder", state: "active", targetSession: "operator-agent@kernel", specYaml: written[0]![1] }];
+    expect(activeReminders(fakeRig({ jobs }))).toEqual([{ jobId: "job-9", target: "operator-agent@kernel" }]);
+    expect(ensureReminder(fakeRig({ jobs, registered }), { specDir: "/s", write })).toEqual({ ok: true, existing: true, jobId: "job-9", target: "operator-agent@kernel" });
+    expect(ensureReminder(fakeRig({ jobs: "fail", registered }), { specDir: "/s", write })).toMatchObject({ ok: false });
+    expect(registered).toHaveLength(2);
+  });
+
+  it("runs as a plain command through a fake rig on PATH: gather and setup", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-notes-skill-"));
+    try {
+      const fake = path.join(dir, "rig");
+      fs.writeFileSync(fake, `#!/bin/sh\ncase "$*" in\n  "gateway participants --json") echo '{"participants":[]}';;\n  "watchdog list --json --full") echo '[]';;\n  "config get agents.operator_session --json") echo '{"value":null}';;\n  "watchdog register"*) echo '{"jobId":"job-7"}';;\n  *) echo "unexpected $*" >&2; exit 3;;\nesac\n`, { mode: 0o755 });
+      const script = path.resolve(__dirname, "../assets/plugins/openrig-core/skills/needs-notes/scripts/needs-notes.mjs");
+      const env = { ...process.env, RIG_BIN: fake, OPENRIG_HOME: dir };
+      expect(execFileSync(process.execPath, [script, "gather"], { env, encoding: "utf8" }).trim()).toBe("No people are registered, so there are no notes to keep.");
+      expect(execFileSync(process.execPath, [script, "setup", "--register"], { env, encoding: "utf8" }).trim()).toBe("Registered the daily reminder for operator-agent@kernel (job job-7).");
+      expect(fs.existsSync(path.join(dir, "needs-notes", "needs-notes-daily.yaml"))).toBe(true);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});

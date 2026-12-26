@@ -56,6 +56,7 @@ These are auto-delivered to every rig; their name+description are already in you
 - **delegating-work** — deciding who should do a task (you, a spawned subagent, or a durable peer seat that already holds the context), and how to brief the agent you hand it to, which depends on the model it runs.
 - **decisions** — you pick up or are handed a row, are about to choose a tool, design or scope, or are about to ask a person to decide. Lists the decisions people already made for your work and area, so you follow them instead of asking again, and how to cite the one you act on.
 - **digests** — your daily reminder says to write your team's post, a workstream journal or today's front page, or you're asked to post to the Press. Writes the Press, which people read on Studio's Home, from the day's real work.
+- **needs-notes** — your daily reminder says to update people's Needs you notes, or you're asked to distill what a person's cards taught you. Gathers what each person did with their cards and how to rewrite their notes, which agents read before raising a card.
 - **loading-addressable-markdown** — a task names Markdown as `path#h2-slug` or `path#h2-slug/h3-slug` outside the context-pack library.
 - **session-compaction-and-restore** — preparing for, or recovering from, compaction (any runtime). The write- and read-side protocol.
 - **queue-handoff** — you're passing durable work to another seat or ending your turn. The queue is the work ledger, not chat.
