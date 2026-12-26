@@ -115,6 +115,22 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(() => store.set("transport.retry_cap_ms", "120001")).toThrow(/1 and 120000/);
   });
 
+  it("resolves the Codex pre-review window off by default, clamps out-of-range integers, and rejects fractional/junk input", () => {
+    const store = new SettingsStore(configPath);
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 0, source: "default" });
+    store.set("runtime.codex.prereview_window_seconds", "45");
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 45, source: "file" });
+    process.env.OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS = "30";
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 30, source: "env" });
+    delete process.env.OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS;
+    store.set("runtime.codex.prereview_window_seconds", "121");
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 120, source: "file" });
+    store.set("runtime.codex.prereview_window_seconds", "-1");
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 0, source: "file" });
+    expect(() => store.set("runtime.codex.prereview_window_seconds", "1.5")).toThrow(/whole number/);
+    expect(() => store.set("runtime.codex.prereview_window_seconds", "45junk")).toThrow(/whole number/);
+  });
+
   it("rejects fractional and suffixed transport retry values, keeping the existing file", () => {
     writeFileSync(configPath, JSON.stringify({ transport: { retryBaseMs: 400, retryCapMs: 120000, retryAttempts: 20 } }));
     const store = new SettingsStore(configPath);
@@ -220,6 +236,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "feed.subscriptions.audit_log",
       // plugin-primitive Phase 3a slice 3.5 — Codex feature flag.
       "runtime.codex.hooks_enabled",
+      "runtime.codex.prereview_window_seconds",
       "runtime.readiness_timeout_seconds",
       // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10.
       "policies.claude_compaction.preparation_root",

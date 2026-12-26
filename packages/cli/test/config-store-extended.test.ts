@@ -185,6 +185,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "feed.subscriptions.audit_log",
       // plugin-primitive Phase 3a slice 3.5 — Codex feature flag.
       "runtime.codex.hooks_enabled",
+      "runtime.codex.prereview_window_seconds",
       "runtime.readiness_timeout_seconds",
       // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10.
       "policies.claude_compaction.preparation_root",
@@ -424,6 +425,23 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     expect(store.resolveWithSource("runtime.readiness_timeout_seconds")).toMatchObject({ value: 60, source: "env" });
     for (const value of ["0", "601", "2.5", "45junk"]) {
       expect(() => store.set("runtime.readiness_timeout_seconds", value)).toThrow(/integer in \[1, 600\]/);
+    }
+  });
+
+  it("configures the Codex pre-review window off by default, clamps out-of-range integers, env precedence, and rejects fractional/junk input", () => {
+    const store = new ConfigStore(configPath);
+    expect(store.resolveWithSource("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 0, source: "default" });
+    store.set("runtime.codex.prereview_window_seconds", "45");
+    expect(store.resolve().runtime.codex.prereviewWindowSeconds).toBe(45);
+    process.env["OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS"] = "30";
+    expect(store.resolveWithSource("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 30, source: "env" });
+    delete process.env["OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS"];
+    store.set("runtime.codex.prereview_window_seconds", "121");
+    expect(store.resolve().runtime.codex.prereviewWindowSeconds).toBe(120);
+    store.set("runtime.codex.prereview_window_seconds", "-1");
+    expect(store.resolve().runtime.codex.prereviewWindowSeconds).toBe(0);
+    for (const value of ["2.5", "45junk"]) {
+      expect(() => store.set("runtime.codex.prereview_window_seconds", value)).toThrow(/whole number/);
     }
   });
 

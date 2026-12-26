@@ -42,7 +42,7 @@ describe("the plugin's Codex hook commands: a shell guard before any interpreter
   function stubPluginRoot(): string {
     const scripts = join(root, "plugin", "hooks", "scripts");
     mkdirSync(scripts, { recursive: true });
-    for (const name of ["activity-relay.cjs", "refocus.cjs"]) {
+    for (const name of ["activity-relay.cjs", "refocus.cjs", "codex-permission-request.cjs"]) {
       writeFileSync(join(scripts, name), `process.stdout.write("RAN ${name} " + process.argv.slice(2).join(" ") + " NODE=" + process.execPath);\n`);
     }
     return join(root, "plugin");
@@ -80,7 +80,7 @@ describe("the plugin's Codex hook commands: a shell guard before any interpreter
     for (const { command } of codexCommands()) {
       const r = runAs(shell, command, { OPENRIG_SEAT_PROJECT_DIR: "/work/seat", OPENRIG_NODE: process.execPath, OPENRIG_SESSION_NAME: "s@rig" });
       expect(r.status, r.stderr).toBe(0);
-      expect(r.stdout).toMatch(new RegExp(`^RAN (activity-relay|refocus)\\.cjs (--from-plugin|--runtime codex) NODE=${process.execPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`));
+      expect(r.stdout).toMatch(new RegExp(`^RAN (activity-relay|refocus|codex-permission-request)\\.cjs (--from-plugin|--runtime codex|) NODE=${process.execPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`));
     }
   });
 

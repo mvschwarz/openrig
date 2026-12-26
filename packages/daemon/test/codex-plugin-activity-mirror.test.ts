@@ -25,7 +25,7 @@ const HASH: Record<string, string> = {
   [`${PLUGIN}:user_prompt_submit:1:0`]: "sha256:c648714b3a02675ba4ea029b8e62dbcd77569afc317ad4f1bc3e8cbfbe7b34ee",
   [`${PLUGIN}:stop:0:0`]: "sha256:bb444b151db38aff570d0ceadc2cc84b21afb021f00b15b326aef55a27d87d40",
   [`${PLUGIN}:post_compact:0:0`]: "sha256:f4dd49518599c67ac23c80daef3537bb03b02e23a1e8c1da1210534766afefae",
-  [`${PLUGIN}:permission_request:0:0`]: "sha256:75c66b08f505a22f84def73ecf6d61e98dd1b24ed8ecdcc05306eba3013e64d4",
+  [`${PLUGIN}:permission_request:0:0`]: "sha256:c58a83340fe099c7159420ebea495a89867c1fa844f5c3142a9ca425a394bd49",
 };
 const relayKey = (event: (typeof EVENTS)[number]) => `${PLUGIN}:${LABEL[event]}:0:0`;
 const REFOCUS = [`${PLUGIN}:user_prompt_submit:1:0`, `${PLUGIN}:post_compact:0:0`];
