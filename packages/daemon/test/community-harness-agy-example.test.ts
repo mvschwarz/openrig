@@ -551,6 +551,84 @@ describe("the documented agy example runner", () => {
     expect(seat.out()).toContain('MCP left out "directory": stdio executable is unavailable');
   });
 
+  // Claude-style configs name npx, node or uvx bare. On Windows the runner looks a command up as OpenRig's own
+  // findWindowsExecutable does: each PATHEXT extension, folder by folder, so npx is npx.cmd, never the extensionless sh
+  // script npm puts beside it.
+  it.runIf(process.platform === "win32")("resolves a bare MCP command through PATHEXT on Windows, never to an extensionless file", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let first = "";
+    let second = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      first = join(dir, "first-bin");
+      second = join(dir, "second-bin");
+      mkdirSync(first);
+      mkdirSync(second);
+      writeFileSync(join(first, "tool"), "#!/bin/sh\nexit 0\n");
+      writeFileSync(join(first, "tool.cmd"), "@exit /b 0\r\n");
+      writeFileSync(join(first, "tool.exe"), "");
+      writeFileSync(join(second, "tool.exe"), "");
+      // Folder by folder: other.exe in the first folder wins over other.cmd in the second.
+      writeFileSync(join(first, "other.exe"), "");
+      writeFileSync(join(second, "other.cmd"), "@exit /b 0\r\n");
+      // Only in the second folder, which PATH names in quotes.
+      writeFileSync(join(second, "late.exe"), "");
+      // An extensionless file on its own is never chosen: Windows would not start it.
+      writeFileSync(join(first, "lone"), "#!/bin/sh\nexit 0\n");
+      // A named extension matches whatever its case or PATHEXT's: Tool.Exe against .exe, server.mcp against .MCP.
+      writeFileSync(join(first, "server.mcp"), "");
+      env[PATH_KEY] = `${first}${delimiter}"${second}"`;
+      // The seat's own PATHEXT wins: .CMD before .EXE, the reverse of Windows' default, and an added .MCP.
+      env.PATHEXT = ".CMD;.EXE;.MCP";
+      return { mcpServers: { tool: { command: "tool" }, named: { command: "tool.CMD" },
+        other: { command: "other" }, late: { command: "late" }, lone: { command: "lone" }, mixed: { command: "Tool.Exe" }, listed: { command: "server.mcp" } } };
+    } });
+    await waitFor(seat.launch, "the PATHEXT selection");
+    // The extension comes back as PATHEXT or the config spells it (.CMD); Windows file names ignore case.
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command.toLowerCase()])).toEqual([
+      ...["tool", "named"].map((name) => [name, join(first, "tool.cmd").toLowerCase()]),
+      ["other", join(first, "other.exe").toLowerCase()], ["late", join(second, "late.exe").toLowerCase()],
+      ["mixed", join(first, "tool.exe").toLowerCase()], ["listed", join(first, "server.mcp").toLowerCase()]]);
+    expect(seat.out()).toContain('MCP sent: ["tool","named","other","late","mixed","listed"]');
+    expect(seat.out()).toContain('MCP left out "lone": stdio executable is unavailable');
+  });
+
+  // A path, absolute or relative, is used as written: PATHEXT neither adds an extension nor has to list its own.
+  it.runIf(process.platform === "win32")("uses an explicit MCP path as written on Windows, whatever PATHEXT lists", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let bin = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "server.ps1"), "");
+      // Were PATHEXT applied to the path, server.ps1.exe would be sent in place of the file the config names.
+      writeFileSync(join(bin, "server.ps1.exe"), "");
+      env.PATHEXT = ".CMD;.EXE";
+      return { mcpServers: { relative: { command: "./bin/server.ps1" }, backslash: { command: ".\\bin\\server.ps1" }, absolute: { command: join(bin, "server.ps1") } } };
+    } });
+    await waitFor(seat.launch, "the explicit-path selection");
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command])).toEqual(["relative", "backslash", "absolute"].map((name) => [name, join(bin, "server.ps1")]));
+  });
+
+  // As in findWindowsExecutable, the default list stands in only for an unset PATHEXT.
+  it.runIf(process.platform === "win32")("with an empty PATHEXT on Windows, resolves only an MCP command that names its extension", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let bin = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "tool.exe"), "");
+      env[PATH_KEY] = bin;
+      env.PATHEXT = "";
+      return { mcpServers: { bare: { command: "tool" }, named: { command: "tool.exe" } } };
+    } });
+    await waitFor(seat.launch, "the empty-PATHEXT selection");
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command.toLowerCase()])).toEqual([["named", join(bin, "tool.exe").toLowerCase()]]);
+    expect(seat.out()).toContain('MCP left out "bare": stdio executable is unavailable');
+  });
+
   it.each(["toString", "constructor"])("does not treat the inherited %s property as an MCP environment variable", async (key) => {
     const seat = start(await fakeOpenRig(), { env: { [key]: undefined }, mcp: () => ({ mcpServers: {
       bad: { command: process.execPath, args: ["${" + key + "}"] }, good: { command: process.execPath },
