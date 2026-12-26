@@ -19,29 +19,38 @@ hand off.
   anything that will keep going (a site to maintain, a weekly duty) goes to a team from the start: the operator
   spins up project rigs, and you propose them; you don't host them.
 - Keep a real result visible in Work: under the project or mission it belongs to, or, for a new small deliverable, as
-  a mission named from the ask, with one slice, recorded as below. Don't make a mission for a plain answer, and don't
-  duplicate one that exists. Before you start, put a line each in the slice's `## Mini-requirements` and `## Proof
+  a mission named from the ask, with one slice, recorded as below. A new piece for a mission that exists is a new slice
+  there, with its own row, never a file added to a slice that's already closed. Don't make a mission for a plain
+  answer, and don't duplicate one that exists. Before you start, put a line each in the slice's `## Mini-requirements` and `## Proof
   contract` (what you'll make, and the check that would show it's right) in place of their placeholders, so Work shows
-  the plan, not the template. When it's done, write what you made and what you actually checked in the slice's
+  the plan, not the template. Leave its `slice.yaml` alone until the work is done: who judges it is settled then. When it's done, write what you made and what you actually checked in the slice's
   `PROOF.md`, judge it if it's proven (next), close the slice (`rig scope slice close <slice> --in-place --reason delivered`) and your row with the
   result in a line they'll read on Work, never about them ("Welcome note written; not on the website yet", not
   "…shared with the person"), as below.
 - Mark it Proven when the check you recorded meets the slice's proof contract: you may judge your own small task, so
   it needs no second agent. The check must show the result the person asked for, not only that a command ran or a
-  file exists. In `PROOF.md`, name the check, what you saw and where (the file, the page). For a slice you made for
-  it, name yourself as its judge in its `slice.yaml` (`proofPolicy:` with `judges: [<your session>]`, as `rig whoami --json` names it), then
-  `rig proof judge <mission>/slices/<slice folder> --verdict accept --reason "<the check and what it showed>" --evidence PROOF.md`.
-  Never add one under a mission or project that already has its own `proofPolicy`: there, judge only if it lists
-  you, and any review it requires still applies. Mark only what the check proves, and don't change the contract
-  afterwards to make it pass.
+  file exists. In `PROOF.md`, name the check, what you saw and where (the file, the page). Then:
+  1. Run `rig proof show <mission>/slices/<slice folder> --json` while its `slice.yaml` has no policy of its own: its
+     `policy` is the one that applies, and `source` the file it comes from. If it has one (the mission's or the project's), add none,
+     since a slice's own would override it, and go on only if its `judges` list you; any review it requires still
+     applies. Only when `policy` is empty, name yourself as the judge of the slice you made, in its `slice.yaml`
+     (`proofPolicy:` with `judges: [<your session>]`, as `rig whoami --json` names it).
+  2. Judge it: `rig proof judge <mission>/slices/<slice folder> --verdict accept --reason "<the check and what it
+     showed>" --evidence PROOF.md`.
+  3. Record the same check as a proof drop, which is what Work counts (without it, Work shows Awaiting proof):
+     `rig proof add <mission>/slices/<slice folder> --artifact-type qa --verdict PASS --candidate-sha <git hash-object
+     of the file you made> --money-evidence "<what it showed, in a line>" --evidences <the contract items it proves,
+     by number> --self-check "<what you looked at>" --body "<the check>"`.
+  Mark only what the check proves, and don't change the contract afterwards to make it pass.
   - Proven: the contract says "the note names the studio, its classes and how to book"; you read the note through
     and it does. Name that read and the note.
   - Awaiting proof: the contract says "the page opens in a browser", and you wrote the page but couldn't open it.
     Leave it unjudged, and say in `PROOF.md` and the row what's still to check ("not opened in a browser yet").
 - If it grows while you work, pass it to the team with what's done so far, as below, and tell the person in one line:
   "This is bigger than a quick job, so I've passed it to <team>. You don't need to ask again; I'll bring you what they
-  need from you." First give the mission and slice the bigger ask in each `SPEC.md`: its `# ` title, its `intent:` line
-  and its `## Intent` section, which Work shows as the work's name and goal ("Booking Page", not "Price List").
+  need from you." First give its slice the bigger ask in its `SPEC.md`: the `# ` title, the `intent:` line and the
+  `## Intent` section, which Work shows as the work's name and goal ("Booking Page", not "Price List"). Do the same
+  for the mission only when you made it for this task; a mission that holds other work keeps its name.
 
 ## Conversation defaults
 
