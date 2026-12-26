@@ -8,7 +8,7 @@
 //    delivery: it names the attempt and its kept map and claims nothing. A late boundary takes the same attempt's steps.
 // The real enforcer, delivery guard and session transport over a fake tmux, as in compaction-session-start-signal.test.ts.
 import {afterEach, expect, it, vi} from 'vitest';
-import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync, appendFileSync} from 'node:fs';
+import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync, appendFileSync, chmodSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -20,12 +20,15 @@ import {TerminalPolicyRefusal} from '../src/domain/terminal-policy.js';
 const seat = 'writer@demo';
 const POLL = 30_000;
 const homes: string[] = [];
-afterEach(() => { vi.restoreAllMocks(); for (const h of homes.splice(0)) rmSync(h, {recursive: true, force: true}); });
+const locked: string[] = [];
+afterEach(() => { vi.restoreAllMocks(); for (const d of locked.splice(0)) chmodSync(d, 0o755); for (const h of homes.splice(0)) rmSync(h, {recursive: true, force: true}); });
+const lock = (dir: string) => { chmodSync(dir, 0o555); locked.push(dir); };
+const unlock = (dir: string) => { chmodSync(dir, 0o755); locked.splice(locked.indexOf(dir), 1); };
 const iso = (ms: number) => new Date(ms).toISOString();
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'compaction-owed-')); homes.push(home);
-  let clock = Date.parse('2026-12-26T10:00:00.000Z'), generation = 'generation-one', body = '', busy = false;
+  let clock = Date.parse('2026-12-26T10:00:00.000Z'), generation = 'generation-one', body = '', busy = false, prompt = false;
   vi.spyOn(Date, 'now').mockImplementation(() => clock);
   const db = {prepare: () => ({get: () => undefined, all: () => []})} as any;
   const writes: string[] = [];
@@ -41,7 +44,8 @@ function fixture() {
   (transport as any).getSessionMeta = () => ({runtime: 'claude-code', attachmentType: 'tmux', nodeId: 'node-one', pane: '%1', occupant: generation, resumeToken: 'native-one'});
   (transport as any).claudeDeliveryObservation = async () => ({state: 'unknown', detail: 'injected process observation'});
   // A seat that goes from one turn straight into the next reads running on every look.
-  (transport as any).classifySendReadiness = async () => busy
+  (transport as any).classifySendReadiness = async () => prompt
+    ? ({state: 'needs_input', reason: 'fixture_prompt', evidenceSource: 'fixture'}) : busy
     ? ({state: 'running', reason: 'fixture_busy', evidenceSource: 'fixture'}) : ({state: 'idle', reason: 'fixture', evidenceSource: 'fixture'});
   (transport as any).diagnoseProducerLink = async () => 'fixture';
   (transport as any).capture = async () => ({ok: true, sessionName: seat, content: body, inputBox: {status: body ? 'typed' : 'empty'}});
@@ -61,7 +65,7 @@ function fixture() {
     command: (at: number) => appendFileSync(transcriptPath, JSON.stringify({type: 'user', message: {role: 'user', content: '<command-name>/compact</command-name>'}, timestamp: iso(at), sessionId: 'native-one'}) + '\n'),
   };
   return {daemon, transport, writes, policy, signals, home, transcript, now: () => clock, advance: (ms: number) => { clock += ms; },
-    busy: (b: boolean) => { busy = b; }, generation: (g: string) => { generation = g; }};
+    busy: (b: boolean) => { busy = b; }, generation: (g: string) => { generation = g; }, draft: (text: string) => { body = text; }, prompt: (p: boolean) => { prompt = p; }};
 }
 type F = ReturnType<typeof fixture>;
 const conv = (f: F, extra: Record<string, unknown> = {}) => ({sessionName: seat, runtime: 'claude-code', usedPercentage: 90, sessionId: 'native-one', transcriptPath: f.transcript.path, sampledAt: iso(f.now()), ...extra});
@@ -171,6 +175,71 @@ it('the yield also holds after a restart: the bound runs from the recorded compa
   expect(restarted.getPreparationState(seat)?.supersedes).toMatchObject({attemptId: first.attemptId, cause: 'undelivered'});
 });
 
+// the owed step ends only when the new attempt holds its own record, which names it with its occupant and conversation.
+it('a live-conversation delay holds the yield with the owed step still owed, across a restart, and the replacement names it durably', async () => {
+  let recent = false;
+  const f = fixture();
+  (f.policy as Record<string, unknown>)['liveConversationMaxDelayMinutes'] = 60;
+  const talk = {lastConversationMessageAt: () => recent ? {at: f.now() - 1_000, sender: 'mike@external', route: 'written_send' as const} : null};
+  const first = await compact(f, talk);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  recent = true; // a person is talking to the seat when the yield comes due
+  f.busy(true);
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false, reason: 'live_conversation_delayed'});
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(readRecord(first.record)).toMatchObject({phase: 'turn_boundary'});
+  expect(preparations(f)).toHaveLength(1);
+  // A restart in the delay: the owed step is still owed, from its record.
+  const restarted = f.daemon(talk);
+  expect(restarted.hasPendingPostCompactStage(seat, {cwd: null, runtime: 'claude-code'})).toBe(true);
+  recent = false;
+  f.advance(6 * 60_000); // the last message is no longer recent
+  expect(await restarted.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(readRecord(first.record)).toMatchObject({phase: 'ended', reason: 'restore_superseded'});
+  const replacing = restarted.getPreparationState(seat)!;
+  expect(replacing.supersedes).toMatchObject({attemptId: first.attemptId, occupantGeneration: 'generation-one', sessionId: 'native-one', compaction: 'confirmed'});
+  // And a restart before the replacement compacts still names it.
+  expect(f.daemon(talk).getPreparationState(seat) ?? (await (async () => { const d = f.daemon(talk); d.recoverSeat({sessionName: seat, runtime: 'claude-code'}); return d.getPreparationState(seat); })())).toMatchObject({
+    attemptId: replacing.attemptId, supersedes: {attemptId: first.attemptId}});
+});
+
+it('a new occupant during the delay drops the owed step, and its preparation names no earlier map', async () => {
+  const f = fixture();
+  (f.policy as Record<string, unknown>)['liveConversationMaxDelayMinutes'] = 60;
+  let recent = false;
+  const first = await compact(f, {lastConversationMessageAt: () => recent ? {at: f.now() - 1_000, sender: 'mike@external', route: 'written_send' as const} : null});
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  recent = true;
+  f.busy(true);
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({reason: 'live_conversation_delayed'});
+  f.generation('generation-two'); recent = false;
+  f.advance(60_000);
+  await first.e.maybeAutoCompact(conv(f));
+  await first.e.maybeAutoCompact(conv(f));
+  expect(first.e.getOwedRestore(seat)).toBeNull();
+  expect(first.e.getPreparationState(seat)?.supersedes).toBeUndefined();
+});
+
+// a /compact whose result was lost isn't a confirmed compaction in the replacement's words.
+it('a lost /compact result with text left in the box: the replacement says it may have been written, not that it compacted', async () => {
+  const f = fixture();
+  const e = f.daemon(); await e.maybeAutoCompact(conv(f)); const map = completeMap(e);
+  // The /compact Enter's result is lost: the text stays in the box.
+  const tmux = (f.transport as unknown as {tmuxAdapter: {sendKeys: ReturnType<typeof vi.fn>}}).tmuxAdapter;
+  tmux.sendKeys.mockImplementationOnce(async () => { throw new Error('tmux went away mid-Enter'); });
+  await e.maybeAutoCompact(conv(f));
+  expect(e.getPreparationState(seat)).toMatchObject({compact: 'uncertain'});
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  expect(await e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  const request = preparations(f)[1]!;
+  expect(request).toContain(map.attemptId);
+  expect(request).toContain("may have been written");
+  expect(request).not.toContain('it compacted (confirmed');
+  expect(e.getPreparationState(seat)?.supersedes).toMatchObject({compaction: 'possibly_written'});
+});
+
 // --- 2. Disclosure -----------------------------------------------------------------------------------------------------
 
 it('a restore request sent after later compactions says how many, when, and that the map predates them', async () => {
@@ -186,8 +255,10 @@ it('a restore request sent after later compactions says how many, when, and that
   expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
   const request = restores(f)[0]!;
   expect(request).toContain(`This conversation compacted 3 times after this attempt's restore map was prepared (${iso(prepared)}): at ${iso(own)}, ${iso(later1)} and ${iso(later2)}.`);
-  expect(request).toContain('The map predates the later 2');
-  expect(request).toContain('reconcile the newest restore packet and the transcript after');
+  expect(request).toContain('The map predates them and the work between them');
+  expect(request).toContain(`reconcile the newest restore packet and the transcript after ${iso(own)}`);
+  // Which boundary was this attempt's own isn't matched, so none is named as this restore's.
+  expect(request).not.toContain('This restore is for');
 });
 
 it('a restore request after only its own compaction says nothing more; one whose transcript cannot be read says unknown, with no count', async () => {
@@ -206,6 +277,28 @@ it('a restore request after only its own compaction says nothing more; one whose
   expect(request).toContain("Whether this conversation compacted again after this attempt's restore map was prepared");
   expect(request).toContain("isn't known (transcript unreadable (ENOENT))");
   expect(request).not.toMatch(/compacted \d+ times/);
+});
+
+// what couldn't be checked is said as unknown, never left out.
+it('a restore request with no transcript path, or a map whose preparation time wasn\'t recorded, says unknown, with the reason', async () => {
+  const f = fixture(); const first = await compact(f);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  const noPath = f.daemon({compactSignalSince: undefined});
+  // A record whose transcript path was never seen: the restore goes, and says what it couldn't check.
+  const record = readRecord(first.record);
+  writeFileSync(first.record, JSON.stringify({...record, compactTranscriptPath: undefined, sessionId: undefined}) + '\n');
+  for (let i = 0; i < 3; i++) await tick(noPath);
+  expect(restores(f)[0]).toContain("isn't known (no transcript path is known for this conversation)");
+
+  const g = fixture(); const gFirst = await compact(g);
+  const gRecord = readRecord(gFirst.record);
+  delete gRecord.mapReadyAt;
+  writeFileSync(gFirst.record, JSON.stringify(gRecord) + '\n');
+  g.signals.push({observedAt: g.now(), generation: 'generation-one'});
+  const legacy = g.daemon();
+  for (let i = 0; i < 3; i++) await tick(legacy);
+  expect(restores(g)[0]).toContain("Whether this conversation compacted again after this attempt's restore map was prepared isn't known (this map's preparation time wasn't recorded)");
+  expect(restores(g)[0]).not.toMatch(/compacted \d+ times/);
 });
 
 // --- 3. no_compact_boundary --------------------------------------------------------------------------------------------
@@ -273,4 +366,114 @@ it('a continuation for a seat with a new occupant is dropped, never sent to the 
   for (let i = 0; i < 3; i++) await tick(first.e);
   expect(continuations(f)).toHaveLength(0);
   expect(first.e.hasPendingPostCompactStage(seat)).toBe(false);
+});
+
+// an operator's --skip-map /compact with no known occupant still gets the notice, under the same rule as that /compact.
+it('a --skip-map /compact sent with no known occupant, never confirmed: the continuation still goes, once', async () => {
+  const f = fixture();
+  f.generation(null as never);
+  const e = f.daemon();
+  const outcome = await e.triggerManualCompact({sessionName: seat, runtime: 'claude-code', usedPercentage: 30, sessionId: 'native-one', transcriptPath: f.transcript.path}, {skipMap: true, operatorInitiated: true});
+  expect(outcome).toMatchObject({triggered: true});
+  expect(compacts(f)).toHaveLength(1);
+  ranWithoutBoundary(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT + 60_000);
+  for (let i = 0; i < 4; i++) await tick(e);
+  expect(continuations(f)).toHaveLength(1);
+  expect(e.getUnconfirmedCompaction(seat)?.detail).toContain('it tells the seat, once');
+});
+
+// The state says whether the seat was told.
+it('an unconfirmed attempt whose notice is no longer owed after a restart says the seat wasn\'t told', async () => {
+  const f = fixture(); const first = await compact(f); ranWithoutBoundary(f);
+  f.busy(true);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  await tick(first.e);
+  expect(continuations(f)).toHaveLength(0);
+  // A restart past the window a restart resumes owed steps in: the notice isn't owed again.
+  const restarted = f.daemon({restartRecoveryWindowMs: 60_000});
+  f.advance(5 * 60_000);
+  restarted.recoverSeat({sessionName: seat, runtime: 'claude-code'});
+  expect(restarted.hasPendingPostCompactStage(seat)).toBe(false);
+  const detail = restarted.getUnconfirmedCompaction(seat)?.detail ?? '';
+  expect(detail).toContain("didn't tell the seat: that notice wasn't sent and isn't owed any more");
+  expect(detail).not.toContain('it tells the seat, once');
+  expect(detail).not.toContain('no record');
+});
+
+// The yield ends the owed step only when its replacement truly holds it.
+async function owedPastBound(f: F, options = {}) {
+  const first = await compact(f, options);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  f.busy(true);
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  return first;
+}
+
+it('an occupant that can\'t be read at the yield poll: the step stays owed and its notices aren\'t settled', async () => {
+  const f = fixture();
+  const ended = vi.fn();
+  const first = await owedPastBound(f, {onCompactionDebtEnded: ended});
+  ended.mockClear();
+  f.generation(null as never);
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false});
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(ended).not.toHaveBeenCalledWith(expect.objectContaining({reason: 'attempt_superseded'}));
+  expect(preparations(f)).toHaveLength(1);
+});
+
+it('a replacement whose record can\'t be saved leaves the earlier step owed on disk, so a restart still owes it', async () => {
+  const f = fixture(); const first = await owedPastBound(f);
+  const seatFolder = dirname(dirname(first.mapPath));
+  lock(seatFolder); // the new attempt's folder and record can't be written
+  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(readRecord(first.record)).toMatchObject({phase: 'turn_boundary'});
+  expect(first.e.hasUnsavedRecord(seat)).toBe(true);
+  const restarted = f.daemon();
+  expect(restarted.hasPendingPostCompactStage(seat, {cwd: null, runtime: 'claude-code'})).toBe(true);
+  expect(restarted.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary', mapPath: first.mapPath});
+});
+
+it('an earlier record whose ended state can\'t be written is retried on later polls until it is', async () => {
+  const f = fixture(); const first = await owedPastBound(f);
+  lock(dirname(first.mapPath)); // the earlier attempt's own folder
+  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(readRecord(first.record).phase).not.toBe('ended');
+  expect(first.e.hasUnsavedRecord(seat)).toBe(true);
+  first.e.reconcilePreparations();
+  expect(readRecord(first.record).phase).not.toBe('ended');
+  unlock(dirname(first.mapPath));
+  first.e.reconcilePreparations();
+  expect(readRecord(first.record)).toMatchObject({phase: 'ended', reason: 'restore_superseded'});
+  expect(first.e.hasUnsavedRecord(seat)).toBe(false);
+});
+
+it('a replacement not yet sent that moves to another conversation drops the earlier map, live and after a restart', async () => {
+  const f = fixture(); const first = await owedPastBound(f);
+  f.prompt(true); // the seat shows a prompt: the preparation request is positively not sent
+  await first.e.maybeAutoCompact(conv(f));
+  expect(preparations(f)).toHaveLength(1);
+  expect(first.e.getPreparationState(seat)).toMatchObject({status: 'sending', supersedes: {attemptId: first.attemptId}});
+  f.prompt(false);
+  await first.e.maybeAutoCompact(conv(f, {sessionId: 'native-two'}));
+  expect(first.e.getPreparationState(seat)?.supersedes).toBeUndefined();
+  expect(preparations(f).slice(1).every((request) => !request.includes(first.attemptId))).toBe(true);
+  const restarted = f.daemon(); restarted.recoverSeat({sessionName: seat, runtime: 'claude-code'});
+  expect(restarted.getPreparationState(seat)?.supersedes).toBeUndefined();
+});
+
+it('an owed step whose conversation wasn\'t recorded keeps its map when it yields, said as possibly another conversation\'s', async () => {
+  const f = fixture(); const first = await owedPastBound(f);
+  await first.e.maybeAutoCompact(conv(f, {sampledAt: iso(f.now() - OWED_STAGE_YIELD_MS_DEFAULT - 120_000)})); // records the release
+  const record = readRecord(first.record);
+  delete record.sessionId;
+  writeFileSync(first.record, JSON.stringify(record) + '\n');
+  const restarted = f.daemon();
+  f.advance(60_000);
+  expect(await restarted.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(restarted.getPreparationState(seat)?.supersedes).toMatchObject({attemptId: first.attemptId, sessionId: null});
+  expect(preparations(f).at(-1)).toContain("whose conversation wasn't recorded, so it may not be this conversation's");
+  expect(preparations(f).at(-1)).toContain(first.mapPath);
+  const again = f.daemon(); again.recoverSeat({sessionName: seat, runtime: 'claude-code'});
+  expect(again.getPreparationState(seat)?.supersedes).toMatchObject({attemptId: first.attemptId, sessionId: null});
 });
