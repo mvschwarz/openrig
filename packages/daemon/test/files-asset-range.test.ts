@@ -93,6 +93,25 @@ describe("GET /api/files/asset — Range + render opt-in", () => {
     expect(openOnFile()).toBe(0);
   });
 
+  // A request the client already left (while the server was still working on it) opens no file for a body nobody reads, for a
+  // range and for the whole file. The open-file count reads /proc/self/fd, so it's checked only where that exists (Linux).
+  it("a GET whose client already left leaves the file closed", async () => {
+    writeFileSync(join(root, "media", "gone.mp4"), Buffer.alloc(1024 * 1024, 5));
+    const real = realpathSync(join(root, "media", "gone.mp4"));
+    const openOnFile = () => readdirSync("/proc/self/fd").filter((fd) => { try { return readlinkSync(`/proc/self/fd/${fd}`) === real; } catch { return false; } }).length;
+    for (let i = 0; i < 10; i++) {
+      const left = new AbortController();
+      left.abort();
+      const ranged = await app.request(url("media/gone.mp4"), { headers: { Range: "bytes=0-524287" }, signal: left.signal });
+      expect(ranged.status).toBe(206);
+      const whole = await app.request(url("media/gone.mp4"), { signal: left.signal });
+      expect(whole.status).toBe(200);
+    }
+    if (!existsSync("/proc/self/fd")) return;
+    await new Promise((r) => setTimeout(r, 200));
+    expect(openOnFile()).toBe(0);
+  });
+
   it("serves interior and open-ended ranges with the correct byte slice", async () => {
     const mid = await app.request(url("media/clip.mp4"), { headers: { Range: "bytes=500-509" } });
     expect(mid.headers.get("Content-Range")).toBe("bytes 500-509/1000");

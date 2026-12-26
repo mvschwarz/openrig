@@ -4038,7 +4038,7 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
     if (v === "raw") {
       const r = await ask(up("/api/files/raw", { path: abs }), { headers: req.headers.range ? { range: req.headers.range } : {} });
       if (!r) { res.writeHead(503, SEC); return res.end(); }
-      if (!r.ok && r.status !== 206) { res.writeHead(404, SEC); return res.end(); }
+      if (!r.ok && r.status !== 206) { r.body?.cancel().catch(() => {}); res.writeHead(404, SEC); return res.end(); }
       return sendBytes(res, r, rel);
     }
     return json(res, 404, { ok: false, why: "Not a Files route." });
