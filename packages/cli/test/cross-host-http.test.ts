@@ -368,6 +368,15 @@ describe("send --host (http branch)", () => {
     expect((h.calls[0]!.body as Record<string, unknown>).verify).toBe(true);
   });
 
+  it("--verify on a remote send its agent reported taking says so, not that the render was confirmed", async () => {
+    const h = mockClient(() => ({ status: 200, data: { verified: true, outcome: "delivered", submission: "reported" } }));
+    const cmd = sendCommand(httpDeps(h));
+    await cmd.parseAsync(["--host", "vps-b", "dev-impl@my-rig", "hello", "--verify"], { from: "user" });
+    expect(captured.stdoutLines).toContain("Verified: yes");
+    expect(captured.stdoutLines).toContain("Delivery: delivered (the agent reported taking it)");
+    expect(captured.stdoutLines.join("\n")).not.toContain("render confirmed");
+  });
+
   it("--verify with no remote verdict field prints Verified: no (no local invention)", async () => {
     const h = mockClient(() => ({ status: 200, data: {} }));
     const cmd = sendCommand(httpDeps(h));

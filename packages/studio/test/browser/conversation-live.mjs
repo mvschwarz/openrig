@@ -229,6 +229,47 @@ window.harness.run = async () => {
   check("unknown request: the words stay and Send is off", h.ta().value === "maybe sent" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
   h.ta().value = "maybe sent!"; h.ta().dispatchEvent(new Event("input"));
   check("unknown request: an edit turns Send back on", !sendBtn().disabled);
+  // On its way (#5164 round, O3 and +1): a conversation read's repaint keeps Send off until the answer, and words typed meanwhile stay.
+  let reply = null;
+  request.send = (text) => new Promise((r) => { reply = (v) => { H.requests.push(text); r(v); }; });
+  req().checked = true; h.ta().value = "one request"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  check("pending request: Send is off", sendBtn().disabled);
+  await tick();
+  check("pending request: a conversation read's repaint keeps Send off", sendBtn().disabled && !!reply);
+  h.ta().value = "one request, and more"; h.ta().dispatchEvent(new Event("input"));
+  reply({ ok: true }); await h.wait(50);
+  check("pending request: words typed while it was on its way stay after it's sent", h.ta().value === "one request, and more" && !sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // O1: the person leaves while it's on its way, its outcome is unknown, and they come back: the same words are still held.
+  req().checked = true; h.ta().value = "sent while I left"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); reply({ ok: false, unknown: true, why: "We couldn't confirm it was sent." }); await h.wait(50);
+  await h.open({ request });
+  check("left and back: the unconfirmed words are still held, Send off", h.ta().value === "sent while I left" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // And a request that went through while the person was away: back, its words are gone and Send is free.
+  req().checked = true; h.ta().value = "went through while away"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); reply({ ok: true }); await h.wait(50);
+  await h.open({ request });
+  check("left and back after it went: no words held, Send on", h.ta().value === "" && !sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // A request whose page closed before its answer (no answer ever comes back to it) holds Send only for a while; then it
+  // reads as unconfirmed: its words stay held, and an edit lets them go.
+  request.send = () => new Promise(() => {});
+  req().checked = true; h.ta().value = "closed mid-send"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); await h.wait(120);
+  await h.open({ request, requestPendingMs: 100 });
+  check("an old pending request reads as unconfirmed: its words held, Send off", h.ta().value === "closed mid-send" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  h.ta().value = "closed mid-send, again"; h.ta().dispatchEvent(new Event("input"));
+  check("an old pending request: an edit turns Send back on", !sendBtn().disabled);
+  // CodeRabbit 5031633576: an older request settling late never clears a newer one's hold.
+  const replies = [];
+  request.send = () => new Promise((r) => { replies.push(r); });
+  h.leave(); await h.open({ request, requestPendingMs: 100 });
+  req().checked = true; h.ta().value = "request A"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(150);   // A pending, past its 100 ms
+  req().checked = true; h.ta().value = "request B"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  replies[0]({ ok: true }); await h.wait(50);   // A settles after B started
+  check("an older request settling never clears a newer one's hold", sendBtn().disabled && h.ta().value === "request B", `${sendBtn().disabled} ${h.ta().value}`);
+  // CodeRabbit 5031633585 / 4992060117: B settles while the view is closed; back, the status says its outcome, never "Sending…".
+  h.leave(); replies[1]({ ok: true }); await h.wait(50);
+  await h.open({ request, requestPendingMs: 100 });
+  check("a request settled while the view was closed: back, its outcome shows, never 'Sending…'", document.querySelector("#sent")?.textContent === "Added to lead's queue.", document.querySelector("#sent")?.textContent);
   h.leave();
   return out;
 };

@@ -26,9 +26,11 @@ independent review.
 
 Match the selected review to the consequence. A small diff gets a focused pass;
 the deep review method below runs only when explicitly selected for named work.
-Importance, size or a prior finding alone cannot self-select it. If another review
-seems necessary, name the concrete unresolved risk to the owner while continuing
-the selected path.
+Importance, size or a prior finding alone cannot self-select it. For each further
+review-and-fix round, name the outcome it serves and concrete unresolved concern
+to the owner while continuing the selected path. If work cannot proceed, name
+what or who it waits on instead of starting another round. This does not justify
+merging a known broken user journey.
 
 ## Startup sequence
 
@@ -78,9 +80,17 @@ Ground findings in the affected source and callers, not plausible inference or f
 
 Don't run code where the assignment forbids it, and don't hide an uncertainty because you can't run it here.
 
+A killed, starved or timed-out run is INDETERMINATE, not a pass or a failure.
+Find its cause before ruling on it, distinguishing a machine interruption from
+an actual test failure. Rerunning the interrupted check needs no new review round.
+
 ### What a finding says
 
 For a material finding, explain the user consequence, the affected path and how you know. Distinguish an observed result, source reasoning and an untested concern. Say whether this change introduces, exposes or leaves the issue unchanged. A serious hypothesis is not an established defect; an inherited defect can still matter. Investigate within scope, keep the uncertainty visible, and route unrelated work without enlarging this task by default.
+
+A verdict names the exact target and base. If main moves, name the new base too.
+For each finding, say whether it was rechecked there, carried over unchanged or
+not rechecked. Do not assume it still holds.
 
 ### Severity and disposition
 

@@ -33,6 +33,21 @@ describe("the rigs skill installed globally", () => {
     }
   });
 
+  it("reads in parts that each fit Claude Code's Bash output limit and cover the whole file (issue #5462)", () => {
+    const skill = readFileSync(join(PACKAGED, "SKILL.md"), "utf8");
+    const lines = skill.split(/(?<=\n)/);
+    const command = skill.match(/read (?:it|the rest) in parts \(([\s\S]*?)\)\./)?.[1] ?? "";
+    let next = 1;
+    for (const [range, first, last] of command.matchAll(/'(\d+),(\d+|\$)p'/g)) {
+      expect(Number(first), `${range} starts where the previous part ended`).toBe(next);
+      const end = last === "$" ? lines.length : Number(last);
+      // Claude Code returns about 30,000 characters of Bash output inline; past that the agent gets a short preview.
+      expect(lines.slice(next - 1, end).join("").length, range).toBeLessThan(30_000);
+      next = end + 1;
+    }
+    expect(next, "the parts reach the end of the file").toBe(lines.length + 1);
+  });
+
   it("keeps the installer's whole procedure on demand, and the skill points to it (issue #3228)", () => {
     // This procedure used to sit in every seat's startup text (onboarding file 02). It moved here intact; seat startup keeps a pointer.
     const reference = readFileSync(join(PACKAGED, "references/installing-for-someone.md"), "utf8");
@@ -71,6 +86,29 @@ describe("the rigs skill installed globally", () => {
     }
     // The note in SKILL.md doesn't call step 2 a different audience's version.
     expect(skill).not.toContain("person-facing version");
+  });
+
+  // A newcomer's first run (a fresh box, Start here): the plugin offer says what it's for, setup's router-line question
+  // isn't put to a newcomer in OpenRig's own terms, and a setup-token sign-in isn't sent to claude auth login.
+  it("first run: the plugin offer says what it does, the router-line question waits, and a setup token restarts the daemon from the person's shell", () => {
+    for (const dir of [SOURCE, PACKAGED]) {
+      const skill = readFileSync(join(dir, "SKILL.md"), "utf8");
+      const plugin = readFileSync(join(dir, "references", "install-and-plugin.md"), "utf8");
+      expect(skill).toContain("Say in one clause what it does");
+      expect(plugin).toContain("Say in one clause what it does");
+      expect(skill).toContain("Leave setup's router-line question out of that message");
+      // The setup-token paragraph itself, wraps folded: the person restarts the daemon in their own terminal, and the agent never
+      // handles the token. Checked within that paragraph, so a stray line elsewhere can't satisfy it.
+      const start = skill.indexOf("**If they sign in to Claude with a setup token**");
+      expect(start, "the setup-token paragraph").toBeGreaterThan(-1);
+      const rest = skill.slice(start);
+      const end = rest.search(/\n- \*\*/);
+      const token = (end < 0 ? rest : rest.slice(0, end)).replace(/\s+/g, " ");
+      expect(token).toContain("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(token).toContain("don't ask them to run `claude auth login`");
+      expect(token).toContain("ask them to run `rig daemon stop` and then `rig daemon start` in their own terminal, where their token is set");
+      expect(token).toContain("You never handle the token yourself.");
+    }
   });
 
   it("is not an openrig-core plugin skill", () => {
