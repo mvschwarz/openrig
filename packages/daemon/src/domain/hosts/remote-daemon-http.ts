@@ -109,8 +109,10 @@ export interface RemoteRawOptions extends RemoteJsonDeps {
   /** Opt-in: extra request headers, merged after the bearer and the host's own headers (a forward's identity re-stamp,
    *  a byte range). Absent: none, as before. */
   headers?: Record<string, string>;
-  /** Opt-in: "bytes" returns the answer's bytes untouched (`bodyBytes`), never decoded as text, for raw file bytes. */
-  as?: "text" | "bytes";
+  /** Opt-in: "stream" returns the answer's bytes untouched as they arrive (`bodyStream`), never decoded or gathered first, for
+   *  a file's raw bytes. `timeoutMs` then covers the far answer's headers; after them, the stream fails if no bytes arrive for
+   *  `timeoutMs` at a time (a stalled answer), and cancelling it aborts the far request. */
+  as?: "text" | "stream";
 }
 
 // OPR.0.4.6.MH2 FR-2/FR-7 — the read-through's transport leg. Verbatim
@@ -121,7 +123,7 @@ export interface RemoteRawOptions extends RemoteJsonDeps {
 // (`passHeaders`; the read-through keeps the queue list's page marker).
 // Failure kinds stay transport-only (bearer/timeout/network)
 // — an origin that ANSWERED is always ok:true here. Text by default; a caller
-// that passes raw file bytes opts into `as: "bytes"` and gets them untouched.
+// that passes raw file bytes opts into `as: "stream"` and gets them untouched, as they arrive.
 // A failure carries the connection error's code and marks an answer that broke
 // mid-body as indeterminate, so a caller whose request writes can tell "never
 // reached" (requestNeverConnected) from "may have landed".
@@ -132,8 +134,8 @@ export type RemoteRawFailure = {
 export type RemoteRawResult =
   | { ok: true; status: number; contentType: string; bodyText: string; headers?: Record<string, string> }
   | RemoteRawFailure;
-export type RemoteRawBytesResult =
-  | { ok: true; status: number; contentType: string; bodyBytes: Uint8Array<ArrayBuffer>; headers?: Record<string, string> }
+export type RemoteRawStreamResult =
+  | { ok: true; status: number; contentType: string; bodyStream: ReadableStream<Uint8Array>; headers?: Record<string, string> }
   | RemoteRawFailure;
 
 /** Mirrors the CLI's resolveRemoteBearer (host-registry.ts): at-most-one of
@@ -273,12 +275,12 @@ async function readBounded(res: Response, maxBytes: number): Promise<string | nu
 
 /** One bounded daemon→daemon request (a GET unless the caller opts into a
  *  method and body), body passed through for ANY origin status (arch P3
- *  verbatim rule): as text by default, or as untouched bytes with
- *  `as: "bytes"`. Same bearer resolution + single-deadline + explicit body race
- *  discipline as remoteJsonRequest; never hangs, never throws. */
-export function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions & { as: "bytes" }): Promise<RemoteRawBytesResult>;
+ *  verbatim rule): as text by default, or as untouched bytes as they arrive
+ *  with `as: "stream"`. Same bearer resolution + single-deadline + explicit
+ *  body race discipline as remoteJsonRequest; never hangs, never throws. */
+export function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions & { as: "stream" }): Promise<RemoteRawStreamResult>;
 export function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions): Promise<RemoteRawResult>;
-export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions): Promise<RemoteRawResult | RemoteRawBytesResult> {
+export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions): Promise<RemoteRawResult | RemoteRawStreamResult> {
   const bearer = resolveBearer(host, opts);
   if (!bearer.ok) return { ok: false, kind: "bearer", detail: bearer.detail };
   // With the host's extra headers, a redirect isn't followed: the origin's 3xx is passed through as it answered.
@@ -307,6 +309,50 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
     return { ok: false, kind: "network", detail: (err as Error).message, ...(causeCode ? { causeCode } : {}) };
   }
 
+  const headersOf = (): Record<string, string> | undefined => {
+    if (!opts.passHeaders) return undefined;
+    const kept: Record<string, string> = {};
+    for (const name of opts.passHeaders) {
+      const value = res.headers.get(name);
+      if (value !== null) kept[name] = value;
+    }
+    return kept;
+  };
+  if (opts.as === "stream") {
+    // The headers came within the deadline. From here the deadline is a stall guard: re-armed on every chunk, it aborts the far
+    // request when nothing arrives for timeoutMs, which fails the stream. A reader that cancels aborts the far request too.
+    clearTimeout(timer);
+    const contentType = res.headers.get("content-type") ?? "application/json";
+    const headers = headersOf();
+    // fetch decodes an encoded answer, so its declared length isn't the length of the bytes passed on: it's dropped then.
+    if (headers && res.headers.has("content-encoding")) for (const name of Object.keys(headers)) if (name.toLowerCase() === "content-length") delete headers[name];
+    const source = res.body;
+    if (!source) return { ok: true, status: res.status, contentType, bodyStream: new ReadableStream({ start: (c) => c.close() }), ...(headers ? { headers } : {}) };
+    const reader = source.getReader();
+    let stall: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => { clearTimeout(stall); stall = setTimeout(() => controller.abort(new Error(`no bytes for ${opts.timeoutMs}ms`)), opts.timeoutMs); };
+    const bodyStream = new ReadableStream<Uint8Array>({
+      start: () => { arm(); },
+      pull: async (out) => {
+        try {
+          const { done, value } = await reader.read();
+          if (done) { clearTimeout(stall); out.close(); return; }
+          arm();
+          out.enqueue(value);
+        } catch (err) {
+          clearTimeout(stall);
+          out.error(err);
+        }
+      },
+      cancel: async (reason) => {
+        clearTimeout(stall);
+        controller.abort(reason);
+        await reader.cancel(reason).catch(() => {});
+      },
+    }, { highWaterMark: 0 });
+    return { ok: true, status: res.status, contentType, bodyStream, ...(headers ? { headers } : {}) };
+  }
+
   const abortRace = new Promise<never>((_resolve, reject) => {
     const onAbort = () => reject(new Error("body read aborted"));
     if (controller.signal.aborted) onAbort();
@@ -314,11 +360,9 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
   });
 
   let bodyText = "";
-  let bodyBytes: Uint8Array<ArrayBuffer> | undefined;
   let bodyTimedOut = false;
   try {
-    if (opts.as === "bytes") bodyBytes = new Uint8Array(await Promise.race([res.arrayBuffer(), abortRace]));
-    else bodyText = await Promise.race([res.text(), abortRace]);
+    bodyText = await Promise.race([res.text(), abortRace]);
   } catch (err) {
     if (controller.signal.aborted) bodyTimedOut = true;
     else return { ok: false, kind: "network", status: res.status, outcome: "indeterminate",
@@ -329,14 +373,6 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
 
   if (bodyTimedOut) return { ok: false, kind: "timeout", phase: "body", status: res.status, detail: "" };
   const contentType = res.headers.get("content-type") ?? "application/json";
-  let headers: Record<string, string> | undefined;
-  if (opts.passHeaders) {
-    headers = {};
-    for (const name of opts.passHeaders) {
-      const value = res.headers.get(name);
-      if (value !== null) headers[name] = value;
-    }
-  }
-  if (bodyBytes) return { ok: true, status: res.status, contentType, bodyBytes, ...(headers ? { headers } : {}) };
+  const headers = headersOf();
   return { ok: true, status: res.status, contentType, bodyText, ...(headers ? { headers } : {}) };
 }

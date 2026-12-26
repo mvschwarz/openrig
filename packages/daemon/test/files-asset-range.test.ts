@@ -47,6 +47,32 @@ describe("GET /api/files/asset — Range + render opt-in", () => {
     expect(body[99]).toBe(99);
   });
 
+  // A large file or range is read from disk as the reader takes it, never whole into memory first: its bytes come in pieces,
+  // with the exact length and content, for a range and for the whole file.
+  it("streams a large range and a whole file from disk in pieces, with exact bytes and length", async () => {
+    const big = Buffer.from(Array.from({ length: 3 * 1024 * 1024 }, (_, i) => (i * 7) % 256));
+    writeFileSync(join(root, "media", "reel.mp4"), big);
+    const pieces = async (res: Response) => {
+      const parts: Buffer[] = [];
+      const reader = res.body!.getReader();
+      for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(Buffer.from(value)); }
+      return parts;
+    };
+    const ranged = await app.request(url("media/reel.mp4"), { headers: { Range: "bytes=1000-2098151" } });
+    expect(ranged.status).toBe(206);
+    expect(ranged.headers.get("Content-Range")).toBe(`bytes 1000-2098151/${big.length}`);
+    expect(ranged.headers.get("Content-Length")).toBe("2097152");
+    const rangedParts = await pieces(ranged);
+    expect(rangedParts.length).toBeGreaterThan(1);
+    expect(Buffer.concat(rangedParts).equals(big.subarray(1000, 2098152))).toBe(true);
+    const whole = await app.request(url("media/reel.mp4"));
+    expect(whole.status).toBe(200);
+    expect(whole.headers.get("Content-Length")).toBe(String(big.length));
+    const wholeParts = await pieces(whole);
+    expect(wholeParts.length).toBeGreaterThan(1);
+    expect(Buffer.concat(wholeParts).equals(big)).toBe(true);
+  });
+
   it("serves interior and open-ended ranges with the correct byte slice", async () => {
     const mid = await app.request(url("media/clip.mp4"), { headers: { Range: "bytes=500-509" } });
     expect(mid.headers.get("Content-Range")).toBe("bytes 500-509/1000");

@@ -33,6 +33,7 @@
 import { Hono } from "hono";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Readable } from "node:stream";
 import type { Context } from "hono";
 import { BY_HEADER, resolveActorWithDeferral, resolveRecordedProvenance } from "./require-sender-identity.js";
 import {
@@ -292,30 +293,23 @@ export function filesRoutes(): Hono {
         }
         const boundedEnd = Math.min(end, size - 1);
         const length = boundedEnd - start + 1;
-        const fd = fs.openSync(resolved, "r");
-        try {
-          const buf = Buffer.alloc(length);
-          fs.readSync(fd, buf, 0, length, start);
-          return new Response(new Uint8Array(buf), {
-            status: 206,
-            headers: {
-              "Content-Type": contentType,
-              "Content-Range": `bytes ${start}-${boundedEnd}/${size}`,
-              "Content-Length": String(length),
-              "Accept-Ranges": "bytes",
-              "Cache-Control": "public, max-age=300",
-            },
-          });
-        } finally {
-          fs.closeSync(fd);
-        }
+        return new Response(fileStream(resolved, start, boundedEnd), {
+          status: 206,
+          headers: {
+            "Content-Type": contentType,
+            "Content-Range": `bytes ${start}-${boundedEnd}/${size}`,
+            "Content-Length": String(length),
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "public, max-age=300",
+          },
+        });
       }
 
-      const data = fs.readFileSync(resolved);
-      return new Response(new Uint8Array(data), {
+      return new Response(size > 0 ? fileStream(resolved, 0, size - 1) : new Uint8Array(0), {
         status: 200,
         headers: {
           "Content-Type": contentType,
+          "Content-Length": String(size),
           "Accept-Ranges": "bytes",
           "Cache-Control": "public, max-age=300",
         },
@@ -516,3 +510,9 @@ function inferContentType(absPath: string): string {
 
 // Re-export for the route-order discipline test in workflow-routes.
 export { resolveAllowedPath };
+
+/** A file's bytes from `start` to `end` (inclusive), read from disk as the reader takes them, never whole into memory: a large
+ *  recording's range is served in pieces, and a reader that goes away stops the read and closes the file. */
+function fileStream(file: string, start: number, end: number): ReadableStream<Uint8Array> {
+  return Readable.toWeb(fs.createReadStream(file, { start, end })) as ReadableStream<Uint8Array>;
+}

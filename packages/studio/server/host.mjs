@@ -1360,7 +1360,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     },
     raw: async (/** @type {string} */ p, /** @type {Record<string, string>} */ headers = {}) => {
       if (!/^\/api\/files\/asset\?/.test(p)) return null;
-      return fetchImpl(cfg.daemon + p, { headers: { ...headers, ...(cfg.bearer ? { authorization: `Bearer ${cfg.bearer}` } : {}) }, signal: AbortSignal.timeout(60000) });
+      return fetchBytesBegun(fetchImpl, cfg.daemon + p, { headers: { ...headers, ...(cfg.bearer ? { authorization: `Bearer ${cfg.bearer}` } : {}) } }, 60000);
     },
   };
   // About's Restart and Remove: Core's own verbs, by the node's rig id and logical id, with
@@ -4094,12 +4094,30 @@ export async function readCapped(body, max) {
  *  first cancels the fetch. @param {any} res @param {ReadableStream<Uint8Array>} body */
 export async function pipeBody(res, body) {
   const rd = body.getReader();
-  const leave = () => { rd.cancel().catch(() => {}); };
+  let left = false;
+  const leave = () => { left = true; rd.cancel().catch(() => {}); };
   res.once("close", leave);
   try {
-    for (;;) { const { done, value } = await rd.read(); if (done) break; res.write(value); }
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (done) break;
+      // The browser's side is full: read nothing more from Core until it drains (or the browser goes away), so a slow reader
+      // never makes this process hold a whole file.
+      if (res.write(value) === false && !left) await new Promise((resolve) => { const go = () => { res.off("drain", go); res.off("close", go); resolve(undefined); }; res.once("drain", go); res.once("close", go); });
+      if (left) return;
+    }
     res.end();
   } catch { res.destroy(); } finally { res.off("close", leave); }
+}
+
+/** A fetch for a file's bytes whose deadline covers the answer beginning (its headers), not its whole body: a long but steady
+ *  transfer (a video) isn't cut, while an answer that never begins is aborted. The body then runs until it ends, fails or is
+ *  cancelled (pipeBody cancels it when the browser goes away, which aborts the fetch). Core's read-through has its own guard
+ *  for a far answer that stalls. @param {typeof fetch} fetchImpl @param {string} url @param {RequestInit} init @param {number} beginMs */
+export async function fetchBytesBegun(fetchImpl, url, init, beginMs) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new DOMException("The answer didn't begin in time", "TimeoutError")), beginMs);
+  try { return await fetchImpl(url, { ...init, signal: ac.signal }); } finally { clearTimeout(timer); }
 }
 
 /** A sandbox policy that lets a page's scripts run also lets its forms submit and it print ("Make my summary" and its
