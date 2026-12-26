@@ -36,6 +36,7 @@ interface PlanPreviewNode {
   logicalId: string;
   intendedAction: string;
   reason?: string;
+  restoreCommand?: string;
   // OPR.0.4.3.20 FR-6 — per-seat token truth on the wire (rig start's picker
   // only aggregates intendedAction; `rig up --plan` renders these per seat).
   tokenState?: "present" | "missing" | "stale" | "unverified";
@@ -668,7 +669,7 @@ ever run). Left-out rigs don't change the exit code.
       // ---- PHASE 5: restore each selected rig via id-based route (compose slice-02 path) ----
       if (!opts.json) console.log(`\nRestoring ${selectedCandidates.length} rig(s)...\n`);
 
-      const results: Array<{ rigId: string; rigName: string; status: string; nodes: Array<{ logicalId: string; status: string; error?: string }>; error?: string; warnings?: string[]; freshRequestedNotApplied?: string[]; freshOutcomeUnknown?: string[]; followUpFailures?: Array<{ logicalId: string; error: string }> }> = new Array(selectedCandidates.length);
+      const results: Array<{ rigId: string; rigName: string; status: string; nodes: Array<{ logicalId: string; status: string; error?: string }>; keptDown?: unknown; error?: string; warnings?: string[]; freshRequestedNotApplied?: string[]; freshOutcomeUnknown?: string[]; followUpFailures?: Array<{ logicalId: string; error: string }> }> = new Array(selectedCandidates.length);
       // Prompts may not overlap even when restores do. Release the next prompt on every exit path.
       let promptTail = Promise.resolve();
       const serializePrompt = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -717,6 +718,7 @@ ever run). Left-out rigs don't change the exit code.
             const requested = freshByRig.get(rigId) ?? [];
             const preLaunchRefusal = code === "pre_restore_validation_failed" || code === "rig_not_stopped";
             const restoreWarnings = (res.data["warnings"] as string[] | undefined) ?? [];
+            const keptDownSeats = res.data["keptDown"];
             await serializePrompt(async () => { if (code === "pre_restore_validation_failed") {
               console.error(`  ${rigLabel}: restore blocked (pre-validation failed)`);
               const blockers = (res.data["blockers"] as Array<{ message: string; remediation: string }>) ?? [];
@@ -730,10 +732,19 @@ ever run). Left-out rigs don't change the exit code.
             if (!opts.json) {
               for (const id of requested) console.log(preLaunchRefusal
                 ? `    ${id}: fresh requested, not applied.` : `    ${id}: fresh outcome unknown; inspect the rig before retrying.`);
+              if (Array.isArray(keptDownSeats)) {
+                for (const seat of keptDownSeats as Array<{ logicalId?: string; reason?: string; restoreCommand?: string }>) {
+                  if (!seat?.logicalId) continue;
+                  const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
+                  const cmd = code !== "service_boot_failed" && seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+                  console.log(`    ${seat.logicalId}${reason}${cmd}`);
+                }
+              }
               for (const warning of restoreWarnings) console.log(`    Warning: ${warning}`);
             } });
             results[index] = { rigId, rigName, status: code ?? "error", error: errorText, nodes: [], ...(requested.length ? preLaunchRefusal
               ? { freshRequestedNotApplied: requested } : { freshOutcomeUnknown: requested } : {}),
+              ...(keptDownSeats !== undefined ? { keptDown: keptDownSeats } : {}),
               ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}) };
             return;
           }
@@ -758,6 +769,7 @@ ever run). Left-out rigs don't change the exit code.
           }
 
           const confirmed: (typeof results)[number] = { rigId, rigName, status: rigResult ?? resStatus, nodes, ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}),
+            ...(res.data["keptDown"] !== undefined ? { keptDown: res.data["keptDown"] } : {}),
             ...(notApplied.length ? { freshRequestedNotApplied: notApplied } : {}) };
           results[index] = confirmed;
           // Handle the awaiting-decision ASK (compose the slice-02 TTY flow). A seat with no saved startup context can't be
@@ -864,17 +876,19 @@ function keptDownEntry(c: StartCandidate): { rigName: string; restoreCommand: st
   return { rigName: c.rigName, restoreCommand: restoreCommand(c) };
 }
 
-/** The kept-down reason restore gives a drained pool agent; any other kept-down seat was stopped before its first start. */
+/** The kept-down reason restore gives a drained pool agent. */
 const DRAINED_POOL_REASON = "drained pool agent, not started";
 
 /** What restore keeps down, by reason: drained pool agents, and seats stopped before their first start. */
 function keptDownText(nodes: PlanPreviewNode[]): string {
   const kept = nodes.filter((n) => n.intendedAction === "kept-down");
   const pool = kept.filter((n) => n.reason === DRAINED_POOL_REASON).length;
-  const stopped = kept.length - pool;
+  const stoppedAfterStart = kept.filter((n) => n.restoreCommand).length;
+  const stopped = kept.length - pool - stoppedAfterStart;
   return [
     ...(pool ? [`${pool} pool ${pool === 1 ? "agent" : "agents"} kept down`] : []),
     ...(stopped ? [`${stopped} ${stopped === 1 ? "seat" : "seats"} stopped before first start, kept down`] : []),
+    ...(stoppedAfterStart ? [`${stoppedAfterStart} deliberately stopped ${stoppedAfterStart === 1 ? "seat" : "seats"}, kept down`] : []),
   ].join("; ");
 }
 

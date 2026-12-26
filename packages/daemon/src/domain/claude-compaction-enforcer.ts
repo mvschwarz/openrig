@@ -519,7 +519,7 @@ export function buildPostCompactRestorePrompt(input: {
   return pieces.join("\n");
 }
 
-function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string | null): string {
+function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string | null, mapFolder?: string | null): string {
   const pieces = [
     "Now audit your compaction restore: read the required items below before acting on the restored work, and keep any hold you verified as live.",
   ];
@@ -534,6 +534,11 @@ function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string |
     "Required items are your restore map's ranked entries above your restore class's tier line (with no map: the instruction files and the packet's restore-instructions.md); the other restore packet files and the session JSONL stay lookup-only.",
     "Read every required item that is not FULL in full now, without skimming. Report the final read-depth table and the reconnect note as you resume; don't hold unaffected work for them.",
   );
+  // The uptake check looks for this note only beside the map, so the prompt names that folder; a seat told only to
+  // "write a RESTORED note" can reasonably put it beside its own seat or workspace folder instead.
+  if (mapFolder) {
+    pieces.push(`When you finish, write your restore-uptake note as a file named RESTORED-<UTC yyyymmdd-hhmm>.md in ${mapFolder}, the folder holding this attempt's RESTORE-MAP.md. OpenRig's uptake check looks for that note only there, and a reply here does not count.`);
+  }
   return pieces.join("\n");
 }
 
@@ -584,6 +589,16 @@ export interface RestoreUptakeUnknown {
   mapPath: string;
   doneAt: string;
   waitedMinutes: number;
+}
+
+/** A RESTORED note appeared beside the attempt's map after its uptake was reported unknown: the open uptake notice
+ *  settles, because the seat did take up the restore. */
+export interface RestoreUptakeSettled {
+  sessionName: string;
+  attemptId: string;
+  mapPath: string;
+  /** The note the check found, recorded on the settle. */
+  notePath: string;
 }
 
 /** #3688: a seat's compaction debt ended without a delivery, so the notices it opened can be settled with the reason.
@@ -796,10 +811,63 @@ function cancelledUnconfirmedAttempt(record: CompactionRecord, now: number): Pre
 
 /** Under --skip-map, a map the seat completed at the attempt path anyway, or null. Nothing publishes the .tmp under
  *  --skip-map, so the final path is checked first, then the .tmp, and whichever ends with the marker is named. */
-function completedSkippedMap({ mapPath, marker }: { mapPath: string; marker: string }): string | null {
-  return [mapPath, `${mapPath}.tmp`].find((file) => {
-    try { return fs.readFileSync(file, "utf8").trimEnd().endsWith(marker); } catch { return false; }
-  }) ?? null;
+/** Reads a regular file's text without ever blocking on a FIFO, socket or other special file at `file` - the
+ *  attempt folder this reads from is seat-writable, so a FIFO there is in reach, and a synchronous open of one
+ *  with no writer stalls the daemon's event loop for good. The second fstat, after an O_NONBLOCK open, closes
+ *  the race where the path becomes a FIFO between the lstat and the open. Returns null for anything that isn't
+ *  a plain file, or on any read failure; never throws. */
+/** Writes `text` to `file` without ever blocking on, or writing through, a pre-planted FIFO or symlink at the
+ *  predictable old temp name this replaces - the attempt folder this writes into is seat-writable, so both are in
+ *  reach. The temp name includes a random component so a planted entry can't be guessed in advance; O_EXCL|O_NOFOLLOW
+ *  refuses to open an existing entry at all, whatever it is, rather than writing through it. Only a temp this call
+ *  itself created is ever unlinked on failure. */
+function writeFileAtomically(file: string, text: string): void {
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+  try {
+    fs.writeSync(fd, text);
+  } catch (error) {
+    fs.closeSync(fd);
+    try { fs.unlinkSync(temporary); } catch { /* nothing to clean up */ }
+    throw error;
+  }
+  fs.closeSync(fd);
+  fs.renameSync(temporary, file);
+}
+
+export function readRegularFileText(file: string): string | null {
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      if (!fs.fstatSync(fd).isFile()) return null;
+      return fs.readFileSync(fd, "utf8");
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+}
+
+/** The last `maxBytes` of a regular file's text, with the same FIFO/socket-safety guard as readRegularFileText -
+ *  for a marker check that only needs the file's tail, so a multi-MiB seat-writable map is never read whole. */
+export function readRegularFileTail(file: string, maxBytes: number): string | null {
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) return null;
+      const length = Math.min(stat.size, maxBytes);
+      const position = stat.size - length;
+      const buffer = Buffer.alloc(length);
+      fs.readSync(fd, buffer, 0, length, position);
+      return buffer.toString("utf8");
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+}
+/** Far above any marker's length plus trailing whitespace. */
+const MARKER_TAIL_MAX_BYTES = 64 * 1024;
+
+export function completedSkippedMap({ mapPath, marker }: { mapPath: string; marker: string }): string | null {
+  return [mapPath, `${mapPath}.tmp`].find(
+    (file) => readRegularFileTail(file, MARKER_TAIL_MAX_BYTES)?.trimEnd().endsWith(marker) ?? false,
+  ) ?? null;
 }
 
 /** The file, beside an attempt's restore map, where the daemon records what it last did for that attempt. The agent
@@ -901,6 +969,10 @@ interface CompactionRecord {
   doneAt?: number;
   /** The compaction was cancelled after `done`, so a restart doesn't resume its uptake check. */
   uptakeCancelledAt?: number;
+  /** A settle attempt for this attempt's uptake notice has already run (whether or not it found something to
+   *  settle), so a restart doesn't re-arm the watch and re-close a row the owner may have since reopened -
+   *  that disposition is the owner's, not something a resumed watch should undo (#5361 round 3). */
+  uptakeSettledAt?: number;
   /** Begun after an attempt that ended then: its request goes only to a seat its send reads idle, and a restart before
    *  it goes out keeps the ended attempt's gate (#2682). */
   afterEnded?: number;
@@ -1041,7 +1113,9 @@ const COMPACT_EVIDENCE_STATES = new Set<string>(["compacted", "ran_without_bound
  *  so it can't hold up a seat's compaction. */
 function readCompactionRecord(file: string): CompactionRecord | null {
   try {
-    const r = JSON.parse(fs.readFileSync(file, "utf8")) as CompactionRecord;
+    const raw = readRegularFileText(file);
+    if (raw === null) return null;
+    const r = JSON.parse(raw) as CompactionRecord;
     const text = (v: unknown) => typeof v === "string";
     const textOrNull = (v: unknown) => v === null || typeof v === "string";
     const carry = r.restoreCarry as Partial<RestoreCarry> | undefined;
@@ -1124,9 +1198,10 @@ export class ClaudeCompactionEnforcer {
   private readonly stranded = new Map<string, CompactionRecord>();
   /** Attempts that reached `done`, until the seat's RESTORED note appears beside the map or the wait passes. `since` is the
    *  map's own time: only a note written after it counts. */
-  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; notifying?: true }>();
+  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; notifying?: true; settling?: true }>();
   private readonly restoreUptakeWaitMs: number;
   private readonly onRestoreUptakeUnknown?: (unknown: RestoreUptakeUnknown) => Promise<void>;
+  private readonly onRestoreUptakeSettled?: (settled: RestoreUptakeSettled) => Promise<void>;
   /** Seats whose owed restore steps follow a /compact whose outcome is unknown; never replay that command. */
   private readonly afterUncertainCompact = new Set<string>();
   /** #3389: seats whose /compact write was accepted and whose compaction report has not come yet: the turn boundary waits. */
@@ -1194,6 +1269,7 @@ export class ClaudeCompactionEnforcer {
       onRestoreDeliveryComplete?: (receipt: RestoreDeliveryFailure) => Promise<void>;
       /** No RESTORED note appeared beside a done attempt's map within the wait. Once per attempt; nothing is resent. */
       onRestoreUptakeUnknown?: (unknown: RestoreUptakeUnknown) => Promise<void>;
+      onRestoreUptakeSettled?: (settled: RestoreUptakeSettled) => Promise<void>;
       /** #3688: a cancel, a new attempt or a replaced occupant ended the debt, or a restart stopped retrying it. */
       onCompactionDebtEnded?: (ended: CompactionDebtEnded) => Promise<void> | void;
       restoreUptakeWaitMs?: number;
@@ -1236,6 +1312,7 @@ export class ClaudeCompactionEnforcer {
     this.onRestoreDeliveryFailure = opts?.onRestoreDeliveryFailure;
     this.onRestoreDeliveryComplete = opts?.onRestoreDeliveryComplete;
     this.onRestoreUptakeUnknown = opts?.onRestoreUptakeUnknown;
+    this.onRestoreUptakeSettled = opts?.onRestoreUptakeSettled;
     this.onCompactionDebtEnded = opts?.onCompactionDebtEnded;
     this.restoreUptakeWaitMs = opts?.restoreUptakeWaitMs ?? RESTORE_UPTAKE_WAIT_MS_DEFAULT;
     this.onPreparationFailure = opts?.onPreparationFailure;
@@ -1867,9 +1944,14 @@ export class ClaudeCompactionEnforcer {
       return { triggered: true };
     }
     if (pendingStage === "compliance_prompt") {
+      // The record's mapPath is what the uptake check watches, so the folder the prompt names is the folder it looks
+      // in. The in-memory restoreCarry is gone by this stage (deleted once the restore request lands), so this uses
+      // the same persisted-record resolution as watchRestoreUptake and getOwedRestore, not a stale in-memory fallback.
+      const record = this.records.get(input.sessionName)?.record;
+      const mapPath = record ? restoreMapOf(record) : undefined;
       const compliance = await this.sendRestoreStage(
         input.sessionName,
-        buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction),
+        buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction, mapPath === null || mapPath === undefined ? null : path.dirname(mapPath)),
         sendOpts,
       );
       if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
@@ -2459,10 +2541,8 @@ export class ClaudeCompactionEnforcer {
 
   private mapReady(attempt: PreparationAttempt, publish = false): boolean {
     if (attempt.occupantGeneration === null) return false;
-    const complete = (file: string) => {
-      try { return fs.readFileSync(file, "utf8").trimEnd().endsWith(attempt.marker); }
-      catch { return false; }
-    };
+    const complete = (file: string) =>
+      readRegularFileTail(file, MARKER_TAIL_MAX_BYTES)?.trimEnd().endsWith(attempt.marker) ?? false;
     // Preserve maps already published by agents using the older protocol.
     if (complete(attempt.mapPath)) { this.noteMapReady(attempt); return true; }
     const temporary = attempt.mapPath + ".tmp";
@@ -2935,10 +3015,24 @@ export class ClaudeCompactionEnforcer {
   /** Start the uptake check for an attempt that just reached `done`. Only a map that doesn't exist (a --skip-map attempt
    *  has none to write the note beside) skips it; a map whose stat fails is still checked, from when it was ready. */
   private watchRestoreUptake(session: string, record: CompactionRecord | undefined): void {
-    if (!record?.doneAt || record.uptakeCancelledAt !== undefined) return;
+    if (!record?.doneAt || record.uptakeCancelledAt !== undefined || record.uptakeSettledAt !== undefined) return;
+    // Resolve the same artifact the compliance prompt named (restoreMapOf: under --skip-map, whichever of the
+    // final path or its .tmp actually carries the completion marker) - stating record.mapPath directly missed
+    // a map completed only as .tmp, so the prompt promised a watch that never started.
+    const mapPath = restoreMapOf(record);
+    if (!mapPath) return;
     let since = record.mapReadyAt ?? 0;
-    try { since = fs.statSync(record.mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
-    this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath: record.mapPath, since, doneAt: record.doneAt });
+    try { since = fs.statSync(mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
+    this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath, since, doneAt: record.doneAt });
+  }
+
+  /** A settle attempt is written on the completed record, so a restart doesn't re-arm the watch - written the same
+   *  way cancelRestoreUptake writes uptakeCancelledAt, whether or not there was anything to settle. */
+  private markRestoreUptakeSettled(mapPath: string, attemptId: string): void {
+    const file = path.join(path.dirname(mapPath), COMPACTION_RECORD_FILE);
+    const record = readCompactionRecord(file);
+    if (record?.attemptId !== attemptId || record.uptakeSettledAt !== undefined) return;
+    try { writeFileAtomically(file, `${JSON.stringify({ ...record, uptakeSettledAt: this.now() })}\n`); } catch { /* unwritable: left unsettled */ }
   }
 
   /** A cancel after `done` is written on the completed record, so a restart doesn't bring the check back. */
@@ -2949,27 +3043,56 @@ export class ClaudeCompactionEnforcer {
     const file = path.join(path.dirname(watch.mapPath), COMPACTION_RECORD_FILE);
     const record = readCompactionRecord(file);
     if (record?.attemptId !== watch.attemptId) return watch.attemptId;
-    const temporary = `${file}.${process.pid}.tmp`;
-    try {
-      fs.writeFileSync(temporary, `${JSON.stringify({ ...record, uptakeCancelledAt: this.now() })}\n`, { mode: 0o600 });
-      fs.renameSync(temporary, file);
-    } catch { try { fs.rmSync(temporary, { force: true }); } catch { /* nothing to clean */ } }
+    try { writeFileAtomically(file, `${JSON.stringify({ ...record, uptakeCancelledAt: this.now() })}\n`); } catch { /* unwritable: left uncancelled */ }
     return watch.attemptId;
   }
 
   /** A delivered restore isn't proof the seat took it up. When no RESTORED note newer than the map appears beside it within
-   *  the wait, say once that uptake is unknown. Nothing is resent or held, and the check ends either way. */
+   *  the wait, say once that uptake is unknown. Nothing is resent or held. A note arriving after the wait settles the open
+   *  notice, so the check keeps watching after its notice records; it ends on the note, a cancel or a newer attempt. */
   private checkRestoreUptake(session: string): void {
     const watch = this.restoreUptake.get(session);
     if (!watch) return;
     const dir = path.dirname(watch.mapPath);
     let restored = false;
+    let notePath: string | null = null;
     try {
-      restored = fs.readdirSync(dir).some(name => /^RESTORED-.*\.md$/.test(name) && fs.statSync(path.join(dir, name)).mtimeMs > watch.since);
+      restored = fs.readdirSync(dir).some(name => {
+        if (!/^RESTORED-.*\.md$/.test(name)) return false;
+        const file = path.join(dir, name);
+        // statSync follows a symlink to the regular file it names, so a seat's note written through one still
+        // counts; a bare directory sharing the note's name, or a symlink with no live target, never does.
+        let stat;
+        try { stat = fs.statSync(file); } catch { return false; }
+        return stat.isFile() && stat.mtimeMs > watch.since && (notePath ??= file, true);
+      });
     } catch { /* an unreadable folder holds no note */ }
-    if (restored) { this.restoreUptake.delete(session); return; }
+    if (restored) {
+      // A note found after a notice recorded (or after its wait passed, so one may exist across a restart) settles that
+      // open notice: the seat did take up the restore. Before the wait, or with no notice, the check simply ends.
+      if (notePath !== null && (watch.notifying || this.now() - watch.doneAt >= this.restoreUptakeWaitMs)) {
+        // Keep the watch until the callback actually commits: deleting it first would leave a rejected callback with
+        // no retry until restart. `settling` guards a concurrent poll from firing the callback a second time while
+        // one is already in flight.
+        if (watch.settling) return;
+        watch.settling = true;
+        const settled: RestoreUptakeSettled = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath, notePath };
+        void Promise.resolve().then(() => this.onRestoreUptakeSettled?.(settled)).then(() => {
+          this.markRestoreUptakeSettled(watch.mapPath, watch.attemptId);
+          if (this.restoreUptake.get(session) === watch) this.restoreUptake.delete(session);
+        }).catch(error => {
+          delete watch.settling;
+          console.warn("[compaction] restore uptake settle failed", { sessionName: session, attemptId: watch.attemptId,
+            errorClass: error instanceof Error ? error.name : typeof error });
+        });
+        return;
+      }
+      this.restoreUptake.delete(session);
+      return;
+    }
     if (this.now() - watch.doneAt < this.restoreUptakeWaitMs || watch.notifying) return;
-    // The check ends once the notice is recorded; a failed one stays for the next poll, and the notice's own id keeps it to one.
+    // The notice records once (notifying stays set); the watch stays after it, so a note arriving later still settles
+    // the open notice. A failed notice retries on the next poll, and the notice's own id keeps it to one.
     watch.notifying = true;
     const unknown: RestoreUptakeUnknown = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath,
       doneAt: new Date(watch.doneAt).toISOString(), waitedMinutes: Math.round(this.restoreUptakeWaitMs / 60_000) };
@@ -2977,9 +3100,7 @@ export class ClaudeCompactionEnforcer {
       // A cancel or a new attempt that ran before this turn replaced the check, so its notice is no longer owed.
       if (this.restoreUptake.get(session) !== watch) return;
       return this.onRestoreUptakeUnknown?.(unknown);
-    }).then(() => {
-      if (this.restoreUptake.get(session) === watch) this.restoreUptake.delete(session);
-    }, error => {
+    }).catch(error => {
       delete watch.notifying;
       console.warn("[compaction] restore uptake notice failed", { sessionName: session, attemptId: watch.attemptId,
         errorClass: error instanceof Error ? error.name : typeof error });

@@ -1984,7 +1984,9 @@ export function attachTerminalActivityAndWork(
   deps: { db: Database.Database; seatActivity?: SeatActivityService; agentActivity?: AgentActivityStore; now?: Date; assignedByDest?: Map<string, AssignedWorkCounts> },
 ): NodeInventoryEntry[] {
   const seatActivity = deps.seatActivity ?? null;
-  const assignedByDest = deps.assignedByDest ?? readAssignedWorkBySession(deps.db);
+  // Only these entries' counts are read, so only work addressed to them is: a whole-queue read here resolved every open
+  // destination on each seat or rig read, including old work left addressed to rigs that are gone.
+  const assignedByDest = deps.assignedByDest ?? readAssignedWorkForSessions(deps.db, entries.flatMap(assignedWorkKeysForEntry));
   const now = deps.now ?? new Date();
   return entries.map((entry) => {
     const sessionMissing = identityVerdictConfirmsExecutorStopped(entry.identityVerdict);
@@ -2087,14 +2089,20 @@ export interface AssignedWorkCounts {
   blockedWorkCount: number;
 }
 
+/** The keys an entry's assigned work is counted under: its session name and its derived `{pod}-{member}@{rig}`. */
+export function assignedWorkKeysForEntry(entry: NodeInventoryEntry): string[] {
+  const keys: string[] = [];
+  if (entry.canonicalSessionName) keys.push(entry.canonicalSessionName);
+  const derived = deriveCanonicalFromEntry(entry);
+  if (derived && derived !== entry.canonicalSessionName) keys.push(derived);
+  return keys;
+}
+
 export function countAssignedWorkForEntry(
   entry: NodeInventoryEntry,
   assignedByDest: Map<string, AssignedWorkCounts>,
 ): AssignedWorkCounts {
-  const keys = new Set<string>();
-  if (entry.canonicalSessionName) keys.add(entry.canonicalSessionName);
-  const derived = deriveCanonicalFromEntry(entry);
-  if (derived) keys.add(derived);
+  const keys = new Set(assignedWorkKeysForEntry(entry));
   const total: AssignedWorkCounts = {
     assignedWorkCount: 0,
     pendingWorkCount: 0,
@@ -2126,6 +2134,36 @@ export function deriveCanonicalFromEntry(entry: NodeInventoryEntry): string | nu
 }
 
 export function readAssignedWorkBySession(db: Database.Database): Map<string, AssignedWorkCounts> {
+  return readAssignedWork(db, null);
+}
+
+/**
+ * The same counts as readAssignedWorkBySession, for these session keys only (other keys are absent, never partial).
+ * A destination is counted under the physical session it resolves to (physicalSessionName), and the only spellings that
+ * resolve to a key are the key itself (resolveCurrentSessionAddress's exact branch returns the binding's own name) and the
+ * derived `{pod}-{member}@{rig}` alias of a seat whose binding carries that name (its derived branch). Those spellings
+ * bound the read; each destination found still maps through physicalSessionName, so the counts match the whole-queue read.
+ */
+export function readAssignedWorkForSessions(db: Database.Database, keys: Iterable<string>): Map<string, AssignedWorkCounts> {
+  const targets = new Set([...keys].filter(Boolean));
+  if (targets.size === 0) return new Map();
+  // The spellings and the work addressed to them are read in one snapshot: a seat bound to one of these names by another
+  // connection between the two reads would otherwise have its work counted without its alias, or the reverse.
+  return db.transaction(() => {
+    const aliases = db.prepare(`SELECT DISTINCT replace(n.logical_id, '.', '-') || '@' || r.name AS alias
+        FROM bindings b JOIN nodes n ON n.id = b.node_id JOIN rigs r ON r.id = n.rig_id
+        WHERE b.tmux_session IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify([...targets])) as Array<{ alias: string }>;
+    const spellings = new Set([...targets, ...aliases.map((row) => row.alias)]);
+    const counts = readAssignedWork(db, [...spellings]);
+    for (const key of [...counts.keys()]) if (!targets.has(key)) counts.delete(key);
+    return counts;
+  }).deferred();
+}
+
+function readAssignedWork(db: Database.Database, destinations: string[] | null): Map<string, AssignedWorkCounts> {
+  const only = destinations ? "AND destination_session IN (SELECT value FROM json_each(?))" : "";
+  const params = destinations ? [JSON.stringify(destinations)] : [];
   // The aggregate and notice subtraction must observe one snapshot, including with another connection writing. A read
   // only, so deferred: it takes no writer.
   return db.transaction(() => {
@@ -2136,9 +2174,9 @@ export function readAssignedWorkBySession(db: Database.Database): Map<string, As
         SUM(CASE WHEN state = 'in-progress' THEN 1 ELSE 0 END) as in_progress_count,
         SUM(CASE WHEN state = 'blocked' THEN 1 ELSE 0 END) as blocked_count
       FROM queue_items
-      WHERE state IN ('pending', 'in-progress', 'blocked')
+      WHERE state IN ('pending', 'in-progress', 'blocked') ${only}
       GROUP BY destination_session
-    `).all() as Array<{
+    `).all(...params) as Array<{
       destination_session: string;
       assigned_count: number;
       pending_count: number;
@@ -2149,8 +2187,8 @@ export function readAssignedWorkBySession(db: Database.Database): Map<string, As
     // a matching sender alone does not make a row informational.
     const byDestination = new Map(rows.map(row => [row.destination_session, row]));
     const candidates = db.prepare(`SELECT qitem_id, source_session, destination_session, state FROM queue_items
-      WHERE state IN ('pending', 'in-progress', 'blocked') AND source_session = ?`)
-      .iterate(OPENRIG_SENDER) as IterableIterator<{ qitem_id: string; source_session: string; destination_session: string; state: string }>;
+      WHERE state IN ('pending', 'in-progress', 'blocked') AND source_session = ? ${only}`)
+      .iterate(OPENRIG_SENDER, ...params) as IterableIterator<{ qitem_id: string; source_session: string; destination_session: string; state: string }>;
     for (const row of candidates) {
       if (!isRosterReadyNotice(row)) continue;
       const counts = byDestination.get(row.destination_session);

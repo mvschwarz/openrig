@@ -328,6 +328,16 @@ const usageRowFields = {
   accountHistory: optional(oneOf("linked", "unknown")),
   lastObservedExhausted: optional(nullable(record({ at: str, window: nullable(str), evidence: str }))),
   savedProfile: optional(oneOf("not linked")),
+  // #5203: optional, so a host from before it stays valid; each host's row keeps its own facts (never merged or summed).
+  codexCredits: optional(record({
+    credits: nullable(record({ hasCredits: nullable(bool), unlimited: nullable(bool), balance: nullable(str) })),
+    spendControlReached: nullable(bool),
+    observedAt: str,
+    freshness: oneOf(...FRESHNESS),
+    freshnessReason: optional(str),
+    creditAvailability: oneOf("available", "unavailable", "unknown"),
+    availabilityReason: optional(str),
+  })),
 };
 
 /** A served row with every field the grouping and the views read, typed as provider-types.ts says. */

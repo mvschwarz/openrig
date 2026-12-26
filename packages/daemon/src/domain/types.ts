@@ -220,7 +220,7 @@ export type RigEvent =
   | { type: "node.codex_permissions_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; replaced?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.codex_profile_changed"; rigId: string; nodeId: string; from: string | null; to: string | null; observation?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.policy_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; launchPosture: "floor" | "full_bypass" | "auto"; reason: string; operator: string }
-  | { type: "session.stopped"; rigId: string; nodeId: string; sessionName: string; sessionId?: string; reason: string; operator: string | null; standbyPane?: string }
+  | { type: "session.stopped"; rigId: string; nodeId: string; sessionName: string; sessionId?: string; reason: string; operator: string | null; standbyPane?: string; nameHeldElsewhere?: true }
   | import("./seat-reaper-events.js").SeatReapedEvent
   // #2940: the keep_alive supervisor's recovery of a fallen seat. `attempted` is persisted with the attempt's count before
   // its launch starts; `exhausted` once per incident, when the attempts ran out or a launch outcome needs a person.
@@ -291,7 +291,8 @@ export type RigEvent =
   // OPR.0.4.1.10 — audit record for a --dangerously-interact send that drove a target's interactive
   // prompt / permission block. overrideReason = caller's --reason; detectedReason/evidenceSource =
   // what the classifier saw (kept distinct so permission_prompt vs selection_prompt vs unknown stays visible).
-  | { type: "transport.prompt_override"; rigId: string; nodeId: string; sessionName: string; actorSession: string | null; detectedState: string; detectedReason: string; evidenceSource: string; overrideReason: string | null; input?: { classification: string; visibleRows: number; suggestionRows: number; choice: "inspect" | "type_without_checking"; outcome: "stopped" | "proceed"; clearAttempted: false } }
+  // noReasonGiven: the override went ahead without a reason (away from a recognized prompt).
+  | { type: "transport.prompt_override"; rigId: string; nodeId: string; sessionName: string; actorSession: string | null; detectedState: string; detectedReason: string; evidenceSource: string; overrideReason: string | null; noReasonGiven?: true; input?: { classification: string; visibleRows: number; suggestionRows: number; choice: "inspect" | "type_without_checking"; outcome: "stopped" | "proceed"; clearAttempted: false } }
   // OPR.0.4.6.PI1 FR-5 — "rpc" provenance is ADDITIVE: Pi session identity comes
   // from the pi-runner's RPC get_state / typed events, never pane scraping.
   | { type: "agent.runner_turn"; nodeId: string; runId: string; sequence: number; nativeTurnId: string;
@@ -441,6 +442,10 @@ export type RigEvent =
   // `complete` says whether that's all of them. A partial set is a change to the ask, not its answer: the ask stays open
   // until the set is complete and returned.
   | { type: "queue.answer_recorded"; qitemId: string; actorSession: string; questionId: string; answered: number; questions: number; complete: boolean; summary: string | null }
+  // Historical persisted stop rows remain readable internally, but are excluded from the global event stream.
+  | { type: "queue.answer_conversation_stopped"; conversationKey: string; summary: null }
+  // Receipt, stop and erasure wakeups: publishTransient only, after the owning transaction commits.
+  | { type: "queue.answer_conversation_changed"; conversationKey: string; summary: null }
   // Coordination primitive (PL-004 Phase B) — project (classifier) / view.
   // project.classified: emitted when a stream item is successfully projected.
   // classifier.lease_*: lifecycle of the daemon-enforced single-writer lease.
@@ -656,7 +661,9 @@ export interface RestoreResult {
 export interface RestoreKeptDownNode {
   nodeId: string;
   logicalId: string;
-  reason: "drained pool agent, not started" | "stopped before its first start, not started";
+  reason: "drained pool agent, not started" | "stopped before its first start, not started" | "unclaimed, not started" | "deliberately stopped, not started";
+  /** Explicit per-seat start for a current occupant a person deliberately stopped. */
+  restoreCommand?: string;
 }
 
 export type RestoreRigResult = "fully_restored" | "partially_restored" | "failed" | "not_attempted";
@@ -761,7 +768,7 @@ export type RestoreOutcome =
   | { ok: false; code: "rig_not_stopped"; message: string }
   | { ok: false; code: "restore_error"; message: string }
   | { ok: false; code: "restore_in_progress"; message: string }
-  | { ok: false; code: "service_boot_failed"; message: string }
+  | { ok: false; code: "service_boot_failed"; message: string; result: RestoreResult }
   | { ok: false; code: "pre_restore_validation_failed"; message: string; result: RestoreResult };
 
 // -- Node inventory projection (NS-T02) --
