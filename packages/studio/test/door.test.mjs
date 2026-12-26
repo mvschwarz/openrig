@@ -149,6 +149,13 @@ test("a door's person id that isn't registered acts as no one, never as another 
   const after = await studio(t, { door: doorFile("cookie") }, [ada, owner, { entityId: "ada-new", displayName: "Ada" }]);
   assert.equal((await after.restart(SIGNED_IN)).status, 200);
   assert.equal(after.core.writes.find((w) => w.p.startsWith("/api/seat/stop/")).body.operator, "ada-new@external");
+  // A person value the door gave in a shape that isn't an id (an address, mixed case) is still a person given: no one, never Ada by email.
+  for (const person of ["ada-new@external", "Ada"]) {
+    globalThis.__door = { principal: { person, email: "ada@example.test" } };
+    const bad = await studio(t, { door: doorFile("cookie") }, [ada, owner]);
+    assert.equal((await bad.restart(SIGNED_IN)).status, 200);
+    assert.equal(bad.core.writes.find((w) => w.p.startsWith("/api/seat/stop/")).body.operator, undefined, person);
+  }
   // With no person id, the email still names who acts.
   globalThis.__door = { principal: { person: undefined, email: "ada@example.test" } };
   const byEmail = await studio(t, { door: doorFile("cookie") }, [ada, owner]);

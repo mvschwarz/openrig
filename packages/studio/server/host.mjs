@@ -2017,12 +2017,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   let doorMissAt = 0;
   const actorOf = async (req) => {
     // Behind a door, the acting person is the one it admitted, never the configured one: the registered person the principal names
-    // (`person`, checked against Core's people list); with no `person`, the registered person whose email is the principal's (door.md);
-    // else no one (the request is still admitted; its writes name no person). A `person` not listed yet never falls back to the email.
+    // (`person`, checked against Core's people list); with no `person` given, the registered person whose email is the principal's
+    // (door.md); else no one (the request is still admitted; its writes name no person). A `person` given never falls back to the email:
+    // not one that isn't listed yet, and not one in a shape that isn't an id (an address, mixed case).
     if (theDoor) {
       const principal = req?.openrigPrincipal, person = principalPerson(principal), email = principalEmail(principal);
+      const given = principal?.person != null && principal.person !== "";
       const find = (list) => (person ? list?.find((x) => x.id === person)
-        : email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
+        : !given && email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
       let h = person || email ? find(await humans()) : null;
       // A person the door just registered isn't in the kept list yet: read Core's list again (at most every 5 s), so they act as
       // themselves within moments rather than after the list's 30 s.
