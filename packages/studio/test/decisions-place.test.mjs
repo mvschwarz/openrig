@@ -828,3 +828,19 @@ test("an admitted email longer than the record's 120 characters is shortened as 
   assert.ok(Array.from(rec.decidedBy?.name ?? rec["decided-by"] ?? "").length <= 120, JSON.stringify(rec.decidedBy));
   assert.match(rec.decidedBy?.name ?? rec["decided-by"], /^a{100}.*…$/, "its start kept, shortened");
 });
+
+test("an admitted email with characters outside the basic plane, within 120 characters but over 120 UTF-16 units, is shortened whole and the decision kept", async () => {
+  const { withinName } = await import("../server/places/lib/decision-from-answer.mjs");
+  const core = fakeCore();
+  const it = { id: ASK, title: "Importer retry policy?", from: { address: "builder@importer" }, body: "Decision title: Importer retry policy: 3 tries\nStanding: no", ask: { intent: "decision", questions: [] }, project: "importer" };
+  const astral = `${"\u{1F600}".repeat(70)}@example.com`;   // 82 characters, 152 UTF-16 units
+  assert.ok(Array.from(astral).length <= 120 && astral.length > 120);
+  const r = await recordFromAnswer(core.d, { it, text: "3 tries", person: { entityId: null }, name: astral, actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const kept = withinName(astral);
+  assert.ok(kept.length <= 120, `${kept.length} units`);
+  assert.ok(kept.endsWith("…"));
+  assert.ok(!/[\uD800-\uDBFF]…$/.test(kept), "never a split pair before the ellipsis");
+  assert.equal(withinName("maya@example.com"), "maya@example.com", "a name that fits is unchanged");
+  assert.equal(withinName("a".repeat(120)), "a".repeat(120), "exactly 120 fits");
+});
