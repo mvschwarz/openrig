@@ -8,6 +8,18 @@ deprecations, and behavioral changes. Breaking changes are called out explicitly
 
 ---
 
+## [Unreleased]
+
+### What gets better
+
+**Choose the macOS terminal OpenRig opens.** `rig config set terminal.macos_app` accepts `ghostty`, `terminal`, or
+`iterm2`. An explicit choice wins over the usual detection, including an installed Ghostty. Leave it unset for today's
+behaviour: Terminal when OpenRig runs from Terminal, otherwise Ghostty when scriptable, then Terminal. If the chosen app
+is missing or macOS denies Automation, OpenRig says so and shows the manual command; it does not open another app and
+report success. ([#5642](https://github.com/mvschwarz/openrig/issues/5642))
+
+---
+
 ## [0.8.4]
 
 OpenRig 0.8.4 is a small update to Studio's Live and Work views. Your own team's agents now read as Advisor, Operator and Queue worker in Live and Work. An agent reached over an OpenRig network reads apart from a same-named agent on this machine. Live no longer counts OpenRig's own team notice as work. Live now reads the open requests it starts from in at most two reads instead of widening the read step by step, and Live and Work share one check for stuck work that has longer to finish. When Studio can't read the open requests, Work now says so instead of saying nothing is being worked on. Otherwise 0.8.4 is the same as 0.8.3. If you're upgrading from 0.8.0 or 0.8.1, read Before you upgrade first.
