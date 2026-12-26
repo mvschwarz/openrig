@@ -33,6 +33,7 @@
 import { Hono } from "hono";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Readable } from "node:stream";
 import type { Context } from "hono";
 import { BY_HEADER, resolveActorWithDeferral, resolveRecordedProvenance } from "./require-sender-identity.js";
 import {
@@ -264,9 +265,23 @@ export function filesRoutes(): Hono {
     const rootName = c.req.query("root") ?? "";
     const relativePath = c.req.query("path") ?? "";
     if (!rootName || !relativePath) return c.json({ error: "root_and_path_required" }, 400);
+    // The opened file, until a stream takes it (and closes it); anything that ends the answer before then closes it here.
+    let fd: number | null = null;
+    const done = <T>(answer: T): T => { if (fd !== null) { fs.closeSync(fd); fd = null; } return answer; };
+    const handOver = (): number => { const owned = fd!; fd = null; return owned; };
     try {
       const resolved = resolveAllowedFile(deps.allowlist, rootName, relativePath);
-      const size = fs.statSync(resolved).size;
+      // The file is opened once, and its size and bytes come from that opened file, so the answer's length and range describe
+      // the bytes it sends even if the path changes after the check. A HEAD opens nothing.
+      const head = c.req.method === "HEAD";
+      if (!head) fd = fs.openSync(resolved, "r");
+      const stat = fd === null ? fs.statSync(resolved) : fs.fstatSync(fd);
+      // Not a file (a folder named as one): refused as a whole read of it was, before any answer is chosen.
+      if (!stat.isFile()) throw new Error(`${relativePath} is not a file`);
+      const size = stat.size;
+      // A request already abandoned (the client left while this was being worked out) gets its answer with no body: nobody
+      // is there to read it, so the file is closed now rather than handed to a stream.
+      if (c.req.raw.signal.aborted) done(null);
       let contentType = inferContentType(resolved);
       // OPR.0.4.4.20 FR-11: .html renders as text/html ONLY under the explicit
       // ?render=1 opt-in (text/plain stays the default for every other read).
@@ -285,42 +300,38 @@ export function filesRoutes(): Hono {
         const start = m && m[1] !== "" ? Number(m[1]) : m && m[2] !== "" ? Math.max(0, size - Number(m[2])) : NaN;
         const end = m && m[1] !== "" && m[2] !== "" ? Number(m[2]) : size - 1;
         if (!m || Number.isNaN(start) || start < 0 || start >= size || end < start) {
-          return new Response(null, {
+          return done(new Response(null, {
             status: 416,
             headers: { "Content-Range": `bytes */${size}`, "Accept-Ranges": "bytes" },
-          });
+          }));
         }
         const boundedEnd = Math.min(end, size - 1);
         const length = boundedEnd - start + 1;
-        const fd = fs.openSync(resolved, "r");
-        try {
-          const buf = Buffer.alloc(length);
-          fs.readSync(fd, buf, 0, length, start);
-          return new Response(new Uint8Array(buf), {
-            status: 206,
-            headers: {
-              "Content-Type": contentType,
-              "Content-Range": `bytes ${start}-${boundedEnd}/${size}`,
-              "Content-Length": String(length),
-              "Accept-Ranges": "bytes",
-              "Cache-Control": "public, max-age=300",
-            },
-          });
-        } finally {
-          fs.closeSync(fd);
-        }
+        // A HEAD gets these headers with no body, so no file is opened for a body nobody reads.
+        return new Response(fd === null ? null : fileStream(handOver(), start, boundedEnd, c.req.raw.signal), {
+          status: 206,
+          headers: {
+            "Content-Type": contentType,
+            "Content-Range": `bytes ${start}-${boundedEnd}/${size}`,
+            "Content-Length": String(length),
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "public, max-age=300",
+          },
+        });
       }
 
-      const data = fs.readFileSync(resolved);
-      return new Response(new Uint8Array(data), {
+      if (size === 0) done(null);
+      return new Response(fd === null ? (head || size > 0 ? null : new Uint8Array(0)) : fileStream(handOver(), 0, size - 1, c.req.raw.signal), {
         status: 200,
         headers: {
           "Content-Type": contentType,
+          "Content-Length": String(size),
           "Accept-Ranges": "bytes",
           "Cache-Control": "public, max-age=300",
         },
       });
     } catch (err) {
+      done(null);
       if (err instanceof FilePathSafetyError) return pathSafetyErrorResponse(c, err);
       return c.json({ error: "asset_failed", message: err instanceof Error ? err.message : String(err) }, 500);
     }
@@ -516,3 +527,12 @@ function inferContentType(absPath: string): string {
 
 // Re-export for the route-order discipline test in workflow-routes.
 export { resolveAllowedPath };
+
+/** An opened file's bytes from `start` to `end` (inclusive), read as the reader takes them, never whole into memory: a large
+ *  recording's range is served in pieces. The stream owns the file and closes it at its end or when the request is abandoned
+ *  (its signal), so no file stays open for a body nobody reads. */
+function fileStream(fd: number, start: number, end: number, signal: AbortSignal): ReadableStream<Uint8Array> {
+  const stream = fs.createReadStream("", { fd, start, end, signal });
+  stream.on("error", () => { /* an abort or a read error ends the body; the reader sees it end */ });
+  return Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+}

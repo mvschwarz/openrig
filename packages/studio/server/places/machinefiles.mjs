@@ -125,7 +125,12 @@ export function createMachineFiles({ machines = machinesDefault } = {}) {
     }
     if (verb === "raw") {
       const r = typeof daemon.raw === "function" ? await daemon.raw(`/api/files/asset?${where}`, req.headers?.range ? { range: req.headers.range } : {}).catch(() => null) : null;
-      if (!r || (!r.ok && r.status !== 206) || typeof bytes !== "function") { if (typeof noBytes === "function") noBytes(r ? 404 : 503); else { res.writeHead(r ? 404 : 503); res.end(); } return true; }
+      if (!r || (!r.ok && r.status !== 206) || typeof bytes !== "function") {
+        // A refused answer's body is released, so Core's read of the far file ends now, not when it's read to its end.
+        r?.body?.cancel().catch(() => {});
+        if (typeof noBytes === "function") noBytes(r ? 404 : 503); else { res.writeHead(r ? 404 : 503); res.end(); }
+        return true;
+      }
       await bytes(r, rel); return true;
     }
     await write(); return true;
