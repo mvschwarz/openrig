@@ -1578,12 +1578,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (runtime === "claude-code" && !(conv?.state === "none" || (conv?.state === "read" && !conv.hasUser))) continue;
         acted(seat, once, key);   // reserve before awaiting the preview; keep it after any dispatched or uncertain launch
         const s = encodeURIComponent(seat), body = { fresh: true, stop: true };
+        let previewWhy = "Core's preview didn't allow it";
         const go = await holding(seat, async () => {
           const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
           if (plan.body?.launchable !== true) {
             // An explicit preview refusal dispatched no launch. Once its missing input is fixed, the same sign-in
             // may try again. An unreadable preview or a lost launch reply never proves that retry is safe.
             if (plan.body?.launchable === false) {
+              previewWhy = plan.body.blockers?.[0]?.message || previewWhy;
               relaunchedOnce.delete(once);
               if (seatActedAt.get(`${seat}|${runtime}`)?.attempt === key) seatActedAt.delete(`${seat}|${runtime}`);
             }
@@ -1594,7 +1596,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const recap = plan.body?.recap?.available === true ? { recap: true } : {};
           return nodeWrite("POST", `/api/seat/launch/${s}`, { ...body, ...recap, reason: "Signed in on Accounts: start an agent that was waiting for it", ...(operator ? { operator } : {}) }, 120000);
         });
-        if (!go) { out.push({ seat, launched: false, why: "Core's preview didn't allow it" }); continue; }
+        if (!go) { out.push({ seat, launched: false, why: previewWhy }); continue; }
         const ok = go.status >= 200 && go.status < 300 && go.body?.ok !== false;
         out.push({ seat, launched: ok });
         if (ok) launched.push({ rigId: rig.rigId, seat });
@@ -3066,7 +3068,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (rb?.fresh === true) {
             const s = encodeURIComponent(id), body = { fresh: true, stop: true };
             const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-            if (plan.body?.launchable !== true) return json(res, 200, { ok: false, why: "Core's preview didn't allow a new session, so nothing changed." });
+            if (plan.body?.launchable !== true) return json(res, 200, { ok: false, why: (plan.body?.launchable === false && plan.body.blockers?.[0]?.message) || "Core's preview didn't allow a new session, so nothing changed." });
             const recap = plan.body?.recap?.available === true ? { recap: true } : {};
             const go = await nodeWrite("POST", `/api/seat/launch/${s}`, { ...body, ...recap, reason: "Started a new session from Studio", ...(actor ? { operator: `${actor}@external` } : {}) }, 120000);
             nodesRecent = null; await rereadAgents(viewer);

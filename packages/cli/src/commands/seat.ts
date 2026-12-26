@@ -655,8 +655,8 @@ function printHumanSwitchClient(r: SeatSwitchClientResponse): void {
 
 function printSeatError(error: SeatStatusError, fallback: string): void {
   console.error(error.message ?? error.error ?? fallback);
-  if (error.stopPhase !== undefined || error.partialEffect !== undefined) {
-    console.error(`Stop phase: ${error.stopPhase ?? "unknown"}; partial effect: ${error.partialEffect ?? "unknown"}.`);
+  if (error.partialEffect === true) {
+    console.error(`Stop progress: ${error.stopPhase?.replaceAll("_", " ") ?? "unknown"}; terminal changes may have occurred.`);
   }
   if (error.partialEffect === true) {
     console.error("Detached clients may need their terminal view reopened.");

@@ -1281,7 +1281,8 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       else execFileSync("mkfifo", [seat.files[0]!.absolutePath]);
       const before = db.serialize();
       expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
-        .toMatchObject({ complete: false, launchable: null, startup: {
+        .toMatchObject({ complete: false, launchable: true, wouldStop: true,
+          warnings: expect.arrayContaining([expect.stringContaining("agent.md")]), startup: {
           fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]),
         } });
       expectSameBytes(db.serialize(), before);
@@ -1333,7 +1334,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
           await vi.waitFor(() => expect(fs.existsSync(ready)).toBe(true), { timeout: 3000 });
           if (action === "preview") {
             expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
-              .toMatchObject({ complete: false, launchable: null });
+              .toMatchObject({ complete: false, launchable: true, wouldStop: true });
           }
           if (action === "replacement") {
             let delivered: string | undefined;
@@ -1409,7 +1410,8 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       try {
         const before = db.serialize();
         const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
-        expect(plan).toMatchObject({ ok: true, complete: false, launchable: null, wouldStop: null,
+        expect(plan).toMatchObject({ ok: true, complete: false, launchable: true, wouldStop: true,
+          warnings: expect.arrayContaining([expect.stringContaining("agent.md")]),
           startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]) } });
         expect(JSON.stringify(plan)).not.toContain("PRIVATE_READ_ERROR");
         expectSameBytes(db.serialize(), before);
@@ -1581,7 +1583,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       });
       try {
         const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
-        expect(plan).toMatchObject({ ok: true, complete: false, launchable: null,
+        expect(plan).toMatchObject({ ok: true, complete: false, launchable: true, wouldStop: true,
           startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]) } });
         expect(JSON.stringify(plan)).not.toContain("PRIVATE_EIO_DETAIL");
       } finally {

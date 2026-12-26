@@ -2214,6 +2214,7 @@ export class SeatLifecycleService {
     const blockers: Array<{ code: string; message: string; guidance?: string }> = [];
     const warnings = ["Snapshot only; execution resolves and validates again. Native readiness is not checked."];
     let complete = true;
+    let unknownTmux = false;
     const fileChecks = this.freshStartupFileChecks(startup, adapter);
     for (const file of fileChecks) {
       if (file.status === "missing") blockers.push({ code: "startup_file_missing", message: `Required startup file "${file.path}" is missing or is a directory. Restore the file, or start the team from its current spec.` });
@@ -2226,6 +2227,7 @@ export class SeatLifecycleService {
     const record = (error: SeatRefusal) => {
       if (error.code === "tmux_probe_failed") {
         complete = false;
+        unknownTmux = true;
         warnings.push("tmux state is unknown; no server was started and no occupant was changed.");
       } else if (error.code === "claimed_session" || error.code === "session_live") {
         blockers.push({ code: error.code, message: error.message, guidance: error.guidance });
@@ -2252,14 +2254,14 @@ export class SeatLifecycleService {
         else if (!input.stop) blockers.push({ code: "session_live", message: "A live managed occupant requires --stop." });
       }
     }
-    const launchable = blockers.length > 0 ? false : complete ? true : null;
+    const launchable = blockers.length > 0 ? false : unknownTmux ? null : true;
     const siblings = rig.nodes.filter(n => n.id !== node.id).map(n => ({
       logicalId: n.logicalId, sessionName: n.binding?.tmuxSession ?? null, effect: "unchanged" as const,
     }));
     return {
       ok: true as const, planOnly: true as const, complete, launchable, seat,
       sessionName: canonicalSessionName, currentOccupant,
-      stopRequired, wouldStop: blockers.length > 0 ? false : !complete ? null : owned && (input.stop === true || unstartedShell),
+      stopRequired, wouldStop: blockers.length > 0 ? false : unknownTmux ? null : owned && (input.stop === true || unstartedShell),
       blockers, warnings, siblings,
       // OPR.0.7.0.9: what this seat's launch passes of its own additions (null when none).
       launchAdditions: node.runtime === "claude-code"

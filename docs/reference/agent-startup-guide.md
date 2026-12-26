@@ -378,9 +378,10 @@ The warning does not fix the existing delivery hang on a FIFO with no writer.
 The check inspects a source's type first and leaves known special sources unopened, so a preview does not
 release a pipe's waiting writer before delivery. An opened regular-file target is checked again for races.
 
-A preview is a snapshot, not a reservation or a native-readiness check. Unreadable files or tmux produce
-`complete: false` and `launchable: null` (unknown), unless a known blocker already proves
-`launchable: false`. A successful preview exits 0, including blocked or incomplete plans; scripts
+A preview is a snapshot, not a reservation or a native-readiness check. Unverifiable files produce
+`complete: false` and a warning but do not change launch eligibility: execution also warns and proceeds.
+Unknown tmux state produces `launchable: null` and `wouldStop: null`, unless a known blocker already proves
+`launchable: false` and `wouldStop: false`. A successful preview exits 0, including blocked or incomplete plans; scripts
 must inspect `launchable === true` before deciding to execute. Request failures still exit nonzero.
 Execution always resolves and checks the current state again. An older daemon without the preview
 endpoint refuses the request; the CLI never falls back to executing a launch.

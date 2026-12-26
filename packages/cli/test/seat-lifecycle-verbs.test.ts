@@ -127,7 +127,7 @@ describe("#729 startup warnings", () => {
 });
 
 describe("startup-file refusal after a partial stop", () => {
-  it.each(["none", "detach_attempted", "detached", "kill_attempted"])("retains stop phase %s in human output and JSON", async stopPhase => {
+  it.each(["none", "detach_attempted", "detached", "kill_attempted"])("prints stop progress %s in plain words and preserves JSON", async stopPhase => {
     const partialEffect = stopPhase !== "none";
     const data = { ok: false, code: "startup_file_missing", message: "The required startup file is missing.", partialEffect, stopPhase };
     for (const json of [false, true]) {
@@ -143,8 +143,9 @@ describe("startup-file refusal after a partial stop", () => {
       } else {
         const text = errors.join("\n");
         expect(text).toContain(data.message);
-        expect(text).toContain(`Stop phase: ${stopPhase}`);
-        expect(text).toContain(`partial effect: ${partialEffect}`);
+        if (partialEffect) expect(text).toContain(`Stop progress: ${stopPhase.replaceAll("_", " ")}; terminal changes may have occurred.`);
+        else expect(text).not.toMatch(/Stop phase:|Stop progress:/);
+        expect(text).not.toContain("partial effect:");
         if (partialEffect) expect(text).toContain("Detached clients may need their terminal view reopened");
         else expect(text).not.toContain("terminal view reopened");
       }
