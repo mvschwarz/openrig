@@ -567,3 +567,16 @@ test("a journal corrected just after the page's time still has its desk: the new
   const later = draftFrontPage(dir, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:05:00Z`) }, press);
   assert.deepEqual(later.journals.map((j) => [j.id, j.title]), [["core", "Core: one warning, corrected"]]);
 });
+
+test("the notes keep a Needs you ref that only the day before's in-band correction links, answered since: refs from every journal in the band", { skip }, () => {
+  const dir = tmp(), today = "2030-01-15";
+  const J = (date, at, title, needs = []) => page({ kind: "journal", date, author: "core-lead@demo", workstream: "core", title, summary: title, at, ...(needs.length ? { needs } : {}) },
+    needs.length ? `<article data-story><h2>Story</h2><p>Waiting on <a href="/needs?ref=${needs[0]}">the pricing call</a>.</p></article>` : undefined);
+  // Yesterday's journal corrected just after its own page closed (in today's band), linking a Needs you card that's been answered since.
+  assert.ok(filePage(dir, J(DAY, `${DAY}T14:00:00Z`, "Core: all clear"), "journal", press).file);
+  assert.ok(filePage(dir, J(DAY, `${DAY}T15:01:00Z`, "Core: all clear, corrected", ["ND-0141"]), "journal", press).file);
+  assert.ok(filePage(dir, J(today, `${today}T14:50:00Z`, "Core: one warning"), "journal", press).file);
+  const fp = draftFrontPage(dir, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", open: [], until: Date.parse(`${today}T15:00:00Z`) }, press);
+  assert.deepEqual(fp.journals.map((j) => [j.id, j.date]), [["core", today]], "today's journal is the one shown");
+  assert.deepEqual(fp.needs.map((n) => n.ref), ["ND-0141"], "the correction's ref still reaches the notes, though it isn't open");
+});

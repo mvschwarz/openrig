@@ -547,7 +547,8 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const other = posts.filter((x) => !used.has(`${x.date}/${x.slug}`));
   // What's waiting on people: every open Needs you item (its title and workstream), plus any ref the band's pieces link that isn't open now.
   const byRef = new Map(open.map((n) => [n.ref, n]));
-  const needs = [...new Set([...open.map((n) => n.ref), ...[...journals, ...posts].flatMap((x) => x.needs ?? [])])];
+  // From every journal in the band, not only the one shown per workstream: a ref only the day before's in-band correction links still counts.
+  const needs = [...new Set([...open.map((n) => n.ref), ...[...inBandJournals, ...posts].flatMap((x) => x.needs ?? [])])];
   // A front page's drewOn names its own day's pieces only (press.mjs); the day before's are linked in the words, not listed there.
   const today = (x) => x.date === date;
   // What was written after the cutoff counts from every version, newest first (the band's reads stop at the cutoff): a correction filed
