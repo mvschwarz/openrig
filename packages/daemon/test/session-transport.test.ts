@@ -5462,9 +5462,35 @@ describe("#1641: a Claude seat's own idle report when its pane reads unknown", (
     report({ rung: "self-report", sourceId: "claude:pid-json", seq: clock - 10_000, at: clock - 10_000, activity: "idle-at-prompt" });
     // A dialog opens: Claude reports waiting.
     report({ rung: "self-report", sourceId: "claude:pid-json", seq: clock - 5_000, at: clock - 5_000, needsInput: { count: 1, reason: "dialog owns input" } });
-    // This cell's premise: the seat state's needs-input count here comes from the hooks' older answer, so it reads 0 beside
-    // the seat's own waiting status. The transport's check, not the count, keeps the dialog safe.
-    expect(oracle.getSeatStateBySession(SESSION)).toMatchObject({ activity: "idle-at-prompt", decidedBy: "self-report", needsInput: { count: 0 } });
+    // The seat state counts the waiting status: it is newer than the hooks' answer, so it isn't hidden behind it.
+    expect(oracle.getSeatStateBySession(SESSION)).toMatchObject({ activity: "idle-at-prompt", decidedBy: "self-report",
+      needsInput: { count: 1, reason: "dialog owns input" },
+      needsInputEvidence: { rung: "self-report", observedAt: new Date(clock - 5_000).toISOString() } });
+    const today = shape(await setup({ withoutSeatState: true }).transport.waitUntilIdle(SESSION, 50));
+    const { transport, sendText, sendKeys } = setup({ oracle });
+    expect(shape(await transport.waitUntilIdle(SESSION, 50))).toEqual(today);
+    expect(today).toMatchObject({ ok: false, reason: "target_activity_unknown" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("with the real seat state: a waiting status a later hook took out of the count still keeps today's result", async () => {
+    const oracle = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null }, defaultWindowSeconds: 3, now: () => new Date(clock) });
+    oracle.declareRungInventory({ seatNodeId: nodeId, sessionName: SESSION }, CLAUDE_ACTIVITY_RUNG_INVENTORY);
+    const report = (evidence: Omit<ActivityEvidence, "seatNodeId" | "sessionName" | "observedAt"> & { at: number }) => {
+      const { at, ...rest } = evidence;
+      oracle.reportEvidence({ seatNodeId: nodeId, sessionName: SESSION, observedAt: new Date(at).toISOString(), ...rest });
+    };
+    // The turn ends (its Stop hook and Claude's idle status).
+    report({ rung: "lifecycle-hooks", sourceId: "claude-code:hooks", seq: 1, at: clock - 70_000, activity: "idle-at-prompt", needsInput: { count: 0, reason: null } });
+    report({ rung: "self-report", sourceId: "claude:pid-json", seq: clock - 69_000, at: clock - 69_000, activity: "idle-at-prompt" });
+    // A dialog opens after the turn; then Claude's idle reminder, an idle hook, comes a minute after the turn ended.
+    report({ rung: "self-report", sourceId: "claude:pid-json", seq: clock - 30_000, at: clock - 30_000, needsInput: { count: 1, reason: "dialog owns input" } });
+    report({ rung: "lifecycle-hooks", sourceId: "claude-code:hooks", seq: 2, at: clock - 10_000, activity: "idle-at-prompt", needsInput: { count: 0, reason: null } });
+    // The newer hook answers the count, so it reads 0; the waiting status is still the seat's own newest report.
+    expect(oracle.getSeatStateBySession(SESSION)).toMatchObject({ activity: "idle-at-prompt", decidedBy: "self-report",
+      decidedAt: new Date(clock - 69_000).toISOString(), needsInput: { count: 0 },
+      needsInputEvidence: { rung: "lifecycle-hooks", observedAt: new Date(clock - 10_000).toISOString() } });
     const today = shape(await setup({ withoutSeatState: true }).transport.waitUntilIdle(SESSION, 50));
     const { transport, sendText, sendKeys } = setup({ oracle });
     expect(shape(await transport.waitUntilIdle(SESSION, 50))).toEqual(today);

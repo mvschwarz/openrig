@@ -5767,8 +5767,10 @@ export class SessionTransport {
 
   /** #1641: whether the arbitrated seat state (what `rig ps` and the watchdog's idle gate read) says this seat is idle at
    *  its prompt on its own report: decided by the self-report, nothing waiting on a person, and the report that decided it
-   *  is the self-report's newest, so a waiting status it gave later can't hide behind an older hook's answer. With
-   *  `after`, the report must also be newer than that time. Anything else, or no state, keeps the pane's unknown. */
+   *  is the self-report's newest. The count already carries a waiting status the seat gave after its hooks' answer. The
+   *  last check also refuses one that a later hook's "nothing waiting" took out of the count, such as Claude's idle
+   *  reminder about a minute after its turn ends, which says nothing about a dialog opened since. With `after`, the
+   *  report must also be newer than that time. Anything else, or no state, keeps the pane's unknown. */
   private selfReportIdle(sessionName: string, nodeId: string | null, after: number | undefined): boolean {
     let state: ReturnType<SeatActivityService["getSeatStateBySession"]>;
     try { state = this.seatActivity?.getSeatStateBySession(sessionName) ?? null; } catch { return false; }

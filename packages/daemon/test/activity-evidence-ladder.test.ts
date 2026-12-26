@@ -14,6 +14,14 @@ import type {
   ActivityValue,
   EvidenceRungId,
 } from "../src/domain/activity-taxonomy.js";
+import { CLAUDE_ACTIVITY_RUNG_INVENTORY, deriveDisplayActivity } from "../src/domain/activity-taxonomy.js";
+import { hookEventState } from "../src/domain/agent-activity-store.js";
+import { evidenceFromHookActivity } from "../src/routes/activity.js";
+import { readClaudeSelfReportEvidence } from "../src/adapters/claude-code-adapter.js";
+import { arbitratedNeedsInputSignal } from "../src/domain/node-inventory.js";
+import { classifyPromptAfterRefusal } from "../src/domain/queue-wake-ladder.js";
+import { derivePickup } from "../src/domain/queue-pickup.js";
+import type { AgentActivity } from "../src/domain/types.js";
 
 // OPR.0.5.5.19 A3 — the ranked evidence ladder on the ONE oracle. Every pin here drives
 // SeatActivityService through its S19 surfaces with an injected clock; no tmux, no
@@ -475,5 +483,128 @@ describe("#2661 (b) — a background shell is a fact beside activity, never an a
     h.svc.reportEvidence({ ...ev(h.clock, "self-report", "codex:pid-json", "idle-at-prompt", { backgroundWork: true }),
       seatNodeId: other, sessionName: "codex@r" });
     expect(h.svc.getSeatState(other)?.backgroundWork ?? null).toBeNull();
+  });
+});
+
+// Claude Code reports an open dialog as `waiting` in its own status file. When a seat's hooks have gone quiet, the newest
+// evidence on whether anything waits is that status, not the last hook's "nothing waiting". Hooks come through the route's
+// own translation, and the status file through the real self-report reader on the sweep.
+describe("needs-input: the newest evidence says whether a Claude seat waits", () => {
+  const CLAUDE_SEAT = "node-claude-waiting";
+  const CLAUDE_SESSION = "worker@my-team";
+  const T0 = Date.parse("2026-12-25T12:00:00.000Z");
+  const iso = (ms: number) => new Date(ms).toISOString();
+
+  function claudeSeat() {
+    const clock = { now: T0 };
+    let status: { status: string; statusUpdatedAt: number } | null = null;
+    let hookSeq = 0;
+    const svc = new SeatActivityService({
+      tmux: { readPaneLastActivity: async () => null }, defaultWindowSeconds: 3, now: () => new Date(clock.now),
+      selfReportReader: (sessionName, seatNodeId) => {
+        const file = status === null ? null : JSON.stringify({ name: sessionName, ...status });
+        return file === null ? null : readClaudeSelfReportEvidence({ sessionsDir: "/sessions", sessionName, seatNodeId,
+          read: { listFiles: () => ["1.json"], readFile: () => file } });
+      },
+    });
+    svc.declareRungInventory({ seatNodeId: CLAUDE_SEAT, sessionName: CLAUDE_SESSION }, CLAUDE_ACTIVITY_RUNG_INVENTORY);
+    return {
+      clock,
+      /** A hook at `at`, as the store records it, through the route's translation into oracle evidence. */
+      hook(at: number, rawEvent: string, rawSubtype: string | null = null) {
+        clock.now = Math.max(clock.now, at);
+        const activity = { state: hookEventState(rawEvent, rawSubtype, "claude-code"), reason: rawSubtype ?? rawEvent, rawEvent, rawSubtype,
+          evidenceSource: "runtime_hook", runtime: "claude-code", fallback: false, stale: false, sampledAt: iso(at), eventAt: iso(at) } as AgentActivity;
+        const evidence = evidenceFromHookActivity({ seatNodeId: CLAUDE_SEAT, sessionName: CLAUDE_SESSION, runtime: "claude-code", activity, seq: ++hookSeq });
+        if (evidence) svc.reportEvidence(evidence);
+      },
+      /** Claude writes its status (null: the file goes away) at `at`, and the sweep a second later reads it. */
+      async claude(next: "busy" | "idle" | "waiting" | null, at: number) {
+        status = next === null ? null : { status: next, statusUpdatedAt: at };
+        clock.now = Math.max(clock.now, at) + 1_000;
+        await svc.pollSeat(CLAUDE_SESSION);
+      },
+      async sweep(ms = 1_000) { clock.now += ms; await svc.pollSeat(CLAUDE_SESSION); },
+      state: () => svc.getSeatState(CLAUDE_SEAT)!,
+    };
+  }
+
+  /** A turn ends (its Stop hook and Claude's idle status), the hooks go quiet, and a dialog opens: Claude reports waiting. */
+  async function waitingAfterQuietHooks() {
+    const s = claudeSeat();
+    s.hook(T0, "UserPromptSubmit");
+    await s.claude("busy", T0 + 200);
+    s.hook(T0 + 20_000, "Stop");
+    await s.claude("idle", T0 + 20_100);
+    await s.claude("waiting", T0 + 45_000);
+    await s.sweep(30_000);
+    return s;
+  }
+
+  it("reads waiting when Claude's own status says waiting after the hooks' last zero, and its readers agree", async () => {
+    const s = await waitingAfterQuietHooks();
+    const state = s.state();
+    expect(state).toMatchObject({ activity: "idle-at-prompt", decidedBy: "self-report", decidedAt: iso(T0 + 20_100),
+      needsInput: { count: 1, reason: "dialog owns input" }, needsInputEvidence: { rung: "self-report", observedAt: iso(T0 + 45_000) } });
+    // rig ps's display, the node inventory's attention signal, the wake ladder's prompt read, and a claimed row's pickup.
+    expect(deriveDisplayActivity(state.activity, state.needsInput)).toBe("needs-input");
+    expect(arbitratedNeedsInputSignal(state)).toBe(true);
+    expect(classifyPromptAfterRefusal(state, iso(T0 + 50_000))).toBe("blocked");
+    expect(derivePickup({ state: "in-progress", claimedAt: iso(T0 + 40_000), lastHeartbeat: null, postClaimMotionCount: 0,
+      activity: state.activity, needsInput: state.needsInput.count, needsInputReason: state.needsInput.reason,
+      now: new Date(s.clock.now), thresholdMinutes: 10 }).state).toBe("needs-input");
+  });
+
+  // The same start as the cell above, which reads waiting.
+  it.each(["UserPromptSubmit", "PreToolUse", "Stop"])("a %s hook after the waiting status clears it, and later sweeps of the same status don't bring it back", async (event) => {
+    const s = await waitingAfterQuietHooks();
+    s.hook(s.clock.now + 1_000, event);
+    const cleared = { needsInput: { count: 0, reason: null }, needsInputEvidence: { rung: "lifecycle-hooks", observedAt: iso(s.clock.now) } };
+    expect(s.state()).toMatchObject(cleared);
+    await s.sweep();
+    await s.sweep();
+    expect(s.state()).toMatchObject(cleared);
+  });
+
+  // A status file unread on two sweeps running retires, so the gone file takes the extra sweep.
+  it.each([["busy", "working"], ["idle", "idle-at-prompt"], [null, "unknown"]] as const)(
+    "Claude's status moving on to %s (null: its file gone) leaves the hooks' zero to answer again", async (next, activity) => {
+      const s = await waitingAfterQuietHooks();
+      await s.claude(next, s.clock.now);
+      await s.sweep();
+      expect(s.state()).toMatchObject({ activity,
+        needsInput: { count: 0, reason: null }, needsInputEvidence: { rung: "lifecycle-hooks", observedAt: iso(T0 + 20_000) } });
+    });
+
+  it.each([["older than", -10_000], ["at the same moment as", 0]] as const)(
+    "a waiting status %s the hooks' zero, read after it, leaves nothing waiting", async (_name, offset) => {
+      const s = claudeSeat();
+      await s.claude("idle", T0);
+      s.hook(T0 + 30_000, "Stop");
+      await s.claude("waiting", T0 + 30_000 + offset);
+      expect(s.state()).toMatchObject({ needsInput: { count: 0, reason: null },
+        needsInputEvidence: { rung: "lifecycle-hooks", observedAt: iso(T0 + 30_000) } });
+    });
+
+  it("with no status file, the hooks answer as before", async () => {
+    const s = claudeSeat();
+    s.hook(T0, "Stop");
+    await s.sweep();
+    expect(s.state()).toMatchObject({ needsInput: { count: 0, reason: null }, needsInputEvidence: { rung: "lifecycle-hooks", observedAt: iso(T0) } });
+    s.hook(T0 + 10_000, "Notification", "elicitation_dialog");
+    expect(s.state()).toMatchObject({ needsInput: { count: 1, reason: "elicitation_dialog" },
+      needsInputEvidence: { rung: "lifecycle-hooks", observedAt: iso(T0 + 10_000) } });
+    s.hook(T0 + 20_000, "UserPromptSubmit");
+    expect(s.state()).toMatchObject({ needsInput: { count: 0, reason: null },
+      needsInputEvidence: { rung: "lifecycle-hooks", observedAt: iso(T0 + 20_000) } });
+  });
+
+  it("when a hook already says waiting, a newer waiting status keeps the hook's reason", async () => {
+    const s = claudeSeat();
+    await s.claude("busy", T0);
+    s.hook(T0 + 5_000, "Notification", "elicitation_dialog");
+    await s.claude("waiting", T0 + 6_000);
+    expect(s.state()).toMatchObject({ needsInput: { count: 1, reason: "elicitation_dialog" },
+      needsInputEvidence: { rung: "lifecycle-hooks", observedAt: iso(T0 + 5_000) } });
   });
 });

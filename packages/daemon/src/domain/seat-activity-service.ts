@@ -1220,12 +1220,19 @@ export class SeatActivityService {
     // reads "waiting" at the limit's own menu, which isn't a person's question. After a restart the limit is held with no
     // hook evidence yet, so without this the menu read as needs-input. A limit that couldn't be read back (unread) leaves
     // the status in charge, so a real question isn't hidden.
+    const selfAnswers = Boolean(selfEv?.needsInput) && this.rungTrust(seat, "self-report") === "authoritative" && !usageLimit;
+    // The newest evidence says whether anything waits. The hooks' "nothing waiting" stands only until the seat's own status
+    // says waiting after it: Claude reports an open dialog as waiting, and its hooks can go quiet while one shows. A hook
+    // after that status answers again. When both say waiting, the hooks keep their more specific reason. A tracked permission
+    // request still answers through its own pane checks (below).
+    const selfWaitingAfterHooks = selfAnswers && (selfEv?.needsInput?.count ?? 0) > 0 && hooksEv?.needsInput?.count === 0
+      && Date.parse(selfEv?.observedAt ?? "") > Date.parse(hooksEv.observedAt);
     const decider =
       chrome?.needsInput && this.rungTrust(seat, "needs-input-chrome") === "authoritative"
         ? chrome
-        : hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative"
+        : hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative" && !selfWaitingAfterHooks
           ? hooksEv
-          : selfEv?.needsInput && this.rungTrust(seat, "self-report") === "authoritative" && !usageLimit
+          : selfAnswers
             ? selfEv
             : null;
     const confirmedCount = [...seat.permissions.values()].filter(p => p.confirmed).length;
