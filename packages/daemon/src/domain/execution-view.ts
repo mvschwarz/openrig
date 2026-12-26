@@ -1124,7 +1124,9 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       for (const a of artifacts) {
         const token = extractShaToken(a.candidateSha);
         if (!token) {
-          excluded.push({ path: a.path, reason: "malformed candidate_sha (no sha token)" });
+          excluded.push({ path: a.path, reason: a.candidateSha?.trim()
+            ? "malformed candidate_sha (no sha token)"
+            : "no candidate_sha: a proof with no code subject does not judge a commit" });
           continue;
         }
         const resolved = await resolveCommit(exec, repoCtx!, token, commitCache);
