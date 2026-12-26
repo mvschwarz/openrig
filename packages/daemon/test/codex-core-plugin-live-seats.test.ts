@@ -240,6 +240,7 @@ describe("#3385: no codex plugin add for a Codex home while a seat runs the inst
     expect(w.adds()).toEqual([]);
     expect(cached(w.daemonHome)).toEqual([OLDER]);
     expect(w.waits()[0]).toContain("Couldn't tell whether dev-a@r is running there, so it counts as running.");
+    expect(w.waits()[0]).not.toContain("another Codex home");
   });
 
   // A pane tmux kept after its process exited (remain-on-exit) still names that pid, which is no longer in the process table:
@@ -264,7 +265,9 @@ describe("#3385: no codex plugin add for a Codex home while a seat runs the inst
       readHomes: () => { if (failure === "throws") throw new Error("process launch unavailable"); return new Map(); } });
     await w.adapter.ensureCodexCorePluginAtBoot(true);
     expect(w.adds()).toEqual([]);
-    expect(w.waits()[0]).toContain("dev-a@r (Codex home unreadable)");
+    expect(w.waits()[0]).toContain("Couldn't tell whether dev-a@r (Codex home unreadable) is running there, so it counts as running.");
+    // #5254: the seat can be in another home and team, so the wait names what may clear it.
+    expect(w.waits()[0]).toContain("dev-a@r may run in another Codex home, for another team, and still holds this install: rig seat restart <seat> --keep-conversation --reason \"<why>\" on it starts a new Codex process");
     // Its own home declaration cannot prove where the still-running process is.
     w.rows.splice(1, 1);
     await w.adapter.ensureCodexCorePluginAtBoot(true);
