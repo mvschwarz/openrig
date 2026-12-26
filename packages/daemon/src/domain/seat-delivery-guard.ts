@@ -516,6 +516,15 @@ export class SeatDeliveryGuard {
     lease.freshLifecyclePane = pane;
   }
 
+  /** psmux addresses a pane by its session's name, so a runtime switch's rename gives a pane a new address. A fresh
+   * standing its launch noted moves with it; none is granted. */
+  moveFreshLifecyclePane(nodeId: string, from: string, to: string): void {
+    const lease = this.scope.getStore()?.get(nodeId);
+    if (!lease?.active || !lease.lifecycle) throw new DeliveryGuardError("guard_lease_required", "A fresh pane requires its creation lifecycle lease.");
+    this.assertCurrent(nodeId, lease);
+    if (lease.freshLifecyclePane === from) lease.freshLifecyclePane = to;
+  }
+
   private ownsFreshInput(lease: Lease): boolean {
     return !!lease.lifecycle && !!lease.freshLifecyclePane
       && (lease.target.pane === null || lease.target.pane === lease.freshLifecyclePane);

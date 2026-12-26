@@ -23,6 +23,9 @@ import type { EventBus } from "./event-bus.js";
 import type { DiscoveryRepository } from "./discovery-repository.js";
 import type { QueueRepository } from "./queue-repository.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
+import { PsmuxAdapter } from "../adapters/psmux.js";
+import { parkingName } from "../adapters/psmux-switch.js";
+import { SeatIdentityStore } from "./seat-identity-store.js";
 import type { RuntimeAdapter, PreparedInput } from "./runtime-adapter.js";
 import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
@@ -755,17 +758,36 @@ export class SeatRuntimeSwitchService {
     }
 
     // 4. The exchange, then the commit. A pane exchange the commit doesn't follow is undone (by the same exchange).
-    const swapped = await tmux.swapRuntimeSwitchPanes({ nodeId: node.id, stagingSession: row.staging_session, canonicalSession: sessionName,
+    const native = tmux instanceof PsmuxAdapter && tmux.isNativeWindows ? tmux : null;
+    const pair = { node: node.id, canonical: sessionName, staging: row.staging_session, oldGeneration: ctx.predecessorGeneration,
+      nextGeneration: successorGeneration, oldPane: ctx.predecessorPane, nextPane: successorPane! };
+    const swapped = native ? await native.arrangeSwitch(pair, "commit")
+      : await tmux.swapRuntimeSwitchPanes({ nodeId: node.id, stagingSession: row.staging_session, canonicalSession: sessionName,
       canonicalPane: ctx.predecessorPane, stagedPane: successorPane! });
-    if (!swapped.ok) return abandon(`The panes couldn't be exchanged: ${swapped.message}.`);
+    if (!swapped.ok) {
+      // Refused before any rename (an attached seat, say), the sessions are as they were: the switch just stops.
+      if (native && "renamed" in swapped && swapped.renamed) {
+        // A rename can succeed before its reply is lost. Never retire an
+        // occupant by the staging name until the original order is proved.
+        const restored = await native.arrangeSwitch(pair, "rollback");
+        if (!restored.ok) {
+          const message = `Exchange failed (${swapped.message}); recovery needed: ${restored.message}`;
+          db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, stamp(), id);
+          return { ...failed(message, `Run rig seat set-runtime ${ctx.seatRef} --recover.`), switchId: id, recoveryPending: true };
+        }
+      }
+      return abandon(`The panes couldn't be exchanged: ${swapped.message}.`);
+    }
+    const boundPane = "pane" in swapped && typeof swapped.pane === "string" ? swapped.pane : successorPane!;
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
-      committed = this.commit({ ...ctx, id, successorGeneration, successorPane: successorPane!, successorGuidance, appliedLaunch: launch.appliedLaunch,
+      committed = this.commit({ ...ctx, id, successorGeneration, successorPane: boundPane, activityGrantId, stagedPane: successorPane!, successorGuidance, appliedLaunch: launch.appliedLaunch,
         launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null,
         ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_failed");
-      const back = await tmux.swapRuntimeSwitchPanes({ nodeId: node.id, stagingSession: row.staging_session, canonicalSession: sessionName,
+      const back = native ? await native.arrangeSwitch(pair, "rollback")
+        : await tmux.swapRuntimeSwitchPanes({ nodeId: node.id, stagingSession: row.staging_session, canonicalSession: sessionName,
         canonicalPane: successorPane!, stagedPane: ctx.predecessorPane });
       if (!back.ok) {
         db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?")
@@ -777,6 +799,9 @@ export class SeatRuntimeSwitchService {
       return abandon(`The commit failed: ${(error as Error).message}.`);
     }
     tmux.deliveryGuard?.rebindLifecycle(node.id);
+    // psmux addresses a pane by its session's name: the renamed successor keeps the fresh standing its launch noted,
+    // as a swapped tmux pane keeps its id.
+    if (native) tmux.deliveryGuard?.moveFreshLifecyclePane(node.id, successorPane!, boundPane);
     for (const step of committed.afterCommit) { try { step(); } catch { /* the committed record is authoritative */ } }
     try { this.deps.activityOracle?.declareOccupantSwap(node.id, successorGeneration); } catch { /* the committed record is authoritative */ }
     for (const event of [...committed.notifications, committed.event]) this.deps.eventBus.notifySubscribers(event);
@@ -798,6 +823,8 @@ export class SeatRuntimeSwitchService {
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
     selection: ProvenancedPermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
+    /** The successor's run grant, and the staged pane its launch bound it to. */
+    activityGrantId: string | undefined; stagedPane: string;
     /** The successor binding's guidance destination, once its materials were prepared. */
     successorGuidance?: { claudeManagedBlockFile?: string; guidanceFile?: string | null };
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
@@ -853,6 +880,10 @@ export class SeatRuntimeSwitchService {
       if (guidanceFile) db.prepare("UPDATE node_startup_context SET guidance_file = ? WHERE node_id = ?").run(guidanceFile, node.id);
       db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ? AND status NOT IN ('superseded', 'detached', 'exited')").run(node.id);
       db.prepare("UPDATE bindings SET tmux_pane = ?, tmux_window = NULL, updated_at = datetime('now') WHERE node_id = ?").run(ctx.successorPane, node.id);
+      // Before the registration below activates it: a psmux rename gave the successor's pane a new address.
+      if (ctx.activityGrantId) new ActivityGrantStore(db).movePendingPane(ctx.activityGrantId, ctx.stagedPane, ctx.successorPane);
+      // That address was the predecessor's, and the seat's identity record of it is of the predecessor's process.
+      new SeatIdentityStore(db).forgetPane(node.id, ctx.successorPane);
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
       db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
@@ -967,7 +998,9 @@ export class SeatRuntimeSwitchService {
   private async finishCommitted(row: Pick<SwitchRow, "id" | "node_id" | "canonical_session" | "staging_session" | "to_runtime" | "from_runtime" | "successor_generation">): Promise<{ ok: true } | { ok: false; message: string }> {
     const { db, tmuxAdapter: tmux } = this.deps;
     const problems: string[] = [];
-    const folderWarning = await this.successorFolderEnvNote(row);
+    // The psmux successor took its launch environment with it. Copying
+    // the former seat's folder from staging would undo that.
+    const folderWarning = tmux instanceof PsmuxAdapter && tmux.isNativeWindows ? undefined : await this.successorFolderEnvNote(row);
     const retired = await this.retireStaging(row.staging_session, row.node_id, "Predecessor", row.from_runtime);
     if (!retired.ok) problems.push(`the ${row.from_runtime} predecessor couldn't be retired (${retired.message})`);
     const env = await tmux.setRuntimeSwitchEnvironment(row.canonical_session, row.to_runtime, row.successor_generation);
@@ -1077,6 +1110,45 @@ export class SeatRuntimeSwitchService {
       db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at(), row.id);
       return { ok: false as const, code: "runtime_switch_pending", message, switchId: row.id };
     };
+    /** Settles an uncommitted switch: `occupant` says who holds the seat. */
+    const abandon = async (occupant: string, successorGone: boolean) => {
+      const retired = await this.retireStaging(row.staging_session, nodeId, "Uncommitted successor", row.to_runtime);
+      if (!retired.ok) return stuck(`The staged successor couldn't be retired: ${retired.message}`);
+      tmux.finishLaunchBinding(row.staging_session);
+      // An abandoned switch keeps why it stopped; recovery only settles the successor it couldn't retire then.
+      const outcome = row.phase === "abandoned" ? `${row.outcome ?? "abandoned before commit"} The staged ${row.to_runtime} successor was retired at recovery.`
+        : `interrupted before commit: ${occupant}; the staged ${row.to_runtime} successor ${successorGone ? "was already gone" : "was retired"}`;
+      db.prepare("UPDATE seat_runtime_switches SET phase = 'abandoned', outcome = ?, attention = NULL, updated_at = ? WHERE id = ?").run(outcome, at(), row.id);
+      if (this.deps.queueRepo) withdrawStagedSuccessorAsks(db, this.deps.queueRepo, nodeId, row.successor_generation, `Moving ${row.canonical_session} to ${row.to_runtime} (switch ${row.id}) was ${outcome}`);
+      return { ok: true as const, outcome, switchId: row.id };
+    };
+    const native = tmux instanceof PsmuxAdapter && tmux.isNativeWindows ? tmux : null;
+    let committedPane = row.successor_pane;
+    if (native && row.successor_pane && (row.phase === "confirmed" || row.committed_at)) {
+      const settled = await native.arrangeSwitch({ node: nodeId, canonical: row.canonical_session, staging: row.staging_session,
+        oldGeneration: row.predecessor_generation, nextGeneration: row.successor_generation,
+        oldPane: row.predecessor_pane, nextPane: row.successor_pane }, row.committed_at ? "finish" : "rollback");
+      if (!settled.ok) {
+        if (row.committed_at) return stuck(settled.message);
+        // Before commit, with neither temporary session left (a restart took them, say), there is no rename to undo.
+        // psmux numbers each server's panes from %1, so pane checks can't tell sessions apart here: the seat's occupant
+        // generation decides. With no session there, or another occupant's, the switch settles and its holds go; with
+        // the successor's, or one that can't be read, it stays for recovery. A rename psmux answered before making it
+        // may still land: the sessions are read after its wait, while the holds remain.
+        await native.awaitSwitchRenames(row.staging_session);
+        const state = (name: string) => tmux.probeSession(name).then((probe) => probe.state, () => "unknown");
+        const [seat, ...left] = await Promise.all([row.canonical_session, row.staging_session, parkingName(row.staging_session)].map(state));
+        const generation = seat === "present"
+          ? await tmux.getSessionEnv(row.canonical_session, "OPENRIG_OCCUPANT_GENERATION").catch(() => undefined) : undefined;
+        if (left.some((s) => s !== "absent") || (seat !== "absent" && (!generation || generation === row.successor_generation)))
+          return stuck(settled.message);
+        const released = await native.releaseSwitchHolds(row.staging_session);
+        if (!released.ok) return stuck(`The switch's holds on its psmux servers couldn't be released: ${released.message}`);
+        return abandon(seat === "absent" ? "no session was found at the seat"
+          : generation === row.predecessor_generation ? `the ${row.from_runtime} occupant holds the seat`
+          : `the seat's session isn't the ${row.from_runtime} occupant's`, true);
+      } else if (row.committed_at) committedPane = settled.pane;
+    }
     let canonicalPane: string | null = null;
     let currentPanes: string[] | null = null;
     try {
@@ -1090,7 +1162,8 @@ export class SeatRuntimeSwitchService {
     if (staging.state === "present") {
       const panes = await tmux.listPanes(row.staging_session).catch(() => []);
       stagingPane = panes.length === 1 ? panes[0]!.id : null;
-      const adopted = stagingPane ? await tmux.adoptRuntimeSwitchStaging({ nodeId, stagingSession: row.staging_session, pane: stagingPane, generations: [row.successor_generation] })
+      const adopted = stagingPane ? await tmux.adoptRuntimeSwitchStaging({ nodeId, stagingSession: row.staging_session, pane: stagingPane,
+        generations: [native && row.committed_at ? row.predecessor_generation : row.successor_generation] })
         : { ok: false as const, message: "it doesn't have exactly one pane" };
       if (!adopted.ok) return stuck(`The staging session ${row.staging_session} can't be taken back: ${adopted.message}`);
     }
@@ -1120,10 +1193,6 @@ export class SeatRuntimeSwitchService {
         // The predecessor's pane is current, but the successor is still in another of the seat's windows: it keeps its hold.
         return stuck(`The staged successor's pane (${row.successor_pane}) is still in another window of the seat's session; nothing was touched.`);
       }
-      const retired = await this.retireStaging(row.staging_session, nodeId, "Uncommitted successor", row.to_runtime);
-      if (!retired.ok) return stuck(`The staged successor couldn't be retired: ${retired.message}`);
-      tmux.finishLaunchBinding(row.staging_session);
-      // An abandoned switch keeps why it stopped; recovery only settles the successor it couldn't retire then.
       // An unreadable listing settles too (a hold needs positive evidence), and the outcome doesn't claim who holds the seat.
       // An empty listing can also come from an unreachable tmux server, so it says only that no pane was found.
       // Only a pane identified as the predecessor's is named as its occupant.
@@ -1132,14 +1201,10 @@ export class SeatRuntimeSwitchService {
         : seatPanes.length === 0 ? "no pane was found at the seat"
         : seatPanes.length === 1 ? `one pane is at the seat, not identified as the ${row.from_runtime} occupant`
         : "the seat's current occupant is unknown (it has several panes)";
-      const outcome = row.phase === "abandoned" ? `${row.outcome ?? "abandoned before commit"} The staged ${row.to_runtime} successor was retired at recovery.`
-        : `interrupted before commit: ${occupant}; the staged ${row.to_runtime} successor ${successorGone ? "was already gone" : "was retired"}`;
-      db.prepare("UPDATE seat_runtime_switches SET phase = 'abandoned', outcome = ?, attention = NULL, updated_at = ? WHERE id = ?").run(outcome, at(), row.id);
-      if (this.deps.queueRepo) withdrawStagedSuccessorAsks(db, this.deps.queueRepo, nodeId, row.successor_generation, `Moving ${row.canonical_session} to ${row.to_runtime} (switch ${row.id}) was ${outcome}`);
-      return { ok: true, outcome, switchId: row.id };
+      return abandon(occupant, successorGone);
     }
     // After commit: the successor holds the seat; finish forward.
-    if (canonicalPane !== row.successor_pane) {
+    if (canonicalPane !== committedPane) {
       return stuck(`The switch committed, but the seat's pane (${canonicalPane ?? "none"}) isn't the successor's; nothing was touched.`);
     }
     const finished = await this.finishCommitted(row);
@@ -1170,6 +1235,9 @@ export class SeatRuntimeSwitchService {
         WHERE phase IN ('preparing', 'confirmed', 'committed') OR attention IS NOT NULL`).all() as typeof rows;
     } catch { return []; }
     const warnings: string[] = [];
+    const tmux = this.deps.tmuxAdapter;
+    if (tmux instanceof PsmuxAdapter && tmux.isNativeWindows)
+      await tmux.dropLeakedSwitchHolds().catch(error => { warnings.push(`psmux holds: ${(error as Error).message}`); });
     for (const row of rows) {
       try {
         const result = await this.recover(row.node_id);

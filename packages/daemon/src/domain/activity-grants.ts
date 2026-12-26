@@ -95,6 +95,15 @@ export class ActivityGrantStore {
       .run(at, reason, target.grantId).changes;
   }
 
+  /** A native psmux runtime switch renames the staged session, and a psmux pane address names its session: the pending
+   * grant of exactly that launch follows its pane from the staged address. Its process and generation stay as issued. */
+  movePendingPane(grantId: string, from: string, to: string): void {
+    const binding = this.get(grantId)?.binding;
+    if (binding?.pane !== from) return;
+    this.db.prepare("UPDATE activity_grants SET binding_json = ? WHERE grant_id = ? AND activated_at IS NULL AND revoked_at IS NULL")
+      .run(JSON.stringify({ ...binding, pane: to }), grantId);
+  }
+
   get(grantId: string): ActivityGrant | null {
     const row = this.db.prepare("SELECT * FROM activity_grants WHERE grant_id = ?").get(grantId) as Row | undefined;
     return row ? toGrant(row) : null;

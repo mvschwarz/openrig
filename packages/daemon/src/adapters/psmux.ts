@@ -1,15 +1,19 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, NativeSwitchError, psmuxPaneAddress, releaseHolds, type NativeSwitch } from "./psmux-switch.js";
 import { mkdir as fsMkdir } from "node:fs/promises";
-import { basename as pathBaseName, dirname as pathDirname, join as pathJoin } from "node:path";
+import { basename as pathBaseName, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path";
 import { promisify } from "node:util";
+import { isProcessAlive } from "../domain/crash-cart-probes.js";
 import { observeCodexPaneProcess } from "../domain/native-process-lineage.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
 import { createPrivateTextFileAsync } from "../domain/private-text-file.js";
+import { psmuxDataDir } from "../domain/tmux-server-selection.js";
 import { bindNativeSessionName, isEncodedNativeSessionName, logicalNameFromNativeBinding, nativeSessionNameMayBeLegacy, resolveNativeSessionName, NATIVE_LOGICAL_SESSION_OPTION } from "../domain/terminal/native-session-name.js";
 import { parentSessionEnvKeys } from "../domain/parent-session-env.js";
 import { windowsCmdBridgeInvocation, windowsPosixBridgeInvocation } from "../domain/windows-cmd-bridge.js";
 import { windowsPowerShell } from "../domain/windows-executables.js";
+import { getOpenRigHome } from "../openrig-compat.js";
 import { isTmuxCredentialEnvKey } from "./tmux-credential-env.js";
 import { isPsmuxSessionAbsence, isSilentPsmuxAbsence } from "./tmux-diagnostics.js";
 import { tmuxFormatLiteral, tmuxSessionNameFormat } from "./tmux-format.js";
@@ -48,6 +52,15 @@ export function defaultPsmuxFileOps(): PsmuxFileOps {
 const SCOPED_TARGET = /^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/;
 const CONSOLE_INPUT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-input.ps1");
 
+/** Names this OpenRig home's psmux switch holds: two homes of one Windows user share psmux's data folder. */
+function switchHome(): string {
+  return createHash("sha256").update(pathResolve(getOpenRigHome()).toLowerCase()).digest("hex").slice(0, 16);
+}
+
+// 3 s: about 40 times the slowest whole psmux command measured beside four others (72 ms), and 60 passes of an idle
+// psmux server's loop (it waits 50 ms for a request), where a rename psmux answered before making it lands.
+const settleRenames = () => new Promise<void>(resolve => setTimeout(resolve, 3000));
+
 /**
  * The native Windows multiplexer (psmux). It speaks tmux's commands, but runs one server per session, so
  * pane (`%N`) and session (`$N`) ids are local to that session: they travel as `psmux:<base64url name>:<id>`,
@@ -69,6 +82,64 @@ export class PsmuxAdapter extends TmuxAdapter {
   override get supportsPaneProcessBatch(): boolean { return false; }
 
   override get isNativeWindows(): boolean { return process.platform === "win32"; }
+
+  /** Daemon start, before any switch recovery: drops what a crashed switch left holding a psmux server that ended or
+   * was replaced. */
+  async dropLeakedSwitchHolds(): Promise<void> {
+    const registry = psmuxDataDir(process.env);
+    if (registry) await dropLeakedHolds(registry, isProcessAlive, switchHome());
+  }
+
+  /** Before a recovery reads the sessions of the switch whose staging session is `staging`: waits while its holds
+   * say a rename may still land. */
+  async awaitSwitchRenames(staging: string): Promise<void> {
+    const registry = psmuxDataDir(process.env);
+    // Without a known data folder the exchange refuses before it holds anything or renames.
+    if (registry) await awaitPendingRenames(registry, staging, switchHome(), settleRenames);
+  }
+
+  /** Releases the psmux holds of the switch whose staging session is `staging`, which its recovery settled without
+   * the exchange. */
+  async releaseSwitchHolds(staging: string) {
+    try {
+      const registry = psmuxDataDir(process.env);
+      if (registry) await releaseHolds(registry, staging, switchHome());
+      return { ok: true as const };
+    } catch (error) {
+      return { ok: false as const, message: (error as Error).message };
+    }
+  }
+
+  /** psmux gives each session its own server. Exchange detached sessions, never
+   * bare pane numbers (both servers normally call their first pane %1). */
+  async arrangeSwitch(pair: NativeSwitch, direction: "commit" | "rollback" | "finish") {
+    try {
+      const guard = this.deliveryGuard;
+      const fresh = this.freshManaged.get(pair.staging);
+      if (direction === "commit" && (fresh?.nodeId !== pair.node || fresh.pane !== pair.nextPane))
+        throw new Error("The staging pane no longer belongs to this launch.");
+      const result = await arrangeSessions(pair, direction, {
+        check: (temporary) => {
+          if (guard && (!guard.ownsLifecycle(pair.node) || guard.maybeTarget(pair.staging) || guard.maybeTarget(temporary)))
+            throw new Error("Missing switch lease or another seat owns a temporary session.");
+          guard?.checkInput(pair.node);
+        },
+        exists: name => this.nativeSessionExists(name),
+        env: (name, key) => this.getSessionEnv(name, key),
+        run: argv => this.nativeRaw(["tmux", ...argv]),
+        address: (name, pane) => this.paneAddress(name, pane),
+        // psmux commands run in the daemon's environment, and so find their data folder in it.
+        registry: psmuxDataDir(process.env),
+        owner: switchHome(),
+        settle: settleRenames,
+      });
+      if (result.retiring) this.freshManaged.set(pair.staging, { nodeId: pair.node, pane: result.retiring });
+      return { ok: true as const, pane: result.current };
+    } catch (error) {
+      // Only the exchange sends renames; a refusal before it changed nothing.
+      return { ok: false as const, message: (error as Error).message, renamed: error instanceof NativeSwitchError && error.renamed };
+    }
+  }
 
   private async nativeRaw(argv: string[], env?: Readonly<Record<string, string | undefined>>): Promise<string> {
     if (!this.nativeExec || (env && !this.nativeExec.supportsEnvironment)) throw new Error("Native session-name mapping requires argv transport");
@@ -201,7 +272,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   protected override runResolved(argv: string[]): Promise<string> { return this.nativeRaw(argv); }
 
   protected override paneAddress(session: string, pane: string): string {
-    return `psmux:${Buffer.from(session).toString("base64url")}:${pane}`;
+    return psmuxPaneAddress(session, pane);
   }
 
   /** psmux's kill-session doesn't end a session named `=name:` (it reports the session still present); `=name` does. */
