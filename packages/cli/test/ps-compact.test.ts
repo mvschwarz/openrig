@@ -911,7 +911,9 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
         expect(out).toContain(`Liveness (ops-codex@openrig-build): recorded running, agent exited: the pane holds an idle zsh `
           + `with nothing running in it (identity check at ${at}). To bring it back: rig seat stop ops-codex@openrig-build `
           + `--reason "<why>", then rig launch openrig-build ops.codex --plan shows the snapshot it would use, and `
-          + "rig launch openrig-build ops.codex --snapshot-id <snapshot> brings it back on its conversation.");
+          + "rig launch openrig-build ops.codex --snapshot-id <snapshot> brings back the conversation that snapshot records. "
+          + "If --plan shows no usable snapshot, run rig snapshot openrig-build first. "
+          + "An adopted seat refuses rig seat stop: rig seat status ops-codex@openrig-build names its steps instead.");
         expect(out).not.toContain("rig seat restart");
       }
     } finally {

@@ -204,6 +204,9 @@ export class SeatIdentityReconciler {
   private readonly now: () => Date;
   private readonly store: SeatIdentityStore;
   private readonly listProcesses: NativeProcessLister;
+  /** A fixture's own lister, when one was given: the exited proof takes it. Without one the proof reads its strict census
+   *  (verifyPaneEmptyShell's own: hidden pids and the shell's children list count), never the plain default listing. */
+  private readonly injectedListProcesses?: NativeProcessLister;
   private readonly readPiRunnerState?: SeatIdentityReconcilerDeps["readPiRunnerState"];
   private readonly readRunnerCensus: () => Promise<RunnerProcessCensus>;
   private readonly canSampleBackground: boolean;
@@ -221,6 +224,7 @@ export class SeatIdentityReconciler {
     this.now = deps.now ?? (() => new Date());
     this.store = new SeatIdentityStore(deps.db);
     this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.injectedListProcesses = deps.listProcesses;
     this.readPiRunnerState = deps.readPiRunnerState;
     this.canSampleBackground = !deps.listProcesses || !!deps.readProcessTableCensus;
     // Unlike the native best-effort recognizer, absence proof must not turn a census failure into an empty table.
@@ -519,8 +523,9 @@ export class SeatIdentityReconciler {
         // A community runner's bare shell keeps its own detection (above), so it isn't marked here.
         if (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && seat.tmux_pane
           && !communityHarnessOf(seat.community_harness, seat.runtime)
-          && isShellForeground(verdict.evidence.observedCommand?.trim().toLowerCase() ?? "")
-          && await verifyPaneEmptyShell({ target: seat.tmux_pane, tmux: this.tmux, listProcesses: this.listProcesses,
+          && isShellForeground(verdict.evidence.observedCommand?.trim().toLowerCase() ?? "")) {
+          const exited = await verifyPaneEmptyShell({ target: seat.tmux_pane, tmux: this.tmux,
+            ...(this.injectedListProcesses ? { listProcesses: this.injectedListProcesses } : {}),
             // Its first sample is this pass's own batch (the pane pid and process listing it already read), so a shell
             // that isn't idle and empty costs no read; only one that is gets the second, fresh sample.
             ...(() => {
@@ -528,9 +533,10 @@ export class SeatIdentityReconciler {
               const observed = verdict.evidence.observedPanePid ?? verdict.evidence.observedPid;
               const pid = typeof observed === "number" ? observed : panes?.get(seat.tmux_pane)?.pid ?? null;
               return pid !== null ? { first: { pid, rows: passRows.get(seat.node_id) ?? readPassListing } } : {};
-            })() }).catch(() => false)) {
+            })() }).catch(() => false);
+          // A stop while the proof ran fences this sweep, whatever the proof found.
           if (generation !== this.generation) return;
-          verdict = { ...verdict, reason: "agent_exited_to_shell" };
+          if (exited) verdict = { ...verdict, reason: "agent_exited_to_shell" };
         }
         if (!this.selectionIsCurrent(seat)) continue;
         // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored

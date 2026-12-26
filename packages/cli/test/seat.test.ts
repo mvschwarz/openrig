@@ -803,8 +803,22 @@ describe("rig seat status", () => {
     expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
       + "2026-11-27T12:15:30.000Z). To bring it back: rig seat stop dev-impl@seat-rig --reason \"<why>\", then "
       + "rig launch seat-rig dev.impl --plan shows the snapshot it would use, and "
-      + "rig launch seat-rig dev.impl --snapshot-id <snapshot> brings it back on its conversation.");
+      + "rig launch seat-rig dev.impl --snapshot-id <snapshot> brings back the conversation that snapshot records. "
+      + "If --plan shows no usable snapshot, run rig snapshot seat-rig first.");
     expect(shown.join("\n")).not.toContain("rig seat restart");
+  });
+
+  // An adopted seat (origin=claimed) refuses rig seat stop: its exited line names rig unclaim instead, as its origin line does.
+  it("names rig unclaim, not stop and launch, for an adopted seat whose agent exited", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "claude-code", lifecycle_state: "running", origin: "claimed",
+      agent_liveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-11-27T12:15:30.000Z" } } }, []);
+    const shown = (await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    })).logs;
+    expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
+      + "2026-11-27T12:15:30.000Z). It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim dev-impl@seat-rig "
+      + "(it releases the session from OpenRig and leaves its process running), then end that process and its tmux session.");
+    expect(shown.join("\n")).not.toContain("rig seat stop dev-impl@seat-rig --reason");
   });
 
   // #4443: a ready startup is the runtime; the conversation it was asked to resume is shown beside it until proven.

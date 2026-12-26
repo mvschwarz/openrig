@@ -1601,7 +1601,7 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     expect(result).toMatchObject({ ok: false, code: "resume_binding_unverified" });
     expect(result.message).toBe(`${SEAT}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`);
     expect(result.guidance).toContain(`rig seat stop ${SEAT} --reason "<why>", then `);
-    expect(result.guidance).toContain(withSnapshot ? `rig launch r dev.claude --snapshot-id ${snapshotId}` : "rig snapshot r, then rig launch r dev.claude");
+    expect(result.guidance).toContain(withSnapshot ? `rig launch r dev.claude --snapshot-id ${snapshotId}` : "rig snapshot r, then rig launch r dev.claude --plan shows that snapshot, and rig launch r dev.claude --snapshot-id <snapshot>");
     expect(effects(w.calls)).toEqual([]);
   });
 

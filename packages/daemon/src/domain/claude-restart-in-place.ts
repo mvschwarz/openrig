@@ -262,6 +262,8 @@ export class ClaudeInPlaceRestart {
   private readonly io: ClaudeRestartIo;
   private readonly timing: PaneCutoverTiming;
   private readonly listProcesses: NativeProcessLister;
+  /** A fixture's own lister, when given: the exited proof takes it; otherwise it reads its strict census. */
+  private readonly injectedListProcesses?: NativeProcessLister;
   private readonly now: () => Date;
   private readonly daemonStartedAt: Date;
 
@@ -273,6 +275,7 @@ export class ClaudeInPlaceRestart {
       sleep: deps.timing?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
     };
     this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.injectedListProcesses = deps.listProcesses;
     this.now = deps.now ?? (() => new Date());
     this.daemonStartedAt = deps.daemonStartedAt ?? new Date(Date.now() - process.uptime() * 1000);
   }
@@ -623,10 +626,13 @@ export class ClaudeInPlaceRestart {
       // the shell at all, so a Claude suspended to it (Ctrl+Z) isn't called gone. There's no
       // Claude to restart; the stop and launch that bring it back on its conversation are named, with the snapshot launch
       // would select. Same code: readers key on it.
-      if (await verifyPaneEmptyShell({ target: pane, tmux: { getPanePid: (p) => this.deps.tmux.getPanePid(p) }, listProcesses: () => this.listProcesses() }).catch(() => false)) {
+      if (await verifyPaneEmptyShell({ target: pane, tmux: { getPanePid: (p) => this.deps.tmux.getPanePid(p) },
+        ...(this.injectedListProcesses ? { listProcesses: this.injectedListProcesses } : {}) }).catch(() => false)) {
         const selected = new SnapshotRepository(this.deps.db).selectRestoreUsable(target.seat.rigId);
         const launch = selected.ok ? `rig launch ${target.seat.rigName} ${target.seat.logicalId} --snapshot-id ${selected.snapshot.id}`
-          : `rig snapshot ${target.seat.rigName}, then rig launch ${target.seat.rigName} ${target.seat.logicalId}`;
+          // No usable snapshot: one is taken, then launched by its id, since a plain launch of a seat outside a pod starts a new conversation.
+          : `rig snapshot ${target.seat.rigName}, then rig launch ${target.seat.rigName} ${target.seat.logicalId} --plan shows that snapshot, and `
+            + `rig launch ${target.seat.rigName} ${target.seat.logicalId} --snapshot-id <snapshot>`;
         return { ok: false, code: "resume_binding_unverified",
           message: `${target.sessionName}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`,
           guidance: `To bring it back on its conversation: rig seat stop ${target.sessionName} --reason "<why>", then ${launch} `

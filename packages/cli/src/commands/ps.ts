@@ -1,4 +1,5 @@
 import { modelObservation, formatModelObservation, type ModelObservation } from "../lib/model-observation.js";
+import { exitedRecoveryText } from "../lib/exited-recovery.js";
 import { turnResultLine } from "../lib/turn-results.js";
 import type { RecentTurnResults } from "@openrig/daemon/health-detectors";
 import { formatCheckIn } from "../lib/check-in.js";
@@ -715,13 +716,13 @@ function agentNotVerified(node: NodeEntry): boolean {
   return node.agentLiveness?.state === "not_verified" || node.agentLiveness?.state === "exited";
 }
 
-function agentLivenessLine(seat: string, node: NodeEntry): string {
+function agentLivenessLine(seat: string, node: NodeEntry, remoteHost?: string): string {
   const { command, observedAt, state } = node.agentLiveness!;
   if (state === "exited") {
+    // rig ps doesn't read a seat's origin, so it names where an adopted seat's own steps are.
     return `Liveness (${seat}): recorded running, agent exited: the pane holds an idle ${command} with nothing running in it (identity `
-      + `check at ${observedAt}). To bring it back: rig seat stop ${seat} --reason "<why>", then `
-      + `rig launch ${node.rigName} ${node.logicalId} --plan shows the snapshot it would use, and `
-      + `rig launch ${node.rigName} ${node.logicalId} --snapshot-id <snapshot> brings it back on its conversation.`;
+      + `check at ${observedAt}). ${exitedRecoveryText({ seat, rig: node.rigName, logicalId: node.logicalId, host: remoteHost })} `
+      + `An adopted seat refuses rig seat stop: rig seat status ${seat} names its steps instead.`;
   }
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
     + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `
@@ -1766,7 +1767,7 @@ async function handleNodes(
   await printConnectedAssistants(client, opts.rig, requestOptions);
   for (const n of humanList as NodeEntry[]) {
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
-    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n, remoteHost));
     if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
     if (!n.intentionallyStopped && n.identityVerdict?.verdict === "pane_missing"
       && ["session_missing", "pane_pid_gone", "pane_exited"].includes(n.identityVerdict.reason ?? "")) {
