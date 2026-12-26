@@ -263,12 +263,13 @@ export async function notifyPass({ cfg, get, net, now = Date.now, store = storeF
 // Needs you on the web and the phone. Two ways to file it, by what this machine's Core takes:
 // - "ask" (Core's askPerson with mirrorOf, in a newer Core): Studio names the card and nothing else. Core makes the copy from the card itself (its
 //   summary, its questions as the network's buttons, and who asks), and only for an open ordinary ask to a person. When the
-//   copy is answered on the network, Core records that answer on the card itself, as whoever the network says answered (a person here only
-//   when exactly one has that name; else the binding's seat, with the network's name beside it), then closes the copy. Studio never relays
+//   copy is answered on the network, Core records that answer on the card itself, as whoever the network says answered (the person here
+//   whose registered id the network names; else the binding's seat, with the network's name beside it), then closes the copy. Studio never relays
 //   it. Once the card closes HERE instead, Studio asks Core to close the network copy from its own record (answeredElsewhere: answered
 //   here, or withdrawn), so the network's Needs you never keeps a question that's settled.
 // - "seat" (an older Core): a plain request to the owner's person seat, its text carrying the asker, the question and its numbered choices;
-//   one answer back, which Studio records on the card as the owner's (Core's relayed answer, channel "network-request": "network" is Core's own once it takes askPerson), so a card with several
+//   one answer back, which Studio records on the card as the owner's (Core's relayed answer, channel "network-request"; a Core with
+//   askPerson marks its own network answers with its `network` record), so a card with several
 //   questions stays here; a copy can't be closed from here.
 // Once per card (records in "mirror"); MIRROR_SETTLE_MS first, so a question answered here at once never goes. Later and Withdrawn cards
 // stay here.

@@ -367,12 +367,15 @@ export const needsClock = {
 };
 const kept = new Map();   // key -> { good: { at, w, ms } | null, failedAt, inflight, gen, viewedAt, stop, last: { c, daemon } | null }
 const keyOf = (c, cfg) => [cfg?.dataDir, cfg?.daemon, c.daemonId].map((x) => x ?? "").join("\n");   // one Studio and daemon: the team's list
-export function _resetNeedsCache() { for (const e of kept.values()) e.stop?.(); kept.clear(); noted.clear(); followed.clear(); convOpened.clear(); convRows.clear(); decidedKnown.clear(); }
+export function _resetNeedsCache() { for (const e of kept.values()) e.stop?.(); kept.clear(); noted.clear(); followed.clear(); stillOpen.clear(); convOpened.clear(); convRows.clear(); decidedKnown.clear(); }
 // Most of a person's answer rows answer their OWN asks, and on a busy Core those sit outside Decided's
 // newest 50, so every Decided read spent its 20 item reads on them (on one real Core: 31 such asks, 0 kept). A DONE ask's facts are
 // kept for an hour (viewer-free: the row as Core gave it), so each is read about once an hour and the 20 reads reach further back.
 const followed = new Map();   // `${dataDir}\n${daemon}\n${daemonId}\n${askId}` -> { at, row }
-const FOLLOW_TTL = 3_600_000, FOLLOW_KEEP = 5000, FOLLOW_READS = 20;   // tests: as after a restart
+const FOLLOW_TTL = 3_600_000, FOLLOW_KEEP = 5000, FOLLOW_READS = 20, OPEN_LATER_MS = 5 * 60_000;
+/** Asks a History read just found still open (by daemon and id -> when): read after the others for a few minutes, so a bounded read
+ *  moves past them to a newly answered one instead of rereading the same open asks every visit. */
+const stillOpen = new Map();   // tests: as after a restart
 /** After a write that changes what waits (an answer, Later, Withdraw): nothing read before it is served, and no warm read runs on the old context. */
 function forgetWaiting(c, cfg) { const e = kept.get(keyOf(c, cfg)); if (e) { e.good = null; e.failedAt = 0; e.inflight = null; e.last = null; e.gen++; } }
 /** Dropping the served read after EVERY write made the next view read Core cold, 4-9 s of "Reading
@@ -934,7 +937,9 @@ export async function handle(req, res, args) {
         const it = c.item(row); if (it?.ask?.recorded) forOthers.push({ ...it, stream: c.stream(it.workstream), answeredFor: classify(row.destinationSession, c.who) });
       };
       for (const id of cands) { const row = known(id); if (row) consider(row); }
-      const toRead = cands.filter((id) => !known(id)), askIds = toRead.slice(0, FOLLOW_READS);
+      // Asks just found still open go last (for OPEN_LATER_MS), so the bound reaches the others first.
+      const openLately = (/** @type {string} */ id) => { const at = stillOpen.get(fkey(id)); return at !== undefined && Date.now() - at < OPEN_LATER_MS; };
+      const unread = cands.filter((id) => !known(id)), toRead = [...unread.filter((id) => !openLately(id)), ...unread.filter(openLately)], askIds = toRead.slice(0, FOLLOW_READS);
       if (toRead.length > FOLLOW_READS) extra = { ...extra, answeredForBounded: true };   // more asks than one read follows: said, never silent
       let ai = 0;
       await Promise.all(Array.from({ length: Math.min(8, askIds.length) }, async () => {
@@ -944,9 +949,9 @@ export async function handle(req, res, args) {
           const row = one?.status === 200 && one.body?.qitemId === id ? one.body : null;
           if (!row) continue;
           if (row.state === "done") {   // an open ask can still be answered or closed: read again next time
-            followed.delete(fkey(id)); followed.set(fkey(id), { at: Date.now(), row });
+            followed.delete(fkey(id)); followed.set(fkey(id), { at: Date.now(), row }); stillOpen.delete(fkey(id));
             if (followed.size > FOLLOW_KEEP) followed.delete(followed.keys().next().value);
-          }
+          } else { stillOpen.set(fkey(id), Date.now()); if (stillOpen.size > FOLLOW_KEEP) stillOpen.delete(stillOpen.keys().next().value); }
           consider(row);
         }
       }));

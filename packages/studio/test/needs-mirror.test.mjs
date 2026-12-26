@@ -1,7 +1,7 @@
 // The box's questions on the network's Needs you (needs-notify.mjs mirrorPass): a question an agent here asks this machine's person is also
 // filed to the network, once, after a short settle. The first tests are the "seat" way (an older Core: a request to the owner's own person
 // seat with the asker, the question and its choices; an answer given there is recorded on the box card as the owner's, Core's relayed
-// answer, channel "network", relayed by the bound seat); the later ones are Core's askPerson contract (a newer Core).
+// answer, channel "network-request", relayed by the bound seat); the later ones are Core's askPerson contract (a newer Core).
 // Invented people, rows, ids and addresses; a stubbed Core (its relayed-answer refuses a write with no identity, as Core's route does) and a
 // stubbed network, never the real ones. The real route was exercised against Core's own queueRoutes when this was written.
 import test from "node:test";
@@ -257,7 +257,7 @@ test("the mirror is opt-in: only where the config says needsMirror: true", async
 // ---- Core's askPerson contract (a newer Core): Studio names the card and nothing else ({ askPerson, requestId, mirrorOf }); Core builds the
 // copy from the card, refuses a card that isn't an ordinary ask to a person (mirror_not_person_ask) or different words
 // (mirror_words_differ), and names another live copy (mirror_taken). When the copy is answered on the network, Core itself records the
-// answer on the card (a relay with its own `network` field) and closes the copy; Studio never relays it (channel "network" is Core's own).
+// answer on the card (a relay with its own `network` field) and closes the copy; Studio never relays it (only Core sets its `network` record).
 // A card closed here closes its network copy (answered-elsewhere). A stubbed Core that speaks that contract (and an older Core that
 // doesn't), reached through the real network module and the host's own write gate, so every write here is one the gate admits.
 import { OWNER_NOTICE, ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
@@ -567,7 +567,7 @@ test("on the box's Work, a copy sent as a question to the person (Core's askPers
 
 // History and the card's recorded line. Core records the network's answer on the card as a RELAY (closureReason relayed-answer; answers[]
 // carries { kind: "relayed-answer", channel: "network", network: { hubQitemId, answeredByName }, by }), with no answer row of the person's
-// own. `by` is the one registered person here with the network's name, else the binding's seat (crediting no one here). The card says it
+// own. `by` is the registered person here whose id the network names, else the binding's seat (crediting no one here). The card says it
 // was answered on the network, by whom; the person Core credited finds it in their History (from this Studio's own record of its copies), and
 // nobody else is credited. Only Core's own `network` field says "network": a relay whose channel merely says so is an ordinary relay.
 // The row is Core's own shape (that Core's queue routes: GET /api/queue/<id> serves answersForAsk's relays as they're journaled).
@@ -710,4 +710,41 @@ test("a card answered through the mirror reads 'answered on the network by <name
   assert.match(recordedAnswerAttribution(m), /^on the network by Rosa Owner$/);
   const s = toItem(row(relay("slack")), { who: WHO });
   assert.notEqual(s.ask.recorded.via, "network"); assert.doesNotMatch(recordedAnswerAttribution(s), /network/);
+});
+
+// History reads at most FOLLOW_READS of the asks copied the "ask" way per visit. Asks it just found still open go last for a few minutes,
+// so twenty open copies never keep a newly answered one out of its answerer's History.
+test("twenty open ask-way copies never keep a card answered on the network out of its answerer's History", async (t) => {
+  _resetNeedsCache(); t.after(() => { _resetAgents(); _resetNeedsCache(); });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-mirror-hist-")); t.after(() => { _closeStores(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const cfg = { dataDir: dir, daemon: "http://f-hist", daemonId: "daemon-hist-01", roots: { work: dir } };
+  const id = (i) => `qitem-20261223${String(60000 + i).padStart(6, "0")}-${(i + 1).toString(16).padStart(16, "0")}`;
+  const openIds = Array.from({ length: 20 }, (_, i) => id(i)), done = id(20), cards = {};
+  // The store lists open cards first (the mirror keeps them ahead of settled ones): the answered card comes last.
+  for (const c of openIds) cards[c] = { person: "owner", seen: "2026-12-23T04:00:00Z", sent: { how: "ask", req: mirrorIdOf(c, 1), at: "2026-12-23T04:01:00Z" } };
+  cards[done] = { person: "owner", seen: "2026-12-22T04:00:00Z", sent: { how: "ask", req: mirrorIdOf(done, 1), at: "2026-12-22T04:01:00Z" } };
+  await storeFor(cfg).update("mirror", (d) => ({ data: { ...d, cards }, result: null }));
+  const AT2 = "2026-12-23T05:00:00.000Z";
+  const relay = { kind: "relayed-answer", by: "sam@external", at: AT2, recordedBy: BOUND, questionId: "day", channel: "network", text: "Saturday", optionId: "sat",
+    network: { hubQitemId: "qitem-netout-0123456789abcdef", answeredByName: "Sam Lee" }, qitemId: "qitem-human-answer-25f22375f25fda17ac3b" };
+  const rows = Object.fromEntries(openIds.map((c) => [c, { qitemId: c, state: "pending", destinationSession: "owner@external", sourceSession: "advisor-lead@kernel", humanIntent: "decision", summary: "Q?", humanQuestions: Q, tags: [], tsCreated: AT2, tsUpdated: AT2 }]));
+  rows[done] = { qitemId: done, sourceSession: "advisor-lead@kernel", destinationSession: "owner@external", humanIntent: "decision", state: "done", closureReason: "relayed-answer", summary: "Which opening day?", body: "x",
+    humanQuestions: Q, humanAnswers: null, relayedAnswers: { relays: [relay], corrections: [], returnId: relay.qitemId }, resolution: "RELAYED answer", tags: [], tsCreated: AT2, tsUpdated: AT2, answers: [relay] };
+  const PEOPLE = [{ entityId: "owner", displayName: "Rosa Owner" }, { entityId: "sam", displayName: "Sam Lee" }];
+  const daemon = async (/** @type {string} */ p) => { const u = new URL(p, "http://d");
+    if (u.pathname === "/api/rigs") return { status: 200, body: [] };
+    if (u.pathname === "/api/team-operations/capabilities") return { status: 200, body: { capabilities: { "needs-me.read": "supported" } } };
+    if (u.pathname === "/api/attention") return { status: 200, body: { scope: "instance", items: [], sources: [{ source: "queue", state: "available" }] } };
+    if (u.pathname === "/api/gateway/connections") return { status: 200, body: { humans: PEOPLE } };
+    if (u.pathname === "/api/queue/list") return { status: 200, body: [] };
+    const m = /^\/api\/queue\/([^/]+)$/.exec(u.pathname), r = m ? rows[decodeURIComponent(m[1])] : null;
+    if (/\/transitions$/.test(u.pathname)) return { status: 200, body: [] };
+    return r ? { status: 200, body: r } : { status: 404, body: null }; };
+  /** @type {any} */ (daemon).get = daemon; /** @type {any} */ (daemon).post = async () => ({ status: 500, body: null });
+  const visit = async () => { const r = { code: 0, body: /** @type {any} */ (null) };
+    await needsPlace({ method: "GET", url: "http://x/api/places/needs/items?layer=decided", headers: {} }, {}, { path: "items", viewer: { entityId: "sam", people: PEOPLE.map((p) => ({ id: p.entityId, name: p.displayName })) }, daemon, cfg,
+      json: (/** @type {any} */ _r, /** @type {number} */ c, /** @type {any} */ b) => { r.code = c; r.body = b; return true; }, readBody: async () => "{}" });
+    return (r.body?.items ?? []).map((/** @type {any} */ i) => i.id); };
+  const seen = [await visit(), await visit()];
+  assert.ok(seen.some((ids) => ids.includes(done)), "within two visits, Sam's History has the card Sam answered on the network");
 });

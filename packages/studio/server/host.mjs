@@ -1327,7 +1327,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && b.summary.length <= (personNotice(b.peer) ? OWNER_NOTICE_SUMMARY_MAX : 120);
   // A person's answer given on the network to a box question mirrored there (needs-notify mirrorPass): Core's relayed answer, exactly
   // { attributedTo: <that person>@external, channel: "network-request", text, questionId?, optionId?, answeredAt? }, on one queue item
-  // (the older Core's way; a Core with askPerson records the network's answer itself, and keeps "network" for that).
+  // (the older Core's way; a Core with askPerson records the network's answer itself, with its own `network` record).
   // actor: the bound seat that relays it (Core records a relay's writer; with no session header, its body claim, verified as Core does).
   const RELAY_FIELDS = new Set(["attributedTo", "channel", "text", "questionId", "optionId", "answeredAt", "actor"]);
   const relayedAnswer = (p, b) => /^\/api\/queue\/qitem-[A-Za-z0-9-]{8,80}\/relayed-answer$/.test(p) && !!b && typeof b === "object"

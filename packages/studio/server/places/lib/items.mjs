@@ -373,7 +373,7 @@ export const systemRow = (row) => {
     || (backlog[1].includes("=>") && summary.startsWith(`Stuck sweep: unclaimed-backlog on ${backlog[1].split("=>")[0]}, for its delegation parent ${backlog[1].split("=>").slice(1).join("=>")} (`));
 };
 /** A relay Core recorded itself from a network hub's answer (relayed-answers.ts: `network: { hubQitemId, answeredByName }`, only on Core's
- *  own network relays; the relayed-answer route refuses channel "network" from anyone else). @param {any} a */
+ *  own network relays; the relayed-answer route never passes one, so no relayer can set it). @param {any} a */
 const networkRelay = (a) => a?.kind === "relayed-answer" && !!a.network && typeof a.network === "object" && typeof a.network.hubQitemId === "string" && !!a.network.hubQitemId;
 /** A relay this Studio's mirror wrote from a network copy's answer (needs-notify mirrorPass, channel "network-request"): given on the network,
  *  by the one person the network lists (the mirror files there only then). @param {any} a */
