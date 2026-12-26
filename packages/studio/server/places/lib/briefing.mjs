@@ -20,7 +20,7 @@ const TEAM = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const DECISION = /^decision-\d{8}-\d{4}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 // A change: <repo>@<revision> or <repo>@<base>..<revision>, the repo and commits of a code-result manifest (openrig.code-result/v1).
 // The repo may start with its host (github.com/owner/name), so a reader can open the change itself.
-const CHANGE = /^(?:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/(?=[^/@]+\/))?([A-Za-z0-9][\w.-]{0,80}(?:\/[A-Za-z0-9][\w.-]{0,80})?)@(?:([0-9a-f]{7,40})\.\.)?([0-9a-f]{7,40})$/;
+const CHANGE = /^(?:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/(?=[^/@]+\/))?([A-Za-z0-9][\w.-]{0,80}(?:\/[A-Za-z0-9][\w.-]{0,80})?)@(?:([0-9a-f]{7,64})\.\.)?([0-9a-f]{7,64})$/;   // SHA-1 or SHA-256 commit ids, as code results may carry
 // Where a change opens on the forges whose links we know; any other host (or none) shows the change without a link.
 const FORGES = { "github.com": { commit: "/commit/", compare: "/compare/" }, "gitlab.com": { commit: "/-/commit/", compare: "/-/compare/" } };
 const MAX_LINES = 120, MAX_LINE_LINKS = 12, MAX_FROM = 60;
