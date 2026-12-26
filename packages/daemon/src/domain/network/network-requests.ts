@@ -282,8 +282,11 @@ const personNotice = (peer: string): boolean => peer.startsWith("person:");
  *  seat belongs to and puts it in their Needs you, where only that person's answer closes it. Its peer text is this, which
  *  has a space, so no agent's address is ever it. */
 export const ASK_PERSON_PEER = "your person";
-// By its peer text alone: an erased one (its questions and tags cleared) still asks the person, so it's never sent, not read as a legacy one.
-const askingPerson = (receipt: Pick<RequestRow, "peer">): boolean => receipt.peer === ASK_PERSON_PEER;
+// By its peer text, and only with no pinned connection and no requester relation, which a question to the person never has:
+// a request pinned to a connection stays that connection's, whatever text its caller gave its peer. An erased one (its
+// questions and tags cleared) still asks the person, so it's never sent, not read as a legacy one.
+const askingPerson = (receipt: Pick<RequestRow, "peer" | "peer_connection" | "requester_hub_qitem_id">): boolean =>
+  receipt.peer === ASK_PERSON_PEER && !receipt.peer_connection && !receipt.requester_hub_qitem_id;
 /** A tag a request to your person carries to the hub: lowercase words, a colon, then a value (`piece:garden-post`,
  *  `writing-revision:<sha256>`). OpenRig's own network-* and openrig:* tags never go. */
 const FORWARD_TAG = /^[a-z][a-z0-9-]{0,39}:[A-Za-z0-9._:/-]{1,200}$/;
@@ -530,6 +533,11 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
   }
   if (receipt.requester_hub_qitem_id && !await hub.offers("rig_queue_create", "requesterOf")) {
     return { kind: "unknown", error: new HubError("unavailable", "This hub no longer advertises requester questions; no create or name-based fallback was sent.") };
+  }
+  // A hub that stopped taking questions would drop the choices it doesn't know: a retry of a question to your person sends
+  // nothing then, as its first send would have refused.
+  if (askingPerson(receipt) && !await hub.offers("rig_queue_create", "humanQuestions")) {
+    return { kind: "unknown", error: new HubError("unavailable", "This hub no longer takes a question to your person; nothing was sent.") };
   }
   const ready = beforeCreate(deps, bindingId, receipt, live);
   if (ready.kind === "stopped") return ready;

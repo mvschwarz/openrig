@@ -399,7 +399,23 @@ function eraseCopies(st: Statements, copies: Copy[], action: EraseAction, outbox
 function clearRequestChoices(st: Statements, params: { ids: string }): void {
   if (st.hasColumn("network_requests", "human_questions")) {
     st.get(`UPDATE network_requests SET human_questions = NULL, forward_tags = NULL WHERE local_qitem_id IN ${IDS}`).run(params);
+    // Any other receipt whose local item is gone or erased too: an earlier Core's erasure, or a replayed deletion of a row
+    // already gone, doesn't clear these columns.
+    st.get(ORPHANED_CHOICES).run();
   }
+}
+
+/** The receipts whose local item was deleted or had its content erased keep no questions or tags. A live request's local
+ *  item is written in the same transaction as its receipt, so only an erased one matches. */
+const ORPHANED_CHOICES = `UPDATE network_requests SET human_questions = NULL, forward_tags = NULL
+  WHERE (human_questions IS NOT NULL OR forward_tags IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM queue_items q WHERE q.qitem_id = network_requests.local_qitem_id AND q.content_erased_at IS NULL)`;
+
+/** Clears the questions and tags an earlier Core's erasure left on a receipt (run at daemon start). Returns how many. */
+export function clearOrphanedRequestChoices(db: Database.Database): number {
+  const columns = db.prepare("PRAGMA table_info(network_requests)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "human_questions")) return 0;
+  return db.prepare(ORPHANED_CHOICES).run().changes;
 }
 function scrubRows(st: Statements, ids: string[], nowIso: string): void {
   const params = { ids: JSON.stringify(ids) };

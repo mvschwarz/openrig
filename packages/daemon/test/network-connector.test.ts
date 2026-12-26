@@ -18,7 +18,7 @@ import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
-import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { eraseQueue, clearOrphanedRequestChoices } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
@@ -4199,6 +4199,48 @@ describe("network connector", () => {
       await pass(b.id);
       expect(repo.getById("req-approve")).toMatchObject({ state: "done", resolution: "Approved." });
       expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-approve")).toEqual({ peer_connection: null });
+    });
+
+    // A retry of a question to your person checks again that the hub takes questions: one that stopped would drop the
+    // choices it doesn't know and leave the person a question with none, so nothing is sent.
+    it("a retry of a question to your person sends nothing once the hub stops taking questions", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const humanQuestions = [{ id: "approve", question: "Approve this piece?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { askPerson: true, humanQuestions, tags: ["piece:post"], requestId: "req-gone-qs", body: "Approve?" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      hub.askPersonOffered = false;
+      const asked = hub.personAsks.length;
+      await pass(b.id);
+      expect(hub.personAsks.length).toBe(asked);
+    });
+
+    // A request pinned to a connection is that connection's, whatever its peer text says: a caller's text that happens to read
+    // "your person" isn't a question to the person, so a retry still goes to the connection.
+    it("a connection-pinned request whose peer text reads as your person still goes to its connection on a retry", async () => {
+      const b = bind();
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { peer: "your person", peerConnection: PEER_CONNECTION, requestId: "req-pinned-text", body: "Review the notes" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      await pass(b.id);
+      expect(hub.createDestinations.at(-1)).toBe(PEER_CONNECTION);
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-pinned-text")).toEqual({ peer_connection: PEER_CONNECTION });
+      expect(hub.items.get(networkHubRequestId(b, "req-pinned-text"))).toBeTruthy();
+    });
+
+    // An erasure by an earlier Core (it doesn't know these columns) can leave a question's choices and tags on its receipt.
+    // They're cleared for any receipt whose local item is gone or erased, at daemon start and on every erasure.
+    it("clears the choices and tags of a question whose local item an earlier Core erased, and keeps a live one's", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const humanQuestions = [{ id: "approve", question: "Approve this piece?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      for (const id of ["req-erased-old", "req-live"]) await originateNetworkRequest(deps, bindings.get(b.id)!, { askPerson: true, humanQuestions, tags: ["piece:post"], requestId: id, body: "Approve?" });
+      // An earlier Core deletes the local item and leaves the receipt as it was.
+      db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run("req-erased-old");
+      expect(clearOrphanedRequestChoices(db)).toBe(1);
+      expect(db.prepare("SELECT human_questions, forward_tags FROM network_requests WHERE local_qitem_id = ?").get("req-erased-old")).toEqual({ human_questions: null, forward_tags: null });
+      expect(db.prepare("SELECT human_questions FROM network_requests WHERE local_qitem_id = ?").get("req-live")).not.toEqual({ human_questions: null });
     });
 
     it("askPerson takes no questions or 1-4, and is refused, with nothing recorded, with bad questions, a peer, OpenRig's own tags, or on a hub that doesn't take it", async () => {
