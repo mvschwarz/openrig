@@ -241,7 +241,7 @@ test("Files: a path outside its root is refused before studio-host is asked", as
 
 test("Terminal watches THIS agent's own screen (its key), never another's", async (t) => {
   const log = []; const get = await serve(t, CFG, { boxChat: fakeChat(log) });
-  assert.deepEqual(await (await get("/api/studio/agents/lead%40team/terminal")).json(), { watch: true, type: false, ws: null, session: "lead@team", text: "$ npm test\n✓ 14 passed", geometry: null, herdr: null });
+  assert.deepEqual(await (await get("/api/studio/agents/lead%40team/terminal")).json(), { watch: true, type: false, ws: null, session: "lead@team", text: "$ npm test\n✓ 14 passed", geometry: null });   // no herdr: the info route never waits on the Herdr check (#5241)
   assert.equal(log.at(-1).verb, "agent-aaa/curtain");
 });
 
@@ -574,4 +574,36 @@ test("this Studio has no sign-in of its own, so it offers no OpenRig sign-out", 
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   const info = await (await get("/api/studio/info")).json();
   assert.equal(info.signOut, undefined);
+});
+
+// #5102: a runtime whose conversation Studio can't read (Pi) says so instead of trying. A resume token alone doesn't make the
+// conversation readable: no Conversation capability is offered (the tab opens on the Terminal, with the no-record line), and no
+// conversation read is attempted for it, so the generation-record 409 never happens.
+test("#5102: a Pi seat with a resume token gets no Conversation read — the tab's no-record state, and no read attempted", async (t) => {
+  const pi = { key: "agent-ccc", seat: "build@team", runtime: "pi", logicalId: "build.impl", available: true, conversation: "conv-pi", state: "running" };
+  const log = [];
+  const chat = { handle: async (req, verb) => {
+    log.push({ verb, method: req.method });
+    if (!req.viewer?.owner) return [403, { reason: "no" }];
+    if (verb === "roster") return [200, { groups: [{ agents: [...AGENTS, pi] }] }];
+    if (req.method === "POST") return [200, { result: "accepted", delivery: "delivered" }];
+    return [200, { messages: [{ from: "user", text: "hi", at: "t1" }] }];
+  } };
+  const get = await serve(t, CFG, { boxChat: chat });
+  const { agents } = await (await get("/api/studio/agents")).json();
+  const row = agents.find((a) => a.id === "build@team");
+  assert.ok(row, "the Pi seat is on the wall");
+  assert.equal(row.capabilities.conversation, false, "a resume token alone doesn't make a Pi conversation readable");
+  assert.equal(row.capabilities.terminal, true, "Core's terminal needs no Chat record");
+  assert.equal(row.app, "pi");
+  assert.equal(row.conversationWhy, "no-record");
+  const leadRow = agents.find((a) => a.id === "lead@team");
+  assert.equal(leadRow.capabilities.conversation, true, "a chat runtime's conversation is still offered");
+  assert.equal(leadRow.conversationWhy, undefined);
+  // The wall's batch read: the Pi seat comes back as no-chat-record and no conversation read was made of it.
+  const latest = await (await get("/api/studio/agents/latest?ids=lead@team,build@team")).json();
+  const piChat = (latest.agents ?? []).find((a) => a.id === "build@team")?.chat;
+  assert.deepEqual(piChat, { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" });
+  assert.ok(log.some((e) => e.verb === "agent-aaa"), "the chat runtime's conversation was read");
+  assert.ok(!log.some((e) => e.verb === "agent-ccc"), "no conversation read was attempted for the Pi seat");
 });

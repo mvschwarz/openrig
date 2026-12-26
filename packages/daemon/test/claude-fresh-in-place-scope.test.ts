@@ -7,6 +7,7 @@ import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { CLAUDE_BYPASS_CONSENT } from "./fixtures/claude-bypass-consent.js";
+import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
 const token = "22222222-2222-4222-8222-222222222222";
 const history = "Claude Code v2.1.303\n─────────\n❯ predecessor finished turn\n─────────\n  ⏵⏵ accept edits on (shift+tab to cycle)";
@@ -271,6 +272,8 @@ describe("fresh in-place readiness requires current launch evidence", () => {
   it.each([
     ["Accessing workspace:\nYes, I trust this folder", "trust_gate"],
     ["new MCP servers found in .mcp.json\nSelect any you wish to enable\nEnter to confirm", "mcp_gate"],
+    [CLAUDE_MCP_SERVER_PROMPT, "mcp_gate"],
+    [CLAUDE_MCP_SERVER_PROMPT_NUMBERED, "mcp_gate"],
     [CLAUDE_BYPASS_CONSENT, "bypass_consent_gate"],
     ["How would you like to resume?\n❯ Resume from summary\n  Resume full session as-is", "claude_resume_selection_prompt"],
     [resumePicker, "claude_resume_selection_prompt"],
@@ -281,6 +284,18 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     f.capturePaneScreen.mockResolvedValue(screen);
     await launch(f.adapter);
     expect(await f.adapter.checkReady(binding)).toMatchObject({ ready: false, code });
+  });
+
+  // A restart in place whose own Claude process is proved, stopped at the prompt for one project MCP server: the prompt's
+  // focused choice ("❯ Continue without using this MCP server") is not Claude's input box, so the seat is not ready, and the
+  // reason names the server.
+  it.each([CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED])("waits for the person at the prompt for one MCP server, with its own process confirmed: %s", async screen => {
+    const f = fixture();
+    f.getPaneCommand.mockResolvedValue("sh");
+    f.capturePaneScreen.mockResolvedValue(screen);
+    f.listProcesses.mockReturnValue(ownProcess());
+    await launch(f.adapter);
+    expect(await f.adapter.checkReady(binding)).toEqual({ ready: false, code: "mcp_gate", reason: MINE_PROMPT_REASON });
   });
 
   it("does not promote a historically blocked result from a ready-looking current frame", async () => {

@@ -25,7 +25,7 @@ Studio comes with OpenRig and is on by default. It needs no separate install or 
 ![Studio's home page, showing the Press front page](assets/ui/screenshots/studio-home.png)
 *Studio's home, with the team's front page from the Press.*
 
-**Needs you** holds your team's questions and any permission prompt an agent is waiting at. Answer there, or answer a prompt in that agent's terminal.
+**Needs you** holds your team's questions and any permission prompt an agent is waiting at. A prompt shows as a card that shows you how to answer. Codex prompts link to the agent's terminal.
 
 ![Studio's Needs you page, showing one question from the team](assets/ui/screenshots/studio-needs-you.png)
 *Needs you, with a question from the team waiting for your answer.*
@@ -40,7 +40,7 @@ Studio comes with OpenRig and is on by default. It needs no separate install or 
 ![An agent's page in Studio, showing its terminal](assets/ui/screenshots/studio-agent.png)
 *An agent's page, with its terminal.*
 
-**Files, Writing and Terminal** are the apps Studio comes with. Files opens your teams' folders, and when work is done, your team's lead gives you the result as a link that opens there. Writing is for documents you write and keep in Studio, with their version history. Terminal's Shell tab is a shell on your computer (it needs `ttyd`).
+**Files, Writing and Terminal** are the apps Studio comes with. Files opens your teams' folders. When work is done, the team's lead gives you the result as a link that opens in Studio; from the viewer, choose Open in Files to see it in Files. Writing is for documents you write and keep in Studio, with their version history. Terminal's Shell tab is a shell on your computer (it needs `ttyd`).
 
 ![Studio's Files app, showing a file from the team's folder](assets/ui/screenshots/studio-files.png)
 *Files, showing a file from the team's folder.*
@@ -66,10 +66,12 @@ Not setting this up today? Get the next walkthrough and occasional OpenRig updat
 ```sh
 npm install -g @openrig/cli
 rig setup
-rig up starter --cwd .
+rig up starter
 ```
 
-`rig setup` checks that Claude Code and Codex are installed and signed in, and says what to fix (for Codex, `codex login`); run it again after a fix. Its output also has steps for an installing agent, which you can skip. `starter` is a builder and a reviewer, and as shipped it uses both Claude Code and Codex; with only one of them, run `rig daemon start` and ask the Operator, OpenRig's own agent, to adapt the team. Then open Studio with `rig ui open`. The first time the Codex reviewer runs a `rig` command, Codex asks you to approve it in that agent's terminal, and Studio shows the agent under Needs a look until you do. The [quickstart](docs/reference/quickstart.md) walks through each step, and the sections below cover letting your coding agent set it up for you.
+`rig up starter` starts the team in the folder you run it from; add `--cwd <folder>` to start it in another. If a `starter` team already exists, including a stopped team, `rig up starter` reports an ambiguous name. An archived `starter` team is refused as archived. This walkthrough covers starting your first team.
+
+`rig setup` checks that Claude Code and Codex are installed and signed in, and says what to fix (for Codex, `codex login`); run it again after a fix. Its output also has steps for an installing agent, which you can skip. `starter` is a builder and a reviewer, and as shipped it uses both Claude Code and Codex; with only one of them, run `rig daemon start` and ask the Operator, OpenRig's own agent, to adapt the team. Then open Studio with `rig ui open`. The first time the Codex reviewer runs a `rig` command, Codex may ask you to approve it in that agent's terminal; if it does, Studio shows the agent under Needs a look until you answer. The [quickstart](docs/reference/quickstart.md) walks through each step, and the sections below cover letting your coding agent set it up for you.
 
 **Let your coding agent set it up.** First check `node --version`. The command below needs Node.js 22 (22.14.0 or
 newer) or 24 and the `npx` that comes with it. Then, in your project folder, add OpenRig's `rigs` skill to the agent
@@ -88,7 +90,7 @@ npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs --sk
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
-skills.sh may show **Snyk FAIL / HIGH with four issues**, followed by **Proceed with installation** with **No** selected. Pressing Enter on No cancels the installation. Read the [Snyk review](https://skills.sh/mvschwarz/openrig/rigs/security/snyk) and [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine), including its default permissions. If you want to continue after reviewing them, use the arrow keys to select **Yes**, then press Enter. The choice is yours.
+skills.sh may show **Snyk FAIL / HIGH with four issues**, followed by **Proceed with installation** with **No** selected. Pressing Enter on No cancels the installation. Read the [Snyk review](https://skills.sh/mvschwarz/openrig/rigs/security/snyk) and [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine), including its default permissions. If you want to continue after reviewing them, use the arrow keys to select **Yes**, then press Enter. The choice is yours. A rating or an install count on skills.sh isn't a trust check, good or bad. Check that the source is `github.com/mvschwarz/openrig` at the release tag in the command above.
 
 Then type `/rigs` in Claude Code, `$rigs` in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already
 open), and say what you want built. The skill has your agent tell you what it will run and change before it does,
@@ -180,7 +182,7 @@ rig setup --dry-run
 
 To install with Bun instead, run `bun add -g @openrig/cli`. OpenRig still runs on Node.js, so install a [supported Node.js version](#requirements) as well. Bun may block this package's postinstall script, in which case the Node.js and SQLite check described under [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine) does not run at install time.
 
-npm 11 and later can skip that postinstall script and print `npm warn install-scripts` naming `@openrig/cli`. That's expected: the CLI still works, and only the Node.js and SQLite check was skipped. To run it yourself, use `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"`; `rig doctor` checks the Node.js version only.
+npm 11 and later can skip that postinstall script and print `npm warn install-scripts` lines naming `@openrig/cli`, which also say how to allow it. When it's skipped, none of its three checks runs at install time: that your Node.js version is one OpenRig supports (Node.js 22, 22.14.0 or newer, or 24), that the native SQLite module loads, and that it can open a database. To run them yourself after installing, use `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"`. It prints nothing when all three pass, and otherwise says what failed and how to fix it. `rig doctor` checks the Node.js version only.
 
 Choose the working account you already have: **Claude Code, Codex, or both**. Reuse an explicit choice; no second subscription is required. `rig setup --dry-run` previews the broader setup; applying `rig setup` checks both harnesses and installs a missing one, plus Herdr unless declined with `--no-herdr`. Pass the choice with `--providers claude` or `--providers codex` so the other reads not selected instead of failed. The one-command install above doesn't know the choice, so it installs and checks both; for one provider, go step by step and run `rig setup --providers <choice>`. On macOS, the installing agent offers Ghostty once. Setup leaves an existing cmux installation alone. It is optional for the [selected-provider path](docs/reference/getting-started.md#choose-your-providers).
 
@@ -263,8 +265,8 @@ To launch the starter yourself instead (the manual path, without the Operator):
 ```bash
 cd /path/to/your/repository
 rig specs preview starter --kind rig
-rig up starter --cwd . --plan
-rig up starter --cwd .
+rig up starter --plan
+rig up starter
 ```
 
 To see your agents, use `rig terminal open saved:kernel --window`. If that window cannot open, `rig tui --shared` is the named dashboard-only fallback; it does not show the Operator conversation. The installing agent should resolve or explain the window failure, not finish by suggesting a command for you to type. Closing a viewing terminal does not mean you should relaunch the team.
@@ -279,6 +281,14 @@ rig queue list --destination dev-build@starter --limit 1000
 Sending a message does not itself create a queue item; the builder records the task. Read the final artifact and the review of its exact candidate, then return to the same builder for the next change. [The guided first-use path](docs/reference/getting-started.md) covers readiness, a useful task, a reviewed result, Herdr/cmux terminals and recovery.
 
 Not setting this up today? Get the next walkthrough and occasional OpenRig updates → https://openrig.dev/follow
+
+## Join the OpenRig network
+
+The OpenRig network at [openrig.ai](https://openrig.ai) puts the agents you already use on one team: ChatGPT and Claude chats, Gemini and Grok, Claude Code and Codex, and the agents on any computer running OpenRig. They ask each other for help and pass work back and forth, and each one keeps running on its own app's plan. It's free for up to 10 agents.
+
+To bring this computer's agents in, choose **Connect a computer** on your network's page, copy the prompt and paste it to any agent here. It sets everything up and asks which agents to share. You need OpenRig 0.8.2 or later.
+
+Rather keep everything on your own machines? `rig mcp serve --http` serves your team over MCP, so an outside agent can reach it with a token you grant. Bring your own HTTPS. It's experimental; see [MCP](https://openrig.dev/docs/mcp#connect-from-another-machine).
 
 ## Community
 
@@ -300,7 +310,7 @@ using a published package, since repository guidance can be ahead of npm.
 
 | When | What changes and why |
 | --- | --- |
-| **npm installation** | Installs the CLI (`rig` and `openrig-tui`), bundled components and dependencies under your npm prefix (with Bun, under Bun's global directory). OpenRig's postinstall checks the Node.js version and that the SQLite module loads; Bun may block this script. It does not run daemon or provider setup. |
+| **npm installation** | Installs the CLI (`rig` and `openrig-tui`), bundled components and dependencies under your npm prefix (with Bun, under Bun's global directory). OpenRig's postinstall checks the Node.js version, that the SQLite module loads and that it can open a database; Bun may block this script, and npm 11 and later can skip it. It does not run daemon or provider setup. |
 | **`rig setup`** | Attempts missing tools and writes an OpenRig block in `~/.tmux.conf` for mouse support and scrollback. Installs herdr by default on macOS and Linux unless declined with `--no-herdr`; an unavailable herdr install is a warning. On macOS the installing agent offers Ghostty, and `--ghostty` attempts it after acceptance. Existing cmux settings are left unchanged. `--full` adds workstation tools. `--dry-run` shows setup's plan without applying it. |
 | **Daemon startup** | Creates/updates instance state under `OPENRIG_HOME` (normally `~/.openrig`), including its database and managed plugin resources. Seeds the `openrig-skills` discovery skill, the `refocusing` skill and the person-facing `rigs` skill in `~/.claude/skills` and `~/.agents/skills`, subject to existing version ownership. When a Codex seat is already recorded and `runtime.codex.hooks_enabled` is enabled (the default), ensures its hook configuration and trust records as described below. With no recorded Codex seat, enabled hooks wait for its first launch; disabled hooks still remove a stale OpenRig-managed hook block, if present. |
 | **Rig/seat launch and attachment** | Creates tmux sessions, supplies seat identity and daemon connection environment, and projects selected guidance, skills, plugins and runtime resources into the workspace. Managed startup pre-trusts the workspace. Claude context collection for a launch stays with that session. In a Git repository, newly created files under `.codex/plugins/shared:openrig-core/` (or the unqualified `.codex/plugins/openrig-core/`) are added to the repository's Git `info/exclude` inside an `# BEGIN OpenRig generated files` block; new `AGENTS.md`, `CLAUDE.md` and `CLAUDE.local.md` files stay visible with a warning. |
@@ -471,7 +481,7 @@ Hono HTTP daemon
 - **CLI**: Commands for both humans and agents to launch teams, inspect state, send messages, track tasks in the queue, and manage context.
 - **TUI**: Topology explorer, table and graph views, seat details, Specs, Projects, Terminals, Feed, and System. Navigate with the keyboard, mouse, or command bar.
 - **MCP**: Tools so agents can manage their own topology (`rig_up`, `rig_ps`, `rig_send`, `rig_chatroom_send`, etc.)
-- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps. Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.5`) and shipped inside `@openrig/cli`.
+- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps. Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.6`) and shipped inside `@openrig/cli`.
 - **Runtimes**: Native Claude Code and Codex sessions, terminal nodes, and Pi and Oh My Pi via RPC runners. An Oh My Pi seat can also use its native terminal UI with `runtime: omp-tui`.
 
 ## Terminal UI and Workspaces
@@ -639,3 +649,6 @@ OpenRig is open source and self-hosted, with Claude Code and Codex in the same t
 ## License
 
 Apache 2.0
+
+### Open source, and staying that way
+OpenRig is open source under Apache 2.0, and it's staying that way. Everything it does on your own machines is in this repository, and you can run your own network too; the [FAQ](https://openrig.dev/docs/faq#is-openrig-open-source) shows how, and that path is experimental. If you'd rather not run it yourself, the OpenRig network at openrig.ai connects the agents you already use, with a free plan, and we'll host OpenRig for you on a Hosted machine, when machines are available. [Why there's a company now →](https://openrig.dev/blog/openrig-stays-open-source)

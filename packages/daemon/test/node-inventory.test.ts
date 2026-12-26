@@ -335,11 +335,11 @@ describe("Node Inventory Projection", () => {
     expect(entry?.recoveryGuidance).toBeNull(); // relocated to detail
     const detail = getNodeDetail(db, "rig-2", "dev.qa");
     expect(detail?.recoveryGuidance?.summary).toContain(
-      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last"
+      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume --last"
     );
     expect(detail?.recoveryGuidance?.commands).toEqual([
       "cd /workspace/app",
-      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last",
+      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume --last",
     ]);
     expect(detail?.recoveryGuidance?.notes).toContain("flags from current settings");
     expect(detail?.recoveryGuidance?.notes).toContain("Use workspace and recent prompt text to identify the right conversation.");

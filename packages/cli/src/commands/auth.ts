@@ -116,7 +116,8 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
     .description("Snapshot the active auth state into a named profile (file copy; contents never echoed).")
     .addHelpText("after", `
 It copies the home's active login (auth.json) as it is now. It replaces a profile of the same name, and says so
-(replaced_profile). It starts no sign-in, activates nothing and restarts no seat: rig auth switch activates a profile.
+(replaced_profile). It waits briefly for another command saving that profile, and a note says if it went ahead without it.
+It starts no sign-in, activates nothing and restarts no seat: rig auth switch activates a profile.
 A home whose config.toml keeps the login in the OS keyring (cli_auth_credentials_store) has no auth.json to save.
 
 With --host, the save runs on that machine, over its SSH entry, as the entry's user, and saves that machine's login there.
@@ -137,6 +138,7 @@ the login stays on that machine.`)
       console.log(`replaced_profile: ${r.replaced ? "yes" : "no"}`);
       console.log(`profile_path: ${r.path}`);
       console.log(`profile_mode: ${r.mode}`);
+      if (r.withoutLock) console.log("note: another command may be saving this profile; this save didn't wait for it to finish, so check which login the profile holds.");
     });
 
   withHome(withRuntime(auth.command("switch <profile>")))

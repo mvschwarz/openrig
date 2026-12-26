@@ -65,13 +65,13 @@ async function row(id: string, source: string, destination: string, history: Arr
     VALUES (?, 'approve', ?, ?, ?, ?)`).run(`mc-${id}`, id, destination, NOW, `${secret} reason`);
 }
 
-it("scrubbing evidence also scrubs its recorded root names", async () => {
+it("scrubbing evidence also scrubs its recorded root names and the close's own selection", async () => {
   await row("roots-scrub", A, B);
-  db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ? WHERE qitem_id = ?")
-    .run("/fixture/chart.png", '["private-fixture-root"]', "roots-scrub");
+  db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ?, close_evidence_ref = ?, close_evidence_ref_roots = ? WHERE qitem_id = ?")
+    .run("/fixture/chart.png", '["private-fixture-root"]', "/fixture/answer.png", '["private-fixture-root"]', "roots-scrub");
   await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "roots-scrub", action: "scrub" }] }, apply: true, nowIso: NOW });
-  expect(db.prepare("SELECT evidence_ref, evidence_ref_roots FROM queue_items WHERE qitem_id = ?").get("roots-scrub"))
-    .toEqual({ evidence_ref: null, evidence_ref_roots: null });
+  expect(db.prepare("SELECT evidence_ref, evidence_ref_roots, close_evidence_ref, close_evidence_ref_roots FROM queue_items WHERE qitem_id = ?").get("roots-scrub"))
+    .toEqual({ evidence_ref: null, evidence_ref_roots: null, close_evidence_ref: null, close_evidence_ref_roots: null });
 });
 
 /** Every value in every table, so a check can say no copy of a secret is left anywhere. */
@@ -190,6 +190,15 @@ describe("routine closed-work retention", () => {
     // A second sweep finds nothing more to do.
     const again = await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 90 }, apply: true, nowIso: NOW });
     expect(again.qitems).toEqual([]);
+  });
+
+  // #5282: each window is its own, so one longer than JavaScript's date range keeps what it covers and the other still applies.
+  it("a window longer than JavaScript's date range keeps everything it covers", async () => {
+    const actions = async (contentDays: number, metadataDays: number) =>
+      (await eraseQueue(db, { scope: { kind: "routine", contentDays, metadataDays }, apply: false, nowIso: NOW })).qitems.map((q) => [q.qitemId, q.action]);
+    expect(await actions(1e9, 1e9)).toEqual([]);
+    expect(await actions(1e9, 90)).toEqual([["r-ancient-canceled", "delete"]]);
+    expect(await actions(30, 1e9)).toEqual([["r-ancient-canceled", "scrub"], ["r-old-done", "scrub"]]);
   });
 
   it("a retried create for a scrubbed row returns that row and makes no new work", async () => {

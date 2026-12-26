@@ -23,7 +23,7 @@ export const ACTIVE_MS = 10 * 60_000;
 export const KERNEL_RIG = "kernel";
 export const LWORDS = Object.freeze({
   allAgents: "All agents", pinned: "Pinned", locations: "Locations", find: "Find an agent, rig or location", addLocation: "Add a location",
-  hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", notReachable: "not reachable", stillReading: "still reading",
+  hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", anotherComputer: "another computer", notReachable: "not reachable", stillReading: "still reading",
   // A machine read last time but not now.
   staleNote: (/** @type {string} */ name, /** @type {string} */ t) => `Couldn't read ${name} at the last check. Showing what it had at ${t}.`,
   // A machine its primary reaches, "<name> · through <primary>", and "as of <time>" when it's stale.
@@ -73,6 +73,19 @@ export const FILTER_WORDS = Object.freeze({ all: "All", working: "Working now", 
 /** What Other holds, said on its chip's hover: the states Studio can't honestly call working or idle (they count under All only, as before). */
 export const OTHER_TITLE = "Running with no activity reported, connected without a call yet, active in a chat app, or last seen on a machine Studio can't reach";
 
+/** A place name a person reads as a computer's name: not a machine-made id (our host-, ws-, n-, con-; a provider's vps- or ip-; a run of six
+ *  or more digits, or of hex with a digit) and not a host name's form (a ".local" name, or a dotted name like "box-02.lan"), which isn't
+ *  the name its person gave it either. A readable OS hostname ("Rowans-MacBook-Pro") is how its person knows that machine, so it stays.
+ *  @param {string} v */
+const readablePlace = (v) => !!v && !/^(host|ws|n|con|vps|ip)-/i.test(v) && !/\d{6,}/.test(v) && !(v.match(/[0-9a-f]{6,}/gi) ?? []).some((r) => /\d/.test(r))
+  && !/\.local\.?$/i.test(v) && !/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.?$/.test(v);
+/** Where another computer's agent runs, in words: the name its person gave that computer (the network's place), else its address's
+ *  location, each only when it's readable (readablePlace), else "another computer": never a machine-made id or a host name's form, never
+ *  the app's name. @param {{ place?: string | null, address?: string | null }} a */
+export function otherPlaceOf(a) {
+  const named = typeof a?.place === "string" ? a.place.trim() : "", where = String(a?.address ?? "").split("@")[2] ?? "";
+  return readablePlace(named) ? named : readablePlace(where) ? where : LWORDS.anotherComputer;
+}
 /** A network agent's group, from its recorded app only (never its name), by the kit's one rule (placeOf): Chat agents, Coding agents,
  *  Personal agents (Hermes, OpenClaw), Other computers (an OpenRig team on a computer this Studio doesn't reach), and Other agents (an app
  *  nobody recorded). */
@@ -165,7 +178,7 @@ export function stateOf(s, now = Date.now()) {
 /**
  * @typedef {{ id: string, name: string, app: string, rig: string, pod: string, loc: string, cls: string, kind: string, words: string, detail?: string,
  *   whatFor?: string, needsMe: boolean, stuck: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
- *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, viewOnly?: boolean, machine?: string, seat?: string,
+ *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, place?: string, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
  *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
  *   isn't connected to (its own Studio holds its conversation): shown, never opened here. studio: where its machine's own Studio is (a Hosted
@@ -386,7 +399,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const tell = (nameCount.get(base) ?? 0) < 2 ? "" : a.connection === "disconnected" ? ` · ${disconnectedWhen(a.disconnectedAt ?? last)}`
       : typeof a.tellApart === "string" && a.tellApart ? ` · ${a.tellApart}` : "";
     // Keyed by its id (net:<id>, its connection's), with its address for the card to show under the name.
-    const r = { id: `net:${a.id}`, ...(shownAddress(a.address) ? { address: a.address } : {}), name: base + tell, app, rig: "", pod: "", loc: where, kind: st.kind,
+    const r = { id: `net:${a.id}`, ...(shownAddress(a.address) ? { address: a.address } : {}), ...(where === "elsewhere" ? { place: otherPlaceOf(a) } : {}), name: base + tell, app, rig: "", pod: "", loc: where, kind: st.kind,
       cls: st.cls, words: st.words, line: st.line, needsMe: false, stuck: false, says: "", log: [], ask: "", askText: "", terminal: false, conversation: true, net: true, whose, last,
       // While it's disconnected, since when (the kit folds it into Not connected a week later).
       ...(a.connection === "disconnected" || a.connection === "removed" ? { goneSince: typeof (a.disconnectedAt ?? last) === "string" ? (a.disconnectedAt ?? last) : null } : {}),
