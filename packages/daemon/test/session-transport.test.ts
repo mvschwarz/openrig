@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -28,6 +28,8 @@ import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js"
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { SeatActivityService } from "../src/domain/seat-activity-service.js";
+import { CLAUDE_ACTIVITY_RUNG_INVENTORY, type ActivityEvidence, type ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
@@ -5335,3 +5337,251 @@ describe("startup readiness reconciliation on session interaction (#7)", () => {
 });
 
 
+// #1641, traced by sk91: a Claude seat whose pane is read but shows nothing recognisable, and whose hooks don't decide,
+// counts as idle on its own report of being idle at its prompt: the arbitrated seat state `rig ps` shows. Every reading
+// that doesn't qualify gives the same result as a transport built without that state, which is today's.
+describe("#1641: a Claude seat's own idle report when its pane reads unknown", () => {
+  const SESSION = "worker@my-team";
+  // The reporter's trailing lines (bottom last): an empty prompt, a custom two-line status line, the auto-mode footer,
+  // the brew-wording update banner and /rc.
+  const UNKNOWN_PANE = ["❯", "custom status line 1", "custom status line 2", "-- INSERT -- ⏵⏵ auto mode on",
+    "Update available · run brew upgrade claude-code", "/rc"].join("\n");
+  const PICKER_PANE = ["› 1. Yes, continue", "  2. No, cancel", "", "  Press enter to continue"].join("\n");
+  const T0 = Date.parse("2026-12-25T12:00:00.000Z");
+  let db: Database.Database;
+  let rigRepo: RigRepository;
+  let sessionRegistry: SessionRegistry;
+  let nodeId: string;
+  let clock: number;
+
+  beforeEach(() => {
+    db = setupDb();
+    rigRepo = new RigRepository(db);
+    sessionRegistry = new SessionRegistry(db);
+    const rig = rigRepo.createRig("my-team");
+    const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
+    nodeId = node.id;
+    const session = sessionRegistry.registerSession(node.id, SESSION);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: SESSION });
+    clock = T0 + 60_000;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    db.close();
+  });
+
+  /** The arbitrated state of this seat idle at its prompt on its own report, given at `at`. */
+  const selfIdle = (at = T0, overrides: Partial<ArbitratedSeatState> = {}): ArbitratedSeatState => {
+    const iso = new Date(at).toISOString();
+    return { seatNodeId: nodeId, activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, needsInputEvidence: null,
+      decidedBy: "self-report", decidedAt: iso, seq: 4, changedAt: iso, lastSwap: null,
+      rungs: [{ rung: "self-report", sourceId: "claude:pid-json", trust: "authoritative", lastEvidenceAt: iso }], ...overrides };
+  };
+
+  function setup(opts: { seat?: ArbitratedSeatState | null; oracle?: Pick<SeatActivityService, "getSeatStateBySession">;
+    withoutSeatState?: true; pane?: () => Promise<string | null>; hooks?: AgentActivityStore } = {}) {
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const sendKeys = vi.fn(async () => ({ ok: true as const }));
+    const tmux = Object.assign(mockTmux({ capturePaneContent: opts.pane ?? (async () => UNKNOWN_PANE), sendText, sendKeys }),
+      { readWindow: async () => null });
+    const seatActivity = opts.oracle ?? { getSeatStateBySession: (name: string) => name === SESSION ? opts.seat ?? null : null };
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux,
+      ...(opts.hooks ? { agentActivityStore: opts.hooks } : {}), ...(opts.withoutSeatState ? {} : { seatActivity }),
+      now: () => new Date(clock), sleep: async (ms: number) => { clock += ms; }, waitForIdlePollMs: 10 });
+    return { transport, sendText, sendKeys };
+  }
+  const hookStore = () => new AgentActivityStore({ db, eventBus: new EventBus(db), now: () => new Date(clock) });
+  const shape = (result: { ok: boolean; reason?: string; activity?: { state: string; reason: string } }) =>
+    ({ ok: result.ok, reason: result.reason, state: result.activity?.state, activityReason: result.activity?.reason });
+
+  it("premise: the reporter's layout is read, and reads unknown", () => {
+    expect(classifyPaneActivity(UNKNOWN_PANE, { runtime: "claude-code" })).toMatchObject({ state: "unknown", reason: "no_activity_signal" });
+  });
+
+  it("with no hook, the idle wait takes the seat's own idle report", async () => {
+    const before = await setup({ withoutSeatState: true }).transport.waitUntilIdle(SESSION, 50);
+    expect(before).toMatchObject({ ok: false, reason: "target_activity_unknown" });
+    const { transport, sendText, sendKeys } = setup({ seat: selfIdle() });
+    expect(await transport.waitUntilIdle(SESSION, 50)).toMatchObject({ ok: true, activity: { state: "idle", reason: "self_report_idle" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("a hook gone stale on work (a prompt submitted 30 s ago) gives way to the seat's newer idle report", async () => {
+    const hooks = hookStore();
+    expect(hooks.recordHookEvent({ runtime: "claude-code", sessionName: SESSION, hookEvent: "UserPromptSubmit",
+      occurredAt: new Date(clock - 30_000).toISOString() }).ok).toBe(true);
+    const { transport } = setup({ seat: selfIdle(clock - 5_000), hooks });
+    expect(await transport.waitUntilIdle(SESSION, 50)).toMatchObject({ ok: true, activity: { state: "idle", reason: "self_report_idle" } });
+  });
+
+  it("a wait-for-idle send delivers on the seat's own idle report", async () => {
+    const { transport, sendText, sendKeys } = setup({ seat: selfIdle() });
+    expect(await transport.send(SESSION, "hello", { waitForIdleMs: 50 })).toMatchObject({ ok: true });
+    expect(sendText).toHaveBeenCalledTimes(1);
+    expect(sendKeys).toHaveBeenCalledTimes(1);
+  });
+
+  it("a pane-only send takes the report when it is newer than the time its caller names", async () => {
+    const { transport, sendText } = setup({ seat: selfIdle(T0) });
+    expect(await transport.send(SESSION, "/compact", { waitForIdleMs: 50, readinessFromPaneOnly: true, selfReportIdleAfter: T0 - 1 }))
+      .toMatchObject({ ok: true });
+    expect(sendText).toHaveBeenCalledTimes(1);
+    expect(await transport.waitUntilIdle(SESSION, 50, undefined, { selfReportIdleAfter: T0 - 1 }))
+      .toMatchObject({ ok: true, activity: { reason: "self_report_idle" } });
+  });
+
+  it("with the real seat state: the seat's idle report after its hooks went quiet counts", async () => {
+    const oracle = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null }, defaultWindowSeconds: 3, now: () => new Date(clock) });
+    oracle.declareRungInventory({ seatNodeId: nodeId, sessionName: SESSION }, CLAUDE_ACTIVITY_RUNG_INVENTORY);
+    const report = (evidence: Omit<ActivityEvidence, "seatNodeId" | "sessionName" | "observedAt"> & { at: number }) => {
+      const { at, ...rest } = evidence;
+      oracle.reportEvidence({ seatNodeId: nodeId, sessionName: SESSION, observedAt: new Date(at).toISOString(), ...rest });
+    };
+    report({ rung: "lifecycle-hooks", sourceId: "claude-code:hooks", seq: 1, at: clock - 40_000, activity: "idle-at-prompt", needsInput: { count: 0, reason: null } });
+    report({ rung: "self-report", sourceId: "claude:pid-json", seq: clock - 30_000, at: clock - 30_000, activity: "working" });
+    report({ rung: "self-report", sourceId: "claude:pid-json", seq: clock - 10_000, at: clock - 10_000, activity: "idle-at-prompt" });
+    expect(oracle.getSeatStateBySession(SESSION)).toMatchObject({ activity: "idle-at-prompt", decidedBy: "self-report",
+      decidedAt: new Date(clock - 10_000).toISOString() });
+    const { transport, sendText } = setup({ oracle });
+    expect(await transport.waitUntilIdle(SESSION, 50)).toMatchObject({ ok: true, activity: { state: "idle", reason: "self_report_idle" } });
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it("with the real seat state: a waiting status the seat gave after its idle keeps today's result", async () => {
+    const oracle = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null }, defaultWindowSeconds: 3, now: () => new Date(clock) });
+    oracle.declareRungInventory({ seatNodeId: nodeId, sessionName: SESSION }, CLAUDE_ACTIVITY_RUNG_INVENTORY);
+    const report = (evidence: Omit<ActivityEvidence, "seatNodeId" | "sessionName" | "observedAt"> & { at: number }) => {
+      const { at, ...rest } = evidence;
+      oracle.reportEvidence({ seatNodeId: nodeId, sessionName: SESSION, observedAt: new Date(at).toISOString(), ...rest });
+    };
+    report({ rung: "lifecycle-hooks", sourceId: "claude-code:hooks", seq: 1, at: clock - 40_000, activity: "idle-at-prompt", needsInput: { count: 0, reason: null } });
+    report({ rung: "self-report", sourceId: "claude:pid-json", seq: clock - 10_000, at: clock - 10_000, activity: "idle-at-prompt" });
+    // A dialog opens: Claude reports waiting.
+    report({ rung: "self-report", sourceId: "claude:pid-json", seq: clock - 5_000, at: clock - 5_000, needsInput: { count: 1, reason: "dialog owns input" } });
+    // This cell's premise: the seat state's needs-input count here comes from the hooks' older answer, so it reads 0 beside
+    // the seat's own waiting status. The transport's check, not the count, keeps the dialog safe.
+    expect(oracle.getSeatStateBySession(SESSION)).toMatchObject({ activity: "idle-at-prompt", decidedBy: "self-report", needsInput: { count: 0 } });
+    const today = shape(await setup({ withoutSeatState: true }).transport.waitUntilIdle(SESSION, 50));
+    const { transport, sendText, sendKeys } = setup({ oracle });
+    expect(shape(await transport.waitUntilIdle(SESSION, 50))).toEqual(today);
+    expect(today).toMatchObject({ ok: false, reason: "target_activity_unknown" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("a transport built without the seat state keeps today's result", async () => {
+    const { transport, sendText } = setup({ withoutSeatState: true });
+    expect(await transport.waitUntilIdle(SESSION, 50)).toMatchObject({ ok: false, reason: "target_activity_unknown" });
+    expect(await transport.send(SESSION, "/compact", { waitForIdleMs: 50, readinessFromPaneOnly: true, selfReportIdleAfter: T0 - 1 }))
+      .toMatchObject({ ok: false, reason: "target_activity_unknown", sent: false });
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  const stillToday: Array<[string, () => Parameters<typeof setup>[0]]> = [
+    ["a person's wait is counted (needsInput.count 1)", () => ({ seat: selfIdle(T0, { needsInput: { count: 1, reason: "dialog owns input" },
+      needsInputEvidence: { rung: "self-report", observedAt: new Date(T0).toISOString() } }) })],
+    ["the pane shows a recognised dialog", () => ({ seat: selfIdle(), pane: async () => PICKER_PANE })],
+    ["the self-report retired and the quiet-window floor decided idle", () => ({ seat: selfIdle(T0, { decidedBy: "window-sampling",
+      rungs: [{ rung: "self-report", sourceId: "claude:pid-json", trust: "authoritative", lastEvidenceAt: null },
+        { rung: "window-sampling", sourceId: "tmux:window-activity", trust: "authoritative", lastEvidenceAt: new Date(T0).toISOString() }] }) })],
+    ["the self-report said something newer than the idle that decided", () => ({ seat: selfIdle(T0, {
+      rungs: [{ rung: "self-report", sourceId: "claude:pid-json", trust: "authoritative", lastEvidenceAt: new Date(T0 + 1_000).toISOString() }] }) })],
+    ["there is no self-report for the seat", () => ({ seat: null })],
+    ["the seat state is another seat's", () => ({ seat: selfIdle(T0, { seatNodeId: "another-node" }) })],
+    ["the pane couldn't be read", () => ({ seat: selfIdle(), pane: async () => { throw new Error("capture failed"); } })],
+    ["the latest hook waits on a person (a permission prompt 30 s ago)", () => {
+      const hooks = hookStore();
+      expect(hooks.recordHookEvent({ runtime: "claude-code", sessionName: SESSION, hookEvent: "Notification", subtype: "permission_prompt",
+        occurredAt: new Date(clock - 30_000).toISOString() }).ok).toBe(true);
+      return { seat: selfIdle(), hooks };
+    }],
+  ];
+
+  it.each(stillToday)("the idle wait keeps today's result when %s", async (_name, make) => {
+    const opts = make();
+    const today = shape(await setup({ ...opts, withoutSeatState: true }).transport.waitUntilIdle(SESSION, 50));
+    const { transport, sendText, sendKeys } = setup(opts);
+    expect(shape(await transport.waitUntilIdle(SESSION, 50))).toEqual(today);
+    expect(today.ok).toBe(false);
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each(stillToday)("a pane-only send keeps today's result when %s", async (_name, make) => {
+    const opts = make();
+    const compact = { waitForIdleMs: 50, readinessFromPaneOnly: true, selfReportIdleAfter: T0 - 1 };
+    const today = shape(await setup({ ...opts, withoutSeatState: true }).transport.send(SESSION, "/compact", compact));
+    const { transport, sendText, sendKeys } = setup(opts);
+    expect(shape(await transport.send(SESSION, "/compact", compact))).toEqual(today);
+    expect(today.ok).toBe(false);
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["older than the named time", { selfReportIdleAfter: T0 + 1 }],
+    ["at the named time", { selfReportIdleAfter: T0 }],
+    ["given to a pane-only read whose caller names no time", {}],
+  ] as const)("a pane-only send keeps today's result for a report %s", async (_name, after) => {
+    const compact = { waitForIdleMs: 50, readinessFromPaneOnly: true, ...after };
+    const today = shape(await setup({ withoutSeatState: true }).transport.send(SESSION, "/compact", compact));
+    const { transport, sendText, sendKeys } = setup({ seat: selfIdle(T0) });
+    expect(shape(await transport.send(SESSION, "/compact", compact))).toEqual(today);
+    expect(today).toMatchObject({ ok: false, reason: "target_activity_unknown" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("the idle wait keeps today's result for a report older than the time its caller names", async () => {
+    const today = shape(await setup({ withoutSeatState: true }).transport.waitUntilIdle(SESSION, 50, undefined, { selfReportIdleAfter: T0 }));
+    expect(shape(await setup({ seat: selfIdle(T0) }).transport.waitUntilIdle(SESSION, 50, undefined, { selfReportIdleAfter: T0 }))).toEqual(today);
+    expect(today).toMatchObject({ ok: false, reason: "target_activity_unknown" });
+  });
+
+  // A seat read idle only on its own report has its screen read once more before the Enter, as one read unknown does: a
+  // dialog drawn while the message was being typed withholds the Enter. The dialog is Claude Code 2.1.316's own ask
+  // dialog, drawn in place of the input box (claude-dialog-before-enter.test.ts has the same frame).
+  const DIALOG_PANE = (JSON.parse(readFileSync(new URL("./fixtures/claude-permission-auto-mode.json", import.meta.url), "utf8")) as
+    Record<string, string>)["2.1.316"]!;
+  it.each([
+    ["an ordinary send", {}],
+    ["a wait-for-idle send", { waitForIdleMs: 50 }],
+    ["a pane-only send named a time before the report", { waitForIdleMs: 50, readinessFromPaneOnly: true, selfReportIdleAfter: T0 - 1 }],
+  ] as const)("%s, with the seat idle only on its own report: a dialog drawn after the paste withholds the Enter", async (_name, opts) => {
+    let pasted = false;
+    const { transport, sendText, sendKeys } = setup({ seat: selfIdle(), pane: async () => pasted ? DIALOG_PANE : UNKNOWN_PANE });
+    sendText.mockImplementation(async () => { pasted = true; return { ok: true as const }; });
+    expect(await transport.send(SESSION, "hello", opts)).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written",
+      sent: true, activity: { state: "needs_input", reason: "permission_prompt" } });
+    expect(sendText).toHaveBeenCalledTimes(1);
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("an ordinary send's result with a dialog drawn after the paste is the same as on a transport built without the seat state", async () => {
+    const run = async (withoutSeatState: boolean) => {
+      let pasted = false;
+      const { transport, sendText, sendKeys } = setup({ seat: selfIdle(), ...(withoutSeatState ? { withoutSeatState: true as const } : {}),
+        pane: async () => pasted ? DIALOG_PANE : UNKNOWN_PANE });
+      sendText.mockImplementation(async () => { pasted = true; return { ok: true as const }; });
+      return { ...shape(await transport.send(SESSION, "hello")), pastes: sendText.mock.calls.length, keys: sendKeys.mock.calls.length };
+    };
+    const today = await run(true);
+    expect(today).toMatchObject({ ok: false, reason: "target_needs_input", pastes: 1, keys: 0 });
+    expect(await run(false)).toEqual(today);
+  });
+
+  it("a send that went on the seat's own idle report says so on its result", async () => {
+    const said = /the screen showed nothing OpenRig recognises, so this was sent on Claude's own report that the seat is idle at its prompt/;
+    expect(await setup({ seat: selfIdle() }).transport.send(SESSION, "hello")).toMatchObject({ ok: true, warning: expect.stringMatching(said) });
+    expect(await setup({ seat: selfIdle() }).transport.send(SESSION, "hello", { waitForIdleMs: 50 }))
+      .toMatchObject({ ok: true, warning: expect.stringMatching(said) });
+    // Without the report, the send says the activity couldn't be determined, as before.
+    const today = await setup({ withoutSeatState: true }).transport.send(SESSION, "hello");
+    expect(today).toMatchObject({ ok: true, warning: expect.stringMatching(/activity could not be determined \(no_activity_signal\)/) });
+    expect(today.warning).not.toMatch(said);
+  });
+});

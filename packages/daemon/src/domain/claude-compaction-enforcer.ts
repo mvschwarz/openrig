@@ -745,6 +745,11 @@ interface PreparationAttempt extends PreparationState {
   compactInFlight?: boolean;
   /** #3389: when the /compact write began (this.now()), the earliest time the seat's compaction report can belong to it. */
   compactWriteAt?: number;
+  /** #1641: when the latest preparation write began (this.now()): the request's Enter, since the write check runs before
+   *  the paste and again before the Enter. In the idle wait and at the /compact send, the seat's own idle report counts on
+   *  a pane that reads unknown only when it is newer than this. Process memory only: after a restart it's unset, and the
+   *  /compact send then reads the pane alone, as before. */
+  preparationWriteAt?: number;
   /** The seat's native conversation when the attempt began, when known. */
   sessionId?: string | null;
   /** An automatic attempt begun after an ended one (#2682), with when that one ended: its request goes only to a seat its
@@ -2335,8 +2340,10 @@ export class ClaudeCompactionEnforcer {
         if (remaining <= 0) return failed(expired());
         // The wait can run to the deadline. Each reading it completes reaches the attempt as it lands, so a --state read or
         // deadline reconciliation during the wait never takes an answered prompt for a current one.
+        // The seat's own idle report stands for the preparation turn's end only when Claude gave it after that request (#1641).
         try { idle = await this.sessionTransport.waitUntilIdle(input.sessionName, remaining, attempt.controller.signal,
-          { allowDraft: true, onObservation: (activity) => observe({ ok: false, activity }) }); }
+          { allowDraft: true, ...(attempt.preparationWriteAt !== undefined ? { selfReportIdleAfter: attempt.preparationWriteAt } : {}),
+            onObservation: (activity) => observe({ ok: false, activity }) }); }
         catch { idle = { ok: false, reason: "transport_unavailable" }; }
         observe(idle);
         this.reconcilePreparations();
@@ -2508,6 +2515,7 @@ export class ClaudeCompactionEnforcer {
         if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.controller.signal.aborted || attempt.status === "stopped")
           throw new DeliveryGuardError("preparation_stopped", "This compaction attempt ended before preparation input.");
         this.checkAttemptPolicy(input, attempt);
+        attempt.preparationWriteAt = this.now();
         // At the write, a retry included: from here a restart reads this prompt as possibly delivered and never resends it.
         if (!marked) { marked = true; this.persist(input.sessionName, attempt.attemptId, { delivery: "pending", sends: attempt.sends }); }
       } });
@@ -2588,10 +2596,12 @@ export class ClaudeCompactionEnforcer {
       // Both paths send only to an idle seat. Include the readable observation's budget in the wait,
       // still bounded by the attempt's existing deadline, except for a held attempt: its deadline has no effect
       // any more, and a capped wait would discard every idle read that ends after it, so the window would never open.
-      // Idle comes from a live pane read: the newest hook can predate the rest of the preparation turn.
+      // Idle comes from a live pane read: the newest hook can predate the rest of the preparation turn. On a pane that reads
+      // unknown, the seat's own idle report counts only when Claude gave it after the preparation write began (#1641).
       const idleWait = this.compactSendIdleWaitMs + CAPTURE_READABLE_BUDGET_MS;
       return this.sessionTransport.send(input.sessionName, composed.command,
-        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
+        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true,
+          ...(attempt.preparationWriteAt !== undefined ? { selfReportIdleAfter: attempt.preparationWriteAt } : {}) } : {}) });
     };
     let result: Pick<SendResult, "ok" | "reason" | "outcome" | "sent" | "inputPhase" | "activity" | "heldInputBox" | "inputReadFailure">;
     let guardRefused = false;
