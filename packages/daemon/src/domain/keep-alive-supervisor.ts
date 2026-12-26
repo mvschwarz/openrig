@@ -115,7 +115,15 @@ export interface KeepAliveSupervisorDeps {
   clearTimer?: (handle: NodeJS.Timeout) => void;
   /** Notification on tick errors (defaults to console.error). */
   onTickError?: (err: unknown) => void;
+  /** An exhausted incident, on the tick that exhausts it and on each later tick while it waits for a person, so a notice that
+   *  couldn't be recorded (no one to tell yet) is offered again. The receiver records it once. */
+  onExhausted?: (incident: KeepAliveExhaustedIncident) => void | Promise<void>;
+  /** An incident ended: the seat recovered and ran stable, or a person started or stopped it. */
+  onIncidentEnded?: (ended: { nodeId: string; incidentId: string }) => void;
 }
+
+/** What a person is told when a seat's recovery ran out. */
+export interface KeepAliveExhaustedIncident { nodeId: string; rigId: string; logicalId: string; incidentId: string; attempts: number; lastError: string | null }
 
 interface Seat { nodeId: string; rigId: string; logicalId: string; runtime: string | null }
 interface LatestSession {
@@ -157,6 +165,8 @@ export class KeepAliveSupervisor {
   private readonly setTimer: (cb: () => void, ms: number) => NodeJS.Timeout;
   private readonly clearTimer: (handle: NodeJS.Timeout) => void;
   private readonly onTickError: (err: unknown) => void;
+  private readonly onExhausted?: KeepAliveSupervisorDeps["onExhausted"];
+  private readonly onIncidentEnded?: KeepAliveSupervisorDeps["onIncidentEnded"];
 
   private sessionsHaveStopAttempt: boolean | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -180,6 +190,8 @@ export class KeepAliveSupervisor {
     this.setTimer = deps.setTimer ?? ((cb, ms) => setTimeout(cb, ms));
     this.clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle));
     this.onTickError = deps.onTickError ?? ((err) => console.error("[keep-alive] tick error", err));
+    this.onExhausted = deps.onExhausted;
+    this.onIncidentEnded = deps.onIncidentEnded;
   }
 
   start(): void {
@@ -284,7 +296,11 @@ export class KeepAliveSupervisor {
     }
     // An exhausted incident waits for a person, save for the session an automatic restore brought back into it: a tick
     // that sees that session run for the stable period ends the incident, below.
-    if (budget?.exhausted_at && !(budget.last_outcome === "adopted" && latest.id === budget.launched_session_id)) return;
+    if (budget?.exhausted_at && !(budget.last_outcome === "adopted" && latest.id === budget.launched_session_id)) {
+      // It waits for a person: the person is told (again offered on each tick, recorded once by the receiver).
+      this.tellExhausted(seat, budget);
+      return;
+    }
 
     const reconciled = await this.reconciler.reconcile(seat.rigId, { nodeIds: [seat.nodeId], absenceProof: "positive" });
     if (this.stopping) return;
@@ -561,6 +577,17 @@ export class KeepAliveSupervisor {
       return { type: "seat.keep_alive.exhausted", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId,
         incidentId: budget.incident_id, attempts: budget.attempts, ...(status ? { status } : {}), lastError: error };
     });
+    const now = this.db.prepare("SELECT * FROM node_keep_alive_budget WHERE node_id = ? AND incident_id = ?").get(seat.nodeId, budget.incident_id) as Budget | undefined;
+    if (now?.exhausted_at) this.tellExhausted(seat, now);
+  }
+
+  /** Offers an exhausted incident to the hook. Its failure is the tick's error, never the seat's. */
+  private tellExhausted(seat: Seat, budget: Budget): void {
+    if (!this.onExhausted) return;
+    const incident: KeepAliveExhaustedIncident = { nodeId: seat.nodeId, rigId: seat.rigId, logicalId: seat.logicalId,
+      incidentId: budget.incident_id, attempts: budget.attempts, lastError: budget.last_error ?? null };
+    try { void Promise.resolve(this.onExhausted(incident)).catch((err) => this.onTickError(err)); }
+    catch (err) { this.onTickError(err); }
   }
 
   /** Whether the incident's recovered session, which this tick sees running, has run for the stable period since it
@@ -571,7 +598,11 @@ export class KeepAliveSupervisor {
   }
 
   private endIncident(nodeId: string): void {
+    const ended = this.db.prepare("SELECT incident_id FROM node_keep_alive_budget WHERE node_id = ?").get(nodeId) as { incident_id: string } | undefined;
     this.db.prepare("DELETE FROM node_keep_alive_budget WHERE node_id = ?").run(nodeId);
+    if (ended && this.onIncidentEnded) {
+      try { this.onIncidentEnded({ nodeId, incidentId: ended.incident_id }); } catch (err) { this.onTickError(err); }
+    }
   }
 
   /** Run the writes and persist the event they return in one transaction, then notify subscribers. */
@@ -649,4 +680,27 @@ function launchOutcomeLost(budget: Budget, session: LatestSession): boolean {
   if (budget.last_outcome !== null || budget.exhausted_at || budget.attempts < 1 || !budget.last_attempt_at) return false;
   const created = Date.parse(/(?:[zZ]|[+-]\d\d:?\d\d)$/.test(session.created_at) ? session.created_at : `${session.created_at.replace(" ", "T")}Z`);
   return Number.isFinite(created) && created >= Math.floor(Date.parse(budget.last_attempt_at) / 1000) * 1000;
+}
+
+/**
+ * A seat's keep_alive follows what its spec declares now, at daemon start, as its next launch would set it. The
+ * kit's declaration then reaches an existing seat after an upgrade without waiting for that launch (an Operator that never
+ * relaunches would otherwise never get it). `declared` resolves the seat's current spec (true or false), or null when it
+ * can't be resolved: that seat keeps its recorded value. Archived rigs are left alone. Returns the seats it changed.
+ */
+export async function refreshDeclaredKeepAlive(deps: {
+  db: Database.Database;
+  rigRepo: { setNodeKeepAlive(nodeId: string, value: boolean): boolean };
+  declared: (rigId: string, nodeId: string) => Promise<boolean | null>;
+}): Promise<Array<{ nodeId: string; keepAlive: boolean }>> {
+  const seats = deps.db.prepare(`SELECT n.id AS node_id, n.rig_id, n.keep_alive FROM nodes n JOIN rigs r ON r.id = n.rig_id
+    WHERE r.archived_at IS NULL`).all() as Array<{ node_id: string; rig_id: string; keep_alive: number }>;
+  const changed: Array<{ nodeId: string; keepAlive: boolean }> = [];
+  for (const seat of seats) {
+    let value: boolean | null;
+    try { value = await deps.declared(seat.rig_id, seat.node_id); } catch { value = null; }
+    if (value === null || value === (seat.keep_alive === 1)) continue;
+    try { if (deps.rigRepo.setNodeKeepAlive(seat.node_id, value)) changed.push({ nodeId: seat.node_id, keepAlive: value }); } catch { /* left as it was */ }
+  }
+  return changed;
 }

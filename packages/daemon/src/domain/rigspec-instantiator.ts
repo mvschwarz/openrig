@@ -2663,8 +2663,26 @@ export class PodRigInstantiator {
     return { ok: true, entries: result.plan.entries.filter(isClaudeFragmentEntry) };
   };
 
+  /** The keep_alive this seat's spec declares now: the member's own authored value (the recipe keeps it current),
+   *  else its profile's, else its agent spec's, read from disk now. A launch from the recipe carries the stored value instead
+   *  (persistedMember), so this is how a changed declaration reaches an existing seat. `withinRoot`: only a seat whose rig was
+   *  created from specs under that folder (OpenRig's own shipped kit); any other reads null. Null too for a terminal seat (its
+   *  keep_alive is its member's own) and when the spec can't be resolved. */
+  async seatDeclaredKeepAlive(rigId: string, nodeId: string, opts: { withinRoot?: string } = {}): Promise<boolean | null> {
+    const node = this.deps.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === nodeId);
+    if (!node || !node.runtime || node.runtime === "terminal") return null;
+    if (opts.withinRoot !== undefined) {
+      const rigRoot = this.deps.rigRepo.getNodeLaunchRecipe(nodeId)?.rigRoot;
+      const relative = rigRoot ? nodePath.relative(nodePath.resolve(opts.withinRoot), nodePath.resolve(rigRoot)) : null;
+      if (relative === null || relative.startsWith("..") || nodePath.isAbsolute(relative)) return null;
+    }
+    const resolved = await this.resolvePersistedSeatConfig(rigId, nodeId, "current", { authoredKeepAlive: true });
+    return resolved.ok ? resolved.config.keepAlive === true : null;
+  }
+
   /** Resolve the saved launch recipe against the current spec for skills, Claude fragments and continuity. */
-  private async resolvePersistedSeatConfig(rigId: string, nodeId: string, runtimeSource: "recipe" | "current" = "recipe") {
+  private async resolvePersistedSeatConfig(rigId: string, nodeId: string, runtimeSource: "recipe" | "current" = "recipe",
+    opts: { authoredKeepAlive?: boolean } = {}) {
     const node = this.deps.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === nodeId);
     if (!node) return { ok: false as const, reason: `node ${nodeId} not found` };
     const recipe = this.deps.rigRepo.getNodeLaunchRecipe(nodeId);
@@ -2673,6 +2691,8 @@ export class PodRigInstantiator {
     if (!context) return { ok: false as const, reason: `${node.logicalId}'s launch recipe does not contain its member definition` };
     const member = this.persistedMember(node, context.member);
     if (runtimeSource === "current" && node.runtime !== null) member.runtime = node.runtime;
+    // The member's own declaration, as authored (the recipe keeps it current), not the stored resolved value.
+    if (opts.authoredKeepAlive) member.keepAlive = context.member.keepAlive;
     const resolved = resolveAgentRef(member.agentRef, recipe.rigRoot, this.deps.fsOps);
     if (!resolved.ok) return { ok: false as const, reason: resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error };
     const config = await resolveNodeConfigAsync({ baseSpec: resolved.resolved, importedSpecs: resolved.imports, collisions: resolved.collisions,

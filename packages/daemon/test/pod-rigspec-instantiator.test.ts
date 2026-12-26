@@ -2110,6 +2110,48 @@ edges: []
     });
   });
 
+  it("seatDeclaredKeepAlive reads the keep_alive the seat's spec declares now; null when it can't be resolved", async () => {
+    const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
+    const files: Record<string, string> = { [agentPath]: agentYaml("impl") };
+    const { db, rigRepo, inst } = setup(files);
+    const yaml = (member: string) => `
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        cwd: .
+${member}
+    edges: []
+edges: []
+`;
+    const result = await inst.instantiate(yaml(""), RIG_ROOT);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    const rigId = result.result.rigId;
+    const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId)).toBe(false);
+    // The agent spec declares it after the seat was made (an upgraded kit): the seat's current spec says so.
+    files[agentPath] = `${agentYaml("impl")}\ndefaults:\n  lifecycle:\n    keep_alive: true\n`;
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId)).toBe(true);
+    // Its stored value is the one a launch from the recipe carries; the spec's declaration is read only here.
+    expect(rigRepo.getNode(nodeId)!.keepAlive ?? false).toBe(false);
+    // Only for a rig created from specs under the given folder (OpenRig's shipped kit).
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId, { withinRoot: RIG_ROOT })).toBe(true);
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId, { withinRoot: "/elsewhere/specs" })).toBeNull();
+    // A member that declares keep_alive: false keeps it off, whatever its agent spec says.
+    rigRepo.setNodeAuthoredKeepAlive(nodeId, "dev.impl", false);
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId)).toBe(false);
+    delete files[agentPath];
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId)).toBeNull();
+    db.close();
+  });
+
   it("#3579 R2: a seat that is not Claude is not resolved against its spec: no warning for a notice it never had", async () => {
     const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
     const files: Record<string, string> = { [agentPath]: agentYaml("impl") };

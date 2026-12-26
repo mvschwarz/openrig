@@ -181,7 +181,7 @@ import {
 import { WatchdogScheduler } from "./domain/watchdog-scheduler.js";
 import { SeatReaperService } from "./domain/seat-reaper-service.js";
 import { deriveResumeToken } from "./domain/resume-token-capture.js";
-import { KeepAliveSupervisor } from "./domain/keep-alive-supervisor.js";
+import { KeepAliveSupervisor, refreshDeclaredKeepAlive } from "./domain/keep-alive-supervisor.js";
 import {
   ContinuityPolicyMaterializer,
   createContinuityCutoverBaton,
@@ -1824,10 +1824,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // reconcile and the kernel boot, which keeps boot-time recovery (a kernel's restore registered here makes the
   // supervisor leave that rig alone); it acts only on its own ticks, from when index.ts starts it after the listener
   // binds, and it stops first at shutdown. Its launch is the one-seat launch `rig seat start` uses, with the same adapters.
+  // When a seat's recovery runs out, the registered person gets one Needs-you item, closed when the incident ends.
+  const { reportKeepAliveExhausted, settleKeepAliveExhausted } = await import("./domain/keep-alive-exhausted-notice.js");
   const keepAliveSupervisor = new KeepAliveSupervisor({
     db, eventBus, reconciler, restoreOrchestrator, adapters: runtimeAdaptersMap,
     fsOps: { exists: (p: string) => fs.existsSync(p) },
+    onExhausted: async (incident) => { await reportKeepAliveExhausted(db, queueRepoInstance, incident); },
+    onIncidentEnded: ({ nodeId, incidentId }) => settleKeepAliveExhausted(queueRepoInstance, nodeId, incidentId),
   });
+  // A seat of OpenRig's own shipped kit (the kernel) follows what the kit declares now, so the Operator's
+  // keep_alive reaches an existing kernel after an upgrade: a launch from its recipe carries its stored value. People's own
+  // rigs are left as they are. In the background; never affects the start.
+  const shippedSpecs = nodePath.resolve(nodePath.dirname(fileURLToPath(new URL(import.meta.url))), "..", "specs");
+  void refreshDeclaredKeepAlive({ db, rigRepo, declared: (rigId, nodeId) => podInstantiator.seatDeclaredKeepAlive(rigId, nodeId, { withinRoot: shippedSpecs }) })
+    .then((changed) => { if (changed.length) console.log(`keep-alive: ${changed.length} seat(s) now follow their spec's keep_alive`); })
+    .catch(() => { /* never affects the start */ });
 
   // Discovery services
   const tmuxScanner = new TmuxDiscoveryScanner({ tmuxAdapter });
