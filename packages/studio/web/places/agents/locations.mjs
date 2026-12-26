@@ -309,7 +309,11 @@ const BOOKKEEPING = /\bqitem-[A-Za-z0-9-]{6,}/;
 const BARE_ROW_ACTION = new RegExp("^\\s*(?:(?:I|I've|I have|I'll|I will|I just)\\s+)?(?:closed|close|recorded|record|updated|update|marked|mark|resolved|resolve|parked|park|filed|file|acknowledged|acknowledge|noted|note|read|reopened|reopen|claimed|claim|picked up|handed(?: off)?|moved|dismissed|cleared|sent|send|created|create|returned|return|assigned|assign|queued|queue)"
   + "\\s+(?:(?:that|the|this|its|my)\\s+(?:[A-Za-z-]+\\s+){0,2})?\\(?qitem-[A-Za-z0-9-]{6,}\\)?"
   + "(?:\\s+(?:done|as\\s+[A-Za-z-]+|(?:to|for)\\s+(?:the\\s+)?[A-Za-z0-9@._-]+))?\\s*[.!;]?\\s*$", "i");
-const rowActionOnly = (/** @type {string} */ x) => BARE_ROW_ACTION.test(x);
+const QITEM_G = /\bqitem-[A-Za-z0-9-]{6,}/g;
+/** A bare row action that says nothing more: with its queue ids set aside, no words to the person, no failure word (TOOL_NEWS) and nothing
+ *  the Conversation fold reads as news (NEWS: deadline words, a number). "Marked qitem-… as failed." or "Created qitem-… for you." show. */
+const rowActionOnly = (/** @type {string} */ x) => { const rest = x.replace(QITEM_G, " ");
+  return BARE_ROW_ACTION.test(x) && !/\b(?:you|your|please)\b/i.test(rest) && !TOOL_NEWS.test(rest) && !NEWS.test(rest); };
 /** A bare acknowledgement after a row action ("Done.", "Noted.", "All set."). */
 const ACK = /^\s*(?:done|noted|thanks|thank you|ok(?:ay)?|all set|got it|that's done)[.!]?\s*$/i;
 /** A turn that's only queue bookkeeping: it names a queue id, and every sentence is recognisably a row action with nothing more in it, or a
