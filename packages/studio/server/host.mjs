@@ -3234,10 +3234,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const list = typeof mp?.machines === "function" ? await mp.machines(get).catch(() => null) : null;
           mark("machines");
           const mach = (list?.machines ?? []).find((x) => x.id === mid);
-          if (!mach) return [404, { ok: false, why: "That machine isn't connected to your Studio." }, !!list && !list.why];
+          // Only a list that was read whole says a machine or agent is gone (404). A list that couldn't be read, or an agents list missing a
+          // rig it couldn't read (unreadRigs), says nothing about them: a passing failure (503), so a kept answer stays, marked failed.
+          if (!mach) return !!list && !list.why ? [404, { ok: false, why: "That machine isn't connected to your Studio." }, true]
+            : [503, { ok: false, why: "Your Studio couldn't read its machines just now." }, false];
           const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
           mark("agents");
-          if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return [404, { ok: false, why: "That agent isn't on that machine now." }, !!ag?.body && !ag.body.why];
+          const whole = !!ag?.body && !ag.body.why && !(Array.isArray(ag.body.unreadRigs) && ag.body.unreadRigs.length > 0);
+          if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return whole ? [404, { ok: false, why: "That agent isn't on that machine now." }, true]
+            : [503, { ok: false, why: "That machine's agents couldn't be read just now." }, false];
           // The seat's session list on that machine, kept PAIRED_SESSIONS_MS (a slow read, needed on every Conversation poll for
           // the current session's id, which changes only when the seat restarts). Only a full answer is kept; /sessions and /current share it.
           const sessionsOf = async () => {

@@ -181,7 +181,8 @@ test("a paired agent's conversation now: a slow read answers with the last one k
   slowAgain.open(); gate = null; fail = false; await new Promise((r) => setTimeout(r, 50));
 
   listed = false;
-  assert.equal((await cur()).ok, false, "the agent isn't on that machine now");
+  const goneAnswer = await fetch(`http://127.0.0.1:${cfg.port}/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current`);
+  assert.deepEqual([goneAnswer.status, (await goneAnswer.json()).ok], [404, false], "the agent isn't on that machine now: a list that was read and doesn't name it");
   listed = true; const back = hold();
   setTimeout(() => back.open(), PAIRED_CURRENT_WAIT_MS + 200);
   const cold = await cur(); gate = null;
@@ -206,7 +207,10 @@ test("a paired agent's kept conversation survives a machine list or agents read 
     : [200, { messages: [] }] };
   // The machines place's own answers when it can't read: the list's (machines.mjs, { machines: [], why }) and an agents read's ({ agents: [], why }).
   const machines = { machines: async () => unread === "list" ? { machines: [], why: "Core's machine list couldn't be read." } : { machines: [{ id: "peer", name: "peerwork" }] },
-    agents: async (_get, id) => ({ status: 200, body: unread === "agents" ? { machine: { id }, agents: [], why: "That machine didn't answer." } : { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } }) };
+    agents: async (_get, id) => ({ status: 200, body: unread === "agents" ? { machine: { id }, agents: [], why: "That machine didn't answer." }
+      // A partial list: the rig the seat is in couldn't be read (unreadRigs), with no why for the list as a whole.
+      : unread === "partial" ? { machine: { id }, agents: [], unreadRigs: [{ rig: "peerwork", why: "That rig couldn't be read." }] }
+      : { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } }) };
   const cfg = { origins: [], dataDir: null, ...CFG };
   const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) }); const srv = http.createServer(h);
   await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => { gate?.open(); srv.close(); }); cfg.port = srv.address().port;
@@ -214,11 +218,15 @@ test("a paired agent's kept conversation survives a machine list or agents read 
   const cur = async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current`)).json();
   const hold = () => { let open; const p = new Promise((r) => { open = r; }); gate = { p, open }; return gate; };
 
-  for (const which of ["list", "agents"]) {
+  for (const which of ["list", "agents", "partial"]) {
     forgetPairedSessions();
     assert.equal((await cur()).ok, true, `${which}: a first read keeps the answer`);
     unread = which;
-    assert.equal((await cur()).ok, false, `${which}: the failed read is answered as it is`);
+    // A read that failed is a passing failure (503, its own words), never the 404 that says the machine or agent is gone.
+    const failed = await fetch(`http://127.0.0.1:${cfg.port}/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current`);
+    const body = await failed.json();
+    assert.deepEqual([failed.status, body.ok], [503, false], `${which}: the failed read is answered as it is: ${JSON.stringify(body)}`);
+    assert.match(String(body.why), /couldn't read|couldn't be read/, `${which}: said as a read that failed`);
     unread = null; const slow = hold();
     setTimeout(() => slow.open(), PAIRED_CURRENT_WAIT_MS + 200);
     const next = await cur();
