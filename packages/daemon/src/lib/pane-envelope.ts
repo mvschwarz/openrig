@@ -70,6 +70,9 @@ export interface EnvelopeMeta {
    *  "none-registered" when nobody is. ABSENT ⇒ unknown, and the line only points to the list. It helps a reader find a
    *  recipient; it never says the sender is that person. */
   personDiscovery?: PersonDiscovery;
+  /** Twin of send.ts's field: a plain-shell send (no sender) names this machine's default person (`<id>@external`) as its
+   *  default return route in the reply line. Never the sender: From keeps the unknown marker. Ignored with a sender. */
+  defaultReturnRoute?: string;
 }
 
 export type PersonDiscovery = { defaultAddress: string } | "none-registered";
@@ -174,6 +177,8 @@ export function wrapPaneEnvelope(
         : `↩ Reply if needed: rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
     : meta?.senderIssuedConversation === true
       ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
+    : senderLabel === SENDER_FALLBACK && meta?.defaultReturnRoute
+      ? `↩ Sent from a plain shell, so there's no sender to reply to. Its default return route is ${meta.defaultReturnRoute}, this machine's default person. To ask them, which grants no approval: rig queue create --destination ${meta.defaultReturnRoute} --human-intent decision --summary "<one line>" --body "..." --verify (it shows in their Needs you, and their answer comes back to you).`
     : personAddress === UNATTRIBUTED_PERSON
       ? `↩ ${senderLabel} names no person: a reply there asks no one. It waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To ask the person back, use their registered address (rig gateway human list lists who's registered).`
     : isHumanSeatSessionRef(personAddress)

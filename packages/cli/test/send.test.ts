@@ -11,6 +11,7 @@ import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeout
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
 import { hasExpectedStagedText } from "../../daemon/src/domain/session-transport.js";
+import { SEND_FROM_ANOTHER_HOST_ENV } from "../src/cross-host-executor.js";
 
 function mockLifecycleDeps(): LifecycleDeps {
   return {
@@ -1063,6 +1064,73 @@ describe("Send CLI", () => {
     // Honest label on the rendered envelope; NO forged actor identity on the record.
     expect((lastSendBody as Record<string, unknown>).text).toContain("From: <unknown sender>");
     expect((lastSendBody as Record<string, unknown>).actorSession).toBeNull();
+  });
+
+  // A plain-shell send names this machine's default person as its default return route: in the envelope's reply line and in
+  // the request, never as the sender (From stays the unknown marker, actorSession stays null). A seat's send, --raw, and a
+  // machine with no default person carry none; the last says why, for the receipt.
+  describe("a plain-shell send's default return route", () => {
+    const person = "entityId: ada\nclass: human\ndisplayName: Ada\naddress: ada@external\nprefs:\n  deliveryClass: B\n";
+    function home(people: Record<string, string>): string {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "send-default-route-"));
+      fs.mkdirSync(path.join(dir, "gateway", "humans"), { recursive: true });
+      for (const [id, yaml] of Object.entries(people)) fs.writeFileSync(path.join(dir, "gateway", "humans", `${id}.yaml`), yaml);
+      vi.stubEnv("OPENRIG_HOME", dir);
+      return dir;
+    }
+    const send = async (...args: string[]) => {
+      const out = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", "Build the login page", ...args]); });
+      return { ...out, body: lastSendBody as Record<string, unknown> };
+    };
+
+    it("names the default person in the reply line and the request, and keeps the sender unknown", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      const dir = home({ ada: person });
+      try {
+        const { exitCode, body } = await send();
+        expect(exitCode).toBeFalsy();
+        expect(body.actorSession).toBeNull();
+        expect(body.defaultReturnRoute).toBe("ada@external");
+        expect(body.noDefaultReturnRoute).toBeUndefined();
+        const text = String(body.text);
+        expect(text.split("\n")[0]).toBe("From: <unknown sender>");
+        expect(text.split("\n").at(-1)).toContain("Its default return route is ada@external, this machine's default person.");
+        expect(text).toContain("rig queue create --destination ada@external --human-intent decision");
+        expect(text).not.toContain('rig send <unknown sender>');
+      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    it("carries none from a seat, or with --raw", async () => {
+      const dir = home({ ada: person });
+      try {
+        const seat = await send();
+        expect(seat.body.defaultReturnRoute).toBeUndefined();
+        expect(seat.body.noDefaultReturnRoute).toBeUndefined();
+        expect(String(seat.body.text)).not.toContain("ada@external");
+        vi.stubEnv("OPENRIG_SESSION_NAME", "");
+        const raw = await send("--raw");
+        expect(raw.body.defaultReturnRoute).toBeUndefined();
+        expect(raw.body.text).toBe("Build the login page");
+        // Relayed from another host over SSH: this machine's person isn't who sent it.
+        vi.stubEnv(SEND_FROM_ANOTHER_HOST_ENV, "1");
+        const relayed = await send();
+        expect(relayed.body.defaultReturnRoute).toBeUndefined();
+        expect(relayed.body.noDefaultReturnRoute).toBeUndefined();
+        expect(String(relayed.body.text)).not.toContain("ada@external");
+      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    it("still delivers with no default person, and says why there's no route", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      const dir = home({});
+      try {
+        const { exitCode, body } = await send();
+        expect(exitCode).toBeFalsy();
+        expect(body.defaultReturnRoute).toBeUndefined();
+        expect(body.noDefaultReturnRoute).toBe("no person is registered");
+        expect(String(body.text).split("\n").at(-1)).toBe('↩ Reply: rig send <unknown sender> "..."');
+      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
   });
 
   it("P18: a resolvable seat SENDS with its attributed identity — actorSession derived from the seat env, never forged", async () => {

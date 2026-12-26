@@ -262,6 +262,20 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
   });
 
   // #3268: MIRRORED in packages/cli/test/send-header.test.ts against wrapSendBody (byte-identity contract).
+  // A plain-shell send (no sender) carries this machine's default person as its default return route: the From line stays
+  // the unknown marker, and the reply line names the person's address and the ask that reaches them. A named sender, an
+  // issued conversation or an @external sender keeps its own reply line. MIRRORED in both twins (byte-identity contract).
+  it("a plain-shell send names its default return route in the reply line, never as the sender", () => {
+    const meta = { stampISO: "2026-12-24T20:30:00Z", defaultReturnRoute: "ada@external" };
+    expect(wrapPaneEnvelope(undefined, "dev-impl@my-team", "Build the login page", meta)).toBe(
+      "From: <unknown sender>\nTo: dev-impl@my-team\nSent: 12-24 20:30Z\n---\nBuild the login page\n---\n"
+      + '↩ Sent from a plain shell, so there\'s no sender to reply to. Its default return route is ada@external, this machine\'s default person. To ask them, which grants no approval: rig queue create --destination ada@external --human-intent decision --summary "<one line>" --body "..." --verify (it shows in their Needs you, and their answer comes back to you).');
+    for (const sender of ["planner@my-team", "alex@external", "conversation-0123456789ab@kernel"]) {
+      expect(wrapPaneEnvelope(sender, "b@r", "hi", { defaultReturnRoute: "ada@external" })).toBe(wrapPaneEnvelope(sender, "b@r", "hi"));
+    }
+    expect(wrapPaneEnvelope(undefined, "b@r", "hi", {})).toBe(wrapPaneEnvelope(undefined, "b@r", "hi"));
+  });
+
   it("#3268: senderRegistered false gives an @external sender no reply command; absent or true keeps the hint", () => {
     expect(wrapPaneEnvelope("some-team@external", "b@r", "hi", { replyToQitem: "q-1", senderRegistered: false }))
       .toBe("From: some-team@external\nTo: b@r\n---\nhi\n---\n↩ No reply route: some-team@external isn't a registered person (rig gateway human list lists who's registered).");

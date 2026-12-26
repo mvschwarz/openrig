@@ -15,6 +15,7 @@ import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
 import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
+import { defaultPersonAddress } from "../default-person.js";
 import { COMPOSER_PROMPT_CLASS } from "@openrig/daemon/composer-prompts";
 import { resolveContextRef, walkSizedWarning } from "../context-resolve.js";
 
@@ -76,6 +77,9 @@ export interface EnvelopeMeta {
   /** Twin of pane-envelope's field: for a sender with no session, the default person's address or "none-registered".
    *  ABSENT ⇒ unknown, and the line only points to the list. */
   personDiscovery?: PersonDiscovery;
+  /** Twin of pane-envelope's field: a plain-shell send (no sender) names this machine's default person (`<id>@external`) as its
+   *  default return route in the reply line. Never the sender: From keeps the unknown marker. Ignored with a sender. */
+  defaultReturnRoute?: string;
 }
 
 export type PersonDiscovery = { defaultAddress: string } | "none-registered";
@@ -160,6 +164,8 @@ export function wrapSendBody(
         : `↩ Reply if needed: rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
     : meta?.senderIssuedConversation === true
       ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
+    : senderLabel === SENDER_FALLBACK && meta?.defaultReturnRoute
+      ? `↩ Sent from a plain shell, so there's no sender to reply to. Its default return route is ${meta.defaultReturnRoute}, this machine's default person. To ask them, which grants no approval: rig queue create --destination ${meta.defaultReturnRoute} --human-intent decision --summary "<one line>" --body "..." --verify (it shows in their Needs you, and their answer comes back to you).`
     : personAddress === UNATTRIBUTED_PERSON
       ? `↩ ${senderLabel} names no person: a reply there asks no one. It waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To ask the person back, use their registered address (rig gateway human list lists who's registered).`
     : isHumanSeatSessionRef(personAddress)
@@ -338,8 +344,12 @@ rig gateway human list gets a reply route):
 or join this shell to a seat so its sends carry the seat's name
 (rig attach --help covers adding the shell as a new member):
   eval "$(rig attach --self --rig <rigId> --node <logicalId> --print-env)"
-A message creates no task and no return route. To hand a seat work from your own
-conversation, so its questions come back to it, create a queue task instead:
+A message creates no task. From a plain shell, its default return route is this
+machine's default person (rig gateway default): the seat is told to ask that
+<id>@external address, and the answer comes back to the seat. The route approves
+nothing. With no default person there is no route, and the result says how to
+set one. To hand a seat work from your own conversation, so its questions come
+back to that conversation, create a queue task instead:
   rig queue create --destination <seat> --return-route auto --summary "<the goal in a sentence>" --body-file <file>
 A task created on another host (--host) doesn't bring the seat's questions back here.
 
@@ -618,15 +628,23 @@ different hosts is an error).`)
       if (refuseEmptyMessage(payload, "send", Boolean(opts.json), Boolean(opts.dangerouslyInteract))) return;
       // Send/broadcast header (ruling 03c35295): a directed `rig send` is a DM — stamp it at send-time
       // (Sent: MM-DD HH:MMZ) so transcripts are timestamped; the To line stays the single recipient.
-      const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession) });
+      // From a plain shell (no sender), this machine's default person is the send's default return route: named in the reply
+      // line and to the daemon for the receipt, never as the sender. With none, the receipt says why and how to set one. A send
+      // relayed from another host runs here over SSH; this machine's person isn't who sent it, so it carries none.
+      const relayedHere = process.env[SEND_FROM_ANOTHER_HOST_ENV] === "1";
+      const fallbackRoute = !raw && !senderSession && !relayedHere ? await defaultPersonAddress() : undefined;
+      const defaultReturnRoute = fallbackRoute && "address" in fallbackRoute ? fallbackRoute.address : undefined;
+      const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession),
+        ...(defaultReturnRoute ? { defaultReturnRoute } : {}) });
       let res: { status: number; data: Record<string, unknown> };
       try {
         res = await client.post<Record<string, unknown>>("/api/transport/send", {
           session, text: outboundText, exactText: raw ? undefined : payload, verify: opts.verify, force: opts.force, waitForIdleMs,
           dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
           ...(opts.urgent ? { urgent: true } : {}),
+          ...(defaultReturnRoute ? { defaultReturnRoute } : fallbackRoute && "reason" in fallbackRoute ? { noDefaultReturnRoute: fallbackRoute.reason } : {}),
           // Run by `rig send --host` over SSH for a caller on another host, which reads this receipt there.
-          ...(process.env[SEND_FROM_ANOTHER_HOST_ENV] === "1" ? { fromAnotherHost: true } : {}),
+          ...(relayedHere ? { fromAnotherHost: true } : {}),
         }, transportRequestOptions(waitForIdleMs));
       } catch (err) {
         if (err instanceof DaemonConnectionError) {
