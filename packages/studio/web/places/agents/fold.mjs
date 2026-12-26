@@ -157,6 +157,9 @@ export const instructionsWords = (/** @type {string} */ agent) => `OpenRig updat
  *  ("Marked it done. Your pottery site is ready; please approve the import"). Any sentence it can't place keeps the whole turn shown. */
 /** A bare acknowledgement: bookkeeping after a notice only when no person's turn is waiting (it may be the answer to the person). */
 const BARE_ACK = /^(?:Done|OK|Okay|Noted|Acknowledged|Understood|Got it|Thanks)[.!]?$/i;
+/** A status answer that could be the answer to the person ("Nothing needs your attention."): bookkeeping only when no one is waiting, as a
+ *  bare acknowledgement is. */
+const BARE_STATUS = /^Nothing (?:new )?(?:here )?needs your attention[.!]?$/i;
 const NOTICE_ONLY = [
   /^(?:I(?:'ve| have)? )?(?:marked|marking|closed|closing|will mark|'ll mark) (?:it|this|that|the (?:row|notice|item|queue item|hand-?off))(?: as)?(?: done| read)?(?: once read)?[.!]?$/i,
   /^(?:(?:It(?:'s| is)|This is|That(?:'s| is)) )?(?:an? )?informational(?: only)?(?: notice| row)?[.!]?$/i,
@@ -168,14 +171,13 @@ const NOTICE_ONLY = [
   /^(?:The|My) (?:standing )?(?:instructions|guidance) (?:are|is) unchanged(?: from what I(?:'ve| have)? already read)?(?:, so I(?:'m| am) (?:closing|marking) (?:the|this|that) (?:notice|row)(?: as)?(?: done| read)?)?[.!]?$/i,
   /^I(?:'m| am) (?:closing|marking) (?:the|this|that) (?:notice|row)(?: as)?(?: done| read)?[.!]?$/i,
   /^I(?:'ve| have) (?:closed|marked) (?:the|this|that) (?:notice|row)(?: as)?(?: done| read)?[.!]?$/i,
-  /^Nothing (?:new )?(?:here )?needs your attention[.!]?$/i,
 ];
 const noticeSentences = (/** @type {string} */ t) => String(t).split(/(?<=[.?!;])\s+/).map((x) => x.trim().replace(/;$/, ".")).filter(Boolean);
 /** The agent's turns from k that only answer a marked notice: short, no link, and every sentence a known bookkeeping one (a queue id isn't
  *  a word that counts). The first turn that isn't stops the fold, so anything for the person shows. waiting: the person's own turn came
  *  last before the notice, so a bare "Done." may be the answer to the person; then only the notice's own sentences fold. */
 const noticeAnswers = (/** @type {any[]} */ messages, /** @type {number} */ k, waiting = false) => {
-  const out = [], rules = waiting ? NOTICE_ONLY : [BARE_ACK, ...NOTICE_ONLY];
+  const out = [], rules = waiting ? NOTICE_ONLY : [BARE_ACK, BARE_STATUS, ...NOTICE_ONLY];
   for (let x = k; x < messages.length; x++) {
     const m = messages[x], t = String(m?.from === "agent" ? m.text ?? "" : "");
     if (!t || t.length > ANSWER_MAX * 2 || FOR_THE_PERSON.test(t)) break;
@@ -235,7 +237,9 @@ export function foldEntries(messages, keys) {
   };
   /** Whether the person's own turn is the last message before index i that isn't one of OpenRig's notices: their ask is still waiting. */
   const personWaiting = (/** @type {number} */ i) => {
-    for (let x = i - 1; x >= 0; x--) { const m = messages[x]; if (isOpenRigNotice(m) || isMarkedInstructions(m)) continue; return m?.from === "me"; }
+    // An agent's reply that only answers an earlier notice (every sentence the notice's own words) doesn't answer the person either: skipped.
+    const onlyNotice = (/** @type {any} */ m) => m?.from === "agent" && ((t) => !!t.length && t.every((y) => NOTICE_ONLY.some((r) => r.test(y))))(noticeSentences(String(m.text ?? "").replace(QITEM_ID, "it").replace(/[\u2018\u2019]/g, "'")));
+    for (let x = i - 1; x >= 0; x--) { const m = messages[x]; if (isOpenRigNotice(m) || isMarkedInstructions(m) || onlyNotice(m)) continue; return m?.from === "me"; }
     return false;
   };
   for (let i = 0; i < messages.length; i++) {

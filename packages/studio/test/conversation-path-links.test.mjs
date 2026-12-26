@@ -77,3 +77,13 @@ test("the server says whether a reference is a folder or a file", async () => {
     assert.equal(referenceKind(roots, { root: "p", path: "gone" }), null);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a link someone wrote, with the path as its words, keeps its words, even when the same path also sits bare in the text", async () => {
+  const out = await markdown("See /home/ana/seed-swap/index.html or [/home/ana/seed-swap/index.html](/home/ana/seed-swap/index.html)", { ctx, pathLinks: true });
+  const links = [...out.matchAll(/<a class="lnkin" href="\/files\/seed-swap\/index\.html">([^<]*)<\/a>/g)].map((m) => m[1]);
+  assert.deepEqual(links, ["index.html in Seed swap", "/home/ana/seed-swap/index.html"], "the bare one reads by its name; the written one as written");
+  assert.doesNotMatch(out, /\uE000/, "the marker never shows");
+  // A written link to a path that isn't in Files says so, as any written link does, even when the same path sits bare in the text.
+  const gone = await markdown("See /home/ana/gone.html or [/home/ana/gone.html](/home/ana/gone.html)", { ctx, pathLinks: true });
+  assert.equal((gone.match(/not available/g) ?? []).length, 1, gone);
+});
