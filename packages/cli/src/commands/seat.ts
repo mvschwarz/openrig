@@ -1108,7 +1108,9 @@ identity remains unverified; a version number alone cannot clear it.
     let res;
     try {
       const route = `/api/seat/${path}/${encodeURIComponent(seat)}`;
-      res = path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
+      res = path === "stop" && body["stopScopes"] === true
+        ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 150_000 })
+        : path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
         // daemon answers, so the 5 s default deadline would abort before its refusal arrives.
@@ -1175,6 +1177,10 @@ identity remains unverified; a version number alone cannot clear it.
       else printSeatError(error, error.message);
       process.exitCode = 1;
       return;
+    }
+    if (path === "stop" && body["stopScopes"] === true && res.status < 400 && !res.data["scopeStop"]) {
+      res = { ...res, status: 502, data: { ...res.data, ok: false, code: "scope_cleanup_unreported",
+        message: "The daemon did not report scope cleanup; the session may have stopped. Upgrade the daemon before using --stop-scopes." } };
     }
     // #5036: a JSON 404 from an older daemon's missing CAS route is the same unsupported signal as a thrown 404.
     // A current daemon also answers 404 for a business error (seat_not_found) with a body code; that must surface as the
@@ -2548,10 +2554,14 @@ Examples:
     .argument("<seat>", "Canonical session name or logical seat ref")
     .requiredOption("--reason <text>", "Audit reason recorded on the session.stopped event")
     .option("--operator <address>", "Operator recorded on the audit event")
+    .option("--stop-scopes", "Also stop this seat's observed systemd scope (Linux only); no process-name search")
     .option("--json", "JSON output for agents")
     .description("Stop exactly one managed seat: kills only a live seat's tmux session, or keeps a seat never started down (audited)")
     .addHelpText("after", `
-Siblings are untouched. A dead seat is refused (use rig seat clean), except a
+With --stop-scopes, also stop this seat's own systemd scope observed before the session kill (Linux only).
+If no own scope or running process is observed, cleanup is skipped; no leftovers are searched for. An unloaded unit counts as stopped.
+An already absent session succeeds with this flag, but cannot rediscover a scope from an earlier failed cleanup.
+Siblings are untouched. Without that flag a dead seat is refused (use rig seat clean), except a
 seat that declares keep_alive: its stop is recorded, so it stays down. A seat
 that has never started (created without launching, or whose starts all ended
 before they were ready) has nothing to kill: its stop and reason are recorded, so
@@ -2584,9 +2594,11 @@ Running counts still exclude the stopped seat; stopping every seat leaves the
 rig stopped. Examples:
   rig seat stop dev-impl@my-rig --reason "wave boundary retirement"
   rig seat stop dev.impl --reason "stuck occupant" --json`)
-    .action(async (seat: string, opts: { reason: string; operator?: string; json?: boolean }) => {
-      await runLifecycleVerb("stop", seat, { reason: opts.reason, operator: opts.operator }, opts, (data) => {
+    .action(async (seat: string, opts: { reason: string; operator?: string; json?: boolean; stopScopes?: boolean }) => {
+      await runLifecycleVerb("stop", seat, { reason: opts.reason, operator: opts.operator, ...(opts.stopScopes ? { stopScopes: true } : {}) }, opts, (data) => {
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+        const scope = data["scopeStop"] as { message?: string } | undefined;
+        if (scope?.message) console.log(scope.message);
         if (data["alreadyDown"] || data["beforeFirstStart"]) {
           console.log(`${String(data["message"])} (seat ${s?.logicalId}@${s?.rigName})`);
           return;

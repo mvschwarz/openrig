@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { SEAT_SCOPE_STOP_TIMEOUT_MS } from "@openrig/daemon/seat-scope-stop";
 import { resolveEffectiveHost } from "../host-selection.js";
 import { DaemonClient, DaemonResponseError } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
@@ -16,6 +17,7 @@ interface DownOptions {
   yes?: boolean;
   json?: boolean;
   host?: string;
+  stopScopes?: boolean;
 }
 
 interface DownDeps extends StatusDeps {
@@ -24,6 +26,15 @@ interface DownDeps extends StatusDeps {
   routingReportTimeoutMs?: number;
   /** false: don't ask for the routing report at all (tests: the baseline a failed report must match byte for byte). */
   routingReport?: false;
+}
+
+function requireScopeStopReport<T extends Partial<TeardownResult>>(result: T): T {
+  return Array.isArray(result.scopeStops) ? result : { ...result, errors: [...(result.errors ?? []),
+    "The daemon did not report scope cleanup; sessions may have stopped. Upgrade the daemon before using --stop-scopes."] };
+}
+
+function printScopeStopReports(reports: TeardownResult["scopeStops"]): void {
+  for (const scope of reports ?? []) console.log(`${scope.session}: ${scope.unit && !scope.message.includes(scope.unit) ? `${scope.unit}: ` : ""}${scope.message}`);
 }
 
 interface OwnRigWarning {
@@ -56,6 +67,7 @@ async function confirmOwnRig(
       : "This ends your own session and stops the rig's other managed seats and their work. OpenRig doesn't stop externally attached sessions.",
     action: ["rig", "down", shellQuote(rigId), "--yes", ...(opts.delete ? ["--delete"] : []),
       ...(opts.force ? ["--force"] : []), ...(opts.snapshot ? ["--snapshot"] : []),
+      ...(opts.stopScopes ? ["--stop-scopes"] : []),
       ...(opts.json ? ["--json"] : []), ...(opts.host ? ["--host", shellQuote(opts.host)] : [])].join(" "),
   };
   if (!opts.json) console.error(`Warning: ${warning.fact} ${warning.consequence}`);
@@ -89,6 +101,7 @@ interface TeardownResult {
   deleteBlocked: boolean;
   alreadyStopped: boolean;
   errors: string[];
+  scopeStops?: Array<{ session: string; state: string; unit?: string; message: string }>;
   /** Team skill files kept in seats' own storage: edited, or never recorded as OpenRig's. */
   keptSkills?: string[];
   /** Managed guidance blocks a person edited, kept in their file as `<file>: <block id>`. */
@@ -145,6 +158,8 @@ async function showAgentsBeforeDown(rigId: string, readInventory: () => Promise<
 }
 
 const LONG_RUNNING_TIMEOUT_MS = 45_000;
+// Scope waits run concurrently, after the existing teardown window.
+const STOP_SCOPES_TIMEOUT_MS = LONG_RUNNING_TIMEOUT_MS + SEAT_SCOPE_STOP_TIMEOUT_MS;
 
 /**
  * `rig down <rig>` - tear down a rig by name or id.
@@ -162,8 +177,11 @@ names it. A seat joined with rig attach as an external CLI, outside tmux, is nev
 lists it as not stopped. It keeps its claim, unless --delete removes the rig record, and the claim with it.
 Before running it, check who is working (rig ps --nodes --rig <rig>) and that the person asked for it;
 don't stop a team you didn't start unless asked. OpenRig snapshots the rig first (best-effort), and
-rig up <rig> --existing brings it back, resuming each seat's conversation where its harness allows. With
---delete the rig record is removed too, so it can't be brought back that way.
+rig up <rig> --existing brings it back, resuming each seat's conversation where its harness allows.
+With --stop-scopes, also stop each managed seat's own systemd scope observed before shutdown (Linux only).
+If no own scope or running process is observed, cleanup is skipped; no leftovers are searched for. A later retry cannot rediscover
+an old unit; a failed captured-unit stop names it for manual cleanup. Already unloaded units count as stopped.
+With --delete the rig record is removed too, so it can't be brought back that way.
 Once no live seat uses a working folder, rig down also takes back what OpenRig added there: its
 guidance blocks, and in a Claude seat's folder the status line, activity hooks and context collector.
 It keeps and lists an edited skills-line block, edited team skill files, and settings or a collector
@@ -183,6 +201,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
     .option("--delete", "Delete rig record after stopping")
     .option("--force", "Close the seats' terminals at once, without first letting each agent exit through its own shutdown")
     .option("--snapshot", "Take snapshot before teardown")
+    .option("--stop-scopes", "Also stop each stopped seat's own observed systemd scope (Linux only); no process-name search")
     .option("--yes", "Confirm stopping the rig your current seat belongs to")
     .option("--json", "JSON output for agents")
     .option("--host <id>", "Run on a remote host declared in ~/.openrig/hosts.yaml")
@@ -224,7 +243,8 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           return identity.ok ? identity.data : undefined;
         });
         if (warning === false) return;
-        const result = await runRemoteHttpOp(opts.host, "POST", `/api/down`, { rigId: rigIdResult.rigId, delete: opts.delete, force: opts.force, snapshot: opts.snapshot }, deps, opts);
+        const result = await runRemoteHttpOp(opts.host, "POST", `/api/down`, { rigId: rigIdResult.rigId, delete: opts.delete, force: opts.force, snapshot: opts.snapshot, ...(opts.stopScopes ? { stopScopes: true } : {}) }, deps, { ...opts, ...(opts.stopScopes ? { timeoutMs: STOP_SCOPES_TIMEOUT_MS } : {}) });
+        if (result.ok && opts.stopScopes) result.data = requireScopeStopReport((result.data ?? {}) as Partial<TeardownResult>);
         if (opts.json) {
           console.log(JSON.stringify(warning ? { ...result, warning } : result));
           if (!result.ok) process.exitCode = 1;
@@ -232,6 +252,9 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           console.log(JSON.stringify(result.data, null, 2));
         } else {
           console.error(`Error on host ${opts.host}: ${result.error}`);
+          if (result.data && typeof result.data === "object" && "scopeStops" in result.data && Array.isArray(result.data.scopeStops)) {
+            console.log(JSON.stringify(result.data, null, 2));
+          }
           process.exitCode = 1;
         }
         if (result.ok) {
@@ -311,7 +334,9 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         delete: opts.delete ?? false,
         force: opts.force ?? false,
         snapshot: opts.snapshot ?? false,
-      }, { timeoutMs: LONG_RUNNING_TIMEOUT_MS });
+        ...(opts.stopScopes ? { stopScopes: true } : {}),
+      }, { timeoutMs: opts.stopScopes ? STOP_SCOPES_TIMEOUT_MS : LONG_RUNNING_TIMEOUT_MS });
+      if (res.status < 400 && opts.stopScopes) res.data = requireScopeStopReport(res.data as TeardownResult);
 
       if (opts.json) {
         console.log(JSON.stringify(warning ? { ...res.data, warning } : res.data));
@@ -320,15 +345,17 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         } else {
           const r = res.data as TeardownResult;
           if (r.errors && r.errors.length > 0) process.exitCode = 2;
-          else if (r.alreadyStopped && !r.deleted) process.exitCode = 1;
+          else if (r.alreadyStopped && !r.deleted && !opts.stopScopes) process.exitCode = 1;
         }
         return;
       }
 
       // HTTP error
       if (res.status >= 400) {
-        const errMsg = (res.data as { error: string }).error ?? "unknown error";
+        const errMsg = "error" in res.data ? res.data.error
+          : Array.isArray(res.data.errors) && res.data.errors.length ? res.data.errors.join("; ") : "unknown error";
         console.error(`Down failed: ${errMsg} (HTTP ${res.status}). Check rig ID with: rig ps`);
+        if ("scopeStops" in res.data) printScopeStopReports(res.data.scopeStops);
         process.exitCode = 2;
         return;
       }
@@ -372,6 +399,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         console.log(`Agent's exit not confirmed: ${exit.session}. ${exit.detail}`);
       }
 
+      printScopeStopReports(result.scopeStops);
       // Exit code: errors first, then deleted, then alreadyStopped
       if (result.errors.length > 0) {
         console.log(`Rig ${rigId}: ${result.sessionsKilled} session(s) killed`);
@@ -390,7 +418,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
 
       if (result.alreadyStopped) {
         console.log(`Rig ${rigId} already stopped`);
-        process.exitCode = 1;
+        if (!opts.stopScopes) process.exitCode = 1;
         return;
       }
 

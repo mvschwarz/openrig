@@ -1,4 +1,5 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
+import { SEAT_SCOPE_STOP_TIMEOUT_MS } from "../seat-scope-stop.js";
 import { isSessionAbsenceError, tmuxDiagnosticStart, tmuxReportedError } from "./tmux-diagnostics.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
@@ -40,7 +41,20 @@ export interface StandbySignalWitness {
   readonly observations?: StandbyProcesses[];
 }
 
-export type ExecFn = (cmd: string) => Promise<string>;
+/** A non-tmux control operation may select a deadline of its own (systemd stop waits for scope termination). */
+export type ExecFn = (cmd: string, options?: { timeoutMs: number }) => Promise<string>;
+
+function seatScopeUnitStem(name: string): string {
+  return `openrig-seat-${name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 120)}`;
+}
+
+function isSeatScopeUnit(unit: string, sessionName: string, nodeId: string): boolean {
+  // Fresh launches use the session name; bare in-place respawns use the node id.
+  return [sessionName, nodeId].some(name => {
+    const prefix = `${seatScopeUnitStem(name)}-`;
+    return unit.startsWith(prefix) && /^[a-f0-9]{8}\.scope$/.test(unit.slice(prefix.length));
+  });
+}
 
 /** tmux 3.4 escapes these dollar forms in command output even for show-options -v.
  * Remove only its added escape; preserve an intentionally preceding backslash. */
@@ -129,6 +143,12 @@ export type TmuxResult =
   | { ok: false; code: string; message: string; stopPhase?: StopPhase; inputReadFailure?: InputReadDiagnostic; inputIssued?: boolean;
     /** #3253: a fresh launch whose limit can't be applied (`process_limits_*`); retryable when unverified. */
     retryable?: boolean; processLimits?: SeatProcessLimitsProblem };
+
+/** killSession's target refusals never authorize scope cleanup. Only its ordinary command failures or positive
+ *  absence may retain a previously verified capture; an unfamiliar code leaves that capture alone too. */
+export function sessionStopTargetUnconfirmed(result: TmuxResult): boolean {
+  return !result.ok && result.code !== "unknown" && result.code !== "session_not_found" && result.code !== "duplicate_session";
+}
 
 /** How a launch treats a seat's limit it can't apply (#3253): a fresh launch is not started; a recovery (a handover, a
  *  provider switch, a restart in place) goes ahead without it, with a structured warning. */
@@ -521,6 +541,13 @@ function usableEnvLine(lines: readonly string[], name: string): boolean {
 /** A seat's own process limits (rig spec `process_limits`, #3253): the task limit, the memory limit (bytes), or both
  *  (at least one). */
 export interface SeatProcessLimits { tasksMax?: number; memoryMax?: number }
+
+export type SeatScopeStopReport = { state: "stopped" | "already_stopped" | "not_scoped" | "unsupported" | "unverified" | "failed"; message: string; unit?: string };
+/** A stop-local observation, never a lookup by seat name or a saved launch setting. */
+export interface CapturedSeatScope {
+  state: "captured"; unit: string; pane: string; panePid: number; pid: number; start: string;
+  terminal: PaneTerminal; nodeId: string; runtimeDir: string;
+}
 
 /** Where a seat's limits stand, read back from the kernel, never from config alone (#3253):
  *  - `applied`: the pane's process is in a seat scope whose pids.max and memory.max are the requested values (each one
@@ -1089,7 +1116,7 @@ export class TmuxAdapter {
     this.seatScopeLastPositive = undefined;
     const name = seatEnv.OPENRIG_SESSION_NAME || seatEnv.OPENRIG_NODE_ID || "seat";
     // Unit names take ASCII letters, digits and ":-_.\\"; an "@" would read as a template instance.
-    const unit = `openrig-seat-${name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 120)}-${randomUUID().slice(0, 8)}`;
+    const unit = `${seatScopeUnitStem(name)}-${randomUUID().slice(0, 8)}`;
     return { ok: true, prefix: [...seatScopeBusEnv(runtimeDir),
       ...seatScopeArgv(opts, unit, `OpenRig seat ${name}`, limits, tools.systemdRun, slice), "--"] };
   }
@@ -1270,6 +1297,86 @@ export class TmuxAdapter {
       return { at: "seat", scope, ...pids, ...memory };
     } catch (error) {
       return { at: "unknown", scope, reason: `scope files unreadable: ${(error as Error).message}` };
+    }
+  }
+
+  /** #5068: read only the selected process's own scope before any shutdown effect. */
+  async captureSeatScope(pane: string, nodeId: string, processPid?: number): Promise<CapturedSeatScope | SeatScopeStopReport> {
+    if (process.platform !== "linux") return { state: "unsupported", message: "Scope cleanup requires Linux with a systemd user manager; no fallback was attempted." };
+    try {
+      const runtimeDir = this.scopeRuntimeDir();
+      if (!runtimeDir) return { state: "unsupported", message: "No systemd user runtime directory; scope cleanup was not attempted." };
+      const terminal = await this.paneTerminal(pane);
+      if (!terminal || await this.getSessionEnv(terminal.sessionId, "OPENRIG_NODE_ID") !== nodeId) {
+        return { state: "unverified", message: "The selected pane's terminal or seat ownership is unverified; scope left alone." };
+      }
+      const panePid = await this.getPanePid(pane);
+      if (!panePid) return { state: "not_scoped", message: "No running pane process; its old scope cannot be rediscovered by this stop." };
+      const pid = processPid ?? panePid;
+      const start = await this.scopeProcessStart(pid);
+      const path = cgroupV2Path(await this.procRead(`/proc/${pid}/cgroup`));
+      const unit = path?.split("/").pop() ?? "";
+      if (!isSeatScopeUnit(unit, terminal.sessionName, nodeId) || !await this.scopeExcludesHosts(unit, terminal)) {
+        return { state: "not_scoped", message: "The stopped process has no scope of its own; other processes were left alone." };
+      }
+      const captured: CapturedSeatScope = { state: "captured", unit, pane, panePid, pid, start, terminal, nodeId, runtimeDir };
+      return await this.checkSeatScope(captured) ? captured
+        : { state: "unverified", unit, message: `Scope ${unit} left alone: its process or terminal changed during observation.` };
+    } catch {
+      return { state: "unverified", message: "The running process's scope could not be verified; other processes were left alone." };
+    }
+  }
+
+  /** An unscoped inner seat inherits its server's cgroup, possibly an outer OpenRig seat's scope. Neither the
+   *  terminal server nor this daemon may belong to a unit selected for cleanup. Unreadable ownership fails closed. */
+  private async scopeExcludesHosts(unit: string, terminal: PaneTerminal): Promise<boolean> {
+    for (const pid of [terminal.server.pid, String(process.pid)]) {
+      const path = cgroupV2Path(await this.procRead(`/proc/${pid}/cgroup`));
+      if (!path) throw new Error("Host process cgroup unreadable");
+      if (path.split("/").includes(unit)) return false;
+    }
+    return true;
+  }
+
+  private async scopeProcessStart(pid: number): Promise<string> {
+    const stat = await this.procRead(`/proc/${pid}/stat`);
+    const close = stat.lastIndexOf(")");
+    const fields = stat.slice(close + 1).trim().split(/\s+/);
+    const start = fields[19];
+    if (close < 0 || !start || !/^\d+$/.test(start) || fields[0] === "Z" || fields[0] === "X") throw new Error("Live process start time unreadable");
+    return start;
+  }
+
+  async checkSeatScope(scope: CapturedSeatScope): Promise<boolean> {
+    try {
+      const now = await this.paneTerminal(scope.pane);
+      return !!now && now.sessionId === scope.terminal.sessionId && now.server.pid === scope.terminal.server.pid
+        && now.server.start === scope.terminal.server.start
+        && isSeatScopeUnit(scope.unit, now.sessionName, scope.nodeId)
+        && await this.scopeExcludesHosts(scope.unit, now)
+        && await this.getSessionEnv(now.sessionId, "OPENRIG_NODE_ID") === scope.nodeId
+        && await this.getPanePid(scope.pane) === scope.panePid
+        && await this.scopeProcessStart(scope.pid) === scope.start
+        && cgroupV2Path(await this.procRead(`/proc/${scope.pid}/cgroup`))?.split("/").pop() === scope.unit;
+    } catch { return false; }
+  }
+
+  async stopSeatScope(scope: CapturedSeatScope): Promise<SeatScopeStopReport> {
+    const { unit } = scope;
+    const systemctl = this.resolveExecutable("systemctl");
+    if (process.platform !== "linux" || !systemctl || !isSeatScopeUnit(unit, scope.terminal.sessionName, scope.nodeId)) {
+      return { state: "failed", unit, message: `Scope ${unit} was not stopped: systemd scope cleanup is unavailable.` };
+    }
+    try {
+      // Scoped launches have random unit names: this captured unit cannot name a newer launch of the seat.
+      await this.exec(posixJoinArgv([...seatScopeBusEnv(scope.runtimeDir), "LC_ALL=C", systemctl, "--user", "stop", "--", unit]),
+        { timeoutMs: SEAT_SCOPE_STOP_TIMEOUT_MS });
+      return { state: "stopped", unit, message: `Scope ${unit} stopped.` };
+    } catch (error) {
+      if (execStderrText(error).trim() === `Failed to stop ${unit}: Unit ${unit} not loaded.`) {
+        return { state: "already_stopped", unit, message: `Scope ${unit} was already unloaded; counted as stopped.` };
+      }
+      return { state: "failed", unit, message: `Scope ${unit} stop was not confirmed: ${execStderrText(error).trim() || "systemctl failed or timed out"}. It may still be stopping; check this exact unit before retrying.` };
     }
   }
 
@@ -2832,6 +2939,7 @@ export class TmuxAdapter {
   }
 
   /** With a delivery guard, terminate by immutable tmux session ID; checked callers validate before detach and kill.
+   *  Callers carrying a scope capture classify this return with sessionStopTargetUnconfirmed before cleaning it up.
    *  A seat's session is stopped only when it carries that seat's OpenRig marker, and each effect runs only while that
    *  id still names a session on the server it was read from: a replaced server reuses ids for other terminals.
    *  A checked caller's validation may be asynchronous (a fresh process observation); it's awaited right before each

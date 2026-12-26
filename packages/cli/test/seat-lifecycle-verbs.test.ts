@@ -77,6 +77,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("opt-in seat scope stop", () => {
+  it.each([false, true])("reports an older daemon's missing scope outcome (json=%s)", async json => {
+    const { logs, errors, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ok: true,
+      sessionName: "worker@fixture" } }, [])).parseAsync([
+      "node", "rig", "seat", "stop", "worker@fixture", "--reason", "test", "--stop-scopes", ...(json ? ["--json"] : []),
+    ]));
+    expect(exitCode).toBe(2);
+    expect([...logs, ...errors].join("\n")).toContain("did not report scope cleanup");
+    if (json) expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "scope_cleanup_unreported", sessionName: "worker@fixture" });
+  });
+  it("forwards the flag and prints the separate scope result", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const { logs, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ok: true,
+      sessionName: "worker@fixture", seat: { logicalId: "worker", rigName: "fixture" },
+      scopeStop: { state: "stopped", message: "Scope stopped" } } }, calls)).parseAsync([
+      "node", "rig", "seat", "stop", "worker@fixture", "--reason", "test", "--stop-scopes",
+    ]));
+    expect(calls).toEqual([{ path: "/api/seat/stop/worker%40fixture", body: { reason: "test", operator: undefined, stopScopes: true } }]);
+    expect(logs.join("\n")).toContain("Scope stopped");
+    expect(exitCode).toBeUndefined();
+  });
+});
+
 describe("terminal interaction policy", () => {
   it("records the explicit preset and actor exceptions without changing native permissions", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
