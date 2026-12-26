@@ -107,6 +107,27 @@ describe("shared restore preconditions", () => {
     });
   });
 
+  it.each([
+    ["a drive with backslashes", "C:\\rigs\\team"],
+    ["a drive with forward slashes", "C:/rigs/team"],
+    ["a UNC share", "\\\\server\\share\\team"],
+    ["a relative backslash path", ".\\team"],
+    ["a parent-relative backslash path", "..\\team"],
+  ])("checks Windows paths too: %s", (_style, root) => {
+    const snapshot = data();
+    snapshot.nodeStartupContext!["node-1"]!.resolvedStartupFiles = [
+      { path: "notes.md", ownerRoot: `${root}\\owner`, absolutePath: `${root}\\files\\notes.md`, required: true } as never,
+    ];
+    const windowsServices = { ...services(), rigRoot: `${root}\\services`, composeFile: `${root}\\services\\compose.yaml` };
+    const result = validatePreRestore(snapshot, { fsOps: { exists: () => false }, servicesRecord: windowsServices });
+    expect(result.blockers.map((b) => [b.code, b.path])).toEqual([
+      ["startup_owner_root_missing", `${root}\\owner`],
+      ["required_startup_file_missing", `${root}\\files\\notes.md`],
+      ["service_rig_root_missing", `${root}\\services`],
+      ["service_compose_file_missing", `${root}\\services\\compose.yaml`],
+    ]);
+  });
+
   it("preserves the absent-service and default-existence behavior", () => {
     expect(validatePreRestore(data(), {})).toEqual({ blockers: [], warnings: [] });
   });
