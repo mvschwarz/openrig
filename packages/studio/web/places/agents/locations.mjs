@@ -411,6 +411,11 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const s = String(address ?? ""), i = s.lastIndexOf("@"), l = i > 0 ? readByHost.get(s.slice(i + 1)) : undefined, seat = s.slice(0, i);
     return !!l && (l.rows.some((r) => String(r.id).endsWith(`:${seat}`)) || (l.services ?? []).some((v) => v.key.endsWith(`|${seat}`)));
   };
+  // A name places an agent under a network-only machine only when it names one machine of every one this Studio knows (this one, paired
+  // ones, network-only ones), and never when its address names a machine read here.
+  const nameUse = new Map();
+  for (const l of locations) if (l.kind === "here" || l.kind === "machine") { const k = String(l.name).trim().toLowerCase(); nameUse.set(k, (nameUse.get(k) ?? 0) + 1); }
+  const onReadMachine = (/** @type {unknown} */ address) => { const s = String(address ?? ""), i = s.lastIndexOf("@"); return i > 0 && readByHost.has(s.slice(i + 1)); };
   for (const a of netAgents) {
     if (shownByItsMachine(a?.address)) continue;
     const split = splitRosterName(a?.name ?? "");
@@ -431,7 +436,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
       ...(typeof a.owner?.id === "string" && a.owner.id && whose !== "yours" && whose !== "shared" ? { whoseId: a.owner.id } : {}) };
     // An OpenRig agent the network places on a machine this Studio can't read yet (its runsOn machine, by name, when exactly one such
     // machine has that name): listed under that machine, view-only, rather than in Other computers.
-    const on = where === "elsewhere" && typeof a.place === "string" ? unroutedByName.get(a.place.trim().toLowerCase()) : undefined;
+    const placeKey = typeof a.place === "string" ? a.place.trim().toLowerCase() : "";
+    const on = where === "elsewhere" && placeKey && nameUse.get(placeKey) === 1 && !onReadMachine(a?.address) ? unroutedByName.get(placeKey) : undefined;
     if (on?.length === 1) { const { place: _p, ...placed } = r; on[0].rows.push({ ...placed, loc: on[0].key }); continue; }
     netRows[where].push(r);
   }
