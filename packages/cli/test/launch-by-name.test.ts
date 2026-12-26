@@ -207,11 +207,10 @@ describe("a malformed row in the rig list never refuses a valid id, and doesn't 
           }
         });
       }
-      it(`local, ${badName} ${where}: by name resolves over the readable rows, or keeps the raw name`, async () => {
+      it(`local, ${badName} ${where}: by name resolves over the readable rows`, async () => {
         const d = daemonWithRows(listWithBadRow(bad, where, "summary"));
         await launch(d, ["alpha", "worker"]);
-        // The shared local resolver throws on a null row; the launch then keeps the raw handle, as before this change.
-        expect(d.posts.map((p) => p.path)).toEqual([`/api/rigs/${bad === null ? "alpha" : ALPHA}/nodes/worker/launch`]);
+        expect(d.posts.map((p) => p.path)).toEqual([`/api/rigs/${ALPHA}/nodes/worker/launch`]);
       });
       it(`rig down --host, ${badName} ${where}: by id and by name tear down that rig`, async () => {
         for (const handle of [ALPHA, "alpha"]) {
