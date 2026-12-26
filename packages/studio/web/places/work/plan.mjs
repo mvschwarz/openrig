@@ -596,7 +596,7 @@ export function sliceTable(d, ctx, named = missionNames(d)) {
   // The next step sits under the slice's name (at a laptop's width six columns crushed every cell): the item, then who it waits on.
   const next = (/** @type {any} */ s) => { const n = s.run?.next; if (!n) return "";
     const who = n.blockedOn ? html`waits on ${waitsHtml(n.blockedOn, ctx, named)}` : n.who ? html`waits on ${n.who.kind === "you" ? "you" : whoHtml(n.who, named)}` : "";
-    return html`<span class="wk-snext" title=${String(n.title ?? "")}><span class="lab">Next</span> <a class="wk-snextl" href="${ctx.href({ item: n.id })}">${titleHtml(n.title)}</a>${who ? html` <span class="sub" style="display:inline">· ${who}</span>` : ""}</span>`; };
+    return html`<span class="wk-snext" title=${String(n.title ?? "")}><span class="lab">Next</span> <a class="wk-snextl" href="${ctx.href({ item: n.id })}">${titleHtml(String(n.title ?? "").trim() || UNTITLED)}</a>${who ? html` <span class="sub" style="display:inline">· ${who}</span>` : ""}</span>`; };
   const tone = (/** @type {string} */ w) => (w === "Stuck" ? "bad" : w === "Proven" ? "ok" : w === "Paused" || w === "Awaiting proof" ? "wait" : w === "Not known" ? "muted" : "");
   return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof">Proof</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
     repeat(slices, (s) => s.key, (s) => { const w = whereWords(s);
