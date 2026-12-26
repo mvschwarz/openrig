@@ -1,3 +1,5 @@
+import { reserveSeatStorage } from "./seat-storage-key.js";
+import { assertNoPendingSeatPathReuse } from "./seat-rename-paths.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { validateClaudeAutoMode } from "./claude-auto-mode.js";
@@ -734,6 +736,7 @@ export class RigRepository {
   }
 
   addNode(rigId: string, logicalId: string, opts?: NodeOptions): Node {
+    assertNoPendingSeatPathReuse(this.db, rigId, logicalId);
     if (opts?.claudeMcp !== undefined) {
       if (opts.runtime !== "claude-code") throw new Error("claude_mcp requires a claude-code seat");
       validateClaudeMcp(opts.claudeMcp);
@@ -885,6 +888,8 @@ export class RigRepository {
           opts?.resolvedSpecHash ?? null,
         );
     }
+
+    reserveSeatStorage(this.db, id, true);
 
     if (opts?.claudeTokenRef !== undefined && !this.setNodeClaudeTokenRef(id, opts.claudeTokenRef)) {
       throw new Error("claude_token needs the current database schema; the seat wasn't created");
@@ -1495,6 +1500,7 @@ export class RigRepository {
       id: row.id,
       rigId: row.rig_id,
       logicalId: row.logical_id,
+      ...(row.seat_storage_key && row.seat_storage_key !== row.logical_id ? { seatStorageKey: row.seat_storage_key } : {}),
       role: row.role,
       runtime: row.runtime,
       model: row.model,
@@ -1627,6 +1633,7 @@ interface NodeRow {
   label: string | null;
   session_source_json?: string | null;
   launch_recipe_json?: string | null;
+  seat_storage_key?: string | null;
   resolved_spec_name: string | null;
   resolved_spec_version: string | null;
   resolved_spec_hash: string | null;

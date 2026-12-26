@@ -1,3 +1,4 @@
+import { seatStorageKey } from "./seat-storage-key.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -403,7 +404,7 @@ export class RigTeardownOrchestrator {
       // An external seat left running keeps its skills; leftRunning already says so.
       if (external.has(seat.id)) continue;
       if (!settled.has(seat.id)) {
-        const paths = seatSkillPaths({ rigId, logicalId: seat.logicalId, runtime: seat.runtime });
+        const paths = seatSkillPaths({ rigId, logicalId: seat.logicalId, storageKey: seatStorageKey(this.deps.rigRepo.db, seat.id), runtime: seat.runtime });
         if (!fs.existsSync(paths.root)) continue;
         const held = heldByReleased.get(seat.id);
         if (!held) {
@@ -416,7 +417,7 @@ export class RigTeardownOrchestrator {
         continue;
       }
       try {
-        const cleaned = cleanSeatSkills(seatSkillPaths({ rigId, logicalId: seat.logicalId, runtime: seat.runtime }), { dropRecords: result.deleted });
+        const cleaned = cleanSeatSkills(seatSkillPaths({ rigId, logicalId: seat.logicalId, storageKey: seatStorageKey(this.deps.rigRepo.db, seat.id), runtime: seat.runtime }), { dropRecords: result.deleted });
         kept.push(...cleaned.kept, ...cleaned.refused);
       } catch (err) {
         result.errors.push(`Seat skill cleanup for ${seat.logicalId}: ${(err as Error).message}`);

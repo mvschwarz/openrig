@@ -79,6 +79,7 @@ import { SEAT_STARTUP_BLOCKERS, resumingConversationSeats, validatePreRestore } 
 import { describePartners, holdsRecordedConversation, pairableConversation } from "./shared-conversation.js";
 import { getNodeInventoryForRigs } from "./node-inventory.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
+import { snapshotWithCurrentSeatNames } from "./seat-rename-snapshot.js";
 
 // Codex 0.173.0 reports this bounded workspace-discovery failure out of account/read during TUI bootstrap.
 const CODEX_WORKSPACE_ROUTING_TIMEOUT = /^Error: account\/read failed(?: during TUI bootstrap)?: (?:account\/read failed: )?workspace routing discovery timed out \(code -32603\)[ \t\r]*$/m;
@@ -523,6 +524,7 @@ export class RestoreOrchestrator {
       return { ok: false, code: "snapshot_not_found", message: `Snapshot ${snapshotId} not found` };
     }
 
+    snapshot.data = snapshotWithCurrentSeatNames(this.db, snapshot.data);
     const rigId = snapshot.rigId;
     let rig = this.rigRepo.getRig(rigId);
     if (!rig) {
@@ -884,6 +886,7 @@ export class RestoreOrchestrator {
     if (!rig) return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
     const selected = this.snapshotRepo.selectRestoreUsable(rigId, opts?.snapshotId);
     if (!selected.ok) return selected;
+    selected.snapshot.data = snapshotWithCurrentSeatNames(this.db, selected.snapshot.data);
     const intendedNodes = resolveSnapshotRestoreTopology(selected.snapshot.data).intendedNodes;
     const targetNodes = intendedNodes.filter((node) => logicalIds.includes(node.logicalId) || logicalIds.includes(node.id));
     const targetIds = new Set(targetNodes.map((node) => node.logicalId));
@@ -1090,6 +1093,7 @@ export class RestoreOrchestrator {
     }
     if (!selected.ok) return selected;
     const { snapshot, selection: snapshotSelection } = selected;
+    snapshot.data = snapshotWithCurrentSeatNames(this.db, snapshot.data);
     const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)
       && snapshotSelection.mode === "automatic";
     // An explicit relaunch of a seat returns to its current conversation even when the automatic snapshot predates it.
@@ -2126,7 +2130,7 @@ export class RestoreOrchestrator {
     let seatRehydration: SeatSkillRehydration | undefined;
     let restoredSkillCatalog: string | undefined;
     if (node.runtime === "claude-code" || node.runtime === "codex") {
-      const seatSkills = seatSkillPaths({ rigId, logicalId: node.logicalId, runtime: node.runtime });
+      const seatSkills = seatSkillPaths({ rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: node.runtime });
       if (hasSeatSkillRecords(seatSkills)) {
         let followsSources = hasFollowingSeatSkills(seatSkills);
         if (node.runtime === "claude-code") warnings?.push(...ensureSeatSkillPlugin(seatSkills).map((w) => `Restore: ${w}`));

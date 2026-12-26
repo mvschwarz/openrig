@@ -1,0 +1,254 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type Database from "better-sqlite3";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { PodRepository } from "../src/domain/pod-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { CheckpointStore } from "../src/domain/checkpoint-store.js";
+import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
+import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { SeatAddressIdentity } from "../src/domain/seat-address-identity.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { SeatRenameLifecycle } from "../src/domain/seat-rename-lifecycle.js";
+import { snapshotWithCurrentSeatNames } from "../src/domain/seat-rename-snapshot.js";
+import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { listSharedHistories } from "../src/domain/shared-history-selection.js";
+import { buildRestorePlanPreview, collectPreviewSessionRows, type RestorePermissionSeat } from "../src/domain/restore-plan-preview.js";
+
+// Real repositories, selection, launch and compensation; process/native resume observations are controlled.
+// This proves the selected conversation and name at the provider boundary, not an authenticated provider run.
+describe("restoring a recorded same-node rename from an older snapshot", () => {
+  let db: Database.Database;
+  let home: string;
+  beforeEach(() => { db = cloneAllMigrationsTestDb(); home = mkdtempSync(join(tmpdir(), "rename-restore-")); });
+  afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
+
+  async function setup(runtime: "claude-code" | "codex", recorded = true, interruptedFolder = false) {
+    const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
+    const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
+    const rig = rigRepo.createRig("rename-test");
+    const pod = new PodRepository(db).createPod(rig.id, "dev", "Development");
+    const recipe = { version: "1" as const, name: rig.name, pods: [{ id: "dev", label: "Development", members: [
+      { id: "worker", agentRef: "worker", profile: "default", runtime, cwd: "/synthetic/project" }], edges: [] }], edges: [] };
+    const node = rigRepo.addNode(rig.id, "dev.worker", { runtime, podId: pod.id, cwd: "/synthetic/project",
+      launchRecipe: { version: 1, rigRoot: "/synthetic/specs", rigSpec: recipe } });
+    const session = sessionRegistry.registerSession(node.id, "dev-worker@rename-test");
+    const resumeType = runtime === "codex" ? "codex_id" : "claude_id";
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, resumeType, "snapshot-conversation");
+    const saved = rigRepo.getRig(rig.id)!;
+    const snapshot = snapshotRepo.createSnapshot(rig.id, "manual", { rig: saved.rig, nodes: saved.nodes, edges: saved.edges,
+      sessions: sessionRegistry.getSessionsForRig(rig.id), checkpoints: {}, nodeStartupContext: {
+        [node.id]: { runtime, projectionEntries: [], resolvedStartupFiles: [], startupActions: [
+          { type: "send_text", value: "old generated identity dev-worker@rename-test", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true, builtin: "session_identity" },
+          { type: "send_text", value: "authored reference to dev-worker@rename-test", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true },
+        ] },
+      } });
+    sessionRegistry.markIntentionallyStopped(session.id);
+    const tmux = new TmuxAdapter(async () => { throw new Error("No real tmux execution in this test"); });
+    vi.spyOn(tmux, "probeSession").mockResolvedValue({ state: "absent" });
+    vi.spyOn(tmux, "hasSession").mockResolvedValue(false);
+    vi.spyOn(tmux, "createSession").mockResolvedValue({ ok: true });
+    vi.spyOn(tmux, "listSessions").mockResolvedValue([]);
+    vi.spyOn(tmux, "getPanePid").mockResolvedValue(1234);
+    vi.spyOn(tmux, "listPanes").mockResolvedValue([{ id: "%1", index: 0, cwd: "/synthetic/project", width: 80, height: 24, active: true }]);
+    vi.spyOn(tmux, "getPaneCommand").mockResolvedValue(runtime === "codex" ? "codex" : "claude");
+    vi.spyOn(tmux, "capturePaneContent").mockResolvedValue("");
+    vi.spyOn(tmux, "startPipePane").mockResolvedValue(true);
+    vi.spyOn(tmux, "sendKeys").mockResolvedValue({ ok: true });
+    vi.spyOn(tmux, "sendText").mockResolvedValue({ ok: true });
+    const queue = new QueueRepository(db, eventBus, { validateRig: () => true });
+    const tree = (seat: string) => join(home, "topology", "rigs", rig.name, "seats", seat);
+    if (interruptedFolder) {
+      mkdirSync(tree("dev-worker"), { recursive: true });
+      writeFileSync(join(tree("dev-worker"), "RECAP.md"), "earned position decisions\n");
+    }
+    const rename = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)),
+      new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)), tmux, { topologyRoot: () => join(home, "topology"),
+        ...(interruptedFolder ? { move: () => { throw new Error("interrupted after database commit"); } } : {}) });
+    if (recorded) {
+      const apply = rename.apply({ renameId: "recorded", plan: await rename.preview(node.id, "build.worker"), actor: "operator", reason: "role" });
+      if (interruptedFolder) await expect(apply).rejects.toThrow(/interrupted after database commit/);
+      else await apply;
+    }
+    else db.prepare("UPDATE nodes SET logical_id='build.worker' WHERE id=?").run(node.id);
+    const claudeResume = new ClaudeResumeAdapter(tmux), codexResume = new CodexResumeAdapter(tmux);
+    const resume = vi.fn<RuntimeAdapter["launchHarness"]>(async () => ({ ok: false, recovery: "attention_required",
+      error: "Simulated native boundary: inspect the requested conversation" }));
+    const adapter: RuntimeAdapter = { runtime, launchHarness: resume, listInstalled: async () => [],
+      project: async () => ({ projected: [], skipped: [], failed: [] }),
+      deliverStartup: async () => ({ delivered: 0, failed: [] }), checkReady: async () => ({ ready: true }) };
+    const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
+    const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, listProcesses: async () => [] });
+    const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
+      checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume, codexResume, listProcesses: async () => [] });
+    return { rig, node, session, resumeType, snapshot, snapshotRepo, sessionRegistry, rigRepo, restore, resume, tmux, adapter, tree, snapshotCapture };
+  }
+
+  for (const runtime of ["claude-code", "codex"] as const) {
+    it.each(["automatic", "explicit"] as const)(`${runtime}: %s old snapshot resumes the selected conversation under the new name`, async mode => {
+      const f = await setup(runtime);
+      const newer = f.sessionRegistry.registerSession(f.node.id, "build-worker@rename-test");
+      f.sessionRegistry.updateResumeToken(newer.id, f.resumeType, "current-conversation");
+      f.sessionRegistry.markIntentionallyStopped(newer.id);
+      const outcome = await f.restore.launchSingleNode(f.rig.id, "build.worker", { expectedNodeId: f.node.id,
+        adapters: { [runtime]: f.adapter },
+        ...(mode === "explicit" ? { snapshotId: f.snapshot.id } : {}) });
+      expect(outcome).toMatchObject({ ok: true, launched: [{ nodeId: f.node.id, logicalId: "build.worker", status: "attention_required" }] });
+      expect(f.resume, JSON.stringify(outcome)).toHaveBeenCalledTimes(1);
+      expect(f.resume.mock.calls[0]).toMatchObject([{ tmuxSession: "build-worker@rename-test", nodeId: f.node.id },
+        { name: "build-worker@rename-test", resumeType: f.resumeType,
+          resumeToken: mode === "automatic" ? "current-conversation" : "snapshot-conversation" }]);
+      expect(f.tmux.createSession).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(f.tmux.createSession).mock.calls[0]).toMatchObject(["build-worker@rename-test", "/synthetic/project",
+        { OPENRIG_AGENT_LOGICAL_ID: "build.worker", OPENRIG_NODE_ID: f.node.id, OPENRIG_SESSION_NAME: "build-worker@rename-test" },
+        { processLimitsMode: "recovery" }]);
+      expect(f.snapshotRepo.getSnapshot(f.snapshot.id)!.data).toEqual(f.snapshot.data);
+    });
+  }
+
+  it("does not treat an unrecorded logical-name edit as a rename", async () => {
+    const f = await setup("codex", false);
+    expect(await f.restore.launchSingleNode(f.rig.id, "build.worker", { snapshotId: f.snapshot.id }))
+      .toMatchObject({ ok: false, code: "no_matching_nodes" });
+    expect(f.tmux.createSession).not.toHaveBeenCalled();
+    expect(f.resume).not.toHaveBeenCalled();
+    expect(f.snapshotRepo.selectComebackSnapshot(f.rig.id, f.node.id, "build.worker").chosen).toBeNull();
+    expect(listSharedHistories({ rigRepo: f.rigRepo, snapshotRepo: f.snapshotRepo, restoreOrchestrator: f.restore }, f.rig.id, f.node.id,
+      { snapshotId: f.snapshot.id, historySessionId: f.session.id, retained: true })).toMatchObject({ ok: false, code: "source_unavailable" });
+  });
+
+  it("keeps the renamed node's old running capture available to a pool comeback", async () => {
+    const f = await setup("codex");
+    const selected = f.snapshotRepo.selectComebackSnapshot(f.rig.id, f.node.id, "build.worker");
+    expect(selected.chosen).toMatchObject({ id: f.snapshot.id, data: { nodes: [{ id: f.node.id, logicalId: "build.worker" }] } });
+    expect(selected.chosen?.data.sessions[0]).toMatchObject({ id: f.session.id, nodeId: f.node.id, resumeToken: "snapshot-conversation" });
+    expect(f.snapshotRepo.getSnapshot(f.snapshot.id)!.data).toEqual(f.snapshot.data);
+  });
+
+  it("pruning keeps the old-name comeback source when the new-name capture has no running occupant", async () => {
+    const f = await setup("codex");
+    f.snapshotCapture.captureSnapshot(f.rig.id, "manual");
+    expect(f.snapshotRepo.pruneSnapshotsByKindKeepingUsable(f.rig.id, "manual", 1)).toBe(0);
+    expect(f.snapshotRepo.selectComebackSnapshot(f.rig.id, f.node.id, "build.worker").chosen?.id).toBe(f.snapshot.id);
+  });
+
+  it("pruning can drop the old-name capture after the renamed node has a newer running source", async () => {
+    const f = await setup("codex");
+    f.sessionRegistry.updateStatus(f.session.id, "running");
+    const newer = f.snapshotCapture.captureSnapshot(f.rig.id, "manual");
+    expect(f.snapshotRepo.pruneSnapshotsByKindKeepingUsable(f.rig.id, "manual", 1)).toBe(1);
+    expect(f.snapshotRepo.getSnapshot(f.snapshot.id)).toBeNull();
+    expect(f.snapshotRepo.selectComebackSnapshot(f.rig.id, f.node.id, "build.worker").chosen?.id).toBe(newer.id);
+  });
+
+  it.each([false, true])("lists the same renamed seat's saved history (retained selection: %s)", async retained => {
+    const f = await setup("codex");
+    const listed = listSharedHistories({ rigRepo: f.rigRepo, snapshotRepo: f.snapshotRepo, restoreOrchestrator: f.restore }, f.rig.id, f.node.id,
+      retained ? { snapshotId: f.snapshot.id, historySessionId: f.session.id, retained: true } : undefined);
+    expect(listed).toMatchObject({ ok: true, nodeId: f.node.id, logicalId: "build.worker", snapshotId: f.snapshot.id,
+      histories: [{ historySessionId: f.session.id, resumeType: "codex_id" }] });
+    expect(f.snapshotRepo.getSnapshot(f.snapshot.id)!.data).toEqual(f.snapshot.data);
+  });
+
+  it("previews and restores the renamed seat in a whole-rig old snapshot without changing that snapshot", async () => {
+    const f = await setup("codex");
+    expect(f.restore.planNodeSubset(f.rig.id, ["build.worker"], { snapshotId: f.snapshot.id }))
+      .toMatchObject({ ok: true, planOnly: true, targetNodes: [{ nodeId: f.node.id, logicalId: "build.worker" }] });
+    expect(f.resume).not.toHaveBeenCalled();
+    const outcome = await f.restore.restore(f.snapshot.id, { adapters: { codex: f.adapter } });
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: true, result: { nodes: [{ nodeId: f.node.id, logicalId: "build.worker", status: "attention_required" }] } });
+    expect(f.resume).toHaveBeenCalledTimes(1);
+    expect(f.resume.mock.calls[0]).toMatchObject([{ tmuxSession: "build-worker@rename-test" }, { resumeToken: "snapshot-conversation" }]);
+    expect(f.snapshotRepo.getSnapshot(f.snapshot.id)!.data).toEqual(f.snapshot.data);
+  });
+
+  it("rebuilds a fresh start's generated identity from the current seat and preserves authored snapshot actions", async () => {
+    const f = await setup("codex");
+    await f.restore.restore(f.snapshot.id, { adapters: { codex: f.adapter }, freshLogicalIds: ["build.worker"] });
+    expect(f.resume).toHaveBeenCalledTimes(1);
+    expect(f.resume.mock.calls[0]?.[1].resumeToken).toBeUndefined();
+    const context = db.prepare("SELECT startup_actions_json FROM node_startup_context WHERE node_id=?").get(f.node.id) as { startup_actions_json: string };
+    const actions = JSON.parse(context.startup_actions_json);
+    expect(actions[0].value).toContain("- logical_id: build.worker");
+    expect(actions[0].value).toContain("- session: build-worker@rename-test");
+    expect(actions[0].value).not.toContain("dev-worker@rename-test");
+    expect(actions[1].value).toBe("authored reference to dev-worker@rename-test");
+    expect(f.snapshotRepo.getSnapshot(f.snapshot.id)!.data).toEqual(f.snapshot.data);
+  });
+
+  it("does not give the old snapshot to a new holder of its freed name", async () => {
+    const f = await setup("codex");
+    const pod = new PodRepository(db).getPodByNamespace(f.rig.id, "dev")!;
+    const later = f.rigRepo.addNode(f.rig.id, "dev.worker", { podId: pod.id, runtime: "codex" });
+    expect(await f.restore.launchSingleNode(f.rig.id, "dev.worker", { expectedNodeId: later.id, snapshotId: f.snapshot.id }))
+      .toMatchObject({ ok: false, code: "no_matching_nodes" });
+    expect(f.resume).not.toHaveBeenCalled();
+    const view = snapshotWithCurrentSeatNames(db, f.snapshot.data);
+    expect(view.nodes).toMatchObject([{ id: f.node.id, logicalId: "build.worker" }]);
+    expect(view.sessions[0]).toMatchObject({ nodeId: f.node.id, resumeToken: "snapshot-conversation" });
+  });
+
+  it.each(["latest", "automatic", "explicit"] as const)("%s restore forecast keeps history and permission facts with the renamed seat", async source => {
+    const f = await setup("codex");
+    const pod = new PodRepository(db).getPodByNamespace(f.rig.id, "dev")!;
+    const later = f.rigRepo.addNode(f.rig.id, "dev.worker", { podId: pod.id, runtime: "codex" });
+    const rig = f.rigRepo.getRig(f.rig.id)!;
+    const selection = source === "latest" ? null : f.snapshotRepo.selectRestoreUsable(f.rig.id, source === "explicit" ? f.snapshot.id : undefined);
+    const snapshot = source === "latest" ? f.snapshotRepo.findLatestRestoreUsable(f.rig.id) : selection?.ok ? selection.snapshot : null;
+    expect(snapshot?.id).toBe(f.snapshot.id);
+    const facts: RestorePermissionSeat[] = [];
+    const forecast = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(db, rig, snapshot), undefined, Date.now(), {}, undefined,
+      seat => { facts.push(seat); return { basis: "unknown", runtime: null, summary: "synthetic permission preview" }; });
+    expect.soft(forecast.nodes.find(node => node.logicalId === "dev.worker")).toMatchObject({
+      occupantSessionId: null, hasHistory: false, intendedAction: "fresh-primed" });
+    expect.soft(forecast.nodes.find(node => node.logicalId === "build.worker")).toMatchObject({
+      occupantSessionId: f.session.id, hasHistory: true });
+    const laterFacts = facts.find(seat => seat.nodeId === later.id)!;
+    expect.soft(laterFacts).not.toHaveProperty("podAware");
+    expect.soft(laterFacts).not.toHaveProperty("startupContext");
+    expect.soft(facts.find(seat => seat.nodeId === f.node.id)).toMatchObject({
+      logicalId: "build.worker", podAware: true, startupContext: true });
+    expect(forecast.mutated).toBe(false);
+    expect(f.snapshotRepo.getSnapshot(f.snapshot.id)!.data).toEqual(f.snapshot.data);
+    expect(f.tmux.createSession).not.toHaveBeenCalled();
+    expect(f.resume).not.toHaveBeenCalled();
+  });
+
+  it("finishes the recorded folder move before the next old-snapshot start reaches its native boundary", async () => {
+    const f = await setup("codex", true, true);
+    expect(existsSync(f.tree("dev-worker"))).toBe(true);
+    f.resume.mockImplementation(async () => {
+      expect(existsSync(f.tree("dev-worker"))).toBe(false);
+      expect(readFileSync(join(f.tree("build-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
+      return { ok: false, recovery: "attention_required", error: "synthetic runtime boundary" };
+    });
+    await f.restore.launchSingleNode(f.rig.id, "build.worker", { snapshotId: f.snapshot.id, adapters: { codex: f.adapter } });
+    expect(f.resume).toHaveBeenCalledTimes(1);
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 0 });
+  });
+
+  it("refuses start without creating a shell when the pending folder move cannot finish", async () => {
+    const f = await setup("codex", true, true);
+    mkdirSync(f.tree("build-worker"));
+    writeFileSync(join(f.tree("build-worker"), "RECAP.md"), "conflicting tree\n");
+    const outcome = await f.restore.launchSingleNode(f.rig.id, "build.worker", { snapshotId: f.snapshot.id, adapters: { codex: f.adapter } });
+    expect(JSON.stringify(outcome)).toContain("Seat path move is unfinished");
+    expect(f.resume).not.toHaveBeenCalled();
+    expect(f.tmux.createSession).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 1 });
+    expect(readFileSync(join(f.tree("build-worker"), "RECAP.md"), "utf8")).toBe("conflicting tree\n");
+    expect(readFileSync(join(f.tree("dev-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
+  });
+});

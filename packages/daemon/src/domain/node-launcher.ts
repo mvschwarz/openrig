@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { finishPendingSeatRenamePaths } from "./seat-rename-paths.js";
 import { listNamedSessionPanes } from "../adapters/session-pane-lookup.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
@@ -208,6 +209,8 @@ export class NodeLauncher {
     if (guard && !guard.ownsLifecycle(node.id)) {
       return guard.lifecycle([node.id], () => this.launchNode(rigId, logicalId, opts));
     }
+    try { finishPendingSeatRenamePaths(this.db, node.id); }
+    catch (error) { return { ok: false, code: "seat_path_move_pending", message: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     if (!selectedRegistrationAllowed()) {
       return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch." };
     }

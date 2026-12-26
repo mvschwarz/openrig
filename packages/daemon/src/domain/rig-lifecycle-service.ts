@@ -1,3 +1,4 @@
+import { seatStorageKey } from "./seat-storage-key.js";
 import fs from "node:fs";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
@@ -584,6 +585,7 @@ export class RigLifecycleService {
     }
 
     // Read before the node row goes. A released claimed session may still run and read the seat's skills.
+    const savedStorageKey = seatStorageKey(this.db, node.node_id);
     const skillSeat = this.db.prepare(`SELECT runtime,
         EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = n.id AND s.origin = 'claimed' AND s.status = 'detached'
           AND s.intentionally_stopped = 0) AS held
@@ -683,7 +685,7 @@ export class RigLifecycleService {
       };
     }
 
-    const keptSkills = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped);
+    const keptSkills = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped, savedStorageKey);
 
     return {
       ok: true,
@@ -873,9 +875,10 @@ export class RigLifecycleService {
     logicalId: string,
     seat: { runtime: string | null; held: number } | undefined,
     consumerStopped: boolean,
+    storageKey?: string,
   ): string[] {
     if (!seat || (seat.runtime !== "claude-code" && seat.runtime !== "codex")) return [];
-    const paths = seatSkillPaths({ rigId, logicalId, runtime: seat.runtime });
+    const paths = seatSkillPaths({ rigId, logicalId, storageKey, runtime: seat.runtime });
     if (!fs.existsSync(paths.root)) return [];
     if (!consumerStopped || seat.held === 1) return [`Seat skills for ${logicalId} kept: its consumer isn't confirmed stopped (${paths.root})`];
     try {

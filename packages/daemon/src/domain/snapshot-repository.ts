@@ -5,6 +5,7 @@ import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
 import { resolveActiveSnapshotSession } from "./active-occupant.js";
 import { resumeTypeForRuntime } from "./resume-token-validation.js";
+import { snapshotWithCurrentSeatNames } from "./seat-rename-snapshot.js";
 
 export type RestoreSnapshotSelectionOutcome =
   | { ok: true; snapshot: Snapshot; selection: RestoreSnapshotSelection }
@@ -124,6 +125,8 @@ export class SnapshotRepository {
   /**
    * Returns the latest snapshot whose persisted `data` carries the minimum
    * structural metadata `RestoreOrchestrator.restore`'s pre-validation requires.
+   * Restore selection exposes the recorded same-node rename view, so forecasts
+   * and launches agree. Historical get/list reads keep the captured names.
    *
    * OPR.0.3.4.9 Option Y: prefers the most-recent of the crash-insurance tier
    * {auto-pre-down, auto-periodic, runtime-switch, fresh-launch, handover} -- the freshest wins. A newer
@@ -172,6 +175,7 @@ export class SnapshotRepository {
         continue;
       }
       completeOccupantResumeIds(this.db, data);
+      data = snapshotWithCurrentSeatNames(this.db, data);
       return { id: row.id, rigId: row.rig_id, kind: row.kind, status: row.status, data, createdAt: row.created_at };
     }
     return null;
@@ -210,6 +214,7 @@ export class SnapshotRepository {
         continue;
       }
       if (!isRestoreUsableSnapshotData(data)) { failed.push({ snapshotId: id, condition: 1 }); continue; }
+      data = snapshotWithCurrentSeatNames(this.db, data);
       if (!resolveSnapshotRestoreTopology(data).intendedNodes.some((node) => node.id === nodeId && node.logicalId === logicalId)) {
         failed.push({ snapshotId: id, condition: 2 });
         continue;
@@ -405,6 +410,7 @@ export class SnapshotRepository {
         let data: SnapshotData;
         try { data = decodeStoredSnapshotData(row.data); } catch { continue; } // unreadable: comeback never picks it
         if (!isRestoreUsableSnapshotData(data)) continue;
+        data = snapshotWithCurrentSeatNames(this.db, data);
         for (const node of resolveSnapshotRestoreTopology(data).intendedNodes) {
           nodes.set(`${node.id}\u0000${node.logicalId}`, { nodeId: node.id, logicalId: node.logicalId });
         }
@@ -423,6 +429,7 @@ export class SnapshotRepository {
         let data: SnapshotData;
         try { data = decodeStoredSnapshotData(row.data); } catch { continue; }
         if (!isRestoreUsableSnapshotData(data)) continue;
+        data = snapshotWithCurrentSeatNames(this.db, data);
         const periodic = PERIODIC_KIND.has(row.kind);
         looking = looking.filter((node) => {
           if ((periodic && node.pastPeriodic) || !comebackStopsAt(data, node)) return true;
@@ -448,7 +455,8 @@ export class SnapshotRepository {
       if (err instanceof SyntaxError) return null;
       throw err;
     }
-    return isRestoreUsableSnapshotData(snapshot.data) ? snapshot : null;
+    return isRestoreUsableSnapshotData(snapshot.data)
+      ? { ...snapshot, data: snapshotWithCurrentSeatNames(this.db, snapshot.data) } : null;
   }
 
   private rowToSnapshot(row: SnapshotRow): Snapshot {

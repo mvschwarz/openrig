@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { currentSessionIdentityAction } from "./session-identity-action.js";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
 import { codexGuidanceWarning, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
@@ -511,6 +512,11 @@ export class StartupOrchestrator {
   }
 
   async startNode(input: StartupInput): Promise<StartupResult> {
+    if (input.startupActions.some(isSessionIdentityAction)) {
+      const current = currentSessionIdentityAction(this.db, input.nodeId, input.binding.tmuxSession ?? input.sessionName ?? "", input.adapter.runtime);
+      if (current) input = { ...input, startupActions: input.startupActions.map(action =>
+        isSessionIdentityAction(action) ? { ...action, value: current.value } : action) };
+    }
     const warnings: string[] = [];
     const scan = { ran: false };
     const guidance: CodexGuidanceObservation | undefined = input.adapter.runtime === "codex" && !input.binding.codexGuidance ? {} : undefined;
@@ -2232,7 +2238,7 @@ export class StartupOrchestrator {
 
 function isSessionIdentityAction(action: StartupAction): boolean {
   if (action.builtin === "session_identity") return true;
-  return action.type === "send_text" && action.value.startsWith("OpenRig session identity:");
+  return action.type === "send_text" && typeof action.value === "string" && action.value.startsWith("OpenRig session identity:");
 }
 
 /** A classic launch's recorded `claude` lookup (seat-launch-environment's `claudeLookupFile`): a file's path, or the kind of
