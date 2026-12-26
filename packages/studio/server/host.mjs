@@ -2413,6 +2413,28 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     try { await within(fill, left(deadline)); } catch { /* over budget: marked as far as known; the read finishes in the background */ }
     return markKnown(messages);
   };
+  // A card served while a notice's row was still being read (markWithin's budget ran out): its messages, kept by agent and cursor, so the
+  // next poll at the same cursor gets them again, marked, once the row is known. Without this, an unchanged cursor answered "no change"
+  // and the notice stayed unmarked on the card until the conversation moved. Each viewer gets the marked copy once.
+  const lateMarks = new Map();   // `${agent}\0${cursor}` -> { list, served: Set<viewer> }
+  const rowPending = (/** @type {any} */ m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !noticeRows.has(m.qitemId);
+  const servedMarked = async (/** @type {string} */ agent, /** @type {any} */ cursor, /** @type {any[]} */ list, /** @type {number} */ deadline) => {
+    const marked = await markWithin(list, deadline);
+    if (cursor && list.some(rowPending)) {
+      lateMarks.set(`${agent}\0${cursor}`, { list, served: new Set() });
+      while (lateMarks.size > NOTICE_CACHE) lateMarks.delete(lateMarks.keys().next().value);
+    }
+    return marked;
+  };
+  /** The marked copy owed to this viewer for an unchanged cursor, or null. */
+  const lateMarked = (/** @type {any} */ viewer, /** @type {string} */ agent, /** @type {any} */ cursor) => {
+    const k = `${agent}\0${cursor}`, e = lateMarks.get(k);
+    if (!e || e.list.some(rowPending)) return null;
+    const who = String(viewer ?? "");
+    if (e.served.has(who)) return null;
+    e.served.add(who);
+    return markKnown(e.list);
+  };
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
     // Unwrap a paste wrapper, then sort harness and OpenRig plumbing from the person's words (plumbingOf).
     .flatMap((x) => {
@@ -2548,14 +2570,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // ~1.6 s, tiles that had their messages flashed 'slow' on every other batch).
     const slow = () => ({ ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", transient: true, why: "This agent's chat is slow to read right now." } });
     const cursor = await recordCursor(a.id, deadline);
-    if (cursor && had && cursor === had) return { ...base, chat: { cursor, changed: false, messages: null, unavailable: null } };
+    if (cursor && had && cursor === had) {
+      const again = lateMarked(viewer, a.id, had);
+      return { ...base, chat: again ? { cursor, changed: true, messages: again, unavailable: null } : { cursor, changed: false, messages: null, unavailable: null } };
+    }
     const key = lateKey(a.id, raw), kept = lateReads.get(key);
     // A finished read this caller hasn't had: answer from it now, with the cursor it was read at, so a newer record is read next. It's shared
     // by every lagging view until it's 60 s old or a newer read completes, even while that newer read is pending:
     // never single-consumer. A removed binding's reads are never served (pruneLate marks or deletes them).
     const done = kept && !kept.invalidated ? (!kept.expired && usable(kept.result) ? kept : kept.prev) : null;
     if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && now() - done.at < LATE_KEEP_MS)
-      return { ...base, chat: { cursor: done.cursor, changed: true, messages: await markWithin(chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
+      return { ...base, chat: { cursor: done.cursor, changed: true, messages: await servedMarked(a.id, done.cursor, chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     if (kept?.expired && kept.pending) return slow();   // The expired SDK call still owns the binding; a fresh prior snapshot above stays shared.
     // A generation-record read can take over a second, so the
     // meta cursor read above used up the whole batch budget, and the tile returned 'slow' without ever starting its bound read; every batch
@@ -2568,7 +2593,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const r = await within(entry.flight, left(deadline));
       const { c } = r;
       if (entry.invalidated || entry.inc !== incOf(key) || !usable(r)) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: String(c?.why || c?.reason || "This agent's chat couldn't be read completely.").slice(0, 300) } };
-      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: await markWithin(chatMessages(c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
+      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: await servedMarked(a.id, entry.cursor, chatMessages(c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     } catch { return slow(); }
   };
   const latestRead = async (viewer, ids, cursors, labels = null) => {

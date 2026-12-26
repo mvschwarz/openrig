@@ -65,11 +65,14 @@ export function pathLabel(p) {
  *  any path `keep` says to keep (a Press post's Studio routes). `found` collects the paths it made links of (the caller's pathLinks:
  *  unresolved, they stay as written: /usr/bin/node isn't the person's file, and its name alone would mislead).
  *  @param {unknown} text @param {Set<string>} [found] @param {(p: string) => boolean} [keep] */
+// The links withPaths makes carry this title (a private-use character, never shown: the renderer doesn't print titles), so the renderer tells
+// them from a link someone wrote, even one whose words and target are the same path.
+export const BARE_TITLE = "\uE000";
 export const withPaths = (text, found, keep = () => false) => String(text ?? "").split(/(```[\s\S]*?```|`[^`\n]*`)/).map((part, i) => i % 2 ? part
   : part.replace(/(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/gm, (all, pre, p) => {
     if (pre === "(" || keep(p)) return all;
     found?.add(p);
-    return `${pre}[${p}](<${p}>)`;
+    return `${pre}[${p}](<${p}> "${BARE_TITLE}")`;
   })).join("");
 // breaks: a single line break shows as a break. Messages use it: people and agents write short lines on purpose (lists, steps, addresses),
 // and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
@@ -156,10 +159,12 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
     if (resolved?.text) return resolved.target && resolved.target !== label ? `${label} <span class="muted">(${esc(resolved.target)})</span>` : label;
     if (resolved?.unchecked) return `${label} <span class="gone">(not linked)</span>`;
     // quiet (Needs you's cards): a reference to nothing here reads as written, with no "(not available)" after it.
-    if (!resolved?.file) return quiet || bare.has(String(href)) ? label : unavailable(label);
+    // A link made from a bare path (its title says so) is the agent's words; a link someone wrote says when it points nowhere.
+    const made = title === BARE_TITLE && bare.has(String(href));
+    if (!resolved?.file) return quiet || made ? label : unavailable(label);
     // A bare path that names the person's file reads by its name, never the server path ("Pottery site").
     // Only the link made from the bare path, whose words are the path itself: a link written with its own words to the same place keeps them.
-    if (bare.has(String(href)) && (label === String(href) || label === esc(String(href)))) label = esc(pathLabel(String(href)));
+    if (made && (label === String(href) || label === esc(String(href)))) label = esc(pathLabel(String(href)));
     // A folder opens in Files; a file opens its preview. What the server found decides; a guess from the name only when it didn't say.
     const folder = resolved.kind === "folder" || resolved.kind === "file" ? resolved.kind === "folder" : isFolder(href);
     let dest = folder ? ctx.href({ file: resolved.file }) : toFile(resolved.file);

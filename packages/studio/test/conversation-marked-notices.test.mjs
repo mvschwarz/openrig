@@ -272,3 +272,37 @@ test("two overlapping reads of one notice's row in the same millisecond: the one
   const after = await get();
   assert.equal(after.messages.find((m) => m.from === "other")?.notice, "instructions", "the older read didn't replace it");
 });
+
+test("a card read while a notice's row was still being read gets it marked on the next poll, even at the same cursor; once per view", async (t) => {
+  const http = (await import("node:http")).default;
+  const { createHost } = await import("../server/host.mjs");
+  const AGENTS = [{ key: "agent-aaa", seat: "advisor@kernel", runtime: "claude-code", available: true, conversation: "c1", state: "running" }];
+  const id = "qitem-network-instructions-fedcba9876543210-76543210", summary = "OpenRig: your standing instructions for the network Acme (acme)";
+  const text = `[from daemon@kernel]\nFrom: daemon@kernel\nTo: advisor@kernel\n---\nQueue handoff: ${id} - check your queue. Summary: ${summary}\n---\n↩ Sent by OpenRig itself, not by an agent.`;
+  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : verb === "agent-aaa" ? [200, { messages: [{ from: "user", text, at: "2026-12-25T10:00:00Z" }] }] : [403, {}]) };
+  let looked = null; const lookedUp = new Promise((r) => { looked = r; });
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    // The same record throughout: one generation, one length, so the card's cursor never moves.
+    if (/\/generation-record$/.test(u)) return new Response(JSON.stringify({ generationId: "g1", totalBytes: 100 }), { status: 200 });
+    const m = /\/api\/queue\/([^/?]+)$/.exec(u);
+    // The row's lookup outlives the card's batch budget (1.5 s).
+    if (m && decodeURIComponent(m[1]) === id) { await new Promise((r) => setTimeout(r, 1900)); looked(); return new Response(JSON.stringify({ qitemId: id, sourceSession: "daemon@kernel", tags: ["openrig-notice:network-instructions"], summary }), { status: 200 }); }
+    return new Response("{}", { status: 404 });
+  };
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "W", lead: "advisor@kernel", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [] };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  const latest = async (c = "") => (await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/latest?ids=${encodeURIComponent("advisor@kernel")}${c ? `&c=${encodeURIComponent(c)}` : ""}`)).json()).agents[0].chat;
+  const first = await latest();
+  assert.equal(first.changed, true); assert.ok(first.cursor, "a cursor");
+  assert.equal(first.messages.find((m) => m.from === "other")?.notice, undefined, "the lookup outlived the batch: unmarked for now");
+  await lookedUp; await new Promise((r) => setTimeout(r, 20));
+  const second = await latest(first.cursor);
+  assert.equal(second.cursor, first.cursor, "the same cursor");
+  assert.equal(second.changed, true, "the finished lookup is applied without waiting for the conversation to move");
+  assert.equal(second.messages.find((m) => m.from === "other")?.notice, "instructions");
+  const third = await latest(first.cursor);
+  assert.equal(third.changed, false, "once per view: then no change again");
+});

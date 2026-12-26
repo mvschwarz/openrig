@@ -35,3 +35,18 @@ test("a team named like an object's built-in key reads as its own name", async (
   const { LWORDS } = await import("../web/places/agents/locations.mjs");
   for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) assert.equal(LWORDS.team(name), name, name);
 });
+
+test("on a paired machine's cards, its Queue worker is drawn under 'Also in your team', not beside the Advisor and Operator", async () => {
+  const { toHtml } = await import("./browser/tpl-string.mjs");
+  const { buildModel, parseScope, KERNEL_RIG } = await import("../web/places/agents/locations.mjs");
+  const { cardsTpl } = await import("../web/places/agents/views.mjs");
+  const seat = (name, pod) => ({ id: `m:box:${name}@${KERNEL_RIG}`, seat: `${name}@${KERNEL_RIG}`, name, rig: KERNEL_RIG, pod, app: "claude-code", state: "running", activity: "idle", capabilities: { conversation: true, terminal: true } });
+  const m = buildModel({ hereName: "here", agents: [], others: [{ machine: { id: "box", name: "Box" }, agents: [seat("advisor-lead", "advisor"), seat("operator-agent", "operator"), seat("queue-worker", "queue")] }] });
+  const ctx = { lead: null, href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}` : "/"), has: () => false, store: { get: (_k, d) => d, set() {} } };
+  const h = toHtml(cardsTpl(m, m.rows, parseScope(""), ctx, "default"));
+  const team = h.indexOf("data-kernel-team"), more = h.indexOf("data-kernel-more"), end = h.indexOf("</details>", more);
+  assert.ok(team > 0 && more > team, "the machine's kernel group, with its fold");
+  assert.match(h.slice(more, end), /Also in your team: queue-worker|Also in your team: Queue worker/, "the fold names it");
+  assert.ok(h.indexOf("queue-worker", more) > more && h.indexOf("queue-worker", more) < end, "its card is inside the fold");
+  for (const n of ["advisor-lead", "operator-agent"]) { const i = h.indexOf(n, team); assert.ok(i > team && i < more, `${n} is in front, before the fold`); }
+});
