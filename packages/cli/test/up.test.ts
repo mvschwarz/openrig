@@ -349,8 +349,8 @@ describe("Up CLI", () => {
     expect(exitCode).toBe(2);
   });
 
-  // T13: Relative path resolved to absolute before sending
-  it("resolves relative path to absolute in POST body", async () => {
+  // T13: Relative path resolved to absolute before sending. A Windows-style path with no extension is a path, not a rig name.
+  it.each(["relative/spec.yaml", "rigs\\demo"])("resolves relative path %s to absolute in POST body", async (source) => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");
     server.removeAllListeners("request");
@@ -367,16 +367,18 @@ describe("Up CLI", () => {
       res.writeHead(404).end();
     });
 
-    await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "up", "relative/spec.yaml"]);
-    });
+    try {
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "up", source]);
+      });
 
-    // sourceRef must be an absolute path, not the raw relative input
-    expect(lastBody.sourceRef).toMatch(/^\//);
-    expect((lastBody.sourceRef as string).endsWith("relative/spec.yaml")).toBe(true);
-
-    server.removeAllListeners("request");
-    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+      // sourceRef must be the absolute path, not the raw relative input
+      expect(nodePath.isAbsolute(lastBody.sourceRef as string)).toBe(true);
+      expect(lastBody.sourceRef).toBe(nodePath.resolve(source));
+    } finally {
+      server.removeAllListeners("request");
+      for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+    }
   });
 
   it("up from .rigbundle defaults targetRoot to current working directory", async () => {

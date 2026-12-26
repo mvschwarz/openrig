@@ -285,7 +285,7 @@ upRoutes.post("/", async (c) => {
     // environment, same topology). Bare names pass through untouched.
     const manifestDir = nodePath.dirname(resolvedSourceRef);
     const resolveEntrySource = (source: string): string =>
-      source.includes("/") || /\.(ya?ml|rigbundle|rigtopology)$/i.test(source)
+      /[\\/]/.test(source) || /\.(ya?ml|rigbundle|rigtopology)$/i.test(source)
         ? nodePath.resolve(manifestDir, source)
         : source;
 
