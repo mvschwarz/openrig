@@ -8,7 +8,7 @@ import type { Session, Binding } from "./types.js";
 import { boundSessionNameProblem, validateSessionName } from "./session-name.js";
 import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js";
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
-import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
+import { parseClaudeLaunchRecord, type ClaudeLaunchRecord, type LaunchRigVia } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
 import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
@@ -1149,6 +1149,24 @@ export class SessionRegistry {
       if (record && record.pid === process.pid && record.startedAt === process.startedAt) return record;
     }
     return null;
+  }
+
+  /** Adds the `rig` a running Claude's own PATH leads to (read from its environment by `rig doctor`: the CLI's real path,
+   *  how it was found, and for a PATH lookup the `rig` found) to the launch record of the node's newest session, only when
+   *  that record names this process (pid and start time) and names no rig command yet. Only those fields are written; the
+   *  rest of the record is kept as stored. False when nothing was written, so a repeat writes nothing. */
+  recordClaudeLaunchRigCli(nodeId: string, process: { pid: number; startedAt: string },
+    rig: { rigCli: string; rigVia: LaunchRigVia; rigPath?: string }): boolean {
+    if (!this.hasClaudeLaunchColumn() || !rig.rigCli) return false;
+    const row = this.db.prepare("SELECT id, claude_launch FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { id: string; claude_launch: string | null } | undefined;
+    const record = parseClaudeLaunchRecord(row?.claude_launch);
+    if (!row?.claude_launch || !record || record.rigCli || record.pid !== process.pid || record.startedAt !== process.startedAt) return false;
+    let stored: Record<string, unknown>;
+    try { stored = JSON.parse(row.claude_launch) as Record<string, unknown>; } catch { return false; }
+    // Written only over the record just read, so a launch recorded meanwhile is never overwritten.
+    return this.db.prepare("UPDATE sessions SET claude_launch = ? WHERE id = ? AND claude_launch = ?")
+      .run(JSON.stringify({ ...stored, rigCli: rig.rigCli, rigVia: rig.rigVia, ...(rig.rigPath ? { rigPath: rig.rigPath } : {}) }), row.id, row.claude_launch).changes > 0;
   }
 
   /** #4488: the node's most recent Claude launch record, on any of its rows: the start path its next launch reuses. */

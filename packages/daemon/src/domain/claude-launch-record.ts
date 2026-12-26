@@ -39,7 +39,19 @@ export interface ClaudeLaunchRecord {
   /** Which path recorded it: a startup launch (classic, managed, restore, fork) or an in-place restart's relaunch. */
   by: "startup" | "restart_in_place";
   recordedAt: string;
+  /** The real path of the OpenRig CLI this process's `rig` led to, read from the process's own environment
+   *  (seat-rig-cli.ts): what `rig ps --nodes` and `rig doctor` compare with the daemon's own CLI. Absent when it couldn't
+   *  be read, or for a launch recorded before this was kept. */
+  rigCli?: string;
+  /** How `rigCli` was found: through the seat link the launch put first on its PATH, or as the first `rig` on its PATH (a
+   *  managed launch's PATH has no seat link). Absent on a record with `rigCli` from before this was kept: a seat link. */
+  rigVia?: LaunchRigVia;
+  /** For `rigVia: "path"`: the `rig` the PATH lookup found, which the seat's shell looks up again each time it runs rig. */
+  rigPath?: string;
 }
+
+/** How a launched process's `rig` was found (seat-rig-cli.ts). */
+export type LaunchRigVia = "seat-link" | "path";
 
 export function parseClaudeLaunchRecord(json: string | null | undefined): ClaudeLaunchRecord | null {
   try {
@@ -56,6 +68,11 @@ export function parseClaudeLaunchRecord(json: string | null | undefined): Claude
       ...(typeof value.versionNote === "string" ? { versionNote: value.versionNote } : {}),
       by: value.by === "restart_in_place" ? "restart_in_place" : "startup",
       recordedAt: typeof value.recordedAt === "string" ? value.recordedAt : "",
+      ...(typeof value.rigCli === "string" && value.rigCli ? {
+        rigCli: value.rigCli,
+        ...(value.rigVia === "seat-link" || value.rigVia === "path" ? { rigVia: value.rigVia } : {}),
+        ...(typeof value.rigPath === "string" && value.rigPath ? { rigPath: value.rigPath } : {}),
+      } : {}),
     };
   } catch { return null; }
 }

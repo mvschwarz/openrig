@@ -29,6 +29,8 @@ import type { ClaudeLauncherEvidence, ClaudeRestartIo } from "../src/domain/clau
 import { isCustomLauncherScript, launcherTarget, resolveClaudeLauncher, type ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
 import type { OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
+import { seatRigLinkPath } from "../src/domain/seat-launch-environment.js";
+import { setDaemonRigCliForTest } from "../src/domain/seat-rig-cli.js";
 
 const LSTART = "Mon Oct 12 21:00:00 2026";
 const LATER = "Mon Oct 12 21:05:00 2026";
@@ -109,6 +111,8 @@ interface WorldOptions {
   versionUnreadable?: boolean;
   /** The running Claude's environment as the OS reads it; null: unreadable. Default: readable, empty. */
   seatEnv?: Record<string, string> | null;
+  /** Once the replacement's (pid 300's) environment is read, pid 300's row has another start time: a pid reused. */
+  replacementPidReusedAtEnvRead?: boolean;
   /** What a file answers to --version when asked in the seat's environment, where that differs from `versions`. */
   versionsInSeatEnv?: Record<string, string>;
   /** #3766 slice 03: what the running Claude's launch recorded (for the verified process unless `pid` says otherwise). */
@@ -413,7 +417,10 @@ function world(options: WorldOptions = {}) {
     readVersion: async (executable, env, cwd) => (versionReads++, (options.replacementChangedDuringRead && relaunched && executable === CLAUDE ? replacementSwapped = true : false), versionAsks.push({ executable, env: !!env, cwd: cwd ?? null }), options.versionUnreadable ? null
       : env && options.versionsInSeatEnv && executable in options.versionsInSeatEnv ? options.versionsInSeatEnv[executable]!
       : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
-    readEnvironment: async () => (options.seatEnv === null ? null : options.seatEnv ?? {}),
+    readEnvironment: async (pid) => {
+      if (options.replacementPidReusedAtEnvRead && pid === 300) rows = rows.map((row) => row.pid === 300 ? { ...row, startedAt: "Mon Jan  1 00:00:00 2120" } : row);
+      return options.seatEnv === null ? null : options.seatEnv ?? {};
+    },
     statFile: (path) => options.targetCtimeMs === null ? null
       : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: replacementSwapped && path === CLAUDE ? 9
         : (options.targetReplacedAtLaunch && relaunched) || (options.targetReplacedDuringRunRead && versionReads >= 2) ? 8 : 7, size: 100 },
@@ -689,6 +696,60 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(w.launchRecord()).toMatchObject({ pid: 300, startedAt: LATER, launcher: CLAUDE, executable: CLI, version: "2.1.301", by: "restart_in_place" });
     const verify = await w.service.verifyRestartInPlace({ seatRef: SEAT }) as Record<string, any>;
     expect(verify).toMatchObject({ versions: { target: "2.1.301", observedAfter: { value: "2.1.301" } } });
+  });
+
+  // The relaunch's own environment, read through readEnvironment, names the rig its PATH leads to first: here the seat link
+  // its launch put there, into a temp OpenRig home. The environment is read by pid: once pid 300 is another process after
+  // that read, the record names no rig from it.
+  it.skipIf(process.platform === "win32").each([
+    ["the replacement's record names the rig its own PATH leads to: the seat link its launch put first", false],
+    ["the replacement's record names no rig when its pid is another process's after its environment was read", true],
+  ] as const)("%s", async (_name, reusedAtEnvRead) => {
+    const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-restart-rig-")));
+    try {
+      const home = nodePath.join(root, "home");
+      const pkg = nodePath.join(root, "openrig", "cli");
+      const cli = nodePath.join(pkg, "dist", "index.js");
+      fs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+      fs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+      fs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+      const link = seatRigLinkPath(home, cli);
+      fs.mkdirSync(nodePath.dirname(link), { recursive: true });
+      fs.symlinkSync(cli, link);
+      setDaemonRigCliForTest({ cli, openrigHome: home });
+      const w = world({ seatEnv: { PATH: nodePath.dirname(link) }, replacementPidReusedAtEnvRead: reusedAtEnvRead });
+      expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 } });
+      if (!reusedAtEnvRead) expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place", rigCli: cli, rigVia: "seat-link" });
+      else {
+        expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place" });
+        expect(w.launchRecord()).not.toHaveProperty("rigCli");
+      }
+    } finally {
+      setDaemonRigCliForTest();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // rig doctor's live read adds a rig to a launch record that names none. When that lands while the restart is still reading
+  // a custom launcher's replacement's version, the restart's next write of that same process's record keeps it.
+  it("a rig added to the replacement's record between the restart's writes is kept by its next write", async () => {
+    const WRAPPER = "/home/u/bin/claude", SELECTED = "/opt/claude/current/claude", RIG = "/opt/openrig/cli/dist/index.js";
+    const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.299" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [SELECTED]: "2.1.301" }, replacementExecutable: SELECTED });
+    // The replacement's own environment (the default, empty) names no rig, so the restart's first record of it has none;
+    // right after that write, rig doctor adds the rig it read, as it does to a record naming that process and no rig.
+    const record = w.sessionRegistry.recordClaudeLaunch.bind(w.sessionRegistry);
+    let added: boolean | null = null;
+    w.sessionRegistry.recordClaudeLaunch = ((...args: Parameters<typeof record>) => {
+      record(...args);
+      if (args[1].by === "restart_in_place" && added === null) {
+        added = w.sessionRegistry.recordClaudeLaunchRigCli(w.node.id, { pid: args[1].pid, startedAt: args[1].startedAt }, { rigCli: RIG, rigVia: "seat-link" });
+      }
+    }) as typeof record;
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 }, versions: { observedAfter: { value: "2.1.301" } } });
+    expect(added).toBe(true);
+    // The version write came after the rig was added, and kept it.
+    expect(w.launchRecord()).toMatchObject({ pid: 300, startedAt: LATER, by: "restart_in_place", version: "2.1.301", rigCli: RIG, rigVia: "seat-link" });
   });
 
   it("the native installer repointed its launcher while the old version still exists: the relaunch runs the new version, not the old file", async () => {

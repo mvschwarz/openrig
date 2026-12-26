@@ -12,11 +12,12 @@ import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleD
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
-import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { formatSeatActivity as formatActivity } from "../lib/seat-activity.js";
 import type { AggregatedPayload, PerHostStatus } from "../lib/hosts/fanout-contract.js";
+import { isSeatRigState, seatRigLine, type SeatRigState } from "../lib/seat-rig-cli.js";
 
 interface PsEntry {
   rigId: string;
@@ -108,6 +109,9 @@ export interface NodeEntry {
   agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversationUnverified?: { since: string; detail: string };
+  /** A running agent seat's rig command against the daemon's (stale, broken, current or unknown). Missing on an older
+   *  daemon and for a seat that isn't a running agent. */
+  seatRig?: SeatRigState;
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
   storedSessionStatus?: string | null;
   /** A community harness's seat: its label, maintainer and declared limits. */
@@ -293,6 +297,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "identityVerdict",
   "agentSummary",
   "label",
+  "seatRig",
 ]);
 
 interface PsCliOptions {
@@ -721,6 +726,29 @@ function agentLivenessLine(seat: string, node: NodeEntry): string {
     + `wrapper; rig capture ${seat} shows the pane.`;
 }
 
+/** The lines under the nodes table for running seats whose rig command isn't the daemon's: one per stale or broken seat
+ *  (its rig and the daemon's, with versions and paths, and the next step), and, only beside those (an upgrade is under
+ *  way), one counting the seats whose rig command the daemon couldn't tell from their launch records. The JSON keeps every
+ *  unknown seat's state. A seat the daemon serves no `seatRig` for gets no line. `host`: the registered host the nodes
+ *  were read from, when it isn't this machine's daemon; a restart command then gains `--host <id>`, so it reaches that
+ *  host's daemon rather than this machine's. */
+export function seatRigLines(nodes: NodeEntry[], host?: string): string[] {
+  const lines: string[] = [];
+  let unknown = 0;
+  const onHost = <T extends { nextStep: string }>(rig: T): T => host && rig.nextStep.startsWith("rig seat restart ")
+    ? { ...rig, nextStep: `${rig.nextStep} --host ${shellQuote(host)}` } : rig;
+  for (const n of nodes) {
+    if (!isSeatRigState(n.seatRig)) continue;
+    if (n.seatRig.state === "unknown") { unknown += 1; continue; }
+    const line = seatRigLine(n.canonicalSessionName ?? n.logicalId, n.seatRig.state === "current" ? n.seatRig : onHost(n.seatRig));
+    if (line) lines.push(line);
+  }
+  if (unknown > 0 && lines.length > 0) {
+    lines.push(`Rig command: unknown for ${unknown} running seat${unknown === 1 ? "" : "s"} (rig ps reads only what a seat's launch recorded); rig doctor${host ? ` on host ${host}` : ""} reads ${unknown === 1 ? "it" : "them"} live.`);
+  }
+  return lines;
+}
+
 /** #4443: startup reads ready from the pane, while the conversation the seat was asked to resume isn't proven. */
 function conversationUnverifiedPsLine(seat: string, unverified: { since: string; detail: string }): string {
   return `Conversation (${seat}): unverified since ${unverified.since}: the runtime is ready, but the conversation it was `
@@ -896,6 +924,8 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     if (n.agentLiveness) compact.agentLiveness = n.agentLiveness;
     // #4443: the unproven conversation and its receipt, beside a ready startup.
     if (n.conversationUnverified) compact.conversationUnverified = n.conversationUnverified;
+    // A seat whose rig command is stale, broken or unknown, as served; a current one stays on --full and --fields seatRig.
+    if (n.seatRig && n.seatRig.state !== "current") compact.seatRig = n.seatRig;
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
@@ -1772,6 +1802,7 @@ async function handleNodes(
       }
     }
   }
+  for (const line of seatRigLines(humanList as NodeEntry[], remoteHost)) console.log(line);
   if (humanTruncated) {
     const remaining = filtered.length - HUMAN_NODE_BUDGET;
     console.log(`... and ${remaining} more node${remaining === 1 ? "" : "s"} (truncated at ${HUMAN_NODE_BUDGET}).`);

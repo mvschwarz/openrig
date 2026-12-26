@@ -31,6 +31,7 @@ import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
+import { readSeatRigCliReport } from "../domain/seat-rig-cli-report.js";
 
 export const seatRoutes = new Hono();
 
@@ -219,6 +220,18 @@ seatRoutes.post("/retire-held-message/:seatRef/:id", async c => {
     const entry = outbox.retire(id, actor, body.reason);
     return c.json({ entry, effect: "Retired from active quota; evidence preserved. No delivery, native consumption or work closure is asserted." });
   } catch (error) { return c.json({ error: (error as Error).message }, 409); }
+});
+
+// GET /api/seat/rig-cli — every running agent seat's rig command against the daemon's own, for `rig doctor`
+// (seat-rig-cli-report.ts): from its launch record, else read from its processes now. Report only: it refuses nothing and
+// repoints nothing. It can write one thing: when a live read is of the very process a seat's Claude launch record names
+// (pid and start time) and that record names no rig yet, the rig read is added to that record. The write is conditional
+// on the record being unchanged since it was read, and idempotent: once the record names a rig, later reads write nothing.
+seatRoutes.get("/rig-cli", async (c) => {
+  const rigRepo = c.get("rigRepo" as never) as RigRepository;
+  const sessionRegistry = c.get("sessionRegistry" as never) as SessionRegistry;
+  const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
+  return c.json(await readSeatRigCliReport({ db: rigRepo.db, sessionRegistry, ...(tmux ? { tmux } : {}) }));
 });
 
 seatRoutes.get("/status/:seatRef", async (c) => {

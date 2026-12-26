@@ -199,6 +199,11 @@ describe("P16 — domain-internal safety injections (the recurred class, pinned 
     expect(priv(contextMonitor, "compactionEnforcer")).toBeTruthy();
   });
 
+  it("the managed Claude launch is given the seat rig link, as every other seat launch has it (SeatLaunchEnvironment.seatRigBin)", () => {
+    const claude = priv<object>(contextMonitor, "claudeContextProvisioner");
+    expect(typeof priv<{ seatRigBin?: unknown }>(claude, "claudeManagedLaunch").seatRigBin).toBe("function");
+  });
+
   it.todo("51-08 (graduates at the slice fold): ContextMonitor carries usageSamples + providerWindowSampler — pin flips live when hv/51-08-telemetry lands; asserting now would pin a wiring main does not yet carry");
 
   it("ClassifierLeaseManager.isAlive is attached post-construction (the lease-liveness seam)", () => {

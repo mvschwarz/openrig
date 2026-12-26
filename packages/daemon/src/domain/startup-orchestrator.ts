@@ -36,6 +36,7 @@ import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
+import { readProcessTable } from "./process-table.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runningClaudeFile, versionOfRunningFile } from "./claude-launch-record.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
@@ -50,6 +51,7 @@ import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } fro
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
+import { launchedRigRecord } from "./seat-rig-cli.js";
 
 // Why a startup prompt's submission could not be confirmed, as told to the operator when the
 // proof line is held back.
@@ -466,6 +468,10 @@ export class StartupOrchestrator {
       }
       const process = { pid: observed.process.pid, startedAt: observed.process.startedAt,
         executablePath: observed.process.executablePath ?? await this.claudeLaunchIo.readExecutable?.(observed.process.pid).catch(() => null) ?? null };
+      // The launched process's own command line and environment, read at most once for this record.
+      let launchRead: NativeProcessLaunch | null | undefined;
+      const readLaunch = async (): Promise<NativeProcessLaunch | null> =>
+        launchRead !== undefined ? launchRead : (launchRead = await this.claudeLaunchIo.readLaunch(process.pid).catch(() => null));
       let launcher: string | null;
       let how: string;
       let reconstructed = false;
@@ -493,7 +499,7 @@ export class StartupOrchestrator {
           : `the launch named only the file it runs (${executable}), not the installation's launcher`;
         reconstructed = !!launcher && launched.launcherReconstructed === true;
       } else {
-        const launch = await this.claudeLaunchIo.readLaunch(process.pid).catch(() => null);
+        const launch = await readLaunch();
         // No executable named: the classic launch typed a bare `claude` into the pane's shell.
         const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(observed.process.command), env: launch?.env ?? null,
           cwd: cwd ?? null, executablePath: process.executablePath, typed: "claude" });
@@ -505,8 +511,18 @@ export class StartupOrchestrator {
       // Its version counts only when the file is unchanged since the process started and across the version read.
       const { version, note } = read ? await versionOfRunningFile(read, process, (file) => this.claudeLaunchIo.readVersion(file))
         : { version: null, note: "the launch's file couldn't be established" };
+      // The rig command this Claude's own PATH leads to (seat-rig-cli.ts): its seat link, or for a managed launch the first
+      // rig on the PATH it was given. rig ps and rig doctor compare it with the daemon's. Only those paths are kept from
+      // the environment. The environment read is by pid: it counts only while that pid is still this process, read again
+      // after it, so a pid another process took meanwhile adds no rig to this record.
+      const env = (await readLaunch())?.env;
+      const listed = async (): Promise<Array<{ pid: number; startedAt?: string }>> =>
+        this.listProcesses ? await this.listProcesses() : await readProcessTable();
+      const still = !!env && (await listed().catch(() => [])).some((row) => row.pid === process.pid && row.startedAt === process.startedAt);
+      const rig = still ? launchedRigRecord(env) : null;
       this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
-        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), ...(paneShell ? { paneShell } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString() });
+        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), ...(paneShell ? { paneShell } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString(),
+        ...(rig ?? {}) });
     } catch { /* unrecorded: a later restart reports the running version as unknown */ }
   }
 
