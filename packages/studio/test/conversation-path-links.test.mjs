@@ -156,3 +156,21 @@ test("paths inside every code form stay as written, each case on its own", async
   assert.doesNotMatch(inline, /\]\(&lt;\/home\/ana\/a\.txt/);
 });
 
+// The same path in code and then in prose: the code stays as written and the prose still links. Only an occurrence
+// inside code is left alone, never the same path elsewhere in the message.
+test("the same path in code and in the sentence after it: the command stays literal, the sentence links", async (t) => {
+  const P = "/home/ana/seed-swap/index.html";
+  const cases = {
+    "list fence": `- \`\`\`sh\n  cat ${P}\n  \`\`\`\n\nYour page is ${P} now.`,
+    "plain fence": `\`\`\`sh\ncat ${P}\n\`\`\`\n\nYour page is ${P} now.`,
+    "code span": `Run \`cat ${P}\` and your page is ${P} now.`,
+    "quoted fence": `> \`\`\`sh\n> cat ${P}\n> \`\`\`\n\nYour page is ${P} now.`,
+  };
+  for (const [name, src] of Object.entries(cases)) await t.test(name, async () => {
+    const out = await markdown(src, { ctx, pathLinks: true });
+    assert.match(out, /<code[^>]*>[^<]*cat \/home\/ana\/seed-swap\/index\.html/, out);
+    assert.doesNotMatch(out, /<code[^>]*>[^<]*\]\(/, "nothing made a link inside the code");
+    assert.match(out, /[Yy]our page is <a class="lnkin" href="\/files\/seed-swap\/index\.html">index\.html in Seed swap<\/a> now\./, out);
+  });
+});
+

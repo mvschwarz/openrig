@@ -68,20 +68,41 @@ export function pathLabel(p) {
 // The links withPaths makes carry this title (a private-use character, never shown: the renderer doesn't print titles), so the renderer tells
 // them from a link someone wrote, even one whose words and target are the same path.
 export const BARE_TITLE = "\uE000";
-// What's code is Marked's to say (the same lexer the render uses): every path inside a fenced or indented block, a code span (one that runs
-// over lines too) or raw HTML, in a blockquote or a list item as anywhere, stays exactly as written. A path that also appears outside code
-// in the same text stays as written there too (the quiet fallback, never a link inside code).
+// What's code is Marked's to say (the same lexer the render uses): a path inside a fenced or indented block, a code span (one that runs over
+// lines too) or raw HTML, in a blockquote or a list item as anywhere, stays exactly as written. Only that occurrence: the same path in the
+// prose around it still links.
 const BARE_PATH = /(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/gm;
-/** The raw text of every code block, code span and raw HTML in `src`, as Marked lexes it; null when it can't be lexed. @param {string} src */
-const codeTexts = (src) => {
-  try { const p = new M.Marked({ gfm: true }), out = /** @type {string[]} */ ([]); p.walkTokens(p.lexer(src), (t) => { if (t.type === "code" || t.type === "codespan" || t.type === "html") out.push(String(t.raw ?? "")); }); return out; }
-  catch { return null; }
+/**
+ * Where Marked's code is in `src`: { spans: [start, end) for each line of each code, codespan and html token, found in document order (the
+ * lexer's walk), each from where the last one ended; inside a blockquote or list item a token's lines lose their prefix, so each line is
+ * found on its own), whole: the raw text of any token a line of which couldn't be found, whose paths then stay as written everywhere (never
+ * a link inside code) }. null when it can't be lexed. @param {string} src
+ */
+const codeSpans = (src) => {
+  try {
+    const p = new M.Marked({ gfm: true }), spans = /** @type {[number, number][]} */ ([]), whole = /** @type {string[]} */ ([]);
+    let at = 0;
+    p.walkTokens(p.lexer(src), (t) => {
+      if (t.type !== "code" && t.type !== "codespan" && t.type !== "html") return;
+      const raw = String(t.raw ?? ""), found = /** @type {[number, number][]} */ ([]);
+      let from = at;
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        const j = src.indexOf(line, from);
+        if (j < 0) { whole.push(raw); return; }
+        found.push([j, j + line.length]); from = j + line.length;
+      }
+      spans.push(...found); at = from;
+    });
+    return { spans, whole };
+  } catch { return null; }
 };
 export const withPaths = (text, found, keep = () => false) => {
-  const src = String(text ?? ""), code = codeTexts(src);
+  const src = String(text ?? ""), code = codeSpans(src);
   if (!code) return src;   // not lexed: nothing is made a link, never one inside code
-  return src.replace(BARE_PATH, (all, pre, p) => {
-    if (pre === "(" || keep(p) || code.some((c) => c.includes(p))) return all;
+  return src.replace(BARE_PATH, (all, pre, p, off) => {
+    const a = off + pre.length, b = a + p.length;
+    if (pre === "(" || keep(p) || code.spans.some(([x, y]) => a < y && b > x) || code.whole.some((c) => c.includes(p))) return all;
     found?.add(p);
     return `${pre}[${p}](<${p}> "${BARE_TITLE}")`;
   });
