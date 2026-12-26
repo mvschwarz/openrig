@@ -172,8 +172,8 @@ rig network connect grok@research --hub <url> --token-file <file> --as grok@rese
 - **It can send work to the network** with `rig_network_request` and a `peer`.
 - **Both network calls need its grant to offer `rig_network_request`.** A rig grant (`rig mcp token add <name> --seat
   <seat> --rig <rig>`, as in step 3) does. A grant limited with `--allow`, or a grant service's `objects`, doesn't, because no
-  object action names it. Such a member can still claim and close imported work that needs no decision, but it can't take
-  the item's step for asking the requester: give it a rig grant if its network work may need a decision.
+  object action names it. Such a member can't take the item's step for asking the requester (with `queue:claim,update` it
+  can still claim and close work that needs no decision): give it a rig grant if its network work may need a decision.
 - **On a hub that keeps files,** a file its close names in `evidenceRef` goes with the answer, as a seat's does (see
   [A file with an answer](network-connector.md#a-file-with-an-answer)). The file must already be inside a shared root on
   this machine that the member's grant may attach from, so its item gives no step for sending one.

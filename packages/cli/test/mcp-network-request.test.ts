@@ -39,6 +39,8 @@ describe("MCP network request through the existing daemon route", () => {
   let db: Database.Database, home: string, queue: QueueRepository, bindings: NetworkBindingStore, binding: NetworkBinding;
   let server: ServerType, url: string, hub: HubSession;
   let hubRefusal: HubError | null, loseReply: boolean, requesterQuestions: boolean;
+  /** Runs while the hub is asked whom a peer name is, between the caller's check and the request's record. */
+  let duringTeamRead: (() => void) | null;
   const items = new Map<string, HubItem>();
   const closers: Array<() => Promise<void>> = [];
   let creates: number;
@@ -61,11 +63,11 @@ describe("MCP network request through the existing daemon route", () => {
     setup.sessionRegistry.registerSession(node.id, SEAT);
     bindings = new NetworkBindingStore(db, home);
     binding = bindings.create({ session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "fixture-token", connection: CONNECTION, network: NETWORK });
-    items.clear(); creates = 0; destinations = []; hubRefusal = null; loseReply = false; requesterQuestions = true;
+    items.clear(); creates = 0; destinations = []; hubRefusal = null; loseReply = false; requesterQuestions = true; duringTeamRead = null;
     hub = {
       offers: async (_tool, property) => property !== "requesterOf" || requesterQuestions,
       listOwned: async () => [], claim: async () => {}, note: async () => {}, close: async () => {}, end: async () => {},
-      team: async () => ({ you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }),
+      team: async () => { duringTeamRead?.(); return { you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }; },
       show: async (id) => { const item = items.get(id); if (!item) throw new HubError("refused", "No such item", "qitem_not_found"); return item; },
       create: async (input) => {
         if (hubRefusal) throw hubRefusal;
@@ -311,6 +313,37 @@ describe("MCP network request through the existing daemon route", () => {
     const sent = await allowed.call("rig_network_request", { ...request, binding: address });
     expect(sent.error).toBe(false);
     expect(creates).toBe(1);
+  });
+
+  // An older session name finds its node, whatever rig that node's seat is in now: the grant is checked against the seat the
+  // request would be recorded for, the binding's current one.
+  it("checks a binding named by an older session name against the seat it has now", async () => {
+    const registry = new SessionRegistry(db);
+    registry.registerSession(binding.nodeId, "earlier@alpha");
+    registry.registerSession(binding.nodeId, SEAT);
+    registry.updateBinding(binding.nodeId, { tmuxSession: SEAT });
+    expect(bindings.find("earlier@alpha")?.id).toBe(binding.id);
+    const alpha = await connect({ seat: "caller@alpha", access: { principal: "scoped", owner: false, rigs: ["alpha"], roots: [], workspace: false } });
+    expect((await alpha.call("rig_network_request", { ...request, binding: "earlier@alpha" })).data.code).toBe("out_of_scope");
+    expect((await alpha.call("rig_network_request", { binding: "earlier@alpha", requesterOf: "work-of-agent", requestId: "q-earlier", body: "Which hall?" })).data.code).toBe("out_of_scope");
+    expect(creates).toBe(0);
+    expect(queue.getById(request.requestId)).toBeNull();
+  });
+
+  // A binding carried to another seat after the caller's check records nothing for that seat: the check and the record are
+  // about one binding on one seat.
+  it("records nothing when the binding is carried to another seat while the request is being made", async () => {
+    const setup = createTestApp(db, { appDeps: { queueRepo: queue } });
+    const beta = setup.rigRepo.createRig("beta");
+    const other = setup.rigRepo.addNode(beta.id, "agent", { runtime: "codex" });
+    setup.sessionRegistry.registerSession(other.id, "agent@beta");
+    duringTeamRead = () => { db.prepare("UPDATE network_bindings SET node_id = ?, local_session = ? WHERE id = ?").run(other.id, "agent@beta", binding.id); };
+    const { call } = await connect({ seat: "caller@lab", access: { principal: "scoped", owner: false, rigs: ["lab"], roots: [], workspace: false } });
+    const moved = await call("rig_network_request", { ...request, binding: SEAT });
+    expect(moved.error).toBe(true);
+    expect(moved.data.code).toBe("binding_moved");
+    expect(creates).toBe(0);
+    expect(queue.getById(request.requestId)).toBeNull();
   });
 
   it("keeps an unknown binding in the caller's scope readable as not found", async () => {

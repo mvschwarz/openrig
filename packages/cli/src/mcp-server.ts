@@ -976,7 +976,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_chatroom_send", routes: ["POST /api/rigs/:rigId/chat/send"], effect: "additive", access: "work" },
   { tool: "rig_chatroom_watch", routes: ["GET /api/rigs/:rigId/chat/history"], effect: "read", access: "work" },
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
-  { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
+  { tool: "rig_network_request", routes: ["GET /api/network/bindings/:id", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
   { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /api/attention"], effect: "additive", access: "work" },
   { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key", "POST /api/queue/answer-conversations/:conversationId/:action"], effect: "read", access: "work" },
   { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
@@ -2248,30 +2248,30 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const ref = binding ?? sender.session ?? seatOf();
         if (!ref) return errorResult("Name a network binding or connected seat in binding; this MCP caller has no seat configured.",
           "binding_required", "Name a network binding or connected seat in binding; this MCP caller has no seat configured.");
-        // The binding the request goes through: for a scoped caller, the one its grant was checked against, sent by its id.
+        // The binding the request goes through: for a scoped caller, the one the daemon resolves the name to (by its own order:
+        // an id, a seat's current or older session name, an address), checked against the seat a request through it is
+        // recorded for now, then sent by its id with that seat's node, so the daemon records nothing if it moved meanwhile.
         let target = ref;
+        let expectedNode: string | undefined;
         if (scope) {
-          const listed = await client.get("/api/network/bindings");
-          if (listed.status >= 400) return mapResult(listed);
-          const bindings = (listed.data as { bindings?: Array<{ id: string; localSession: string; hubSeat?: string; state?: string }> } | null)?.bindings ?? [];
-          // In the daemon's order (NetworkBindingStore.find): an id, an active binding's seat, then the one active binding with
-          // that network address, whose rig part is the hub's naming, not the local seat's rig.
-          const active = bindings.filter((b) => b.state === "active");
-          const byAddress = active.filter((b) => b.hubSeat === ref);
-          const bySeat = bindings.find((b) => b.id === ref) ?? active.find((b) => b.localSession === ref);
-          const byNetworkAddress = bySeat ? undefined : byAddress.length === 1 ? byAddress[0] : undefined;
-          const selected = bySeat ?? byNetworkAddress;
-          // The route also accepts recorded and derived seat names, beyond the binding's saved display name: a seat's name
-          // carries its own rig, so the name itself is checked.
-          if (!scope.session(selected?.localSession ?? ref)) return outOfScope(`Binding ${ref}`);
-          // An address is sent as the binding just checked, so the daemon can't resolve it to another one meanwhile.
-          if (byNetworkAddress) target = byNetworkAddress.id;
+          const resolved = await client.get(`/api/network/bindings/${encodeURIComponent(ref)}`);
+          if (resolved.status >= 400) {
+            // A name that resolves to nothing (or to no one binding) is answered as before: out of scope by its own spelling,
+            // else the daemon's words.
+            if (!scope.session(ref)) return outOfScope(`Binding ${ref}`);
+            return mapResult(resolved);
+          }
+          const found = resolved.data as { binding: { id: string; nodeId: string }; seat: string };
+          if (!scope.session(found.seat)) return outOfScope(`Binding ${ref}`);
+          target = found.binding.id;
+          expectedNode = found.binding.nodeId;
         }
         const conversation = !access && !inManagedSeat() && sender.session === seatOf();
         const key = conversation ? options.conversationKey?.() ?? null : null;
         const auto = conversation && (!!key || !sender.session);
         const res = await client.post(`/api/network/bindings/${encodeURIComponent(target)}/requests`, {
           ...(requesterOf !== undefined ? { requesterOf } : { peer }), requestId, body, summary,
+          ...(expectedNode ? { expectedNode } : {}),
           ...(auto ? { returnRoute: "auto", ...(key ? { tags: [conversationKeyTag(key)] } : {}) } : {}),
         }, { headers: operatorAuthHeaders(), timeoutMs: 45_000 });
         if (res.status >= 400) return mapResult(res);
