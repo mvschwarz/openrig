@@ -154,3 +154,17 @@ test("a network-only machine's location key can't collide with a paired machine'
   assert.equal(m.locations.find((l) => l.unrouted)?.key, "m:directory:vps-1");
   forgetMachines();
 });
+
+// The name is a fallback only when it names one machine of all this Studio knows: a paired machine and a network-only one both named Twin
+// leave the agent in Other computers (its name can't say which), and so does an agent whose address names a machine read here.
+test("the name match counts every machine, read or not: a paired machine with the same name leaves the agent in Other computers", () => {
+  const paired = { machine: { id: "twin-a", name: "Twin", machineId: "host-1111aaaa" }, agents: [] };
+  const m = buildModel({ hereName: "Maya's Mac", agents: HERE, net: NET, others: [paired, unrouted("box-b", "Twin")] });
+  assert.equal(m.locations.find((l) => l.unrouted)?.rows.length, 0, "two machines named Twin: no guess");
+  assert.ok(m.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.name === "twin-a"));
+  const here = buildModel({ hereName: "Twin", agents: HERE, net: NET, others: [unrouted("box-b", "Twin")] });
+  assert.equal(here.locations.find((l) => l.unrouted)?.rows.length, 0, "this machine is named Twin too: no guess");
+  const addressed = { ...NET, agents: [{ id: "t2", name: "twin-b", app: "openrig", place: "Twin", address: "twin-b@lab@host-1111aaaa", lastCallAt: ago(1) }] };
+  const named = buildModel({ hereName: "Maya's Mac", agents: HERE, net: addressed, others: [{ ...paired, machine: { ...paired.machine, name: "Lab box" } }, unrouted("box-b", "Twin")] });
+  assert.equal(named.locations.find((l) => l.unrouted)?.rows.length, 0, "its address names the paired machine: never placed under another by name");
+});
