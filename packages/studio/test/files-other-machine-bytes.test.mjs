@@ -144,7 +144,7 @@ test("another machine's film from this Studio's mirror: the same file is served 
   assert.equal(seen.filter((p) => p.startsWith("/api/files/asset")).length, 0, "no bytes read through");
   const far = await fetch(`${base}/api/studio/files/raw?root=m%3Alaptop%3Awork&path=films%2Folder.mp4`); await far.arrayBuffer();
   assert.ok(seen.some((p) => p.startsWith("/api/files/asset") && p.includes("older.mp4")), "a copy that differs reads through");
-  assert.equal(seen.filter((p) => p.startsWith("/api/files/list")).length, 1, "one listing of the folder for both files and every part");
+  assert.equal(seen.filter((p) => p.startsWith("/api/files/list")).length, 2, "each read asks that machine's listing now");
   LISTED.films = [];
 });
 

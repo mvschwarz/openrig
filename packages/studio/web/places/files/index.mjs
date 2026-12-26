@@ -54,7 +54,7 @@ export const FWORDS = Object.freeze({
   // Opening it to edit: only a whole text file with its version known can be saved without overwriting a change made since.
   cantEdit: "This file can't be edited here: open it again, or change it on its own machine.",
   noMachineFolders: (/** @type {string} */ m) => `${m} shares no folders.`,
-  openThere: (/** @type {string} */ m) => `This didn't come through from ${m}, whose OpenRig may need an update. Open it on ${m} itself.`,
+  openThere: (/** @type {string} */ m) => `This didn't come through from ${m}. Open it on ${m} itself, or try again in a moment.`,
   readOnly: (/** @type {string} */ m) => `Read only: change it on ${m}.`,
   // A machine's row in the sidebar when its folders aren't listed: why, in two words.
   metaOlder: "needs a newer OpenRig", metaNone: "no folders shared", metaUnreachable: "not reachable", metaUnread: "not read",
@@ -152,9 +152,10 @@ export function table(rows) {
 export function pageTpl(name, url, text, truncated = false, { compact = false } = {}) {
   // compact: the shell's side viewer, whose head already offers Open full (one way out, not two); Files' own view keeps Open the page.
   // allow-scripts, never with allow-same-origin: a page styled by its own script (a Tailwind tag, which agents' pages often use) drew bare
-  // in a frame with no scripts. Its scripts run in an opaque origin, never as Studio: no cookies, no storage, no reach into this page. The
-  // file server's own policy (the SDK's sandbox allow-scripts) still applies on top.
-  return html`<iframe title=${name} src=${url} sandbox="allow-scripts" referrerpolicy="no-referrer" style="display:block;width:100%;height:70vh;min-height:320px;border:0;background:white"></iframe>${compact ? nothing : html`<p class="sub"><a class="or-link" href=${url} target="_blank" rel="noopener">Open the page<span class="vh"> (opens in a new tab)</span></a></p>`}<details><summary>Show the source</summary><pre class="term" style="white-space:pre-wrap;box-shadow:none">${text}</pre>${truncated ? html`<p class="sub">Showing the start of this file.</p>` : ""}</details>`;
+  // in a frame with no scripts. Its scripts run in an opaque origin, never as Studio: no cookies, no storage, no reach into this page. Its
+  // forms and printing too (allow-forms allow-modals), as the page's own answer allows them (formsWithScripts): the frame's sandbox would
+  // otherwise block a form before its submit handler runs. The file server's own policy still applies on top.
+  return html`<iframe title=${name} src=${url} sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer" style="display:block;width:100%;height:70vh;min-height:320px;border:0;background:white"></iframe>${compact ? nothing : html`<p class="sub"><a class="or-link" href=${url} target="_blank" rel="noopener">Open the page<span class="vh"> (opens in a new tab)</span></a></p>`}<details><summary>Show the source</summary><pre class="term" style="white-space:pre-wrap;box-shadow:none">${text}</pre>${truncated ? html`<p class="sub">Showing the start of this file.</p>` : ""}</details>`;
 }
 
 async function view(el, root, path, ctx, signal, { compact = false } = {}) {
@@ -175,8 +176,13 @@ async function view(el, root, path, ctx, signal, { compact = false } = {}) {
       const t = await ctx.api(filesUrl("tree", root, path.split("/").slice(0, -1).join("/")), { signal, fresh: true });
       if (signal.aborted) return;
       if (unanswered(t)) tryAgain(el, t.why, () => view(el, root, path, ctx, signal, { compact }), false);
-      // Another machine answered for its folder but not its bytes (an OpenRig there that doesn't send them yet): where it opens.
-      else if (mr) await openThere();
+      else if (mr) {
+        // Another machine answered for its folder but not these bytes: that read's own words (too slow, not reached, not available there,
+        // a sign-in refused), asked once for its first byte; only a read that says nothing falls back to where it opens.
+        const b = await ctx.api(rawUrl(root, path), { signal, fresh: true, headers: { range: "bytes=0-0" } }); if (signal.aborted) return;
+        if (b?.ok === false && typeof b.why === "string" && b.why) tryAgain(el, b.why, () => view(el, root, path, ctx, signal, { compact }), false);
+        else await openThere();
+      }
     }, { once: true });
     return;
   }

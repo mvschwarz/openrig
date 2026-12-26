@@ -212,6 +212,20 @@ test("another machine's bytes: an open-ended range is one bounded chunk; a slow,
   assert.deepEqual(await call("bytes=0-"), { status: 409, body: { ok: false, why: "Rosa's laptop's files need a newer OpenRig on this machine or on Rosa's laptop." } });
   answer = failed(404, { error: "not_found" });
   assert.deepEqual(await call("bytes=0-"), { status: 404 }, "really not there: as before");
+  // That machine answered, and said no: in its own words, as its other reads say them, never "couldn't be reached".
+  answer = failed(400, { error: "path_escape" });
+  assert.deepEqual(await call("bytes=0-"), { status: 404, body: { ok: false, why: "This file isn't available on Rosa's laptop." } });
+  answer = failed(502, { error: "remote_read_failed", failureClass: "auth-failed" });
+  assert.deepEqual(await call("bytes=0-"), { status: 502, body: { ok: false, why: "This Studio couldn't sign in to Rosa's laptop's OpenRig just now." } });
+  answer = failed(503, { error: "files_routes_unavailable" });
+  assert.deepEqual(await call("bytes=0-"), { status: 503, body: { ok: false, why: "Rosa's laptop's OpenRig doesn't share files." } });
+  answer = failed(500, { error: "read_failed" });
+  assert.deepEqual(await call("bytes=0-"), { status: 502, body: { ok: false, why: "This file isn't available on Rosa's laptop." } });
+  // A machine Core lists as down, behind an older Core that refuses before dialing: down, never "needs a newer OpenRig".
+  const DOWN = { machines: async () => ({ machines: [{ id: "laptop", name: "Rosa's laptop", reach: "unreachable" }] }) };
+  answer = failed(403, { error: "read_through_path_not_allowed" });
+  { let out; await createMachineFiles({ machines: DOWN })({ method: "GET", url: "/laptop/raw?root=m%3Alaptop%3Afilms&path=reel.mp4", headers: {} }, null, { path: "/laptop/raw", daemon, json: (status, body) => { out = { status, body }; }, bytes: async () => { out = "bytes"; }, noBytes: (status) => { out = { status }; } });
+    assert.deepEqual(out, { status: 503, body: { ok: false, why: "Rosa's laptop couldn't be reached just now." } }); }
   assert.equal((await import("../server/places/machinefiles.mjs")).RAW_CHUNK, RAW_CHUNK, "the part, about 3-6 s of the read-through");
 });
 
@@ -252,7 +266,7 @@ test("another machine's bytes from this Studio's mirror: served here when the co
   const raws = [], lists = [];
   const daemon = { get: async (p) => { if (p.startsWith("/api/files/list?")) { lists.push(p); return { status: 200, body: { entries: listed } }; } return { status: 404, body: {} }; },
     raw: async (p, headers) => { raws.push([p, headers?.range ?? null]); return new Response("far", { status: 200, headers: { "content-type": "video/mp4" } }); } };
-  const h = createMachineFiles({ machines: MACHINES, mirrorListMs: 0 });
+  const h = createMachineFiles({ machines: MACHINES });
   const call = async (p, range, m = mirror) => { let out; const url = `/laptop/raw?root=m%3Alaptop%3Awriting&path=${encodeURIComponent(p)}`;
     await h({ method: "GET", url, headers: range ? { range } : {} }, null, { path: "/laptop/raw", daemon, mirror: m, json: (status, body) => { out = { status, body }; },
       bytes: async (r, rel) => { out = { status: r.status, range: r.headers.get("content-range"), length: r.headers.get("content-length"), body: await r.text(), rel }; },
@@ -290,8 +304,9 @@ test("another machine's bytes from this Studio's mirror: served here when the co
 
 // The mirror's check, taken further: one machine's listing never answers for another's copy; only a plain file there is
 // ever served from a copy (a link there is that machine's Core's call: it reads through); a copy that can't be opened here reads
-// through, never a broken answer; one folder is one listing however its path is spelled.
-test("the mirror check: per machine, plain files only, an unreadable copy reads through, one listing per folder", async (t) => {
+// through, never a broken answer; every read asks that machine's listing now (a file changed there since is never served from an older
+// copy), one folder however its path is spelled; and a copy changed here while that listing was read reads through.
+test("the mirror check: per machine, plain files only, an unreadable copy reads through, that machine asked on every read, a copy changed meanwhile reads through", async (t) => {
   const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
   const when = new Date("2026-12-20T10:00:00.000Z"), iso = when.toISOString();
   const put = (f, s) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, s); fs.utimesSync(f, when, when); };
@@ -316,10 +331,18 @@ test("the mirror check: per machine, plain files only, an unreadable copy reads 
     const locked = { get: async () => ({ status: 200, body: { entries: [{ name: "locked.txt", type: "file", size: 4, mtime: iso }] } }), raw: async () => new Response("far") };
     assert.equal((await run(createMachineFiles({ machines: TWO }), locked, "a", "locked.txt", path.join(d, "C"))).body, "far");
   }
-  // One folder, many spellings of its path: one listing.
-  put(path.join(d, "P/s/x.txt"), "AAAA"); let n = 0;
-  const count = { get: async () => { n++; return { status: 200, body: { entries: [] } }; }, raw: async () => new Response("far") };
+  // Every read asks that machine now, for the folder as itself however its path is spelled; a file changed there since the last read
+  // (the same size, a later time) reads through, never the older copy.
+  put(path.join(d, "P/s/x.txt"), "AAAA"); const asked = []; let listedAt = iso;
+  const count = { get: async (p) => { asked.push(new URL(p, "http://x").searchParams.get("path")); return { status: 200, body: { entries: [{ name: "x.txt", type: "file", size: 4, mtime: listedAt }] } }; }, raw: async () => new Response("NEWER") };
   const hp = createMachineFiles({ machines: TWO });
-  for (let i = 1; i <= 20; i++) await run(hp, count, "a", `s${"/.".repeat(i)}/x.txt`, path.join(d, "P"));
-  assert.equal(n, 1, `${n} listings for one folder`);
+  for (let i = 1; i <= 3; i++) assert.equal((await run(hp, count, "a", `s${"/.".repeat(i)}/x.txt`, path.join(d, "P"))).body, "AAAA");
+  assert.deepEqual(asked, ["s", "s", "s"], "every read lists that folder now, as itself");
+  listedAt = "2026-12-20T10:00:05.000Z";
+  assert.equal((await run(hp, count, "a", "s/x.txt", path.join(d, "P"))).body, "NEWER", "changed there since: read through, never the older copy");
+  // The copy changed here while that machine's listing was read (the same length, a new time): not the file that was checked.
+  put(path.join(d, "Q/y.txt"), "AAAA");
+  const racing = { get: async () => { const f = path.join(d, "Q/y.txt"), later = new Date("2026-12-20T10:00:09.000Z"); fs.writeFileSync(f, "BBBB"); fs.utimesSync(f, later, later);
+    return { status: 200, body: { entries: [{ name: "y.txt", type: "file", size: 4, mtime: iso }] } }; }, raw: async () => new Response("far") };
+  assert.equal((await run(createMachineFiles({ machines: TWO }), racing, "a", "y.txt", path.join(d, "Q"))).body, "far");
 });

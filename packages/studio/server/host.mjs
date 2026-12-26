@@ -4074,8 +4074,6 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
   };
 }
 
-/** One file's bytes, from a Files answer (this machine's studio-host, or a paired machine's through Core), with its own type and Range,
- *  and the sandbox every team-made page or picture opens in. @param {any} res @param {Response} r @param {string} rel */
 /** Another machine's bytes are typed here, from the file's name, never as that machine's answer says: a page shows as a page (Core answers
  *  html, css and js as text/plain), and nothing it sends (its type, its policy, its sniffing header) decides how this Studio's origin runs
  *  it. Anything unknown is bytes. */
@@ -4105,20 +4103,23 @@ function sendForeignBytes(res, r, rel) {
   return pipeBody(res, r.body);
 }
 
+/** One file's bytes, from a Files answer (this machine's studio-host, or a paired machine's through Core), with its own type and Range,
+ *  and the sandbox every team-made page or picture opens in. Another machine's bytes go to sendForeignBytes. @param {any} res
+ *  @param {Response} r @param {string} rel */
 async function sendBytes(res, r, rel, { foreign = false } = {}) {
   if (foreign) return sendForeignBytes(res, r, rel);
   const h = passHeaders(r, ["content-type", "content-length", "content-range", "accept-ranges", "content-security-policy", "x-content-type-options"]);
-  // Older studio-host exports use octet-stream for PDFs. Keep the byte/range stream, but require the browser's PDF parser (never HTML).
-  if (/\.pdf$/i.test(rel)) h["content-type"] = "application/pdf";
+  // Older studio-host exports use octet-stream for PDFs, and the file server sends some sounds untyped (.ogg): a picture, film, sound or
+  // PDF it didn't type as one is named from its file, so the browser's viewer or player takes it. Keep the byte/range stream; never HTML.
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(rel)?.[1] ?? "").toLowerCase();
+  const named = Object.hasOwn(FOREIGN_TYPE, ext) ? FOREIGN_TYPE[/** @type {keyof typeof FOREIGN_TYPE} */ (ext)] : "";
+  if (named && FOREIGN_MEDIA.test(named) && !FOREIGN_MEDIA.test(String(h["content-type"] ?? ""))) h["content-type"] = named;
   // A page or picture a team made always opens in its own opaque origin: never as Studio (no Studio cookies or same-origin API), no
   // forms, no top navigation. The file server's own policy is kept (the SDK's is `sandbox allow-scripts` for html, so a page's own
   // scripts run in that opaque origin); when it sends none, plain `sandbox` applies, which also stops scripts.
-  // By its name; and another machine's bytes also by the type they were answered with (x.png answered as html is sandboxed the same).
-  // This machine's Files names a file's type from its name.
-  const risky = /\.(html?|svg)$/i.test(rel) || (foreign && /html|svg|xml/i.test(String(h["content-type"] ?? "")));
+  // By its name: this machine's Files names a file's type from its name.
+  const risky = /\.(html?|svg)$/i.test(rel);
   if (risky && !h["content-security-policy"]) h["content-security-policy"] = "sandbox";
-  // Another machine's bytes always carry a sandbox: its own policy is kept only with one added when it has none.
-  else if (risky && foreign && !/(^|;)\s*sandbox\b/i.test(String(h["content-security-policy"]))) h["content-security-policy"] = `${h["content-security-policy"]}; sandbox`;
   // A page whose own scripts run (the file server's `sandbox allow-scripts`) gets its forms and printing too (a team's
   // "Make my summary" form, with a submit listener that calls preventDefault, did nothing: a sandbox without allow-forms blocks the
   // submission before the submit event fires). It adds nothing scripts and links can't already do in that opaque origin: still no Studio
@@ -4157,6 +4158,8 @@ export async function pipeBody(res, body) {
   if (!body) { res.end(); return; }
   let rd; try { rd = body.getReader(); } catch { res.destroy(); return; }
   const leave = () => { rd.cancel().catch(() => {}); };
+  // A browser that left before this began (an abandoned seek): its close has already fired, so the read from Core is cancelled here.
+  if (res.destroyed) { leave(); return; }
   res.once("close", leave);
   try {
     // Only as fast as the reader takes it: a reader that stops never makes this hold the rest of the body in memory.

@@ -4,7 +4,8 @@
 // focus kept, markup in any value drawn as text, the viewer (text, Markdown, PDF, pictures), Files not answering said with Try again, and
 // leaving (abort) stopping the draw. It also carries the Node tests that drew Files with stand-in elements before (a files-not-answering
 // test and a PDF view test).
-import files from "/web/places/files/index.mjs";
+import files, { pageTpl } from "/web/places/files/index.mjs";
+import { render } from "/web/shell/tpl.mjs";
 import { api } from "/web/shell/api.mjs";
 
 const XSS = "<img src=x onerror=alert(1)>";
@@ -101,6 +102,19 @@ window.harness.run = async () => {
     // These bytes don't exist here: the player's failed load asks the folder fresh, as a picture's does. Let it land in this step.
     await new Promise((r) => { a?.addEventListener("error", r, { once: true }); a?.addEventListener("loadedmetadata", r, { once: true }); setTimeout(r, 1500); }); await wait(50);
   }
+  // Another machine's picture whose bytes don't come: the read's own words (too slow, not reached, not available there) with Try again,
+  // never a guess that its OpenRig needs an update.
+  { const v = fresh("main"), slow = "This file took too long to come from Rosa's laptop.";
+    const c = ctxOf((u) => (u.includes("/raw") ? { ok: false, status: 504, why: slow } : u.includes("/tree") && /[?&]path=(&|$)/.test(u) ? { entries: [{ name: "shot.png", dir: false }] } : { ok: false, status: 404 }));
+    await files.main(v, { root: "m:laptop:work", path: "shot.png" }, c, sig());
+    await new Promise((r) => { const i = v.querySelector("#fv img"); if (!i) r(); i?.addEventListener("error", r, { once: true }); setTimeout(r, 1500); }); await wait(150);
+    check("another machine's picture that doesn't come: that read's own words, with Try again", v.textContent.includes(slow) && !!v.querySelector("#fv [data-retry]") && !/may need an update/.test(v.textContent), v.textContent.slice(0, 300)); }
+  // A page's own form, in the preview: its scripts run and its submit goes through (its handler runs), still never as this Studio.
+  { const box = fresh("main"), page = URL.createObjectURL(new Blob(['<form><button>Go</button></form><script>document.forms[0].addEventListener("submit", (e) => { e.preventDefault(); parent.postMessage("form-submitted", "*"); }); document.forms[0].requestSubmit();<\/script>'], { type: "text/html" }));
+    const got = new Promise((r) => { const on = (e) => { if (e.data === "form-submitted") { removeEventListener("message", on); r(true); } }; addEventListener("message", on); setTimeout(() => r(false), 1500); });
+    render(pageTpl("form.html", page, ""), box);
+    check("a page's own form in the preview: its submit handler runs", await got, box.querySelector("iframe")?.getAttribute("sandbox"));
+    URL.revokeObjectURL(page); }
   check("a file in the main area: its name, and Download", v.querySelector(".v2-title")?.textContent === "report.pdf"
     && v.querySelector('.v2-switches a[download="report.pdf"]')?.getAttribute("href") === "/api/studio/files/raw?root=media&path=report.pdf");
   v = await fileView("report.pdf", 415, true);
@@ -178,7 +192,7 @@ window.harness.run = async () => {
   pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
   check("Edit: the whole text in a box, with Save and Cancel", pv.querySelector("textarea[data-file-text]")?.value === "first line\n" && pv.querySelector("[data-file-save]") && pv.querySelector("[data-file-cancel]"));
   type(pv, "first line\nsecond line from the browser\n"); pv.querySelector("[data-file-save]").click();
-  await until(() => /Saved on Lab box\./.test(pv.textContent));
+  await until(() => /Saved on Lab box\./.test(pv.textContent) && /second line from the browser/.test(pv.textContent));   // its new text comes a moment after
   check("Save: one write, this Studio's own route, with the version it was opened at", A.posts.length === 1 && A.posts[0].root === "m:lab:notes" && A.posts[0].path === "plan.md" && A.posts[0].baseMtime === 1000 && A.posts[0].content === "first line\nsecond line from the browser\n", JSON.stringify(A.posts));
   check("Save: the machine holds one new version, and the page says it's saved and shows the new text", A.versions === 2 && /Saved on Lab box\./.test(pv.textContent) && /second line from the browser/.test(pv.textContent) && !pv.querySelector("textarea"), pv.textContent);
   // A stale save: opened at one version, the file changed there before Save.

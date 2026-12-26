@@ -21,16 +21,17 @@ export function mirrorFile(mirror, rel) {
   } catch { return null; }
 }
 
-/** The copy as an answer, opened first: null when it can't be opened here or isn't the file that was checked any more (so the read goes
+/** The copy as an answer, opened first: null when it can't be opened here or isn't the file that was checked any more (the same device,
+ *  inode, size and change time as when it was compared, so a copy changed meanwhile reads through; the read goes
  *  through instead, never a broken answer after its headers). A range is answered as at most one part from its start (an open range, or
  *  one longer than `part`, as the far machine's are), so a player asks for the next itself; 416 past the end; no range is the whole file,
  *  sent only as fast as the reader takes it (pipeBody).
- *  @param {{ file: string, size: number, dev: number, ino: number }} copy @param {unknown} range @param {number} part */
+ *  @param {{ file: string, size: number, mtimeMs: number, dev: number, ino: number }} copy @param {unknown} range @param {number} part */
 export function localAnswer(copy, range, part) {
   let fd;
   try { fd = fs.openSync(copy.file, "r"); } catch { return null; }
   let st; try { st = fs.fstatSync(fd); } catch { st = null; }
-  if (!st || !st.isFile() || st.dev !== copy.dev || st.ino !== copy.ino || st.size !== copy.size) { try { fs.closeSync(fd); } catch { /* gone */ } return null; }
+  if (!st || !st.isFile() || st.dev !== copy.dev || st.ino !== copy.ino || st.size !== copy.size || st.mtimeMs !== copy.mtimeMs) { try { fs.closeSync(fd); } catch { /* gone */ } return null; }
   const size = st.size, head = { "accept-ranges": "bytes" };
   const stream = (/** @type {{ start?: number, end?: number }} */ o = {}) => Readable.toWeb(fs.createReadStream("", { fd, autoClose: true, ...o }));
   const m = typeof range === "string" ? /^bytes=(\d*)-(\d*)$/.exec(range) : null;

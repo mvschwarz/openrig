@@ -73,10 +73,9 @@ const unreachable = (/** @type {any} */ r) => !r || r.status === 0 || ((r.status
 export const readFailureOf = (r) => unreachable(r) ? "unreachable" : older(r) ? "older" : failureOf(r) === "auth-failed" ? "refused"
   : r.status === 503 && r.body?.error === "files_routes_unavailable" ? "none" : "answer";
 
-/** @param {{ machines?: any, mirrorListMs?: number }} [o] mirrorListMs: how long one folder's listing there is trusted for the mirror check. */
-export function createMachineFiles({ machines = machinesDefault, mirrorListMs = 60_000 } = {}) {
+/** @param {{ machines?: any }} [o] */
+export function createMachineFiles({ machines = machinesDefault } = {}) {
   /** Folder listings from that machine, kept a moment for the mirror check (a film asks for many parts in a row). */
-  /** @type {Map<string, { at: number, entries: any[] | null }>} */ const lists = new Map();
   return async function handle(/** @type {any} */ req, /** @type {any} */ res, /** @type {any} */ { path: p, daemon, json, by = null, body = null, bytes = null, noBytes = null, mirror = null }) {
     const m = /^\/([^/]+)\/(roots|tree|read|versions|raw|write|resolve)$/.exec(p ?? ""); if (!m) return false;
     if (m[2] === "write" ? req.method !== "POST" : req.method !== "GET") return false;
@@ -179,21 +178,16 @@ export function createMachineFiles({ machines = machinesDefault, mirrorListMs = 
         const copy = mirrorFile(mirror, rel);
         if (copy === "outside") return json(404, { ok: false, why: MWORDS.notHere(name) }), true;
         if (copy) {
-          // One folder is one listing, however its path is spelled (s/./x and s/x), per machine (two machines may each share a "writing").
+          // That machine's listing of the folder, asked now on every read (as itself, however its path is spelled): a file changed there since
+          // the last read is never served from an older copy. A machine that can't be asked reads through, and says so.
           const norm = rel.split("/").filter((x) => x && x !== ".").join("/"), cut = norm.lastIndexOf("/");
-          const dir = cut < 0 ? "" : norm.slice(0, cut), leaf = norm.slice(cut + 1), key = `${machine}\u0000${at.root}\u0000${dir}`, now = Date.now();
-          let l = lists.get(key);
-          if (!l || now - l.at >= mirrorListMs) {
-            const r = await get(`/api/files/list?root=${encodeURIComponent(at.root)}&path=${encodeURIComponent(dir)}&${host}`).catch(() => null);
-            l = { at: Date.now(), entries: r?.status === 200 && Array.isArray(r.body?.entries) ? r.body.entries : null };
-            lists.delete(key); lists.set(key, l);
-            // Kept small: expired listings go, and only the newest 200 folders are kept.
-            for (const [k, v] of lists) if (now - v.at >= mirrorListMs) lists.delete(k);
-            while (lists.size > 200) lists.delete(/** @type {string} */ (lists.keys().next().value));
-          }
+          const dir = cut < 0 ? "" : norm.slice(0, cut), leaf = norm.slice(cut + 1);
+          const l = await get(`/api/files/list?root=${encodeURIComponent(at.root)}&path=${encodeURIComponent(dir)}&${host}`).catch(() => null);
+          const entries = l?.status === 200 && Array.isArray(l.body?.entries) ? l.body.entries : null;
           // Only a plain file there: a link (listed as "other") is that machine's Core's call, so it reads through.
-          const e = l.entries?.find((/** @type {any} */ x) => x?.name === leaf && x.type === "file");
-          // Size exactly; the change time to the whole second (a copy can lose that machine's finer precision).
+          const e = entries?.find((/** @type {any} */ x) => x?.name === leaf && x.type === "file");
+          // Size exactly; the change time to the whole second, as a copy keeps it (rsync's and cp -p's own check). The copy opened is the one
+          // compared: localAnswer re-checks its device, inode, size and change time.
           const same = e && e.size === copy.size && typeof e.mtime === "string" && Math.floor(Date.parse(e.mtime) / 1000) === Math.floor(copy.mtimeMs / 1000);
           const local = same ? localAnswer(copy, req.headers?.range, RAW_CHUNK) : null;
           if (local) { await bytes(local, rel); return true; }
@@ -207,8 +201,15 @@ export function createMachineFiles({ machines = machinesDefault, mirrorListMs = 
       if (r?.status === 416 && typeof bytes === "function") { await bytes(r, rel); return true; }
       if (r && !r.ok && r.status !== 206 && r.status !== 404) {
         const b = await r.json().catch(() => null), failed = { status: r.status, body: b };
+        if (down) return json(503, { ok: false, why: MWORDS.unreachable(name) }), true;
         if (older(failed)) return json(409, { ok: false, why: MWORDS.older(name) }), true;
         if (unreachable(failed)) return json(/timed out/.test(String(b?.detail ?? "")) ? 504 : 503, { ok: false, why: /timed out/.test(String(b?.detail ?? "")) ? MWORDS.tooSlow(name) : MWORDS.unreachable(name) }), true;
+        // That machine's own answer (a path outside its folders, a file it couldn't read, no files shared) and a sign-in refused there are
+        // said as its other reads say them (fail, above), never as "couldn't be reached"; a read of bytes never answers 200 here.
+        if (typeof b?.error === "string") {
+          const refused = failureOf(failed) === "auth-failed", none = r.status === 503 && b.error === "files_routes_unavailable";
+          return json(refused ? 502 : none ? 503 : r.status === 400 || r.status === 403 ? 404 : 502, { ok: false, why: refused ? MWORDS.refused(name) : none ? MWORDS.noFiles(name) : MWORDS.notHere(name) }), true;
+        }
       }
       if (!r) return json(503, { ok: false, why: MWORDS.unreachable(name) }), true;
       // Any other failure but its own 404 is not reached.

@@ -116,12 +116,12 @@ async function bodyHtml(text, ctx, signal) { try { return await markdown(withPat
 const elsewhere = (ctx) => ({ ...ctx, api: async () => ({ ok: false }) });
 // Another machine's card body: a path it names (a link, or a bare absolute path) is looked up in the folders THAT machine shares (onMachine,
 // below), never home's, so it opens that machine's file; without the machine known, nothing resolves (elsewhere).
-export const remoteBodyHtml = async (text, ctx, signal, machine = "") => { try { return await markdown(machine ? withPaths(String(text ?? "")) : String(text ?? ""), { ctx: machine ? onMachine(ctx, machine, { asked: 0, sure: 0 }) : elsewhere(ctx), signal, appLinks: false, quiet: true }); } catch { return textHtml(text); } };
+export const remoteBodyHtml = async (text, ctx, signal, machine = "", seen = { asked: 0, sure: 0 }) => { try { return await markdown(machine ? withPaths(String(text ?? "")) : String(text ?? ""), { ctx: machine ? onMachine(ctx, machine, seen) : elsewhere(ctx), signal, appLinks: false, quiet: true }); } catch { return textHtml(text); } };
 // The owner's answer on another machine's card: a path it names on THAT machine (a link, or a bare absolute path) is looked up in the
 // folders that machine shares (machinefiles resolve), never home's, and opens in the drawer beside the card. A relative name stays as words
 // (that agent's working folder isn't known here).
 // `seen` counts the lookups and the ones that got a real yes or no (the route's own answer); a machine that couldn't be reached, or a
-// lookup still out when the answer was drawn, isn't a no, so the caller draws that answer again on the next read.
+// lookup still out when the answer was drawn, isn't a no, so that body isn't kept and the card's next drawing looks again.
 const onMachine = (/** @type {any} */ ctx, /** @type {string} */ machine, /** @type {{ asked: number, sure: number }} */ seen) => ({ ...ctx, api: async (/** @type {string} */ u, /** @type {any} */ o) => {
   if (!String(u).startsWith("/api/studio/files/resolve")) return { ok: false };
   // entry: markdown asks for a folder only where its words name one (a trailing slash, a bare path with no extension); passed on, so that
@@ -1076,7 +1076,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     const prepare = async () => {
       opened = r.open ? lists().shown.find((i) => keyOf(i) === r.open) : null;
-      const there = opened?.machine ?? "", render1 = there ? (/** @type {any} */ t, /** @type {any} */ c, /** @type {any} */ s) => remoteBodyHtml(t, c, s, there) : bodyHtml;
+      const there = opened?.machine ?? "", render1 = there ? (/** @type {any} */ t, /** @type {any} */ c, /** @type {any} */ s, /** @type {any} */ seen) => remoteBodyHtml(t, c, s, there, seen) : bodyHtml;
       let openWhy = opened ? (opened.ask?.detail || opened.body || "") : "";
       // Named requests read as their titles, linked to Work (never the raw id): each title read once, in parallel, from Work's item page.
       const ids = requestIdsIn(openWhy);
@@ -1092,7 +1092,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // The text in its parts (card-parts.mjs): what's read open, the folded background, and each option's result (one question only).
       const qs1 = opened?.ask?.questions?.length === 1 ? (opened.ask.questions[0].options ?? []) : [];
       const sp = openWhy && !opened?.permission ? splitCard(openWhy, qs1) : null;
-      const r1 = async (/** @type {string} */ t) => { if (t && !md.has(`body|${there}|${t}`)) md.set(`body|${there}|${t}`, await render1(t, ctx, signal)); return t ? md.get(`body|${there}|${t}`) : null; };
+      // A body is kept only when every lookup in it was answered: one drawn while that machine couldn't be reached is looked up again next time.
+      const r1 = async (/** @type {string} */ t) => { if (!t) return null; const k = `body|${there}|${t}`; if (md.has(k)) return md.get(k); const seen = { asked: 0, sure: 0 }, out = await render1(t, ctx, signal, seen); if (seen.sure === seen.asked) md.set(k, out); return out; };
       rendered = sp ? { main: await r1(sp.main), mainText: sp.main, background: sp.background ? await r1(sp.background) : null, folded: sp.folded, results: sp.results } : openWhy ? await r1(openWhy) : null;
       // Evidence stays outside the clipped explanation, so the picture remains visible beside the decision.
       evidenceHtml = "";
