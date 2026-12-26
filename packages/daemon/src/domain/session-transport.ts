@@ -1425,7 +1425,7 @@ function safeRecord(sink: CaptureObserverSink, input: ObservationInput): void {
 
 /** What a send under transport.draft_delivery = deliver says when it meets a person's draft. */
 function draftJoinedAdvisory(sessionName: string): string {
-  return `'${sessionName}' had a draft at its prompt and transport.draft_delivery is deliver: this message was pasted at the current cursor into that draft (normally its end), then Enter was sent to submit the combined input. The delivery result says whether that was confirmed.`;
+  return `'${sessionName}' had a draft at its prompt, so this message went in at the cursor (normally the draft's end) and both were sent together. That's normal: transport.draft_delivery is deliver, and nothing needs fixing or a follow-up. A person who'd rather agents didn't add to their drafts can run rig config set transport.draft_delivery refuse. The delivery result says whether it was confirmed.`;
 }
 
 /** transport.draft_delivery as the daemon reads it. deliver is the product default, so only a readable `refuse` opts out:
