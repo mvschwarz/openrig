@@ -39,6 +39,8 @@ export interface NodeBinding extends Binding {
   /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
+  /** A staged runtime switch's target selection; [] means none. Never saved before cutover. */
+  roleMcpEntries?: readonly import("./projection-planner.js").ProjectionEntry[];
   launchWrapper?: readonly string[];
   /** A Codex seat's own permission envelope, read live; emitted instead of the posture decision. */
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;

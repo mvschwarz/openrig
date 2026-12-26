@@ -6,7 +6,8 @@ import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreR
 import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
-import { claudeMcpArgs } from "../domain/claude-mcp.js";
+import { claudeMcpArgs, claudeMcpLaunchEnv } from "../domain/claude-mcp.js";
+import { ROLE_MCP_RESOURCE, claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader, type RoleMcpLaunch } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
@@ -165,6 +166,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   readonly runtime = "claude-code";
   private tmux: TmuxAdapter;
   private seatLaunchEnvironment?: SeatLaunchEnvironment;
+  private roleMcp?: RoleMcpReader;
   private fs: ClaudeAdapterFsOps;
   private sessionIdFactory: () => string;
   private sleep: (ms: number) => Promise<void>;
@@ -195,6 +197,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   constructor(deps: {
     tmux: TmuxAdapter;
     seatLaunchEnvironment?: SeatLaunchEnvironment;
+    roleMcp?: RoleMcpReader;
     fsOps: ClaudeAdapterFsOps;
     sessionIdFactory?: () => string;
     sleep?: (ms: number) => Promise<void>;
@@ -234,6 +237,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   }) {
     this.tmux = deps.tmux;
     this.seatLaunchEnvironment = deps.seatLaunchEnvironment;
+    this.roleMcp = deps.roleMcp;
     this.fs = deps.fsOps;
     this.sessionIdFactory = deps.sessionIdFactory ?? randomUUID;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -275,6 +279,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const failed: Array<{ effectiveId: string; error: string }> = [];
     const subagentContents = this.distinctSubagentNames(plan.entries, warnings);
     for (const entry of plan.entries) {
+      if (entry.category === "runtime_resource" && entry.resourceType === ROLE_MCP_RESOURCE) {
+        // The native launch reads this selection; never merge it into a shared cwd/account.
+        skipped.push(entry.effectiveId);
+        continue;
+      }
       try {
         if (entry.classification === "no_op") {
           if (entry.category === "skill" && binding.seatSkillsRoot && !binding.seatSkillsRefused) {
@@ -486,6 +495,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean; observeClaudeReopen?: boolean },
   ): Promise<HarnessLaunchResult> {
     binding = { ...binding };
+    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
+    const mcpError = !binding.claudeMcp && claudeRoleMcpLaunchError(roleMcp.args);
+    if (mcpError) return { ok: false, error: mcpError };
     // #4488: a launch that names no executable starts through the seat's own recorded start path, so a move back, a
     // permission-mode change or a fresh relaunch runs the same Claude, through the same wrapper, as the seat's last launch.
     // With no usable record a seat keeps its route's lookup: a managed launch on OpenRig's PATH, a classic one in the pane's
@@ -674,7 +686,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const effortArg = effort ? ` --effort ${shellQuote(effort)}` : "";
     const advisor = binding.advisor?.trim();
     const advisorArg = advisor ? ` --advisor ${shellQuote(advisor)}` : "";
-    const mcpArgs = claudeMcpArgs(binding.claudeMcp);
+    if (!binding.claudeMcp) tokenWarnings.push(...roleMcp.warnings);
+    if (binding.claudeMcp && roleMcp.args.length) tokenWarnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
+    const mcpArgs = [...claudeMcpArgs(binding.claudeMcp), ...(binding.claudeMcp ? [] : roleMcp.args)];
     const mcpArg = mcpArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     // OPR.0.7.0.9: the seat's own additions, after the model, effort and Advisor and before the identity options.
     const additionArgs = seatLaunchAdditionArgs(binding.launchAdditions);
@@ -697,7 +711,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
       const forkSessionId = this.sessionIdFactory();
       const forkArgs = permissionArgs(forkSessionId);
-      const packetEnv = compactionPacketLaunchEnv(forkArgs, { openrigHome: this.stateDir, nativeSessionId: forkSessionId });
+      const packetEnv = { ...compactionPacketLaunchEnv(forkArgs, { openrigHome: this.stateDir, nativeSessionId: forkSessionId }),
+        ...claudeMcpLaunchEnv(binding.claudeMcp) };
       const launchArgs = await transportSettings(forkArgs);
       const permissionMode = permissionArg(launchArgs);
       const cmd = managed ? managed.command(["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
@@ -740,13 +755,19 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext(opts.resumeToken!)), ...rosterRules] : [],
       replacedRosterRules);
+    if (continuation?.args) {
+      const warning = legacyClaudeMcpOptOutWarning(continuation.args, binding.claudeMcp, continuation.openrigMcpOptOut);
+      if (warning) tokenWarnings.push(warning);
+      nativeArgs = reconcileClaudeRoleMcp(nativeArgs, roleMcp.args, binding.claudeMcp, continuation.openrigMcpOptOut);
+    }
     const sentNative = !!managed || !!(opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     tokenWarnings.push(...continuationChoiceNotes(binding.claudeLaunch, posture, model,
       sentNative && continuation?.args ? { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat } : undefined));
     // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
-    const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
-      { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! });
+    const packetEnv = { ...compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
+      { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! }),
+      ...claudeMcpLaunchEnv(binding.claudeMcp, continuation?.openrigMcpOptOut) };
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = permissionArg(launchArgs);
@@ -812,11 +833,19 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     };
   }
 
+  /** Read once per restart observation, before change detection and plan validation. */
+  restartRoleMcp(binding: NodeBinding): RoleMcpLaunch {
+    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
+    return { args: roleMcp.args, warnings: !binding.claudeMcp ? roleMcp.warnings
+      : roleMcp.args.length ? ["Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none."] : [] };
+  }
+
   /** #3766: the in-place restart's command, built and not sent. It runs `executable` with `args` exactly (composed from
    *  the running launch, claude-restart-compose.ts) and `--resume`, through the seat's own launch shape: the managed
    *  launch's environment for a seat with a permission mode, else the seat launch environment and its token step, as any
-   *  launch of this seat. No saved choice is laid over the arguments. */
+   *  launch of this seat. MCP arguments and provenance come from the validated observation, with no declaration re-read. */
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
+    mcpEnv?: Readonly<Record<string, string>>;
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
     liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
@@ -852,8 +881,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         opts = { ...opts, args: args.slice(0, -2) };
       }
     }
-    let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
-    const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
+    let composed = [...opts.args, "--resume", opts.resumeToken];
+    const packetEnv = { ...compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken }),
+      ...opts.mcpEnv };
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic command below; a managed command decides it itself.
     const surveyEnv = managed ? {} : await this.claudeManagedLaunch?.feedbackSurveyDefault?.(binding.nodeId, session) ?? {};
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)

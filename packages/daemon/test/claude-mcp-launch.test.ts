@@ -7,6 +7,8 @@ import path from "node:path";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { compileRoleMcp, reconcileClaudeRoleMcp, roleMcpReader, type RoleMcpReader } from "../src/domain/role-mcp.js";
+import { claudeMcpLaunchEnv } from "../src/domain/claude-mcp.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { claudeCommandSessionToken, verifyClaudePaneProcess, observeClaudeDelivery, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
@@ -25,13 +27,13 @@ function rows(args: string[]): NativeProcessRow[] {
 
 // Execute the generated shell against a private argv-printing fake. This verifies quoting and command
 // plumbing, not the installed provider's MCP enforcement; readiness uses a simulated process table.
-function fixture(managed: boolean) {
+function fixture(managed: boolean, roleMcp?: RoleMcpReader) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "claude-mcp-argv-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "seat's workspace"), bin = path.join(root, "bin"), home = path.join(root, "home");
   for (const dir of [cwd, bin, home]) mkdirSync(dir);
   const executable = path.join(bin, "claude");
-  writeFileSync(executable, `#!${process.execPath}\nif (process.argv.includes('--help')) console.log('--permission-mode <mode> (choices: "auto", "acceptEdits", "default")'); else console.log(JSON.stringify(process.argv.slice(2)));\n`);
+  writeFileSync(executable, `#!${process.execPath}\nif (process.argv.includes('--help')) console.log('--permission-mode <mode> (choices: "auto", "acceptEdits", "default")'); else import('node:fs').then(fs => { fs.writeFileSync(process.argv[1] + '.mcp-optout', process.env.OPENRIG_CLAUDE_MCP_OPTOUT ?? ''); console.log(JSON.stringify(process.argv.slice(2))); });\n`);
   chmodSync(executable, 0o700);
   const db = new Database(":memory:"); cleanups.push(() => db.close());
   db.exec(`CREATE TABLE nodes(id TEXT, runtime TEXT, cwd TEXT);
@@ -51,14 +53,252 @@ function fixture(managed: boolean) {
     getPaneCommand: async () => "claude", capturePaneContent: async () => "Claude Code\n>", getPanePid: async () => 100,
     hasSession: async () => true } as unknown as TmuxAdapter;
   const listProcesses = async () => rows(args);
-  const adapter = new ClaudeCodeAdapter({ tmux, fsOps, claudeManagedLaunch: launcher, sessionIdFactory: () => "fresh-id", listProcesses, sleep: async () => {} });
-  const resume = new ClaudeResumeAdapter(tmux, { claudeManagedLaunch: launcher, listProcesses, sleep: async () => {} });
+  const adapter = new ClaudeCodeAdapter({ tmux, fsOps, roleMcp, claudeManagedLaunch: launcher, sessionIdFactory: () => "fresh-id", listProcesses, sleep: async () => {} });
+  const resume = new ClaudeResumeAdapter(tmux, { roleMcp, claudeManagedLaunch: launcher, listProcesses, sleep: async () => {} });
   const binding: NodeBinding = { id: "binding", nodeId: "node", cwd, tmuxSession: "seat", tmuxPane: "%1", tmuxWindow: null,
     cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", ...(managed ? { permissionMode: "auto" } : {}) };
-  return { adapter, resume, binding, args: () => args, tmux, db };
+  return { adapter, resume, binding, args: () => args, tmux, db,
+    optOutMarker: () => readFileSync(executable + ".mcp-optout", "utf8") };
 }
 
 describe("Claude MCP launch and identity", () => {
+  it.skipIf(process.platform === "win32").each(["aggregate", "unicode", "quoting"])("counts %s expansion in the role launch budget", async kind => {
+    const command = kind === "unicode" ? "🙂".repeat(20000) : kind === "quoting" ? "'".repeat(14000) : "x".repeat(35000);
+    const f = fixture(false, (_node, runtime) => {
+      const first = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } }), resourceId: "first", runtime });
+      if (kind !== "aggregate") return first;
+      const second = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } }), resourceId: "second", runtime });
+      return { args: [...first.args, ...second.args.slice(1)], warnings: [...first.warnings, ...second.warnings] };
+    });
+    expect(await f.adapter.launchHarness(f.binding, { name: "seat" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("launch budget") });
+    expect(f.tmux.sendShellCommand).not.toHaveBeenCalled();
+    expect(f.tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  for (const managed of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["fresh", "resume", "legacy", "fork"])(`refuses an oversized role declaration before dispatch on %s (managed=${managed})`, async mode => {
+      const f = fixture(managed, (_node, runtime) => compileRoleMcp({ text: JSON.stringify({ mcpServers: {
+        docs: { type: "stdio", command: "synthetic-private-value".repeat(8192) },
+      } }), resourceId: "role:builder", runtime }));
+      const result = mode === "legacy"
+        ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node")
+        : await f.adapter.launchHarness(f.binding, { name: "seat", ...(mode === "resume" ? { resumeToken: "history-id" } : {}),
+          ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-id" } } : {}) });
+      expect(result).toMatchObject({ ok: false, [mode === "legacy" ? "message" : "error"]: expect.stringContaining("launch budget") });
+      expect(JSON.stringify(result)).not.toContain("synthetic-private-value");
+      expect(f.tmux.sendShellCommand).not.toHaveBeenCalled();
+      expect(f.tmux.sendText).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === "win32")(`an explicit MCP opt-out ignores an oversized unselected role map (managed=${managed})`, async () => {
+      const f = fixture(managed, (_node, runtime) => compileRoleMcp({ text: JSON.stringify({ mcpServers: {
+        docs: { type: "stdio", command: "x".repeat(131072) },
+      } }), resourceId: "role:builder", runtime }));
+      expect(await f.adapter.launchHarness({ ...f.binding, claudeMcp: "none" }, { name: "seat" })).toMatchObject({ ok: true });
+      expect(f.args()).toContain("--strict-mcp-config");
+      expect(f.args()).toContain(EMPTY);
+    });
+  }
+
+  for (const managed of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["fresh", "resume", "legacy", "fork", "restart"])(`marks only OpenRig's opt-out in the %s process (managed=${managed})`, async mode => {
+      const f = fixture(managed), executable = path.join(path.dirname(f.binding.cwd), "bin", "claude");
+      const continuation = { args: ["--strict-mcp-config", "--mcp-config", EMPTY], warnings: [], openrigMcpOptOut: true as const };
+      for (const choice of ["none", undefined] as const) {
+        const prior = mode === "resume" || mode === "legacy" || mode === "restart";
+        const result = mode === "legacy"
+          ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, executable, choice, undefined, continuation)
+          : mode === "restart"
+            ? await f.adapter.buildRestartCommand({ ...f.binding, claudeMcp: choice }, { resumeToken: "history-id", executable,
+              args: reconcileClaudeRoleMcp(continuation.args, [], choice, true), mcpEnv: claudeMcpLaunchEnv(choice, true), configDir: null })
+            : await f.adapter.launchHarness({ ...f.binding, claudeMcp: choice, ...(prior ? { claudeLaunch: continuation, claudeExecutable: executable } : {}) },
+              { name: "seat", ...(mode === "resume" ? { resumeToken: "history-id" } : {}),
+                ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-id" } } : {}) });
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+        if ("command" in result) await f.tmux.sendShellCommand("seat", result.command);
+        expect(f.optOutMarker()).toBe(choice ? "1" : prior ? "0" : "");
+        expect(f.args().includes("--strict-mcp-config")).toBe(choice === "none");
+      }
+    });
+  }
+
+  it("keeps nonempty role maps unproved from flattened text while exact argv proves the intended conversation", async () => {
+    const role = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture --resume other-id", args: ["a b"] } } }),
+      resourceId: "role:lead", runtime: "claude-code" });
+    const args = [...role.args, "--resume", "history-id"];
+    const flattened = rows(args), exact = flattened.map(row => row.pid === 101 ? { ...row, argv: ["claude", ...args] } : row);
+    const input = { target: "%1", tmux: { getPanePid: async () => 100 }, expectedToken: "history-id" };
+    expect(await verifyClaudePaneProcess({ ...input, listProcesses: async () => rows(["--resume", "history-id"]) })).toMatchObject({ process: { pid: 101 } });
+    expect(await verifyClaudePaneProcess({ ...input, listProcesses: async () => flattened })).toBeNull();
+    expect(await verifyClaudePaneProcess({ ...input, listProcesses: async () => exact })).toMatchObject({ process: { pid: 101 } });
+    expect(await verifyClaudePaneProcess({ ...input, expectedToken: "other-id", listProcesses: async () => exact })).toBeNull();
+  });
+
+  for (const managed of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["changed", "removed", "added"])(`refreshes role MCP on in-place restart: %s (managed=${managed})`, async change => {
+      const declaration = (command: string) => JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } });
+      const old = compileRoleMcp({ text: declaration("old-fixture"), resourceId: "role:lead", runtime: "claude-code" });
+      const f = fixture(managed, (_node, runtime) => change === "removed" ? { args: [], warnings: [] }
+        : compileRoleMcp({ text: declaration("current-fixture"), resourceId: "role:lead", runtime }));
+      const selected = f.adapter.restartRoleMcp(f.binding);
+      const built = await f.adapter.buildRestartCommand(f.binding, { resumeToken: "history-id",
+        executable: path.join(path.dirname(f.binding.cwd), "bin", "claude"),
+        args: reconcileClaudeRoleMcp([...(change === "added" ? [] : old.args), "--model", "kept-model"], selected.args), configDir: null });
+      expect(built, JSON.stringify(built)).toMatchObject({ ok: true });
+      if (!built.ok) return;
+      await f.tmux.sendShellCommand("seat", built.command);
+      expect(f.args().join(" ")).not.toContain("old-fixture");
+      expect(f.args().join(" ").includes("current-fixture")).toBe(change !== "removed");
+      expect(f.args()).toContain("kept-model");
+    });
+
+    it.skipIf(process.platform === "win32")(`builds the observed declaration even if its file changes before building (managed=${managed})`, async () => {
+      let reader: RoleMcpReader = () => ({ args: [], warnings: [] });
+      const f = fixture(managed, (...args) => reader(...args));
+      reader = roleMcpReader(f.db);
+      const declaration = path.join(path.dirname(f.binding.cwd), "role.json");
+      const write = (command: string) => writeFileSync(declaration, JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } }));
+      const binding = { ...f.binding, roleMcpEntries: [{ category: "runtime_resource" as const, resourceType: "mcp_servers",
+        effectiveId: "role:builder", absolutePath: declaration, sourceSpec: "role", sourcePath: declaration,
+        resourcePath: "role.json", classification: "safe_projection" as const }] };
+      // Use the real file reader: observe the declaration, then edit that very file before building.
+      const adapter = f.adapter;
+      write("approved-server");
+      const observed = adapter.restartRoleMcp(binding);
+      write("unapproved-server");
+      const built = await adapter.buildRestartCommand(binding, { resumeToken: "history-id", executable: path.join(path.dirname(f.binding.cwd), "bin", "claude"),
+        args: reconcileClaudeRoleMcp(["--model", "kept-model"], observed.args), configDir: null });
+      expect(built).toMatchObject({ ok: true });
+      if (!built.ok) return;
+      await f.tmux.sendShellCommand("seat", built.command);
+      expect(f.args().join(" ")).toContain("approved-server");
+      expect(f.args().join(" ")).not.toContain("unapproved-server");
+    });
+  }
+
+  for (const optOut of [undefined, "none"] as const) for (const value of ["--mcp-config=rules.json", "--strict-mcp-config"]) {
+    it.skipIf(process.platform === "win32").each(["resume", "legacy"])(`keeps another option's dash-led MCP-shaped value on %s (${optOut ?? "normal"}, ${value})`, async mode => {
+      const f = fixture(true), continuation = { args: ["--settings", value, "--model", "kept-model"], warnings: [] };
+      const result = mode === "legacy"
+        ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, optOut, undefined, continuation)
+        : await f.adapter.launchHarness({ ...f.binding, claudeMcp: optOut, claudeLaunch: continuation }, { name: "seat", resumeToken: "history-id" });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(f.args()[f.args().indexOf("--settings") + 1]).toBe(value);
+      expect(f.args()).toContain("kept-model");
+    });
+  }
+
+  it.skipIf(process.platform === "win32").each(["resume", "legacy"])("removes only OpenRig-owned captured opt-out suppression on %s", async mode => {
+    const f = fixture(true);
+    for (const owned of [true, false]) {
+      const continuation = { args: ["--strict-mcp-config", "--mcp-config", EMPTY], warnings: [],
+        ...(owned ? { openrigMcpOptOut: true as const } : {}) };
+      const result = mode === "legacy"
+        ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, continuation)
+        : await f.adapter.launchHarness({ ...f.binding, claudeLaunch: continuation }, { name: "seat", resumeToken: "history-id" });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(f.args().includes("--strict-mcp-config")).toBe(!owned);
+      expect(f.args().includes(EMPTY)).toBe(!owned);
+      expect(result.warnings?.some(warning => warning.includes("older OpenRig opt-out")) ?? false).toBe(!owned);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("the first staged Claude launch uses the target role selection", async () => {
+    const entries = [{ category: "runtime_resource" as const, effectiveId: "role:target", sourceSpec: "role", sourcePath: "/fixture",
+      resourcePath: "tools.json", absolutePath: "/fixture/tools.json", resourceType: "mcp_servers", classification: "safe_projection" as const }];
+    const f = fixture(true, (_node, runtime, selected) => selected === entries
+      ? compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "target-fixture" } } }), resourceId: "role:target", runtime })
+      : { args: [], warnings: [] });
+    expect(await f.adapter.launchHarness({ ...f.binding, roleMcpEntries: entries }, { name: "seat" })).toMatchObject({ ok: true });
+    expect(f.args().join(" ")).toContain("target-fixture");
+  });
+
+  for (const managed of [false, true]) for (const inline of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["resume", "legacy"])(`refreshes captured role maps on %s and keeps native MCP values (managed=${managed}, inline=${inline})`, async mode => {
+      let selected = true;
+      const roleMcp: RoleMcpReader = (_node, runtime) => selected ? compileRoleMcp({
+        text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "current-fixture" } } }), resourceId: "role:lead", runtime,
+      }) : { args: [], warnings: [] };
+      const old = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "old-fixture" } } }),
+        resourceId: "role:lead", runtime: "claude-code" });
+      const mixed = JSON.stringify({ mcpServers: { ...JSON.parse(old.args[1]!).mcpServers, native: { command: "native-fixture" } } });
+      const f = fixture(managed, roleMcp);
+      const continuation = { args: [...(inline ? ["--mcp-config=" + mixed] : ["--mcp-config", mixed]), "native-config.json", "--model", "kept-model"], warnings: [] };
+      for (selected of [true, false]) {
+        const result = mode === "legacy"
+          ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            path.join(path.dirname(f.binding.cwd), "bin", "claude"), undefined, undefined, continuation)
+          : await f.adapter.launchHarness({ ...f.binding, claudeLaunch: continuation,
+            claudeExecutable: path.join(path.dirname(f.binding.cwd), "bin", "claude") }, { name: "seat", resumeToken: "history-id" });
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+        const args = f.args();
+        expect(args.join(" ")).not.toContain("old-fixture");
+        expect(args.join(" ").includes("current-fixture")).toBe(selected);
+        expect(args.join(" ")).toContain("native-fixture");
+        expect(args).toContain("native-config.json");
+        expect(args).toContain("kept-model");
+      }
+    });
+  }
+
+  it.skipIf(process.platform === "win32").each(["resume", "legacy"])("explicit MCP opt-out replaces captured MCP maps on %s", async mode => {
+    const roleMcp: RoleMcpReader = (_node, runtime) => compileRoleMcp({
+      text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs" } } }), resourceId: "role:lead", runtime,
+    });
+    const f = fixture(true, roleMcp), continuation = { args: ["--mcp-config", '{"mcpServers":{"native":{"command":"native-fixture"}}}', "native-config.json"], warnings: [] };
+    const result = mode === "legacy"
+      ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "none", undefined, continuation)
+      : await f.adapter.launchHarness({ ...f.binding, claudeMcp: "none", claudeLaunch: continuation }, { name: "seat", resumeToken: "history-id" });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    expect(f.args().filter(arg => arg === "--strict-mcp-config")).toHaveLength(1);
+    expect(f.args()[f.args().indexOf("--mcp-config") + 1]).toBe(EMPTY);
+    expect(f.args().join(" ")).not.toContain("fixture-docs");
+    expect(f.args().join(" ")).not.toContain("native-fixture");
+    expect(f.args()).not.toContain("native-config.json");
+  });
+
+  it.skipIf(process.platform === "win32").each(["fresh", "legacy"])("explicit MCP opt-out suppresses selected role servers on %s without claiming delivery", async mode => {
+    const roleMcp: RoleMcpReader = (_node, runtime) => compileRoleMcp({
+      text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs" } } }), resourceId: "role:lead", runtime,
+    });
+    const f = fixture(true, roleMcp);
+    const result = mode === "legacy"
+      ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "none")
+      : await f.adapter.launchHarness({ ...f.binding, claudeMcp: "none" }, { name: "seat" });
+    expect(result.ok).toBe(true);
+    const args = f.args();
+    expect(args[args.indexOf("--mcp-config") + 1]).toBe(EMPTY);
+    expect(args.join(" ")).not.toContain("fixture-docs");
+    expect(result.warnings?.join(" ")).toContain("not loaded");
+    expect(result.warnings?.join(" ")).not.toContain("declared as");
+  });
+  for (const managed of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["fresh", "resume", "fork", "legacy"])("the role declaration reaches the native %s argv (managed=" + managed + ")", async mode => {
+      const roleMcp: RoleMcpReader = (node, runtime) => {
+        expect(node).toBe("node");
+        return compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture", env_vars: ["DOCS_TOKEN"] } } }),
+          resourceId: "role:lead", runtime });
+      };
+      const f = fixture(managed, roleMcp);
+      const result = mode === "legacy"
+        ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node")
+        : await f.adapter.launchHarness(f.binding, { name: "seat", ...(mode === "resume" ? { resumeToken: "history-id" } : {}),
+          ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-id" } } : {}) });
+      expect(result).toMatchObject({ ok: true });
+      const args = f.args();
+      expect(args.filter(arg => arg === "--mcp-config")).toHaveLength(1);
+      expect(args[args.indexOf("--mcp-config") + 1]).toContain('"env":{"DOCS_TOKEN":"${DOCS_TOKEN}"}');
+      expect(args).not.toContain("--strict-mcp-config"); // Native account/project settings remain available.
+      expect(result.warnings?.join(" ")).toContain("not verified");
+    });
+  }
   for (const managed of [false, true]) for (const selection of [undefined, "none"] as const) for (const channels of [undefined, CHANNELS]) {
     it.skipIf(process.platform === "win32").each(["fresh", "resume", "fork", "legacy"])(`executes %s argv (managed=${managed}, claude_mcp=${selection ?? "omitted"}, channels=${channels ? "selected" : "omitted"})`, async mode => {
       const f = fixture(managed), binding = { ...f.binding, claudeMcp: selection,

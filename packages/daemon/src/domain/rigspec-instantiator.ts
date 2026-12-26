@@ -3123,6 +3123,7 @@ export class PodRigInstantiator {
     (launchResult.warnings ??= []).push(
       ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings, ...earlyRejections].map(warning => `${canonicalSessionName}: ${warning}`),
       ...projectionConflictWarnings(planResult.plan),
+      ...(planResult.plan.runtimeWarnings ?? []),
     );
 
     // Codex project() writes plan entries before startup-file delivery. Protect

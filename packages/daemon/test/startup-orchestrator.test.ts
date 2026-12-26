@@ -41,6 +41,7 @@ import { Hono } from "hono";
 import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
+import { roleMcpReader } from "../src/domain/role-mcp.js";
 import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
 // -- Mocks --
@@ -175,6 +176,33 @@ describe("StartupOrchestrator", () => {
       ...overrides,
     };
   }
+
+  it.each(["claude-code", "codex"] as const)("makes the selected role MCP resource available before the %s launch", async runtime => {
+    const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "startup-role-mcp-"));
+    try {
+      const source = nodePath.join(root, "role.json");
+      nodeFs.writeFileSync(source, JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs" } } }));
+      const seed = seedSession();
+      const read = roleMcpReader(db);
+      const launches: string[][] = [];
+      const adapter = mockAdapter({ runtime, launchHarness: async binding => {
+        launches.push(read(binding.nodeId, runtime).args);
+        return { ok: true };
+      } });
+      const plan: ProjectionPlan = { ...emptyPlan(), runtime, entries: [{
+        category: "runtime_resource", effectiveId: "role:tools", sourceSpec: "role", sourcePath: root,
+        resourcePath: "role.json", absolutePath: source, resourceType: "mcp_servers", classification: "safe_projection",
+      }] };
+      const input = makeInput(seed, { adapter, plan, binding: { ...makeBinding(), nodeId: seed.nodeId } });
+      expect(await createOrchestrator().startNode(input)).toMatchObject({ ok: true });
+      expect(launches).toHaveLength(1);
+      expect(launches[0]?.join(" ")).toContain("fixture-docs");
+      // The next managed launch reads source bytes without persisting the map into an account file.
+      nodeFs.writeFileSync(source, JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "updated-fixture" } } }));
+      expect(read(seed.nodeId, runtime).args.join(" ")).toContain("updated-fixture");
+      expect(read("unselected-seat", runtime).args).toEqual([]);
+    } finally { nodeFs.rmSync(root, { recursive: true, force: true }); }
+  });
 
   it.each(["ready", "marker-scrolled-out", "marker-unavailable", "process-only", "different-id", "rejected", "earlier-rejection", "generation-changed"] as const)(
     "records what a later Claude start proves about a zero-turn fork (%s)", async outcome => {

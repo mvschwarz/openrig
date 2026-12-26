@@ -2866,7 +2866,7 @@ export class SeatLifecycleService {
 
   private claudeRestarter(): ClaudeInPlaceRestart | SeatRefusal {
     const adapter = this.runtimeAdapters["claude-code"] as (RuntimeAdapter & Partial<InPlaceClaudeLauncher>) | undefined;
-    if (!adapter?.buildRestartCommand || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.restartSelections) {
+    if (!adapter?.buildRestartCommand || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.restartSelections || !adapter.restartRoleMcp) {
       return { ok: false, code: "runtime_adapter_missing", message: "The Claude runtime adapter with in-place restart is unavailable in this daemon." };
     }
     const activity = this.activityOracle?.getSeatState ? this.activityOracle as { getSeatState(nodeId: string): ArbitratedSeatState | null } : null;
@@ -2902,6 +2902,7 @@ export class SeatLifecycleService {
     let applied: NodeBinding;
     try {
       applied = new NativePermissionStore(this.db).apply({ ...binding, cwd: node.cwd ?? ".",
+        claudeMcp: node.claudeMcp ?? undefined,
         ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}) }, "claude-code");
     } catch (error) {
       return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };

@@ -29,6 +29,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { LegacyRigSpec } from "../src/domain/types.js";
 
@@ -39,6 +40,8 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 function setup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-mcp-"));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Keep the pre-trusted root independent of repository markers in the host's temp ancestors.
+  execFileSync("git", ["init", "--quiet", root]);
   const home = path.join(root, "home"), configDir = path.join(home, ".claude");
   fs.mkdirSync(configDir, { recursive: true });
   vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
@@ -69,6 +72,7 @@ function setup() {
     createSession: vi.fn(async (session: string) => { live.add(session); panes.set(session, nextPid += 2); launched.delete(session); return { ok: true }; }),
     killSession: vi.fn(async (session: string) => { live.delete(session); launched.delete(session); return { ok: true }; }),
     hasSession: vi.fn(async (session: string) => live.has(session)), listSessions: vi.fn(async () => []), listWindows: vi.fn(async () => []),
+    probeSession: vi.fn(async (session: string) => ({ state: live.has(session) ? "present" as const : "absent" as const })),
     listPanes: vi.fn(async (session: string) => live.has(session) ? [{ id: `%${panes.get(session)}`, index: 0, active: true, cwd: root, width: 100, height: 30 }] : []),
     getPanePid: vi.fn(async (target: string) => target.startsWith("%") ? Number(target.slice(1)) : panes.get(target) ?? null),
     sendKeys: vi.fn(async () => ({ ok: true })), getPaneCommand: vi.fn(async (session: string) => launched.has(session) ? "claude" : "bash"),
@@ -101,6 +105,36 @@ function setup() {
 }
 
 describe("per-agent Claude MCP selection (#1478)", () => {
+  it("a stopped seat resumes its conversation with the current MCP selection instead of captured old arguments", async () => {
+    const f = setup(), start = await f.inst.instantiate(JSON.stringify(f.raw), f.root);
+    if (!start.ok) throw Error(JSON.stringify(start));
+    const rigId = start.result.rigId;
+    const owner = f.rigRepo.getRig(rigId)!.nodes.find(node => node.logicalId === "dev.owner")!;
+    const session = f.sessionRegistry.getSessionsForRig(rigId).find(session => session.nodeId === owner.id)!;
+    const token = session.resumeToken;
+    expect(token).toBeTruthy();
+    expect(f.commands.find(call => call.session === session.sessionName && call.command.includes("--session-id"))!.command)
+      .toContain("--strict-mcp-config");
+    f.snapshotCapture.captureSnapshot(rigId, "manual");
+    f.rigRepo.setNodeClaudeMcp(owner.id, null);
+    const lifecycle = new SeatLifecycleService({ db: f.db, rigRepo: f.rigRepo, sessionRegistry: f.sessionRegistry,
+      eventBus: f.eventBus, tmuxAdapter: f.tmux });
+    const stopped = await lifecycle.stopSeat({ seatRef: session.sessionName, reason: "clear legacy MCP opt-out" });
+    expect(stopped, JSON.stringify(stopped)).toMatchObject({ ok: true });
+    expect(f.live.has(session.sessionName)).toBe(false);
+    f.commands.length = 0;
+    const result = await f.restore.launchSingleNode(rigId, owner.logicalId,
+      { adapters: { "claude-code": f.adapter }, fsOps: f.fsOps });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, launched: [{ status: "resumed" }] });
+    const command = f.commands.find(call => call.command.includes("--resume"))!.command;
+    expect(command).toContain(`--resume '${token}'`);
+    expect(command).not.toContain("--strict-mcp-config");
+    expect(command).not.toContain('{"mcpServers":{}}');
+    expect(f.rigRepo.getRig(rigId)!.nodes.find(node => node.id === owner.id)?.claudeMcp).toBeNull();
+    expect(f.live.size).toBe(2);
+    for (const [file, bytes] of f.shared) expect(fs.readFileSync(file, "utf8")).toBe(bytes);
+  });
+
   it.each(["none", undefined, "unreadable"] as const)("the shutdown fallback probe keeps the saved MCP choice and resume token: %s", async selection => {
     const f = setup(), start = await f.inst.materialize(JSON.stringify(f.raw), f.root);
     if (!start.ok) throw Error(JSON.stringify(start));

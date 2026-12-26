@@ -447,7 +447,7 @@ version.
 | `guidance` | `id`, `path`, `target`*, `merge`* | Guidance files, merged as a managed block (see "Guidance Resources"). |
 | `subagents` | `id`, `path` | Subagent definitions. Claude copies them to `<cwd>/.claude/agents/`, Codex to `<cwd>/.agents/`; Pi and OMP don't project them. |
 | `plugins` | `id`, `source`, `plugin_type`* | Local plugin directories; selected with `uses.plugins`. `source.kind` must be `local`. `plugin_type` is `claude`, `codex` or `auto` (default): Claude projects a plugin to `<cwd>/.claude/plugins/<id>` when it is `claude`, or `auto` with a `.claude-plugin/plugin.json`; Codex projects to `<cwd>/.codex/plugins/<id>` when it is `codex`, or `auto` with a `.codex-plugin/plugin.json`. Pi and OMP don't project plugins. Claude Code and Codex do not read skills from that projected plugin folder, so selected plugin skills are also projected into the seat's skill folder under their plain names: the seat's own storage (see `skills`), or `.claude/skills/<name>` or `.agents/skills/<name>` for a seat without it. The exception is the vendored `openrig-core` selected by a Claude seat: Claude loads that plugin directly, skills included, so its skills are not projected a second time. A folder already there with the same name, ignoring letter case, that OpenRig doesn't own is left alone; unless it already holds the same bytes, launch warns `plugin_skill_kept`. A skill the seat already selects by that name (from its profile, the System World or the project) keeps that source, an edited OpenRig-owned copy is kept with `plugin_skill_kept`, a retained plugin copy whose remembered source can no longer be projected is also kept with `plugin_skill_kept` (a seat selecting that plugin refreshes it at its next launch), and if the plugin skills can't be projected the seat launches without them and warns `plugin_skills_not_projected`. Hooks ship inside plugins. |
-| `runtime_resources` | `id`, `path`, `runtime`, `type`, `on_restore`* | Runtime-specific resources. `runtime` and `type` are required. An entry whose `runtime` isn't the seat's runtime is skipped. Pi and OMP project none. See "Following Claude fragments" for the optional refresh. |
+| `runtime_resources` | `id`, `path`, `runtime`, `type`, `on_restore`* | Runtime resources. `runtime` and `type` are required. An entry whose `runtime` isn't the seat's runtime is skipped, except portable `mcp_servers` with `runtime: "*"` (Claude and Codex). Pi and OMP project none. See "Following Claude fragments" for the optional refresh. |
 
 *Fields marked with `*` are optional.
 
@@ -456,10 +456,120 @@ Recognized runtime resource types:
 - `claude_mcp_fragment` — merge a JSON object into `<cwd>/.mcp.json`.
 - `claude_activity_hooks` — add OpenRig's activity hooks to each managed Claude launch's own settings, not `<cwd>/.claude/settings.local.json`.
 - `codex_config_fragment` — upsert a TOML fragment into `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) inside an OpenRig-managed block.
+- `mcp_servers` — select a portable MCP declaration for managed Claude or Codex launches, without writing it into shared project or account settings. Use `runtime: "*"` to select the same resource for either runtime.
 
 Unknown runtime resource types are still copied to the Claude or Codex runtime extension directory for agent-visible context.
 
 The `omp-tui` adapter loads native OMP extensions and selected portable plugin skills. It writes managed guidance under the seat’s private agent directory.
+
+#### One MCP declaration for a role
+
+Select a portable JSON file through the role's existing resource/profile mechanism:
+
+```yaml
+resources:
+  runtime_resources:
+    - id: role-tools
+      path: runtime/role-tools.json
+      runtime: "*"
+      type: mcp_servers
+profiles:
+  lead:
+    uses:
+      runtime_resources: [role-tools]
+  builder:
+    uses:
+      runtime_resources: []
+```
+
+The JSON file uses an explicit transport and environment-variable **names**:
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "type": "stdio",
+      "command": "docs-mcp",
+      "args": ["--read-only"],
+      "env_vars": ["DOCS_API_TOKEN"]
+    },
+    "logs": {
+      "type": "http",
+      "url": "https://logs.example.com/mcp",
+      "bearer_token_env_var": "LOGS_API_TOKEN",
+      "headers_env": { "X-Tenant": "LOGS_TENANT" }
+    }
+  }
+}
+```
+
+`stdio` accepts `command`, optional `args`, and optional `env_vars`.
+`http` accepts an HTTP(S) `url`, optional `bearer_token_env_var`, and optional
+`headers_env` mapping header names to environment-variable names. Do not combine
+a bearer reference with an Authorization header reference. Supply the variables
+through the runtime's existing launch environment; keep credentials out of this
+file, command arguments and URLs. OpenRig translates references, without reading
+or copying their values or an account's authentication records.
+Non-loopback `http://` servers with bearer or header references remain configured,
+with a warning: those values travel unencrypted unless the network itself is
+encrypted, such as a tailnet. Use `https://` otherwise. `localhost`, `127.0.0.1`
+and `::1` need no such warning.
+
+Claude receives native `--mcp-config` arguments; Codex receives native `-c`
+overrides. Existing native settings remain loaded. A role declaration is never
+merged into `.mcp.json` or an account's `config.toml`, so selecting it for one
+seat does not install it for another seat sharing that directory or account.
+Native server names use the reserved `openrig_<resource-id-hash>_<server>`
+namespace; keep your own native server names outside that namespace.
+Declaration server names accept letters, digits, underscores and hyphens.
+Claude's selected role MCP arguments together must fit a conservative launch
+budget: 64 KiB on POSIX, 8 KiB on Windows, measured as UTF-8 bytes including
+shell quoting. Larger selections refuse launch or restart before dispatch or
+stopping the working Claude; they are never truncated or silently omitted.
+This is a role-delivery budget, not a guarantee that unrelated launch arguments
+or an unusually large environment fit the host's process limits.
+
+Fresh, fork, managed resume and legacy managed restore read the seat's saved
+resource selection and the file's current bytes. Changing the file affects the
+next managed launch; changing which resources a role selects requires an authored
+fresh launch. A staged runtime switch uses its target resource selection before
+cutover, while the predecessor's saved selection stays unchanged. Captured Claude
+continuations refresh the reserved role maps and keep unrelated native MCP
+arguments. Removing a selected declaration from that launch removes its launch
+arguments. Unsupported runtimes report omitted role declarations in launch and
+runtime-switch warnings. `claude_mcp: none` still suppresses all Claude MCP servers.
+An in-place Claude restart also refreshes the selected role maps. Its preview
+compares the effective MCP arguments and opt-out with the running launch, so an
+MCP-only change can trigger a restart. Execution re-observes those choices and
+rejects a stale preview before stopping Claude; the command uses the validated
+arguments without reading the declaration again. OpenRig marks
+its opt-out in the launched process so a later continuation or restart can remove
+that suppression when the seat choice is cleared. Unmarked captured strict MCP
+configuration is kept as native configuration: older launches carry no evidence
+that distinguishes an OpenRig opt-out from a deliberately supplied native one.
+When those unmarked arguments contain a strict empty map and the seat no longer
+selects `claude_mcp: none`, continuation and restart warn that an older opt-out
+may be keeping native MCP restricted. An in-place restart preserves them.
+Stopping the seat with `rig seat stop`, then starting it through `rig launch`,
+builds arguments from current settings; with resumable history it keeps the same
+conversation. Confirm the intended history in the launch plan.
+With nonempty MCP configuration, conversation identity currently requires exact
+OS argument boundaries; flattened process text alone remains unproved.
+Manually running a runtime, including a printed native recovery command, does
+not apply this OpenRig resource selection; use the managed seat lifecycle to
+retain it. Existing runtime-specific MCP fragments remain supported and are not
+automatically migrated or cleaned up.
+
+An unreadable or malformed declaration produces a launch warning. An unsupported
+server field names the server and field and omits that whole server, rather than
+silently dropping a restriction. Other valid servers still load. For native-only
+features such as `headersHelper`, tool filters, SSE or OAuth options, keep using
+the runtime's own configuration. Other runtimes warn that portable MCP delivery
+is unsupported. A successful translation reports **connection and authentication
+unverified**: it does not observe the running runtime's per-server health or
+guarantee sign-in. Check the runtime's own MCP status. Shared native account or
+project servers remain available; this resource selection is not an access-control
+boundary.
 
 #### Following Claude fragments
 

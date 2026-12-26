@@ -19,6 +19,7 @@ import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-obse
 import { getNodeDetail, getNodeInventory } from "../src/domain/node-inventory.js";
 import { observeCodexSandbox, type AppliedLaunchObservation } from "../src/domain/permission-drift.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
+import type { RoleMcpReader } from "../src/domain/role-mcp.js";
 import { validateCodexMemberPermissions } from "../src/domain/codex-member-permissions.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -204,8 +205,9 @@ function writeRollout(
 }
 
 describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-dir", () => {
+  const roleMcp: RoleMcpReader = () => ({ args: ["-c", 'mcp_servers.openrig_fixture_tools.command="fixture-server"'], warnings: ["fixture role notice"] });
   it("omits --add-dir on managed resume for Codex 0.178.0", async () => {
-    const { adapter, sentCommands } = makeAdapter("0.178.0", "thread-1");
+    const { adapter, sentCommands } = makeAdapter("0.178.0", "thread-1", { roleMcp });
     const result = await adapter.launchHarness(makeBinding(), {
       name: "dev-impl@demo",
       resumeToken: "thread-1",
@@ -216,10 +218,12 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain("resume 'thread-1'");
     expect(commands[0]).not.toContain("--add-dir");
+    expect(commands[0]).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
+    expect(result.warnings).toContain("fixture role notice");
   });
 
   it("omits --add-dir on in-place restart resume command for Codex 0.178.0", async () => {
-    const { adapter } = makeAdapter("0.178.0");
+    const { adapter } = makeAdapter("0.178.0", undefined, { roleMcp });
     const built = await adapter.buildResumeCommand(makeBinding(), {
       name: "dev-impl@demo",
       resumeToken: "thread-1",
@@ -236,10 +240,12 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(built.core).toContain("resume 'thread-1'");
     expect(built.core).not.toContain("--add-dir");
     expect(built.command).not.toContain("--add-dir");
+    expect(built.command).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
+    expect(built.warnings).toContain("fixture role notice");
   });
 
   it("still passes --add-dir on fresh launch for Codex 0.178.0", async () => {
-    const { adapter, sentCommands } = makeAdapter("0.178.0");
+    const { adapter, sentCommands } = makeAdapter("0.178.0", undefined, { roleMcp });
     const result = await adapter.launchHarness(makeBinding(), {
       name: "dev-impl@demo",
     });
@@ -247,13 +253,14 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(result.ok).toBe(true);
     const commands = sentCommands();
     expect(commands).toHaveLength(1);
+    expect(commands[0]).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
     for (const dir of ALL_ADD_DIRS) {
       expect(commands[0]).toContain(`--add-dir '${dir}'`);
     }
   });
 
   it("still passes --add-dir on resume for Codex 0.177.4", async () => {
-    const { adapter, sentCommands } = makeAdapter("0.177.4", "thread-1");
+    const { adapter, sentCommands } = makeAdapter("0.177.4", "thread-1", { roleMcp });
     const result = await adapter.launchHarness(makeBinding(), {
       name: "dev-impl@demo",
       resumeToken: "thread-1",
@@ -263,6 +270,7 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     const commands = sentCommands();
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain("resume 'thread-1'");
+    expect(commands[0]).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
     for (const dir of ALL_ADD_DIRS) {
       expect(commands[0]).toContain(`--add-dir '${dir}'`);
     }
@@ -274,6 +282,7 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     const resolveGitAddDirs = vi.fn(async () => [GIT_DIR_ROOT]);
     const { tmux, sentCommands } = makeTmux();
     const resume = new CodexResumeAdapter(tmux, {
+      roleMcp,
       codexVersion: async () => "0.178.0",
       prepareTeamWorkspace,
       prepareSeatFolder,
@@ -306,6 +315,8 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain("resume 'thread-1'");
     expect(commands[0]).not.toContain("--add-dir");
+    expect(commands[0]).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
+    expect(result.warnings).toContain("fixture role notice");
   });
 
   it("still passes --add-dir on CodexResumeAdapter restore for Codex 0.177.4", async () => {
@@ -348,7 +359,7 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     // Red before this change: the 0.178.0 fork dropped the network-on override without reading Codex's answer and without
     // a word, so a forked seat lost network access silently.
     const readNetworkDefault0178 = vi.fn(async () => ({ apply: true as const, elapsedMs: 0 }));
-    const v0178 = makeAdapter("0.178.0", undefined, { readNetworkDefault: readNetworkDefault0178 });
+    const v0178 = makeAdapter("0.178.0", undefined, { readNetworkDefault: readNetworkDefault0178, roleMcp });
     const fork0178 = await v0178.adapter.launchHarness(makeBinding(), {
       name: "dev-impl@demo",
       forkSource: { kind: "native_id", value: "parent-thread", pendingIdAllowed: true },
@@ -359,6 +370,8 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(cmd0178).toContain(" fork 'parent-thread'");
     expect(cmd0178).toContain(" -s workspace-write");
     expect(cmd0178).not.toContain("--add-dir");
+    expect(cmd0178).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
+    expect(fork0178.warnings).toContain("fixture role notice");
     expect(cmd0178).not.toContain("sandbox_workspace_write.network_access=true");
     if (fork0178.ok) {
       expect(fork0178.warnings).toEqual(expect.arrayContaining([
