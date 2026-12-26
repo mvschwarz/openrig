@@ -231,6 +231,12 @@ window.harness = { run: async () => {
   const hit10 = document.querySelector(".v2a-hit");
   check("a hit inside a closed fold opens the fold and outlines its own row", hit10?.getAttribute("data-mid") === "qa-setup" && !!hit10?.closest("details[open]") && !document.querySelector("[data-search-note]"), hit10?.outerHTML.slice(0, 80));
   api.read = readBefore;
+  // A hit on an OpenRig notice line itself (folded under "notices from OpenRig"): the fold opens and the notice line is outlined.
+  const notice = { id: "qa-notice", from: "other", sender: "OpenRig", text: "OpenRig: your guidance has just changed. Re-read your instructions.", at: "2026-12-19T10:00:05.000Z" };
+  r = await toolCase([{ ...m(1), at: "2026-12-19T10:00:00.000Z" }, notice, { ...m(3), at: "2026-12-19T10:00:10.000Z" }], { offset: 100, id: "qa-notice", from: "user", at: "2026-12-19T10:00:05.000Z", snippet: "guidance" });
+  const hit12 = document.querySelector(".v2a-hit");
+  check("a hit on an OpenRig notice opens its fold and outlines that line", hit12?.getAttribute("data-mid") === "qa-notice" && !!hit12?.closest("details[open]"), hit12?.outerHTML.slice(0, 80));
+  api.read = readBefore;
   // A hit clicked while the first page's fill is reading: held, then opened when the read lands.
   let releaseFill; const older0 = api.older;
   api.older = (p) => new Promise((res) => { releaseFill = () => res(older0(p)); });
