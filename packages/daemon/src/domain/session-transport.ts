@@ -5192,12 +5192,14 @@ export class SessionTransport {
         // Enter would go to, whatever it showed.
         if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
         if (dialog) {
-          // After the guard's own paste, this one stays the guard's, as when it can't read the input before an Enter: the
-          // next delivery submits it once the prompt is gone, rather than every later one being held behind it (#2429).
-          if (guardPressed) this.tmuxAdapter.deliveryGuard?.noteEnterWithheld(sessionName);
+          // After the guard's own paste, this one stays the guard's: kept as a paste whose Enter the guard withheld, named by
+          // its facts in the receipt, and submitted by the next delivery or the bounded follow-up once the prompt is gone and
+          // the input shows exactly it, rather than every later one being held behind it (#2429).
+          if (guardPressed) await this.tmuxAdapter.deliveryGuard?.keepOwnPaste(sessionName, "target_needs_input").catch(() => undefined);
+          const withheldPaste = guardPressed ? this.tmuxAdapter.deliveryGuard?.withheldPaste(sessionName) : undefined;
           // Wait evidence keeps its waitedMs and attempts; the activity is the dialog's, not what the wait ended on.
           return observe({ ok: false, sessionName, reason: "target_needs_input", outcome: "failed", inputPhase: "written", sent: true,
-            ...(waitMode ? waitEvidence : {}), activity: dialog,
+            ...(waitMode ? waitEvidence : {}), activity: dialog, ...(withheldPaste ? { withheldPaste } : {}),
             error: `Text was pasted into '${sessionName}', but Enter was not sent: a prompt opened there while the message was being typed (${dialog.reason}), and a message must not answer it.${promptRoute(sessionName, dialog)} The text may be in its input box or may have been taken by the prompt; inspect it before sending again.` });
         }
       }

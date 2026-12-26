@@ -3680,6 +3680,7 @@ export class QueueRepository {
     const { withheld } = standing;
     const why = withheld.reason === "draft_input_changed" ? "the input didn't hold only that text"
       : withheld.reason === "draft_wake_superseded" ? "its queue row moved on between the paste and the Enter"
+      : withheld.reason === "target_needs_input" ? "a prompt opened there before it was submitted"
       : withheld.reading ? "OpenRig couldn't confirm the input held only that text" : "the input couldn't be read";
     const words: Record<LeftoverReading, string> = { own: "only OpenRig's message", mixed: "OpenRig's message beside other input",
       other: "input OpenRig can't show is only its message", unreadable: "unreadable" };

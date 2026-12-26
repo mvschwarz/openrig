@@ -750,8 +750,10 @@ describe("current draft-aware delivery through the real transport", () => {
   // A prompt that opens while a message is typed must not take its Enter (#5318), but the screen isn't read for it again
   // on a seat the readiness check read idle. The guard's Enter on its own leftover starts a turn after that reading, and
   // the turn can open a permission prompt: here Claude Code 2.1.316 draws one in place of the input box as this message
-  // is pasted. The send then says so, as for a busy seat, and its message stays the guard's own paste: once the prompt is
-  // gone, the next delivery submits it first, once, instead of being held behind it.
+  // is pasted. The send then says so, as for a busy seat, and its message stays the guard's own paste, kept as any paste
+  // whose Enter the guard withheld is: named by its facts in the result and the receipt, and the guard's record names this
+  // delivery. Once the prompt is gone, the next delivery submits it first, once, instead of being held behind it, and the
+  // receipt says it was submitted.
   it("a prompt that opens as the next message is pasted, after the guard submitted its own leftover, gets no Enter, and the next delivery submits it (#2429)", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     await leaveOwnPaste(f, "one line");
@@ -770,6 +772,22 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.writes.filter(write => write.startsWith("keys:"))).toHaveLength(1);
     expect(next).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "target_needs_input", ownPasteSubmitted: true,
       activity: { state: "needs_input", reason: "permission_prompt" } });
+    const id = next.outboxIds![0]!;
+    const receipt = () => JSON.parse((f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string }).guard_delivery);
+    // Its facts, never its text, under the attempt id the send's delivery evidence carries.
+    expect(next.withheldPaste).toMatchObject({ reason: "target_needs_input", sha256: createHash("sha256").update("next work").digest("hex"),
+      bytes: Buffer.byteLength("next work"), newlines: 0 });
+    expect(next.error).toContain(`The input holds OpenRig's unsubmitted message ${id} since `);
+    expect(receipt().withheldPaste).toEqual(next.withheldPaste);
+    const evidence = JSON.parse((f.db.prepare("SELECT payload FROM events WHERE type='transport.delivery_evidence' ORDER BY rowid DESC LIMIT 1")
+      .get() as { payload: string }).payload);
+    expect(evidence).toMatchObject({ attemptId: next.withheldPaste!.attemptId });
+    // The guard's record names this delivery, so the bounded follow-up can try it and the seat shows what its input holds.
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ outboxIds: [id], disowned: false,
+      withheld: { attemptId: next.withheldPaste!.attemptId }, admission: expect.anything() });
+    expect(f.repo.withheldPasteSeats()).toEqual([expect.objectContaining({ session: "worker@test" })]);
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toBe(`input holds OpenRig's unsubmitted message ${id} since ${next.withheldPaste!.pastedAt}`);
+    expect(f.repo.withheldPasteFinding("worker@test")?.text).toContain("withheld Enter because a prompt opened there before it was submitted.");
     readiness.mockRestore();
     prompt = false; f.hooks.paste = undefined;
     expect(f.bodies.a).toBe("next work");
@@ -777,6 +795,8 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(later).toMatchObject({ ok: true, sent: true, ownPasteSubmitted: true });
     expect(f.submissions).toEqual(["one line", "next work", "later work"]);
     expect(f.bodies.a).toBe("");
+    expect(receipt().withheldResolved).toMatchObject({ how: "submitted" });
+    expect(f.transport.withheldPasteRecord("worker@test")).toBeNull();
   });
 
   it.each(["a different label", "human input", "an unrecorded label"])("keeps the next wake held when its unreadable leftover isn't provably its own: %s (#2429)", async condition => {
