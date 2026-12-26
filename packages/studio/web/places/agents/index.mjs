@@ -896,23 +896,27 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // attribute, so a redraw of the kept row never collapses what the person opened.
   const lines = (m) => (m.from === "agent" && typeof m.text === "string" ? m.text.split("\n").length : 0);
   const showAll = (e) => { const b = /** @type {HTMLElement} */ (e.currentTarget), bub = b.previousElementSibling; if (bub instanceof HTMLElement) { bub.style.maxHeight = "none"; bub.style.overflow = "visible"; } b.remove(); };
-  // Your own messages are right bubbles with no label (another person's carry their name); the agent's read "<name> · <time>", then
+  // Your own messages are right bubbles with no visible label (another person's carry their name); the agent's read "<name> · <time>", then
   // plain text; a delivery from someone else keeps "From <sender>". The time is on every message (your own: on hover).
   const time = (m) => (m.at ? (opts.relTimes ? ago2(m.at) : when(m.at)) : "");
-  const label = (m) => !v2 ? html`<span class="lab${opts.relTimes ? " lab2" : ""}">${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + time(m) : ""}</span>`
-    : m.from === "me" ? (m.byName ? html`<span class="v2a-lab">${m.byName}${m.at ? ` · ${time(m)}` : ""}</span>` : nothing)
+  // Where the look has no name, a screen reader still gets one, by the wall's rule: "You" only for a marked own send.
+  const unseenLabel = (m, t) => html`<span class="vh">${chatLabel(m, a.name, `To ${a.name}`) + (m.at ? `, ${t}` : "")}</span>`;
+  const label = (m, t) => !v2 ? html`<span class="lab${opts.relTimes ? " lab2" : ""}">${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + t : ""}</span>`
+    : m.from === "me" ? (m.byName ? html`<span class="v2a-lab">${m.byName}${m.at ? ` · ${t}` : ""}</span>` : unseenLabel(m, t))
     // The agent's own messages carry its mark beside its name (they had no face); a run of them within ten minutes
     // reads under one name (cont), each still with its time on hover.
-    : cont.has(m) ? nothing
-    : html`<span class="v2a-lab">${v2 && m.from === "agent" ? html`<span class="v2a-av" aria-hidden="true">${pi(a.app)}</span>` : nothing}<b>${m.from === "other" ? chatLabel(m, a.name) : a.name}</b>${m.at ? ` · ${time(m)}` : ""}</span>`;
+    : cont.has(m) ? unseenLabel(m, t)
+    : html`<span class="v2a-lab">${v2 && m.from === "agent" ? html`<span class="v2a-av" aria-hidden="true">${pi(a.app)}</span>` : nothing}<b>${m.from === "other" ? chatLabel(m, a.name) : a.name}</b>${m.at ? ` · ${t}` : ""}</span>`;
   /** Messages that continue the one before: the same agent, within ten minutes, no day line or card between. */
   let cont = new WeakSet();
+  // t: its time, formatted once here (slow) for both its name and its hover.
+  const said = (m, t) => html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? t : nothing}>${label(m, t)}${aboutLink(m)}${
+    lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
   // An OpenRig event (a Core nudge about the agent's own work): one muted line that names OpenRig itself, no sender label. What Core
   // actually sent stays one click away behind it, so a line can never hide words.
   const eventLine = (m) => html`${m.text}${m.at ? ` · ${time(m)}` : ""}`;
   const row = (m) => m.event ? html`<div class="msg other event" data-event>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
-    : html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? time(m) : nothing}>${label(m)}${aboutLink(m)}${
-    lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
+    : said(m, time(m));
   // The asks this agent has open with you sit in the thread where they came up (an ask with no time: at the end). A day line ("Today",
   // "Yesterday", "3 Dec") starts each day.
   const asks = opts.asks ?? null;

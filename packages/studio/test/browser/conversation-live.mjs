@@ -270,6 +270,26 @@ window.harness.run = async () => {
   h.leave(); replies[1]({ ok: true }); await h.wait(50);
   await h.open({ request, requestPendingMs: 100 });
   check("a request settled while the view was closed: back, its outcome shows, never 'Sending…'", document.querySelector("#sent")?.textContent === "Added to lead's queue.", document.querySelector("#sent")?.textContent);
+  // 7. Every message starts with its sender's name (#5355). Where the look has no name (your own bubble, a follow-on reply) it's there for
+  // screen readers only and takes no room. An unmarked input could be anyone's, so it never reads "You".
+  const from = (who, m) => [who, { text: "Hi.", at: new Date(Date.UTC(2026, 10, 21, 20, 0)).toISOString(), ...m }];
+  const said = [from("You, ", { from: "me", by: "you" }), from("lead · ", { from: "agent" }), from("lead, ", { from: "agent" }), from("To lead, ", { from: "me" }),
+    from("Sam · ", { from: "me", byName: "Sam" }), from("From reviewer · ", { from: "other", sender: "reviewer" }), from("You", { from: "me", by: "you", at: undefined })];
+  H.messages = said.map(([, m]) => m); await h.reload();
+  const names = h.rows().map((r) => r.firstElementChild.textContent);
+  check("every message starts with its sender's name, and its time where it has one", names.length === said.length
+    && said.every(([who, m], i) => (m.at ? names[i].startsWith(who) && /\d:\d\d/.test(names[i].slice(who.length)) : names[i] === who)), names.join(" | "));
+  const unheard = h.rows().map((r) => r.firstElementChild).filter((n) => n.closest('[aria-hidden="true"]') || !n.checkVisibility({ visibilityProperty: true })).length;
+  check("no name is hidden from screen readers", unheard === 0, unheard);
+  const roomless = h.rows().filter((r) => r.offsetHeight === r.querySelector(".bub").offsetHeight).length;
+  check("a name the look leaves out takes no room", roomless === 4, roomless);
+  // A long earlier session scrolls in its own box: the names hidden in it don't stretch the page.
+  await h.open({ api: { sessions: async () => ({ ok: true, supported: true, current: {}, earlier: [{ id: "s1" }] }),
+    earlier: async () => ({ ok: true, messages: Array.from({ length: 60 }, (_, i) => msg(i)) }) } });
+  await h.wait(50); document.querySelector("[data-earlier-toggle]")?.click(); await h.wait(300);
+  const hidden = [...document.querySelectorAll("[data-earlier-msgs] .vh")], pageHeight = () => document.scrollingElement.scrollHeight, withNames = pageHeight();
+  for (const n of hidden) n.style.display = "none";
+  check("an earlier session's hidden names don't stretch the page", hidden.length === 30 && withNames === pageHeight(), `${hidden.length} names: ${withNames} -> ${pageHeight()}`);
   h.leave();
   return out;
 };
