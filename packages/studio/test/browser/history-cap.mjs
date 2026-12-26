@@ -37,9 +37,11 @@ const runs = () => numbers().reduce((out, n) => { const r = out.at(-1); if (r &&
 const runsWords = () => runs().map(([a, b]) => `${a}-${b}`).join(', ');
 const settled = () => !document.querySelector('[data-older-show][disabled], [data-later-show][disabled]');
 /** A row near the middle of the view, and where it is, to check the reader's place. */
-const place = () => { const box = viewport().getBoundingClientRect(), el = rows().find((x) => x.getBoundingClientRect().bottom > box.top + 2 && x.getBoundingClientRect().top < box.bottom); return { el, n: num(el), top: el.getBoundingClientRect().top }; };
-const held = (p) => p.el.isConnected && Math.abs(p.el.getBoundingClientRect().top - p.top) <= 2;
-const heldWords = (p) => `message ${p.n}: ${Math.round(p.top)} -> ${p.el.isConnected ? Math.round(p.el.getBoundingClientRect().top) : 'gone'}`;
+const place = () => { const box = viewport().getBoundingClientRect(), el = rows().find((x) => x.getBoundingClientRect().bottom > box.top + 2 && x.getBoundingClientRect().top < box.bottom); return { el, n: num(el), top: el.getBoundingClientRect().top - box.top }; };
+// Where a row sits in the scroller (not on the page): a page scrolled by a scrollIntoView outside the scroller isn't the reader moving.
+const inBox = (el) => el.getBoundingClientRect().top - viewport().getBoundingClientRect().top;
+const held = (p) => p.el.isConnected && Math.abs(inBox(p.el) - p.top) <= 2;
+const heldWords = (p) => `message ${p.n}: ${Math.round(p.top)} -> ${p.el.isConnected ? Math.round(inBox(p.el)) : 'gone'}`;
 async function press(btn, done) { btn.click(); await until(() => settled() && done()); }
 /** A new message at the bottom: the newest window moves on by one. */
 async function newMessage() { end++; start++; await until(() => numbers().at(-1) === end - 1); await until(() => settled()); await wait(150); }
