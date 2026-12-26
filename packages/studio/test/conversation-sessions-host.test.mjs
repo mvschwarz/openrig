@@ -268,3 +268,38 @@ test("a paired agent's kept conversation survives a machine list or agents list 
     assert.equal(again.ok, true, `${which}: the kept conversation was never dropped: ${JSON.stringify(again)}`);
   }
 });
+
+// Forget ends that pairing: its kept conversations and any read still under way for it go with it, so a machine paired again under the
+// same id (and an agent at the same address) never shows the former pairing's conversation, and an old read never lands after the handoff.
+test("Forget drops a paired machine's kept conversations and its read under way: a re-pairing never shows the old pairing's words", { timeout: 15_000 }, async (t) => {
+  const machinesPlace = (await import("../server/places/machines.mjs")).default;
+  let words = "Old pairing's words", gate = null;
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
+    : verb === "remote/peer/work-builder@peerwork/sessions" ? [200, { supported: true, host: "peer", sessions: [{ id: "01PNEW", current: true, startedAt: "2026-12-04T23:00:00.000Z", continuity: "fresh", recap: "consumed" }] }]
+    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (async () => { const said = words; if (gate) await gate.p; return [200, { messages: [{ from: "agent", text: said, at: "2026-12-04T23:01:00.000Z" }] }]; })()
+    : [200, { messages: [] }] };
+  const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }), agents: async (_get, id) => ({ status: 200, body: { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } }) };
+  const cfg = { origins: [], dataDir: null, ...CFG };
+  const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) }); const srv = http.createServer(h);
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => { gate?.open(); srv.close(); }); cfg.port = srv.address().port;
+  forgetPairedSessions(); t.after(() => forgetPairedSessions());
+  const url = `http://127.0.0.1:${cfg.port}/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current`;
+  const text = (b) => JSON.stringify(b?.messages ?? b?.conversation ?? b);
+  assert.match(text(await (await fetch(url)).json()), /Old pairing's words/, "the first pairing's conversation is kept");
+  // A read for the old pairing is under way (held), then the machine is forgotten (Studio's Forget: the machines place's drop).
+  let open; gate = { p: new Promise((r) => { open = r; }), open: () => open() };
+  const inFlight = fetch(url).then((r) => r.json());
+  await new Promise((r) => setTimeout(r, PAIRED_CURRENT_WAIT_MS + 100));
+  await inFlight;
+  machinesPlace.drop("peer");
+  // Paired again under the same id, the agent at the same address now says something else; the old read lets go only now.
+  const old = gate; words = "New pairing's words"; old.open();
+  await new Promise((r) => setTimeout(r, 50));
+  // The replacement pairing's read is slow too: what answers meanwhile must never be the old pairing's conversation.
+  let open2; gate = { p: new Promise((r) => { open2 = r; }), open: () => open2() };
+  const slow = gate; setTimeout(() => slow.open(), PAIRED_CURRENT_WAIT_MS + 300);
+  const after = await (await fetch(url)).json();
+  gate = null;
+  assert.doesNotMatch(text(after), /Old pairing's words/, `the old pairing's conversation is never shown again: ${text(after)}`);
+  assert.equal("keptAt" in after, false, "nothing kept from before the Forget");
+});

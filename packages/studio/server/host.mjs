@@ -822,6 +822,15 @@ const pairedCurrent = new Map(), pairedCurrentReads = new Map();
 export const PAIRED_CURRENT_MS = 10 * 60_000, PAIRED_CURRENT_WAIT_MS = 700;
 /** Tests: forget the kept paired session lists and conversations. */
 export const forgetPairedSessions = () => { pairedSessions.clear(); pairedCurrent.clear(); pairedCurrentReads.clear(); };
+/** Each paired machine's pairing as this Studio knows it: Forget ends it (the machines place's drop), taking its kept session lists,
+ *  conversations and reads under way with it, and a read keeps what it read only while its machine is the pairing it started under. A
+ *  machine paired again under the same id never shows the former pairing's conversation. */
+const pairedGen = new Map();
+export const forgetPairedMachine = (/** @type {string} */ id) => {
+  for (const m of [pairedSessions, pairedCurrent, pairedCurrentReads]) for (const k of [...m.keys()]) if (k.startsWith(`${id}|`)) m.delete(k);
+  pairedGen.set(id, (pairedGen.get(id) ?? 0) + 1);
+};
+machinesPlace.onDrop?.(forgetPairedMachine);
 const json = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", ...SEC }); res.end(JSON.stringify(obj)); };
 const page = (res, code, text) => { res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...SEC }); res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenRig Studio</title><p style="font:16px system-ui;padding:24px">${String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]))}</p>`); };
 const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -3337,6 +3346,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const ph = p.match(/^\/api\/studio\/machines\/([^/]+)\/agents\/([^/]+)\/(sessions|earlier|current)$/);
       if (ph && req.method === "GET") {
         let mid, seat; try { mid = decodeURIComponent(ph[1]); seat = decodeURIComponent(ph[2]); } catch { return json(res, 400, { ok: false, why: "Not a valid address." }); }
+        const gen = pairedGen.get(mid) ?? 0, samePairing = () => (pairedGen.get(mid) ?? 0) === gen;   // a Forget since this read began ends it
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(mid) || !/^[^\s@/]{1,120}@[^\s@/]{1,120}$/.test(seat)) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
         // Each step's time in a Server-Timing header (machines, agents, sessions, record): a slow Conversation can be any of them, and only
         // the steps can say which one waits. Names and milliseconds only; nothing about the agent or its words.
@@ -3367,7 +3377,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             const key = `${mach.id}|${seat}`, hit = pairedSessions.get(key);
             if (hit && Date.now() - hit.at < PAIRED_SESSIONS_MS) return hit.ss;
             const ss = sessionsAnswer(...await call(viewer, `remote/${mach.id}/${seat}/sessions`));
-            if (ss.ok !== false && ss.supported === true) { if (pairedSessions.size > 500) pairedSessions.clear(); pairedSessions.set(key, { at: Date.now(), ss }); }
+            if (ss.ok !== false && ss.supported === true && samePairing()) { if (pairedSessions.size > 500) pairedSessions.clear(); pairedSessions.set(key, { at: Date.now(), ss }); }
             return ss;
           };
           if (ph[3] === "sessions") return [200, await sessionsOf()];
@@ -3400,11 +3410,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         let fresh = pairedCurrentReads.get(key);
         if (!fresh) {
           fresh = read().then(([code, body, gone]) => {
+            if (!samePairing()) return /** @type {[number, any]} */ ([code, body]);   // read for a pairing that was forgotten: never kept
             if (code === 200 && body?.ok !== false) { if (pairedCurrent.size > 500) pairedCurrent.clear(); pairedCurrent.set(key, { at: Date.now(), body }); }
             else if (code === 404 && gone) pairedCurrent.delete(key);
             else { const k = pairedCurrent.get(key); if (k) k.failed = true; }
             return /** @type {[number, any]} */ ([code, body]);
-          }).finally(() => pairedCurrentReads.delete(key));
+          }).finally(() => { if (pairedCurrentReads.get(key) === fresh) pairedCurrentReads.delete(key); });
           pairedCurrentReads.set(key, fresh);
         }
         if (kept && Date.now() - kept.at < PAIRED_CURRENT_MS) {

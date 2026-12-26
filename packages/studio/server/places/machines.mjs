@@ -426,10 +426,14 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   };
   // A machine left (Forget) or joined (a link approved): the next list read asks Core, and a forgotten machine's last agents aren't kept
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
+  // Who else keeps something per machine is told too (host.mjs forgetPairedMachine: its kept paired conversations end with the pairing).
+  /** @type {Set<(id: string) => void>} */ const dropped = new Set();
   handle.drop = (/** @type {string | undefined} */ id) => {
     list = null; listFlight = null;
     if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); if (keptNames().delete(id)) saveKept(); }
+    if (id) for (const fn of dropped) { try { fn(id); } catch { /* a listener never stops a Forget */ } }
   };
+  handle.onDrop = (/** @type {(id: string) => void} */ fn) => { dropped.add(fn); return () => dropped.delete(fn); };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
   handle.machinesOf = machines; handle.agentsOf = agents;
