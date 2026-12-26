@@ -813,12 +813,20 @@ openrig-shell[narrow] .v2a-cols{grid-template-columns:minmax(0,1fr)}
 openrig-shell[narrow] .v2a-remove{margin-left:0}
 /* A short page (a laptop's browser window at 300-520 px; index.mjs marks it data-short as it measures the page): the header keeps the
    name, its state and the tabs, and the terminal's frame tightens, so its prompt row stays in view (checked at every box height).
-   After the rules it narrows. (Not a size container: on a phone the page's height comes from its content.) */
-.agentview.v2a[data-short] :is(.v2a-crumbs,.v2a-sub,.v2a-now,.v2a-note:not([data-stopped]):not([data-signin-hint]):not([data-kept-draft-view]),.v2a-break,.v2a-short){display:none}
+   After the rules it narrows. */
+.agentview.v2a[data-short] :is(.v2a-crumbs,.v2a-sub,.v2a-now,.v2a-note:not([data-stopped]):not([data-signin-hint]):not([data-kept-draft-view]):not([data-stale]),.v2a-break,.v2a-short){display:none}
 .agentview.v2a[data-short] .v2a-head{padding-bottom:4px}
 .agentview.v2a[data-short] .v2a-term{margin:8px 16px;padding:8px 12px;min-height:0}
 .agentview.v2a[data-short] .v2a-termbar{margin-bottom:4px}
 .agentview.v2a[data-short] .v2a-term .in{padding-top:4px}
+/* A short page's Conversation scrolls with the page (.vmain): scrolled on its own, it got only what the header, tabs and composer left,
+   three lines at 200% zoom and none at 400%. index.mjs scrollViewport finds which box scrolls. */
+.agentview.v2a[data-short]:has(.conv-b),.agentview.v2a[data-short] :is(.v2a-body:has(.conv-b),.conv-b){flex:1 0 auto;overflow:visible}
+/* Its tabs stay in reach as it scrolls, while the window can spare them (at 300% zoom it can't). */
+@media (min-height:360px){
+  .agentview.v2a[data-short]:has(.conv-b) > .v2a-tabs{position:sticky;top:0;z-index:1;background:var(--bg)}
+  .vmain:has(.agentview.v2a[data-short] .conv-b){scroll-padding-top:40px}
+}
 /* The account menu: who, the links, Viewing as, Your mode, Sign out. */
 .st-acct .or-menu-panel{width:300px;max-width:calc(100vw - 24px);background:var(--or-popover);box-shadow:0 0 0 1px var(--or-selected-ring),0 14px 40px var(--or-scrim)}
 .st-mhead{display:flex;align-items:center;gap:8px;padding:8px 8px 12px}
