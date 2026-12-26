@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { arrangeSessions, dropLeakedHolds, NativeSwitchError, type NativeSwitch } from "./psmux-switch.js";
+import { arrangeSessions, dropLeakedHolds, NativeSwitchError, releaseHolds, type NativeSwitch } from "./psmux-switch.js";
 import { mkdir as fsMkdir } from "node:fs/promises";
 import { basename as pathBaseName, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path";
 import { promisify } from "node:util";
@@ -57,6 +57,10 @@ function switchHome(): string {
   return createHash("sha256").update(pathResolve(getOpenRigHome()).toLowerCase()).digest("hex").slice(0, 16);
 }
 
+// 3 s: about 40 times the slowest whole psmux command measured beside four others (72 ms), and 60 passes of an idle
+// psmux server's loop (it waits 50 ms for a request), where a rename psmux answered before making it lands.
+const settleRenames = () => new Promise<void>(resolve => setTimeout(resolve, 3000));
+
 /**
  * The native Windows multiplexer (psmux). It speaks tmux's commands, but runs one server per session, so
  * pane (`%N`) and session (`$N`) ids are local to that session: they travel as `psmux:<base64url name>:<id>`,
@@ -86,6 +90,19 @@ export class PsmuxAdapter extends TmuxAdapter {
     if (registry) await dropLeakedHolds(registry, isProcessAlive, switchHome());
   }
 
+  /** Releases the psmux holds of the switch whose staging session is `staging`, which its recovery settled without
+   * the exchange. */
+  async releaseSwitchHolds(staging: string) {
+    try {
+      const registry = psmuxDataDir(process.env);
+      // Without a known data folder the exchange refuses before it holds anything.
+      if (registry) await releaseHolds(registry, staging, switchHome(), settleRenames);
+      return { ok: true as const };
+    } catch (error) {
+      return { ok: false as const, message: (error as Error).message };
+    }
+  }
+
   /** psmux gives each session its own server. Exchange detached sessions, never
    * bare pane numbers (both servers normally call their first pane %1). */
   async arrangeSwitch(pair: NativeSwitch, direction: "commit" | "rollback" | "finish") {
@@ -107,9 +124,7 @@ export class PsmuxAdapter extends TmuxAdapter {
         // psmux commands run in the daemon's environment, and so find their data folder in it.
         registry: psmuxDataDir(process.env),
         owner: switchHome(),
-        // 3 s: about 40 times the slowest whole psmux command measured beside four others (72 ms), and 60 passes of an
-        // idle psmux server's loop (it waits 50 ms for a request), where a rename psmux answered before making it lands.
-        settle: () => new Promise(resolve => setTimeout(resolve, 3000)),
+        settle: settleRenames,
       });
       if (result.retiring) this.freshManaged.set(pair.staging, { nodeId: pair.node, pane: result.retiring });
       return { ok: true as const, pane: result.current };

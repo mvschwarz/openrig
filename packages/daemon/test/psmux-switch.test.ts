@@ -3,7 +3,7 @@ import { readdir, rmdir, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { arrangeSessions, dropLeakedHolds, type NativeSwitch } from "../src/adapters/psmux-switch.js";
+import { arrangeSessions, dropLeakedHolds, releaseHolds, type NativeSwitch } from "../src/adapters/psmux-switch.js";
 
 // The switch deletes psmux's server claims with node's unlink and its folders with rmdir; some tests have something
 // hold one open.
@@ -229,6 +229,29 @@ describe("Windows session exchange", () => {
     await expect(commit).rejects.toMatchObject({ renamed: false });
     expect(flags.count).toBe(0);
     expect(markers()).toEqual(bothClaimed);
+  });
+  it("releases a settled pair's holds on every server it holds, and no other home's", async () => {
+    const { markers, registry } = fixture();
+    const servers = join(registry, "servers"), mine = staging + ".home-a", theirs = staging + ".home-b";
+    for (const pid of ["101", "102"]) {
+      rmSync(join(servers, pid));
+      mkdirSync(join(servers, pid));
+      writeFileSync(join(servers, pid, mine), pid + ":" + born);
+    }
+    writeFileSync(join(servers, "102", theirs), "102:" + born);
+    const settle = vi.fn(async () => {});
+    await releaseHolds(registry, staging, "home-a", settle);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(markers()).toEqual({ "102": { [theirs]: "102:" + born } });
+  });
+  it("waits only when it holds a server, and fails when the servers can't be listed", async () => {
+    const { registry } = fixture();
+    const settle = vi.fn(async () => {});
+    await releaseHolds(registry, staging, "home-a", settle);
+    expect(settle).not.toHaveBeenCalled();
+    rmSync(join(registry, "servers"), { recursive: true });
+    writeFileSync(join(registry, "servers"), "");
+    await expect(releaseHolds(registry, staging, "home-a", settle)).rejects.toThrow("servers");
   });
   it("refuses before renaming when psmux's data folder isn't known", async () => {
     const { io, flags } = fixture();

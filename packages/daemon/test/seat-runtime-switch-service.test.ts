@@ -139,7 +139,8 @@ describe("live seat runtime switch", () => {
 
   /** The fake's commands as native Windows' adapter, which exchanges psmux sessions by name with `arrangeSwitch`. */
   const nativeTmux = (arrangeSwitch: (pair: { staging: string }, direction: string) => Promise<unknown>, guard?: object) => {
-    const native = Object.assign(Object.create(PsmuxAdapter.prototype) as PsmuxAdapter, fakeTmux, { arrangeSwitch: vi.fn(arrangeSwitch) });
+    const native = Object.assign(Object.create(PsmuxAdapter.prototype) as PsmuxAdapter, fakeTmux,
+      { arrangeSwitch: vi.fn(arrangeSwitch), releaseSwitchHolds: vi.fn(async () => ({ ok: true as const })) });
     Object.defineProperties(native, { isNativeWindows: { value: true }, deliveryGuard: { value: guard } });
     return native;
   };
@@ -2427,13 +2428,13 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(order).toEqual(["drop", "rollback"]);
     });
 
-    it("on native Windows, a confirmed switch whose sessions a restart took is settled as on any other platform", async () => {
+    it("on native Windows, a confirmed switch whose sessions a restart took is settled, and its holds released", async () => {
       record("confirmed");
       panes.clear();
-      clock = Date.parse("2026-10-24T03:00:01Z");
       const native = nativeTmux(async () => ({ ok: false, message: "Cannot reconcile native sessions in state ---", renamed: false }));
-      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true });
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true, outcome: expect.stringMatching(/no session was found at the seat/) });
       expect(native.arrangeSwitch).toHaveBeenCalledWith(expect.objectContaining({ staging: "openrig-switch-sw1" }), "rollback");
+      expect(native.releaseSwitchHolds).toHaveBeenCalledWith("openrig-switch-sw1");
       expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
     });
 
@@ -2449,17 +2450,51 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         .toMatchObject({ ok: false, code: "runtime_switch_pending", message: expect.stringMatching(/Cannot reconcile/) });
       expect(openSwitch()).toMatchObject({ phase: "confirmed" });
       expect(fakeTmux.killSession).not.toHaveBeenCalled();
+      expect(native.releaseSwitchHolds).not.toHaveBeenCalled();
     });
 
-    it("on native Windows, a seat restored under its own name after a restart settles the switch as on any other platform", async () => {
+    it("on native Windows, a session at the seat with no occupant generation keeps the switch pending", async () => {
       record("confirmed");
       panes.clear();
       panes.set(SEAT, "%0");
-      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: predecessorGeneration });
+      sessionEnvs.set(SEAT, {});
       clock = Date.parse("2026-10-24T03:00:01Z");
       const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
-      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true });
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: false, code: "runtime_switch_pending" });
+      expect(openSwitch()).toMatchObject({ phase: "confirmed" });
+    });
+
+    it("on native Windows, the predecessor restored under its own name settles the switch before its deadline, and its holds go", async () => {
+      record("confirmed");
+      panes.clear();
+      panes.set(SEAT, "%7");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: predecessorGeneration });
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true, outcome: expect.stringMatching(/the codex occupant holds the seat/) });
+      expect(native.releaseSwitchHolds).toHaveBeenCalledWith("openrig-switch-sw1");
       expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
+    });
+
+    it("on native Windows, another occupant at the seat isn't named as the predecessor, whatever its pane number", async () => {
+      record("confirmed");
+      panes.clear();
+      panes.set(SEAT, "%0");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: "g-restored" });
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      const result = await service({ tmuxAdapter: native }).recover(nodeId);
+      expect(result).toMatchObject({ ok: true, outcome: expect.stringMatching(/isn't the codex occupant's/) });
+    });
+
+    it("on native Windows, a settled switch whose holds can't be released stays pending", async () => {
+      record("confirmed");
+      panes.clear();
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: predecessorGeneration });
+      panes.set(SEAT, "%0");
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      vi.mocked(native.releaseSwitchHolds).mockResolvedValue({ ok: false, message: "EPERM" } as never);
+      expect(await service({ tmuxAdapter: native }).recover(nodeId))
+        .toMatchObject({ ok: false, code: "runtime_switch_pending", message: expect.stringMatching(/holds.*EPERM/) });
+      expect(openSwitch()).toMatchObject({ phase: "confirmed" });
     });
 
     it.each(["openrig-switch-sw1", "openrig-switch-sw1-hold"])("on native Windows, a switch that can't be put back while %s is left stays for recovery", async left => {

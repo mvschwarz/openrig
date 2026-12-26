@@ -116,6 +116,16 @@ async function heldBy(servers: string, owner: string) {
   return pids.filter((_, i) => held[i]);
 }
 
+/** Releases every hold of the exchange whose staging session is `staging`, once its recovery settled the pair without
+ * it, after a wait if it holds any. Fails when the servers can't be listed or a hold can't be removed. */
+export async function releaseHolds(registry: string, staging: string, home: string, settle: () => Promise<void>) {
+  const servers = join(registry, "servers"), owner = staging + "." + home;
+  const held = await heldBy(servers, owner);
+  if (!held) throw new Error("psmux's servers folder couldn't be read.");
+  if (held.length) await settle();
+  for (const pid of held) await unhold(servers, pid, owner);
+}
+
 /** Daemon start, before any switch recovery: drops each owner file whose server ended, and each of this OpenRig home's
  * whose process number psmux now gives a different server, then each folder left with none. Another home's daemon may
  * be mid-rename, between psmux's removal of its `.pid` and the new one. A crashed exchange's hold on a live server it
