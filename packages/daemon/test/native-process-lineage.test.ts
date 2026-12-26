@@ -1,7 +1,26 @@
 import { describe, expect, it, vi } from "vitest";
-import { claudeCommandForkParent, codexCommandResumeToken, explainNativeRejection, findExactNativeResumeProcess, observeClaudePaneStartedAt, observeClaudeDelivery, observeCodexForkProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneEmptyShell, verifyPaneIdleShell, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { claudeCommandForkParent, codexCommandResumeToken, explainNativeRejection, findExactNativeResumeProcess, observeClaudePaneProcess, observeClaudePaneStartedAt, observeClaudeDelivery, observeCodexForkProcess, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneEmptyShell, verifyPaneIdleShell, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
 
 import { operationalLaunchArgs, teamRosterEditRules } from "../src/adapters/kernel-authority.js";
+
+// psmux can name a Windows pane after a child of the agent (a tool, an MCP server). Claude and Codex then take the same
+// console proof. Red when either rule accepts a process that isn't on the pane's console, or a console it couldn't read.
+describe("Windows console membership behind a label the agent isn't named by", () => {
+  const pane: NativeProcessRow = { pid: 100, ppid: 1, platform: "win32", executableName: "pwsh.exe",
+    executablePath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe", command: "pwsh.exe", startedAt: "2026-01-01T00:00:00.000Z" };
+  const agent = (name: "claude" | "codex"): NativeProcessRow => ({ pid: 101, ppid: 100, platform: "win32", executableName: `${name}.exe`,
+    executablePath: `C:\\bin\\${name}.exe`, command: `"C:\\bin\\${name}.exe"${name === "claude" ? " --session-id win-token" : ""}`,
+    startedAt: "2026-01-01T00:00:01.000Z" });
+  it.each([["claude", "git"], ["codex", "node_repl"]] as const)("%s under %s is found only on the pane's console", async (name, label) => {
+    const observe = name === "claude" ? observeClaudePaneProcess : observeCodexPaneProcess;
+    const seen = async (members: number[] | null) => (await observe({ target: "%1", tmux: { getPanePid: async () => 100, getPaneCommand: async () => label },
+      listProcesses: async () => [pane, agent(name)], consoleProcesses: async () => members,
+      expectedToken: name === "claude" ? "win-token" : null }))?.process.pid ?? null;
+    expect(await seen([100, 101])).toBe(101);
+    expect(await seen([100])).toBeNull();
+    expect(await seen(null)).toBeNull();
+  });
+});
 
 const token = "00000000-0000-7000-8000-000000000001";
 const parent = "00000000-0000-7000-8000-0000000000fa";

@@ -27,7 +27,8 @@ import type { ClaudeFragmentEntry, ProjectionPlan, ProjectionEntry } from "../do
 import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { resumeProbeEvidence } from "../domain/native-resume-probe-evidence.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
-import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, nativeProcessEvidence, mergeNativeProcessEvidence, type NativeProcessEvidence, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { readWindowsConsoleProcesses } from "../domain/windows-process-facts.js";
+import { latchingConsoleReader, subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, nativeProcessEvidence, mergeNativeProcessEvidence, type NativeProcessEvidence, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { isPerSeatRoleGuidance, perSeatRoleSkipWarning, DEFAULT_CLAUDE_MANAGED_BLOCK_FILE } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
@@ -1094,7 +1095,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     return current;
   }
 
-  private async assessManagedProbe(binding: NodeBinding, paneCommand: string | null, paneContent: string, options?: ReadinessOptions & { requireCurrentLaunch?: boolean }, listProcesses = this.listProcesses) {
+  private async assessManagedProbe(binding: NodeBinding, paneCommand: string | null, paneContent: string, options?: ReadinessOptions & { requireCurrentLaunch?: boolean; consoleProcesses?: typeof readWindowsConsoleProcesses }, listProcesses = this.listProcesses) {
     const input = { runtime: "claude-code", paneCommand, paneContent };
     let probe = assessNativeResumeProbe(input);
     // Headerless managed launches (including bypass mode) use the same readiness
@@ -1135,7 +1136,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (!await hasExpectedPane()) return probe;
       const observation = { target: tmuxPane, tmux: this.tmux,
         listProcesses: this.listProcesses, expectedToken: launch.token, selectedExecutable: launch.executable,
-        scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript };
+        scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript, consoleProcesses: options?.consoleProcesses };
       const first = await observeClaudePaneProcess(observation);
       if (!first) return probe;
       // Pin the first exact process for this launch; retries cannot adopt a replacement. It is also
@@ -1184,7 +1185,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   /** tmux names a shell for every OpenRig launch (the launch script is `sh`), so its word alone can't say
    *  Claude is gone. With a bound pane, the process tree must show the pane's shell holding the terminal with
    *  nothing under it; Claude, or a launch script about to start it, is a slow resume. */
-  private async paneReturnedToShell(binding: NodeBinding, paneCommand: string | null): Promise<boolean> {
+  private async paneReturnedToShell(binding: NodeBinding, paneCommand: string | null,
+    consoleProcesses?: typeof readWindowsConsoleProcesses): Promise<boolean> {
     if (!paneCommand) return false;
     const windowsShell = /^(?:powershell|pwsh|cmd)(?:\.exe)?$/i.test(paneCommand);
     if (!windowsShell && !SHELL_COMMANDS.has(paneCommand)) return false;
@@ -1195,7 +1197,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (binding.tmuxSession && this.tmux.stagedLaunchUnread?.(binding.tmuxSession)) return false;
     if (!binding.tmuxPane) return true;
     const observed = await observeClaudeDelivery({ target: binding.tmuxPane, tmux: this.tmux, listProcesses: this.listProcesses },
-      { unknownKeepsIdle: false });
+      { unknownKeepsIdle: false, consoleProcesses });
     return observed.state === "idle_shell";
   }
 
@@ -1203,17 +1205,28 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  start: a ready screen whose lineage failed the check (with a process list that could be read), a Claude naming
    *  another conversation, or a stable Codex. Waiting won't make any of them this launch's, and its token is not recorded
    *  as an attempt. "own": this launch's Claude. "unknown": nothing seen yet (the launch script is starting it) or a
-   *  process list that can't be read, whatever the screen shows. One process listing serves the Claude observations. */
+   *  process list or required console that can't be read, whatever the screen shows. One process listing serves the Claude observations. */
   private async paneOccupant(binding: NodeBinding, looksReady: boolean,
-    options: { positiveConflictOnly?: boolean } = {}): Promise<"own" | "another" | "unknown" | "absent"> {
+    options: { positiveConflictOnly?: boolean; consoleProcesses?: typeof readWindowsConsoleProcesses } = {}): Promise<"own" | "another" | "unknown" | "absent"> {
     const launch = this.launchRecords(binding).get(binding.nodeId);
     if (!binding.tmuxPane || !launch) return looksReady ? "another" : "unknown";
     let rows: Awaited<ReturnType<NativeProcessLister>>;
     try { rows = await (this.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: launch.scriptLaunch === true, frozenExecutable: launch.executable })))(); } catch { return "unknown"; }
-    if (looksReady) return "another";
+    if (looksReady && !this.tmux.isNativeWindows) return "another";
+    let consoleUnavailable = false;
+    const consoleProcesses = async (pid: number) => {
+      const members = await (options.consoleProcesses ?? readWindowsConsoleProcesses)(pid).catch(() => null);
+      consoleUnavailable = members === null;
+      return members;
+    };
+    // The Codex checks below read the console through the same reader.
     const observation = { target: binding.tmuxPane, tmux: this.tmux, listProcesses: () => rows, selectedExecutable: launch.executable,
-      scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript };
-    if (await observeClaudePaneProcess({ ...observation, expectedToken: launch.token })) return "own";
+      scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript, consoleProcesses };
+    const own = await observeClaudePaneProcess({ ...observation, expectedToken: launch.token });
+    // Once readiness has pinned this launch's process, a replacement naming the same conversation is not its own.
+    if (own && (!launch.evidence || mergeNativeProcessEvidence(launch.evidence, nativeProcessEvidence(own)))) return "own";
+    if (consoleUnavailable) return "unknown";
+    if (looksReady) return "another";
     const native = await observeClaudePaneRuntime(observation);
     if (native) {
       if (!options.positiveConflictOnly) return "another";
@@ -1259,19 +1272,23 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const fork = opts?.fork;
     const rejection = (content: string) => fork && claudeForkRejection(content, fork.typedLine, unread(), fork.nativeId)
       ? { claudeReopenRejected: true as const } : {};
+    // Every console read of this resume: after one slow failure it asks no more.
+    const consoleProcesses = latchingConsoleReader();
     const observedReady = async (content: string): Promise<HarnessLaunchResult> => {
       if (!fork?.typedLine?.trim() || unread()) return { ok: true };
       const screen = outputAfterStagedLaunch(content, fork.typedLine);
       if (screen === null) return { ok: true };
-      const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true });
+      const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true, consoleProcesses });
       return current.status === "resumed" && !current.foregroundOnly
         ? { ok: true, claudeReopenReady: true } : { ok: true };
     };
 
+    const occupant = (ready: boolean) => this.paneOccupant(binding, ready, { consoleProcesses });
+    const assess = (command: string | null, content: string) => this.assessManagedProbe(binding, command, content, { consoleProcesses });
     for (let attempt = 0; attempt < attempts; attempt++) {
       const paneCommand = await this.tmux.getPaneCommand(tmuxSession);
       const paneContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
-      let probe = await this.assessManagedProbe(binding, paneCommand, paneContent);
+      let probe = await assess(paneCommand, paneContent);
       const report = probe.code === "no_conversation_found" ? notFoundOwner(paneContent) : undefined;
 
       if (report?.owner === "this") {
@@ -1286,7 +1303,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
       const drawn = report?.owner === "earlier" ? report.since : undefined;
       const screen = drawn ?? paneContent;
-      if (drawn !== undefined) probe = await this.assessManagedProbe(binding, paneCommand, drawn);
+      if (drawn !== undefined) probe = await assess(paneCommand, drawn);
       const heldReport = probe.code === "no_conversation_found";
 
       // A foreground Claude alone is a running process, not a resumed conversation: keep polling for its screen or its
@@ -1312,7 +1329,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (this.autoDriveProviderPrompts && opts?.autoDrive !== false && probe.code === "trust_gate") {
         // In the longer wait the occupant has not been looked at since the window ended: press Enter only for this launch's
         // own Claude. Anything else keeps main's result, as if the loop had ended.
-        if (slowStart && await this.paneOccupant(binding, false) !== "own") {
+        if (slowStart && await occupant(false) !== "own") {
           slowStart = false;
           break;
         }
@@ -1323,6 +1340,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         // that never reaches "Yes") gets no confirmation; in the longer wait it ends at once, as without the auto-drive.
         const focus = claudeTrustPromptFocus(screen);
         const key = focus === "yes" && !trustEntered ? "Enter" : focus === "no" && !trustMoved ? "Down" : null;
+        // On native Windows the occupant check can take seconds (a console read, up to 15 s). A screen that changed meanwhile
+        // gets its key from the next poll, not from the one read before it.
+        if (key && slowStart && this.tmux.isNativeWindows
+          && ((await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "") !== paneContent) {
+          await this.sleep(200);
+          continue;
+        }
         if (!key) {
           // A prompt still being drawn (its heading, no options yet) keeps the wait, as the gated-grants backstop's does.
           if (slowStart && !trustMoved && !trustEntered && !claudeTrustPromptDrawing(screen)) {
@@ -1357,7 +1381,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const looksReady = (attempt === windowAttempts - 1 || slowStart) && booting
         && assessNativeResumeProbe({ runtime: "claude-code", paneCommand, paneContent: screen,
           claudeAutoIdentityVerified: true, claudeResumeIdentityVerified: true }).status === "resumed";
-      if (slowStart && looksReady && await this.paneOccupant(binding, true) === "another") {
+      if (slowStart && looksReady && await occupant(true) === "another") {
         slowStart = false;
         break;
       }
@@ -1369,10 +1393,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // after the quick window. In the longer wait it sleeps and polls (above), as it does after a boot.
       const processOnly = probe.status === "resumed" && probe.foregroundOnly === true;
       if (windowEnd ? booting || processOnly : booting && slowStart && (attempt - windowAttempts + 1) % checkEvery === 0) {
-        if (await this.paneReturnedToShell(binding, await this.tmux.getPaneCommand(tmuxSession))) {
+        if (await this.paneReturnedToShell(binding, await this.tmux.getPaneCommand(tmuxSession), consoleProcesses)) {
           // Provably back at its shell: the final check reports it. If it isn't by then, the seat is kept.
           if (slowStart) { attempts = attempt + 1; break; }
-        } else if (await this.paneOccupant(binding, looksReady) === "another") {
+        } else if (await occupant(looksReady) === "another") {
           // Not this launch's start: keep main's result.
           slowStart = false;
           break;
@@ -1390,12 +1414,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     const finalCommand = await this.tmux.getPaneCommand(tmuxSession);
     const finalContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
-    let finalProbe = await this.assessManagedProbe(binding, finalCommand, finalContent);
+    let finalProbe = await assess(finalCommand, finalContent);
     // The last read places a missing-conversation report as the loop does.
     const finalReport = finalProbe.code === "no_conversation_found" ? notFoundOwner(finalContent) : undefined;
     const finalDrawn = finalReport?.owner === "earlier" ? finalReport.since : undefined;
     const finalScreen = finalDrawn ?? finalContent;
-    if (finalDrawn !== undefined) finalProbe = await this.assessManagedProbe(binding, finalCommand, finalDrawn);
+    if (finalDrawn !== undefined) finalProbe = await assess(finalCommand, finalDrawn);
 
     if (finalProbe.status === "resumed") {
       return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] }
@@ -1410,11 +1434,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // is up, and its person signs in. Its report names the refusal and leaves out the screen, whose refused turn may be the
     // seat's startup text.
     let returned: boolean | undefined;
-    const returnedToShell = async () => returned ??= await this.paneReturnedToShell(binding, finalCommand);
+    const returnedToShell = async () => returned ??= await this.paneReturnedToShell(binding, finalCommand, consoleProcesses);
     const signIn = finalProbe.code === "login_required";
     const gate = finalProbe.code === "trust_gate" || finalProbe.code === "mcp_gate" || signIn;
     if (finalProbe.status === "attention_required" || finalProbe.code === "claude_auto_identity_required"
-      || (gate && !await returnedToShell() && await this.paneOccupant(binding, false) !== "another")) {
+      || (gate && !await returnedToShell() && await occupant(false) !== "another")) {
       const evidence = signIn ? claudeResumeSignInEvidence(finalProbe) : finalContent.split("\n").slice(-12).join("\n");
       return {
         ok: false,
@@ -1456,7 +1480,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // judged as in the loop: a different occupant (or a ready-looking screen on a readable list) keeps main's result.
     // A report it couldn't place is judged as a start in progress, as in the loop.
     if (slowStart && (finalProbe.code === "no_conversation_found" || finalProbe.code === "awaiting_runtime" || finalProbe.code === "returned_to_shell")
-      && await this.paneOccupant(binding, assessNativeResumeProbe({ runtime: "claude-code", paneCommand: finalCommand, paneContent: finalScreen,
+      && await occupant(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: finalCommand, paneContent: finalScreen,
         claudeAutoIdentityVerified: true, claudeResumeIdentityVerified: true }).status === "resumed") !== "another") {
       // Claude, or the script about to start it, may still be coming up. Keep the launch and its resume token for
       // a person (or the reconciler) rather than failing a seat that may be running. Never `resumed` from this.
