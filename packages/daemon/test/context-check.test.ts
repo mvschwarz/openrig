@@ -265,6 +265,16 @@ describe("checkSeatContext", () => {
     expect(f.decide).toContain("team/new/guide.md");
   });
 
+  it("never offers a replacement with no #heading that doesn't load either: the pack lists it, but it can't be read (#5439)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nFirst run rig context get team/old/guide.md");
+    const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
+    const env = s.env({ resolveLibrary: (ref) => ref === "team/new/guide.md" ? { ok: false, message: "it can't be read." }
+      : ref.startsWith("team/old/") ? { ok: false, message: "no file by that name.", candidates: ["team/new/guide.md"] } : { ok: true } });
+    const f = checkSeatContext(buildSeatContext(kept), env).findings.find((x) => x.kind === "context-ref")!;
+    expect(f.repair).toBeUndefined();
+    expect(f.decide).toContain("team/new/guide.md doesn't load");
+  });
+
   it("repairs the line that runs the command, not an earlier line that only mentions the ref (IyK-Z)", () => {
     const s = seat(() => "# dev1-impl", "# Team culture\nThe guide (team/old/guide.md) moved.\nFirst run rig context get team/old/guide.md");
     const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
