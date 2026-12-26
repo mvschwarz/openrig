@@ -35,7 +35,8 @@ export const WORDS = {
   replacedBy: "This decision was changed.", openCurrent: "Open the current one →",
   // Where a Standing decision applies, by the real names.
   // A Standing decision with no work node reaches its whole rig, and says so ("all of the <rig> rig's work").
-  appliesTo: (d) => `Applies to: ${d.reach === "rig" ? `all of the ${d.names?.rig ?? ""} rig's work` : d.names?.[d.reach] ?? ""}`, changeWhere: "Change where it applies", done: "Done",
+  // A network's decision: the work that network sends (it was decided there, by one of its people).
+  appliesTo: (d) => `Applies to: ${d.reach === "rig" ? `all of the ${d.names?.rig ?? ""} rig's work` : d.reach === "network" ? "the work your network sends" : d.names?.[d.reach] ?? ""}`, changeWhere: "Change where it applies", done: "Done",
   reachChoice: { slice: (n) => `Only ${n.slice}`, mission: (n) => `All of ${n.mission}`, project: (n) => `All of ${n.project}` },
   more: "Show more decisions",   // the newest 50 load first
   unreadable: "Decisions can't be read right now.",
@@ -170,6 +171,8 @@ function changeForm(d, state, act) {
   // A decision with no project reaches its whole rig when Standing; the form says so while the
   // box is ticked, and sends reach 'rig' (the server refuses Standing there without it).
   const rigOnly = !d.scope?.project && typeof d.scope?.rig === "string" && d.scope.rig !== "";
+  // A network's decision stays the network's when it's changed (the server keeps its scope), and the form says where that is.
+  const netOnly = !d.scope?.project && !d.scope?.mission && typeof d.scope?.network === "string" && d.scope.network !== "";
   // The title is the topic plus the decision. The old title holds the OLD answer, so starting from it saved e.g. a Postgres
   // decision titled "…: SQLite" unless the person rewrote it. It follows what they type until they edit it themselves,
   // as the server derives it when it's left empty.
@@ -186,7 +189,8 @@ function changeForm(d, state, act) {
     <label>${WORDS.decisionTitle} <input name="title" maxlength="120" .value=${`${topic}: `} @input=${edited}></label>
     <label>${WORDS.why} <input name="reason" maxlength="600"></label>
     <label class="row"><input type="checkbox" name="standing" .checked=${d.kind === "standing"}> ${WORDS.standing}</label><span class="sub dec-hint">${WORDS.standingHint}</span>${
-      rigOnly ? html`<span class="sub dec-rigreach">${WORDS.appliesTo({ reach: "rig", names: { rig: d.scope.rig } })}</span>` : nothing}
+      netOnly ? html`<span class="sub dec-rigreach">${WORDS.appliesTo({ reach: "network" })}</span>`
+      : rigOnly ? html`<span class="sub dec-rigreach">${WORDS.appliesTo({ reach: "rig", names: { rig: d.scope.rig } })}</span>` : nothing}
     <div class="dec-formacts"><button class="or-btn small primary" type="submit" ?disabled=${state.busy}>${WORDS.save}</button><button class="or-btn small" type="button" @click=${() => act("cancel")}>${WORDS.cancel}</button></div>
   </form>`;
 }

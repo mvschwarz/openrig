@@ -27,6 +27,7 @@ import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestCo
 import { resolveSessionNodeId } from "../queue-owner.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
+import { syncNetworkDecisions, type DecisionStream } from "./network-decisions.js";
 
 /** OpenRig's own sender: the connector creates the local item for the hub's requester, who is named first in it. */
 const LOCAL_SOURCE = "daemon@kernel";
@@ -111,6 +112,9 @@ export interface NetworkConnectorDeps {
   installations?: Pick<NetworkInstallationStore, "resync">;
   /** The daemon's shared roots (files.allowlist): the only places an answer's file is read from. None, no file goes. */
   filesAllowlist?: () => AllowlistRoot[];
+  /** The stream, where the network's decisions are copied for the decisions skill, the digests and Studio (network-decisions.ts).
+   *  None, they aren't copied. */
+  streams?: DecisionStream;
 }
 
 export interface NetworkPassResult {
@@ -395,6 +399,12 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
     // `live()` includes the credential revision, so a replaced credential stops this between requests.
     const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
+    // The decisions the network's people made, copied into this machine's stream, where a hub offers them. Never the pass's failure:
+    // the next pass reads them again.
+    if (live() && deps.streams && binding.networkId) {
+      try { if (await hub.offers("rig_decisions")) await syncNetworkDecisions(deps.streams, binding, hub, live, deps.log); }
+      catch (error) { deps.log?.(`network decisions for ${binding.localSession} weren't read this pass: ${error instanceof Error ? error.message : String(error)}`); }
+    }
     if (!currentRevision()) return { ...result, error: "credential_changed" };
     deps.bindings.recordContact(binding.id, now());
     if (instructionsProblem) deps.bindings.recordError(binding.id, instructionsProblem);
@@ -514,8 +524,9 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         "OpenRig returns the resolution to the hub item.",
       ].join("\n"),
       // The requester's connection rides beside its address, so a reader can follow the agent, not its name.
-      tags: [`network-binding:${binding.id}`, `network-hub-item:${item.qitemId}`, `network-requester:${item.sourceSession}`,
-        ...(item.sourceConnection ? [`network-requester-connection:${item.sourceConnection}`] : [])],
+      // Its network, so a decision that network's people made (network-decisions.ts, scope.network) applies to this work.
+      tags: [`network-binding:${binding.id}`, ...(binding.networkId ? [`network:${binding.networkId}`] : []), `network-hub-item:${item.qitemId}`,
+        `network-requester:${item.sourceSession}`, ...(item.sourceConnection ? [`network-requester-connection:${item.sourceConnection}`] : [])],
     });
   } catch (error) {
     const code = error instanceof QueueRepositoryError ? error.code : null;

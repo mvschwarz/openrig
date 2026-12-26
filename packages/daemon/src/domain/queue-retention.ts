@@ -518,7 +518,7 @@ export function scrubAgedSendLogText(db: Database.Database, opts: RetentionOptio
  * Slice 22 outcome 9 — ONE bounded batch of stream retention: delete up to `batchSize` stream items that nothing
  * references (no classification, duplicate link, classification attempt, disposition or reader action names them) and that are
  * older than the window or beyond the newest `streamMaxItems` unreferenced items. Referenced items are kept at any
- * age, so custody and outcome links survive. The newest pruned position is recorded in `stream_retention_marks`,
+ * age, so custody and outcome links survive, and so are decision records (hint type `decision`). The newest pruned position is recorded in `stream_retention_marks`,
  * where a reader whose cursor is behind it is told about the gap. Items at or below the pre-upgrade floor
  * (`stream_retention_floor`, migration 131) are never pruned and don't count toward the cap: history that existed
  * before retention arrived is kept. Skips when the stream tables aren't present.
@@ -545,7 +545,16 @@ export function pruneStreamItems(
     // A duplicate action names the item it repeats; keep that item too, for corrected (historical) actions as well.
     lists.push("SELECT duplicate_of FROM stream_reader_actions WHERE duplicate_of IS NOT NULL");
   }
-  const refs = (alias: string): string => lists.length ? `${alias}.stream_item_id NOT IN (${lists.join(" UNION ")})` : "1";
+  // A decision record is what people and agents follow for as long as it stands, and a changed or retired one is its history, so it's
+  // kept at any age like a referenced item, and doesn't count toward the item cap. A network's copied decision has no local row to
+  // reference. It's a decision record only when its hint type is `decision` AND its body is an openrig.decision/v1 record whose id is
+  // the item's own (as the decisions readers take one): a hint alone keeps nothing. Any seat can already keep an item with one reader
+  // action, so this gives no seat a new power; it only stops the prune from deleting what readers treat as standing records.
+  const decisionRecord = (alias: string): string => `(${alias}.hint_type = 'decision' AND CASE WHEN json_valid(${alias}.body)
+    THEN json_extract(${alias}.body, '$.schema') = 'openrig.decision/v1' AND json_extract(${alias}.body, '$.id') = ${alias}.stream_item_id ELSE 0 END)`;
+  // COALESCE: a JSON body with no schema makes the test NULL, and NOT NULL would keep the item (and leave it out of the cap) forever.
+  const refs = (alias: string): string => `NOT COALESCE(${decisionRecord(alias)}, 0)`
+    + (lists.length ? ` AND ${alias}.stream_item_id NOT IN (${lists.join(" UNION ")})` : "");
   const floor = tables.has("stream_retention_floor")
     ? db.prepare("SELECT floor_ts AS ts, floor_key AS key FROM stream_retention_floor WHERE id = 1").get() as { ts: string; key: string } | undefined
     : undefined;

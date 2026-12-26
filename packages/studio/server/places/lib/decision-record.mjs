@@ -11,12 +11,14 @@ export const KINDS = ["standing", "one-time"];
 const LIMITS = { title: 120, decision: 600, reason: 600, name: 120, words: 4000 };
 // Header keys, in the order they're written. Required ones are checked by validate().
 const KEYS = ["id", "title", "decision", "reason", "kind", "decided-by", "decided-by-id", "at", "asked-by", "path", "source", "project", "mission",
-  "slice", "rig", "asked-in", "until", "replaces"];
+  "slice", "rig", "network", "asked-in", "until", "replaces"];
 const REQUIRED = ["id", "title", "decision", "kind", "decided-by", "at"];
 export const ID_RE = /^decision-\d{8}-\d{4}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const QITEM = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 const SESSION = /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}(?:@[A-Za-z0-9][\w.-]{0,63})?$/;
 const SCOPE_PART = /^[A-Za-z0-9][\w.-]{0,120}$/;
+// A network's id as its binding takes one (network-bindings.ts): one word of up to 200 characters, kept exactly.
+const NETWORK_ID = /^\S{1,200}$/;
 // The work node the ask was tagged with, project[/mission[/slice]], so a Standing decision's reach can be changed within it later.
 // project[/mission[/slice]], or /mission[/slice] for work with a mission and no project (a kernel's asks).
 const AREA = /^(?:[A-Za-z0-9][\w.-]{0,120}(?:\/[A-Za-z0-9][\w.-]{0,120}){0,2}|(?:\/[A-Za-z0-9][\w.-]{0,120}){1,2})$/;
@@ -41,6 +43,7 @@ export function tagsOf(rec) {
   const node = [rec.project, rec.mission, rec.slice].filter(Boolean);
   if (node.length) t.push(`scope:${node.join("/")}`);
   if (rec.rig) t.push(`rig:${rec.rig}`);
+  if (rec.network) t.push(`network:${rec.network}`);
   if (rec.replaces) t.push(`replaces:${rec.replaces}`);
   return t;
 }
@@ -67,6 +70,7 @@ export function validate(input) {
   if (rec["asked-by"] && !SESSION.test(rec["asked-by"])) return { ok: false, why: "asked-by isn't a seat address" };
   if (rec.path && rec.path.some((s) => !SESSION.test(s))) return { ok: false, why: "path holds something that isn't a seat address" };
   for (const k of ["project", "mission", "slice", "rig"]) if (rec[k] && !SCOPE_PART.test(rec[k])) return { ok: false, why: `${k} isn't a plain name` };
+  if (rec.network && !NETWORK_ID.test(rec.network)) return { ok: false, why: "network isn't a network's id" };
   if (rec.slice && !rec.mission) return { ok: false, why: "a slice scope needs its mission" };
   if (rec["asked-in"] && !AREA.test(rec["asked-in"])) return { ok: false, why: "asked-in isn't project[/mission[/slice]]" };
   if (rec.replaces && (!ID_RE.test(rec.replaces) || rec.replaces === rec.id)) return { ok: false, why: "replaces isn't another decision's id" };
@@ -94,7 +98,7 @@ export function parse(body) {
     id: j.id, title: j.title, decision: j.decision, reason: j.reason, kind: j.kind,
     "decided-by": j.decidedBy?.name, "decided-by-id": j.decidedBy?.entityId, at: j.at, "asked-by": j.askedBy,
     path: Array.isArray(j.path) ? j.path : undefined, source: j.source?.qitemId,
-    project: scope.project, mission: scope.mission, slice: scope.slice, rig: scope.rig, "asked-in": areaKey(j.askedIn),
+    project: scope.project, mission: scope.mission, slice: scope.slice, rig: scope.rig, network: scope.network, "asked-in": areaKey(j.askedIn),
     until: j.until, replaces: j.replaces, words: typeof j.words === "string" ? j.words : "",
   });
 }
@@ -105,7 +109,7 @@ export function toApi(rec) {
     id: rec.id, title: rec.title, decision: rec.decision, reason: rec.reason ?? "", kind: rec.kind,
     decidedBy: { name: rec["decided-by"], entityId: rec["decided-by-id"] ?? null }, at: rec.at,
     askedBy: rec["asked-by"] ?? null, path: rec.path ?? [], source: rec.source ? { qitemId: rec.source } : null,
-    scope: Object.fromEntries(["project", "mission", "slice", "rig"].filter((k) => rec[k]).map((k) => [k, rec[k]])),
+    scope: Object.fromEntries(["project", "mission", "slice", "rig", "network"].filter((k) => rec[k]).map((k) => [k, rec[k]])),
     ...(rec["asked-in"] ? { askedIn: areaOf(rec["asked-in"]) } : {}),
     ...(rec.until ? { until: rec.until } : {}), ...(rec.replaces ? { replaces: rec.replaces } : {}), words: rec.words ?? "",
   };
@@ -137,9 +141,18 @@ export function reachScope(area = {}, reach) {
 export const reachOf = (scope = {}) => scope.slice ? "slice" : scope.mission ? "mission" : scope.project ? "project" : null;
 
 /** Does a decision's scope cover a piece of work? A decision covers its node and everything under it (slice ⊂ mission ⊂ project), and a
- *  rig-scoped one (no work node) covers that rig's work. `work` is { project?, mission?, slice?, rig? } from the row's tags and address. */
+ *  rig-scoped one (no work node) covers that rig's work. A network's decision (scope.network, copied from the network its people decided
+ *  it on) covers only the work that network sent: never work from another network or from none. `work` is { project?, mission?, slice?,
+ *  rig?, network? } from the row's tags and address. */
 export function covers(scope, work) {
   if (!scope || !work) return false;
+  if (scope.network) {
+    if (scope.network !== work.network) return false;
+    const { network, ...rest } = scope;
+    // A rig named beside it holds too, even with a work node (which, without a network, decides alone).
+    if (rest.rig && rest.rig !== work.rig) return false;
+    return ["project", "mission", "slice", "rig"].some((k) => rest[k]) ? covers(rest, work) : true;
+  }
   const node = ["project", "mission", "slice"];
   if (node.some((k) => scope[k])) {
     for (const k of node) if (scope[k] && scope[k] !== work[k]) return false;

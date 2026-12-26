@@ -35,6 +35,14 @@ test("the detail: the state chip, the title, the decision and who decided; never
   assert.doesNotMatch(h, /What was weighed|Why|Ask .* about it/, "nothing the decision doesn't carry");
 });
 
+test("a network's decision says it applies to the work your network sends, and offers no other level", () => {
+  const h = view(dec({ scope: { network: "net_harbor" }, reach: "network", reaches: [], names: { network: "net_harbor" } }));
+  assert.match(h, /<p class="dec-origin dec-reach">Applies to: the work your network sends<\/p>/);
+  assert.doesNotMatch(h, /Change where it applies|net_harbor/, "no other level, and never the network's raw id");
+  const form = view(dec({ scope: { network: "net_harbor" }, reach: "network", reaches: [], names: { network: "net_harbor" } }), ctx(), "change");
+  assert.match(form, /<span class="sub dec-rigreach">Applies to: the work your network sends<\/span>/);
+});
+
 test("who asked: 'Asked by <asker> · … · decided by <name>', and Ask <asker> about it opens its conversation about the source row", () => {
   let asked = null;
   const h = view(dec({ askedBy: "api-builder@studio", path: ["api-builder@studio", "studio-lead@studio"] }), ctx({ askAbout: (x) => { asked = x; } }));

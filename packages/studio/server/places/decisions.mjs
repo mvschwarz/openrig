@@ -20,7 +20,9 @@ const PART = /^[A-Za-z0-9][\w.-]{0,120}$/;
 /** What the detail shows for where a Standing decision applies: its level, the levels it can be set to, and their real names. */
 async function reachFor(roots, d) {
   const area = d.askedIn ?? d.scope, can = d.kind === "standing" ? reachesIn(area) : [];
-  // A Standing decision with no work node reaches every agent in its rig; the person sees that, never a hidden reach.
+  // A Standing decision with no work node reaches every agent in its rig; the person sees that, never a hidden reach. A network's
+  // decision reaches the work that network sends, which is where it was decided, so it offers no other level.
+  if (!can.length && d.kind === "standing" && d.scope?.network && !d.scope.project) return { reach: "network", reaches: [], names: { network: d.scope.network } };
   if (!can.length) return d.kind === "standing" && d.scope?.rig && !d.scope.project ? { reach: "rig", reaches: [], names: { rig: d.scope.rig } } : {};
   return { reach: reachOf(d.scope), reaches: can, names: await nodeNames(roots, area) };
 }
@@ -108,7 +110,7 @@ export async function handle(req, res, args) {
       for (const row of Array.isArray(r.body?.items) ? r.body.items : Array.isArray(r.body) ? r.body : []) {
         const tags = Array.isArray(row?.tags) ? row.tags : [];
         const val = (p) => tags.find((t) => typeof t === "string" && t.startsWith(p + ":"))?.slice(p.length + 1);
-        work.push({ project: val("project"), mission: val("mission"), slice: val("slice"), rig: agent.split("@")[1] });
+        work.push({ project: val("project"), mission: val("mission"), slice: val("slice"), rig: agent.split("@")[1], network: val("network") });
       }
     }
     // Citations among the loaded rows only: the newest PAGE decisions, the same rows Work › Decisions loads first.
@@ -175,14 +177,16 @@ export async function handle(req, res, args) {
   if (reach && (old.kind !== "standing" || !reachesIn(area).includes(reach))) return json(res, 400, { ok: false, outcome: "refused", why: "It can't apply there." });
   const only = reach && !oneLine(body?.decision);
   if (only && reachOf(old.scope) === reach) return json(res, 400, { ok: false, outcome: "refused", why: "It already applies there." });
-  const scope = reach ? { ...reachScope(area, reach), rig: old.scope.rig } : old.scope;
+  // A network's decision keeps its network at any reach: it stays that network's work's.
+  const scope = reach ? { ...reachScope(area, reach), rig: old.scope.rig, ...(old.scope.network ? { network: old.scope.network } : {}) } : old.scope;
   const decision = only ? old.decision : oneLine(body?.decision);
   if (!decision) return json(res, 400, { ok: false, outcome: "refused", why: "Say what the decision is now." });
   // With no work area (no project and no mission), a Standing decision reaches the whole rig, so it's saved Standing only when
   // the page showed that and sent reach 'rig' (the Change form does); never a reach the person wasn't shown. A mission with no
   // project (a kernel's asks) is an area, as askReach has it, so its decision changes within that mission like any other.
   const nextKind = !only && ["standing", "one-time"].includes(body?.kind) ? body.kind : old.kind;
-  if (nextKind === "standing" && !area.project && !area.mission && body?.reach !== "rig") {
+  // A network's decision keeps its network: it applies to that network's work, never the whole rig.
+  if (nextKind === "standing" && !area.project && !area.mission && !old.scope?.network && body?.reach !== "rig") {
     return json(res, 400, { ok: false, outcome: "refused", why: "With no project, this would apply to all of the rig's work. Open the decision again to see that, then save." });
   }
   const title = only ? old.title : oneLine(body?.title) || `${old.title.split(":")[0]}: ${decision}`.slice(0, 120);
@@ -211,7 +215,7 @@ export async function handle(req, res, args) {
   const forRow = (row) => {
     const tags = Array.isArray(row?.tags) ? row.tags : [];
     const val = (k) => tags.find((t) => typeof t === "string" && t.startsWith(k + ":"))?.slice(k.length + 1);
-    const work = { project: val("project"), mission: val("mission"), slice: val("slice"), rig: String(row?.destinationSession ?? "").split("@")[1] };
+    const work = { project: val("project"), mission: val("mission"), slice: val("slice"), rig: String(row?.destinationSession ?? "").split("@")[1], network: val("network") };
     // The summary stays "Decision changed: …" (the host lets a place send only its two notice summaries); the text says it no longer covers.
     // A row with no project tag has no known work, so it's never told it's outside: it gets the plain notice.
     return where && work.project && !covers(scope, work) ? { text: NOTICE.uncovered(old, w.decision, name, where) } : null;

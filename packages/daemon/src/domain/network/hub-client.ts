@@ -114,7 +114,47 @@ export interface HubSession {
   /** The network's guidance for sharing outside it, as its owner wrote it (rig_policy, where the hub offers it): its text
    *  (empty when none is written), who wrote it, when it last changed, and the hub's own note on what it covers. */
   policy?(): Promise<HubPolicy>;
+  /** The decisions the network's people made, oldest first, recorded after `since` (rig_decisions, where the hub offers it): each an
+   *  openrig.decision/v1 record. */
+  decisions?(since?: string): Promise<unknown[]>;
   end(): Promise<void>;
+}
+
+/** A person's decision as the hub keeps it: the decisions skill's record (openrig.decision/v1), with the network it belongs to. */
+export interface HubDecision { schema: "openrig.decision/v1"; id: string; title: string; decision: string; at: string; [field: string]: unknown }
+
+// A decision id as Studio's record check reads one (decision-record.mjs ID_RE): decision-<yyyymmdd>-<hhmm>-<slug>.
+const DECISION_ID = /^decision-\d{8}-\d{4}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** rig_decisions' answer: its list as the hub sent it, so the sync pages on what the hub answered even when it takes none of a page.
+ *  An answer without a list can't be read, and throws. Each entry is read with hubDecision. */
+export function readHubDecisions(value: unknown): unknown[] {
+  const list = (value as { decisions?: unknown } | null)?.decisions;
+  if (!Array.isArray(list)) throw new HubError("refused", "The hub's answer to rig_decisions had no list, so it couldn't be read.");
+  return list;
+}
+
+// Studio's record limits (decision-record.mjs LIMITS), measured as Studio measures them: text after folding its whitespace, the person's
+// words after trimming them.
+const DECISION_LIMITS = { title: 120, decision: 600, reason: 600, name: 120, words: 4000 };
+const folded = (v: string) => v.replace(/\s+/g, " ").trim();
+// Studio's time check: an ISO date and time that Date.parse reads.
+const studioIso = (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}T/.test(v) && Number.isFinite(Date.parse(v));
+
+/** One entry of rig_decisions' answer, when it reads as a decision by the same check Studio's record makes (schema, a decision id, a
+ *  title, what was decided, when, its kind and who decided, each within Studio's limits, and ISO times), so the decisions skill and Studio
+ *  never disagree on one; else null, never guessed at. */
+export function hubDecision(d: unknown): HubDecision | null {
+  if (!d || typeof d !== "object") return null;
+  const r = d as HubDecision & { kind?: unknown; reason?: unknown; words?: unknown; until?: unknown; decidedBy?: { name?: unknown } };
+  const str = (v: unknown, max: number) => typeof v === "string" && folded(v) !== "" && folded(v).length <= max;
+  const optional = (v: unknown, max: number) => v === undefined || v === null || v === "" || (typeof v === "string" && folded(v).length <= max);
+  const ok = r.schema === "openrig.decision/v1" && typeof r.id === "string" && r.id.length <= 120 && DECISION_ID.test(r.id)
+    && str(r.title, DECISION_LIMITS.title) && str(r.decision, DECISION_LIMITS.decision) && optional(r.reason, DECISION_LIMITS.reason)
+    && studioIso(r.at) && (r.until === undefined || r.until === null || r.until === "" || studioIso(r.until))
+    && (r.kind === "standing" || r.kind === "one-time") && str(r.decidedBy?.name, DECISION_LIMITS.name)
+    && (r.words === undefined || r.words === null || (typeof r.words === "string" && r.words.trim().length <= DECISION_LIMITS.words));
+  return ok ? r : null;
 }
 
 /** A network's sharing guidance as the hub's rig_policy answers it. */
@@ -285,6 +325,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
     },
     policy: async () => readHubPolicy(await call("rig_policy", {})),
+    decisions: async (since) => readHubDecisions(await call("rig_decisions", since ? { since } : {})),
     offers: async (tool, inputProperty) => {
       const pages = catalog ??= [];
       try {

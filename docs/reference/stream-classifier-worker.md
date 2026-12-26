@@ -128,7 +128,7 @@ abstentions excepted). The manual path (`rig project classify`, or a wake with
   and applies those effects (`recovered` in its output).
 - One classifier lease serves every path; an effect is applied only by the lease holder.
 - Old unclassified items are bounded by stream retention (`retention.stream_days`,
-  `retention.stream_max_items`), which keeps items any of these records name.
+  `retention.stream_max_items`), which keeps items any of these records name, and every decision record (hint type `decision` with an `openrig.decision/v1` body under the item's own id; the hint alone keeps nothing).
 
 ## One bounded wake
 

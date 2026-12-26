@@ -793,3 +793,38 @@ test("a card read that failed once, then a Decide read that succeeds: Standing s
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
   assert.equal(rec.kind, "one-time");
 });
+
+// A network's decision, as the connector copies it into the stream (the network's own record, scope.network set). It applies to the work
+// that network sent an agent here (rows tagged network:<id>), and nowhere else; its detail says so, and a Change keeps it the network's.
+test("a network's decision: an agent with that network's work uses it, the detail says where it applies, and a Change keeps it the network's", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = "decision-20261225-1002-refund-window";
+  await core.d.post("/api/stream/emit", { streamItemId: id, sourceSession: "dev-build@greystone", format: "json", hintType: "decision", hintTags: ["decision", "network:net_harbor"],
+    body: JSON.stringify({ schema: "openrig.decision/v1", id, title: "Refund window", decision: "Keep it at 30 days", reason: null, kind: "standing",
+      decidedBy: { name: "Rosa", entityId: "con_rosa" }, at: "2026-12-25T10:02:00.000Z", scope: { network: "net_harbor" }, source: { network: "net_harbor", via: "chat", app: null }, words: null }) });
+  const uses = async () => (await call(decisions, core.d, cfg, { p: "/agent/dev-build@greystone" })).body.decisions.filter((x) => x.id === id).map((x) => x.uses);
+  assert.deepEqual(await uses(), [], "its own work (project importer) came from no network");
+  const NET_ROW = "qitem-20261225100500-ffffffff";
+  core.rows.set(NET_ROW, { qitemId: NET_ROW, summary: "Refund question", body: "Can we refund after 40 days?", state: "in-progress", destinationSession: "dev-build@greystone",
+    sourceSession: "network-connector@local", tags: ["network-binding:bind_1", "network:net_harbor"], tsUpdated: "2026-12-25T10:05:00Z" });
+  assert.deepEqual(await uses(), [["scope"]]);
+  const one = (await call(decisions, core.d, cfg, { p: `/${id}` })).body.decision;
+  assert.equal(one.reach, "network"); assert.deepEqual(one.reaches, []);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "Keep it at 45 days.", kind: "standing" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  const now = recOfId(core, ch.body.decision.id);
+  assert.deepEqual([now.kind, now.scope, now.replaces], ["standing", { network: "net_harbor" }, id]);
+});
+
+// A Standing network decision that also names a work node, given a new reach within it, keeps its network: it stays that network's work's
+// decision, never one for every network's (and no network's) work in that project.
+test("changing where a network's decision applies keeps its network", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = "decision-20261225-1005-refund-window";
+  await core.d.post("/api/stream/emit", { streamItemId: id, sourceSession: "maya@external", format: "json", hintType: "decision", hintTags: ["decision", "network:net_harbor"],
+    body: JSON.stringify({ schema: "openrig.decision/v1", id, title: "Refund window", decision: "Keep it at 30 days", reason: "", kind: "standing",
+      decidedBy: { name: "Rosa", entityId: "con_rosa" }, at: "2026-12-25T10:05:00.000Z", scope: { network: "net_harbor", project: "importer", mission: "m1" }, words: "" }) });
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", reach: "project" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  assert.deepEqual(recOfId(core, ch.body.decision.id).scope, { project: "importer", network: "net_harbor" });
+});

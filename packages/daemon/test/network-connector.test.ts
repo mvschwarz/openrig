@@ -104,6 +104,9 @@ class FakeHub {
   /** Runs while a rig_policy read waits on the hub, before it answers. */
   duringPolicy: (() => void) | null = null;
   policyCalls = 0;
+  /** The network's decisions, when this hub keeps them (rig_decisions), and the cursors it was read with. */
+  decisionsKept?: Array<Record<string, unknown> & { id: string; at: string }>;
+  decisionReads: Array<string | undefined> = [];
   /** A hub whose rig_queue_update declares attachments: it keeps one file with an answer, as the network hub does (images
    *  by their first bytes, up to 2 MiB, the same bytes on the same item as one file), after the close itself lands. */
   takesFiles = false;
@@ -254,6 +257,10 @@ class FakeHub {
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
         return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && this.takesFiles);
       },
+      ...(this.decisionsKept ? { decisions: async (since?: string) => {
+        this.decisionReads.push(since);
+        return this.decisionsKept!.filter((d) => !since || d.at > since) as never;
+      } } : {}),
       ...(this.guidance !== undefined || this.guidanceFails || this.guidanceHangs ? { policy: async () => {
         this.policyCalls++;
         this.duringPolicy?.();
@@ -346,6 +353,29 @@ describe("network connector", () => {
   const pass = (bindingId: string) => runNetworkBindingPass(deps, bindings.get(bindingId)!);
   /** The local items carrying this hub item. */
   const runs = (hubId: string) => repo.list({ limit: 500 }).filter((i) => (i.tags ?? []).includes(`network-hub-item:${hubId}`));
+
+  it("copies the network's decisions into the stream once each, with their own ids, and a failed read never fails the pass", async () => {
+    const emitted: Array<Record<string, unknown>> = [];
+    deps = { ...deps, streams: { emit: (input) => { emitted.push(input as never); return input; } }, log: () => {} };
+    const decision = { schema: "openrig.decision/v1", id: "decision-20261225-1002-refund-window", title: "Refund window: 30 days",
+      decision: "Keep the refund window at 30 days", reason: null, kind: "standing", at: "2026-12-25T10:02:00.000Z",
+      decidedBy: { name: "June", entityId: `person-june@n-${NETWORK}` }, scope: { network: NETWORK }, source: { network: NETWORK, via: "chat", app: "claude" }, words: null };
+    hub.decisionsKept = [decision];
+    const b = bind();
+    await pass(b.id);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({ streamItemId: decision.id, hintType: "decision", hintTags: ["decision", `network:${NETWORK}`], sourceSession: "dev-impl@lab" });
+    expect(JSON.parse(String(emitted[0]!.body))).toEqual(decision);
+    // The next pass asks only for newer ones.
+    await pass(b.id);
+    expect(hub.decisionReads.at(-1)).toBe(decision.at);
+    // A hub that fails the read: the pass's own work stands, and nothing says the pass failed.
+    hub.decisionsKept = undefined;
+    deps = { ...deps, connect: async (...args) => ({ ...(await hub.connect(...args)), decisions: async () => { throw new HubError("unavailable", "socket hang up"); } }) };
+    hub.add("hub-after-decisions");
+    expect(await pass(b.id)).toMatchObject({ taken: 1 });
+    expect((await pass(b.id)).error).toBeUndefined();
+  });
 
   it("keeps a relayed hub request as unscoped work rather than an OpenRig notice", async () => {
     const b = bind();
@@ -4724,6 +4754,14 @@ describe("network connector", () => {
       } finally {
         chmodSync(secrets, 0o700);
       }
+    });
+
+    it("tags the work it takes with its network, so a decision that network's people made applies to it", async () => {
+      const b = bind();
+      hub.add("hub-for-network");
+      await pass(b.id);
+      // Red before: the item named its binding, not its network, so no reader could tell which network's decisions cover it.
+      expect(runs("hub-for-network")[0]!.tags).toContain(`network:${NETWORK}`);
     });
 
     it("takes the work addressed to its connection, never work at its address for another connection, and says when the hub sends work without connection ids", async () => {
