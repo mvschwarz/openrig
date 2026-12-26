@@ -37,7 +37,7 @@ function fixture(seat = canonical) {
   mkdirSync(servers);
   const file = (name: string, extension: string) => join(registry, `test__${name}.${extension}`);
   type Markers = Record<string, string | Record<string, string>>;
-  const flags = { fail: 0, late: 0, count: 0, attached: 0, attachedTo: "", wrong: false, badPid: false, refuse: 0,
+  const flags = { fail: 0, late: 0, deferred: 0, count: 0, attached: 0, attachedTo: "", wrong: false, badPid: false, refuse: 0,
     landing: undefined as (() => void) | undefined, onRename: undefined as ((count: number) => void) | undefined,
     gaps: [] as Markers[], readHeld: [] as Markers[], settled: [] as Markers[] };
   const publish = (name: string, id: number) => {
@@ -88,6 +88,8 @@ function fixture(seat = canonical) {
       };
       // psmux answered this rename before making it, and the reply was lost: it lands during the next wait.
       if (flags.count === flags.late) { flags.landing = land; throw new Error("reply lost"); }
+      // psmux answered this rename before making it: it lands during the next wait.
+      if (flags.count === flags.deferred) { flags.landing = land; return ""; }
       land();
       flags.onRename?.(flags.count);
       if (flags.count === flags.fail) throw new Error("reply lost");
@@ -362,6 +364,15 @@ describe("psmux reaping during the exchange", () => {
     io.check = () => { if (flags.settled.length) throw new Error("lost lease"); };
     await expect(arrangeSessions(pair, "commit", io)).rejects.toMatchObject({ message: "lost lease", renamed: true });
     expect(flags.settled).toEqual([bothHeld]);
+    expect(markers()).toEqual(bothHeld);
+  });
+  it("keeps both holds when a rename psmux answered lands during the wait before their release", async () => {
+    const { io, flags, markers } = fixture();
+    flags.deferred = 1;
+    // The read after rename 1 still finds the first order, a final one, so the cleanup waits before releasing.
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toMatchObject({ renamed: true, message: expect.stringContaining("state ON-") });
+    expect(flags.settled).toEqual([bothHeld]);
+    // The rename landed during that wait: the pair is mid-exchange, and its recovery needs the holds.
     expect(markers()).toEqual(bothHeld);
   });
   it("records the server from the .pid beside a .port, not one psmux left behind without its .port", async () => {

@@ -42,6 +42,8 @@ const fields = ["session_name", "session_id", "pid", "start_time", "pane_id", "p
 const format = fields.map(f => "#{" + f + "}").join("|");
 const states = ["ON-", "-NO", "N-O", "NO-"]; // old, new, absent: canonical / staging / parking
 const moves = [[0, 2], [1, 0], [2, 1]] as const;
+/** Either end of an exchange, or one with the staged process gone: no rename of this pair is half done. */
+const ends = ["ON-", "NO-", "O--", "N--"];
 
 // At the start of every command psmux kills each server of its data folder older than 10 s that `servers\<pid>` claims
 // and no `.port` or `.pid` names, and a rename deletes the old `.port` before it writes the new one (psmux
@@ -218,8 +220,7 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
       const slots = await Promise.all(names.map(read));
       const state = slots.map(s => s?.role ?? "-").join("");
       const index = states.indexOf(state);
-      // Either end of an exchange, or one with the staged process gone: no rename of this pair is half done.
-      const steady = ["ON-", "NO-", "O--", "N--"].includes(state);
+      const steady = ends.includes(state);
       final = steady;
       // Either session may exit at any point: the one this direction ends with, alone under its own name, is an end
       // too, though a commit starts from the original order.
@@ -231,7 +232,8 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
         // holds a server, or may, wait, then read again.
         const held = settled ? [] : await heldBy(servers, owner);
         if (held === null || held.length) {
-          await io.settle(); settled = true; continue;
+          // A wait voids the read before it.
+          await io.settle(); settled = true; final = false; continue;
         }
         return { current: io.address(canonical, slots[0]!.pane),
           retiring: slots[1] ? io.address(staging, slots[1].pane) : null };
@@ -275,9 +277,13 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
     if (final) {
       // Servers that can't be listed keep their holds, for this pair's recovery or the daemon's next start.
       const held = await heldBy(servers, owner) ?? [];
-      // Even with no rename sent here: one psmux queued for an earlier call may still be landing.
-      if (held.length && !settled) await io.settle();
-      for (const pid of held) await unhold(servers, pid, owner).catch(() => {});
+      // Even with no rename sent here: one psmux queued for an earlier call may still be landing, so after the wait
+      // the order is read again, and a rename that landed in it keeps the holds.
+      if (held.length && !settled) {
+        await io.settle();
+        final = await Promise.all(names.map(read)).then(slots => ends.includes(slots.map(s => s?.role ?? "-").join("")), () => false);
+      }
+      if (final) for (const pid of held) await unhold(servers, pid, owner).catch(() => {});
     }
   }
 }
