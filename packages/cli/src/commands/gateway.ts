@@ -410,6 +410,52 @@ Examples:
   const modeCall = (method: "get" | "put" | "post", entityId: string, suffix: string, body: Record<string, unknown> | undefined,
     json: boolean | undefined, render: (data: Record<string, any>) => void) =>
     daemonCall(method, `/api/gateway/human/${encodeURIComponent(entityId)}${suffix}`, body, json, render);
+  // A person's Needs you notes: what OpenRig learned to bring them (gateway/notes/<id>.md, beside their policy). Written through the
+  // daemon, which decides whose edit it is from who's acting and tells the person once about a change they didn't make.
+  const notes = human.command("notes").description("A person's Needs you notes: what to bring them, how, and what not to, learned from what they did with past cards. Agents read them before raising a card");
+  const notesPath = (entityId: string, suffix = "") => `/api/gateway/human/${encodeURIComponent(entityId)}/notes${suffix}`;
+  notes
+    .command("show <entityId>")
+    .description("Print the notes, then who changed them last and why")
+    .option("--json", "The daemon's answer as JSON, with the earlier versions")
+    .action(async (entityId: string, opts: { json?: boolean }) => {
+      await daemonCall("get", notesPath(entityId), undefined, opts.json, (d) => {
+        const last = d.last ? `\n(last: ${d.last.kind} by ${d.last.by} at ${d.last.at}${d.last.reason ? `: ${d.last.reason}` : ""}; revision ${d.revision})` : "";
+        console.log(d.text ? `${d.text}${last}` : `${entityId} has no notes yet${last}`);
+      });
+    });
+  notes
+    .command("set <entityId>")
+    .description("Replace the notes with a file's text. The person's own edit is theirs; anyone else's is a distill, kept within the budget, and tells the person once")
+    .requiredOption("--file <path>", "The new notes")
+    .option("--reason <words>", "The change in plain words, as the person will read it (\"I'll stop bringing you …\")")
+    .option("--expect <revision>", "The revision you read; refused if the notes changed since")
+    .option("--archive-file <path>", "Observations or retired principles to keep in the archive with this change")
+    .option("--actor <actor>", "Named operator when outside a managed seat")
+    .option("--json", "The daemon's answer as JSON")
+    .action(async (entityId: string, opts: { file: string; reason?: string; expect?: string; archiveFile?: string; actor?: string; json?: boolean }) => {
+      let text: string; let archive: string | undefined;
+      try {
+        text = readFileSync(opts.file, "utf8");
+        archive = opts.archiveFile ? readFileSync(opts.archiveFile, "utf8") : undefined;
+      } catch (err) { console.error(`refused: ${(err as Error).message}`); process.exitCode = 1; return; }
+      await daemonCall("put", notesPath(entityId), { text, ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.expect ? { expect: opts.expect } : {}),
+        ...(archive !== undefined ? { archive } : {}), ...actorBody(opts) }, opts.json, (d) => {
+        console.log(d.changed ? `${entityId} notes: changed (revision ${d.revision}, was ${d.previous || "none"})${d.told ? `; ${entityId} was told (${d.told})` : ""}`
+          : `${entityId} notes: unchanged (revision ${d.revision})`);
+      });
+    });
+  notes
+    .command("undo <entityId>")
+    .description("Undo the current change (named by its revision): the notes go back to the version before it")
+    .requiredOption("--of <revision>", "The revision of the change to undo (it must still be the current one)")
+    .option("--actor <actor>", "Named operator when outside a managed seat")
+    .option("--json", "The daemon's answer as JSON")
+    .action(async (entityId: string, opts: { of: string; actor?: string; json?: boolean }) => {
+      await daemonCall("post", notesPath(entityId, "/undo"), { of: opts.of, ...actorBody(opts) }, opts.json,
+        (d) => console.log(`${entityId} notes: undone (revision ${d.revision}, was ${d.previous})`));
+    });
+
   const unresolvedLines = (data: Record<string, any>) => ((data.unresolved ?? []) as Array<Record<string, any>>)
     .map((u) => `  still ${u.effect.state} from ${u.modeName} (ended ${u.endedAt}): ${u.effect.consumer}${u.effect.detail ? ` (${u.effect.detail})` : ""}`);
   mode
