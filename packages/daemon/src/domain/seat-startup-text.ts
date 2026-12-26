@@ -11,6 +11,12 @@ export function startupTextRevision(nodeId: string, context: unknown, recipeJson
 export type StartupTextLayer = "rig" | "pod" | "member" | "context";
 type RecipeWithOverrides = NodeLaunchRecipe;
 
+/** Whether a seat's recipe holds startup text of its own, which neither a rig export nor a seat pool's new agent carries:
+ *  a replacement of a shared source's action, or an edit to its own copy of the shared rig or pod layer. */
+export function hasSeatStartupText(recipe: NodeLaunchRecipe | null | undefined): boolean {
+  return (recipe?.startupTextOverrides?.length ?? 0) > 0 || (recipe?.startupTextPrivateLayers?.length ?? 0) > 0;
+}
+
 function savedNodeInputs(db: Database.Database, nodeId: string) {
   return db.prepare("SELECT n.launch_recipe_json, r.startup_layers_json FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
     .get(nodeId) as { launch_recipe_json: string | null; startup_layers_json: string | null } | undefined;
