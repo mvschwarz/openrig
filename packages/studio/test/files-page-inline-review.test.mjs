@@ -168,3 +168,25 @@ test("inside a script's escape states only --> ends the escape; --!> doesn't (it
   const page = `<script><!--<script>--!></script><script src=a.js></script></script>`;
   assert.equal((await inlinePage(page, reader({ "a.js": "x()" }))).html, page);
 });
+
+test("an SVG named with a fragment stays as written by its decoded type: icons%2Esvg#mask too", async () => {
+  const r = reader({ "icons.svg": "<svg/>", "s.css": "a{mask:url(icons%2Esvg#m)}" });
+  const tag = `<div style="mask:url(icons%2Esvg#mask)">`;
+  assert.equal((await inlinePage(tag, r)).html, tag);
+  assert.equal((await inlinePage(`<link rel="stylesheet" href="s.css">`, r)).html, `<style>a{mask:url(icons%2Esvg#m)}</style>`);
+  assert.equal((await inlinePage(`<img src="icons%2Esvg">`, r)).html, `<img src="data:image/svg+xml;base64,PHN2Zy8+">`, "no fragment: inlined as before");
+});
+
+test("a script or style element whose own body was inlined or rewritten keeps its style attribute as written: neither is drawn", async () => {
+  const r = reader({ "app.js": "x()", "a.png": "A" });
+  assert.equal((await inlinePage(`<script src="app.js" style="background:url(a.png)"></script>`, r)).html, `<script style="background:url(a.png)">x()</script>`);
+  assert.equal((await inlinePage(`<style style="background:url(a.png)">b{c:url(a.png)}</style>`, r)).html, `<style style="background:url(a.png)">b{c:url("${A}")}</style>`);
+});
+
+test("an undecoded character reference is never read or rewritten in an img src, a stylesheet href or a script src either", async () => {
+  const asked = [];
+  const r = async (p) => { asked.push(p); return enc("x"); };   // would answer anything it's asked
+  for (const tag of [`<img src="a&copy;.png">`, `<link rel="stylesheet" href="s&copy;.css">`, `<script src="a&copy;.js"></script>`])
+    assert.equal((await inlinePage(tag, r)).html, tag, tag);
+  assert.deepEqual(asked, [], "never read: inlineRef refuses the path");
+});

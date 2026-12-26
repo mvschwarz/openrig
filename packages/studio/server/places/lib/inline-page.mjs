@@ -202,13 +202,14 @@ export async function inlinePage(html, read) {
    *  written, so a file named a thousand times can't multiply the page. @param {number} n */
   const spend = (n) => { if (added + n > INLINE_OUTPUT_MAX) return false; added += Math.max(0, n); return true; };
   /** An image or font reference as a data: URI (made once per file), or null to leave it as written. An SVG reference with a fragment
-   *  (icons.svg#mask) names one part of the file, so it stays as written. Null too when it's longer than `room`, so nothing is built that
+   *  (icons.svg#mask, or icons%2Esvg#mask: its decoded type) names one part of the file, so it stays as written. Null too when it's longer than `room`, so nothing is built that
    *  can't be kept; charging is the caller's. @param {string} ref @param {string} base @param {number} room */
   const uris = new Map();
   const dataUri = async (ref, base, room) => {
     const r = String(ref);
-    if (r.includes("#") && /\.svg$/i.test(r.split(/[?#]/, 1)[0])) return null;
     const p = inlineRef(r, base); const t = p && inlineType(p); if (!t || t === "text/css" || t === "text/javascript") return null;
+    // An SVG named with a fragment keeps it: by the DECODED path's type, so icons%2Esvg#mask is an SVG too (CodeRabbit on #5536).
+    if (r.includes("#") && t === "image/svg+xml") return null;
     let uri = uris.get(p);
     if (uri === undefined) {
       const b = await get(p); if (!b) return null;
@@ -294,8 +295,10 @@ export async function inlinePage(html, read) {
       const css = page.slice(t.body.from, t.body.to);
       if (/url\(/i.test(css)) { const x = await cssUrls(css, "", INLINE_OUTPUT_MAX - added); if (x && x.text !== css) { out = `${tagText}${breakClose(x.text, "style")}${page.slice(t.body.to, end)}`; n = x.n; } }
     }
-    // Any element's start tag: an img's src and srcset, and its style attribute (img and raw-text elements included; a raw-text element's
-    // body stays as it is). An attribute with a character reference this file doesn't decode is never rewritten.
+    // Any other element's start tag: an img's src and srcset, and its style attribute (img and raw-text elements included; a raw-text
+    // element's body stays as it is). Not a script or style element whose own body was just inlined or rewritten: neither is ever drawn, so
+    // a url() in its own style attribute draws nothing, and inlining it would only make the page bigger. An attribute with a character
+    // reference this file doesn't decode is never rewritten.
     if (out === null) {
       const set = new Map(), room = () => INLINE_OUTPUT_MAX - added;
       if (t.name === "img") {
