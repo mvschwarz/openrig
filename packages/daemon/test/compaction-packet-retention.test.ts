@@ -120,6 +120,61 @@ describe("retention is opt-in and shows its work before it changes anything", ()
     expect(keptReasons(preview, "s1", a3.jobId)).toContain("latest-usable");
     expect(readdirSync(rootDir())).toHaveLength(3);
   });
+
+  it("lists packet jobs a bounded number of times when previewing many packets", () => {
+    const oldest = publishPacket("s1");
+    publishPacket("s1");
+    publishPacket("team.agent", { jobId: "job-team-one" });
+    publishPacket("team.agent", { jobId: "job-team-two" });
+    claim("s1", oldest.jobId);
+    const readdir = nodeFs.readdirSync;
+    let jobsReads = 0;
+    const spy = vi.spyOn(nodeFs, "readdirSync").mockImplementation((...args) => {
+      if (args[0] === jobsDir()) jobsReads += 1;
+      return readdir(...args);
+    });
+    try {
+      const preview = retention.preview({ home, limit: 1 });
+      expect(keptReasons(preview, "s1", oldest.jobId)).toContain("open-claim");
+      expect(preview.sessions["team.agent"].eligible).toHaveLength(1);
+      expect(jobsReads).toBeLessThanOrEqual(2);
+    } finally { spy.mockRestore(); }
+  });
+
+  it("keeps packets when the shared claim listing cannot be read", () => {
+    const oldest = publishPacket("s1");
+    publishPacket("s1");
+    const readdir = nodeFs.readdirSync;
+    let jobsReads = 0;
+    const spy = vi.spyOn(nodeFs, "readdirSync").mockImplementation((...args) => {
+      if (args[0] === jobsDir() && ++jobsReads === 2) throw Object.assign(new Error("unreadable"), { code: "EACCES" });
+      return readdir(...args);
+    });
+    try {
+      const preview = retention.preview({ home, limit: 1 });
+      expect(preview.sessions.s1.eligible).toEqual([]);
+      expect(keptReasons(preview, "s1", oldest.jobId)).toContain("claims-unreadable");
+    } finally { spy.mockRestore(); }
+  });
+
+  it.each(["", ".bad_id", ".x.claim.y"])("keeps a packet with malformed claim filename suffix %j", (suffix) => {
+    const oldest = publishPacket("s1", { jobId: "job-1" });
+    publishPacket("s1");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}.claim${suffix}.json`), "{}\n");
+    const preview = retention.preview({ home, limit: 1 });
+    expect(preview.sessions.s1.eligible).toEqual([]);
+    expect(keptReasons(preview, "s1", oldest.jobId)).toContain("claim-unrecognized");
+  });
+
+  it("ignores claim-like filenames for another packet or without a JSON suffix", () => {
+    const oldest = publishPacket("s1");
+    publishPacket("s1");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}-other.claim.json`), "{}\n");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}.claim.note.txt`), "{}\n");
+    const preview = retention.preview({ home, limit: 1 });
+    expect(preview.sessions.s1.eligible.map((packet) => packet.jobId)).toEqual([oldest.jobId]);
+    expect(keptReasons(preview, "s1", oldest.jobId)).toEqual([]);
+  });
 });
 
 describe("packets that are never the hook's to remove are protected", () => {

@@ -529,12 +529,13 @@ function isClaimRecord(data, claimId, session, jobId) {
 // For the decision to remove. Only a recognized released record of this packet ends protection: an open claim holds it, a claim
 // file that cannot be read holds it, and so does one that can be read but is not recognized (valid JSON of another shape, a
 // missing or unknown disposition, another packet's identity).
-function heldBy(home, session, jobId) {
+function heldBy(home, session, jobId, names) {
+  if (names === null) return "claims-unreadable";
   try {
     const prefix = `${session}.${jobId}.claim.`;
     let open = false;
     let unrecognized = false;
-    for (const name of listDir(jobsDir(home))) {
+    for (const name of names === undefined ? listDir(jobsDir(home)) : names) {
       if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
       const data = readJson(path.join(jobsDir(home), name));
       const shaped = isClaimRecord(data, name.slice(prefix.length, -".json".length), session, jobId);
@@ -547,7 +548,7 @@ function heldBy(home, session, jobId) {
 }
 
 // The packets of one session sorted newest first, each with the reasons it is kept (empty = removable if the count says so).
-function judge(home, session, list) {
+function judge(home, session, list, claimNames) {
   const allUsable = list.filter((p) => p.usable && !p.unavailable).sort((a, b) => (orderKey(b) > orderKey(a) ? 1 : -1));
   const usable = uniqueFolders(allUsable);
   const kept = [];
@@ -566,7 +567,7 @@ function judge(home, session, list) {
     if (!p.keep) reasons.push("no-keep-reason-recorded");
     else if (!p.keep.supersededBy) reasons.push("latest-usable");
     if (index === 0 && !reasons.includes("latest-usable")) reasons.push("newest-in-session");
-    const held = heldBy(home, session, p.jobId);
+    const held = heldBy(home, session, p.jobId, claimNames);
     if (held) reasons.push(held);
     if (reasons.length) kept.push(...reasons.map((reason) => ({ jobId: p.jobId, reason })));
     else candidates.push(p);
@@ -599,6 +600,10 @@ function bounded(sessionPackets, limit) {
 function preview({ home, limit } = {}) {
   const n = limitOf({ limit });
   const packets = scan(home);
+  // The preview is advisory; apply rechecks each claim under the packet lock.
+  // A failed shared read still keeps every packet whose claim state is unknown.
+  let claimNames;
+  try { claimNames = listDir(jobsDir(home)); } catch { claimNames = null; }
   const roots = new Set();
   const known = new Set();
   const sessions = {};
@@ -608,7 +613,7 @@ function preview({ home, limit } = {}) {
   const realRoots = realRootsOf(packets);
   for (const [session, list] of Object.entries(packets)) {
     for (const p of list) if (p.outputDir) { roots.add(path.dirname(p.outputDir)); known.add(p.outputDir); }
-    const j = judge(home, session, list);
+    const j = judge(home, session, list, claimNames);
     const beyond = n ? new Set(bounded(j, n)) : new Set();
     // The same call apply makes: with a record in this session that cannot be read, nothing here can be shown to have n newer
     // usable packets, so no packet of the session is offered and each says why it is kept.
