@@ -491,3 +491,14 @@ test("unrouted: only the shown network's machines when Core holds directories fo
   assert.deepEqual(ids(await call(async () => "other")), ["h1", "m2", "both", "loose"], "an id not among them: all");
   assert.deepEqual(ids(await call(undefined)), ["h1", "m2", "both", "loose"]);
 });
+
+// Past the list's 20 machines, a listed machine's later directory entries still count: one listed first for network B, whose entry for
+// network A comes after 20 others, is listed for A too.
+test("unrouted: a listed machine's networks come from all of its entries, even past the 20 listed", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const many = Array.from({ length: 21 }, (_, n) => ({ id: `directory:b${n}`, machineId: `b${n}`, name: `Box ${n}`, transport: null, status: "unrouted", directory: [{ networkId: "netb", kind: "own" }] }));
+  const hosts = [many[0], ...many.slice(1), { id: "directory:b0", machineId: "b0", name: "Box 0", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "own" }] }];
+  const handle = make({ now: () => 1 });
+  let out; await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), deskNetwork: async () => "neta", json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+  assert.deepEqual((out.unrouted ?? []).map((/** @type {any} */ m) => m.id), ["b0"]);
+});
