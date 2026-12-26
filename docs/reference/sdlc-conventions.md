@@ -213,6 +213,31 @@ commit. Evidence capture (`proof add`), policy acceptance, higher outcome
 judgment and publication are distinct. This optional component does not select
 Part B or add a mandatory review gate.
 
+For an artifact subject, `rig proof judge --subject artifact:artifacts/page.html`
+captures a SHA-256 of that whole file under the selected project root. Absolute
+paths inside that root also work. The receipt's optional `subjectHash` records
+the project-relative file and digest; callers do not supply it. Every
+new capture leaves an explicit or inherited subject pathname with a literal `..`
+segment unhashed. Evidence keeps its normal relative-path resolution; a stored
+subject ref inferred from evidence uses that evidence's canonical pathname.
+When a correction supplies no subject and the preceding receipt has no subject
+hash, it also records no hash; an explicit subject can establish a new baseline.
+Every proof read recomputes `subjectCoverage` for the item's and each judge's latest
+receipt: `covered`, `changed`, `missing`, `unknown` (unreadable or recorded for a different scope), or `not-recorded`
+(no baseline, including older receipts and non-file subjects). A subject outside
+the project is not read. Failure to hash a subject never prevents recording a
+verdict. Coverage is advisory and preserves the original verdict and readiness
+rules. Whole-file evidence and subject hashes use bounded chunks; addressed
+Markdown evidence still binds only its selected section, while its subject hash
+describes the whole file.
+A receipt recorded for a different scope reports unknown for both item and judge
+coverage before its subject is read, including when no hash was recorded. Same-scope
+item or policy changes retain their existing file coverage.
+The same whole-file coverage applies when that subject was inferred from a
+section reference: edits elsewhere in the file keep the section's acceptance
+but change coverage and its readiness revision. Without a recorded subject
+hash on a same-scope receipt, the earlier readiness revision basis stays unchanged.
+
 A judgment binds the slice's path, the item's text and the policy. A policy edit
 that keeps the judging actor listed and `everyJudge` unchanged, such as adding a
 judge, leaves the judgment current; removing its actor or toggling `everyJudge`

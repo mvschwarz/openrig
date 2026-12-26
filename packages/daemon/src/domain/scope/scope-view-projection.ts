@@ -14,6 +14,8 @@ import { NODE_FILE_PRECEDENCE } from "./node-file.js";
 import { parseMarkdownSections } from "../markdown-address.js";
 
 export interface ScopeFsDeps {
+  /** Optional bounded-memory whole-file SHA-256. Text-only fixture providers may omit it. */
+  hashFile?: (path: string) => string | null;
   readBytes?: (path: string) => Uint8Array | null;
   exists: (p: string) => boolean;
   readFile: (p: string) => string | null;

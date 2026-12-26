@@ -712,6 +712,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `null`), and optionally `evidence`, `expectedEvidence`, `subject`, `operationId`, `replace`, `project` and
   `projectRoot`. The judge is the request's sender identity. The response is `judgment`, the slice's `readiness`,
   `replayed` and `notification`: 201 for a new judgment, 200 when an `operationId` replays an earlier one.
+  Artifact judgments may include a writer-captured `subjectHash: { ref, sha256 }`.
+  Readiness items and their per-judge views include advisory `subjectCoverage`;
+  see [proof subject coverage](sdlc-conventions.md) for its states and file boundary.
 - **`POST /api/workflow/instantiate`** requires `specPath`, `rootObjective` and `createdBySession`, and takes
   `entryOwnerSession`, `targetRig` and `scope` (see [Project workspace](project-workspace.md) for `scope`).
   Success is 201 with `instance`, `spec`, `entryQitemId` and `entryOwnerSession`, any `advisories`, and
