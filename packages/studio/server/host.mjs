@@ -17,13 +17,13 @@ import { homedir } from "node:os";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { resolveFileReference } from "./file-reference.mjs";
+import { resolveFileReference, referenceKind } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
 import { splitRosterName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
-import { workBookkeeping } from "./places/lib/housekeeping.mjs";
+import { workBookkeeping, conversationNotice } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
 import { startNotify, promptsOf } from "./places/needs-notify.mjs";
@@ -1135,13 +1135,19 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
     if (nudge) { out.push({ sender: "OpenRig", handoff: false, summary: nudge, event: true, original: m[0].replace(/^\n/, "") }); continue; }
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    // A hand-off keeps its row's id, so the host can tell OpenRig's notices to the agent from work by the row itself (markNotices).
+    // envelopeFrom: the envelope's exact From, for markNotices (only Core's own daemon@kernel wake can mark a notice).
+    // Only a body that is exactly Core's nudge (queue-nudge-text.ts: one line, nothing after the Summary) can be a notice's wake.
+    const exact = !!q && !body.slice(q[0].length).trim();
+    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
   return out;
 }
 
+/** markNotices' bounds: rows read per conversation read, each read's time, and ids remembered. */
+const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000, NOTICE_UNMARKED_MS = 60_000;
 /** Live's viewer read: at most this long, so the open requests never wait on a slow people read. */
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
@@ -1938,7 +1944,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // Core's own code (its read and its host read-through keep it: session_not_for_node, record_gone, record_unreadable, ...), so the
     // page can tell a definite refusal from one worth a Try again. Only a short known-shaped word, never free text.
     : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...(typeof c?.error === "string" && /^[a-z_]{1,40}$/.test(c.error) ? { error: c.error } : {}) }
-    : { ok: true, windowed: c.windowed === true, messages: chatMessages(c.messages) });
+    : { ok: true, windowed: c.windowed === true, messages: markKnown(chatMessages(c.messages)) });
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
     return typeof mp?.terminalSeat === "function" ? mp.terminalSeat(daemon, id, seat) : { ok: false, status: 404 };
@@ -2300,7 +2306,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (!(r?.status === 200 && Array.isArray(r.body))) throw new Error("queue unreadable");   // unknown, never "nothing open"
       // A roster receipt records the team, and a network's standing instructions are the seat's to read: neither is work left
       // for a stopped agent. Use Work's exact Core markers.
-      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions"].includes(workBookkeeping(x) ?? ""));
+      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions", "kit-notice"].includes(workBookkeeping(x) ?? ""));
       if (row) return { id: row.qitemId, title: displaySummary(row) || "an item in Work" };
     }
     return null;
@@ -2379,6 +2385,81 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // box-chat marks a person's own Studio send with by: "<address>" (Apps, own-sends). Labels are per request, never stored with a shared
   // read: "You" when it's THIS viewer's send address, else the person's name from Core's people, else unmarked ("To <agent>" on the page).
   const sentBy = (addr, labels) => !addr || !labels ? {} : labels.mine && addr === labels.mine ? { by: "you" } : (labels.nameOf?.(addr) ? { byName: labels.nameOf(addr) } : {});
+  /** OpenRig's notices TO the agent among a conversation's hand-offs (its standing instructions, a guidance change, the organize-work kit's
+   *  tells, the roster notice): known by the ROW the hand-off names, by Core's own marks (from daemon@kernel, its openrig-notice tag or id;
+   *  lib/housekeeping.mjs conversationNotice), never by wording or by the "OpenRig" label alone (a network member's request arrives from
+   *  daemon@kernel too). And only when the wake is the row's own: its envelope is exactly From daemon@kernel and its Summary is the row's
+   *  summary as Core's nudge bounds it, so a seat that writes a look-alike wake naming a real notice's id never gets its words folded as
+   *  OpenRig's. This is attribution inside the team's own room, not authentication: a row's sender is what its creator set (the
+   *  organize-work kit creates its notices as daemon@kernel), so any local caller could make one. Each gets notice: "instructions" | "notice",
+   *  and the page folds it out of the person's words (fold.mjs). A row that can't be read stays as it was. Rows are read once per id (their
+   *  tags and summary never change), a few at a time, within a budget. */
+  const noticeRows = new Map();
+  let noticeReadSeq = 0;
+  /** Core's nudge Summary for a row's summary, exactly as queue-nudge-text.ts boundSummary writes it: control, format and separator
+   *  characters become spaces, whitespace is flattened, and a summary over 120 code points is cut to 119 with "…". The pane's Summary
+   *  must equal it, so a shortened prefix of a summary Core would send whole never matches. @param {string} shown @param {unknown} summary */
+  const NUDGE_SUMMARY_MAX = 120;
+  const boundSummary = (/** @type {unknown} */ summary) => {
+    const flat = String(summary ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+    const chars = Array.from(flat);
+    return chars.length <= NUDGE_SUMMARY_MAX ? flat : `${chars.slice(0, NUDGE_SUMMARY_MAX - 1).join("").trimEnd()}\u2026`;
+  };
+  const sameSummary = (shown, summary) => { const t = String(shown ?? "").trim(); return !!t && t === boundSummary(summary); };
+  const markKnown = (messages) => messages.map((m) => {
+    const { envelopeFrom, ...rest } = m ?? {};
+    const row = typeof m?.qitemId === "string" ? noticeRows.get(m.qitemId) : null;
+    return row?.kind && m.from === "other" && m.sender === "OpenRig" && m.handoff && envelopeFrom === "daemon@kernel" && sameSummary(m.text, row.summary) ? { ...rest, notice: row.kind } : rest;
+  });
+  /** Reads the rows of the notices among these messages that aren't known yet, into noticeRows. */
+  const fillNotices = async (messages) => {
+    // A notice's row stays known; an unmarked one is read again after a minute (Core lets a row's tags be added later), and a read that
+    // started before the kept one never replaces it.
+    const fresh = (/** @type {string} */ id) => { const k = noticeRows.get(id); return !!k && (!!k.kind || now() - k.at < NOTICE_UNMARKED_MS); };
+    const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !fresh(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
+    await Promise.all(ids.map(async (id) => {
+      const at = now(), seq = ++noticeReadSeq, r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
+      // Ordered by when each read started, by a sequence (two reads in one millisecond still have an order): a read that started before
+      // the kept one never replaces it.
+      const keep = (/** @type {any} */ v) => { const k = noticeRows.get(id); if (!k || k.seq < seq) { noticeRows.delete(id); noticeRows.set(id, { ...v, at, seq }); } };
+      if (r.status === 200 && r.body) keep({ kind: conversationNotice(r.body), summary: r.body.summary ?? "" });
+      else if (r.status === 404) keep({ kind: null, summary: "" });
+    }));
+    while (noticeRows.size > NOTICE_CACHE) noticeRows.delete(noticeRows.keys().next().value);
+  };
+  const markNotices = async (messages) => { await fillNotices(messages); return markKnown(messages); };
+  /** The card's latest read marks its notices as the conversation does: their rows are read within what's left of the batch's budget, and
+   *  any read that outlives it finishes for the next one. */
+  const markWithin = async (/** @type {any[]} */ messages, /** @type {number} */ deadline) => {
+    const fill = fillNotices(messages).catch(() => {});
+    try { await within(fill, left(deadline)); } catch { /* over budget: marked as far as known; the read finishes in the background */ }
+    return markKnown(messages);
+  };
+  // A card served while a notice's row was still being read (markWithin's budget ran out): its messages, kept by agent and cursor, so the
+  // next poll at the same cursor gets them again, marked, once the row is known. Without this, an unchanged cursor answered "no change"
+  // and the notice stayed unmarked on the card until the conversation moved. The marked copy goes with its own cursor (markedCursor), so
+  // each view, tab or poll that still holds the old cursor gets it, and only a view that received it stops asking: nothing is consumed by
+  // a response that never arrived. Kept by binding incarnation (lateKey + incOf), so a binding that reappears at the same seat, generation
+  // and length never gets a retired binding's messages.
+  const lateMarks = new Map();   // `${lateKey}\0${incarnation}\0${cursor}` -> { list }
+  const markedCursor = (/** @type {string} */ cursor) => `${cursor}.m`;
+  const rowPending = (/** @type {any} */ m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !noticeRows.has(m.qitemId);
+  const servedMarked = async (/** @type {string} */ scope, /** @type {any} */ cursor, /** @type {any[]} */ list, /** @type {number} */ deadline) => {
+    const marked = await markWithin(list, deadline);
+    if (cursor && list.some(rowPending)) {
+      lateMarks.set(`${scope}\0${cursor}`, { list });
+      while (lateMarks.size > NOTICE_CACHE) lateMarks.delete(lateMarks.keys().next().value);
+    }
+    return marked;
+  };
+  /** The marked copy for an unchanged cursor, once its rows are known, or null. It's never consumed: the view's own cursor says it has it. */
+  const lateMarked = (/** @type {string} */ scope, /** @type {any} */ cursor) => {
+    const e = lateMarks.get(`${scope}\0${cursor}`);
+    if (!e) return null;
+    // A row whose lookup failed (not just slow) is looked up again from here, behind the answer: unchanged-cursor polls still converge.
+    if (e.list.some(rowPending)) { fillNotices(e.list).catch(() => {}); return null; }
+    return markKnown(e.list);
+  };
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
     // Unwrap a paste wrapper, then sort harness and OpenRig plumbing from the person's words (plumbingOf).
     .flatMap((x) => {
@@ -2404,7 +2485,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // into a seat's startup).
     if (_by && !blocks) return [{ ...plain, sent: true, ...sentBy(_by, labels) }];
     return blocks ? blocks.map((b) => (b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
-      : { from: "other", ...personSender(b, labels), handoff: b.handoff, original: b.original, at: m.at })) : [plain];
+      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId, envelopeFrom: b.envelopeFrom } : {}), original: b.original, at: m.at })) : [plain];
   });
   // A person's answer handed to the lead would read "Handoff from <customer id> ·
   // <customer id>@external answered: …". A person (an @external address) is named the way answeredTitle names them: "You" for this
@@ -2470,6 +2551,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       for (const k of [...incarnation.keys()]) if (!bindings.has(k)) incarnation.delete(k);
       for (const k of bindings) if (!incarnation.has(k)) incarnation.set(k, authGen);
       authBindings = bindings;
+      // A late-marked copy belongs to its binding's incarnation: one the roster no longer lists is dropped.
+      for (const k of [...lateMarks.keys()]) if (!bindings.has(k.split("\0")[0])) lateMarks.delete(k);
     }
     for (const [key, entry] of lateReads) {
       if (!bindings.has(key)) {
@@ -2514,14 +2597,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // ~1.6 s, tiles that had their messages flashed 'slow' on every other batch).
     const slow = () => ({ ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", transient: true, why: "This agent's chat is slow to read right now." } });
     const cursor = await recordCursor(a.id, deadline);
-    if (cursor && had && cursor === had) return { ...base, chat: { cursor, changed: false, messages: null, unavailable: null } };
     const key = lateKey(a.id, raw), kept = lateReads.get(key);
+    // Unchanged: the plain cursor may still owe the late-marked copy (sent with markedCursor); the marked cursor owes nothing more.
+    if (cursor && had && (had === cursor || had === markedCursor(cursor))) {
+      const again = had === cursor ? lateMarked(`${key}\0${incOf(key)}`, cursor) : null;
+      return { ...base, chat: again ? { cursor: markedCursor(cursor), changed: true, messages: again, unavailable: null } : { cursor: had, changed: false, messages: null, unavailable: null } };
+    }
     // A finished read this caller hasn't had: answer from it now, with the cursor it was read at, so a newer record is read next. It's shared
     // by every lagging view until it's 60 s old or a newer read completes, even while that newer read is pending:
     // never single-consumer. A removed binding's reads are never served (pruneLate marks or deletes them).
     const done = kept && !kept.invalidated ? (!kept.expired && usable(kept.result) ? kept : kept.prev) : null;
-    if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && now() - done.at < LATE_KEEP_MS)
-      return { ...base, chat: { cursor: done.cursor, changed: true, messages: chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), unavailable: null } };
+    // A view holding that read's marked cursor (markedCursor) already has it, too.
+    if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && markedCursor(done.cursor) !== had && now() - done.at < LATE_KEEP_MS)
+      return { ...base, chat: { cursor: done.cursor, changed: true, messages: await servedMarked(`${key}\0${done.inc}`, done.cursor, chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     if (kept?.expired && kept.pending) return slow();   // The expired SDK call still owns the binding; a fresh prior snapshot above stays shared.
     // A generation-record read can take over a second, so the
     // meta cursor read above used up the whole batch budget, and the tile returned 'slow' without ever starting its bound read; every batch
@@ -2534,7 +2622,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const r = await within(entry.flight, left(deadline));
       const { c } = r;
       if (entry.invalidated || entry.inc !== incOf(key) || !usable(r)) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: String(c?.why || c?.reason || "This agent's chat couldn't be read completely.").slice(0, 300) } };
-      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: chatMessages(c.messages, labels).slice(-LATEST_KEEP), unavailable: null } };
+      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: await servedMarked(`${key}\0${entry.inc}`, entry.cursor, chatMessages(c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     } catch { return slow(); }
   };
   const latestRead = async (viewer, ids, cursors, labels = null) => {
@@ -3462,7 +3550,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const key = await viewerKey(req), va = typeof c?.viewer?.address === "string" ? c.viewer.address : "";
           const trusted = !!va && !!c.viewer.human?.address && c.viewer.human.address === va;
           if (key) { if (trusted) sendsAs.set(key, va); else sendsAs.delete(key); }
-          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: chatMessages(c.messages, await labelsFor(key)) });
+          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: await markNotices(chatMessages(c.messages, await labelsFor(key))) });
         }
         // Conversation continuity (Core's reads through box-chat): the boundary facts for this agent's Conversation, and
         // one earlier session's messages, read on request and kept apart from the current thread (the page's send matching never sees them).
@@ -3926,8 +4014,11 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
     if (v === "roots") return json(res, 200, { roots: Object.keys(cfg.roots).filter((id) => fs.existsSync(cfg.roots[id])).map((id) => ({ id, name: id })), writes: cfg.writes === true });
     if (v === "resolve") {
       if (req.method !== "GET") return json(res, 405, { ok: false });
-      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry: url.searchParams.get("entry") === "1" });
-      return file ? json(res, 200, { file }) : json(res, 404, { ok: false });
+      const entry = url.searchParams.get("entry") === "1";
+      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry });
+      // Asked as an entry (a name the page took for a folder), the answer says what it found, so a file with no extension opens as a file.
+      const kind = file && entry ? referenceKind(cfg.roots, file) : null;
+      return file ? json(res, 200, { file: kind ? { ...file, kind } : file }) : json(res, 404, { ok: false });
     }
     // Search one of this machine's own folders by file name. studio-host bounds it (60 hits, about 2 s of walking, saying when it stopped
     // early) and this bridge bounds the wait. Paths come back relative to the folder; another machine's folders aren't searched here.

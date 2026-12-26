@@ -629,7 +629,7 @@ export const placeKey = (f, up = 0) => {
 };
 // The rows the person opened or closed, kept per workspace in THIS browser (localStorage, as Agents keeps its tree), else the tab's store,
 // and this page's memory so a redraw keeps a choice when storage is off. Every read and write may throw; the tree draws without them.
-const treeOpenKey = (/** @type {any} */ ctx) => `studio:${ctx?.workspace || "-"}:work:tree.open`;
+const treeOpenKey = (/** @type {any} */ ctx) => `studio:${(ctx?.workspaceKey ?? ctx?.workspace) || "-"}:work:tree.open`;
 const openMem = new Map();
 const asMap = (/** @type {unknown} */ o) => (o && typeof o === "object" && !Array.isArray(o) ? /** @type {Record<string, boolean>} */ (o) : null);
 /** @param {any} ctx @returns {Record<string, boolean>} */

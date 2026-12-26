@@ -11,7 +11,9 @@ const ctx = { href: (t) => (t.file ? `/files/${t.file.root}/${t.file.path}` : "#
 
 test("a bare path to a file in Files links; one that isn't stays text; code and the Markdown form are as before", async () => {
   const out = await markdown("Your page is ready: /home/ana/seed-swap/index.html. It runs on /usr/bin/node.", { ctx, pathLinks: true, breaks: true });
-  assert.match(out, /<a class="lnkin" href="\/files\/seed-swap\/index\.html">\/home\/ana\/seed-swap\/index\.html<\/a>/);
+  // It reads by its name, never the server path: "index.html in Seed swap".
+  assert.match(out, /<a class="lnkin" href="\/files\/seed-swap\/index\.html">index\.html in Seed swap<\/a>/);
+  assert.doesNotMatch(out, /\/home\/ana/, "no server path left in what the person reads");
   assert.match(out, /runs on \/usr\/bin\/node\./, "not in Files: as written");
   assert.doesNotMatch(out, /not available/);
   const code = await markdown("Run `cat /home/ana/seed-swap/index.html`", { ctx, pathLinks: true });
@@ -20,4 +22,79 @@ test("a bare path to a file in Files links; one that isn't stays text; code and 
   assert.match(md, /the page <span class="gone">\(not available\)<\/span>/, "an explicit link that resolves to nothing still says so");
   const off = await markdown("Your page: /home/ana/seed-swap/index.html", { ctx });
   assert.doesNotMatch(off, /lnkin/, "without pathLinks (a file, a post): no change");
+});
+
+test("a project folder reads as the project's name; a Press post's Studio route is left as it is", async () => {
+  const { pathLabel } = await import("../web/shell/markdown.mjs");
+  assert.equal(pathLabel("/home/hosted/work/pottery-site"), "Pottery site");
+  assert.equal(pathLabel("/home/hosted/work/pottery-site/"), "Pottery site");
+  assert.equal(pathLabel("/home/hosted/work/pottery-site/index.html"), "index.html in Pottery site");
+  assert.equal(pathLabel("/home/ana/notes.md"), "notes.md");
+  // As Studio's Files resolve answers: a folder only when asked as an entry (entry=1); asked as a file, it isn't found.
+  const folderCtx = { ...ctx, api: async (url) => new URL(url, "http://x").searchParams.get("entry") === "1" ? { ok: true, file: { root: "work", path: "pottery-site" } } : { ok: false } };
+  const out = await markdown("The site is in /home/hosted/work/pottery-site now.", { ctx: folderCtx, pathLinks: true });
+  assert.match(out, />Pottery site<\/a>/);
+  assert.doesNotMatch(out, /\/home\/hosted/);
+});
+
+test("a post (studioLinks): Home's own /home/<date>/… route stays as written; a person's /home folder reads by its name", async () => {
+  const folderCtx = { ...ctx, api: async (url) => { const target = new URL(url, "http://x").searchParams.get("target");
+    return target === "/home/hosted/work/pottery-site/index.html" ? { ok: true, file: { root: "work", path: "pottery-site/index.html" } } : { ok: false }; } };
+  const post = await markdown("Your site: /home/hosted/work/pottery-site/index.html is ready. See /home/2026-12-25/posts/morning", { ctx: folderCtx, pathLinks: true, studioLinks: true });
+  assert.match(post, />index\.html in Pottery site<\/a>/);
+  assert.doesNotMatch(post, /\/home\/hosted/);
+  assert.match(post, /\/home\/2026-12-25\/posts\/morning/, "Home's own route is left as it is");
+  const ws = await markdown("Workstreams: /home/workstreams", { ctx: folderCtx, pathLinks: true, studioLinks: true });
+  assert.match(ws, /\/home\/workstreams/, "Home's workstreams route too");
+});
+
+test("a link written with its own words keeps them beside the same path written bare; only the bare one reads by its name", async () => {
+  const out = await markdown("See /home/ana/seed-swap/index.html or [open the preview](/home/ana/seed-swap/index.html)", { ctx, pathLinks: true });
+  assert.match(out, />index\.html in Seed swap<\/a>/, "the bare path reads by its name");
+  assert.match(out, />open the preview<\/a>/, "the written words stay");
+});
+
+test("an extensionless file (a Dockerfile) opens its preview; a folder opens in Files, as the server found them", async () => {
+  const fileCtx = { href: (t) => (t.file ? `/files/${t.file.root}/${t.file.path}` : "#"),
+    api: async (url) => { const q = new URL(url, "http://x").searchParams; const target = q.get("target");
+      if (target === "/home/ana/project/Dockerfile") return { ok: true, file: { root: "project", path: "Dockerfile", kind: "file" } };
+      if (target === "/home/ana/project/site") return q.get("entry") === "1" ? { ok: true, file: { root: "project", path: "site", kind: "folder" } } : { ok: false };
+      return { ok: false }; } };
+  const toFile = (f) => `/peek/${f.root}/${f.path}`;
+  const out = await markdown("Build with /home/ana/project/Dockerfile and serve /home/ana/project/site", { ctx: fileCtx, toFile, pathLinks: true });
+  assert.match(out, /href="\/peek\/project\/Dockerfile"/, "the file's preview");
+  assert.match(out, /href="\/files\/project\/site"/, "the folder in Files");
+});
+
+test("the server says whether a reference is a folder or a file", async () => {
+  const fs = (await import("node:fs")).default, os = (await import("node:os")).default, path = (await import("node:path")).default;
+  const { resolveFileReference, referenceKind } = await import("../server/file-reference.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ref-")); fs.mkdirSync(path.join(dir, "site")); fs.writeFileSync(path.join(dir, "Dockerfile"), "FROM node");
+  try {
+    const roots = { p: dir };
+    assert.equal(referenceKind(roots, resolveFileReference(roots, path.join(dir, "Dockerfile"), { entry: true })), "file");
+    assert.equal(referenceKind(roots, resolveFileReference(roots, path.join(dir, "site"), { entry: true })), "folder");
+    assert.equal(referenceKind(roots, { root: "p", path: "gone" }), null);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a link someone wrote, with the path as its words, keeps its words, even when the same path also sits bare in the text", async () => {
+  const out = await markdown("See /home/ana/seed-swap/index.html or [/home/ana/seed-swap/index.html](/home/ana/seed-swap/index.html)", { ctx, pathLinks: true });
+  const links = [...out.matchAll(/<a class="lnkin" href="\/files\/seed-swap\/index\.html">([^<]*)<\/a>/g)].map((m) => m[1]);
+  assert.deepEqual(links, ["index.html in Seed swap", "/home/ana/seed-swap/index.html"], "the bare one reads by its name; the written one as written");
+  assert.doesNotMatch(out, /\uE000/, "the marker never shows");
+  // A written link to a path that isn't in Files says so, as any written link does, even when the same path sits bare in the text.
+  const gone = await markdown("See /home/ana/gone.html or [/home/ana/gone.html](/home/ana/gone.html)", { ctx, pathLinks: true });
+  assert.equal((gone.match(/not available/g) ?? []).length, 1, gone);
+});
+
+// The resolver cache can be shared by several messages (one render's Map). A path checked as a folder (bare in one message, with no
+// extension) and the same path checked as a file (a link someone wrote in another) are two checks, never one answer for both.
+test("a cache shared by two messages checks a folder and a file of the same path separately", async () => {
+  const asked = [];
+  const c = { href: ctx.href, api: async (url) => { const q = new URL(url, "http://x").searchParams; asked.push(`${q.get("target")}|${q.get("entry")}`); return { ok: false }; } };
+  const cache = new Map();
+  await markdown("The site is in /home/ana/seed-swap now.", { ctx: c, pathLinks: true, cache });
+  await markdown("See [the site](/home/ana/seed-swap).", { ctx: c, pathLinks: true, cache });
+  assert.deepEqual(asked, ["/home/ana/seed-swap|1", "/home/ana/seed-swap|null"], "one folder check, one file check");
 });

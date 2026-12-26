@@ -605,11 +605,18 @@ export function sliceTable(d, ctx, named = missionNames(d)) {
 }
 /** The words for how the mission's work runs (Core's execution view, as the TUI says it). */
 export const EXEC_WORDS = Object.freeze({
-  head: "How the work runs", open: "Outcomes open", complete: "Outcomes complete", now: "Now", next: "Next", progress: "Progress",
+  head: "How the work runs", complete: "All done", now: "Now", next: "Next", progress: "Progress",
+  slices: (/** @type {number} */ n) => `${n} ${n === 1 ? "slice" : "slices"}`,
   nowNone: "No open slice work in this read.", noWave: "no wave declared", closed: (/** @type {number} */ n) => `Closed (${n})`,
   paused: (/** @type {number} */ n) => `Paused, no one on ${n === 1 ? "it" : "them"}:`,
   unread: (/** @type {number} */ n) => `Where ${n === 1 ? "this slice is" : "these are"} isn't known yet (${n === 1 ? "its" : "their"} work wasn't read):`,
-  progressLine: (/** @type {any} */ x) => [`${x.complete}/${x.total} outcomes complete`, `${x.working} working`, x.waiting ? `${x.waiting} waiting` : "", x.proofUnknown ? `${x.proofUnknown} proof unknown` : ""].filter(Boolean).join(" · "),
+  // The person's words: no "outcomes", no "proof unknown"; the bold "N of M" already says how many are done.
+  progressLine: (/** @type {any} */ x) => [`${x.working} working`, x.waiting ? `${x.waiting} waiting` : ""].filter(Boolean).join(" · "),
+  /** Core's execution view speaks the TUI's words for what's next (exec-view.mjs, execution-model.ts). A person reads plain ones, or none:
+   *  "dependency eligibility unknown" and "next eligibility unknown" say nothing a person can use. */
+  nextWords: (/** @type {string | null | undefined} */ w) => (!w || /eligibility unknown/.test(w) ? "" : w),
+  nextWhy: (/** @type {string | null | undefined} */ w) => (w === "outcomes complete; release decision separate" ? "Every slice is done."
+    : w === "await current work; outcomes remain open" ? "Waiting on the work in progress." : ""),
   after: (/** @type {string[] | null} */ a) => (a === null ? "unknown" : a.length ? a.join(", ") : "none declared"),
 });
 /** How the mission's work runs, from Core's execution view (the host's lib/exec-view.mjs, the TUI's own reduction): the outcome line, Now /
@@ -642,12 +649,13 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
   const link = (/** @type {any} */ sl) => html`<a class="lnk" href="${missionHref(ctx, m, { slice: sl.key })}">${sliceName(sl.title ?? sl.key)}</a>`;
   const counts = (/** @type {any[]} */ xs) => { const t = new Map(); for (const s of xs) t.set(s.state, (t.get(s.state) ?? 0) + 1); return [...t].sort((a, b) => b[1] - a[1]).map(([w, n]) => `${n} ${w}`).join(", "); };
   const glance = x ? (() => { const pct = x.total ? Math.round((x.complete / x.total) * 100) : 0;
-    const nowLink = (/** @type {any} */ n) => { const sl = slices.find((k) => k.key === n.dir || (n.id && k.id === n.id)); return sl ? link(sl) : n.dir ?? n.id; };
+    // A slice by its name, never Core's dotted id ("OPR.99.0.1.1"): its folder's name in words when the slice isn't in this read.
+    const nowLink = (/** @type {any} */ n) => { const sl = slices.find((k) => k.key === n.dir || (n.id && k.id === n.id)); return sl ? link(sl) : n.dir ? sliceName(n.dir) : "a slice"; };
     return html`<div class="wk-glance wk-xglance" role="list">
       <div role="listitem"><span class="lab">${EXEC_WORDS.progress}</span><b>${x.complete} of ${x.total}</b><span class="wk-bar" aria-hidden="true"><i style=${`width:${pct}%`}></i></span><span class="sub">${EXEC_WORDS.progressLine(x)}</span></div>
       <div role="listitem"><span class="lab">${EXEC_WORDS.now}</span>${x.now.length ? html`<b>${x.now.length} slice${x.now.length === 1 ? "" : "s"} with work</b><span class="sub">${counts(x.now)}</span><span class="wk-xnow">${
         x.now.slice(0, 3).map((n) => html`<span title=${`${n.owners.join(", ") || "owner unknown"} · ${n.state}`}>${nowLink(n)}</span>`)}</span>` : html`<span class="sub">${EXEC_WORDS.nowNone}</span>`}</div>
-      <div role="listitem"><span class="lab">${EXEC_WORDS.next}</span>${x.next ? html`<span>${nowLink(x.next)}</span><span class="sub">${x.next.words}</span>` : html`<span class="sub">${x.nextWhy}</span>`}</div>
+      <div role="listitem"><span class="lab">${EXEC_WORDS.next}</span>${x.next ? html`<span>${nowLink(x.next)}</span>${EXEC_WORDS.nextWords(x.next.words) ? html`<span class="sub">${EXEC_WORDS.nextWords(x.next.words)}</span>` : ""}` : html`<span class="sub">${EXEC_WORDS.nextWhy(x.nextWhy)}</span>`}</div>
     </div>`; })() : "";
   // The step board (a diagram helps a person follow how the work moves): each slice in the
   // column its records put it in, never a guess. Proven: every promised item has its proof (Core). In QA: its open work waits at a QA gate, or its work closed as done and its proof isn't recorded yet (Awaiting proof)
@@ -687,7 +695,7 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
   const board = live.length ? html`<div class="wk-board" role="list" aria-label="Where each slice is">${steps.map(([k, words]) => { const xs = by.get(k) ?? [];
     return html`<div class=${`wk-bcol${xs.length ? "" : " empty"}`} role="listitem" data-step=${k}><div class="wk-bhead"><span class="lab">${words}</span><span class="wk-bcount">${xs.length}</span></div>${
       xs.length ? repeat(xs, (sl) => sl.key, card) : html`<div class="wk-bnone" aria-hidden="true"></div>`}</div>`; })}</div>` : "";
-  return html`<section class="wk-exec" aria-label="${EXEC_WORDS.head}"><h3 class="h3s">${EXEC_WORDS.head}${x ? html` <span class="sub" style="display:inline;font-weight:400">· ${x.open ? EXEC_WORDS.open : EXEC_WORDS.complete} · ${x.total} slices</span>` : ""}</h3>
+  return html`<section class="wk-exec" aria-label="${EXEC_WORDS.head}"><h3 class="h3s">${EXEC_WORDS.head}${x ? html` <span class="sub" style="display:inline;font-weight:400">${x.open ? "" : ` · ${EXEC_WORDS.complete}`} · ${EXEC_WORDS.slices(x.total)}</span>` : ""}</h3>
     ${why}${glance}${d.lwVisual ?? board}
     ${notYet.length ? html`<p class="sub" data-lw-unknown>Where ${notYet.length === 1 ? "1 slice" : `${notYet.length} slices`} stood at this moment isn't recorded, so ${notYet.length === 1 ? "it isn't" : "they aren't"} placed.</p>` : ""}
     ${unread.length ? html`<p class="sub wk-unreadline" data-unread-slices><span class="muted">${EXEC_WORDS.unread(unread.length)}</span> ${unread.map((sl, i) => html`${i ? ", " : ""}${link(sl)}`)}</p>` : ""}

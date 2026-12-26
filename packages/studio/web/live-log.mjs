@@ -173,7 +173,8 @@ export function mergeSteps(...logs) {
 const ROSTER_NOTICE = /^qitem-roster-ready-[a-f0-9]{20}$/;
 /** An agent's short name: the kernel's members by their names ("Advisor", "Operator": kernel-team.mjs, as the roster names them), anyone
  *  else by the pod-seat of its address. @param {unknown} a */
-export const shortName = (a) => kernelNameOf(a) || String(a ?? "").split("@")[0] || "someone";
+// OpenRig's own sender (daemon@kernel) is "OpenRig", never "daemon".
+export const shortName = (a) => (String(a ?? "") === "daemon@kernel" ? "OpenRig" : kernelNameOf(a) || String(a ?? "").split("@")[0] || "someone");
 /** Names for the agents in one reading: short, with the rig added when two of them share a short name ("qa · website"), and the machine
  *  too when they share the rig's name as well, on two machines ("qa · website · mac-mini"). @param {unknown[]} addresses @returns {(a: unknown) => string} */
 export function namesOf(addresses) {

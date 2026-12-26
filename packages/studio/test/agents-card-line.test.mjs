@@ -35,7 +35,58 @@ test("one line reads as words: a link as its text, a path on the machine as its 
   assert.equal(sayOf("See https://example.com/a for the docs"), "See https://example.com/a for the docs", "a web address stays as written");
 });
 
-test("the page's Now: reads the same way (saysOf), and a read that's only upkeep keeps the line it had", () => {
-  const src = fs.readFileSync(new URL("../web/places/agents/agent-page.mjs", import.meta.url), "utf8");
-  assert.ok(src.includes("if (x.chat?.changed && Array.isArray(x.chat.messages)) { const s = saysOf(x.chat.messages).says; if (s) said = s; }"));
+// The page's Now: reads the same way (saysOf). A later read with only upkeep keeps the line it had; the same read sent again with its
+// notice marked (the server's `<cursor>.m`) replaces it, even with nothing, when the marked notice folds the reply it showed.
+test("the page's Now: keeps its line through a later upkeep-only read, and drops a line the marked notice folds", async () => {
+  const { nowLine, NOW_READ } = await import("../web/places/agents/agent-page.mjs");
+  const notice = (mark) => ({ from: "other", sender: "OpenRig", handoff: true, envelopeFrom: "daemon@kernel", qitemId: "qitem-network-instructions-fedcba9876543210-76543210",
+    summary: "OpenRig: your standing instructions for the network Acme (acme)", at: "2026-12-25T10:00:00Z", ...(mark ? { notice: "instructions" } : {}),
+    text: "Queue handoff: qitem-network-instructions-fedcba9876543210-76543210 - check your queue. Summary: OpenRig: your standing instructions for the network Acme (acme)" });
+  const run = async (answers) => {
+    const ET = globalThis.EventTarget, el = new ET(), painted = [], c = new AbortController(), a = { id: "advisor@kernel", state: "running", capabilities: { conversation: true }, about: {} };
+    let i = 0; const ctx = { api: async () => ({ agents: [{ id: a.id, chat: answers[Math.min(i++, answers.length - 1)] }] }) };
+    nowLine(el, a, ctx, c.signal, null, { win: { document: { visibilityState: "visible" } }, everyMs: 600_000, paint: (_, t) => painted.push(t) });
+    for (let k = 1; k < answers.length; k++) { await new Promise((r) => setTimeout(r, 10)); el.dispatchEvent(new Event(NOW_READ)); }
+    await new Promise((r) => setTimeout(r, 20)); c.abort(); return painted;
+  };
+  // The marked copy of the same read: "I read the row." was the notice's answer, so the line goes.
+  const fixed = await run([{ cursor: "c1", changed: true, messages: [notice(false), said("I read the row.")] },
+    { cursor: "c1.m", changed: true, messages: [notice(true), said("I read the row.")] }]);
+  assert.equal(fixed.at(0), "I read the row.", "unmarked at first: shown");
+  assert.equal(fixed.at(-1), "", "the marked copy folds it: no line");
+  // A later read whose messages are only upkeep: the line it had stays.
+  const kept = await run([{ cursor: "c1", changed: true, messages: [said("The label page is built: four cards on one Letter page.")] },
+    { cursor: "c2", changed: true, messages: [said("Got it: skills.")] }]);
+  assert.equal(kept.at(-1), "The label page is built: four cards on one Letter page.");
+});
+
+// A turn that names a queue id but also tells the person something is their news, not bookkeeping: it stays on the card. Only a turn
+// that's queue bookkeeping and nothing more ("I closed that reminder row (qitem-…). Done.") is passed over.
+test("a turn that closes a row and also says something to the person stays on the card, short or in the same sentence; bookkeeping alone doesn't", () => {
+  const work = said("The label page is built: four cards on one Letter page.");
+  const mixed = "I closed qitem-parked-unclaimed-0000abcd. Your pottery site is ready; please approve the import.";
+  assert.equal(saysOf([work, said(mixed)]).says, sayOf(mixed), "the mixed turn is the line");
+  assert.equal(saysOf([work, said("I closed that reminder row (qitem-parked-unclaimed-0000abcd). Done.")]).says, "The label page is built: four cards on one Letter page.");
+  // Short news after a row action, and news in the same sentence as an id, are news: both are the line.
+  for (const t of ["I closed qitem-parked-unclaimed-0000abcd. Deployment failed.", "Your deployment failed for qitem-parked-unclaimed-0000abcd."])
+    assert.equal(saysOf([work, said(t)]).says, sayOf(t), t);
+  // News in the very sentence that closes the row is news too.
+  const fail = "I closed qitem-parked-unclaimed-0000abcd, but your deployment failed.";
+  assert.equal(saysOf([said("Your deployment succeeded."), said(fail)]).says, sayOf(fail), "the failure is the line, not the earlier success");
+  // A sentence that names an id but isn't recognisably a row action shows: when the card can't tell, it shows.
+  const due = "The payment for qitem-parked-unclaimed-0000abcd is due today.";
+  assert.equal(saysOf([said("Nothing is due today."), said(due)]).says, sayOf(due), "the deadline is the line");
+  // A row action with anything else in the sentence shows: only an exact bare row action is passed over.
+  for (const t of ["I closed qitem-parked-unclaimed-0000abcd, but the server crashed.", "I closed qitem-parked-unclaimed-0000abcd, should we deploy",
+    "I closed qitem-parked-unclaimed-0000abcd and the site is ready.", "Marked qitem-parked-unclaimed-0000abcd done after the deploy crashed.",
+    "Sent qitem-parked-unclaimed-0000abcd to accounting, due Friday.", "Closed qitem-parked-unclaimed-0000abcd: the site is live.",
+    "Sent qitem-parked-unclaimed-0000abcd to the lead, should I wait"])
+    assert.equal(saysOf([work, said(t)]).says, sayOf(t), t);
+  // A bare row action whose own words carry news, words to the person or a number shows too.
+  for (const t of ["Marked qitem-parked-unclaimed-0000abcd as failed.", "Created qitem-parked-unclaimed-0000abcd for you.", "Parked qitem-parked-unclaimed-0000abcd for today.",
+    "Marked qitem-parked-unclaimed-0000abcd as blocked.", "Sent qitem-parked-unclaimed-0000abcd to shift2.", "I closed the broken build (qitem-parked-unclaimed-0000abcd)."])
+    assert.equal(saysOf([work, said(t)]).says, sayOf(t), t);
+  // Queue chatter that's recognisably a row action and says nothing more is passed over.
+  for (const t of ["Sent qitem-parked-unclaimed-0000abcd to the lead.", "Created qitem-parked-unclaimed-0000abcd for QA."])
+    assert.equal(saysOf([work, said(t)]).says, "The label page is built: four cards on one Letter page.", t);
 });
