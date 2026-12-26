@@ -269,3 +269,13 @@ describe("isPristineScaffoldSection — section-level pristine grammar (PM dogfo
     expect(fn("   \n \n")).toBe(false);
   });
 });
+
+describe("isAuthoredContractSection", () => {
+  it("a section holding only comments authors nothing, even when removing one would join two halves into a new comment", async () => {
+    const { isAuthoredContractSection } = await import("../src/domain/scope/scaffold-placeholder.js");
+    expect(isAuthoredContractSection("\n<!-- checkboxes go here -->\n")).toBe(false);
+    expect(isAuthoredContractSection("<!-<!-- x -->- y -->")).toBe(false);
+    expect(isAuthoredContractSection("<!-- unclosed")).toBe(false);
+    expect(isAuthoredContractSection("- [ ] A real promise. <!-- proof-item: a -->")).toBe(true);
+  });
+});

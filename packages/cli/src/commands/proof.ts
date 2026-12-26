@@ -136,12 +136,12 @@ export function parseProofContract(prdContent: string): string[] | null {
 export { parseRequirementItems } from "../lib/scope/requirement-items.js";
 
 /** The one item a judge's selector names: the daemon's selectProofItem rule (packages/daemon/src/domain/proof/judgments.ts), which
- *  refuses the same selectors. An R (it carries `observable`) is named by its number, else a position in range, else the first R with
+ *  refuses the same selectors. An R (it carries `observable`) is named by its number (r2 is R2), else a position in range, else the first R with
  *  that promise. A checkbox item is named by its id, position or text, and a selector naming two different items is "ambiguous". */
 function selectProofItem<T extends { id: string; text: string; index: number }>(items: readonly T[], selector: string): T | "ambiguous" | null {
   if (items.length && items.every(i => "observable" in i)) {
     const position = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : 0;
-    return items.find(i => i.id === selector) ?? items.find(i => position > 0 && i.index === position) ?? items.find(i => i.text === selector) ?? null;
+    return items.find(i => i.id === selector.toUpperCase()) ?? items.find(i => position > 0 && i.index === position) ?? items.find(i => i.text === selector) ?? null;
   }
   const named = new Set([items.find(i => i.id === selector), items.find(i => String(i.index) === selector), items.find(i => i.text === selector)].filter((i): i is T => !!i));
   return named.size > 1 ? "ambiguous" : [...named][0] ?? null;

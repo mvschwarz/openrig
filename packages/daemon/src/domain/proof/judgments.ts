@@ -211,13 +211,13 @@ export function evidenceAt(root: string, dir: string, ref: string): Evidence {
 const catalogOf = (item: object): "requirements" | undefined => "observable" in item ? "requirements" : undefined;
 
 /** The one item a judge's selector names, as `rig proof judge` selects it (packages/cli/src/commands/proof.ts keeps the same rule).
- *  An R is named by its number, else by a position in range, else by the first R with that promise: each form alone, in that order,
+ *  An R is named by its number (r2 is R2, as an evidence ref reads it), else by a position in range, else by the first R with that promise: each form alone, in that order,
  *  as an evidence ref names it. A checkbox item is named by its id, its position or its text, and a selector that names two
  *  different items those ways (a second row whose declared id is "1", say) is "ambiguous": the judge picks the form. */
 export function selectProofItem<T extends { id: string; text: string; index: number }>(items: readonly T[], selector: string): T | "ambiguous" | null {
   if (items.length && items.every(i => catalogOf(i))) {
     const position = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : 0;
-    return items.find(i => i.id === selector) ?? items.find(i => position > 0 && i.index === position) ?? items.find(i => i.text === selector) ?? null;
+    return items.find(i => i.id === selector.toUpperCase()) ?? items.find(i => position > 0 && i.index === position) ?? items.find(i => i.text === selector) ?? null;
   }
   const named = new Set([items.find(i => i.id === selector), items.find(i => String(i.index) === selector), items.find(i => i.text === selector)].filter((i): i is T => !!i));
   return named.size > 1 ? "ambiguous" : [...named][0] ?? null;

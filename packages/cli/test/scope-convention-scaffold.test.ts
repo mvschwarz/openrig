@@ -176,7 +176,9 @@ describe("OPR.0.4.4.23 convention scaffold — exhaustive over SliceTemplateKind
       // The scaffold's R is an example inside the comment: no template ships an authored-looking `- R1.` bullet, and with the comments
       // removed (as Studio's Work reads it) Requirements and Out of scope are empty, so Work quotes no sample words.
       expect(rendered, `kind "${kind}" ships an authored R`).not.toMatch(/^\s*[-*+]\s+R\d+[.:]/m);
-      const bare = rendered.replace(/<!--[\s\S]*?-->/g, "");
+      // Every comment out, an unclosed one to the end, until nothing changes: a removal can't join two halves into a new `<!--`.
+      let bare = rendered, prev: string;
+      do { prev = bare; bare = bare.replace(/<!--[\s\S]*?(?:-->|$)/g, ""); } while (bare !== prev);
       for (const section of ["## Requirements", "## Out of scope"]) {
         const body = bare.slice(bare.indexOf(`${section}\n`) + section.length + 1).split(/\n## /)[0]!;
         expect(body.trim(), `kind "${kind}": ${section} shows words outside its comment`).toBe("");

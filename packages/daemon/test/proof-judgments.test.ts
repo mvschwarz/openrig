@@ -124,6 +124,13 @@ describe("attributed proof judgments and derived readiness", () => {
     expect(f.judge({ scope: "trial/slices/01-alpha", item: "2", verdict: "accept", reason: "seen", evidence: ["proof/evidence.md"], expectedRevision: r2.revision, expectedPrevious: null }).judgment.itemId).toBe("R2");
   });
 
+  it("an R's number is matched whatever its case, as an evidence ref reads it: r1 judges R1", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n");
+    const r1 = readSliceReadiness(f.alpha).items[0]!;
+    expect(f.judge({ scope: "trial/slices/01-alpha", item: "r1", verdict: "accept", reason: "seen", evidence: ["proof/evidence.md"], expectedRevision: r1.revision, expectedPrevious: null }).judgment.itemId).toBe("R1");
+  });
+
   it("a checkbox item and an R that share an id keep their own judgments: restoring the checkbox contract restores its acceptance", () => {
     const f = fixture(), file = join(f.alpha, "SPEC.md");
     const checkbox = "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Proof contract\n- [ ] Book a class. <!-- proof-item: R1 -->\n";

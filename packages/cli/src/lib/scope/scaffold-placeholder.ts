@@ -96,10 +96,12 @@ export const GENERIC_SCAFFOLD_ACCEPTANCE: readonly string[] = [
 ];
 
 /** Whether a proof contract section authors anything: present, not blank once its HTML comments are removed (as Work removes them,
- *  an unclosed one running to the end), and not the pristine scaffold. A section holding only a comment authors nothing. */
+ *  an unclosed one running to the end, until nothing changes, so a removal can't join two halves into a new comment), and not the
+ *  pristine scaffold. A section holding only a comment authors nothing. */
 export function isAuthoredContractSection(b: string | null): boolean {
   if (b === null) return false;
-  const body = b.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
+  let body = b, prev: string;
+  do { prev = body; body = body.replace(/<!--[\s\S]*?(?:-->|$)/g, ""); } while (body !== prev);
   return body.trim() !== "" && !isPristineScaffoldSection(b);
 }
 

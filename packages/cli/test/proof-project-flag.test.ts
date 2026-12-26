@@ -52,6 +52,11 @@ describe("rig proof --project (#132)", () => {
     await run(["judge", "m0/slices/01-t001#2", "--verdict", "accept", "--reason", "seen"]);
     expect(calls[1]!.body).toMatchObject({ item: "R2", expectedRevision: "r2" });
   });
+  it("judge matches an R's number whatever its case: #r2 is R2", async () => {
+    readExtra = { items: [{ id: "R1", text: "Book it.", observable: null, index: 1, revision: "r1", judgment: null }, { id: "R2", text: "Cancel it.", observable: null, index: 2, revision: "r2", judgment: null }] };
+    await run(["judge", "m0/slices/01-t001#r2", "--verdict", "accept", "--reason", "seen"]);
+    expect(calls[1]!.body).toMatchObject({ item: "R2", expectedRevision: "r2" });
+  });
   it("judge forwards --project on the preparation read and the judgment body", async () => {
     await run(["judge", "m0/slices/01-t001#i1", "--project", "alpha", "--verdict", "accept", "--reason", "seen", "--evidence", "proof/e.md"]);
     expect(calls[0]!.url).toBe("/api/proof?project=alpha&scope=m0%2Fslices%2F01-t001&evidence=proof%2Fe.md");
