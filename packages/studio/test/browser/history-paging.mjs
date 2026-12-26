@@ -112,6 +112,19 @@ window.harness = { run: async () => {
   check("Show earlier messages pages back from the hit", numbers()[0] === 27 && numbers().indexOf(37) === 10, numbers().slice(0, 12).join());
   document.querySelector("[data-search-back]").click(); await until(() => !numbers().includes(37));
   check("Back returns to where the person was: the newest window, no stretch to read", numbers().join() === Array.from({ length: 20 }, (_, i) => 100 + i).join() && !document.querySelector("[data-later-show]") && !document.querySelector("[data-search-back]"), numbers().join());
+  // A word only far back: the search goes on by itself, saying how far it has got, until the hit; Stop stops it.
+  let scans = 0;
+  api.search = async (ask) => { scans++; await wait(30); const far = scans >= 3;
+    return { ok: true, generation: "0123456789abcdef", hits: far ? [{ offset: 500, id: "qa-5", from: "agent", snippet: "History message 5: …" }] : [], scannedFrom: far ? 0 : 9000 - scans * 1000, done: far, scannedAt: "2026-12-19T10:00:00.000Z", total: 10000 }; };
+  await open(); document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q2 = document.querySelector("[data-search-q]"); q2.value = "rare words"; q2.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-further]"));
+  check("while nothing matches it goes on by itself and says how far back", /Searching further back/.test(document.querySelector("[data-search-further]").textContent) && !!document.querySelector("[data-search-stop]"), document.querySelector("[data-search-further]")?.textContent);
+  await until(() => document.querySelector("[data-search-hit]"));
+  check("it stops at the first hit, after three scans", scans === 3 && !document.querySelector("[data-search-further]") && document.querySelectorAll("[data-search-hit]").length === 1, `${scans} scans`);
+  scans = -100; q2.value = "never"; q2.dispatchEvent(new Event("input")); document.querySelector(".v2a-search-form").requestSubmit();
+  await until(() => document.querySelector("[data-search-stop]")); document.querySelector("[data-search-stop]").click(); const at = scans; await wait(300);
+  check("Stop stops it", scans <= at + 1 && !document.querySelector("[data-search-further]") && !!document.querySelector("[data-search-more]"), `${scans - at} scans after Stop`);
   delete api.search; delete api.later;
   ctrl.abort();
   return out;

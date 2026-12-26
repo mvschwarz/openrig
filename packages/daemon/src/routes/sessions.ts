@@ -987,7 +987,7 @@ type FindHit = { offset: number; bytes: number; line?: string; head?: string; lo
  *  a longer one by its offset, size and first FIND_HEAD bytes (long). -> hits, scannedFrom (the line start down to which every
  *  line was examined: the next scan ends there), done (since reached). `end` must be a line start or the record's end. */
 async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { since: number; end: number; literal: string;
-  maxHits?: number; maxMs?: number; now?: () => number }): Promise<{ hits: FindHit[]; scannedFrom: number; done: boolean }> {
+  maxHits?: number; maxMs?: number; now?: () => number }): Promise<{ hits: FindHit[]; scannedFrom: number; done: boolean; scannedAt?: string }> {
   const pattern = findPattern(o.literal), width = Buffer.byteLength(o.literal), now = o.now ?? Date.now, t0 = now();
   const maxHits = o.maxHits ?? FIND_HITS, maxMs = o.maxMs ?? FIND_MS, hits: FindHit[] = [];
   const read = async (from: number, to: number) => { const b = Buffer.alloc(to - from); const { bytesRead } = await handle.read(b, 0, b.length, from); return b.subarray(0, bytesRead); };
@@ -1037,7 +1037,10 @@ async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { 
     e = next;
     await new Promise((r) => setImmediate(r));
   }
-  return { hits, scannedFrom: Math.max(e, o.since), done: e <= o.since };
+  const scannedFrom = Math.max(e, o.since);
+  // When the line the scan stopped at was written (its "timestamp", in its first bytes), so a page can say how far back it has looked.
+  const at = scannedFrom > o.since ? /"timestamp"\s*:\s*"([0-9T:.+\-Z]{10,40})"/.exec((await read(scannedFrom, Math.min(o.end, scannedFrom + FIND_HEAD))).toString("latin1"))?.[1] : undefined;
+  return { hits, scannedFrom, done: e <= o.since, ...(at && Number.isFinite(Date.parse(at)) ? { scannedAt: at } : {}) };
 }
 
 /** Serve a native record's identity and, with sinceBytes, its raw suffix: the one reader the current and earlier record
@@ -1114,7 +1117,7 @@ async function findAnswer(c: Context, o: { fs: typeof import("node:fs"); path: s
     }
     const found = await findInRecord(handle, { since: o.since, end: o.end, literal: o.find });
     return c.json({ generationId: o.generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes: o.totalBytes, ...o.receipt,
-      find: o.find, hits: found.hits, scannedFrom: found.scannedFrom, done: found.done });
+      find: o.find, hits: found.hits, scannedFrom: found.scannedFrom, done: found.done, ...(found.scannedAt ? { scannedAt: found.scannedAt } : {}) });
   } finally {
     await handle.close();
   }

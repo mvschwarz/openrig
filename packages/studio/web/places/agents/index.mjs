@@ -604,7 +604,14 @@ export const SEARCH_WORDS = Object.freeze({
   cant: "Couldn't search this conversation just now.", openCant: "Couldn't open that place in the conversation just now.",
   tooLong: "A message too long to show here matches.", tool: "Tool output",
   back: "Back to where you were",
+  // While nothing has matched yet, the search goes on by itself (up to SEARCH_ON_MS): how far back it has looked, and Stop.
+  further: (/** @type {string} */ day, /** @type {string} */ done, /** @type {string} */ of) => `Searching further back${day ? ` to ${day}` : ""}${done ? ` · ${done}${of ? ` of ${of}` : ""}` : ""}…`,
+  stop: "Stop",
 });
+/** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
+export const SEARCH_ON_MS = 30_000;
+/** A size as a person reads it: 1.2 GB, 340 MB. @param {number} n */
+export const sizeWords = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 export const SESSION_WORDS = Object.freeze({
   boundary: (/** @type {string} */ n, /** @type {string} */ t) => `${n} started a new session at ${t}.`,
   noMemory: "It doesn't remember anything above this line.",
@@ -1121,11 +1128,15 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // loaded history and the place the person left.
   const searching = paging && typeof api.search === "function" && typeof api.later === "function";
   const search = { open: false, q: "", tools: false, asked: "", hits: /** @type {any[]} */ ([]), gen: "", until: /** @type {number | undefined} */ (undefined),
-    done: false, busy: false, err: "", hitId: "", saved: /** @type {any} */ (null) };
+    done: false, busy: false, err: "", hitId: "", saved: /** @type {any} */ (null),
+    // Going on by itself while nothing has matched (until SEARCH_ON_MS from the first scan); where it has got to, and the record's size.
+    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined) };
   const searchEl = /** @type {HTMLElement | null} */ (root.querySelector("#csearch"));
-  const searchRun = async (/** @type {boolean} */ more) => {
+  const searchRun = async (/** @type {boolean} */ more, /** @type {boolean} */ itself = false) => {
     if (!searching || search.busy) return;
-    if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false }); }
+    if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false, on: true, onUntil: Date.now() + SEARCH_ON_MS, at: "", total: undefined }); }
+    else if (!itself) search.on = false;   // the person's own "keep going": one scan, then it waits again
+    const asked = search.asked;
     search.busy = true; search.err = ""; renderSearch();
     const ask = { find: search.asked, ...(more && search.until !== undefined ? { findUntil: search.until } : {}), ...(more && search.gen ? { generation: search.gen } : {}), ...(search.tools ? { tools: true } : {}) };
     const r = await Promise.resolve(api.search?.(ask, { signal })).catch(() => null);
@@ -1133,11 +1144,18 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     search.busy = false;
     if (!r?.ok) { search.err = r?.why ?? SEARCH_WORDS.cant; renderSearch(); return; }
     if (more && search.gen && r.generation !== search.gen) { Object.assign(search, { hits: [], until: undefined, done: false }); search.err = SEARCH_WORDS.cant; renderSearch(); return; }
+    if (asked !== search.asked) return;   // the words changed while it scanned
     search.gen = typeof r.generation === "string" ? r.generation : "";
     search.hits = [...search.hits, ...(Array.isArray(r.hits) ? r.hits : [])];
     search.until = Number.isSafeInteger(r.scannedFrom) && r.scannedFrom > 0 ? r.scannedFrom : undefined;
     search.done = r.done === true || search.until === undefined;
+    search.at = typeof r.scannedAt === "string" ? r.scannedAt : search.at;
+    search.total = Number.isSafeInteger(r.total) ? r.total : search.total;
+    // Nothing yet: go on by itself, one bounded scan at a time, until a hit, the record's start, SEARCH_ON_MS, Stop, a closed search, new
+    // words or the page left.
+    search.on = search.on && !search.hits.length && !search.done && search.open && Date.now() < search.onUntil;
     renderSearch();
+    if (search.on) queueMicrotask(() => { if (!signal.aborted && search.on && search.asked === asked) searchRun(true, true); });
   };
   /** The hit's row, marked: scrolled to the middle, its matches highlighted. A hit with no row of its own (too long, tool output) shows
    *  the top of the page that opens at it. @param {any} hit */
@@ -1203,15 +1221,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!search.open) { render(html`<p class="sub v2a-search-open"><button class="or-link" type="button" data-search-open @click=${() => { search.open = true; renderSearch(); /** @type {HTMLInputElement | null} */ (searchEl.querySelector("[data-search-q]"))?.focus(); }}>${SEARCH_WORDS.open}</button></p>`, searchEl); return; }
     const list = search.hits.map((h) => html`<li><button class="or-link v2a-search-hit" type="button" data-search-hit=${h.offset} @click=${() => jumpTo(h)}><span class="sub">${who(h)}${h.at ? ` · ${when(h.at)}` : ""}</span> ${h.skipped === "too_long" ? SEARCH_WORDS.tooLong : h.snippet}</button></li>`);
     render(html`<form class="v2a-search-form" role="search" @submit=${(/** @type {Event} */ e) => { e.preventDefault(); searchRun(false); }}>
-      <input type="search" data-search-q maxlength="100" aria-label=${SEARCH_WORDS.label} placeholder=${SEARCH_WORDS.label} .value=${search.q} @input=${(/** @type {any} */ e) => { search.q = e.target.value; }}>
+      <input type="search" data-search-q maxlength="100" aria-label=${SEARCH_WORDS.label} placeholder=${SEARCH_WORDS.label} .value=${search.q} @input=${(/** @type {any} */ e) => { search.q = e.target.value; if (search.q.trim() !== search.asked) search.on = false; }}>
       <button class="or-btn small" type="submit" ?disabled=${search.busy}>${search.busy && !search.hits.length ? SEARCH_WORDS.searching : SEARCH_WORDS.go}</button>
       <label class="sub"><input type="checkbox" data-search-tools .checked=${search.tools} @change=${(/** @type {any} */ e) => { search.tools = e.target.checked; }}> ${SEARCH_WORDS.tools}</label>
-      <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></form>
+      <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></form>
       ${search.saved ? html`<p class="sub"><button class="or-link" type="button" data-search-back ?disabled=${!!older.busy} @click=${backFromJump}>${SEARCH_WORDS.back}</button></p>` : nothing}
       ${search.err ? html`<p class="sub" role="status" data-search-cant>${search.err}</p>` : nothing}
       ${search.asked && !search.err ? html`<p class="sub" role="status" data-search-count>${search.hits.length ? SEARCH_WORDS.count(search.hits.length, search.done) : search.done ? SEARCH_WORDS.none : search.busy ? SEARCH_WORDS.searching : SEARCH_WORDS.noneSoFar}</p>` : nothing}
       ${search.hits.length ? html`<ul class="v2a-search-hits" data-search-hits>${list}</ul>` : nothing}
-      ${search.asked && !search.done && !search.err ? html`<p class="sub"><button class="or-link" type="button" data-search-more ?disabled=${search.busy} @click=${() => searchRun(true)}>${search.busy ? SEARCH_WORDS.moreBusy : SEARCH_WORDS.more}</button></p>` : nothing}`, searchEl);
+      ${search.on && !search.err ? html`<p class="sub" role="status" data-search-further>${SEARCH_WORDS.further(search.at ? when(search.at) : "", search.total !== undefined && search.until !== undefined ? sizeWords(search.total - search.until) : "", search.total !== undefined ? sizeWords(search.total) : "")} <button class="or-link" type="button" data-search-stop @click=${() => { search.on = false; renderSearch(); }}>${SEARCH_WORDS.stop}</button></p>`
+        : search.asked && !search.done && !search.err ? html`<p class="sub"><button class="or-link" type="button" data-search-more ?disabled=${search.busy} @click=${() => searchRun(true)}>${search.busy ? SEARCH_WORDS.moreBusy : SEARCH_WORDS.more}</button></p>` : nothing}`, searchEl);
   }
   renderSearch();
   const olderBar = () => (!paging ? nothing : older.err

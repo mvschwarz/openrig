@@ -1887,7 +1887,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       ...(typeof h.id === "string" && /^m-[0-9a-f]{1,64}$/.test(h.id) ? { id: h.id } : {}),
       ...(typeof h.at === "string" && Number.isFinite(Date.parse(h.at)) ? { at: h.at } : {}),
       ...(h.skipped === "too_long" ? { skipped: "too_long" } : { snippet: String(h.snippet ?? "").slice(0, 400) }) }));
-    return { ok: true, ...windowFacts(c), hits, ...(Number.isSafeInteger(c.search.scannedFrom) && c.search.scannedFrom >= 0 ? { scannedFrom: c.search.scannedFrom } : {}), done: c.search.done === true };
+    return { ok: true, ...windowFacts(c), hits, ...(Number.isSafeInteger(c.search.scannedFrom) && c.search.scannedFrom >= 0 ? { scannedFrom: c.search.scannedFrom } : {}), done: c.search.done === true,
+      // How far back it has looked, for the page's progress line: when the line the scan stopped at was written, and the record's size.
+      ...(typeof c.search.scannedAt === "string" && Number.isFinite(Date.parse(c.search.scannedAt)) ? { scannedAt: c.search.scannedAt } : {}),
+      ...(Number.isSafeInteger(c.search.total) && c.search.total >= 0 ? { total: c.search.total } : {}) };
   };
   /** A page forward's answer: its messages, and where the next page forward begins (none: it reached the newest window). */
   const forwardAnswer = (/** @type {number} */ code, /** @type {any} */ c, /** @type {any} */ labels = null) => (code !== 200

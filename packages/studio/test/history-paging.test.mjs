@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import { createHost, forgetPairedSessions } from "../server/host.mjs";
-import { SESSION_WORDS, EARLIER_FOR_GOOD, OLDER_READS, earlierSaid, olderPage, olderWords, skippedMessageWords, gapPages, GAP_PAGES, foldThread } from "../web/places/agents/index.mjs";
+import { SESSION_WORDS, EARLIER_FOR_GOOD, OLDER_READS, earlierSaid, olderPage, olderWords, skippedMessageWords, gapPages, GAP_PAGES, foldThread, SEARCH_WORDS, SEARCH_ON_MS, sizeWords } from "../web/places/agents/index.mjs";
 import { pageQuery, pairedConversationApi } from "../web/places/agents/machine-seat.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {} };
@@ -352,4 +352,17 @@ test("search and a page forward: the routes take find / forward to box-chat, and
   const old = await serve(t, (verb) => (verb === "agent-aaa" ? [200, { generation: "0123456789abcdef", search: { supported: false } }] : null));
   const o = await old.get(`/api/studio/agents/${encodeURIComponent("lead@team")}/conversation?find=zebra`);
   assert.deepEqual([o.body.ok, o.body.supported], [false, false]);
+});
+
+test("a search that hasn't matched goes on by itself for SEARCH_ON_MS, saying how far back it has looked", () => {
+  assert.equal(SEARCH_ON_MS, 30_000);
+  assert.equal(SEARCH_WORDS.further("20 Dec", "1.2 GB", "5.0 GB"), "Searching further back to 20 Dec · 1.2 GB of 5.0 GB…");
+  assert.equal(SEARCH_WORDS.further("", "", ""), "Searching further back…");
+  assert.deepEqual([sizeWords(5.0e9), sizeWords(1.24e9), sizeWords(340e6), sizeWords(800)], ["5.0 GB", "1.2 GB", "340 MB", "1 KB"]);
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const run = src.slice(src.indexOf("const searchRun = async"), src.indexOf("const markHit = "));
+  assert.match(run, /search\.on = search\.on && !search\.hits\.length && !search\.done && search\.open && Date\.now\(\) < search\.onUntil;/, "only while nothing matched, the search is open and within the time");
+  assert.match(run, /if \(asked !== search\.asked\) return;/, "new words drop a scan's answer");
+  assert.match(src, /if \(search\.q\.trim\(\) !== search\.asked\) search\.on = false;/, "typing new words stops it");
+  assert.match(src, /data-search-close @click=\$\{\(\) => \{ search\.open = false; search\.on = false;/, "closing stops it");
 });

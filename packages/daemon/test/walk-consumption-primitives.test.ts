@@ -826,9 +826,19 @@ describe("GET /api/sessions/:sessionName/generation-record — the consumption-b
       const first = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found;
       expect(first.hits.map((h) => h.offset)).toEqual(Array.from({ length: 60 }, (_, k) => at(64 - k)));
       expect(first).toMatchObject({ done: false, scannedFrom: at(5) });
+      expect(first.scannedAt).toBeUndefined();   // say() writes no timestamp
       const rest = await (await app.request(url(`?sinceBytes=0&untilBytes=${first.scannedFrom}&find=zebra`))).json() as Found;
       expect(rest.hits.map((h) => h.offset)).toEqual([at(4), at(3), at(2), at(1), at(0)]);
       expect(rest).toMatchObject({ done: true, scannedFrom: 0 });
+    });
+
+    it("says when the line it stopped at was written, so a page can say how far back it has looked", async () => {
+      const dated = (n: number, t: string) => JSON.stringify({ type: "user", sessionId: "gen-find", timestamp: `2026-12-${String(10 + n).padStart(2, "0")}T08:00:00.000Z`, message: { role: "user", content: `${n}: ${t}` } }) + "\n";
+      const lines = Array.from({ length: 65 }, (_, i) => dated(i % 20, "zebra"));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const body = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found & { scannedAt?: string };
+      expect(body.done).toBe(false);
+      expect(body.scannedAt).toBe("2026-12-15T08:00:00.000Z");   // line 5: 5 % 20 = 5
     });
 
     it("answers a line too long to send by its offset, size and head, never skipping it", async () => {
