@@ -112,7 +112,8 @@ export interface ClaudeRestartTarget {
   sessionId: string;
   sessionName: string;
   /** The seat's saved choices for its next ordinary launch: shown beside the running ones. Only the saved model is
-   *  applied here, and only when the running launch has no --model. */
+   *  applied here, and only when the running launch has no --model. A restart reads them under the seat's lifecycle
+   *  lease, which setModel waits for, so the saved model can't change before the restart's command is sent. */
   saved: { model: string | null; effort: string | null; posture: string | null };
   binding: NodeBinding;
 }

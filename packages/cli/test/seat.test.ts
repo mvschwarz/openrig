@@ -1920,9 +1920,10 @@ describe("seat request deadlines (#260)", () => {
     expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "handover_refused" });
   });
 
+  // set-model left this list: it waits for a restart already holding the seat, so it takes the restart's deadline.
   it.each([
     ["dry-run handover", [...HANDOVER, "--dry-run"]],
-    ["set-model", ["seat", "set-model", "dev-impl@seat-rig", "--model", "m", "--reason", "r", "--json"]],
+    ["set-effort", ["seat", "set-effort", "dev-impl@seat-rig", "--effort", "high", "--reason", "r", "--json"]],
   ])("%s keeps the 5 s default deadline", async (_name, argv) => {
     vi.useFakeTimers();
     const { deps } = slowClient(null, () => Response.json({}));

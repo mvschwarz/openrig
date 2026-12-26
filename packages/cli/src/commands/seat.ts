@@ -1108,7 +1108,8 @@ identity remains unverified; a version number alone cannot clear it.
     let res;
     try {
       const route = `/api/seat/${path}/${encodeURIComponent(seat)}`;
-      res = path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
+      // set-model waits for a restart already holding the seat (it's saved after that restart's command is sent).
+      res = path === "launch" || path === "continue" || path === "restart" || path === "restart-verify" || path === "set-model"
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
         // daemon answers, so the 5 s default deadline would abort before its refusal arrives.
@@ -1909,7 +1910,8 @@ switch) keeps its own --model; with none, it carries the saved model.
 the spec's model, else the runtime's default; rig seat launch --fresh
 passes no model, so the runtime's default applies there. A restore doesn't
 bring back an older snapshot's model. Words such as default are saved as model names,
-not as a clear. Examples:
+not as a clear. A change asked while a restart holds the seat waits for it: that
+restart launches with the model it read, and the change is saved after it. Examples:
   rig seat set-model dev-impl@my-rig --model claude-fable-5 --reason "alias fable -> canonical"
   rig seat set-model dev.impl --model claude-fable-5 --reason "canonical migration" --json
   rig seat set-model dev.impl --clear --reason "stop pinning a model"`)

@@ -609,6 +609,19 @@ export class SeatLifecycleService {
     }
     const resolved = this.resolveSettingTarget(input);
     if ("code" in resolved) return resolved;
+    // An in-place restart reads the saved model under the seat's lifecycle lease and holds that lease until its command
+    // has been sent (restartClaudeInPlace). The change waits on the seat's serial, which that lease holds: the delivery
+    // guard's own, without its input checks, since nothing is typed. So it's saved before the restart reads it, or after
+    // the restart's command went out, never in between.
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (guard && !guard.ownsCustody(resolved.nodeId)) return guard.exclusive(resolved.nodeId, () => this.saveModel(input));
+    return this.saveModel(input);
+  }
+
+  /** setModel's write, in the seat's serial: the seat and its saved model are read again there. */
+  private saveModel(input: SeatSettingTarget & { model: string | null; reason: string; operator?: string | null }): SetModelResult {
+    const resolved = this.resolveSettingTarget(input);
+    if ("code" in resolved) return resolved;
 
     const model = input.model === null ? null : input.model.trim();
     const seat = this.describe(resolved);

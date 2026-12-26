@@ -529,6 +529,17 @@ describe("rig seat set-model", () => {
     expect(logs.join("\n")).toContain("fable -> claude-fable-5");
   });
 
+  it("waits as long as a restart can: a set asked while a restart holds the seat is saved after it", async () => {
+    const post = vi.fn(async (_path: string, _body: unknown, _opts?: { timeoutMs?: number }) => ({ status: 200,
+      data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: null, to: "m", changed: true } }));
+    const deps: StatusDeps = { lifecycleDeps: mockLifecycleDeps(),
+      clientFactory: () => ({ get: vi.fn(), post }) as unknown as ReturnType<StatusDeps["clientFactory"]> };
+    await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--model", "m", "--reason", "x"]);
+    });
+    expect(post.mock.calls[0]?.[2]).toEqual({ timeoutMs: 120_000 });
+  });
+
   it("requires --reason (commander rejects before any request)", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 200, data: {} }, calls);
