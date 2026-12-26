@@ -301,6 +301,24 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect((request?.body as { specYaml: string }).specYaml).toContain("Prepare continuity now");
   });
 
+  it.each([
+    ["4.1", 4_100_000],
+    ["8.2", 8_200_000],
+    ["16.4", 16_400_000],
+    ["2.05", 2_050_000],
+    ["0.000001", 1],
+    ["4.100000000", 4_100_000],
+    ["9007199253.740999", 9_007_199_253_740_999],
+  ])("registers --threshold-mb %s as exactly %i bytes", async (mb, bytes) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "register", "--policy", "context-usage-threshold", "--target-session", "alice@rig",
+      "--threshold-mb", mb, "--interval-seconds", "60", "--registered-by", "ops@kernel", "--json"]);
+    const request = calls.find((call) => call.path === "/api/watchdog/register");
+    expect(request?.body).toMatchObject({ policy: "context-usage-threshold", thresholdBytes: bytes });
+  });
+
   it("registers token and percent context thresholds without a spec or transcript", async () => {
     const { deps, calls } = makeDeps();
     const program = createProgram({ watchdogDeps: deps });
@@ -426,6 +444,10 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     [["--threshold-compactions", "abc"]],
     [["--threshold-floor-tokens", "-5"]],
     [["--threshold-floor-tokens", String(2 ** 60)]],
+    [["--threshold-mb", "4.1000001"]],
+    [["--threshold-mb", "0.0000001"]],
+    [["--threshold-mb", "4.10000000000000001"]],
+    [["--threshold-mb", "abc"]],
   ])("rejects %j before calling the daemon", async (flags) => {
     const { deps, calls } = makeDeps();
     const program = createProgram({ watchdogDeps: deps });
