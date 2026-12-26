@@ -3,6 +3,7 @@ import { redactCoreAppSubmissions } from "./core-app-access.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync, readSync, statSync } from "node:fs";
 import type Database from "better-sqlite3";
+import type { EventBus } from "./event-bus.js";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
@@ -190,6 +191,8 @@ export class EraseRefusal extends Error {
 }
 
 export interface EraseOptions {
+  /** Transient reader invalidations, published only after an affected batch commits. */
+  eventBus?: EventBus;
   scope: EraseScope;
   /** false: report what would be erased and write nothing */
   apply: boolean;
@@ -1249,6 +1252,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       const chunk = candidates.slice(start, start + perTransaction);
       // Ids scope: an id can also be a staged pull item still waiting here (#3269); it goes in the same batch as the row.
       let stagedWithRows: string[] = [];
+      let conversationKeys: string[] = [];
       const plan = inBatch((batch) => {
         const planned = planBatch(chunk);
         stagedWithRows = scope.kind === "ids" ? awaitingStagedPulls(db, plainOnly([...planned.rows.map((row) => row.qitemId), ...planned.absent])) : [];
@@ -1282,6 +1286,14 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         eraseCopies(st, planned.owned.delete, "delete", erasureOutbox, opts.nowIso);
         const scrub = planned.rows.filter((row) => row.action === "scrub").map((row) => row.qitemId);
         const remove = [...planned.rows.filter((row) => row.action === "delete").map((row) => row.qitemId), ...planned.absent];
+        // Capture before ON DELETE CASCADE removes membership; a qitem event cannot match it afterwards.
+        if (opts.eventBus && st.hasTable("queue_answer_questions")) {
+          const affected = [...scrub, ...remove];
+          const rows = db.prepare<{ ids: string }, { conversation_key: string }>(`SELECT DISTINCT conversation_key
+            FROM queue_answer_questions WHERE question_id IN (SELECT value FROM json_each(@ids))`)
+            .all({ ids: JSON.stringify(affected) });
+          conversationKeys = rows.map(row => row.conversation_key);
+        }
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
         if (remove.length > 0) retireDeletedParkTimers(db, st, remove, heldTimers);
@@ -1293,6 +1305,10 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           opts.nowIso, reason, "merge", STAGED_PULL_STATE);
         return planned;
       });
+      // Never persist erased ids/content again, and never wake on a dry run or a rolled-back batch.
+      for (const conversationKey of conversationKeys) {
+        opts.eventBus?.publishTransient({ type: "queue.answer_conversation_changed", conversationKey, summary: null });
+      }
       const all = [...plan.owned.scrub, ...plan.owned.delete];
       report.linked.transitions += plan.counts.transitions;
       report.linked.archivedTransitions += plan.counts.archivedTransitions;

@@ -11,3 +11,9 @@ This package is OpenRig's Studio UI: one app with six places (Home, Agents, Need
 - **The host runs beside OpenRig.** It uses the existing providers from `mvschwarz/openrig-studio-apps`
   (`@openrig/studio-host` and `@openrig/studio-collab`) without copying them here. Registered SDK apps run in a separately
   configured loopback SDK runtime; the host preserves that runtime’s access checks.
+
+## Apps
+
+- **An app framed by this Studio's own path gets the page's `#…`** (`frameAt` in `web/places/apps/index.mjs`), so a link such as
+  `/apps/herdr#rig=team` opens the app on that rig: any path-framed app can take a deep link in its own hash. An app on its own origin
+  gets only its own address.

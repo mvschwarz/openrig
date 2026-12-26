@@ -57,7 +57,7 @@ import { allRegistryEntries, defaultHostRegistryPath, DIRECTORY_HOST_PREFIX, dir
 import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken, removePairedToken } from "../domain/hosts/paired-token.js";
 import { REVERSE_HEADERS_CARRIED, reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
 import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
-import { LINK_ATTEMPT_UNSPENT, NO_OPERATOR_TOKEN_TO_LINK, type HomeDialer } from "../domain/hosts/home-dialer.js";
+import { LINK_ATTEMPT_UNSPENT, NO_OPERATOR_TOKEN_TO_LINK, type HomeDialer, type LinkToken } from "../domain/hosts/home-dialer.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { thisMachineName } from "../domain/hosts/machine-name.js";
@@ -248,9 +248,12 @@ async function selfIdOverChannel(fetchVia: typeof fetch, id: string, headers: Re
   } catch { return null; }
 }
 
-export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null; homeDialer?: HomeDialer | null }): Hono {
+/** bearerToken: what this daemon's routes check (the environment's operator token). linkToken: what pairing hands over and a link
+ *  presents (the same token when the environment has one, else the file a link makes); unset, it's bearerToken and nothing is made. */
+export function hostsRoutes(opts?: { bearerToken?: string | null; linkToken?: LinkToken; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null; homeDialer?: HomeDialer | null }): Hono {
   const router = new Hono();
   const bearerToken = opts?.bearerToken ?? null;
+  const grant = (): string | null => (opts?.linkToken ? opts.linkToken.current() : bearerToken);
   const issued = new Map<string, IssuedPair>();
   const clientPairs = new Map<string, ClientPair>();
 
@@ -367,7 +370,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
    *  expired one reads canceled, so a late click there can't look accepted), and tell the person the result. The
    *  decision stands whatever this manages: each step is best effort. An expired request the person never answered is
    *  closed without a message. */
-  async function settlePairRequest(repo: QueueRepository, rec: IssuedPair, outcome: "approved" | "denied" | "expired", by: string, handedNow = false): Promise<void> {
+  async function settlePairRequest(repo: QueueRepository, rec: IssuedPair, outcome: "approved" | "denied" | "expired", by: string, handedNow = false, tokenGone = false): Promise<void> {
     if (outcome === "expired") {
       if (rec.expirySettled) return;
       rec.expirySettled = true;
@@ -386,13 +389,14 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (outcome === "expired" && rec.owner && rec.qitemId) {
       try { unread = !!repo.db.prepare("SELECT 1 FROM queue_items WHERE reply_to = ? AND destination_session = ? AND state = 'pending' LIMIT 1").get(rec.qitemId, rec.owner); } catch { /* can't tell */ }
     }
-    const what = outcome === "approved" ? `approved by ${by}. ${handedNow ? "This host's token was handed to the requesting machine." : "This host's token is handed over when the requesting machine next checks, if it's still waiting."}`
+    const what = outcome === "approved" && tokenGone ? `approved by ${by}, but this host's link token was removed after the request was made, so nothing was handed over. The requester can run rig host pair again.`
+      : outcome === "approved" ? `approved by ${by}. ${handedNow ? "This host's token was handed to the requesting machine." : "This host's token is handed over when the requesting machine next checks, if it's still waiting."}`
       : outcome === "denied" ? `denied by ${by}. Nothing was handed over.`
       : rec.decision ? `expired after it was ${rec.decision.approve ? "approved" : "denied"} by ${rec.decision.by}, before the requesting machine collected the result. Nothing was handed over; the requester can run rig host pair again.`
       : `expired before it was decided${unread ? `: ${rec.owner} didn't pick up your answer` : ""}. Nothing was handed over; the requester can run rig host pair again.`;
     try {
       await repo.create({ sourceSession: rec.owner ?? PAIR_SOURCE_SESSION, destinationSession: rec.person, humanIntent: "update",
-        summary: `Pairing ${rec.code} from ${quotedRequester(rec.requester)}: ${outcome}`, body: `Pairing request ${rec.code} from ${quotedRequester(rec.requester)}: ${what}` });
+        summary: `Pairing ${rec.code} from ${quotedRequester(rec.requester)}: ${tokenGone ? "approved, nothing handed over" : outcome}`, body: `Pairing request ${rec.code} from ${quotedRequester(rec.requester)}: ${what}` });
     } catch { /* the decision stands */ }
   }
 
@@ -605,7 +609,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   }
 
   router.post("/pair-request", async (c) => {
-    if (!bearerToken) {
+    if (!grant()) {
       // A tokenless daemon has nothing to issue. Loud + structured; the
       // fix is named (no silent success, no token minting machinery —
       // the one-static-bearer model is the shipped auth surface).
@@ -780,14 +784,19 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     }
     // Single-shot: the first decided read consumes the pairing.
     issued.delete(pairId);
+    // The token is read before the person is told anything: an approval whose token is gone hands nothing over.
+    const token = approved ? grant() : null;
+    const gone = approved && !token;
     // A decision from a close (an agent seat's close, or a refusing close) is told to the person
-    // here; `rig host approve|deny` told them when it decided. Not awaited: nothing between the expiry check above and
-    // this response yields, so a slow update can't carry the handover past expiry.
-    if (!rec.decision) {
-      const by = (item && getRepo(c).closingTransition(item.qitemId, item.state)?.actorSession) || rec.person;
-      void settlePairRequest(getRepo(c), rec, approved ? "approved" : "denied", by, true).catch(() => { /* the decision stands */ });
+    // here; `rig host approve|deny` told them when it decided, so they're told again only when its token is gone. Not
+    // awaited: nothing between the expiry check above and this response yields, so a slow update can't carry the handover
+    // past expiry.
+    if (!rec.decision || gone) {
+      const by = rec.decision?.by ?? ((item && getRepo(c).closingTransition(item.qitemId, item.state)?.actorSession) || rec.person);
+      void settlePairRequest(getRepo(c), rec, approved ? "approved" : "denied", by, true, gone).catch(() => { /* the decision stands */ });
     }
-    return c.json(approved ? { status: "approved", token: bearerToken } : { status: "denied" });
+    if (gone) return c.json({ error: "pair_target_no_bearer", message: "this machine's link token is gone since the request was made (its file was removed); nothing was handed over. Ask for a new pairing." }, 409);
+    return c.json(approved ? { status: "approved", token } : { status: "denied" });
   });
 
   // ---------------------------------------------------------------------
@@ -949,7 +958,11 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       : { ...known, message: known.message.replace("on the target host", "on this machine").replace("On the target, register one", "Register one here")
         .replace(/ No approval row was created\.$/, "") };
     const unknown = "thrown" in approver ? approver.thrown : "refusal" in approver && approver.unknown ? (approver.why ?? approver.refusal.message) : null;
-    return { operatorToken: bearerToken ? "configured" as const : "absent" as const, ...(bearerToken ? {} : { tokenRemedy: NO_OPERATOR_TOKEN_TO_LINK }),
+    // operatorToken is the routes' check (a terminal that links presents it when it's configured). linkToken says where the link's
+    // token comes from; with it, an absent check needs nothing, because the link makes the token. Without it (an older daemon), it did.
+    const linkToken = opts?.linkToken?.source();
+    return { operatorToken: bearerToken ? "configured" as const : "absent" as const, ...(linkToken ? { linkToken } : {}),
+      ...(bearerToken || linkToken ? {} : { tokenRemedy: NO_OPERATOR_TOKEN_TO_LINK }),
       approver: here, ...(unknown ? { approverUnknown: `Who on this machine can approve the pairing couldn't be checked (${unknown}).` } : {}),
       unspent: LINK_ATTEMPT_UNSPENT };
   };
@@ -966,8 +979,11 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (!d) return c.json({ error: "dial_home_unavailable" }, 503);
     let setup: ReturnType<typeof linkSetup> | undefined;
     try { setup = linkSetup(); } catch { setup = undefined; }
-    const steps = !setup ? [] : [...(setup.operatorToken === "absent" ? [NO_OPERATOR_TOKEN_TO_LINK] : []), ...(setup.approver ? [setup.approver.message] : [])];
-    if (setup && steps.length) return c.json({ error: "link_setup_needed", message: [...steps, LINK_ATTEMPT_UNSPENT].join(" "), steps, ...(setup.approver ? { approver: setup.approver } : {}) }, 409);
+    // The link's token, made now when this machine has none yet (its first link), before anything is sent to the home.
+    const made = opts?.linkToken ? await opts.linkToken.make() : null;
+    const tokenSteps = made ? (made.ok ? [] : [`${made.why} Or: ${NO_OPERATOR_TOKEN_TO_LINK}`]) : setup?.operatorToken === "absent" ? [NO_OPERATOR_TOKEN_TO_LINK] : [];
+    const steps = [...tokenSteps, ...(setup?.approver ? [setup.approver.message] : [])];
+    if (steps.length) return c.json({ error: "link_setup_needed", message: [...steps, LINK_ATTEMPT_UNSPENT].join(" "), steps, ...(setup?.approver ? { approver: setup.approver } : {}) }, 409);
     const b = (await c.req.json().catch(() => ({}))) as { homeUrl?: unknown; attempt?: unknown; headersFile?: unknown };
     const homeUrl = typeof b.homeUrl === "string" ? b.homeUrl.trim() : "", attempt = typeof b.attempt === "string" ? b.attempt.trim() : "";
     // A home behind a sign-in door: the private file holding the door's pass (a path only; the daemon reads it for each dial).

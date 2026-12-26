@@ -8,7 +8,11 @@
 //     samples are two observations, never one table read twice. A later agent may start from a listing an earlier
 //     agent already took, but its next listing must START after its own first check began: tables taken before
 //     that point cannot show a change that happened since.
-//   - FRESHNESS: a listing older than `freshnessMs` is never reused (the same limit ProcessCensus uses).
+//   - FRESHNESS: a listing older than `freshnessMs` is never reused (the same limit ProcessCensus uses). A finished
+//     listing's age counts from when it finished, as ProcessCensus counts it, so a listing that took longer than the
+//     limit can still be the next agent's first table; one still running can be joined only within the limit of its
+//     start. Only first tables reuse this way: ORDER still makes every agent's second listing start after its own
+//     first check began.
 //   - HONEST FAILURE: a failed listing is never reused and never counts as success. Each agent that was
 //     waiting on it falls back to its own read, and that read's failure is the agent's failure. "Failed" means
 //     the shared lister REJECTED: an empty array is a legitimate success and is never read as a failure, so the
@@ -24,6 +28,7 @@ interface Listing<Row> {
   readonly startedSeq: number;
   readonly startedAt: number;
   doneSeq: number | null;
+  doneAt: number | null;
   failed: boolean;
   readonly rows: Promise<Row[]>;
 }
@@ -73,18 +78,21 @@ export class ObservationPass {
   private listingFor<Row>(base: Lister<Row>, afterSeq: number): Listing<Row> {
     const all = (this.listings.get(base as Lister<never>) ?? []) as Listing<Row>[];
     const now = this.now();
-    const usable = [...all].reverse().find((l) => !l.failed && l.startedSeq > afterSeq && now - l.startedAt <= this.freshnessMs);
+    const usable = [...all].reverse().find((l) => !l.failed && l.startedSeq > afterSeq
+      && now - (l.doneAt ?? l.startedAt) <= this.freshnessMs);
     if (usable) return usable;
     const listing: Listing<Row> = {
       startedSeq: ++this.seq,
       startedAt: now,
       doneSeq: null,
+      doneAt: null,
       failed: false,
       rows: undefined as unknown as Promise<Row[]>,
     };
     (listing as { rows: Promise<Row[]> }).rows = new Promise<Row[]>((resolve) => resolve(base())).then(
       (rows) => {
         listing.doneSeq = ++this.seq;
+        listing.doneAt = this.now();
         return rows;
       },
       (err) => {

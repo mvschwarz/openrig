@@ -736,7 +736,7 @@ ever run). Left-out rigs don't change the exit code.
                 for (const seat of keptDownSeats as Array<{ logicalId?: string; reason?: string; restoreCommand?: string }>) {
                   if (!seat?.logicalId) continue;
                   const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
-                  const cmd = seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+                  const cmd = code !== "service_boot_failed" && seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
                   console.log(`    ${seat.logicalId}${reason}${cmd}`);
                 }
               }

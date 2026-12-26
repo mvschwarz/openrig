@@ -111,6 +111,18 @@ describe("rig auth save --codex-home (#3628)", () => {
     expect(ran).toEqual([]);
   });
 
+  it("a save that went ahead while another command held the profile's lock says so in one note", async () => {
+    const other = path.join(home, "seat-home");
+    login(other);
+    const note = "note: another command may be saving this profile";
+    expect((await auth(["save", "codex-2", "--codex-home", other])).out).not.toContain(note);
+    fs.mkdirSync(path.join(other, "auth-profiles", "codex-2.json.lock"));
+    const res = await auth(["save", "codex-2", "--codex-home", other]);
+    expect(res.code).toBeUndefined();
+    expect(res.out).toContain("saved_profile: codex-2");
+    expect(res.out.split("\n").filter((line) => line.startsWith(note))).toHaveLength(1);
+  });
+
   it("a home whose login is kept in the keyring is named as such, and nothing is saved", async () => {
     const keyring = path.join(home, "keyring-home");
     fs.mkdirSync(keyring, { recursive: true });

@@ -104,6 +104,122 @@ describe("web UI default off (ui.enabled)", () => {
     expect(calls).toBe(1);
   });
 
+  // An agent's app request (rig studio drive|focus|annotate): behind the owner's bearer, as the seat its transport header names, carried
+  // to Studio's agent-write path with the key Studio was given, and Studio's answer handed back as it came.
+  // Gated as a seat's queue writes are: an agent's seat never holds the operator bearer (the daemon strips it from the seats' environment),
+  // so the seat its transport header names is the caller, on a daemon with an operator token too.
+  it("carries an agent's drive, focus and annotations to Studio with the daemon's key and the seat, with no operator bearer", async () => {
+    const seen: Array<{ method?: string; url?: string; key?: string | string[]; seat?: string | string[]; body: string }> = [];
+    const studio = http.createServer((req, res) => {
+      let body = ""; req.on("data", (c: Buffer) => { body += c.toString(); });
+      req.on("end", () => { seen.push({ method: req.method, url: req.url, key: req.headers["x-openrig-daemon-key"], seat: req.headers["x-openrig-session"], body });
+        res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, gen: 3 })); });
+    });
+    const port = await new Promise<number>((r) => studio.listen(0, "127.0.0.1", () => r((studio.address() as { port: number }).port)));
+    cleanups.push(() => studio.close());
+    const deps = fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN, studioDaemonKey: "k-daemon",
+      studioEntry: { state: "ready", url: "http://studio.example", upstream: `http://127.0.0.1:${port}` } });
+    const app = createApp(deps);
+    const auth = { Authorization: `Bearer ${TOKEN}`, "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" };
+    const drive = "http://127.0.0.1/api/studio/apps/quickstart/drive";
+    // This daemon has an operator token, and the seat sends none: its request reaches Studio, as its queue writes do.
+    const seatOnly = await app.request(drive, { method: "POST", headers: { "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" }, body: "{}" });
+    expect(seatOnly.status).toBe(200);
+    seen.length = 0;
+    const r = await app.request(drive, { method: "POST", headers: auth, body: JSON.stringify({ open: { team: "cafe" } }) });
+    expect([r.status, await r.json()]).toEqual([200, { ok: true, gen: 3 }]);
+    expect(seen).toEqual([{ method: "POST", url: "/api/studio/agent-write/quickstart/drive", key: "k-daemon", seat: "dev-impl@team", body: '{"open":{"team":"cafe"}}' }]);
+    await app.request("http://127.0.0.1/api/studio/apps/quickstart/focus?since=2", { headers: auth });
+    expect(seen.at(-1)).toMatchObject({ method: "GET", url: "/api/studio/agent-write/quickstart/focus?since=2", body: "" });
+    // No seat: asked for, never sent as anyone. Not a contract verb, or not an app id: refused here.
+    const noSeat = await app.request(drive, { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` }, body: "{}" });
+    expect([noSeat.status, (await noSeat.json()).error]).toEqual([400, "actor_required"]);
+    expect((await app.request("http://127.0.0.1/api/studio/apps/quickstart/delete", { method: "POST", headers: auth, body: "{}" })).status).toBe(400);
+    expect((await app.request("http://127.0.0.1/api/studio/apps/..%2Fx/drive", { method: "POST", headers: auth, body: "{}" })).status).toBe(400);
+    expect(seen).toHaveLength(2);
+    // A browser page never acts as an agent here, even one at this daemon's own address: an Origin, or the fetch-site header every
+    // browser request carries (a same-origin GET included), is refused before anything reaches Studio.
+    // The daemon's own address (Host and Origin agree, the web UI on): the browser boundary lets that page through, so the route refuses it.
+    const browser = await app.request(drive, { method: "POST", headers: { ...auth, Host: "127.0.0.1", Origin: "http://127.0.0.1" }, body: "{}" });
+    expect([browser.status, (await browser.json()).why]).toEqual([403, "Run rig studio from an agent's seat: a browser page can't act as an agent."]);
+    const sameSite = await app.request("http://127.0.0.1/api/studio/apps/quickstart/focus", { headers: { ...auth, "Sec-Fetch-Site": "same-origin" } });
+    expect([sameSite.status, (await sameSite.json()).why]).toEqual([403, "Run rig studio from an agent's seat: a browser page can't act as an agent."]);
+    expect(seen).toHaveLength(2);
+    // Studio not running: said so.
+    deps.studioEntry = { state: "starting" };
+    expect((await app.request(drive, { method: "POST", headers: auth, body: "{}" })).status).toBe(503);
+  });
+
+  it("rig studio's route refuses a runtime switch's retired or not-yet-committed occupant, as the seat's queue writes do", async () => {
+    let reached = 0;
+    const studio = http.createServer((req, res) => {
+      req.resume(); req.on("end", () => { reached++; res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); });
+    });
+    const port = await new Promise<number>((r) => studio.listen(0, "127.0.0.1", () => r((studio.address() as { port: number }).port)));
+    cleanups.push(() => studio.close());
+    const deps = fixture({ webUiEnabled: true, studioDaemonKey: "k-daemon",
+      studioEntry: { state: "ready", url: "http://studio.example", upstream: `http://127.0.0.1:${port}` } });
+    const app = createApp(deps);
+    const rigRepo = deps.rigRepo;
+    const rig = rigRepo.createRig("team");
+    const moved = rigRepo.addNode(rig.id, "impl", { runtime: "claude-code" });
+    const staging = rigRepo.addNode(rig.id, "qa", { runtime: "claude-code" });
+    const insert = rigRepo.db.prepare(`INSERT INTO seat_runtime_switches (id, node_id, canonical_session, staging_session, predecessor_pane,
+      successor_pane, predecessor_generation, successor_generation, from_runtime, to_runtime, phase, reason, plan_json, deadline_at, committed_at)
+      VALUES (?, ?, ?, ?, '%0', '%5', ?, ?, 'claude-code', 'codex', ?, 'limit', '{}', '2026-11-08T09:00:00Z', ?)`);
+    insert.run("sw-done", moved.id, "dev-impl@team", "openrig-switch-done", "g-old", "g-new", "committed", "2026-11-08T08:00:00Z");
+    insert.run("sw-open", staging.id, "dev-qa@team", "openrig-switch-open", "g-qa", "g-staged", "preparing", null);
+    const drive = (seat: string, generation?: string) => app.request("http://127.0.0.1/api/studio/apps/quickstart/drive", { method: "POST",
+      headers: { "X-OpenRig-Session": seat, "content-type": "application/json", ...(generation ? { "X-OpenRig-Occupant-Generation": generation } : {}) },
+      body: "{}" });
+    // rig studio prints `why`: the refusal's own instruction reaches the agent, not only its code.
+    const retired = await drive("dev-impl@team", "g-old"), r = await retired.json();
+    expect([retired.status, r.error]).toEqual([409, "occupant_retired_by_switch"]);
+    expect(r.why).toMatch(/so this process no longer acts as the seat\. Nothing was changed\.$/);
+    const staged = await drive("dev-qa@team", "g-staged"), s = await staged.json();
+    expect([staged.status, s.error]).toEqual([409, "switch_not_committed"]);
+    expect(s.why).toMatch(/confirm it with: rig seat set-runtime dev-qa@team --confirm sw-open/);
+    expect(reached).toBe(0);
+    // The seat's current occupant, the predecessor still holding a seat mid-switch, and a request without a generation go on as before.
+    expect((await drive("dev-impl@team", "g-new")).status).toBe(200);
+    expect((await drive("dev-qa@team", "g-qa")).status).toBe(200);
+    expect((await drive("dev-impl@team")).status).toBe(200);
+    expect(reached).toBe(3);
+    // A switch that commits while the request's body is still arriving is seen: the check runs after the read, next to the forward.
+    const lead = rigRepo.addNode(rig.id, "lead", { runtime: "claude-code" });
+    const body = new ReadableStream({
+      start(ctl) { ctl.enqueue(new TextEncoder().encode('{"say":')); },
+      pull(ctl) {
+        insert.run("sw-late", lead.id, "dev-lead@team", "openrig-switch-late", "g-lead", "g-lead-new", "committed", "2026-11-08T08:30:00Z");
+        ctl.enqueue(new TextEncoder().encode('"hi"}')); ctl.close();
+      },
+    });
+    const late = await app.request("http://127.0.0.1/api/studio/apps/quickstart/drive", { method: "POST", body, duplex: "half",
+      headers: { "X-OpenRig-Session": "dev-lead@team", "X-OpenRig-Occupant-Generation": "g-lead", "content-type": "application/json" } } as RequestInit);
+    expect([late.status, (await late.json()).error]).toEqual([409, "occupant_retired_by_switch"]);
+    expect(reached).toBe(3);
+  });
+
+  it("rig studio's route reads an agent's request only up to Studio's own limit (256 KiB): larger is refused before it reaches Studio", async () => {
+    const sizes: number[] = [];
+    const studio = http.createServer((req, res) => {
+      let n = 0; req.on("data", (c: Buffer) => { n += c.length; });
+      req.on("end", () => { sizes.push(n); res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); });
+    });
+    const port = await new Promise<number>((r) => studio.listen(0, "127.0.0.1", () => r((studio.address() as { port: number }).port)));
+    cleanups.push(() => studio.close());
+    const app = createApp(fixture({ webUiEnabled: true, studioDaemonKey: "k-daemon",
+      studioEntry: { state: "ready", url: "http://studio.example", upstream: `http://127.0.0.1:${port}` } }));
+    const post = (body: string) => app.request("http://127.0.0.1/api/studio/apps/quickstart/annotations", { method: "POST", body,
+      headers: { "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" } });
+    const atLimit = `{"note":"${"x".repeat(256 * 1024 - 11)}"}`;
+    expect(Buffer.byteLength(atLimit)).toBe(256 * 1024);
+    expect((await post(atLimit)).status).toBe(200);
+    const over = await post(`${atLimit} `);
+    expect([over.status, (await over.json()).why]).toEqual([413, "That's too large for an app's request (over 256 KB). Nothing was sent."]);
+    expect(sizes).toEqual([256 * 1024]);
+  });
+
   it("does not pass an extension path or unknown family to lifecycle recovery", async () => {
     const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
     let calls = 0; deps.disableStudioExtension = async () => { calls++; return { archived: "unused", ready: true }; };
@@ -124,6 +240,54 @@ describe("web UI default off (ui.enabled)", () => {
     const missing = await app.request(url, { method: "POST" });
     expect(missing.status).toBe(404);
     expect(await missing.json()).toEqual({ error: "studio_extension_recovery_failed", message: 'This Studio has no provider extension named "example".' });
+  });
+
+  it("adds an app with the owner's token, passing only absolute folders, and answers the Studio's report", async () => {
+    const deps = fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN }); const app = createApp(deps);
+    const seen: Array<{ source: string; provider?: string }> = [];
+    deps.installStudioApp = async (source, opts) => { seen.push({ source, ...opts }); return { id: "releases", name: "Releases", state: "active", output: "" }; };
+    const url = "http://127.0.0.1/api/studio/apps/install";
+    const post = (body: unknown, auth = true) => app.request(url, { method: "POST",
+      headers: { "content-type": "application/json", ...(auth ? { Authorization: `Bearer ${TOKEN}` } : {}) }, body: JSON.stringify(body) });
+    expect((await post({ source: "/apps/releases" }, false)).status).toBe(401);
+    for (const body of [{}, { source: "apps/releases" }, { source: "/apps/a\0b" }, { source: "/apps/releases", provider: "provider" }]) {
+      const refused = await post(body);
+      expect(refused.status).toBe(400);
+      expect((await refused.json()).error).toBe("invalid_app_source");
+    }
+    expect(seen).toEqual([]);
+    const added = await post({ source: "/apps/releases", provider: "/apps/releases-provider" });
+    expect(added.status).toBe(200);
+    expect(await added.json()).toEqual({ id: "releases", name: "Releases", state: "active", output: "" });
+    expect(seen).toEqual([{ source: "/apps/releases", provider: "/apps/releases-provider" }]);
+    expect((await post({ source: "/apps/releases", replace: true })).status).toBe(200);
+    expect((await post({ source: "/apps/releases", replace: "yes" })).status).toBe(200);
+    expect(seen.slice(1)).toEqual([{ source: "/apps/releases", replace: true }, { source: "/apps/releases" }]);
+  });
+
+  it("adding an app: an unconfigured Studio, the installer's refusal verbatim, and other failures", async () => {
+    const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
+    const post = () => app.request("http://127.0.0.1/api/studio/apps/install", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ source: "/apps/releases" }) });
+    expect((await post()).status).toBe(503);
+    deps.installStudioApp = async () => { throw Object.assign(new Error("app.json: entry \"dist/app.js\" does not exist"), { name: "StudioAppRefused" }); };
+    const refused = await post();
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toEqual({ error: "app_refused", message: "app.json: entry \"dist/app.js\" does not exist" });
+    deps.installStudioApp = async () => { throw new Error("This Studio has no SDK installer"); };
+    const failed = await post();
+    expect(failed.status).toBe(500);
+    expect((await failed.json()).error).toBe("studio_app_install_failed");
+    // Stopped partway: its own code, never a refusal (the app may be partly added).
+    deps.installStudioApp = async () => { throw Object.assign(new Error("The installer was stopped after 120 seconds before it finished."), { name: "StudioAppStopped" }); };
+    const stopped = await post();
+    expect(stopped.status).toBe(500);
+    expect(await stopped.json()).toEqual({ error: "installer_stopped", message: "The installer was stopped after 120 seconds before it finished." });
+    // Copied but not enabled: its own code, never a refusal (the files are in the Studio).
+    deps.installStudioApp = async () => { throw Object.assign(new Error("The app was installed but could not be enabled."), { name: "StudioAppPartial" }); };
+    const partial = await post();
+    expect(partial.status).toBe(409);
+    expect(await partial.json()).toEqual({ error: "app_partly_added", message: "The app was installed but could not be enabled." });
   });
 
   it("reports the owned Studio startup state while Core remains healthy", async () => {
