@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { homedir } from "node:os";
+import { userInfo } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { execArgvCommand } from "../adapters/tmux-exec.js";
 import { tmuxServerArgs } from "../adapters/tmux-server.js";
@@ -71,12 +71,33 @@ export function inheritedTmuxSocket(env: NodeJS.ProcessEnv, uid: number): string
   return path.join(canonical(env.TMUX_TMPDIR?.trim() || "/tmp"), `tmux-${uid}`, "default");
 }
 
+/** The folder where psmux records every server it starts, as psmux finds it (paths.rs psmux_dir_opt, home_dir), or
+ * null where psmux refuses to start (a PSMUX_DATA_DIR set to anything but an absolute path) or finds no home. */
+export function psmuxDataDir(env: NodeJS.ProcessEnv, profile = windowsProfileFolder): string | null {
+  const read = (name: string) => readPlatformEnv(env, name, "win32") ?? "";
+  const override = readPlatformEnv(env, "PSMUX_DATA_DIR", "win32");
+  // Rust's Path::is_absolute on Windows: a drive and a root, or a UNC prefix with both a server and a share.
+  if (override !== undefined) return /^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/])/.test(override) ? override : null;
+  const drive = read("HOMEDRIVE"), homePath = read("HOMEPATH");
+  const home = read("USERPROFILE") || profile()
+    || (drive && homePath && isFolder(drive + homePath) ? drive + homePath : "") || read("HOME");
+  return home ? path.join(home, ".psmux") : null;
+}
+
+/** The daemon account's profile folder as Windows gives it (GetUserProfileDirectoryW), whatever the environment says. */
+function windowsProfileFolder(): string {
+  try { return userInfo().homedir; } catch { return ""; }
+}
+
+function isFolder(candidate: string): boolean {
+  try { return fs.statSync(candidate).isDirectory(); } catch { return false; }
+}
+
 /** psmux accepts both its legacy TMUX path and a native -S path. */
 export function inheritedPsmuxSocket(env: NodeJS.ProcessEnv): string {
   const inherited = readPlatformEnv(env, "TMUX", "win32")?.replace(/,\d+,\d+$/, "");
   if (inherited && (path.isAbsolute(inherited) || path.win32.isAbsolute(inherited))) return inherited;
-  const root = readPlatformEnv(env, "PSMUX_DATA_DIR", "win32") ?? path.join(readPlatformEnv(env, "USERPROFILE", "win32") || homedir(), ".psmux");
-  return path.join(canonical(root || "."), "default");
+  return path.join(canonical(psmuxDataDir(env) ?? "."), "default");
 }
 
 /** Listing the old server is observation only; it never starts or stops a server. */

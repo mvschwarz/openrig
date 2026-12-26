@@ -1,17 +1,64 @@
-import { describe, expect, it } from "vitest";
-import { arrangeSessions, type NativeSwitch } from "../src/adapters/psmux-switch.js";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { rmdir, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { arrangeSessions, dropLeakedHolds, type NativeSwitch } from "../src/adapters/psmux-switch.js";
+
+// The switch deletes psmux's server claims with node's unlink and its folders with rmdir; some tests have something
+// hold one open.
+vi.mock("node:fs/promises", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, unlink: vi.fn(actual.unlink), rmdir: vi.fn(actual.rmdir) };
+});
+const busy = () => Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
 
 const canonical = "worker@demo", staging = "openrig-switch-" + "a".repeat(26);
 const address = (name: string, pane: string) => "psmux:" + Buffer.from(name).toString("base64url") + ":" + pane;
 const pair: NativeSwitch = { canonical, staging, node: "test", oldGeneration: "first", nextGeneration: "second",
   oldPane: address(canonical, "%1"), nextPane: address(staging, "%1") };
+const born = "133000000000000000";
+/** This exchange's owner file in a held server's folder: its staging name, then this OpenRig home's id. */
+const own = staging + ".home-a";
+/** The predecessor's server is process 101, the successor's 102. Held, each claim is a folder with owner files. */
+const bothHeld = { "101": { [own]: "101:" + born }, "102": { [own]: "102:" + born } };
+const bothClaimed = { "101": "101:" + born, "102": "102:" + born };
+
+const registries: string[] = [];
+afterEach(() => { for (const dir of registries.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 function fixture() {
   const entries = new Map([[canonical, { gen: "first", id: 1 }], [staging, { gen: "second", id: 2 }]]);
-  const flags = { fail: 0, count: 0, attached: 0, wrong: false, badPid: false };
+  // psmux's data folder: per session, <namespace>__<session>.pid names its server and .port its port, and
+  // servers\<pid> claims the server for this folder (psmux writes it at start and again every 5 s).
+  const registry = mkdtempSync(join(tmpdir(), "openrig-psmux-registry-"));
+  registries.push(registry);
+  const servers = join(registry, "servers");
+  mkdirSync(servers);
+  const file = (name: string, extension: string) => join(registry, `test__${name}.${extension}`);
+  type Markers = Record<string, string | Record<string, string>>;
+  const flags = { fail: 0, count: 0, attached: 0, wrong: false, badPid: false, refuse: 0,
+    gaps: [] as Markers[], readHeld: [] as Markers[], settled: [] as Markers[] };
+  const publish = (name: string, id: number) => {
+    writeFileSync(file(name, "pid"), `${100 + id}:${born}`);
+    writeFileSync(file(name, "port"), String(5000 + id));
+  };
+  const claim = (pid: number) => { try { writeFileSync(join(servers, String(pid)), `${pid}:${born}`); } catch { /* a folder is in the way */ } };
+  for (const [name, entry] of entries) { publish(name, entry.id); claim(100 + entry.id); }
+  /** What psmux's reaper reads in servers\: a claim's body, or a folder it can't read as one (shown with its files). */
+  const markers = (): Markers => Object.fromEntries(readdirSync(servers).map(name => {
+    const at = join(servers, name);
+    return [name, statSync(at).isDirectory()
+      ? Object.fromEntries(readdirSync(at).map(owner => [owner, readFileSync(join(at, owner), "utf8")]))
+      : readFileSync(at, "utf8")];
+  }));
   const io = {
-    check() {}, address,
-    exists: async (name: string) => entries.has(name),
+    registry: registry as string | null, owner: "home-a", check() {}, address,
+    settle: async () => { flags.settled.push(markers()); },
+    exists: async (name: string) => {
+      if (flags.count) flags.readHeld.push(markers());
+      return entries.has(name);
+    },
     env: async (name: string, key: string) => key === "OPENRIG_NODE_ID" ? (flags.wrong ? "other" : "test") : entries.get(name)!.gen,
     run: async (args: string[]) => {
       const name = args[1]!.slice(1);
@@ -24,15 +71,23 @@ function fixture() {
       expect(args[4]).toContain("#{==:#{session_name}," + name + "}");
       expect(args[4]).toContain("#{==:#{pid}," + (100 + entry.id) + "}");
       expect(args[4]).toContain("#{==:#{session_attached},0}");
+      if (++flags.count === flags.refuse) return "switch-refused";
       const dest = args[5]!.split(" ")[1]!;
       if (entries.has(dest)) throw new Error("occupied");
+      // psmux deletes the old .port before it writes the new one. In that gap its reaper kills a server older than
+      // 10 s that servers\ claims, and the server may rewrite its claim at any moment.
+      rmSync(file(name, "port"), { force: true });
+      rmSync(file(name, "pid"), { force: true });
+      claim(100 + entry.id);
+      flags.gaps.push(markers());
+      publish(dest, entry.id);
       entries.set(dest, entry);
       entries.delete(name);
-      if (++flags.count === flags.fail) throw new Error("reply lost");
+      if (flags.count === flags.fail) throw new Error("reply lost");
       return "";
     },
   };
-  return { entries, io, flags };
+  return { entries, io, flags, markers, registry, file };
 }
 
 describe("Windows session exchange", () => {
@@ -64,13 +119,20 @@ describe("Windows session exchange", () => {
     expect(entries.get(canonical)!.gen).toBe("second");
   });
   it.each(["attached", "generation", "node", "temporary", "pane", "guard"])("refuses %s before renaming", async fault => {
-    const { entries, io, flags } = fixture();
+    const { entries, io, flags, markers } = fixture();
     if (fault === "attached") flags.attached = 1;
     if (fault === "generation") entries.get(staging)!.gen = "stranger";
     if (fault === "node") flags.wrong = true;
     if (fault === "temporary") entries.set(staging + "-hold", { gen: "third", id: 3 });
     if (fault === "guard") io.check = () => { throw new Error("lost lease"); };
     await expect(arrangeSessions(fault === "pane" ? { ...pair, oldPane: pair.nextPane } : pair, "commit", io)).rejects.toThrow();
+    expect(flags.count).toBe(0);
+    expect(markers()).toEqual(bothClaimed);
+  });
+  it("refuses before renaming when psmux's data folder isn't known", async () => {
+    const { io, flags } = fixture();
+    io.registry = null;
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("psmux's data folder");
     expect(flags.count).toBe(0);
   });
   it("recovers the parked predecessor if the successor exited after confirmation", async () => {
@@ -88,5 +150,153 @@ describe("Windows session exchange", () => {
     flags.badPid = true;
     await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("server or pane changed");
     expect(flags.count).toBe(1);
+  });
+});
+
+
+describe("psmux reaping during the exchange", () => {
+  it("puts a folder with this exchange's owner file in place of each claim before the first rename, and after the final read and a wait removes it, writing no claim back", async () => {
+    const { io, flags, markers } = fixture();
+    await arrangeSessions(pair, "commit", io);
+    expect(flags.gaps).toEqual(Array(3).fill(bothHeld));
+    expect(flags.readHeld).toEqual(Array(9).fill(bothHeld));
+    expect(flags.settled).toEqual([bothHeld]);
+    // Each server writes its own claim again within 5 s of its folder going.
+    expect(markers()).toEqual({});
+    await arrangeSessions(pair, "rollback", io);
+    expect(flags.gaps).toEqual(Array(6).fill(bothHeld));
+    expect(markers()).toEqual({});
+  });
+  it("adds its owner file to a folder another exchange holds, and leaves that hold in place when it releases its own", async () => {
+    const { io, flags, markers, registry } = fixture();
+    const other = "openrig-switch-" + "z".repeat(26) + ".home-b";
+    rmSync(join(registry, "servers", "101"));
+    mkdirSync(join(registry, "servers", "101"));
+    writeFileSync(join(registry, "servers", "101", other), "101:" + born);
+    await arrangeSessions(pair, "commit", io);
+    expect(flags.gaps).toEqual(Array(3).fill({ ...bothHeld, "101": { ...bothHeld["101"], [other]: "101:" + born } }));
+    expect(markers()).toEqual({ "101": { [other]: "101:" + born } });
+  });
+  it.each([[1, "rollback"], [3, "finish"]] as const)(
+    "keeps both holds after reply %i is lost, until a %s of the same pair finds a final order and waits first", async (fail, next) => {
+      const { io, flags, markers } = fixture();
+      flags.fail = fail;
+      await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("reply lost");
+      expect(markers()).toEqual(bothHeld);
+      flags.settled.splice(0);
+      const renames = flags.count;
+      await arrangeSessions(pair, next, io);
+      // A finish finds the order it wants and renames nothing, but a rename psmux queued may still be landing.
+      expect(flags.count - renames).toBe(next === "finish" ? 0 : 1);
+      expect(flags.settled).toEqual([bothHeld]);
+      expect(markers()).toEqual({});
+    });
+  it("records the server from the .pid beside a .port, not one psmux left behind without its .port", async () => {
+    const { io, flags, registry } = fixture();
+    writeFileSync(join(registry, "test__ended.pid"), "101:134000000000000000");
+    await arrangeSessions(pair, "commit", io);
+    expect(flags.gaps).toEqual(Array(3).fill(bothHeld));
+  });
+  it("tries again to remove a held folder something has open", async () => {
+    vi.mocked(rmdir).mockRejectedValueOnce(busy()).mockRejectedValueOnce(busy());
+    const { io, markers } = fixture();
+    await arrangeSessions(pair, "commit", io);
+    expect(markers()).toEqual({});
+  });
+  it("deletes again a claim the server wrote back before the folder went in", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const { io, flags } = fixture();
+    vi.mocked(unlink).mockImplementationOnce(async path => { await actual.unlink(path); writeFileSync(path, "101:" + born); });
+    await arrangeSessions(pair, "commit", io);
+    expect(flags.gaps).toEqual(Array(3).fill(bothHeld));
+  });
+  it("tries again to delete a claim something has open", async () => {
+    const busy = Object.assign(new Error("EPERM: operation not permitted, unlink"), { code: "EPERM" });
+    vi.mocked(unlink).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    const { io, flags, markers } = fixture();
+    await arrangeSessions(pair, "commit", io);
+    expect(flags.gaps).toEqual(Array(3).fill(bothHeld));
+    expect(markers()).toEqual({});
+  });
+  it("refuses before any rename when a claim stays undeletable, and takes back the hold it already placed", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(unlink).mockImplementation(async path => {
+      if (String(path).endsWith(join("servers", "102"))) throw Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });
+      return actual.unlink(path);
+    });
+    try {
+      const { io, flags, markers, registry } = fixture();
+      await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("EBUSY");
+      expect(flags.count).toBe(0);
+      expect(vi.mocked(unlink).mock.calls.filter(([path]) => path === join(registry, "servers", "102")).length)
+        .toBeGreaterThan(1);
+      // As after a release: server 101 writes its claim again within 5 s.
+      expect(markers()).toEqual({ "102": "102:" + born });
+    } finally {
+      vi.mocked(unlink).mockImplementation(actual.unlink);
+    }
+  });
+});
+
+describe("holds a crashed exchange left", () => {
+  const leaveIn = (registry: string) => (pid: number, owners: Record<string, string>) => {
+    const folder = join(registry, "servers", String(pid));
+    mkdirSync(folder);
+    for (const [name, body] of Object.entries(owners)) writeFileSync(join(folder, name), body);
+  };
+  /** A session's .pid and the .port that psmux writes beside it while the session lives. */
+  const session = (registry: string, name: string, body: string, port = true) => {
+    writeFileSync(join(registry, `test__${name}.pid`), body);
+    if (port) writeFileSync(join(registry, `test__${name}.port`), "6000");
+  };
+  // Owner files of this OpenRig home ("home-a") and of another one.
+  const a = "openrig-switch-" + "o".repeat(26) + ".home-a", c = "openrig-switch-" + "q".repeat(26) + ".home-a";
+  const b = "openrig-switch-" + "p".repeat(26) + ".home-b";
+  it("at daemon start drops this home's owner whose server ended or whose process number another server has, and leaves a live one", async () => {
+    const { registry, markers } = fixture();
+    const leave = leaveIn(registry);
+    leave(201, { [a]: "201:" + born }); // its server ended
+    leave(202, { [a]: "202:" + born }); // another server now has process 202
+    session(registry, "d", "202:134000000000000000");
+    leave(203, { [a]: "203:" + born, [c]: "203:134000000000000000" }); // a's server still runs; c's was an earlier one
+    session(registry, "e", "203:" + born);
+    leave(204, { [a]: "" }); // running; the exchange couldn't read its .pid then, though one names it now
+    session(registry, "f", "204:134000000000000000");
+    leave(205, {}); // a release stopped between the owner file and the folder
+    leave(206, { [a]: "206:" + born }); // running, and no .pid names it now (a rename's gap)
+    await dropLeakedHolds(registry, pid => pid !== 201, "home-a");
+    expect(markers()).toEqual({ ...bothClaimed, "203": { [a]: "203:" + born }, "204": { [a]: "" }, "206": { [a]: "206:" + born } });
+  });
+  it("drops another home's owner only once its server ended: that home may be mid-rename, between psmux's .pid writes", async () => {
+    const { registry, markers } = fixture();
+    const leave = leaveIn(registry);
+    leave(207, { [b]: "207:" + born }); // live; the only .pid naming 207 is an earlier server's
+    session(registry, "g", "207:134000000000000000");
+    leave(208, { [b]: "208:" + born }); // its server ended
+    await dropLeakedHolds(registry, pid => pid !== 208, "home-a");
+    expect(markers()).toEqual({ ...bothClaimed, "207": { [b]: "207:" + born } });
+  });
+  it("counts a .pid only beside its .port, as psmux does: one psmux left behind doesn't keep an ended server's hold", async () => {
+    const { registry, markers } = fixture();
+    leaveIn(registry)(209, { [a]: "209:" + born }); // process 209 is a new server now
+    session(registry, "ended", "209:" + born, false);
+    session(registry, "h", "209:134000000000000000");
+    await dropLeakedHolds(registry, () => true, "home-a");
+    expect(markers()).toEqual(bothClaimed);
+  });
+  it("finds a .pid's .port whatever the case of either name, as Windows does", async () => {
+    const { registry, markers } = fixture();
+    leaveIn(registry)(210, { [a]: "210:" + born }); // process 210 is a new server now
+    writeFileSync(join(registry, "test__Case.pid"), "210:134000000000000000");
+    writeFileSync(join(registry, "test__case.PORT"), "6000");
+    await dropLeakedHolds(registry, () => true, "home-a");
+    expect(markers()).toEqual(bothClaimed);
+  });
+  it("tries again to remove a folder something has open", async () => {
+    const { registry, markers } = fixture();
+    leaveIn(registry)(201, { [a]: "201:" + born });
+    vi.mocked(rmdir).mockRejectedValueOnce(busy()).mockRejectedValueOnce(busy());
+    await dropLeakedHolds(registry, pid => pid !== 201, "home-a");
+    expect(markers()).toEqual(bothClaimed);
   });
 });

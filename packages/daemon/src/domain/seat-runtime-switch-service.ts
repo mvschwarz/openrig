@@ -1201,6 +1201,9 @@ export class SeatRuntimeSwitchService {
         WHERE phase IN ('preparing', 'confirmed', 'committed') OR attention IS NOT NULL`).all() as typeof rows;
     } catch { return []; }
     const warnings: string[] = [];
+    const tmux = this.deps.tmuxAdapter;
+    if (tmux instanceof PsmuxAdapter && tmux.isNativeWindows)
+      await tmux.dropLeakedSwitchHolds().catch(error => { warnings.push(`psmux holds: ${(error as Error).message}`); });
     for (const row of rows) {
       try {
         const result = await this.recover(row.node_id);

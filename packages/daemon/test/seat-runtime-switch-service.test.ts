@@ -51,6 +51,7 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { PsmuxAdapter } from "../src/adapters/psmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { ensureSeatSkillPlugin, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
@@ -2376,6 +2377,14 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         expect([...panes.keys()]).toEqual([SEAT]);
         expect(piAccountStateRoot(db, home, SEAT)).toBe(committed && to === "pi" ? piAccountSwitchStateRoot(home, "g-next") : home);
       });
+    });
+
+    it("on native Windows, drops the psmux holds a crashed switch left before it recovers any switch", async () => {
+      const native = Object.create(PsmuxAdapter.prototype) as PsmuxAdapter;
+      const dropLeakedSwitchHolds = vi.fn(async () => {});
+      Object.defineProperties(native, { isNativeWindows: { value: true }, dropLeakedSwitchHolds: { value: dropLeakedSwitchHolds } });
+      expect(await service({ tmuxAdapter: native }).recoverAll()).toEqual([]);
+      expect(dropLeakedSwitchHolds).toHaveBeenCalledTimes(1);
     });
 
     it("panes that match neither side: nothing is touched, and the seat's status says why", async () => {

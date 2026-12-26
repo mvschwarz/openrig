@@ -1,3 +1,6 @@
+import { mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
 // Native psmux has one server per session. A rename preserves the server,
 // processes and launch environment. A cross-server swap-pane is unsupported.
 export interface NativeSwitch {
@@ -16,6 +19,13 @@ interface Transport {
   env(name: string, key: string): Promise<string | undefined>;
   run(argv: string[]): Promise<string>;
   address(name: string, pane: string): string;
+  /** psmux's data folder, or null where psmux itself refuses to start. */
+  registry: string | null;
+  /** Unique to this OpenRig home: with the staging name, it names this exchange's owner files. */
+  owner: string;
+  /** Outlasts a rename psmux answered before making it, and a psmux command that read the data folder during a rename
+   * and hasn't yet read its server claims. */
+  settle(): Promise<void>;
 }
 
 const fields = ["session_name", "session_id", "pid", "start_time", "pane_id", "pane_pid",
@@ -23,6 +33,96 @@ const fields = ["session_name", "session_id", "pid", "start_time", "pane_id", "p
 const format = fields.map(f => "#{" + f + "}").join("|");
 const states = ["ON-", "-NO", "N-O", "NO-"]; // old, new, absent: canonical / staging / parking
 const moves = [[0, 2], [1, 0], [2, 1]] as const;
+
+// At the start of every command psmux kills each server of its data folder older than 10 s that `servers\<pid>` claims
+// and no `.port` or `.pid` names, and a rename deletes the old `.port` before it writes the new one (psmux
+// reap_orphaned_servers, RenameSession). So from before the first rename until a final order is read, each server's
+// claim is a folder, which psmux can't read as a claim: it skips a server it finds none for. A server writes its claim
+// again every 5 s, though not over a folder, so releasing needs only to remove the folder. Each exchange holding the
+// server puts its own owner file in it, and the folder goes with the last one.
+
+const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
+const text = (path: string) => readFile(path, "utf8").then(body => body.trim(), () => "");
+const isFolder = (path: string) => stat(path).then(entry => entry.isDirectory(), () => false);
+
+/** psmux opens its files with FILE_SHARE_DELETE, but a virus scanner may not. */
+async function retry<T>(act: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; ++attempt) {
+    try { return await act(); } catch (error) {
+      if (attempt === 5 || !["EPERM", "EBUSY", "EACCES"].includes(code(error) ?? "")) throw error;
+      await new Promise(resolve => setTimeout(resolve, 20 * attempt));
+    }
+  }
+}
+
+/** Each `.pid` body (`pid:creation`) in psmux's data folder whose `.port` is still there: psmux trusts no other
+ * (read_tracked_registry), and a session that ended can leave its `.pid` behind. Windows finds the `.port` in any case. */
+async function pidBodies(registry: string) {
+  const names = await readdir(registry).catch(() => [] as string[]);
+  const lower = new Set(names.map(name => name.toLowerCase()));
+  const files = names.filter(name => name.endsWith(".pid") && lower.has((name.slice(0, -4) + ".port").toLowerCase()));
+  return Promise.all(files.map(name => text(join(registry, name))));
+}
+
+/** The `pid:creation` that psmux's `.pid` files give server `pid`, or "" when they don't agree on one. */
+const recordFor = (bodies: string[], pid: string) => {
+  const named = new Set(bodies.filter(body => body.split(":")[0] === pid));
+  return named.size === 1 ? [...named][0]! : "";
+};
+
+/** Holds server `pid` with owner file `owner` in a folder in place of its claim. */
+async function hold(servers: string, pid: string, owner: string, record: string) {
+  const folder = join(servers, pid);
+  await mkdir(servers, { recursive: true });
+  for (let attempt = 1; ; ++attempt) {
+    if (!await isFolder(folder)) {
+      // Another exchange may put its folder in first.
+      await retry(() => unlink(folder)).catch(async error => { if (code(error) !== "ENOENT" && !await isFolder(folder)) throw error; });
+      await retry(() => mkdir(folder)).catch(error => { if (code(error) !== "EEXIST") throw error; });
+    }
+    try {
+      return await retry(() => writeFile(join(folder, owner), record, { flag: "wx" }));
+    } catch (error) {
+      // This exchange holds it already, with the record from when it took it.
+      if (code(error) === "EEXIST") return;
+      // The server wrote its claim again before the folder went in, or another exchange's release removed the folder.
+      if (!["ENOENT", "ENOTDIR"].includes(code(error) ?? "") || attempt === 3) throw error;
+    }
+  }
+}
+
+/** Removes owner file `owner` from server `pid`'s folder, and the folder if no other is left in it. */
+async function unhold(servers: string, pid: string, owner: string) {
+  await retry(() => unlink(join(servers, pid, owner)));
+  await retry(() => rmdir(join(servers, pid))).catch(() => {});
+}
+
+/** The servers whose folder has owner file `owner`. */
+async function heldBy(servers: string, owner: string) {
+  const pids = (await readdir(servers).catch(() => [] as string[])).filter(pid => /^\d+$/.test(pid));
+  const held = await Promise.all(pids.map(pid => stat(join(servers, pid, owner)).then(() => true, () => false)));
+  return pids.filter((_, i) => held[i]);
+}
+
+/** Daemon start, before any switch recovery: drops each owner file whose server ended, and each of this OpenRig home's
+ * whose process number psmux now gives a different server, then each folder left with none. Another home's daemon may
+ * be mid-rename, between psmux's removal of its `.pid` and the new one. A crashed exchange's hold on a live server it
+ * still names stays until a recovery of that pair releases it. */
+export async function dropLeakedHolds(registry: string, alive: (pid: number) => boolean, home: string) {
+  const servers = join(registry, "servers"), bodies = await pidBodies(registry);
+  for (const pid of (await readdir(servers).catch(() => [] as string[])).filter(pid => /^\d+$/.test(pid))) {
+    const owners = await readdir(join(servers, pid)).catch(() => null);
+    if (!owners) continue;
+    const named = bodies.filter(body => body.split(":")[0] === pid);
+    for (const owner of owners) {
+      const record = await text(join(servers, pid, owner));
+      const mine = owner.endsWith("." + home);
+      if (!alive(Number(pid)) || (mine && record && named.length > 0 && !named.includes(record)))
+        await retry(() => unlink(join(servers, pid, owner))).catch(() => {});
+    }
+    await retry(() => rmdir(join(servers, pid))).catch(() => {});
+  }
+}
 
 /** Every prefix has an inverse. Re-read both generations after every rename,
  * including a lost reply. No removal is safe until the final state is proved. */
@@ -56,31 +156,52 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
   }
   const want = direction === "rollback" ? 0 : 3;
   let expected = direction === "commit" ? 0 : undefined;
-  for (let step = 0; step <= moves.length; ++step) {
-    io.check(parking);
-    const slots = await Promise.all(names.map(read));
-    const state = slots.map(s => s?.role ?? "-").join("");
-    const index = states.indexOf(state);
-    if (expected !== undefined && expected !== index) throw new Error("Unexpected runtime switch state " + state);
-    if (index === want || (direction !== "commit" && state === states[want]![0] + "--")) {
-      return { current: io.address(canonical, slots[0]!.pane),
-        retiring: slots[1] ? io.address(staging, slots[1].pane) : null };
+  if (!io.registry) throw new Error("psmux's data folder isn't an absolute path, so its servers couldn't be kept through the exchange.");
+  const registry = io.registry, servers = join(registry, "servers"), owner = staging + "." + io.owner;
+  let final = false;
+  try {
+    for (let step = 0; step <= moves.length; ++step) {
+      io.check(parking);
+      final = false;
+      const slots = await Promise.all(names.map(read));
+      const state = slots.map(s => s?.role ?? "-").join("");
+      const index = states.indexOf(state);
+      // Either end of an exchange, or one with the staged process gone: no rename of this pair is half done.
+      final = ["ON-", "NO-", "O--", "N--"].includes(state);
+      if (expected !== undefined && expected !== index) throw new Error("Unexpected runtime switch state " + state);
+      if (index === want || (direction !== "commit" && state === states[want]![0] + "--")) {
+        return { current: io.address(canonical, slots[0]!.pane),
+          retiring: slots[1] ? io.address(staging, slots[1].pane) : null };
+      }
+      // The staged process can exit between the two renames. If the exact
+      // predecessor is the only survivor, put it back under its own name.
+      const loneOld = direction === "rollback" && state === "--O";
+      if ((!loneOld && index < 0) || direction === "finish") throw new Error("Cannot reconcile native sessions in state " + state);
+      const forward = !loneOld && index < want;
+      const [a, b] = moves[loneOld ? 0 : forward ? index : index - 1]!;
+      const [from, to] = forward ? [a, b] : [b, a];
+      const values = slots[from]!.values;
+      const condition = fields.map((f, i) => "#{==:#{" + f + "}," + values[i] + "}")
+        .reduceRight((right, left) => "#{&&:" + left + "," + right + "}");
+      const bodies = await pidBodies(registry);
+      for (const pid of new Set(slots.flatMap(slot => slot ? [slot.values[2]!] : [])))
+        await hold(servers, pid, owner, recordFor(bodies, pid));
+      io.check(parking);
+      final = false;
+      const result = await io.run(["-t", "=" + names[from], "if-shell", "-F", condition,
+        "rename-session " + names[to], "display-message -p switch-refused"]);
+      if (result.includes("switch-refused")) throw new Error("The native session changed before rename.");
+      expected = loneOld ? undefined : index + (forward ? 1 : -1);
     }
-    // The staged process can exit between the two renames. If the exact
-    // predecessor is the only survivor, put it back under its own name.
-    const loneOld = direction === "rollback" && state === "--O";
-    if ((!loneOld && index < 0) || direction === "finish") throw new Error("Cannot reconcile native sessions in state " + state);
-    const forward = !loneOld && index < want;
-    const [a, b] = moves[loneOld ? 0 : forward ? index : index - 1]!;
-    const [from, to] = forward ? [a, b] : [b, a];
-    const values = slots[from]!.values;
-    const condition = fields.map((f, i) => "#{==:#{" + f + "}," + values[i] + "}")
-      .reduceRight((right, left) => "#{&&:" + left + "," + right + "}");
-    io.check(parking);
-    const result = await io.run(["-t", "=" + names[from], "if-shell", "-F", condition,
-      "rename-session " + names[to], "display-message -p switch-refused"]);
-    if (result.includes("switch-refused")) throw new Error("The native session changed before rename.");
-    expected = loneOld ? undefined : index + (forward ? 1 : -1);
+    throw new Error("Incomplete native session exchange.");
+  } finally {
+    // In any other order a rename may still land: the holds stay until this pair's recovery reads a final one. In a
+    // final order they go, including any this call placed before a hold or the lease failed.
+    if (final) {
+      const held = await heldBy(servers, owner);
+      // Even with no rename sent here: one psmux queued for an earlier call may still be landing.
+      if (held.length) await io.settle();
+      for (const pid of held) await unhold(servers, pid, owner).catch(() => {});
+    }
   }
-  throw new Error("Incomplete native session exchange.");
 }
