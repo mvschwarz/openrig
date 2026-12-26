@@ -662,6 +662,34 @@ describe("WatchdogPolicyEngine — fire-time target-generation gate (i-c)", () =
     expect(deliveryCalls.length).toBe(1);
   });
 
+  it.each([null, "gen-A", "gen-B"])("retains recorded mismatch evidence for an unknown occupant when armed for %s", async armedFor => {
+    const engine = new WatchdogPolicyEngine({ jobsRepo, historyLog: log, eventBus: bus,
+      deliver: async req => { deliveryCalls.push(req); return { status: "ok" }; },
+      resolveTargetGeneration: () => null, resolveLastRecordedTargetGeneration: () => "gen-B" });
+    const result = await engine.evaluate(armReminder(armedFor));
+    if (armedFor === "gen-A") {
+      expect(deliveryCalls).toEqual([]);
+      expect(result.history).toMatchObject({ skipReason: "target_generation_mismatch",
+        evaluationNotes: { armedForGeneration: "gen-A", liveGeneration: null, lastRecordedGeneration: "gen-B" } });
+    } else expect(deliveryCalls).toHaveLength(1);
+  });
+
+  it("retains recorded mismatch evidence at the dispatch refresh without calling it the live identity", async () => {
+    liveGenBySession.set("alice@rig", "gen-A");
+    let lastRecorded = "gen-A";
+    let writes = 0;
+    const engine = new WatchdogPolicyEngine({ jobsRepo, historyLog: log, eventBus: bus,
+      resolveTargetGeneration: session => liveGenBySession.get(session) ?? null,
+      resolveLastRecordedTargetGeneration: () => lastRecorded,
+      deliver: async (_req, source) => {
+        liveGenBySession.set("alice@rig", null); lastRecorded = "gen-B";
+        if (source.resolveTarget?.()) { writes++; return { status: "ok" }; }
+        return { status: "failed", sent: false, inputPhase: "not_reached" };
+      } });
+    await engine.evaluate(armReminder("gen-A"));
+    expect(writes).toBe(0);
+  });
+
   it("rechecks a generation-bound recipient after dispatch waits and refuses a newly stale occupant", async () => {
     liveGenBySession.set("alice@rig", "gen-A");
     const job = armReminder("gen-A");

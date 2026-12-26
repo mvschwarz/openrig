@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -84,6 +84,51 @@ describe("control-socket adapter (spike-adopted; arch boundary constraint)", () 
     expect(JSON.parse(host!).drill).toEqual(["host:vm-host"]);
     expect(JSON.parse(recent!).viewTab).toBe("recent");
     expect(JSON.parse(state!).state).toMatchObject({ viewTab: "recent", drill: ["host:vm-host"] });
+  });
+
+  it("a client that drops its connection mid-reply does not crash the TUI, and the next client is still served", async () => {
+    const createServer = net.createServer.bind(net);
+    let serverSide: net.Socket | undefined;
+    let client: net.Socket | undefined;
+    const spy = vi.spyOn(net, "createServer").mockImplementation(((onConnection: (conn: net.Socket) => void) =>
+      createServer((conn) => { serverSide = conn; onConnection(conn); })) as typeof net.createServer);
+    try {
+      const view = createViewState({ instanceId: "tui-sock", getSnapshot: () => snap });
+      open = await createControlSocket({ socketPath: shortSockPath(), view });
+      const conn = net.createConnection({ path: open.path });
+      client = conn;
+      await new Promise<void>((resolve) => conn.once("connect", resolve));
+      conn.write("state\n");
+      await new Promise<void>((resolve) => conn.once("data", () => resolve()));
+      // The reply write to a vanished peer surfaces as an error on the server's socket (EPIPE or ECONNRESET).
+      expect(() => serverSide!.emit("error", Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }))).not.toThrow();
+      conn.destroy();
+      const [reply] = await ask(open.path, ["state"]);
+      expect(JSON.parse(reply!).instanceId).toBe("tui-sock");
+    } finally {
+      client?.destroy();
+      spy.mockRestore();
+    }
+  });
+
+  it("closing the socket does not wait for a client that stays connected", async () => {
+    const view = createViewState({ instanceId: "tui-sock", getSnapshot: () => snap });
+    open = await createControlSocket({ socketPath: shortSockPath(), view });
+    const client = net.createConnection({ path: open.path });
+    await new Promise<void>((resolve) => client.once("connect", resolve));
+    const clientClosed = new Promise<void>((resolve) => client.once("close", () => resolve()));
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      open.close().then(() => "closed"),
+      new Promise<string>((resolve) => { timer = setTimeout(() => resolve("still waiting on the connected client"), 2_000); }),
+    ]);
+    clearTimeout(timer);
+    try {
+      expect(outcome).toBe("closed");
+      await clientClosed;
+    } finally {
+      client.destroy();
+    }
   });
 
   it("refuses socket paths beyond the sun_path limit with a named error", async () => {

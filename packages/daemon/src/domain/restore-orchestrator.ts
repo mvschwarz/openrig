@@ -683,7 +683,7 @@ export class RestoreOrchestrator {
           reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started"
             : stoppedAfterStart.has(current.logicalId) ? "deliberately stopped, not started"
             : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started",
-          ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rig.rig.name} ${current.logicalId}` } : {}) }));
+          ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rigId} ${current.id}` } : {}) }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
       const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
@@ -761,23 +761,25 @@ export class RestoreOrchestrator {
         if (svcRecord) {
           const bootResult = await this.serviceOrchestrator.boot(rigId);
           if (!bootResult.ok) {
+            const result: RestoreResult = {
+              snapshotId,
+              preRestoreSnapshotId: preRestoreSnapshot.id,
+              rigResult: "failed",
+              nodes: [],
+              warnings: [...validation.warnings, `Service boot failed: ${bootResult.error}`],
+              snapshotSelection,
+              intendedRoster: topology.intendedRoster,
+              excludedNodes,
+              // A single-seat launch does not rerun this service gate. Keep the facts without recommending it.
+              ...(keptDown.length > 0 ? { keptDown: keptDown.map(({ nodeId, logicalId, reason }) => ({ nodeId, logicalId, reason })) } : {}),
+            };
             this.eventBus.emit({
               type: "restore.completed",
               rigId,
               snapshotId,
-              result: {
-                snapshotId,
-                preRestoreSnapshotId: preRestoreSnapshot.id,
-                rigResult: "failed",
-                nodes: [],
-                warnings: [`Service boot failed: ${bootResult.error}`],
-                snapshotSelection,
-                intendedRoster: topology.intendedRoster,
-                excludedNodes,
-                ...withKeptDown,
-              },
+              result,
             });
-            return { ok: false, code: "service_boot_failed", message: `Service boot failed before agent restore: ${bootResult.error}` };
+            return { ok: false, code: "service_boot_failed", message: `Service boot failed before agent restore: ${bootResult.error}. Repair services and retry the full restore${keptDown.length ? " before starting kept-down seats" : ""}.`, result };
           }
         }
       }
@@ -820,7 +822,7 @@ export class RestoreOrchestrator {
           + `Start it with: rig launch ${rigName} ${kept.logicalId}`);
       }
       for (const kept of keptDown.filter((kept) => stoppedAfterStart.has(kept.logicalId))) {
-        restoreWarnings.push(stoppedSnapshotReason(kept.logicalId, rigName));
+        restoreWarnings.push(stoppedSnapshotReason(kept.logicalId, rigName, kept.restoreCommand));
       }
       // Nothing launched because every selected seat is kept down: the rig is as the pool or person wants it, not a failed
       // restore (the empty rollup is `failed`).
@@ -993,6 +995,8 @@ export class RestoreOrchestrator {
     adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>;
     fsOps?: { exists(path: string): boolean };
     snapshotId?: string;
+    /** The node already resolved by the caller; a recreated logical seat must not replace it. */
+    expectedNodeId?: string;
     keepPane?: boolean;
     keepClaudeLaunch?: boolean;
     keepEffort?: string;
@@ -1050,6 +1054,7 @@ export class RestoreOrchestrator {
     fsOps?: { exists(path: string): boolean };
     holdReason?: string;
     snapshotId?: string;
+    expectedNodeId?: string;
     keepPane?: boolean;
     keepClaudeLaunch?: boolean;
     keepEffort?: string;
@@ -1072,7 +1077,7 @@ export class RestoreOrchestrator {
     if (!selected.ok && selected.code === "no_usable_snapshot") {
       // The commands name the rig by its id: two rigs may share a name, and both commands take an id, which is never ambiguous.
       const name = rig.rig.name;
-      const again = logicalIds.length === 1 ? `rig launch ${rigId} ${logicalIds[0]}` : "the same launch";
+      const again = logicalIds.length === 1 ? `rig launch ${rigId} ${opts.expectedNodeId ?? logicalIds[0]}` : "the same launch";
       return { ...selected, message: `Rig ${name} has no usable snapshot, so ${logicalIds.join(", ")} can't be launched from one yet. `
         + `Take one with: rig snapshot ${rigId}, then run ${again} again.` };
     }
@@ -1096,6 +1101,9 @@ export class RestoreOrchestrator {
     if (targetNodes.length === 0) return { ok: false, code: "no_matching_nodes", message: `No nodes match logical ids: ${logicalIds.join(", ")}` };
     if (targetNodes.some(saved => !allNodes.some(current => current.id === saved.id && current.logicalId === saved.logicalId))) {
       return { ok: false, code: "selection_changed", message: SNAPSHOT_SEAT_CHANGED };
+    }
+    if (opts.expectedNodeId && (targetNodes.length !== 1 || targetNodes[0]!.id !== opts.expectedNodeId)) {
+      return { ok: false, code: "selection_changed", message: "The requested node is no longer this seat. Refresh before launching." };
     }
     if (opts.selectedHistory && (targetNodes.length !== 1 || targetNodes[0]!.id !== opts.selectedHistory.nodeId
       || !allNodes.some(node => node.id === opts.selectedHistory!.nodeId && node.logicalId === logicalIds[0]))) {
@@ -2925,7 +2933,7 @@ export class RestoreOrchestrator {
           mkdirp: (path) => mkdirSync(path, { recursive: true }),
         }, managedBlockRecords(this.db));
         if (repair.restored.length > 0) {
-          warnings?.push(`Restore guidance: ${node.logicalId}: put back missing blocks ${repair.restored.join(", ")} in ${guidance.targetPath} from their current source files.`);
+          warnings?.push(`Restore guidance: ${node.logicalId}: OpenRig put back ${repair.restored.length} missing startup block${repair.restored.length === 1 ? "" : "s"} (${repair.restored.join(", ")}) in ${guidance.targetPath}.`);
         }
         if (repair.refreshed.length > 0) {
           warnings?.push(`Restore guidance: ${node.logicalId}: refreshed blocks ${repair.refreshed.join(", ")} in ${guidance.targetPath} from their current source files.`);

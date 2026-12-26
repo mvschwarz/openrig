@@ -48,6 +48,7 @@ import { isCommunityHarnessRuntime } from "../domain/built-in-runtimes.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
+import { nativeIdFromLine } from "../domain/native-record-identity.js";
 
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
@@ -410,7 +411,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
+    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }
@@ -934,13 +935,9 @@ function serveNativeRecord(c: Context, o: {
         pending += chunk.subarray(0, n).toString("utf8"); offset += n;
         for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
           const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
-          let row;
-          try { row = JSON.parse(line); } catch { /* explicit no-answer below */ }
-          if (o.runtime === "codex") {
-            nativeId = row?.type === "session_meta" && typeof row.payload?.id === "string" ? row.payload.id : "";
-            break;
-          }
-          if (typeof row?.sessionId === "string") { nativeId = row.sessionId; break; }
+          // The one identity rule (native-record-identity.ts), shared with the overhead read.
+          nativeId = nativeIdFromLine(line, o.runtime);
+          if (nativeId !== undefined) break;
         }
       }
       if (nativeId !== o.sessionId) {

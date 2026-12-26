@@ -119,7 +119,10 @@ Two axes are habitually conflated with maturity and are not it:
 A possible end-state is a level-first corpus tree where one address string carries
 trust, domain, claim, and freshness at once. It is direction only.
 
-**Nothing in this document is mechanized**: no enforcement tooling, no mass
-relabeling, and no new tier scheme. This document establishes the vocabulary above
+**Almost nothing in this document is mechanized**: no enforcement tooling, no
+mass relabeling, and no new tier scheme. The one exception: `rig scope` reads a
+mission's or slice's `stage` with its `verified` date, and treats an
+`established` or `canonical` one whose `verified` is missing or more than 90 days
+old as provisional. This document establishes the vocabulary above
 and labeling from birth; readers, parity checks, and promotion tooling remain outside
 its scope.

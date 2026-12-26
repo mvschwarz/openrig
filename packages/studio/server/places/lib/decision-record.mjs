@@ -20,7 +20,8 @@ const QITEM = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 const SESSION = /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}(?:@[A-Za-z0-9][\w.-]{0,63})?$/;
 const SCOPE_PART = /^[A-Za-z0-9][\w.-]{0,120}$/;
 // The work node the ask was tagged with, project[/mission[/slice]], so a Standing decision's reach can be changed within it later.
-const AREA = /^[A-Za-z0-9][\w.-]{0,120}(?:\/[A-Za-z0-9][\w.-]{0,120}){0,2}$/;
+// project[/mission[/slice]], or /mission[/slice] for work with a mission and no project (a kernel's asks).
+const AREA = /^(?:[A-Za-z0-9][\w.-]{0,120}(?:\/[A-Za-z0-9][\w.-]{0,120}){0,2}|(?:\/[A-Za-z0-9][\w.-]{0,120}){1,2})$/;
 const ISO = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}T/.test(s) && Number.isFinite(Date.parse(s));
 
 /** One line, trimmed, inner whitespace (newlines included) folded to single spaces. */
@@ -115,20 +116,24 @@ export function toApi(rec) {
 // How far a Standing decision reaches, named by the real slice, mission and project on screen.
 export const REACH = ["slice", "mission", "project"];
 const NODE = ["project", "mission", "slice"];
-/** { project, mission?, slice? } as "p[/m[/s]]" (only with a project: work without one keeps its tags as they are). */
+/** { project?, mission?, slice? } as "p[/m[/s]]", or "/m[/s]" for a mission with no project; undefined with neither (the rig). */
 export function areaKey(a) {
-  if (!a || typeof a !== "object" || !a.project) return undefined;
-  return [a.project, a.mission, a.mission ? a.slice : undefined].filter(Boolean).join("/");
+  if (!a || typeof a !== "object" || (!a.project && !a.mission)) return undefined;
+  return (a.project ?? "") + (a.mission ? `/${a.mission}${a.slice ? `/${a.slice}` : ""}` : "");
 }
-export const areaOf = (key) => Object.fromEntries(String(key).split("/").map((v, i) => [NODE[i], v]));
-/** The levels a decision asked in `area` can be set to, narrowest first. */
-export const reachesIn = (area = {}) => !area.project ? [] : REACH.filter((r) => r === "project" || (r === "mission" ? !!area.mission : !!(area.mission && area.slice)));
-/** The scope a reach gives within the area it was asked in; a level the area lacks gives the nearest wider one it has. */
+export const areaOf = (key) => Object.fromEntries(String(key).split("/").map((v, i) => [NODE[i], v]).filter(([, v]) => v));
+/** The levels a decision asked in `area` can be set to, narrowest first: the slice, the mission and the project, those it has. A mission
+ *  with no project is an area too (a kernel's asks), so "from now on" can reach its next slice. */
+export const reachesIn = (area = {}) => REACH.filter((r) => r === "project" ? !!area.project : r === "mission" ? !!area.mission : !!(area.mission && area.slice));
+/** The reach a Standing decision gets unless the person picks another: the mission, else the project; "rig" for an area with neither. */
+export const defaultReach = (area = {}) => area.mission ? "mission" : area.project ? "project" : "rig";
+/** The scope a reach gives within the area it was asked in; a level the area lacks gives the nearest one it has (wider first). */
 export function reachScope(area = {}, reach) {
-  if (!area.project) return Object.fromEntries(NODE.filter((k) => area[k]).map((k) => [k, area[k]]));
-  if (reach === "project" || !area.mission) return { project: area.project };
-  if (reach === "mission" || !area.slice) return { project: area.project, mission: area.mission };
-  return { project: area.project, mission: area.mission, slice: area.slice };
+  const p = area.project ? { project: area.project } : {};
+  if (!area.mission) return p;
+  if (reach === "project" && area.project) return p;
+  if (reach === "slice" && area.slice) return { ...p, mission: area.mission, slice: area.slice };
+  return { ...p, mission: area.mission };
 }
 /** The level a scope reaches (null for a rig-only one). */
 export const reachOf = (scope = {}) => scope.slice ? "slice" : scope.mission ? "mission" : scope.project ? "project" : null;
@@ -140,6 +145,9 @@ export function covers(scope, work) {
   const node = ["project", "mission", "slice"];
   if (node.some((k) => scope[k])) {
     for (const k of node) if (scope[k] && scope[k] !== work[k]) return false;
+    // A mission with no project (a kernel's) covers that mission's work in any rig (the kernel asks from its own rig, and the team it
+    // starts runs in another), but never a project's work: another project can hold a mission with the same id.
+    if (!scope.project && work.project) return false;
     return true;
   }
   return !!scope.rig && scope.rig === work.rig;

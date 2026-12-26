@@ -49,6 +49,7 @@ import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
 import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
 import { projectRigNodesPayload } from "./sessions.js";
+import { restoreRefusalNext } from "../domain/existing-rig-restore.js";
 
 export const rigsRoutes = new Hono();
 
@@ -675,7 +676,7 @@ rigsRoutes.post("/:id/up", async (c) => {
     const eligibility = assessCurrentStateRehydrateEligibility(repo.db, rig);
     if (!eligibility.ok) {
       return c.json({
-        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. Start fresh with: rig up <spec-path>`,
+        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${restoreRefusalNext(rig.rig.name, { noSnapshot: !staleSnapshot })}`,
         code: "no_snapshot",
         blockers: eligibility.blockers,
       }, 404);
@@ -725,17 +726,19 @@ async function renderExplorerRestore(
   const joinedWarning = joined ? [JOINED_AUTOMATIC_RESTORE_WARNING] : [];
   if (!result.ok) {
     if (result.code === "restore_unavailable") return c.json({ error: result.message }, 500);
-    if (result.code === "pre_restore_validation_failed") {
+    if (result.code === "pre_restore_validation_failed" || result.code === "service_boot_failed") {
+      const validationFailed = result.code === "pre_restore_validation_failed";
       return c.json({
-        status: "not_attempted",
+        status: result.result.rigResult,
         rigId,
         rigName,
         error: result.message,
         code: result.code,
         snapshotKind: snapshot.kind,
         ...result.result,
-        remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [],
-      }, 409);
+        ...(joined ? { warnings: [...result.result.warnings, ...joinedWarning] } : {}),
+        ...(validationFailed ? { remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [] } : {}),
+      }, validationFailed ? 409 : 400);
     }
     return c.json({ error: result.message, code: result.code, ...(joined ? { warnings: joinedWarning } : {}) }, result.code === "rig_not_stopped" ? 409 : 400);
   }
