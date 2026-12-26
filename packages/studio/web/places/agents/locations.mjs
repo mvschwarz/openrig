@@ -23,9 +23,11 @@ export const ACTIVE_MS = 10 * 60_000;
 export const KERNEL_RIG = "kernel";
 export const LWORDS = Object.freeze({
   allAgents: "All agents", pinned: "Pinned", locations: "Locations", find: "Find an agent, rig or location", addLocation: "Add a location",
-  hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", anotherComputer: "another computer", notReachable: "not reachable", stillReading: "still reading",
+  hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", anotherComputer: "another computer", slow: "Slow right now", notReachable: "not reachable", stillReading: "still reading",
   // A machine read last time but not now.
   staleNote: (/** @type {string} */ name, /** @type {string} */ t) => `Couldn't read ${name} at the last check. Showing what it had at ${t}.`,
+  // A machine that answered too slowly: slow, never unreadable, with what it had.
+  slowNote: (/** @type {string} */ name, /** @type {string} */ t) => `${name} is slow right now. Showing its agents as of ${t}.`,
   // A machine its primary reaches, "<name> · through <primary>", and "as of <time>" when it's stale.
   through: (/** @type {string} */ primary) => `through ${primary}`, asOf: (/** @type {string} */ t) => `as of ${t}`,
   location: "Location", rig: "rig", pod: "pod", noMatch: "No agent, rig or location matches.",
@@ -372,8 +374,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     // Its rigs that couldn't be read (the server's unreadRigs for that machine), named as the old sidebar did, never "0 agents" alone
     // (a machine whose rigs all failed read "Running · 0 agents").
     const rigsWhy = Array.isArray(o.unreadRigs) && o.unreadRigs.length ? LWORDS.rigsUnread(o.unreadRigs.map((/** @type {any} */ u) => String(u?.rig ?? u))) : "";
-    locations.push({ key, name, ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: o.pending ? LWORDS.stillReading : linkWhy || o.lastSeen || o.why ? LWORDS.notReachable : hereName ? LWORDS.through(hereName) : "", kind: "machine", why: linkWhy || String(o.why ?? o.listWhy ?? "") || rigsWhy, page: m.page ?? "", reach: null,
-      readAt: linkWhy ? null : o.lastSeen ?? null, ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
+    locations.push({ key, name, ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: o.pending ? LWORDS.stillReading : linkWhy ? LWORDS.notReachable : o.slow === true ? LWORDS.slow : o.lastSeen || o.why ? LWORDS.notReachable : hereName ? LWORDS.through(hereName) : "", kind: "machine", why: linkWhy || String(o.why ?? o.listWhy ?? "") || rigsWhy, page: m.page ?? "", reach: null,
+      readAt: linkWhy ? null : o.lastSeen ?? null, ...(!linkWhy && o.slow === true ? { slow: true } : {}), ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
       rows: (o.agents ?? []).map((/** @type {any} */ x) => local(x, key, { machine: name, machineId: m.id, seen: o.lastSeen ?? undefined },
         isMachineAgent(x.id) ? x.id : machineRoute(m.id, x.seat ?? x.id))),
       // Its services (terminal and infrastructure seats): in the tree as services, never in rows (counts, cards, Needs you, Ask).

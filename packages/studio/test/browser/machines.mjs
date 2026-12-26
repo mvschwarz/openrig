@@ -190,6 +190,16 @@ window.harness.run = async () => {
     `${JSON.stringify(find?.value)} ${found.map((a) => a.textContent).join("|")}`);
   if (find) { find.value = ""; find.dispatchEvent(new Event("input", { bubbles: true })); }
 
+  // 4b. A slow machine (it answered too slowly): its agents as last seen, and it reads slow, never not reachable or unreadable.
+  { const keep = H.agents["hosted-2"];
+    H.agents["hosted-2"] = { ...clone(keep), readAt: ago(90), slow: true, why: "hosted-2 is slow right now. These are its agents as last seen." }; reset();
+    await place.sidebar(side(), R("/agents"), fresh(), again());
+    await until(() => !!locRow("m:hosted-2")?.querySelector(".or-tree-item")?.title?.includes(LWORDS.slow));
+    check("a slow machine reads slow in the tree, never not reachable, and keeps its agents' rows", !!sideRow("m:hosted-2:scout@lab") && !!locRow("m:hosted-2")?.querySelector(".or-tree-item")?.title?.includes(LWORDS.slow) && !locRow("m:hosted-2")?.querySelector(".or-tree-item")?.title?.includes(LWORDS.notReachable), locRow("m:hosted-2")?.querySelector(".or-tree-item")?.title);
+    await place.main(main(), R(agentsLink({ scope: scopeKey.loc("m:hosted-2") })), fresh(), again());
+    await until(() => !!$("#main [data-location]"));
+    check("its Location page says it's slow, with its agents as of when", !!$("#main .or-notice.stale")?.textContent.startsWith("hosted-2 is slow right now. Showing its agents as of "), $("#main .or-notice.stale")?.textContent);
+    H.agents["hosted-2"] = keep; reset(); }
   // 5. A machine shown as last seen: its agents keep their place, aren't counted as working, and say when they were seen.
   const live = H.agents["hosted-2"];
   H.agents["hosted-2"] = { ...clone(live), readAt: ago(90), why: MWORDS.lastSeen("hosted-2") }; reset();

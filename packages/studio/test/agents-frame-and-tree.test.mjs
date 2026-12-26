@@ -717,3 +717,15 @@ test("everyone admitted gets Restart and Remove on an agent's About", async () =
     ac.abort();
   }
 });
+
+test("a slow machine in the tree reads 'Slow right now', never 'Not reachable', with its agents as last seen; one Core can't reach still reads not reachable", () => {
+  const seat = { id: "m:busy-box:a@kernel", seat: "a@kernel", name: "a", rig: "kernel", pod: "advisor", state: "running" };
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const slow = buildModel({ hereName: "h", agents: [], others: [{ machine: { id: "busy-box", name: "busy-box" }, agents: [seat], lastSeen: at, slow: true, why: "busy-box is slow right now. These are its agents as last seen." }] });
+  const l = slow.locations.find((x) => x.key === "m:busy-box");
+  assert.equal(l.sub, LWORDS.slow); assert.notEqual(l.sub, LWORDS.notReachable);
+  assert.equal(l.readAt, at, "its agents as last seen, dated");
+  assert.equal(l.rows.length, 1);
+  const gone = buildModel({ hereName: "h", agents: [], others: [{ machine: { id: "busy-box", name: "busy-box" }, agents: [seat], lastSeen: at, why: "busy-box couldn't be reached just now." }] });
+  assert.equal(gone.locations.find((x) => x.key === "m:busy-box").sub, LWORDS.notReachable);
+});

@@ -57,6 +57,8 @@ export const MWORDS = {
   // A machine's last good agents, in the quiet grey, and the line under them.
   lastSeenAt: (t) => `Last seen ${t}`,
   asOf: (name, t) => `${name} couldn't be reached just now. Showing its agents as of ${t}.`,
+  // A machine that answered too slowly (the server's slow): slow, never unreachable, with its agents as last seen.
+  slowAsOf: (name, t) => `${name} is slow right now. Showing its agents as of ${t}.`,
   notHere: (name) => `This agent isn't on ${name} now.`,
   noMachine: "That machine isn't connected to your Studio.",
   // Its conversation is the Conversation tab now (live Talk through home's Core); only a terminal Core doesn't relay opens there.
@@ -184,7 +186,7 @@ async function machineGroup(el, m, route, ctx, signal, fresh = false) {
   render(html`${head(lastSeen ? html`<span title="${agents.length} agents as last seen">${agents.length}</span>` : html`<span title="${n} of ${agents.length} agents running">${n} / ${agents.length}</span>`)}${
     agents.length ? repeat(agents, (a) => a.id, (a) => html`<a class="tn" href=${ctx.href({ agent: a.id })} aria-current=${route.agent === a.id ? "true" : nothing}>${appIcon(a.app)}<span>${a.name}</span>${dot(a)}</a>`)
       : html`<p class="sub" style="padding:0 8px 8px">${MWORDS.none}</p>`}${
-    r.why ? html`<p class="sub" style="padding:0 8px 8px">${lastSeen && hhmm(r.readAt) ? MWORDS.asOf(m.name, hhmm(r.readAt)) : r.why}</p>` : nothing}${
+    r.why ? html`<p class="sub" style="padding:0 8px 8px" ?data-machine-slow=${r.slow === true}>${lastSeen && hhmm(r.readAt) ? (r.slow === true ? MWORDS.slowAsOf : MWORDS.asOf)(m.name, hhmm(r.readAt)) : r.why}</p>` : nothing}${
     lastSeen ? html`<button class="btn ghost sm" type="button" data-machine-retry style="margin:0 8px 8px" @click=${retry}>${MWORDS.again}</button>` : nothing}${
     r.unreadRigs?.length ? html`<p class="sub" style="padding:0 8px 8px">${MWORDS.rigs(r.unreadRigs)}</p>` : nothing}`, rootOf(el));
   return agents.length;
@@ -415,7 +417,7 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     // read it" over its last-seen agents for the ten minutes they're kept.
     const link = typeof m.link === "string" && /^[a-z-]{1,24}$/.test(m.link) ? { link: m.link } : {};
     const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link }, agents, ...(r?.why || r?.ok === false ? { why: r?.why || MWORDS.cant(m.name) } : {}),
-      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}) };
+      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(r?.slow === true ? { slow: true } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}) };
     if (!signal?.aborted) onMachine?.(o);
     return o;
   }));

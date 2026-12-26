@@ -62,8 +62,8 @@ export const WORDS = {
   unreachable: (name) => `${name} couldn't be reached just now.`,
   lastSeen: (name) => `${name} couldn't be reached just now. These are its agents as last seen.`,
   // A machine that answered too slowly (Core reached it, or hasn't said it can't): slow, never unreachable.
-  slow: (name) => `${name} is slow to answer right now.`,
-  slowLastSeen: (name) => `${name} is slow to answer right now. These are its agents as last seen.`,
+  slow: (name) => `${name} is slow right now.`,
+  slowLastSeen: (name) => `${name} is slow right now. These are its agents as last seen.`,
   // A paired machine's Terminal: the host's plain refusals before it opens anything.
   noTerminal: (name) => `${name}'s terminals can't be opened from this Studio.`,
   notNow: (name) => `That agent isn't on ${name} now.`,
