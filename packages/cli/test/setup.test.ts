@@ -510,16 +510,21 @@ describe("rig setup", () => {
     expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
   });
 
-  it("prints the installing agent's reminder as setup's last lines, after the router line and the permission menu", async () => {
+  it("prints the installing agent's reminder whole after the router line and the permission menu, then only the person's closing line", async () => {
     // CodeRabbit on #4123: the router line and the menu printed after the golden path, so `rig setup | tail` missed the reminder.
+    // The person's own outcome and next step close the output, where someone at the terminal looks; the reminder stays whole
+    // just above them.
     const program = new Command();
     program.addCommand(setupCommand(makeDeps()));
     const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "setup", "--dry-run"]));
     const out = logs.join("\n").split("\n");
-    expect(out.filter((l) => l.trim()).slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
     const at = (s: string) => out.findIndex((l) => l.includes(s));
     const reminders = out.flatMap((l, i) => (l.includes("Installing agent: steps 1-5") ? [i] : []));
     expect(reminders).toHaveLength(2);
+    const reminderEnd = reminders[1]! + installingAgentReminderLines().length;
+    expect(out.slice(reminders[1], reminderEnd)).toEqual(installingAgentReminderLines());
+    expect(out.slice(reminderEnd).filter((l) => l.trim()))
+      .toEqual(["Plan only: no setup changes were made. Next: run the same command without --dry-run to apply it."]);
     // The route (the golden path, with its reminder) still comes before the router line and the menu; the repeat comes after.
     expect(reminders[0]).toBeLessThan(at("The one line OpenRig can add"));
     expect(at("The one line OpenRig can add")).toBeLessThan(at("Permission policy (optional"));

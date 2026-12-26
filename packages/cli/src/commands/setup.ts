@@ -942,14 +942,29 @@ export function goldenPathNextSteps(): string[] {
   ];
 }
 
-/** The installing agent's reminder: the end of the golden path, and again as setup's very last lines, after the router
- * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
+/** The installing agent's reminder: the end of the golden path, and again at setup's end, after the router line and the
+ * permission menu and just above the person's closing lines, because an agent may read only the end of setup's output
+ * (`rig setup | tail -40`). */
 export function installingAgentReminderLines(): string[] {
   return [
     "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one.",
     "  Step 5's handover: find operator.agent's canonicalSessionName with rig ps --nodes --rig kernel --json, then rig queue create --destination <it> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
     "  Then offer the plugin alone, unless this app has it or, in Codex, you already offered it with the shared config writes before Codex seats started (after a no there, ask again only once the team's first question is answered and recorded): once the person's answers to the operator's first questions are relayed, or, at your first turn after the handover, if no question from it is waiting then. Finish any question you've already put to the person first. Keep the handover message to the handover; at that point the offer is your very next message, on its own, and seat prompts that came in meanwhile follow it (in Codex, where the offer ends your turn, relay those first in the same reply and put the offer last, as its own question).",
     "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
+  ];
+}
+
+/** Setup's last lines, for the person at the terminal: the outcome and their next step, and each item still open with its
+ *  Fix (listed in full above, under "Some steps need attention"). Each item is its first line only, so a long diagnostic
+ *  can't push the installing agent's reminder out of the tail. */
+function setupClosingLines(ready: boolean, dryRun: boolean, open: Array<{ name: string; message: string; fix?: string }>): string[] {
+  if (dryRun) return ["Plan only: no setup changes were made. Next: run the same command without --dry-run to apply it."];
+  const firstLine = (text: string) => text.split("\n", 1)[0]!;
+  const items = open.map((item) => `  ${item.name}: ${firstLine(item.fix ?? item.message)}`);
+  if (!ready) return ["Setup isn't complete. Still to fix (details above):", ...items];
+  return [
+    "Setup complete. Your next step (an installing agent follows its own steps above instead): rig daemon start (if it isn't running), then rig terminal open saved:kernel --window to talk to the operator.",
+    ...(items.length ? ["Also worth fixing (details above):", ...items] : []),
   ];
 }
 
@@ -1135,9 +1150,14 @@ tmux scrollback:
       for (const line of routerLineLines(result.routerLine)) console.log(line);
       console.log("");
       for (const line of permissionPolicyMenuLines()) console.log(line);
-      // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
+      // The installing agent's reminder again, so an agent that reads only setup's end still meets it, whole.
       console.log("");
       for (const line of installingAgentReminderLines()) console.log(line);
+      // Then the person's outcome and next step, last, where someone at the terminal looks: what's still open, with its Fix.
+      const open = [...result.steps.filter(step => step.status === "fail").map(step => ({ name: step.id, message: step.message, fix: step.fixHint })),
+        ...doctorAttention];
+      console.log("");
+      for (const line of setupClosingLines(result.ready, opts.dryRun === true, open)) console.log(line);
       if (!opts.dryRun && !result.ready) process.exitCode = 1;
     });
 
