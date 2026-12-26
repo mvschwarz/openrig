@@ -23,12 +23,14 @@ import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { NetworkBindingStore, type NetworkBinding } from "../../daemon/src/domain/network/network-bindings.js";
 import { networkRoutes } from "../../daemon/src/routes/network.js";
-import { reconcileNetworkRequests } from "../../daemon/src/domain/network/network-requests.js";
+import { originateNetworkRequest, reconcileNetworkRequests } from "../../daemon/src/domain/network/network-requests.js";
 import { HubError, type HubItem, type HubSession } from "../../daemon/src/domain/network/hub-client.js";
 import { DaemonClient } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
 
 const SEAT = "agent@lab", PEER = "pod-peer@hub@host-5e6f7a8b", PARTICIPANT = "agent@lab@host-1a2b3c4d";
+/** A hosted member: a roster member with no node or terminal, which works through its own token-file grant. */
+const MEMBER = "planner@my-rig", MEMBER_ADDRESS = "planner@my-rig@host-1a2b3c4d", MEMBER_CONNECTION = "con_planner";
 /** The hub's ids: this binding's participant's connection and network, and the peer's connection. */
 const CONNECTION = "con_agent", NETWORK = "net7f3a9c", PEER_CONNECTION = "con_peer";
 const request = { requestId: "qitem-mcp-network", peer: PEER, body: "Review the release notes", summary: "Review notes" };
@@ -36,7 +38,9 @@ const request = { requestId: "qitem-mcp-network", peer: PEER, body: "Review the 
 describe("MCP network request through the existing daemon route", () => {
   let db: Database.Database, home: string, queue: QueueRepository, bindings: NetworkBindingStore, binding: NetworkBinding;
   let server: ServerType, url: string, hub: HubSession;
-  let hubRefusal: HubError | null, loseReply: boolean;
+  let hubRefusal: HubError | null, loseReply: boolean, requesterQuestions: boolean;
+  /** Runs while the hub is asked whom a peer name is, between the caller's check and the request's record. */
+  let duringTeamRead: (() => void | Promise<void>) | null;
   const items = new Map<string, HubItem>();
   const closers: Array<() => Promise<void>> = [];
   let creates: number;
@@ -51,7 +55,7 @@ describe("MCP network request through the existing daemon route", () => {
     migrate(db, ALL_MIGRATIONS);
     home = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-network-"));
     vi.stubEnv("OPENRIG_HOME", home);
-    queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, isHostedMember: (seat) => seat === MEMBER });
     queue.attachOutbox(new OutboxHandler(db));
     const setup = createTestApp(db, { appDeps: { queueRepo: queue } });
     const rig = setup.rigRepo.createRig("lab");
@@ -59,13 +63,26 @@ describe("MCP network request through the existing daemon route", () => {
     setup.sessionRegistry.registerSession(node.id, SEAT);
     bindings = new NetworkBindingStore(db, home);
     binding = bindings.create({ session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "fixture-token", connection: CONNECTION, network: NETWORK });
-    items.clear(); creates = 0; destinations = []; hubRefusal = null; loseReply = false;
+    items.clear(); creates = 0; destinations = []; hubRefusal = null; loseReply = false; requesterQuestions = true; duringTeamRead = null;
     hub = {
-      offers: async () => true, listOwned: async () => [], claim: async () => {}, note: async () => {}, close: async () => {}, end: async () => {},
-      team: async () => ({ you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }),
+      offers: async (_tool, property) => property !== "requesterOf" || requesterQuestions,
+      listOwned: async () => [], claim: async () => {}, note: async () => {}, close: async () => {}, end: async () => {},
+      team: async () => { const during = duringTeamRead; duringTeamRead = null; await during?.(); return { you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }; },
       show: async (id) => { const item = items.get(id); if (!item) throw new HubError("refused", "No such item", "qitem_not_found"); return item; },
       create: async (input) => {
         if (hubRefusal) throw hubRefusal;
+        // A question to the requester of an item goes to whoever sent that item, from whoever it was sent to.
+        const of = input.requesterOf !== undefined ? items.get(input.requesterOf) : undefined;
+        if (input.requesterOf !== undefined) {
+          if (!of) throw new HubError("refused", `No item ${input.requesterOf} here.`, "requester_unreachable");
+          if (!items.has(input.qitemId)) {
+            creates++;
+            items.set(input.qitemId, { qitemId: input.qitemId, sourceSession: of.destinationSession, sourceConnection: of.destinationConnection ?? null,
+              destinationSession: of.sourceSession, destinationConnection: of.sourceConnection ?? null, state: "pending", body: input.body,
+              summary: input.summary ?? null, resolution: null, closureReason: null, requesterOf: input.requesterOf });
+          }
+          return items.get(input.qitemId)!;
+        }
         destinations.push(input.destination!);
         let item = items.get(input.qitemId);
         if (!item) {
@@ -124,7 +141,9 @@ describe("MCP network request through the existing daemon route", () => {
     vi.stubEnv("PATH", "");
     const tools = (await client.listTools()).tools;
     const tool = tools.find((t) => t.name === "rig_network_request")!;
-    expect(tool.inputSchema.required).toEqual(expect.arrayContaining(["peer", "requestId", "body"]));
+    // A peer or, instead, the requester of network work the caller holds: so neither is required on its own.
+    expect([...(tool.inputSchema.required ?? [])].sort()).toEqual(["body", "requestId"]);
+    expect(Object.keys(tool.inputSchema.properties ?? {})).toEqual(expect.arrayContaining(["peer", "requesterOf"]));
     expect(tool.description).toContain("continuationQitemId");
     expect(tool.description).toContain("external MCP conversation is not promised a wake");
     const sent = await call("rig_network_request", request);
@@ -276,6 +295,80 @@ describe("MCP network request through the existing daemon route", () => {
     expect(creates).toBe(1);
   });
 
+  // The daemon also finds a binding by its network address, whose rig part is the hub's naming, not the local seat's rig. The
+  // grant is checked against the seat the daemon resolves, and that same binding is the one used, by its id.
+  it("checks a binding named by its network address against its local seat, and sends through that same binding", async () => {
+    const address = "agent@hubrig@host-1a2b3c4d";
+    db.prepare("UPDATE network_bindings SET hub_seat = ? WHERE id = ?").run(address, binding.id);
+    expect(bindings.find(address)?.localSession).toBe(SEAT);
+    const access = { principal: "scoped", owner: false, rigs: ["hubrig"], roots: [], workspace: false };
+    const outside = await connect({ seat: "caller@hubrig", access });
+    const denied = await outside.call("rig_network_request", { ...request, binding: address });
+    expect(denied.data.code).toBe("out_of_scope");
+    const question = await outside.call("rig_network_request", { binding: address, requesterOf: "work-of-agent", requestId: "q-outside", body: "Which hall?" });
+    expect(question.data.code).toBe("out_of_scope");
+    expect(creates).toBe(0);
+    expect(queue.getById(request.requestId)).toBeNull();
+    const allowed = await connect({ seat: "caller@lab", access: { ...access, rigs: ["lab"] } });
+    const sent = await allowed.call("rig_network_request", { ...request, binding: address });
+    expect(sent.error).toBe(false);
+    expect(creates).toBe(1);
+  });
+
+  // An older session name finds its node, whatever rig that node's seat is in now: the grant is checked against the seat the
+  // request would be recorded for, the binding's current one.
+  it("checks a binding named by an older session name against the seat it has now", async () => {
+    const registry = new SessionRegistry(db);
+    registry.registerSession(binding.nodeId, "earlier@alpha");
+    registry.registerSession(binding.nodeId, SEAT);
+    registry.updateBinding(binding.nodeId, { tmuxSession: SEAT });
+    expect(bindings.find("earlier@alpha")?.id).toBe(binding.id);
+    const alpha = await connect({ seat: "caller@alpha", access: { principal: "scoped", owner: false, rigs: ["alpha"], roots: [], workspace: false } });
+    expect((await alpha.call("rig_network_request", { ...request, binding: "earlier@alpha" })).data.code).toBe("out_of_scope");
+    expect((await alpha.call("rig_network_request", { binding: "earlier@alpha", requesterOf: "work-of-agent", requestId: "q-earlier", body: "Which hall?" })).data.code).toBe("out_of_scope");
+    expect(creates).toBe(0);
+    expect(queue.getById(request.requestId)).toBeNull();
+  });
+
+  // A binding carried to another seat after the caller's check records nothing for that seat: the check and the record are
+  // about one binding on one seat.
+  it("records nothing when the binding is carried to another seat while the request is being made", async () => {
+    const setup = createTestApp(db, { appDeps: { queueRepo: queue } });
+    const beta = setup.rigRepo.createRig("beta");
+    const other = setup.rigRepo.addNode(beta.id, "agent", { runtime: "codex" });
+    setup.sessionRegistry.registerSession(other.id, "agent@beta");
+    duringTeamRead = () => { db.prepare("UPDATE network_bindings SET node_id = ?, local_session = ? WHERE id = ?").run(other.id, "agent@beta", binding.id); };
+    const { call } = await connect({ seat: "caller@lab", access: { principal: "scoped", owner: false, rigs: ["lab"], roots: [], workspace: false } });
+    const moved = await call("rig_network_request", { ...request, binding: SEAT });
+    expect(moved.error).toBe(true);
+    expect(moved.data.code).toBe("binding_moved");
+    expect(creates).toBe(0);
+    expect(queue.getById(request.requestId)).toBeNull();
+  });
+
+  // The same, when a caller for the seat the binding moved to records the same request id first: the first caller's check
+  // covers that receipt too, which is left as that caller recorded it.
+  it("records and reads nothing for the first caller when the binding moves and another caller records the same id first", async () => {
+    const setup = createTestApp(db, { appDeps: { queueRepo: queue } });
+    const beta = setup.rigRepo.createRig("beta");
+    const other = setup.rigRepo.addNode(beta.id, "agent", { runtime: "codex" });
+    setup.sessionRegistry.registerSession(other.id, "agent@beta");
+    duringTeamRead = async () => {
+      db.prepare("UPDATE network_bindings SET node_id = ?, local_session = ? WHERE id = ?").run(other.id, "agent@beta", binding.id);
+      // The new seat's own request under the same id, recorded and sent while the first caller's lookup is pending.
+      await originateNetworkRequest({ db, queueRepo: queue, bindings, home, connect: async () => hub }, bindings.get(binding.id)!,
+        { peer: PEER, requestId: request.requestId, body: request.body, summary: request.summary });
+    };
+    const { call } = await connect({ seat: "caller@lab", access: { principal: "scoped", owner: false, rigs: ["lab"], roots: [], workspace: false } });
+    const moved = await call("rig_network_request", { ...request, binding: SEAT });
+    expect(moved.error).toBe(true);
+    expect(moved.data.code).toBe("binding_moved");
+    expect(creates).toBe(1);
+    // The other caller's receipt and request stay as it recorded them.
+    expect(queue.getById(request.requestId)).toMatchObject({ qitemId: request.requestId, state: "blocked" });
+    expect(db.prepare("SELECT node_id FROM network_requests WHERE local_qitem_id = ?").get(request.requestId)).toEqual({ node_id: other.id });
+  });
+
   it("keeps an unknown binding in the caller's scope readable as not found", async () => {
     const access = { principal: "scoped", owner: false, rigs: ["lab"], roots: [], workspace: false };
     const { call } = await connect({ seat: "caller@lab", access });
@@ -425,5 +518,127 @@ describe("MCP network request through the existing daemon route", () => {
     expect(result.error).toBe(true);
     expect(result.data).toMatchObject({ outcome: "unknown", localQitemId: request.requestId });
     expect(result.text).toContain("rig_queue_show"); expect(result.text).toContain("same requestId");
+  });
+
+  // A hosted member bound by its roster seat, working only through its own token-file grant (no CLI, no terminal): it asks the
+  // requester of network work it holds with requesterOf, through its own binding by default, and can start a request of its
+  // own. The work row and its receipt stand where the connector puts them when it imports a hub item.
+  describe("a hosted member's own grant", () => {
+    const WORK = "qitem-net-member-work";
+    let memberBinding: NetworkBinding;
+    beforeEach(async () => {
+      memberBinding = new NetworkBindingStore(db, home, undefined, undefined, queue).create({ session: MEMBER, hubUrl: "https://hub.example/mcp",
+        hubSeat: MEMBER_ADDRESS, token: "fixture-member-token", connection: MEMBER_CONNECTION, network: NETWORK });
+      items.set("hub-work", { qitemId: "hub-work", sourceSession: PEER, sourceConnection: PEER_CONNECTION, destinationSession: MEMBER_ADDRESS,
+        destinationConnection: MEMBER_CONNECTION, state: "in-progress", body: "Book a hall.", summary: "Book a hall", resolution: null, closureReason: null });
+      await queue.create({ qitemId: WORK, sourceSession: "daemon@kernel", destinationSession: MEMBER, body: "Book a hall.",
+        tags: [`network-binding:${memberBinding.id}`, "network-hub-item:hub-work"], nudge: false });
+      db.prepare("INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at) VALUES (?, ?, ?, ?)").run(WORK, memberBinding.id, "hub-work", new Date().toISOString());
+      queue.claim({ qitemId: WORK, destinationSession: MEMBER });
+    });
+    /** The member's MCP connection: a token-file grant for its seat on its rig, with no owner rights. */
+    const memberGrant = () => connect({ seat: MEMBER, access: { principal: "planner", owner: false, rigs: ["my-rig"], roots: [], workspace: false } },
+      new DaemonClient(url, { sessionName: MEMBER }));
+
+    // A question id shaped like a person's address: its answer releases under another key, so the work isn't returned by it. The
+    // follow-up says so, as the daemon's message does, and never promises the return (CodeRabbit I2bUi).
+    it("a question id shaped like a person's address: the follow-up doesn't promise the work back", async () => {
+      const { call } = await memberGrant();
+      const asked = await call("rig_network_request", { requesterOf: WORK, requestId: "lee@external", body: "Which hall do you prefer?" });
+      expect(asked.error, asked.text).toBe(false);
+      expect(asked.data.workWaiting).toBe(true);
+      expect(asked.data.workReturns).toBe(false);
+      expect(asked.data.followUp).not.toContain("returns to you pending");
+      expect(asked.data.followUp).toContain(`No separate waiting task is recorded: ${WORK} itself waits on this question, but its id has a person's address shape, so its answer won't return ${WORK} to you: once the answer is in, read it with rig_queue_show and qitemId equal to localQitemId, then release ${WORK} by hand, or ask under a plain id. `);
+    });
+
+    it("asks the requester of its own network work through its own binding by default, and is told the work itself waits", async () => {
+      const { call } = await memberGrant();
+      const asked = await call("rig_network_request", { requesterOf: WORK, requestId: "q-hall", body: "Which hall do you prefer?" });
+      // Red before: requesterOf wasn't in the tool's schema, and peer was required.
+      expect(asked.error, asked.text).toBe(false);
+      expect(asked.data).toMatchObject({ localQitemId: "q-hall", state: "sent", sourceSession: MEMBER });
+      expect(asked.data.continuationQitemId).toBeUndefined();
+      expect(asked.data.followUp).toContain(`No separate waiting task is recorded: ${WORK} itself waits on this question. When the question closes, ${WORK} returns to you pending: claim it again`);
+      expect(asked.data.workReturns).toBe(true);
+      expect(items.get(asked.data.hubQitemId)).toMatchObject({ requesterOf: "hub-work", destinationSession: PEER });
+      expect(creates).toBe(1);
+      expect(queue.getById(WORK)).toMatchObject({ state: "blocked", blockedOn: "q-hall" });
+      expect(queue.getById("q-hall")).toMatchObject({ sourceSession: MEMBER, destinationSession: "daemon@kernel", state: "blocked" });
+      // The requester answers: the question closes with the answer, and the work returns to the member pending.
+      Object.assign(items.get(asked.data.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "The smaller one." });
+      await reconcileNetworkRequests({ db, queueRepo: queue, bindings, home }, memberBinding, hub);
+      expect(queue.getById(WORK)?.state).toBe("pending");
+      const read = await call("rig_queue_show", { qitemId: "q-hall" });
+      expect(read.error).toBe(false);
+      expect(read.data.item).toMatchObject({ state: "done", resolution: "The smaller one." });
+      // The question retried once the work is back with the member: it no longer waits on the question, so nothing is
+      // promised back. Red before: the retry said the work returns to the member pending.
+      const late = await call("rig_network_request", { requesterOf: WORK, requestId: "q-hall", body: "Which hall do you prefer?" });
+      expect(late.error, late.text).toBe(false);
+      expect(late.data.state).toBe("sent");
+      expect(late.data.followUp).not.toContain("returns to you pending");
+      expect(late.data.followUp).toContain(`${WORK} isn't waiting on this question now, so this question won't return it to you.`);
+      expect(late.data.workWaiting).toBe(false);
+      expect(creates).toBe(1);
+    });
+
+    it("a refused question to the requester doesn't promise the work back", async () => {
+      const { call } = await memberGrant();
+      hubRefusal = new HubError("refused", "This network doesn't take questions to that requester.", "requester_unreachable");
+      const refused = await call("rig_network_request", { requesterOf: WORK, requestId: "q-refused", body: "Which hall do you prefer?" });
+      expect(refused.error).toBe(true);
+      const answer = JSON.parse(refused.text) as { state: string; message: string; followUp: string; workWaiting?: boolean };
+      expect(answer.state).toBe("refused");
+      // Red before: the daemon's words said the work returns to the member pending, though no answer is coming.
+      expect(answer.message).not.toContain("pending, to claim again");
+      expect(answer.followUp).not.toContain("returns to you pending");
+      expect(answer.followUp).toContain(`${WORK} isn't waiting on this question now, so this question won't return it to you.`);
+      expect(answer.workWaiting).toBe(false);
+      expect(queue.getById("q-refused")?.state).toBe("failed");
+      expect(queue.getById(WORK)?.blockedOn).not.toBe("q-refused");
+    });
+
+    it("takes exactly one of peer or requesterOf, and sends nothing otherwise", async () => {
+      const { call } = await memberGrant();
+      for (const route of [{ peer: PEER, requesterOf: WORK }, {}]) {
+        const refused = await call("rig_network_request", { requestId: "q-route", body: "Which hall?", ...route });
+        expect(refused.error).toBe(true);
+        expect(refused.data).toMatchObject({ code: "invalid_request_route",
+          message: "Give exactly one of peer (whom to ask on the network) or requesterOf (the network work whose requester to ask). Nothing was sent." });
+      }
+      expect(queue.getById("q-route")).toBeNull();
+      expect(creates).toBe(0);
+    });
+
+    it("a hub that doesn't support asking the requester is refused, and nothing is recorded", async () => {
+      requesterQuestions = false;
+      const { call } = await memberGrant();
+      const refused = await call("rig_network_request", { requesterOf: WORK, requestId: "q-old", body: "Which hall?" });
+      expect(refused.error).toBe(true);
+      expect(refused.data.code).toBe("requester_question_unsupported");
+      expect(queue.getById("q-old")).toBeNull();
+      expect(queue.getById(WORK)?.state).toBe("in-progress");
+      expect(creates).toBe(0);
+    });
+
+    it("another grant can't ask through the member's binding", async () => {
+      const outsider = await connect({ seat: "outsider@other", access: { principal: "outsider", owner: false, rigs: ["other"], roots: [], workspace: false } },
+        new DaemonClient(url, { sessionName: "outsider@other" }));
+      const denied = await outsider.call("rig_network_request", { binding: MEMBER, requesterOf: WORK, requestId: "q-outside", body: "Which hall?" });
+      expect(denied.error).toBe(true);
+      expect(denied.data.code).toBe("out_of_scope");
+      expect(queue.getById("q-outside")).toBeNull();
+      expect(creates).toBe(0);
+    });
+
+    it("can start a request of its own to a peer, with its own waiting task", async () => {
+      const { call } = await memberGrant();
+      const sent = await call("rig_network_request", { peer: PEER, requestId: "req-member", body: "Any hall ideas?" });
+      expect(sent.error, sent.text).toBe(false);
+      expect(sent.data).toMatchObject({ localQitemId: "req-member", state: "sent", sourceSession: MEMBER });
+      expect(queue.getById(sent.data.continuationQitemId)).toMatchObject({ destinationSession: MEMBER, state: "blocked", blockedOn: "req-member" });
+      expect(destinations).toEqual([PEER_CONNECTION]);
+    });
   });
 });

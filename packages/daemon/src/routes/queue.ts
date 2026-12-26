@@ -1739,7 +1739,9 @@ export function queueRoutes(opts: {
         const result = await originateNetworkRequest(deps, networkRow.binding, {
           peer: networkRow.address, requestId: createId ?? newQitemId(), body: body.body, summary: body.summary,
           caller: { sourceSession, ...recorded },
-          beforeRecord: () => {
+          beforeRecord: (existing) => {
+            // A receipt a competing call already recorded is answered as it was: these checks guard a new record only.
+            if (existing) return;
             const staged = stagedForPull();
             if (staged) throw staged;
             custodyHeld = switchCustody(c, sourceSession);

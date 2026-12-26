@@ -18,7 +18,8 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
-import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { bindingAddress, bindingMember, bindingSeat, isNetworkAddress, localSeatHasName, memberNameTaken, memberNotCarried, memberNotListed, NetworkBindingError,
+  readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
 import { defaultReadLocalImage } from "../gateway/slack/slack-delivery.js";
 import { imageTypeOf } from "../files/image-type.js";
@@ -121,9 +122,10 @@ export interface NetworkPassResult {
   unknown: number;
   /** The hub's stuck-sweep findings about items this binding holds, answered from the local item, never taken as work. */
   findingsAnswered: number;
-  /** Why the pass stopped early, if it did. `revoked` ended the binding; `no_session` left the hub's items pending;
-   *  `local` is a failure here, not the hub's. */
-  error?: HubError["kind"] | "credential" | "no_session" | "http_not_allowed" | "local" | "credential_changed" | "hub_ids" | "held";
+  /** Why the pass stopped early, if it did. `revoked` ended the binding; `no_session` (a seat), `not_listed` (a hosted
+   *  member no roster here lists now) and `name_taken` (a hosted member whose name a local seat now has) left the hub's
+   *  items pending; `local` is a failure here, not the hub's. */
+  error?: HubError["kind"] | "credential" | "no_session" | "not_listed" | "name_taken" | "http_not_allowed" | "local" | "credential_changed" | "hub_ids" | "held";
   /** The hub answered `grant_authority_unavailable` to a binding that has never had contact: still being set up. */
   settingUp?: boolean;
   /** This pass found that the binding takes work: the hub offers its queue list and the seat has a current address. */
@@ -172,13 +174,6 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     opts.signal?.removeEventListener("abort", onStop);
     await hub?.end().catch(() => {});
   }
-}
-
-/** The seat's current address: the node's latest session, as the queue's other node lookups read it. */
-function currentSession(db: Database.Database, nodeId: string): string | null {
-  const row = db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
-    .get(nodeId) as { session_name: string } | undefined;
-  return row?.session_name ?? null;
 }
 
 /** `queued_sent_at` and `pickup_sent_at` say a stage is reported, which isn't always that its note was sent: a stage the
@@ -299,8 +294,9 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   let hub: HubSession | null = null;
   try {
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
-    // Work goes to the seat at its current address. With no session there's nobody to give it to, so nothing is taken.
-    const destination = currentSession(deps.db, binding.nodeId);
+    // Work goes to the seat at its current address, or to a hosted member while a roster here lists it and no local seat
+    // has its name. With neither there's nobody to give it to, so nothing is taken.
+    const destination = bindingAddress(deps.db, binding, deps.queueRepo);
     // Taking work needs the hub's queue list. A grant for sending only (team, create and show) doesn't offer it; there's
     // no inbound work to take then, and the answers to the seat's requests are still read below. A tool list that can't
     // be read (anything but a refused credential) takes no work this pass, still reads the answers, and is reported.
@@ -417,8 +413,19 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       return { ...result, error: "hub_ids" };
     }
     if (!destination && inbound) {
-      deps.bindings.recordError(binding.id, `${binding.localSession} has no session here, so its hub items stay pending until it has one.`);
-      return { ...result, error: "no_session" };
+      const member = bindingMember(binding.nodeId);
+      if (member === null) {
+        deps.bindings.recordError(binding.id, `${binding.localSession} has no session here, so its hub items stay pending until it has one.`);
+        return { ...result, error: "no_session" };
+      }
+      // A local seat that took the member's name comes first, as it does at connect: the work would reach that seat.
+      if (localSeatHasName(deps.db, member)) {
+        deps.bindings.recordError(binding.id, memberNameTaken(member, binding.id, ", and its hub items stay pending"));
+        return { ...result, error: "name_taken" };
+      }
+      deps.bindings.recordError(binding.id, `${memberNotListed(member)}, so its hub items stay pending until a roster lists it again. `
+        + `If its seat was renamed, run rig network disconnect ${binding.id} and connect the new seat.`);
+      return { ...result, error: "not_listed" };
     }
     return result;
   } catch (error) {
@@ -485,6 +492,8 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
   if (!live()) return false;
   let outcome: string | null = null;
   try {
+    // A hosted member works its rows through MCP tools, not the CLI, so its item names the calls (seatSteps, memberSteps).
+    const steps = bindingMember(binding.nodeId) !== null ? memberSteps(localId, instructions) : seatSteps(localId, instructions, takesFiles);
     await deps.queueRepo.create({
       qitemId: localId,
       sourceSession: LOCAL_SOURCE,
@@ -500,17 +509,11 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         "",
         "---",
         // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords),
-        // and on a hub that takes files, the one file the close itself names (answerFile).
+        // and on a hub that takes files, the one file the close itself names (answerFile), whoever closes it.
         takesFiles
           ? "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one (if it can't go, the requester reads its name and why). The connector does not copy other notes, unrelated items or other files to the hub."
           : "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
-        // The seat's standing instructions for this network, which OpenRig gave it (network-instructions.ts), by their id.
-        instructions ? `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`
-          : "Put in your answer only what this seat's sharing instructions allow.",
-        `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
-        ...(takesFiles ? [`To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
-        `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
-        `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+        ...steps,
         "OpenRig returns the resolution to the hub item.",
       ].join("\n"),
       // The requester's connection rides beside its address, so a reader can follow the agent, not its name.
@@ -531,6 +534,34 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
       item.sourceConnection ?? full.sourceConnection ?? null).changes > 0;
   // Every stage note, queued included, goes out from reportBack, which marks it sent only once it lands.
   return inserted && outcome === null;
+}
+
+/** How a seat answers, and asks its requester, with the CLI. `instructions`: the seat's standing instructions for this
+ *  network, which OpenRig gave it (network-instructions.ts), by their id. `takesFiles`: the hub keeps a file with an
+ *  answer, so the seat is told how to name one on its close. */
+function seatSteps(localId: string, instructions: string | null, takesFiles: boolean): string[] {
+  return [
+    instructions ? `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`
+      : "Put in your answer only what this seat's sharing instructions allow.",
+    `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
+    ...(takesFiles ? [`To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
+    `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
+    `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+  ];
+}
+
+/** The same steps for a hosted member, as the MCP calls its grant offers. Its claim is what the requester hears as pickup.
+ *  There's no step for sending a file: a file its close names (evidenceRef) goes as a seat's does, but it must already be
+ *  inside a shared root here that the member's grant may attach from, and no MCP call puts one there. */
+function memberSteps(localId: string, instructions: string | null): string[] {
+  return [
+    instructions ? `Put in your answer only what this network's standing instructions allow: rig_queue_show with qitemId ${instructions} reads them.`
+      : "Put in your answer only what your sharing instructions allow.",
+    `Claim this item first (rig_queue_claim with qitemId ${localId}): your claim is what the requester hears as picked up.`,
+    `Answer by closing this item with your result: rig_queue_update with qitemId ${localId}, state done, closureReason no-follow-on and your answer as resolution.`,
+    `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "your sharing instructions"}.`,
+    `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig_network_request with requesterOf ${localId}, a requestId of your own for the question, and the question as body. Its person answers there; on a supporting hub this keeps this same work blocked on the question, and the answer returns it to you pending, to claim again and finish. Never ask only in a private note: nobody on the network sees it. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+  ];
 }
 
 /** An OpenRig hub's stuck sweep files a finding when a claimed item goes without a change past its threshold, and addresses
@@ -778,6 +809,9 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
   const mark = (column: "queued_sent_at" | "pickup_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
     deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE local_qitem_id = ?`)
       .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
+  // Who the hub hears holds the work here: a seat, or a hosted member (an agent outside a terminal).
+  const holder = bindingMember(binding.nodeId) !== null ? { queued: "the connected agent", pickup: "the connected agent" }
+    : { queued: "the connected local seat", pickup: "the local seat" };
   for (const receipt of open) {
     // Past the reporting share of the deadline: the rest keep their place for the next pass.
     if (performance.now() >= until) break;
@@ -801,12 +835,12 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // with the result, and were two of a result's five hub calls. A stage passed this way counts as reported.
       const ended = !end || FINAL.has(end.state);
       if (!receipt.queued_sent_at) {
-        if (!local.claimedAt && !ended) await hub.note(receipt.hub_qitem_id, "Queued for the connected local seat. Not picked up yet.");
+        if (!local.claimedAt && !ended) await hub.note(receipt.hub_qitem_id, `Queued for ${holder.queued}. Not picked up yet.`);
         mark("queued_sent_at", receipt);
       }
       if (!receipt.pickup_sent_at && local.claimedAt) {
         if (!ended) {
-          await hub.note(receipt.hub_qitem_id, `Picked up by the local seat at ${local.claimedAt}.`);
+          await hub.note(receipt.hub_qitem_id, `Picked up by ${holder.pickup} at ${local.claimedAt}.`);
           result.pickupsSent++;
         }
         mark("pickup_sent_at", receipt);
@@ -966,7 +1000,12 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   if (!binding) throw new NetworkBindingError("binding_not_found", `No network binding here is ${ref}; rig network status lists them.`, 404);
   const session = typeof input.session === "string" ? input.session.trim() : "";
   if (!session) throw new NetworkBindingError("invalid_seat", "Name the local seat to carry the binding to.");
+  // A hosted member's binding stays with the seat its roster names, and none is carried to a member: a member's rename is a
+  // disconnect and a new connect.
+  const member = bindingMember(binding.nodeId);
+  if (member !== null) throw memberNotCarried(binding.id, member, "binding", session);
   const to = resolveSessionNodeId(db, session);
+  if (!to && deps.queueRepo.isHostedMember(session)) throw memberNotCarried(binding.id, session, "target", session);
   if (!to) throw new NetworkBindingError("seat_not_found", `No local seat is named '${session}'.`, 404);
   if (!binding.installationId) {
     throw new NetworkBindingError("binding_not_held", `${binding.id} was connected with --hub, not through an account, so the network doesn't hold it and it isn't carried. Connect ${session} with rig network connect.`, 409);
@@ -996,7 +1035,7 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
     throw new NetworkBindingError("binding_waiting", `${binding.id} has no connection from the network yet, so there's nothing to carry it on. The account gives it at this daemon's next start; run this again then.`, 409);
   }
 
-  const from = currentSession(db, binding.nodeId) ?? binding.localSession;
+  const from = bindingSeat(db, binding.nodeId) ?? binding.localSession;
   // The names the old seat's work was addressed to: each session its node had, and the one it was bound as.
   const oldNames = new Set([...(db.prepare("SELECT DISTINCT session_name AS name FROM sessions WHERE node_id = ?").all(binding.nodeId) as Array<{ name: string }>)
     .map((row) => row.name), binding.localSession]);

@@ -1,7 +1,7 @@
 import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
-import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
+import { NetworkBindingError, NetworkBindingStore, bindingAddress, bindingMember } from "../domain/network/network-bindings.js";
 import { carryHeldBinding, networkClosedElsewhere } from "../domain/network/network-connector.js";
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
@@ -34,7 +34,8 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
-  const store = (c: Context) => new NetworkBindingStore(db(c), home);
+  // The queue says whether a seat with no node is a hosted member here, so the account and --hub connects can bind one.
+  const store = (c: Context) => new NetworkBindingStore(db(c), home, undefined, undefined, c.get("queueRepo" as never) as QueueRepository | undefined);
   const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs,
     onBindingEnded: (ended) => {
       const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
@@ -207,12 +208,29 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect }, target));
     } catch (error) { return refused(c, error); }
   });
+  // The one binding a name resolves to, by the store's own order (an id, a seat's current or older session name, an address),
+  // and the seat a request through it is recorded for now. A scoped caller checks its grant against that seat, then sends
+  // by the binding's id with that seat's node as `expectedNode`.
+  router.get("/bindings/:id", (c) => {
+    try {
+      const target = bound(c);
+      const deps = requestDeps(c);
+      const seat = bindingAddress(deps.db, target, deps.queueRepo) ?? bindingMember(target.nodeId) ?? target.localSession;
+      return c.json({ binding: { id: target.id, nodeId: target.nodeId, localSession: target.localSession, hubSeat: target.hubSeat, state: target.state }, seat });
+    } catch (error) { return refused(c, error); }
+  });
   router.post("/bindings/:id/requests", async (c) => {
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
       const target = bound(c);
       const deps = requestDeps(c);
+      // The node the caller checked its grant against: the binding must still be on it when the request is recorded (a carry
+      // moves a binding to another seat while the hub is asked), or nothing is recorded.
+      const expectedNode = typeof body.expectedNode === "string" && body.expectedNode ? body.expectedNode : null;
+      const moved = (): NetworkBindingError => new NetworkBindingError("binding_moved",
+        `${target.id} moved to another seat after this request was checked, so nothing was recorded. Send it again with the same requestId: it's checked against the seat the binding is on now.`, 409);
+      if (expectedNode && target.nodeId !== expectedNode) throw moved();
       // The same issued-address and attribution rules as queue create. Nothing changes the request's owner:
       // OpenRig keeps it until the hub answers; the caller reads that same id, not a second answer item.
       const tags = fromLocalClient(c) && Array.isArray(body.tags) ? body.tags.filter(isConversationKeyTag) : [];
@@ -222,6 +240,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
       const result = await originateNetworkRequest(deps, target, {
         peer: body.peer, peerConnection: body.peerConnection, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
+        // Checked for a new record and for a same-id receipt a competing call recorded meanwhile: neither is read or answered
+        // for this caller once the binding is on another node.
+        ...(expectedNode ? { beforeRecord: () => { if (deps.bindings.get(target.id)?.nodeId !== expectedNode) throw moved(); } } : {}),
         caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
           ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
       });
