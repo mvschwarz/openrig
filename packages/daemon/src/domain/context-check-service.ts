@@ -287,14 +287,15 @@ export function undoRepair(deps: CheckDeps, id: string, by: string | null = null
   const repair = readRepair(deps, id);
   if (!repair) return { ok: false, code: "not_found", message: "That repair isn't kept on this machine." };
   if (!repair.applied) return { ok: false, code: "not_applied", message: "That repair hasn't been applied, so there's nothing to undo.", repair };
-  const ctx = readSeatContext(deps.db, repair.rigId, repair.logicalId, { ...(deps.home ? { home: deps.home } : {}), ...(deps.assetsRoot ? { assetsRoot: deps.assetsRoot } : {}) });
-  if (!ctx) return { ok: false, code: "not_found", message: "That repair's seat isn't on this daemon now.", repair };
-  const refusal = allowedTarget(deps, repair, ctx);
-  if (refusal) return { ok: false, code: "not_allowed", message: `This repair can't change ${repair.file}. ${refusal}`, repair };
-  let text: string;
-  try { text = fs.readFileSync(repair.file, "utf8"); } catch (e) { return { ok: false, code: "write_failed", message: `${repair.file} can't be read: ${(e as Error).message}`, repair }; }
-  const lines = text.split("\n");
+  // Every refusal from here on leaves an applied line in place, so each says how to put it back by hand.
   const handBack = `Put line ${repair.line} of ${repair.file} back by hand if it should be: ${repair.before}`;
+  const ctx = readSeatContext(deps.db, repair.rigId, repair.logicalId, { ...(deps.home ? { home: deps.home } : {}), ...(deps.assetsRoot ? { assetsRoot: deps.assetsRoot } : {}) });
+  if (!ctx) return { ok: false, code: "not_found", message: `That repair's seat isn't on this daemon now. ${handBack}`, repair };
+  const refusal = allowedTarget(deps, repair, ctx);
+  if (refusal) return { ok: false, code: "not_allowed", message: `This repair can't change ${repair.file}. ${refusal} ${handBack}`, repair };
+  let text: string;
+  try { text = fs.readFileSync(repair.file, "utf8"); } catch (e) { return { ok: false, code: "write_failed", message: `${repair.file} can't be read: ${(e as Error).message}. ${handBack}`, repair }; }
+  const lines = text.split("\n");
   let at = lines[repair.line - 1] === repair.after ? repair.line - 1 : -1;
   if (at === -1) {
     const matches = lines.flatMap((l, i) => (l === repair.after ? [i] : []));
@@ -310,8 +311,8 @@ export function undoRepair(deps: CheckDeps, id: string, by: string | null = null
   if (at !== -1) {
     lines[at] = repair.before;
     const failed = writeLines(repair.file, lines, text, deps.moment);
-    if (failed === "changed") return { ok: false, code: "changed", message: `${repair.file} changed while the line was being put back, so it wasn't changed. Undo again to try once more.`, repair };
-    if (failed) return { ok: false, code: "write_failed", message: `${repair.file} can't be written: ${failed}`, repair };
+    if (failed === "changed") return { ok: false, code: "changed", message: `${repair.file} changed while the line was being put back, so it wasn't changed. Undo again to try once more, or: ${handBack}`, repair };
+    if (failed) return { ok: false, code: "write_failed", message: `${repair.file} can't be written: ${failed}. ${handBack}`, repair };
   }
   // The check first (it keeps the repairs it finds, this one again if the gap is back), then this record says it was undone.
   const recheck = checkSeat(deps, repair.rigId, repair.logicalId);
