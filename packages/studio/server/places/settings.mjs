@@ -127,6 +127,7 @@ async function notesChange(what, daemon, viewer, cfg, readBody) {
   if (cfg?.writes !== true) return [403, { ok: false, why: NOTES_WORDS.noWrites }];
   let b; try { b = JSON.parse(await readBody() || "null"); } catch { b = null; }
   const person = typeof b?.person === "string" && PERSON.test(b.person) ? b.person : null;
+  if (person && what === "save" && typeof b.text === "string" && b.text.length > 6144) return [413, { ok: false, why: NOTES_WORDS.tooLong }];
   if (!person || (what === "save" ? !(typeof b.text === "string" && b.text.length <= 6144 && typeof b.expect === "string" && b.expect.length <= 64) : !(typeof b.of === "string" && /^[0-9a-f]{1,64}$/.test(b.of))))
     return [400, { ok: false, why: NOTES_WORDS.bad }];
   if (notesActor(viewer) !== person) {

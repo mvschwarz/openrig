@@ -136,8 +136,8 @@ export function undoPersonNotes(personId: string, input: { of: string; by: strin
   if (badId(personId)) return { ok: false, code: "bad_id", error: `"${personId}" isn't a person id` };
   const now = readPersonNotes(personId, home);
   if (!now.ok) return now;
-  if (!input.of || input.of !== now.revision) return { ok: false, code: "stale", error: "that change isn't the current one any more; read the notes again" };
   if (!now.last) return { ok: false, code: "nothing_to_undo", error: "these notes have no recorded change to undo" };
+  if (!input.of || input.of !== now.revision) return { ok: false, code: "stale", error: "that change isn't the current one any more; read the notes again" };
   const before = now.history.at(-1);
   // The version before this change; with none (the first notes), undoing it clears them.
   const text = before ? before.text : "";

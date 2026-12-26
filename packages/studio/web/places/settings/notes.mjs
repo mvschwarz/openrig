@@ -23,7 +23,9 @@ export const BRING_WORDS = Object.freeze({
 });
 
 const when = (/** @type {unknown} */ at) => { const t = typeof at === "string" ? Date.parse(at) : NaN; return Number.isFinite(t) ? new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "at some point"; };
-const whoWords = (/** @type {any} */ change, /** @type {string | null} */ personId) => !change?.by ? "someone" : change.by === `${personId}@external` ? "you" : String(change.by).split("@")[0];
+// Who made a change: "you", a seat's name, or (a write with no sender, from outside any seat) someone outside a seat.
+const whoWords = (/** @type {any} */ change, /** @type {string | null} */ personId) => !change?.by ? "someone" : change.by === `${personId}@external` ? "you"
+  : !/^[A-Za-z0-9][\w.-]*@/.test(String(change.by)) ? "someone outside a seat" : String(change.by).split("@")[0];
 
 /** The page. @param {any} d the server's answer @param {{ editing: boolean, busy: boolean, said: { text: string, bad?: boolean } | null, draft: string | null, open: Set<string>, href: (id: string) => string }} st */
 export function bringTpl(d, st) {

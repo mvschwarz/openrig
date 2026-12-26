@@ -477,6 +477,10 @@ export class MissionControlWriteContract {
     let actionEntry: ReturnType<MissionControlActionLog["record"]> | null = null;
     const persistedEvents: PersistedEvent[] = [];
     this.db.transaction(() => {
+      // One signal of a kind per person and card: a second tap (a reload shows the pair again) is the same signal, answered with the first.
+      const earlier = this.db.prepare(`SELECT action_id FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ? AND action_verb = 'feedback'
+        AND json_extract(audit_notes_json, '$.signal') = ? ORDER BY acted_at LIMIT 1`).get(input.qitemId, input.actorSession, signal) as { action_id: string } | undefined;
+      if (earlier) { actionEntry = { actionId: earlier.action_id } as ReturnType<MissionControlActionLog["record"]>; return; }
       actionEntry = this.actionLog.record({
         actionVerb: "feedback", qitemId: input.qitemId, actorSession: input.actorSession, actedAt: evaluatedAt,
         beforeState: snapshot, afterState: snapshot, annotation: words, auditNotes: { ...(input.auditNotes ?? {}), signal },

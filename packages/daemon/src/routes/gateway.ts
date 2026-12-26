@@ -53,6 +53,9 @@ interface SubsystemHandle {
   releaseOutboundKey?: (key: string) => void;
 }
 
+/** A notes or signals request for someone the registry doesn't have, in words the CLI prints as they are. */
+const notFoundWords = (entityId: string) => `"${entityId}" isn't a person here. See who is with: rig gateway human list`;
+
 export function gatewayRoutes(opts: {
   home?: string;
   readiness?: (entityId: string, gatewayState: string) => Promise<HumanDeliveryReadiness | null>;
@@ -301,7 +304,7 @@ export function gatewayRoutes(opts: {
       const home = opts.home ?? OPENRIG_HOME;
       const registry = loadHumanRegistry(home);
       if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
-      if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId }, 404);
+      if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
       if (c.req.method === "GET") {
         const read = readPersonNotes(entityId, home);
         return read.ok ? c.json(read) : c.json({ ok: false, error: read.code, message: read.error }, read.code === "bad_id" ? 400 : 503);
@@ -348,7 +351,7 @@ export function gatewayRoutes(opts: {
     const home = opts.home ?? OPENRIG_HOME;
     const registry = loadHumanRegistry(home);
     if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
-    if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId }, 404);
+    if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
     const asked = c.req.query("since");
     const notes = readPersonNotes(entityId, home);
     const since = asked ?? (notes.ok && notes.last?.at ? notes.last.at : new Date(now().getTime() - 30 * 86_400_000).toISOString());
