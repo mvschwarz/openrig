@@ -141,6 +141,29 @@ describe("the launchd agent as the daemon's manager", () => {
     await expect(launchdManager(recording((key) => key.startsWith("launchctl print") ? printed("running") : ok("", 1, "Operation not permitted\n")).exec, 501, LABEL, PLIST, noWait).restart())
       .rejects.toThrow(`launchctl kill SIGTERM ${TARGET} exited 1: Operation not permitted`);
   });
+
+  it("restart: an answer launchctl print can't give after the SIGTERM counts as still there, so the daemon is started either way", async () => {
+    const unreadable = ok("", 1, "Operation not permitted\n");
+    // One answer that can't be read, then the daemon has gone: the restart goes on and starts the agent.
+    const prints = [printed("running"), unreadable, printed("not running"), printed("not running")];
+    const once = recording((key) => key.startsWith("launchctl print") ? prints.shift()! : ok());
+    await launchdManager(once.exec, 501, LABEL, PLIST, noWait).restart();
+    expect(once.keys()).toEqual([`launchctl print ${TARGET}`, `launchctl kill SIGTERM ${TARGET}`, `launchctl print ${TARGET}`, `launchctl print ${TARGET}`, `launchctl print ${TARGET}`, `launchctl kickstart ${TARGET}`]);
+    // None can be read until the budget: kickstart -k starts it, whether it exited or is still there.
+    let first = true;
+    const never = recording((key) => key.startsWith("launchctl print") ? (first ? (first = false, printed("running")) : unreadable) : ok());
+    await launchdManager(never.exec, 501, LABEL, PLIST, noWait).restart();
+    expect(never.keys()[1]).toBe(`launchctl kill SIGTERM ${TARGET}`);
+    expect(never.keys().at(-1)).toBe(`launchctl kickstart -k ${TARGET}`);
+  });
+
+  it("restart: when that kickstart -k fails too, it says the daemon may have stopped and how to start it", async () => {
+    let first = true;
+    const broken = recording((key) => key.startsWith("launchctl print") ? (first ? (first = false, printed("running")) : ok("", 1, "Operation not permitted\n"))
+      : key.startsWith("launchctl kickstart") ? ok("", 1, "Operation not permitted\n") : ok());
+    await expect(launchdManager(broken.exec, 501, LABEL, PLIST, noWait).restart()).rejects.toThrow(
+      `launchctl kickstart -k ${TARGET} exited 1: Operation not permitted. After SIGTERM, launchctl print ${TARGET} couldn't be read (launchctl print exited 1: Operation not permitted), so the daemon may have stopped: start it with rig daemon start. See: launchctl print ${TARGET}`);
+  });
 });
 
 describe("who starts this home's daemon, from the registration status reads", () => {

@@ -133,11 +133,16 @@ export function launchdManager(exec: StartupProbeDeps["exec"], uid: number, labe
         if (term.failure || term.code !== 0) throw new Error(`${ranWith(term, `launchctl kill SIGTERM ${target}`)}. See: launchctl print ${target}`);
         for (let waited = 0; ; waited += 250) {
           const now = await print();
-          if (now.loaded === "unknown") throw new Error(`launchctl print ${target} couldn't be read (${now.reason})`);
-          if (now.loaded === "no" || now.pid !== old) break;
+          // An answer that can't be read proves nothing either way: the daemon may have exited 0, which launchd doesn't
+          // start again, or still be shutting down. So it counts as still there, and kickstart -k at the budget starts it.
+          const unread = now.loaded === "unknown" ? now.reason ?? "launchctl print couldn't be read" : undefined;
+          if (!unread && (now.loaded === "no" || now.pid !== old)) break;
           if (waited >= DAEMON_STOP_WAIT_MS) {
             const killed = await exec("launchctl", ["kickstart", "-k", target], { timeoutMs: 30_000 });
-            if (killed.failure || killed.code !== 0) throw new Error(`${ranWith(killed, `launchctl kickstart -k ${target}`)}. See: launchctl print ${target}`);
+            if (killed.failure || killed.code !== 0) {
+              const down = unread ? ` After SIGTERM, launchctl print ${target} couldn't be read (${unread}), so the daemon may have stopped: start it with rig daemon start.` : "";
+              throw new Error(`${ranWith(killed, `launchctl kickstart -k ${target}`)}.${down} See: launchctl print ${target}`);
+            }
             return;
           }
           await wait(250);
