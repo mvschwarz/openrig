@@ -111,8 +111,8 @@ export interface RemoteRawOptions extends RemoteJsonDeps {
   headers?: Record<string, string>;
   /** Opt-in: "stream" returns the answer's bytes untouched as they arrive (`bodyStream`), never decoded or gathered first, for
    *  a file's raw bytes. `timeoutMs` then covers the far answer's headers; after them, the stream fails if a read waits more than
-   *  `timeoutMs` for the far side's next bytes (a stalled answer; a reader that pauses is never cut), and cancelling it aborts the
-   *  far request. */
+   *  `timeoutMs` for the far side's next bytes (a stalled answer), or if nobody reads it for `timeoutMs` after the headers; once
+   *  the first read has been made, a reader that pauses isn't cut. Cancelling it aborts the far request. */
   as?: "text" | "stream";
 }
 
@@ -322,7 +322,8 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
   if (opts.as === "stream") {
     // The headers came within the deadline. From here the deadline is a stall guard: it runs while a read waits on the far side
     // (and from the start until the first read, so a stream nobody reads is let go), and aborts the far request when that wait passes
-    // timeoutMs, which fails the stream. It never runs while the reader isn't asking. A reader that cancels aborts the far request too.
+    // timeoutMs, which fails the stream. After the first read, it's off while the reader isn't asking. A reader that cancels aborts the
+    // far request too.
     clearTimeout(timer);
     const contentType = res.headers.get("content-type") ?? "application/json";
     const headers = headersOf();
@@ -336,7 +337,8 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
     const bodyStream = new ReadableStream<Uint8Array>({
       start: () => { arm(); },
       pull: async (out) => {
-        // The guard runs while a read waits on the far side (and from the start until the first read), never while the reader isn't asking.
+        // The guard runs while a read waits on the far side (and, from start, until the first read); after a chunk arrives it's off
+        // while the reader isn't asking.
         arm();
         try {
           const { done, value } = await reader.read();
