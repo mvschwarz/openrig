@@ -120,19 +120,20 @@ Each slice directory carries:
 - **`SPEC.md`** — the one authored node file. Its frontmatter carries
   `intent:` and may carry `depends_on:` as a list of sibling work-node IDs;
   `depends_on` orders siblings and is never followed by the path-only context
-  trace. The body opens with the three convention sections, in this order and
-  with these exact headings:
+  trace. The body opens with `## Intent`, then the three sections Studio's
+  Work reads (the plan and proof shape, below):
   - **`## Intent`** — the recorded intent, verbatim. The UI projects this
     text as the INTENT section.
-  - **`## Mini-requirements`** — the concise, one-glance requirement tier
-    (numbered list). This is the human operator's first structured catchpoint;
-    approval starts here.
-  - **`## Proof contract`** — a checkbox list of promised deliverables (see
-    B1). The UI's DELIVERED section pairs each item with its proof.
-  - Since 2026-11-15 the scope audit also accepts, in place of those two lists,
-    a single `## Requirements` list of bullets that start `R<n>.` and carry
-    their proof after `Observable:`; the scaffold and `rig proof` still use the
-    two lists.
+  - **`## Requirements`** — one bullet per promise, numbered and carrying its
+    check: `- R1. <the promise>. Observable: <what someone could see or run>.`
+    This is the human operator's first structured catchpoint; approval starts
+    here, and each R pairs with its `## R<n>` section in PROOF.md.
+  - **`## Out of scope`** — what the slice deliberately doesn't do.
+  - **`## Plan basis`** — `- Record: <where the plan comes from>` and
+    `- Applies to: <what of it this slice covers>`.
+  - An older slice's `## Mini-requirements` (a numbered list) and
+    `## Proof contract` (a checkbox list, B1) still read in the scope audit,
+    `rig proof` and the review composer; new slices use the R list.
 - **`PROGRESS.md`** — the slice's current delivery state and retained outcome
   log. Record material changes with links to proof; historical checkboxes are
   testimony, not current acceptance authority. For a selected proof policy,
@@ -440,7 +441,60 @@ intent → mini-requirements + proof contract → (UI slices: mockups)
       → proof-lock (rig scope slice approve --scope delivery)
 ```
 
-## B1. The proof contract format
+## B0. Requirements and PROOF.md (the shape Studio reads)
+
+SPEC.md's `## Requirements` is the plan's list of promises; PROOF.md answers
+each one under its own heading. Studio's Work counts "N of M proven" from
+these. It doesn't count the older lists: an older numbered list shows as
+written, under "Requirements aren't numbered yet".
+
+```markdown
+## Requirements
+
+- R1. A new visitor can book a class. Observable: booking the 9:00 class shows it under My bookings.
+- R2. A booking can be cancelled up to an hour before. Observable: cancelling frees the place for the next visitor.
+```
+
+```markdown
+## R1
+Verdict: Proven
+Evidence:
+- proof/booking-confirmed.png
+How: A new visitor booked the 9:00 class and saw it under My bookings; checked on a phone-width window only.
+
+## R2
+Verdict: Changed
+Change:
+  kind: what
+  was: A booking can be cancelled up to an hour before.
+  to: A booking can be cancelled up to two hours before.
+  why: The studio needs the time to offer the place.
+  agreed: decision-20270115-1000-cancel-window
+Now: Not yet
+Evidence:
+How: Not tested yet.
+
+## Result
+
+Visitors can book classes; cancelling is next.
+```
+
+- Headings are exactly `## R<n>`, nothing after the number. `Verdict:` is
+  `Proven`, `Not yet`, `Changed` or `Dropped`.
+- An R keeps its number when its wording changes: `Verdict: Changed` with a
+  `Change:` block (`kind: what` needs `agreed:`; `kind: how`, an
+  implementation choice, needs only `why:`) and `Now: Proven | Not yet`. The
+  new wording goes into SPEC.md's R as well.
+- A dropped R is `Verdict: Dropped` with a `Change:` block holding `why:` and
+  `agreed:`; outside the block they aren't read, and Work shows the R as Not
+  known.
+- `Evidence:` lines are relative paths under `proof/`, URLs or work items.
+  `rig proof add <slice> … --evidences R1` records an artifact against an R.
+- A new slice's scaffold writes these sections with their guidance and an
+  example R1 inside comments, which neither the audit nor Studio reads: Work
+  shows a plan not yet written, with no sample words.
+
+## B1. The older proof contract format
 
 `## Proof contract` is a markdown checkbox list; each item is one promised
 deliverable, written as an observable outcome:

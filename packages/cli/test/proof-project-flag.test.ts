@@ -33,6 +33,30 @@ describe("rig proof --project (#132)", () => {
     await run(["show"]);
     expect(calls.map(c => c.url)).toEqual(["/api/proof?project=beta", "/api/proof?scope=m0%2Fslices%2F01-t001", "/api/proof"]);
   });
+  it("judge selects an item by its exact id before another item's text: #R2 is R2 even when R1's promise reads 'R2'", async () => {
+    readExtra = { items: [{ id: "R1", text: "R2", observable: null, index: 1, revision: "r1", judgment: null }, { id: "R2", text: "Cancel it.", observable: null, index: 2, revision: "r2", judgment: null }] };
+    await run(["judge", "m0/slices/01-t001#R2", "--verdict", "accept", "--reason", "seen"]);
+    expect(calls[1]!.body).toMatchObject({ item: "R2", expectedRevision: "r2" });
+  });
+  it("judge refuses a selector that names two checkbox items (one's id, another's position), and sends nothing", async () => {
+    readExtra = { items: [{ id: "item-a", text: "First.", index: 1, revision: "r1", judgment: null }, { id: "1", text: "Second.", index: 2, revision: "r2", judgment: null }] };
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    process.exitCode = undefined;
+    await run(["judge", "m0/slices/01-t001#1", "--verdict", "accept", "--reason", "seen"]);
+    expect(calls.filter(c => c.method === "POST")).toEqual([]);
+    expect(err.mock.calls.flat().join(" ")).toContain("names more than one item");
+    process.exitCode = undefined;
+  });
+  it("judge selects an R by its position before another R's text: #2 is R2 even when R1's promise reads '2'", async () => {
+    readExtra = { items: [{ id: "R1", text: "2", observable: null, index: 1, revision: "r1", judgment: null }, { id: "R2", text: "Cancel it.", observable: null, index: 2, revision: "r2", judgment: null }] };
+    await run(["judge", "m0/slices/01-t001#2", "--verdict", "accept", "--reason", "seen"]);
+    expect(calls[1]!.body).toMatchObject({ item: "R2", expectedRevision: "r2" });
+  });
+  it("judge matches an R's number whatever its case: #r2 is R2", async () => {
+    readExtra = { items: [{ id: "R1", text: "Book it.", observable: null, index: 1, revision: "r1", judgment: null }, { id: "R2", text: "Cancel it.", observable: null, index: 2, revision: "r2", judgment: null }] };
+    await run(["judge", "m0/slices/01-t001#r2", "--verdict", "accept", "--reason", "seen"]);
+    expect(calls[1]!.body).toMatchObject({ item: "R2", expectedRevision: "r2" });
+  });
   it("judge forwards --project on the preparation read and the judgment body", async () => {
     await run(["judge", "m0/slices/01-t001#i1", "--project", "alpha", "--verdict", "accept", "--reason", "seen", "--evidence", "proof/e.md"]);
     expect(calls[0]!.url).toBe("/api/proof?project=alpha&scope=m0%2Fslices%2F01-t001&evidence=proof%2Fe.md");

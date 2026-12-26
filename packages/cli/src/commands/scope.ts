@@ -548,7 +548,7 @@ function buildSliceCreateCommand(): Command {
           intent,
           depends_on: dependsOn,
         });
-        const proofBody = renderSliceProofTemplate({ id, title });
+        const proofBody = renderSliceProofTemplate({ id, title, slice: sliceFolder, mission: mission.name });
         const readmePath = path.join(sliceAbs, "SPEC.md");
         const proofPath = path.join(sliceAbs, "PROOF.md");
         let scaffoldCompleted = false;
@@ -2675,6 +2675,8 @@ function ensureSliceProofSurface(dir: string, rawId: unknown, fallbackName: stri
   fs.writeFileSync(proofPath, renderSliceProofTemplate({
     id: typeof rawId === "string" ? rawId : fallbackName,
     title: titleFromSlug(fallbackName.replace(/^\d+-/, "")),
+    slice: path.basename(dir),
+    mission: path.basename(path.dirname(path.dirname(dir))),
   }), "utf8");
 }
 

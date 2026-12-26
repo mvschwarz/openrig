@@ -95,6 +95,16 @@ export const GENERIC_SCAFFOLD_ACCEPTANCE: readonly string[] = [
   "Review approved",
 ];
 
+/** Whether a proof contract section authors anything: present, not blank once its HTML comments are removed (as Work removes them,
+ *  an unclosed one running to the end, until nothing changes, so a removal can't join two halves into a new comment), and not the
+ *  pristine scaffold. A section holding only a comment authors nothing. */
+export function isAuthoredContractSection(b: string | null): boolean {
+  if (b === null) return false;
+  let body = b, prev: string;
+  do { prev = body; body = body.replace(/<!--[\s\S]*?(?:-->|$)/g, ""); } while (body !== prev);
+  return body.trim() !== "" && !isPristineScaffoldSection(body);
+}
+
 /** KI-5.3-2 second-face follow-up (row e69daaef; r1 A3 confirmed) — the ONE
  *  proof-contract SOURCE-SELECTION home. Three readers (proof-add, review
  *  compose DELIVERED pairing, both scope-audit twins) previously derived the
@@ -106,16 +116,17 @@ export const GENERIC_SCAFFOLD_ACCEPTANCE: readonly string[] = [
  *    absent/pristine SPEC -> authored PRD -> "prd" (legacy fallback)
  *                         -> authored README -> "readme" (older fallback)
  *                         -> null
- *  "Authored" = present and NOT isPristineScaffoldSection. Consumers parse
+ *  "Authored" = isAuthoredContractSection (present, not blank or comment-only,
+ *  NOT isPristineScaffoldSection). Consumers parse
  *  items from the SELECTED source's body with their shipped parsers. */
 export function selectProofContractBody(args: {
   prdBody: string | null;
   specBody: string | null;
   readmeBody: string | null;
 }): { source: "prd" | "spec" | "readme" | null; body: string | null } {
-  const authored = (b: string | null): boolean => b !== null && !isPristineScaffoldSection(b);
-  if (authored(args.specBody)) return { source: "spec", body: args.specBody };
-  if (authored(args.prdBody)) return { source: "prd", body: args.prdBody };
-  if (authored(args.readmeBody)) return { source: "readme", body: args.readmeBody };
+  // A blank or comment-only section authors no contract, so the next source, or a slice's R list, stands.
+  if (isAuthoredContractSection(args.specBody)) return { source: "spec", body: args.specBody };
+  if (isAuthoredContractSection(args.prdBody)) return { source: "prd", body: args.prdBody };
+  if (isAuthoredContractSection(args.readmeBody)) return { source: "readme", body: args.readmeBody };
   return { source: null, body: null };
 }

@@ -16,13 +16,21 @@ depends_on: {{depends_on}}
 
 {{intent}}
 
-## Mini-requirements
+## Requirements
 
-1. [What a sufficient answer looks like. For research this may BE the whole plan.]
+<!-- One bullet per promise, numbered R1, R2, …: `- R1. <the promise>. Observable: <the check>.` Keep an R's number when its
+     wording changes (record the change in PROOF.md). Studio's Work reads this list: it counts each R against PROOF.md's `## R<n>`.
+     Pair each R with its proof via `rig proof add … --evidences R1` (media attached with `--media`).
+     For example: - R1. What a sufficient answer looks like. For research this may BE the whole plan. Observable: the findings file answers the question. -->
 
-## Proof contract
+## Out of scope
 
-- [ ] [The findings artifact answering the question — captured. Pair with proof via `rig proof add … --evidences` (media attached with `--media`).]
+<!-- - What this slice deliberately doesn't do. -->
+
+## Plan basis
+
+<!-- - Record: where the plan comes from: the ask, a decision or a plan document, as a link, a file path or a work item
+     - Applies to: what of it this slice covers -->
 
 ## Question
 

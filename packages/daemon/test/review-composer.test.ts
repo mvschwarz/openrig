@@ -930,3 +930,120 @@ describe("qitem-render-driver B — proof-contract continuation joins into one l
     expect(extractProofContract(contract("- [ ] [One promised deliverable]\n      [with a placeholder continuation]"))).toEqual([]);
   });
 });
+
+describe("a SPEC in Studio's plan shape (## Requirements with R items)", () => {
+  const spec = (requirements: string) => `---\nid: OPR.T.20\n---\n\n# Fixture\n\n## Intent\n\nThe person's words.\n\n## Requirements\n\n${requirements}\n\n## Out of scope\n\n- [What this slice deliberately doesn't do.]\n`;
+
+  it("reads its R list as the authored plan, shown as the concise text", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- R1. Book a class. Observable: it shows under My bookings.") }));
+    expect(r.phase).toBe("spec");
+    expect(r.plan.concise.text).toContain("R1. Book a class.");
+  });
+
+  it("counts an R written as Studio's Work counts it (R1) or R1 -)", () => {
+    for (const line of ["- R1) Book a class. Observable: it shows.", "- R1 - Book a class. Observable: it shows."]) {
+      expect(composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec(line) })).phase, line).toBe("spec");
+    }
+  });
+
+  it("leaves the pristine scaffold's R example, inside its comment, unauthored", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("<!-- One bullet per promise.\n     For example: - R1. What the person gets. Observable: what someone could see. -->") }));
+    expect(r.phase).toBe("intent");
+    expect(r.plan.concise.text).toBeNull();
+  });
+
+  it("leaves a commented-out R unauthored, as Work does", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("<!--\n- R1. Book a class. Observable: it shows.\n-->") }));
+    expect(r.phase).toBe("intent");
+  });
+
+  it("leaves an older bracketed R hint unauthored", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- [R1. What the person gets, in their words. Observable: what someone could see.]") }));
+    expect(r.phase).toBe("intent");
+    expect(r.plan.concise.text).toBeNull();
+  });
+  it("counts a bold R label, as Work does", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- **R1**. Book a class. Observable: it appears.") }));
+    expect(r.phase).toBe("spec");
+    expect(r.plan.concise.text).toContain("**R1**. Book a class.");
+  });
+
+  it("leaves an R inside a fenced example unauthored, as Work does", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("```md\n- R1. Example. Observable: example.\n```") }));
+    expect(r.phase).toBe("intent");
+    expect(r.plan.concise.text).toBeNull();
+  });
+
+  it("reads a one-word qualified heading (Key requirements) as the requirements, as Work does", () => {
+    const readme = spec("- R1. Book a class. Observable: it shows.").replace("## Requirements", "## Key requirements");
+    expect(composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme })).phase).toBe("spec");
+  });
+
+  it("its R items are DELIVERED's promises: an artifact naming R1 covers it, and the uncovered R counts as missing proof", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, artifacts: [artifact({ artifactType: "qa", evidences: ["R1"] })],
+      readme: spec("- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.") }));
+    expect(r.delivered.items.map((i) => [i.promised.text, i.verified === "missing"])).toEqual([["Book a class.", false], ["Cancel it.", true]]);
+    expect(r.needsYou.items.find((i) => i.derived?.kind === "insufficient-proof")!.derived!.evidence).toContain("1 of 2");
+  });
+
+  it("an IMPLEMENTATION-PRD.md with no proof contract section leaves the R list as DELIVERED's promises", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: "# Plan\n\n## Approach\n\nA booking form.\n",
+      readme: spec("- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.") }));
+    expect(r.delivered.items.map((i) => i.promised.text)).toEqual(["Book a class.", "Cancel it."]);
+  });
+
+  it("an R named by its position as rig proof add reads it (01 is the first R) is covered", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, artifacts: [artifact({ artifactType: "qa", evidences: ["01"] })],
+      readme: spec("- R7. Book a class. Observable: it shows.\n- R8. Cancel it. Observable: the place frees.") }));
+    expect(r.delivered.items.map((i) => [i.promised.text, i.verified === "missing"])).toEqual([["Book a class.", false], ["Cancel it.", true]]);
+  });
+
+  it("a Proof contract that holds only a comment authors nothing: the R list stays DELIVERED's promises", () => {
+    for (const prd of [null, "# Plan\n\n## Proof contract\n\n<!-- checkboxes go here -->\n"]) {
+      const readme = spec("- R1. Book a class. Observable: it shows.") + "\n## Proof contract\n\n<!-- checkboxes go here -->\n";
+      const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd, readme }));
+      expect(r.delivered.items.map((i) => i.promised.text), String(prd)).toEqual(["Book a class."]);
+    }
+  });
+
+  it("a Proof contract holding the scaffold placeholder and a comment authors nothing: the R list stays DELIVERED's promises", () => {
+    const readme = spec("- R1. Book a class. Observable: it shows.") + "\n## Proof contract\n\n<!-- checkboxes go here -->\n- [ ] [One promised deliverable]\n";
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme }));
+    expect(r.delivered.items.map((i) => i.promised.text)).toEqual(["Book a class."]);
+  });
+
+  it("a number names the R at that position, even when another R's promise is that number", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, artifacts: [artifact({ artifactType: "qa", evidences: ["2"] })],
+      readme: spec("- R1. 2 **Observable:** the number shows.\n- R2. Cancel it. Observable: the place frees.") }));
+    expect(r.delivered.items.map((i) => [i.promised.text, i.verified === "missing"])).toEqual([["2", true], ["Cancel it.", false]]);
+  });
+
+  it("an authored checkbox contract in a README.md beside the SPEC.md wins over the R list, as the judge and rig proof add read it", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, legacyReadme: "# Old\n\n## Proof contract\n\n- [ ] The form saves a booking.\n",
+      readme: spec("- R1. Book a class. Observable: it shows.") }));
+    expect(r.delivered.items.map((i) => i.promised.text)).toEqual(["The form saves a booking."]);
+  });
+
+  it("a bold R label that wraps onto the next line is still an R, as Work reads it", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null,
+      readme: spec("- **R1. Book\n  a class.** Observable: booking visible.\n- R2. Cancel. Observable: cancellation visible.") }));
+    expect(r.delivered.items.map((i) => i.promised.text)).toEqual(["Book a class.", "Cancel."]);
+  });
+
+  it("a blank proof contract heading in the PRD authors nothing: an authored README contract beside the SPEC.md wins, as rig proof add reads it", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: "# Plan\n\n## Proof contract\n\n## Approach\n\nA form.\n",
+      legacyReadme: "# Old\n\n## Proof contract\n\n- [ ] The form saves a booking.\n", readme: spec("- R1. Book a class. Observable: it shows.") }));
+    expect(r.delivered.items.map((i) => i.promised.text)).toEqual(["The form saves a booking."]);
+  });
+
+  it("a ref by text covers only the first R with that promise, as rig proof add resolves it", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, artifacts: [artifact({ artifactType: "qa", evidences: ["Book a class."] })],
+      readme: spec("- R1. Book a class. Observable: it shows under My bookings.\n- R2. Book a class. Observable: an email confirms it.") }));
+    expect(r.delivered.items.map((i) => i.verified === "missing")).toEqual([false, true]);
+  });
+
+  it("shows the plan's media from its R list", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- R1. A booking panel like ![mockup](mockups/panel.png). Observable: it shows.") }));
+    expect(r.plan.concise.media.map((m) => m.src)).toEqual(expect.arrayContaining([expect.stringContaining("mockups/panel.png")]));
+  });
+});

@@ -39,6 +39,113 @@ function fixture() {
 }
 
 describe("attributed proof judgments and derived readiness", () => {
+  it("a slice in Studio's plan shape (SPEC.md R items, no checkbox contract): its Rs are the judged items, and DELIVERED follows them", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n<!-- For example: - R9. Not a promise. -->\n- R1. Book a class. Observable: it shows under My bookings.\n- **R2.** Cancel it. Observable: the place frees.\n");
+    const before = readSliceReadiness(f.alpha);
+    expect(before.issues).not.toContain("No authored proof contract");
+    expect(before.items.map((i) => [i.id, i.text])).toEqual([["R1", "Book a class."], ["R2", "Cancel it."]]);
+    const r1 = before.items[0]!;
+    f.judge({ scope: "trial/slices/01-alpha", item: "R1", verdict: "accept", reason: "Booked and saw it", evidence: ["proof/evidence.md"], expectedRevision: r1.revision, expectedPrevious: null });
+    const after = readSliceReadiness(f.alpha);
+    expect(after.items.find((i) => i.id === "R1")!.state).toBe("accepted");
+    expect(after.items.find((i) => i.id === "R2")!.state).toBe("pending");
+  });
+
+  it("an exact R id selects that R, even when an earlier R's promise is that id: the judgment is recorded on R2, not R1", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. R2 **Observable:** the alias shows.\n- R2. Cancel it. Observable: the place frees.\n");
+    const before = readSliceReadiness(f.alpha);
+    expect(before.items.map((i) => [i.id, i.text])).toEqual([["R1", "R2"], ["R2", "Cancel it."]]);
+    const r2 = before.items[1]!;
+    const { judgment } = f.judge({ scope: "trial/slices/01-alpha", item: "R2", verdict: "accept", reason: "Cancelled and saw it free", evidence: ["proof/evidence.md"], expectedRevision: r2.revision, expectedPrevious: null });
+    expect(judgment.itemId).toBe("R2");
+    const after = readSliceReadiness(f.alpha);
+    expect(after.items.find((i) => i.id === "R2")!.state).toBe("accepted");
+    expect(after.items.find((i) => i.id === "R1")!.state).toBe("pending");
+  });
+
+  it("an R's citation is its own line in SPEC.md, never an earlier example (commented or fenced) that repeats it", () => {
+    const f = fixture();
+    const spec = "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n<!-- For example:\n- R1. Book a class. Observable: it shows. -->\n```md\n- R2. Cancel it. Observable: the place frees.\n```\n- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.\n";
+    f.write(join(f.alpha, "SPEC.md"), spec);
+    const lines = spec.split("\n"), at = (text: string) => lines.lastIndexOf(text) + 1;
+    expect(readSliceReadiness(f.alpha).items.map((i) => [i.id, i.source])).toEqual([
+      ["R1", { file: "SPEC.md", line: at("- R1. Book a class. Observable: it shows.") }], ["R2", { file: "SPEC.md", line: at("- R2. Cancel it. Observable: the place frees.") }]]);
+  });
+
+  it("a comment inside a wrapped bold R label is removed as Work removes it: both Rs are judged, each cited at its own line", () => {
+    const f = fixture();
+    const spec = "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- **R1. Book <!-- a note\nover two lines -->a class.** Observable: booking visible.\n- R2. Cancel. Observable: cancellation visible.\n";
+    f.write(join(f.alpha, "SPEC.md"), spec);
+    const lines = spec.split("\n");
+    expect(readSliceReadiness(f.alpha).items.map((i) => [i.id, i.text, i.source.line])).toEqual([
+      ["R1", "Book a class.", lines.findIndex((l) => l.startsWith("- **R1.")) + 1], ["R2", "Cancel.", lines.findIndex((l) => l.startsWith("- R2.")) + 1]]);
+  });
+
+  it("an accepted R asks for a new judgment when its Observable check changes, as when its promise does", () => {
+    const f = fixture();
+    const spec = (check: string) => `---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: ${check}\n`;
+    f.write(join(f.alpha, "SPEC.md"), spec("it shows under My bookings."));
+    const r1 = readSliceReadiness(f.alpha).items[0]!;
+    f.judge({ scope: "trial/slices/01-alpha", item: "R1", verdict: "accept", reason: "Booked and saw it", evidence: ["proof/evidence.md"], expectedRevision: r1.revision, expectedPrevious: null });
+    expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("accepted");
+    f.write(join(f.alpha, "SPEC.md"), spec("an email confirms it."));
+    expect(readSliceReadiness(f.alpha).items[0]!.state).not.toBe("accepted");
+  });
+
+  it("an IMPLEMENTATION-PRD.md with no proof contract section leaves the slice's R list as its promises", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.\n");
+    f.write(join(f.alpha, "IMPLEMENTATION-PRD.md"), "# Plan\n\n## Approach\n\nA booking form.\n");
+    expect(readSliceReadiness(f.alpha).items.map((i) => i.id)).toEqual(["R1", "R2"]);
+  });
+
+  it("a Proof contract that holds only a comment authors nothing: the slice's R list is what's judged", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n\n## Proof contract\n\n<!-- checkboxes go here -->\n");
+    expect(readSliceReadiness(f.alpha).items.map((i) => i.id)).toEqual(["R1"]);
+  });
+
+  it("a selector that names two checkbox items (one's id, another's position) is refused; each form alone still selects", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Proof contract\n- [ ] First promise.\n- [ ] Second promise. <!-- proof-item: 1 -->\n");
+    const [first, second] = readSliceReadiness(f.alpha).items;
+    const judge = (item: string, rev: string) => f.judge({ scope: "trial/slices/01-alpha", item, verdict: "accept", reason: "seen", evidence: ["proof/evidence.md"], expectedRevision: rev, expectedPrevious: null });
+    expect(() => judge("1", second!.revision)).toThrow("names more than one item");
+    expect(judge("First promise.", first!.revision).judgment.itemId).toBe(first!.id);
+    expect(judge("2", second!.revision).judgment.itemId).toBe("1");
+  });
+
+  it("a number names the R at that position, even when an earlier R's promise is that number", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. 2 **Observable:** the number shows.\n- R2. Cancel it. Observable: the place frees.\n");
+    const r2 = readSliceReadiness(f.alpha).items[1]!;
+    expect(f.judge({ scope: "trial/slices/01-alpha", item: "2", verdict: "accept", reason: "seen", evidence: ["proof/evidence.md"], expectedRevision: r2.revision, expectedPrevious: null }).judgment.itemId).toBe("R2");
+  });
+
+  it("an R's number is matched whatever its case, as an evidence ref reads it: r1 judges R1", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n");
+    const r1 = readSliceReadiness(f.alpha).items[0]!;
+    expect(f.judge({ scope: "trial/slices/01-alpha", item: "r1", verdict: "accept", reason: "seen", evidence: ["proof/evidence.md"], expectedRevision: r1.revision, expectedPrevious: null }).judgment.itemId).toBe("R1");
+  });
+
+  it("a checkbox item and an R that share an id keep their own judgments: restoring the checkbox contract restores its acceptance", () => {
+    const f = fixture(), file = join(f.alpha, "SPEC.md");
+    const checkbox = "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Proof contract\n- [ ] Book a class. <!-- proof-item: R1 -->\n";
+    f.write(file, checkbox);
+    f.judge();
+    expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("accepted");
+    f.write(file, "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n");
+    const r = readSliceReadiness(f.alpha).items[0]!;
+    expect([r.id, r.judgment]).toEqual(["R1", null]);
+    f.judge({ ...f.input(), verdict: "reject", evidence: undefined });
+    expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("rejected");
+    f.write(file, checkbox);
+    expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("accepted");
+  });
+
   it("prepares the same evidence identity that judgments use in nested mission roots", async () => {
     const f = fixture(), nested = join(f.root, "work", "initiatives");
     fs.mkdirSync(join(f.root, "work"));

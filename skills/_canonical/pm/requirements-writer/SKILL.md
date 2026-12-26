@@ -64,7 +64,18 @@ depends_on: []
 ## Intent
 [Why this matters. Who feels the pain. 2-4 sentences.]
 
-## Mini-requirements
+## Requirements
+- R1. [A promise, as the person would see it]. Observable: [the check someone could see or run that shows it]
+- R2. [Another promise]. Observable: [its check]
+
+## Out of scope
+- [What is NOT included]
+
+## Plan basis
+- Record: [where this plan comes from: the ask, a decision or a document, as a link, a file or a work item]
+- Applies to: [what of it this slice covers]
+
+## Detail
 
 ### Target Personas
 - **Primary**: [Role]
@@ -83,21 +94,16 @@ depends_on: []
 ### Business Rules
 1. When [condition], then [behavior].
 
-### Scope
-
 ### In Scope
 - [What this feature covers]
 
-### Explicitly Out of Scope
-- [What is NOT included]
-
 ### Open Questions
 - [ ] [Unresolved question]
-
-## Proof contract
-
-- [ ] [Observable outcome that demonstrates the slice worked]
 ```
+
+Studio's Work counts each `R<n>` against a `## R<n>` section in the slice's PROOF.md (the `mission-slice-sop`
+skill has its shape). Keep every R on one bullet with its `Observable:`; personas, stories and criteria go under
+`## Detail`, never under `## Requirements`, where an unnumbered bullet makes the plan uncountable.
 
 `depends_on` contains only same-parent dot-IDs and means advisory sibling build-order.
 A stale or missing edge is reported by graph readers; it never blocks or crashes work.

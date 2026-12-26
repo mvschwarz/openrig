@@ -173,11 +173,18 @@ export function renderSliceProgressTemplate(sliceName: string): string {
 export interface SliceProofRenderOpts {
   id: string;
   title: string;
+  /** The slice's folder and its mission's name, for the example `rig proof add <folder> --mission <mission>` (a slice id isn't found). */
+  slice?: string;
+  mission?: string;
 }
+
+/** A value as one shell word for the example command: as is when it's plain, else single-quoted (a folder name with a space). */
+const shellWord = (v: string): string => (/^[A-Za-z0-9._\/@:+=,-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`);
 
 export function renderSliceProofTemplate(opts: SliceProofRenderOpts): string {
   const raw = fs.readFileSync(resolveTemplate("proof.md"), "utf8");
-  return replacePlaceholders(raw, { id: opts.id, title: opts.title });
+  return replacePlaceholders(raw, { id: opts.id, title: opts.title,
+    slice: opts.slice ? shellWord(opts.slice) : "<slice folder>", mission: opts.mission ? shellWord(opts.mission) : "<mission>" });
 }
 
 /** Convert a folder-slug to a title-cased display name. */
