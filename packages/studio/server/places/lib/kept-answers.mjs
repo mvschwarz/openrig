@@ -1,0 +1,70 @@
+// Work's last good answers, kept on disk so a Studio that just started (every update restarts it) draws the last good Work at once and
+// refreshes behind it, as it already does for an answer kept in memory (work.mjs servedMissions, served=1 then join=1). With projects on
+// paired machines, the first Work after a restart otherwise waits for a cold projects scan and a cold read of each project, often
+// most of a minute each, with nothing drawn.
+//
+// Only a convenience: a missing, unreadable or foreign file is no answer (the read goes on as before), and nothing here is authoritative
+// (the next read replaces it). One file, work-kept.json, beside the Studio's own records (data/studio-ui); written only by the Studio that
+// holds those records' writer lock (store.mjs), atomically (temp file, then rename), a few seconds after a change, and size-capped:
+// the oldest answers go first, and one answer too large to keep isn't kept.
+import fs from "node:fs";
+import path from "node:path";
+import { storeFor } from "./context.mjs";
+
+export const KEPT_FILE = "work-kept.json";
+const SCHEMA = "openrig.studio-work-kept.v1";
+export const KEPT_MAX_BYTES = 8 * 1024 * 1024, KEPT_ONE_MAX_BYTES = 2 * 1024 * 1024;
+export let KEPT_WRITE_MS = 3_000;
+/** Tests: a shorter wait before a write. @param {number} ms */
+export const setKeptWrite = (ms) => { KEPT_WRITE_MS = ms; };
+const all = new Map();   // file -> { data: { schema, projects: {}, missions: {} }, timer }
+
+/** The keep for this Studio's data folder (the folder its records use), or one that keeps nothing when it has none.
+ *  @param {any} cfg @param {{ writable?: () => boolean }} [o] */
+export function keptAnswers(cfg, { writable } = {}) {
+  const dir = cfg?.dataDir ?? (cfg?.studioDir ? path.join(cfg.studioDir, "data", "studio-ui") : null);
+  if (!dir) return { get: () => null, put: () => {} };
+  const file = path.join(String(dir), KEPT_FILE);
+  const canWrite = writable ?? (() => { try { return storeFor(cfg).writable === true; } catch { return false; } });
+  if (!all.has(file)) all.set(file, { data: load(file), timer: null });
+  const e = /** @type {{ data: any, timer: any }} */ (all.get(file));
+  return {
+    /** @param {"projects" | "missions"} kind @param {string} key @returns {{ at: number, value: any } | null} */
+    get(kind, key) { const v = e.data[kind]?.[key]; return v && typeof v.at === "number" && v.value && typeof v.value === "object" ? v : null; },
+    /** @param {"projects" | "missions"} kind @param {string} key @param {any} value @param {number} at */
+    put(kind, key, value, at) {
+      if (!canWrite()) return;   // a Studio that can't write keeps nothing here (its answers stay in memory as before, bounded there)
+      let size = 0; try { size = Buffer.byteLength(JSON.stringify(value)); } catch { return; }
+      if (size > KEPT_ONE_MAX_BYTES) { delete e.data[kind][key]; return; }
+      delete e.data[kind][key]; e.data[kind][key] = { at, value };   // re-added last: the newest is kept longest
+      if (e.timer) return;
+      e.timer = setTimeout(() => { e.timer = null; if (canWrite()) save(file, e.data); }, KEPT_WRITE_MS);
+      e.timer.unref?.();
+    },
+  };
+}
+/** @param {string} file */
+function load(file) {
+  const empty = { schema: SCHEMA, projects: {}, missions: {} };
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!j || j.schema !== SCHEMA || typeof j.projects !== "object" || typeof j.missions !== "object" || !j.projects || !j.missions) return empty;
+    return { schema: SCHEMA, projects: j.projects, missions: j.missions };
+  } catch { return empty; }
+}
+/** Under the cap: the oldest answers (of either kind) go first. Then a temp file and a rename, so a reader never sees half a file.
+ *  @param {string} file @param {any} data */
+function save(file, data) {
+  try {
+    let text = JSON.stringify(data);
+    if (Buffer.byteLength(text) > KEPT_MAX_BYTES) {
+      const order = ["projects", "missions"].flatMap((k) => Object.entries(data[k]).map(([key, v]) => ({ k, key, at: /** @type {any} */ (v).at }))).sort((a, b) => a.at - b.at);
+      while (order.length && Buffer.byteLength(text) > KEPT_MAX_BYTES) { const o = /** @type {any} */ (order.shift()); delete data[o.k][o.key]; text = JSON.stringify(data); }
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, text, { mode: 0o600 }); fs.renameSync(tmp, file);
+  } catch { /* a keep that can't be written is only a slower next start */ }
+}
+/** Tests: forget what's loaded (the file stays), and any pending write. */
+export const _forgetKept = () => { for (const e of all.values()) if (e.timer) clearTimeout(e.timer); all.clear(); };

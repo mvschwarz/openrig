@@ -1,0 +1,83 @@
+// Work's last good answers survive a restart (server/places/lib/kept-answers.mjs): the first Work after a Studio starts draws its last
+// good projects and plans at once, saying it's updating, and refreshes behind, instead of a blank Work while cold reads run.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { keptAnswers, setKeptWrite, _forgetKept, KEPT_FILE, KEPT_ONE_MAX_BYTES } from "../server/places/lib/kept-answers.mjs";
+import { servedMissions, _forgetMissions, _forgetProjects, handle } from "../server/places/work.mjs";
+import { _closeStores } from "../server/places/lib/context.mjs";
+import { projectsThen } from "../web/places/work/index.mjs";
+
+const dirs = [];
+const tmp = (p) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), p)); dirs.push(d); return d; };
+const settle = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+test.beforeEach(() => { setKeptWrite(5); _forgetKept(); _forgetMissions(); _forgetProjects(); });
+test.afterEach(() => { _forgetKept(); _closeStores(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+
+test("the keep: written by the records' writer only, read back after a restart, an answer too large isn't kept, a foreign file is none", async () => {
+  const dataDir = tmp("kept-");
+  const reader = keptAnswers({ dataDir }, { writable: () => false });
+  reader.put("missions", "k", { ok: true, missions: ["a"] }, 1000);
+  await settle(); assert.ok(!fs.existsSync(path.join(dataDir, KEPT_FILE)), "not the writer: nothing written");
+  assert.equal(reader.get("missions", "k"), null, "and nothing held in memory either (a reader's keep stays empty)");
+  _forgetKept();
+  const k = keptAnswers({ dataDir }, { writable: () => true });
+  k.put("missions", "k", { ok: true, missions: ["a"] }, 1000);
+  k.put("missions", "big", { ok: true, blob: "x".repeat(KEPT_ONE_MAX_BYTES + 1) }, 1001);
+  await settle();
+  _forgetKept();   // a restart
+  const again = keptAnswers({ dataDir }, { writable: () => true });
+  assert.deepEqual(again.get("missions", "k"), { at: 1000, value: { ok: true, missions: ["a"] } });
+  assert.equal(again.get("missions", "big"), null, "too large: not kept");
+  assert.equal((fs.statSync(path.join(dataDir, KEPT_FILE)).mode & 0o777).toString(8), "600");
+  fs.writeFileSync(path.join(dataDir, KEPT_FILE), JSON.stringify({ schema: "something-else", missions: { k: { at: 1, value: {} } }, projects: {} }));
+  _forgetKept();
+  assert.equal(keptAnswers({ dataDir }).get("missions", "k"), null, "another file's shape is no answer");
+  assert.equal(keptAnswers({}).get("missions", "k"), null, "no data folder: keeps nothing");
+});
+
+test("a project's missions after a restart: its last good answer at once, with when it was read, while one read runs behind", async () => {
+  const store = new Map(), kept = { get: (_k, key) => store.get(key) ?? null, put: (_k, key, value, at) => store.set(key, { at, value }) };
+  const before = Date.now() - 60_000;
+  await servedMissions("p", async () => ({ ok: true, missions: ["read before"] }), before, { kept });
+  assert.equal(store.get("p").at, before, "a good answer is kept");
+  _forgetMissions();   // a restart: memory empty, the keep stays
+  let open; const slow = new Promise((r) => { open = r; });
+  const now = Date.now(), first = await servedMissions("p", async () => { await slow; return { ok: true, missions: ["read now"] }; }, now, { kept });
+  assert.deepEqual(first.missions, ["read before"]); assert.equal(first.servedAt, new Date(before).toISOString());
+  const joined = servedMissions("p", async () => ({ ok: true, missions: ["a second read"] }), now, { join: true, kept });
+  open(); assert.deepEqual((await joined).missions, ["read now"], "join=1 takes the read the served answer started");
+  assert.deepEqual(store.get("p").value.missions, ["read now"], "and that answer is kept");
+});
+
+test("the projects list after a restart: the last good list at once (servedAt) while the scan runs; join=1 waits for that scan", async () => {
+  const root = tmp("kept-projects-"), dataDir = tmp("kept-data-");
+  const p = path.join(root, "projects/shop"); fs.mkdirSync(p, { recursive: true });
+  fs.writeFileSync(path.join(p, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: shop\n  name: Shop\n");
+  const cfg = { daemon: "http://invented", daemonId: `kept-${path.basename(root)}`, dataDir, roots: { workspace: root } };
+  const ask = async (q = "") => { let body; const u = new URL(`http://x/api/places/work/projects${q}`);
+    await handle({ method: "GET", url: u.href }, {}, { path: "/projects", cfg, viewer: { owner: true, entityId: "maya" },
+      json: (_req, _res, value) => { body = value; return true; }, daemon: async () => ({ status: 200, body: [] }) });
+    return body; };
+  const first = await ask();
+  assert.deepEqual(first.projects, ["shop"]); assert.equal(first.servedAt, undefined, "a first scan is current");
+  await settle();
+  _forgetProjects(); _forgetKept();   // a restart
+  const served = await ask();
+  assert.deepEqual(served.projects, ["shop"]); assert.match(served.servedAt, /^\d{4}-\d\d-\d\dT/, "the last good list, and when it was read");
+  const current = await ask("?join=1");
+  assert.deepEqual(current.projects, ["shop"]); assert.equal(current.servedAt, undefined, "join=1: the scan's own answer");
+});
+
+test("the page: a served list is drawn, then the current one, with the current read asked once while the first list's reads go on", async () => {
+  const asked = [];
+  const ctx = { api: async (u) => { asked.push(u); return u.includes("join=1") ? { ok: true, projects: ["a", "b"] } : { ok: true, projects: ["a"], servedAt: "2026-12-25T19:00:00.000Z" }; } };
+  const taken = []; let release; const slowReads = new Promise((r) => { release = r; });
+  const done = projectsThen(ctx, (r) => { taken.push(r.projects.join(",")); return taken.length === 1 ? slowReads : undefined; });
+  await settle(5);
+  assert.deepEqual(taken, ["a", "a,b"], "the current list didn't wait for the first list's reads");
+  release(); await done;
+  assert.deepEqual(asked, ["/api/places/work/projects", "/api/places/work/projects?join=1"]);
+});

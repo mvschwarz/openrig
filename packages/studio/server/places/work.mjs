@@ -17,6 +17,7 @@ export const LATEST_READ = 12;
 export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's work, so it isn't shown as an item.";
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
+import { keptAnswers } from "./lib/kept-answers.mjs";   // the last good answers on disk, for the first Work after a restart
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
@@ -1099,7 +1100,10 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
 // them. A first read still waits; an answer younger than MISSIONS_FRESH_MS (one page's burst of reads) is current; one up to
 // MISSIONS_KEEP_MS old answers at once WITH its servedAt while one refresh runs, and the page asks again with join=1, which waits for
 // that same refresh (never a second) and redraws.
-export const MISSIONS_FRESH_MS = 5_000, MISSIONS_KEEP_MS = 10 * 60_000, MISSIONS_KEPT_MAX = 200;
+// Kept a day, and on disk (kept-answers.mjs): a page draws a project from its last good answer at once, saying it's updating, and
+// redraws when the refresh lands. A project read through a paired machine can take minutes cold, so without a keep that outlasts a
+// restart, each load after the keep ran out, and the first Work after every restart, showed nothing for that long.
+export const MISSIONS_FRESH_MS = 5_000, MISSIONS_KEEP_MS = 24 * 60 * 60_000, MISSIONS_KEPT_MAX = 200;
 /** How long a bounded missions read (Work's pages) holds its request before answering "still reading": well under the 100 s a web front
  *  in front of a Studio allows one request. */
 export let MISSIONS_WAIT_MS = 45_000;
@@ -1107,13 +1111,19 @@ export let MISSIONS_WAIT_MS = 45_000;
 export const setMissionsWait = (ms) => { MISSIONS_WAIT_MS = ms; };
 const STILL_READING = Symbol("still reading");
 const missionsServed = new Map();   // key -> { at, good, flight }
-/** @param {string} key @param {() => Promise<any>} read @param {number} now @param {{ join?: boolean, readNow?: boolean }} [o] */
-export async function servedMissions(key, read, now = Date.now(), { join = false, readNow = false } = {}) {
+/** kept: the disk keep (kept-answers.mjs), so the first read after a restart starts from the last good answer.
+ *  @param {string} key @param {() => Promise<any>} read @param {number} now
+ *  @param {{ join?: boolean, readNow?: boolean, kept?: { get: (kind: "missions", key: string) => any, put: (kind: "missions", key: string, value: any, at: number) => void } | null }} [o] */
+export async function servedMissions(key, read, now = Date.now(), { join = false, readNow = false, kept = null } = {}) {
   let s = missionsServed.get(key);
-  if (!s) { if (missionsServed.size >= MISSIONS_KEPT_MAX) missionsServed.delete(missionsServed.keys().next().value); s = { at: 0, good: null, flight: null }; missionsServed.set(key, s); }
+  if (!s) {
+    if (missionsServed.size >= MISSIONS_KEPT_MAX) missionsServed.delete(missionsServed.keys().next().value);
+    const k = kept?.get("missions", key);
+    s = { at: k?.at ?? 0, good: k?.value ?? null, flight: null }; missionsServed.set(key, s);
+  }
   const st = s;
   // An answer is as old as the read it came from: stamped with when that read started (now), not when it finished.
-  const refresh = () => (st.flight ??= read().then((v) => { if (v?.ok) { st.good = v; st.at = now; } return v; }).finally(() => { st.flight = null; }));
+  const refresh = () => (st.flight ??= read().then((v) => { if (v?.ok) { st.good = v; st.at = now; kept?.put("missions", key, v, now); } return v; }).finally(() => { st.flight = null; }));
   const age = now - st.at;
   // readNow (a page's own read): the read already on its way, else a read now; never an answer that has already come back.
   if (readNow) return refresh();
@@ -1205,8 +1215,14 @@ export async function nodeNames(roots, { project = "", mission = "", slice = "" 
   return names;
 }
 
+/** The key a roots set's projects are kept by (in memory and on disk). @param {any} roots */
+export const projectsKey = (roots) => JSON.stringify([roots ?? {}, catalog.roots]);
+/** Tests: a restart, as far as the projects list goes (the disk keep stays). */
+export const _forgetProjects = () => projectsCache.clear();
+/** Whether this process has scanned these roots' projects (or is scanning them) since it started. @param {any} roots */
+export const projectsKnown = (roots) => !!projectsCache.get(projectsKey(roots))?.ids;
 export function cachedProjects(roots, now = Date.now(), scan = recordedProjects) {
-  const k = JSON.stringify([roots ?? {}, catalog.roots]), hit = projectsCache.get(k);   // a new catalog project reads anew
+  const k = projectsKey(roots), hit = projectsCache.get(k);   // a new catalog project reads anew
   const refresh = () => {
     const e = projectsCache.get(k) ?? {};
     if (e.inflight) return e.inflight;
@@ -1658,15 +1674,15 @@ export async function handle(req, res, args) {
     if ((mission && !DIR.test(mission)) || (slice && !DIR.test(slice)) || (project && !DIR.test(project)) || (!mission && !slice && !missionsOnly)) return json(res, 404, { ok: false, why: "There's nothing at this address." });
     if (!Object.keys(roots ?? {}).length) return json(res, 200, { ok: false, noRoots: true, why: unreadWhy() ?? "Studio can't read any project folders here, so plans can't be shown.", ...unreadOut() });
     if (missionsOnly) {
-      // served=1 (the sidebar's read): the last good answer at once, refreshed behind. A page's own read (the overview, the project page,
-      // the library following its first pass) is read now, so what it shows is current; "now" joins the same project's read already on
-      // its way (the sidebar's, opened together with the overview), never a second read beside it, and never an answer already back.
+      // served=1 (the sidebar's and the overviews' first read): the last good answer at once, refreshed behind; their next ask (join=1)
+      // waits for that same refresh. A page's own current read (the project page, the library following its first pass) is read now;
+      // "now" joins the same project's read already on its way, never a second read beside it, and never an answer already back.
       // (Separate reads from the overview and the sidebar would share one machine's six read slots, and some would end
       // "couldn't be read".)
       const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), read = () => projectMissions(c, daemon, roots, project);
       const served = url.searchParams.get("served") === "1", join = url.searchParams.get("join") === "1";
       // A page's ask again after "still reading" (join=1) takes the read it started, or its answer if that just came back.
-      const asked = servedMissions(key, read, Date.now(), served || join ? { join } : { readNow: true });
+      const asked = servedMissions(key, read, Date.now(), { ...(served || join ? { join } : { readNow: true }), kept: keptAnswers(cfg) });
       // bounded=1 (Work's own pages): never hold the request past MISSIONS_WAIT_MS. A large project read through a paired machine can take
       // minutes the first time (each mission is many file reads), and a web front in front of a Studio may cut a request at 100 s.
       // Past the wait it answers
@@ -1695,6 +1711,11 @@ export async function handle(req, res, args) {
   // Files scan.
   // On a fleet primary, each paired machine with its projects, so the sidebar can say which machines it's still reading.
   if (kind === "projects") {
+    // Just started (nothing scanned yet): the last good list from disk at once, with its servedAt, while the scan runs; the page asks
+    // again with join=1, which waits for that scan. Without it, the first Work after a restart waits for the whole cold scan, blank.
+    const kept = keptAnswers(cfg), pkey = projectsKey(roots), last = url.searchParams.get("join") === "1" || projectsKnown(roots) ? null : kept.get("projects", pkey);
+    if (last) { cachedProjects(roots).catch(() => []); return json(res, 200, { ...last.value, servedAt: new Date(last.at).toISOString(), ...unreadOut() }); }
+    const startedAt = Date.now();
     const projects = await cachedProjects(roots).catch(() => []), own = Object.keys(cfg?.roots ?? {}).length > 0;
     const machines = own ? [] : machinesOfProjects(roots).map((m) => ({ ...m, projects: m.projects.filter((id) => projects.includes(id)) })).filter((m) => m.projects.length);
     // A project on more than one machine: each copy by its key ("<id>@<machine>", what its reads ask for) and its machine's name, so
@@ -1704,7 +1725,9 @@ export async function handle(req, res, args) {
     for (const m of machines) for (const id of m.projects) (perMachine[id] ??= []).push({ key: `${id}@${m.id}`, machine: m.name });
     for (const id of Object.keys(perMachine)) if (perMachine[id].length < 2) delete perMachine[id];
     const titles = Object.fromEntries(Object.entries(titlesOfProjects(roots)).filter(([k]) => projects.includes(k.replace(/@[^@]*$/, ""))));
-    return json(res, 200, { ok: true, projects, ...(Object.keys(titles).length ? { titles } : {}), ...(machines.length ? { machines } : {}), ...(Object.keys(perMachine).length ? { perMachine } : {}), ...unreadOut() });
+    const answer = { ok: true, projects, ...(Object.keys(titles).length ? { titles } : {}), ...(machines.length ? { machines } : {}), ...(Object.keys(perMachine).length ? { perMachine } : {}) };
+    if (projects.length) kept.put("projects", pkey, answer, startedAt);
+    return json(res, 200, { ...answer, ...unreadOut() });
   }
 
   // Home's "Latest", the five items
