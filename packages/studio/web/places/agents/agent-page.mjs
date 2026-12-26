@@ -214,7 +214,7 @@ const paintNow = (/** @type {HTMLElement} */ el, /** @type {string} */ t) => ren
 export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {(() => void) | null} */ onState = null,
   /** @type {{ win?: any, paint?: (el: HTMLElement, t: string) => unknown, everyMs?: number }} */ { win = globalThis, paint = paintNow, everyMs = NOW_MS } = {}) {
   if (!el || !a?.capabilities?.conversation) return;
-  let cursor = "", said = "", timer = /** @type {any} */ (null);
+  let cursor = "", said = "", saidAt = "", timer = /** @type {any} */ (null);
   const draw = (/** @type {string} */ t) => paint(el, t);
   const read = async () => {
     if (signal.aborted || win.document?.visibilityState !== "visible") return;
@@ -234,8 +234,12 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
     const was = cursor; if (x.chat?.cursor) cursor = x.chat.cursor;
     // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a later read with only upkeep keeps
     // the line. The same messages sent again with their notices marked (the server's `<cursor>.m`) are a correction of that very read: what
-    // it now says replaces the line, even nothing (a reply the marked notice folds is no longer what the agent is doing).
-    if (x.chat?.changed && Array.isArray(x.chat.messages)) { const s = saysOf(x.chat.messages).says; if (s || cursor === `${was}.m`) said = s; }
+    // it now says replaces the line, even nothing (a reply the marked notice folds is no longer what the agent is doing). It corrects only
+    // a line that read set (saidAt): a line kept from an earlier read isn't about the messages being corrected.
+    if (x.chat?.changed && Array.isArray(x.chat.messages)) {
+      const s = saysOf(x.chat.messages).says;
+      if (s) { said = s; saidAt = cursor; } else if (cursor === `${was}.m` && saidAt === was) { said = ""; saidAt = cursor; }
+    }
     // Core's working summary is the agent's latest line, upkeep included (the one line OpenRig's
     // notices ask for), which would show before the real reply. An upkeep line keeps what it last said for the person (saysOf's rule).
     const w = x.working?.summary;

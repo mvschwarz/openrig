@@ -58,6 +58,11 @@ test("the page's Now: keeps its line through a later upkeep-only read, and drops
   const kept = await run([{ cursor: "c1", changed: true, messages: [said("The label page is built: four cards on one Letter page.")] },
     { cursor: "c2", changed: true, messages: [said("Got it: skills.")] }]);
   assert.equal(kept.at(-1), "The label page is built: four cards on one Letter page.");
+  // The marked copy corrects only its own read: c1 kept c0's line (only upkeep), so c1.m saying nothing leaves c0's line.
+  const earlier = await run([{ cursor: "c0", changed: true, messages: [said("The label page is built: four cards on one Letter page.")] },
+    { cursor: "c1", changed: true, messages: [notice(false), said("Got it: skills.")] },
+    { cursor: "c1.m", changed: true, messages: [notice(true), said("Got it: skills.")] }]);
+  assert.equal(earlier.at(-1), "The label page is built: four cards on one Letter page.", "a line an earlier read set isn't the correction's to clear");
 });
 
 // A turn that names a queue id but also tells the person something is their news, not bookkeeping: it stays on the card. Only a turn
@@ -89,4 +94,12 @@ test("a turn that closes a row and also says something to the person stays on th
   // Queue chatter that's recognisably a row action and says nothing more is passed over.
   for (const t of ["Sent qitem-parked-unclaimed-0000abcd to the lead.", "Created qitem-parked-unclaimed-0000abcd for QA."])
     assert.equal(saysOf([work, said(t)]).says, "The label page is built: four cards on one Letter page.", t);
+});
+
+// A line that names a command in backticks but also speaks to the person is theirs: on the card. A command line alone is still tooling.
+test("a turn that names a command and also speaks to the person stays on the card; the command line alone doesn't", () => {
+  const work = said("The label page is built: four cards on one Letter page.");
+  const mixed = "I ran `npm test`. Your pottery site is ready; please approve the import.";
+  assert.equal(saysOf([work, said(mixed)]).says, sayOf(mixed));
+  assert.equal(saysOf([work, said("I ran `npm test` and it passed.")]).says, "The label page is built: four cards on one Letter page.");
 });
