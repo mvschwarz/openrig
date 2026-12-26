@@ -58,6 +58,16 @@ function layoutAt(parts: string[], i: number): InstallLayout | null {
   return null;
 }
 
+/** Whether `p` is inside any recognized OpenRig install's daemon/assets or daemon/specs (packaged or a dev checkout), the running one or
+ *  not: text OpenRig ships, which a context repair never edits (#5439: a seat from before an upgrade names the old install's). */
+export function isShippedOpenRigPath(p: string): boolean {
+  const parts = nodePath.resolve(p).split(nodePath.sep);
+  for (let i = parts.length - 2; i >= 1; i--) {
+    if (parts[i] === "daemon" && (parts[i + 1] === "assets" || parts[i + 1] === "specs") && layoutAt(parts, i)) return true;
+  }
+  return false;
+}
+
 /** The daemon/specs root containing `p`: a recognized install's, else the innermost other one (layout null). */
 function shippedSpecsRootOf(p: string): { root: string; layout: InstallLayout | null } | null {
   const parts = nodePath.resolve(p).split(nodePath.sep);

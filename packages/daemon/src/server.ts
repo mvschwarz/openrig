@@ -108,6 +108,7 @@ import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { jsonBodyErrorHandler, trackJsonBodyParseErrors } from "./middleware/json-body-error.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { contextPacksRoutes } from "./routes/context-packs.js";
+import { contextCheckRoutes } from "./routes/context-check.js";
 import { agentImagesRoutes } from "./routes/agent-images.js";
 import { communityHarnessesRoutes } from "./routes/community-harnesses.js";
 import type { SpecReviewService } from "./domain/spec-review-service.js";
@@ -1127,6 +1128,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/skills", skillsRoutes());
   app.route("/api/config", configRoutes());
   app.route("/api/context-packs", contextPacksRoutes());
+  app.route("/api/context", contextCheckRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/agent-images", agentImagesRoutes({
     specRoots: deps.agentImageSpecRoots ?? (() => []),
   }));

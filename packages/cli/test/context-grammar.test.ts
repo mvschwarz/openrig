@@ -26,7 +26,9 @@ const VIEWER_DESCRIPTION_FRAGMENT = "context-usage across running agents";
 // so the delivery-seam exclusion below still holds.
 // Reconstruction inspect/view reads local immutable records; it neither
 // delivers to a seat nor starts or contacts a daemon.
-const LIBRARY_SUBCOMMANDS = ["reconstruction", "work-install", "trace", "compose", "list", "show", "preview", "get", "profile", "recap-write", "sync", "add", "source", "rm"];
+// seat, check and repair read what a seat was told and apply a repair a person accepted to a context source file; none
+// of them sends anything to a seat, so the library stays delivery-free.
+const LIBRARY_SUBCOMMANDS = ["reconstruction", "work-install", "trace", "compose", "list", "show", "preview", "get", "profile", "recap-write", "sync", "add", "source", "rm", "seat", "check", "repair"];
 
 function topLevelNames(program: Command): string[] {
   return program.commands.map((c) => c.name());
