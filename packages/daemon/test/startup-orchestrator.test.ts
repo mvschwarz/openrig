@@ -340,6 +340,105 @@ describe("StartupOrchestrator", () => {
     expect(grants.get(grant.grantId)?.revokedAt).not.toBeNull();
   });
 
+  // "refused file" turns red when a refused optional file lets the next startup file be pasted.
+  it.each(["optional file", "refused file", "action", "challenge", "Enter", "thrown Enter", "thrown paste"])(
+    "holds Windows Codex startup after a failed %s", async source => {
+      const seed = seedSession();
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+      tmux = mockTmux({ isNativeWindows: true });
+      const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+        fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+      const file = (path: string): ResolvedStartupFile => ({
+        path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: false, appliesOn: ["fresh_start"],
+      });
+      const target = source.endsWith("Enter") ? tmux.sendKeys : tmux.sendText;
+      const files = source.endsWith("file");
+      const second = source === "refused file" ? "refused" : "uncertain";
+      if (files) vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true });
+      if (source === "refused file") vi.mocked(tmux.sendText)
+        .mockResolvedValueOnce({ ok: false, code: "unknown", message: "no write", inputIssued: false });
+      else if (source.startsWith("thrown")) vi.mocked(target).mockRejectedValueOnce(new Error("delivery lost"));
+      else vi.mocked(target).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+      const orchestrator = createOrchestrator();
+      const result = await orchestrator.startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+        resolvedStartupFiles: files ? [file("accepted"), file(second), file("next")] : [],
+        startupActions: [source === "challenge" ? makeAction({ type: "startup_proof", value: "authenticated" })
+          : makeAction({ type: "send_text", value: "first" }), makeAction({ value: "/later" })],
+      }));
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(files
+        ? ["accepted", second] : [source === "challenge" ? expect.stringContaining("startup-proof submit") : "first"]);
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(files || source.endsWith("Enter") ? 1 : 0);
+      expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      if (!result.ok) expect(result.errors.join(" ")).toMatch(source === "refused file" ? /no write This text was not sent\./ : /delivery lost.*inspect/i);
+      expect(orchestrator.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+    });
+
+  // Red when the person isn't told which required files Codex didn't get, or reads that nothing at all was sent.
+  it("names the required startup files a Windows Codex did not get", async () => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+      fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: false, code: "unknown", message: "no write.", inputIssued: false });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+      resolvedStartupFiles: ["accepted.md", "refused.md", "held.md"].map(path => ({
+        path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] })),
+    }));
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required", errors: [
+      "Post-launch file delivery failed: refused.md: no write. This text was not sent.",
+      "Post-launch file delivery failed: held.md: Later startup input was held: no write. This text was not sent.",
+    ] });
+  });
+
+  // Red when a failed prompt that carried startup files doesn't name them, so the person can't tell what to give by hand.
+  // macOS and Linux keep main's message.
+  it.each([["initial_identity", true], ["restore_preload", true], ["initial_identity", false]] as const)(
+    "names the startup files a failed Codex %s prompt carried, native Windows %s", async (source, windows) => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: windows });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+    const file = (path: string): ResolvedStartupFile => ({
+      path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] });
+    const result = await createOrchestrator({ readFile: path => `Contents of ${path}` }).startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex" }),
+      ...(source === "restore_preload" ? { isRestore: true, resumeToken: "thread-1", resumeType: "codex_id" } : {}),
+      resolvedStartupFiles: [file("role.md"), file("extra.md")],
+      startupActions: [source === "initial_identity" ? makeIdentityAction() : makeAction({ type: "send_text", value: "load skills" })],
+    }));
+    expect(tmux.sendText).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.join(" ")).toMatch(!windows ? /^Initial session identity prompt failed: delivery lost(?![^]*carried)/
+      : source === "initial_identity"
+        ? /^Initial session identity prompt failed: delivery lost.* It carried these startup files: role\.md, extra\.md\.$/
+        : /^Restore preload prompt failed: delivery lost.* It carried these startup files: role\.md\. These required startup files were not sent: extra\.md\.$/);
+  });
+
+  // Red when a failed prompt doesn't name the required files left for after it (the identity prompt folds files up to
+  // its budget; the restore preload carries one), which then never go. An optional one isn't named.
+  it.each(["initial_identity", "restore_preload"] as const)("names the required startup files left behind a failed Windows Codex %s prompt", async (source) => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+    const file = (path: string, required = true): ResolvedStartupFile => ({
+      path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required, appliesOn: ["fresh_start", "restore"] });
+    const result = await createOrchestrator({ readFile: path => path === "big.md" ? "x".repeat(60_000) : `Contents of ${path}` }).startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex" }),
+      ...(source === "restore_preload" ? { isRestore: true, resumeToken: "thread-1", resumeType: "codex_id" } : {}),
+      resolvedStartupFiles: [file("role.md"), file("big.md"), file("optional.md", false), file("tail.md")],
+      startupActions: [source === "initial_identity" ? makeIdentityAction() : makeAction({ type: "send_text", value: "load skills" })],
+    }));
+    expect(tmux.sendText).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.join(" ")).toMatch(
+      / It carried these startup files: role\.md\. These required startup files were not sent: big\.md, tail\.md\.$/);
+  });
+
   describe("OMP native input acknowledgement", () => {
     const sources = ["initial_identity", "restore_preload", "post_launch_file", "after_files", "after_ready"] as const;
 

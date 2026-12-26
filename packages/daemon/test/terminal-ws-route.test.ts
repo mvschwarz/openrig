@@ -739,6 +739,229 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       served.close();
     }
   }, 10000);
+
+  // Native Windows: a failed text can leave keys in the console, and an Enter after it could run them in the pane's
+  // shell. Frames buffered at open, and frames that wait behind them during the drain, are cancelled after it too.
+  it("on native Windows, a failed early text cancels the keys buffered and queued behind it", async () => {
+    const keys: string[] = [];
+    let textStarted = false;
+    let failText!: () => void;
+    const textHeld = new Promise<void>((resolve) => { failText = resolve; });
+    let releaseAttach!: () => void;
+    const attachHeld = new Promise<void>((resolve) => { releaseAttach = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await attachHeld;
+        return { ok: true };
+      },
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => {
+        textStarted = true;
+        await textHeld;
+        return { ok: false, code: "unknown", message: "reader exited", inputIssued: true };
+      },
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("windows-failed-text");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "text", text: "private input" }));
+        ws.send(JSON.stringify({ type: "keys", keys: ["Enter"] }));
+      };
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      releaseAttach();
+      await vi.waitFor(() => { expect(textStarted).toBe(true); }, { timeout: 2000 });
+      // Sent while the drain writes the text, so it waits behind the buffered Enter.
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-m"] }));
+      await vi.waitFor(() => { expect(served.frames()).toBe(3); }, { timeout: 2000 });
+      failText();
+      await vi.waitFor(() => { expect(messages.join("").split("terminal_input_cancelled")).toHaveLength(3); }, { timeout: 2000 });
+      // Input after the drain goes through. (The empty keys are the broker's redraw nudge at attach.)
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-u"] }));
+      await vi.waitFor(() => { expect(keys.filter(Boolean)).toEqual(["C-u"]); }, { timeout: 2000 });
+      const shown = messages.join("");
+      expect(shown).toContain("terminal input may have been typed. Check the pane (unknown)");
+      expect(shown).not.toContain("private input");
+    } finally {
+      releaseAttach();
+      failText();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  // Viewers share the broker's input queue. Red when B's Enter, buffered before A's text fails, is sent after it.
+  it("on native Windows, a text that fails while another viewer attaches cancels that viewer's buffered Enter", async () => {
+    const keys: string[] = [];
+    let captures = 0;
+    let textStarted = false;
+    let failText!: () => void;
+    const textHeld = new Promise<void>((resolve) => { failText = resolve; });
+    let releaseSecondSeed!: () => void;
+    const secondSeedHeld = new Promise<void>((resolve) => { releaseSecondSeed = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => ({ ok: true }),
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => {
+        textStarted = true;
+        await textHeld;
+        return { ok: false, code: "unknown", message: "reader exited", inputIssued: true };
+      },
+      // The second viewer's seed is held, so its Enter stays buffered until the test releases it.
+      capturePaneScreen: async () => {
+        captures += 1;
+        if (captures === 2) await secondSeedHeld;
+        return null;
+      },
+      getPaneCursorPosition: async () => null,
+    });
+    const a = served.open("windows-two-viewers");
+    let b: WebSocket | null = null;
+    const aMessages: string[] = [];
+    const bMessages: string[] = [];
+    a.onmessage = (event) => { aMessages.push(String(event.data)); };
+    try {
+      a.onopen = () => { a.send(JSON.stringify({ type: "text", text: "private input" })); };
+      await vi.waitFor(() => { expect(textStarted).toBe(true); }, { timeout: 2000 });
+      b = served.open("windows-two-viewers");
+      const second = b;
+      second.onmessage = (event) => { bMessages.push(String(event.data)); };
+      second.onopen = () => { second.send(JSON.stringify({ type: "keys", keys: ["Enter"] })); };
+      await vi.waitFor(() => { expect(captures).toBe(2); }, { timeout: 2000 });
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      failText();
+      await vi.waitFor(() => { expect(aMessages.join("")).toContain("may have been typed"); }, { timeout: 2000 });
+      releaseSecondSeed();
+      await vi.waitFor(() => { expect(bMessages.join("")).toContain("terminal_input_cancelled"); }, { timeout: 2000 });
+      expect(keys.filter(Boolean)).toEqual([]);
+    } finally {
+      failText();
+      releaseSecondSeed();
+      a.close();
+      b?.close();
+      served.close();
+    }
+  }, 10000);
+
+  // Red when a key sent after the failure, while an earlier scroll still holds the drain, is cancelled too.
+  it("on native Windows, input sent after a failed early text goes through, even while the drain runs", async () => {
+    const keys: string[] = [];
+    let captured = false;
+    let releaseScroll!: () => void;
+    const scrollHeld = new Promise<void>((resolve) => { releaseScroll = resolve; });
+    let releaseAttach!: () => void;
+    const attachHeld = new Promise<void>((resolve) => { releaseAttach = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await attachHeld;
+        return { ok: true };
+      },
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => ({ ok: false, code: "unknown", message: "reader exited", inputIssued: true }),
+      capturePaneScreen: async () => null,
+      capturePaneContent: async () => {
+        captured = true;
+        await scrollHeld;
+        return null;
+      },
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("windows-after-failure");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "text", text: "private input" }));
+        ws.send(JSON.stringify({ type: "scroll", offset: 5 }));
+      };
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      releaseAttach();
+      await vi.waitFor(() => { expect(messages.join("")).toContain("may have been typed"); }, { timeout: 2000 });
+      await vi.waitFor(() => { expect(captured).toBe(true); }, { timeout: 2000 });
+      // The drain is still on the scroll: this key waits behind it, sent after the failure.
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-u"] }));
+      await vi.waitFor(() => { expect(served.frames()).toBe(3); }, { timeout: 2000 });
+      releaseScroll();
+      await vi.waitFor(() => { expect(keys.filter(Boolean)).toEqual(["C-u"]); }, { timeout: 2000 });
+      expect(messages.join("")).not.toContain("terminal_input_cancelled");
+    } finally {
+      releaseAttach();
+      releaseScroll();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  // Elsewhere a failed text keeps main's wording. Red when it reads "may have been typed" off Windows.
+  it("off native Windows, a failed text is reported as not sent, as before", async () => {
+    const served = await serveCounted({
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => ({ ok: true }),
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async () => ({ ok: true }),
+      sendText: async () => ({ ok: false, code: "unknown", message: "paste lost", inputIssued: true }),
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("posix-failed-text");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      ws.onopen = () => { ws.send(JSON.stringify({ type: "text", text: "private input" })); };
+      await vi.waitFor(() => { expect(messages.join("")).toContain("(unknown)"); }, { timeout: 2000 });
+      expect(messages.join("")).toContain("[OpenRig: terminal input was not sent (unknown).]");
+    } finally {
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  it("tells the sender to retry by hand when the Windows Codex reader can't be verified", async () => {
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => ({ ok: true }),
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async () => ({ ok: true }),
+      sendText: async () => ({ ok: false, code: "codex_reader_unverified", message: "no reader", inputIssued: false }),
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("windows-no-reader");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      ws.onopen = () => { ws.send(JSON.stringify({ type: "text", text: "private input" })); };
+      await vi.waitFor(() => { expect(messages.join("")).toContain("codex_reader_unverified"); }, { timeout: 2000 });
+      expect(messages.join("")).toContain("was not sent. Could not verify Codex. Check the pane and retry manually");
+      expect(messages.join("")).not.toContain("private input");
+    } finally {
+      ws.close();
+      served.close();
+    }
+  }, 10000);
 });
 
 // Exercise the real WebSocket callback: node-ws does not await async onOpen.
