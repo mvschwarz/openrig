@@ -3,8 +3,9 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { execArgvCommand } from "../adapters/tmux-exec.js";
-import { tmuxServerArgs } from "../adapters/tmux-server.js";
+import { exactTarget, tmuxServerArgs } from "../adapters/tmux-server.js";
 import { readPlatformEnv } from "./platform-env.js";
+import { canonical, tmuxSessionHome } from "./tmux-session-home.js";
 
 export type TmuxServerMode = "inherit" | "isolated";
 
@@ -19,6 +20,19 @@ export interface TmuxServerSelection {
   migrationPending: boolean;
   blockingSessions: string[];
   note?: string;
+  /** This home isolated itself, as SelectionOptions.firstKernelBoot describes, and keeps that server while the setting is
+   *  still its default. */
+  automatic?: AutomaticIsolation;
+}
+
+/** Why a home runs on a server of its own though no one chose `isolated`: what its first kernel boot found. */
+export interface AutomaticIsolation {
+  /** The server it would have inherited, and the other home's session found there. */
+  inheritedSocket: string;
+  session: string;
+  otherHome: string;
+  /** When it was chosen. */
+  since: string;
 }
 
 interface ServerRecord {
@@ -28,6 +42,7 @@ interface ServerRecord {
   pinned: boolean;
   socketPath: string;
   isolatedSocketPath?: string;
+  automatic?: AutomaticIsolation;
 }
 
 // Unlike the old "1" marker (also written by inherit), this denotes an active
@@ -49,19 +64,38 @@ interface SelectionOptions {
   platform?: NodeJS.Platform;
   uid?: number;
   inspect?: (socket: string) => Promise<ServerInspection>;
+  /** `mode` is the setting's own default: no config file or environment value chose it. Only then may a home isolate itself
+   *  (firstKernelBoot), or keep a server it isolated itself onto. Any value a person set, `inherit` included, wins. */
+  modeIsDefault?: boolean;
+  /** This start is the home's first kernel boot (no kernel yet, and its boot isn't skipped). With `modeIsDefault`, no
+   *  registered sessions and POSIX tmux, a home whose inherited server already runs another OpenRig home's seats isolates
+   *  itself: every home names its seats' sessions the same way, so its kernel couldn't be created there. Only a session
+   *  positively started by another home counts (findOtherHomeSession); anything that can't be shown keeps `inherit`. */
+  firstKernelBoot?: boolean;
+  /** Finds another home's session on a server; injectable for tests. */
+  findOtherHome?: (socket: string, home: string) => Promise<{ session: string; home: string } | null>;
 }
 
-function canonical(file: string): string {
-  try { return process.platform === "win32" ? fs.realpathSync.native(file) : fs.realpathSync(file); }
-  catch (error) {
-    const absolute = path.resolve(file), parent = path.dirname(absolute);
-    // New homes still inherit the physical spelling of their existing parent;
-    // otherwise their socket identity changes after the first mkdir.
-    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "ENOENT" && parent !== absolute) {
-      return path.join(canonical(parent), path.basename(absolute));
-    }
-    return absolute;
+/** Observation only: the first session on a server that another OpenRig home started, read from each session's own
+ *  environment (tmuxSessionHome). A server that's absent or can't be listed, and a session whose home can't be shown, give
+ *  none. Never starts or changes a server. */
+export async function findOtherHomeSession(socket: string, home: string, execute = execArgvCommand): Promise<{ session: string; home: string } | null> {
+  let names: string[];
+  try { names = (await execute(["tmux", "-u", "-S", socket, "list-sessions", "-F", "#{session_name}"])).split(/\r?\n/).filter(Boolean); }
+  catch { return null; }
+  for (const name of names) {
+    const started = await tmuxSessionHome(async () => {
+      try {
+        const out = (await execute(["tmux", "-S", socket, "show-environment", "-t", exactTarget(name), "OPENRIG_HOME"])).trim();
+        return out.startsWith("OPENRIG_HOME=") ? out.slice("OPENRIG_HOME=".length) : undefined;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("unknown variable")) return undefined;
+        throw error;
+      }
+    }, home);
+    if (started.owner === "other") return { session: name, home: started.home };
   }
+  return null;
 }
 
 /** TMUX appends two numeric fields; a socket path itself may contain commas. */
@@ -125,8 +159,11 @@ function readRecord(file: string, home: string): ServerRecord | null {
       && (typeof record.isolatedSocketPath !== "string" || !path.isAbsolute(record.isolatedSocketPath) || record.isolatedSocketPath.includes("\0")))) {
     throw Object.assign(new Error(`Invalid tmux server record ${file}; inspect it before changing this instance's server.`), { pinned });
   }
-  // Legacy isolated records were pinned; legacy inherit records were advisory.
-  return { ...record, pinned } as ServerRecord;
+  // Legacy isolated records were pinned; legacy inherit records were advisory. A malformed note of why a home isolated
+  // itself is dropped, never a refusal: the record's server stays the authority.
+  const automatic = record.automatic as Partial<AutomaticIsolation> | undefined;
+  const keepAutomatic = !!automatic && ["inheritedSocket", "session", "otherHome", "since"].every(key => typeof automatic[key as keyof AutomaticIsolation] === "string");
+  return { ...record, pinned, automatic: keepAutomatic ? automatic as AutomaticIsolation : undefined } as ServerRecord;
 }
 
 function readPinMarker(home: string): { active: boolean; legacy?: boolean; error?: Error } {
@@ -213,15 +250,29 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
   const isolated = previous?.isolatedSocketPath
     ?? (windows ? path.join(home, namespace)
       : path.join(canonical(env.TMUX_TMPDIR?.trim() || "/tmp"), `tmux-${uid}`, namespace));
-  const desired = options.mode === "isolated" ? isolated : inherited;
+  const socketLimit = (options.platform ?? process.platform) === "darwin" ? 104 : 108;
+  // A home's first kernel boot beside another home's seats (SelectionOptions.firstKernelBoot), and every later start of a home
+  // that isolated itself that way, while the setting is still its default. It never applies where isolation couldn't be
+  // kept: no durable record, an unreadable one, native Windows, or a socket path too long for isolation.
+  let automatic: AutomaticIsolation | undefined;
+  if (options.mode === "inherit" && options.modeIsDefault && !windows && options.persist !== false && readableRecord
+    && Buffer.byteLength(isolated) < socketLimit) {
+    if (previous?.automatic && previous.mode === "isolated") automatic = previous.automatic;
+    else if (options.firstKernelBoot && options.registeredSessions.length === 0 && !previous?.pinned && !marker.active) {
+      const found = await (options.findOtherHome ?? findOtherHomeSession)(inherited, home);
+      if (found) automatic = { inheritedSocket: inherited, session: found.session, otherHome: found.home, since: new Date().toISOString() };
+    }
+  }
+  const requested: TmuxServerMode = automatic ? "isolated" : options.mode;
+  const desired = requested === "isolated" ? isolated : inherited;
   const oldSocket = previous?.socketPath ?? inherited;
-  let mode = options.mode;
+  let mode = requested;
   let socketPath = desired;
   let migrationPending = false;
   let blockingSessions: string[] = [];
   let note: string | undefined;
 
-  const isolation = options.mode === "isolated" || previous?.pinned;
+  const isolation = requested === "isolated" || previous?.pinned;
   if (isolation && oldSocket !== desired && options.registeredSessions.length > 0) {
     const observation = await (options.inspect ?? inspectTmuxServer)(oldSocket);
     const registered = new Set(options.registeredSessions);
@@ -242,15 +293,33 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
     }
   }
 
+  if (automatic) {
+    note = `This home runs its seats on a tmux server of its own (${socketPath}), chosen by itself at its first kernel boot `
+      + `(${automatic.since}): the tmux server it would have inherited (${automatic.inheritedSocket}) already ran another OpenRig `
+      + `home's seats (${automatic.session}, started by ${automatic.otherHome}), and every home names its seats' sessions the same `
+      + "way, so this home's kernel couldn't have started there. To undo it, run rig config set terminal.tmux_server inherit; "
+      + "it applies at a daemon restart once this home's seats are stopped.";
+  }
   const executionArgs = mode === "isolated" || migrationPending ? ["-S", socketPath] : [];
+  // A home that would only now isolate itself starts as it would have without it, inheriting, when it can't set up that
+  // server: its socket's folder can't be made or can't take the socket, or its record can't be written. Isolation a person chose, or one this home
+  // already runs on, still stops the start.
+  const newlyAutomatic = !!automatic && !previous?.automatic;
   if (executionArgs.length > 0 && !windows) {
     // -S does not create tmux's usual per-user directory. The inherited path
     // keeps tmux's own directory and length handling, as it did before selection.
-    const socketLimit = (options.platform ?? process.platform) === "darwin" ? 104 : 108;
     if (Buffer.byteLength(socketPath) >= socketLimit) {
       throw new Error("The selected tmux socket path is too long. Use a shorter TMUX_TMPDIR before first enabling isolation.");
     }
-    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+    try {
+      fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+      // A folder that's already there can still refuse a new file (mkdir succeeds on it): tmux couldn't create the socket.
+      if (newlyAutomatic) fs.accessSync(path.dirname(socketPath), fs.constants.W_OK | fs.constants.X_OK);
+    } catch (error) {
+      // No pin marker or record has been written yet.
+      if (newlyAutomatic) return selectTmuxServer({ ...options, modeIsDefault: false });
+      throw error;
+    }
   }
   if (options.persist !== false && readableRecord) {
     const pinned = executionArgs.length > 0;
@@ -258,8 +327,14 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
     try {
       writeRecord(stateFile, { version: 1, home, mode, pinned, socketPath,
         ...(mode === "isolated" ? { isolatedSocketPath: socketPath }
-          : previous?.isolatedSocketPath ? { isolatedSocketPath: previous.isolatedSocketPath } : {}) });
+          : previous?.isolatedSocketPath ? { isolatedSocketPath: previous.isolatedSocketPath } : {}),
+        ...(automatic ? { automatic } : {}) });
     } catch (error) {
+      // A home that would only now isolate itself inherits instead (newlyAutomatic), with no pin left behind.
+      if (newlyAutomatic) {
+        try { fs.unlinkSync(path.join(home, "tmux-server.initialized")); } catch { /* none was written */ }
+        return selectTmuxServer({ ...options, modeIsDefault: false });
+      }
       if (strict) throw error;
       // Inherited selection is advisory; an unwritable home must not change it.
     }
@@ -267,6 +342,6 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
   return {
     requestedMode: options.mode, mode, socketPath, executionArgs,
     serverArgs: executionArgs.length > 0 ? [...executionArgs] : windows ? ["-S", inherited] : tmuxServerArgs(env, uid),
-    migrationPending, blockingSessions, ...(note ? { note } : {}),
+    migrationPending, blockingSessions, ...(note ? { note } : {}), ...(automatic ? { automatic } : {}),
   };
 }

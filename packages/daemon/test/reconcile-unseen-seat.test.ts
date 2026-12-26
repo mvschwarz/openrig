@@ -1,8 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import * as reconcilerModule from "../src/domain/reconciler.js";
 import { Reconciler } from "../src/domain/reconciler.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { SeatIdentityReconciler } from "../src/domain/seat-identity-reconciler.js";
@@ -125,5 +129,151 @@ describe("startup reconcile: a seat on a tmux server this daemon can't see", () 
       expect(await reconcile(running, present)).toMatchObject({ checked: 1, detached: 0, unseen: [] });
       expect(status()).toBe("running");
     });
+  });
+});
+
+const { otherHomeSessionNotice } = reconcilerModule as typeof reconcilerModule & {
+  otherHomeSessionNotice: (other: { sessionName: string; home: string }, opts: { stillRunsElsewhere: boolean; nativeWindows: boolean }) => string };
+
+// Every OpenRig home names a seat's session the same way (`advisor-lead@kernel` in each home's kernel), so a daemon on a tmux
+// server another home also uses can find that home's session under its own seat's name. Taking it for its own seat would have
+// this home's kernel read as running on the other home's agents and type into them. The OPENRIG_HOME in the session's own
+// environment says which home started it.
+describe("startup reconcile: another OpenRig home's session under this seat's name", () => {
+  let db: Database.Database;
+  let sessionRegistry: SessionRegistry;
+  let eventBus: EventBus;
+  let rigId: string;
+  let sessionId: string;
+  let homes: string;
+  beforeEach(() => {
+    homes = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "reconcile-namesake-")));
+    for (const home of ["a", "b"]) fs.mkdirSync(path.join(homes, home));
+    db = createFullTestDb();
+    sessionRegistry = new SessionRegistry(db);
+    eventBus = new EventBus(db);
+    const rig = new RigRepository(db).createRig("kernel");
+    const node = new RigRepository(db).addNode(rig.id, "advisor.lead", { role: "advisor" });
+    const session = sessionRegistry.registerSession(node.id, "advisor-lead@kernel");
+    sessionRegistry.updateStatus(session.id, "running");
+    rigId = rig.id;
+    sessionId = session.id;
+    new SeatIdentityStore(db).upsert({
+      nodeId: node.id, verdict: "verified", evidenceSource: null, reason: null,
+      evidence: { registeredPane: "%0", observedPid: 4242, observedPanePid: 4241, observedCommand: "claude", matchedLayer: 1 },
+      sessionName: "advisor-lead@kernel", observedAt: OBSERVED.toISOString(),
+    });
+  });
+  afterEach(() => { db.close(); fs.rmSync(homes, { recursive: true, force: true }); });
+
+  /** A server that shows the seat's session name, started by `owner` (the OPENRIG_HOME in that session's own environment). */
+  const serverWith = (owner: () => string | undefined) => {
+    // An owner that throws is an environment that can't be read.
+    const getSessionEnv = vi.fn(async (_session: string, _key: string) => owner());
+    return { getSessionEnv, tmux: { probeSession: async () => ({ state: "present" as const }), getSessionEnv } as unknown as TmuxAdapter };
+  };
+  const reconcile = (tmuxAdapter: TmuxAdapter, readProcesses: () => Promise<ProcessTableRow[]>, home: string | null = path.join(homes, "b")) =>
+    new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter, readProcesses }).reconcile(rigId, home ? { home } : undefined);
+  const status = () => sessionRegistry.getSessionsForRig(rigId)[0]!.status;
+  const afterReboot = async () => [row(77, 1, AFTER, "bash")];
+  const stillRunning = async () => [row(4241, 900, BEFORE, "claude"), row(900, 1, BEFORE, SERVER)];
+
+  it("isn't this seat: after a reboot it's detached like a session the server doesn't show, and named with its home", async () => {
+    const { tmux, getSessionEnv } = serverWith(() => path.join(homes, "a"));
+    expect(await reconcile(tmux, afterReboot)).toMatchObject({ checked: 1, detached: 1, unseen: [],
+      otherHome: [{ sessionId, sessionName: "advisor-lead@kernel", home: path.join(homes, "a") }] });
+    expect(getSessionEnv.mock.calls).toEqual([["advisor-lead@kernel", "OPENRIG_HOME"]]);
+    expect(status()).toBe("detached");
+  });
+
+  it("isn't this seat either while this seat's recorded process still runs: left as it was, as an unseen seat is", async () => {
+    const { tmux } = serverWith(() => path.join(homes, "a"));
+    expect(await reconcile(tmux, stillRunning)).toMatchObject({ detached: 0, unseen: [{ sessionId, pid: 4241 }],
+      otherHome: [{ sessionId, home: path.join(homes, "a") }] });
+    expect(status()).toBe("running");
+  });
+
+  // Another home's namesake isn't proof this seat is gone: with the process table unreadable, nothing shows this seat's
+  // process either way, so the row stays as it was, reported undetermined, rather than detached for good.
+  it("isn't this seat, and a process table that can't be read leaves this seat's row as it was, undetermined", async () => {
+    const { tmux } = serverWith(() => path.join(homes, "a"));
+    const result = await reconcile(tmux, async () => { throw new Error("ps failed"); });
+    expect(result).toMatchObject({ detached: 0, otherHome: [{ sessionId, home: path.join(homes, "a") }],
+      undetermined: [{ sessionId, cause: "the process table couldn't be read" }] });
+    expect(status()).toBe("running");
+  });
+
+  // A Linux table that hides this seat's recorded processes from this user (hidepid) doesn't show them gone: behind another
+  // home's namesake, the row stays as it was, undetermined, rather than detached for good.
+  it("isn't this seat, and recorded processes hidden from this user leave its row as it was, undetermined", async () => {
+    const { tmux } = serverWith(() => path.join(homes, "a"));
+    const result = await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux,
+      readProcesses: afterReboot, readProcessCensus: async () => ({ rows: await afterReboot(), permissionHiddenPids: [4241] }) } as never)
+      .reconcile(rigId, { home: path.join(homes, "b") });
+    expect(result).toMatchObject({ detached: 0, undetermined: [{ sessionId, cause: "the process table couldn't be read" }] });
+    expect(status()).toBe("running");
+  });
+
+  // I8G0a: the recorded process and the hidden pids come from one census. Here the table read first hides the seat's process
+  // and a later census shows it running: read separately, the seat read gone (nothing running, nothing hidden) and detached.
+  it("reads the recorded process and the hidden pids from one census, so a live seat isn't detached between two samples", async () => {
+    const { tmux } = serverWith(() => path.join(homes, "a"));
+    const result = await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux,
+      readProcesses: afterReboot, readProcessCensus: async () => ({ rows: await stillRunning(), permissionHiddenPids: [] }) } as never)
+      .reconcile(rigId, { home: path.join(homes, "b") });
+    expect(result).toMatchObject({ detached: 0 });
+    expect(status()).toBe("running");
+  });
+
+  it.each([
+    ["this home's", (b: string) => b],
+    ["this home's, spelled through a symlink", (b: string) => { const link = `${b}-link`; if (process.platform !== "win32") fs.symlinkSync(b, link); return process.platform === "win32" ? b : link; }],
+    ["one naming no home", () => undefined],
+    ["one naming a home that isn't here", (b: string) => path.join(path.dirname(b), "moved-away")],
+    ["one whose environment can't be read", () => new Error("Cannot read the session's launch environment.")],
+  ] as Array<[string, (b: string) => string | undefined | Error]>)("%s stays this seat, as before", async (_which, owner) => {
+    const value = owner(path.join(homes, "b"));
+    const { tmux } = serverWith(() => { if (value instanceof Error) throw value; return value; });
+    const result = await reconcile(tmux, afterReboot);
+    expect(result).toMatchObject({ checked: 1, detached: 0, unseen: [] });
+    expect(result.otherHome).toBeUndefined();
+    expect(status()).toBe("running");
+  });
+
+  // A case-insensitive volume (macOS's default), a firmlink or a bind mount: two spellings of one folder, which realpath keeps
+  // apart. Modelled on Linux by making the other spelling exist as the same folder (same dev and ino) through stubs, since a
+  // case-sensitive volume can't show it and a symlink is already resolved.
+  it("this home spelled another way, the same folder underneath, stays this seat", async () => {
+    const b = path.join(homes, "b"), spelled = path.join(homes, "B");
+    const exists = fs.existsSync, stat = fs.statSync;
+    vi.spyOn(fs, "existsSync").mockImplementation((p) => p === spelled || exists(p));
+    vi.spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, o?: fs.StatSyncOptions) => stat(p === spelled ? b : p, o)) as unknown as typeof fs.statSync);
+    const { tmux } = serverWith(() => spelled);
+    let result: Awaited<ReturnType<typeof reconcile>>;
+    try { result = await reconcile(tmux, afterReboot); } finally { vi.restoreAllMocks(); }
+    expect(result).toMatchObject({ checked: 1, detached: 0, unseen: [] });
+    expect(result.otherHome).toBeUndefined();
+    expect(status()).toBe("running");
+  });
+
+  it("the startup log gives the isolation step only for a seat it detached; an unseen one is pointed to its own line", () => {
+    expect(typeof otherHomeSessionNotice).toBe("function");
+    const other = { sessionName: "advisor-lead@kernel", home: "/homes/a" };
+    const lead = "startup reconcile: the tmux session advisor-lead@kernel on this daemon's tmux server was started by another OpenRig "
+      + "home (/homes/a), so it isn't this home's seat; this home's seat is treated as not on this server.";
+    expect(otherHomeSessionNotice(other, { stillRunsElsewhere: false, nativeWindows: false })).toBe(`${lead} Every home uses the same `
+      + "session names, so two homes on one tmux server can't both run this seat. Give this home its own tmux server: rig config set "
+      + "terminal.tmux_server isolated, then restart the daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
+    expect(otherHomeSessionNotice(other, { stillRunsElsewhere: true, nativeWindows: false })).toBe(`${lead} Its last observed process `
+      + "still runs, so this home's seat is on another tmux server: the line for it below says what to do.");
+    expect(otherHomeSessionNotice(other, { stillRunsElsewhere: false, nativeWindows: true })).toBe(`${lead} Every home uses the same `
+      + "session names, so two homes on one tmux server can't both run this seat. Run one of the two homes at a time on this machine.");
+  });
+
+  it("reads no session environment without the home (the reconciles a running daemon makes for one seat)", async () => {
+    const { tmux, getSessionEnv } = serverWith(() => path.join(homes, "a"));
+    expect(await reconcile(tmux, afterReboot, null)).toMatchObject({ detached: 0, unseen: [] });
+    expect(getSessionEnv).not.toHaveBeenCalled();
+    expect(status()).toBe("running");
   });
 });

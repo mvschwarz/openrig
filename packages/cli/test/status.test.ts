@@ -5,6 +5,7 @@ import http from "node:http";
 import { Command } from "commander";
 import { statusCommand, type StatusDeps } from "../src/commands/status.js";
 import { DaemonClient } from "../src/client.js";
+import { DAEMON_RESTART_HINT } from "../src/daemon-restart-hint.js";
 import {
   STATE_FILE,
   type LifecycleDeps,
@@ -256,6 +257,139 @@ describe("rig status", () => {
         expect(output).toContain("  Recovered from an earlier boot failure (bootstrap_failed at 2026-10-08T12:00:00.000Z): startup gate timed out after 30s");
       } finally {
         await recovered.close();
+      }
+    });
+
+    it("a kernel that failed to boot shows the daemon's reason and the restart that boots it again, in text and --json", async () => {
+      const reason = "all node launches/startups failed — advisor.lead: tmux session \"advisor-lead@kernel\" already exists on this daemon's tmux server, started by another OpenRig home (/home/me/.openrig-a).";
+      const failed = createDaemonServer([], { available: false },
+        { code: 200, body: { kernel_state: "bootstrap_failed", detail: reason, agents: [] } }, { "/api/ps": [] });
+      const failedPort = await failed.listen();
+      try {
+        const deps = (): StatusDeps => ({
+          lifecycleDeps: mockLifecycleDeps({
+            exists: vi.fn((p: string) => p === STATE_FILE),
+            readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(runningState(failedPort)) : null)),
+            fetch: vi.fn(async () => ({ ok: true })),
+          }),
+          clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+        });
+        const run = async (args: string[]) => {
+          const program = new Command();
+          program.addCommand(statusCommand(deps()));
+          return (await captureLogs(() => program.parseAsync(["node", "rig", "status", ...args]))).join("\n");
+        };
+        const output = await run([]);
+        expect(output).toContain(`Kernel: bootstrap_failed (boots on daemon-start; distinct from daemon health)\n  ${reason}`);
+        // The kernel boots when the daemon starts: with no kernel rig left, `rig up` isn't the way back.
+        expect(output).toContain(`Next: deal with the kernel's reason above, then restart the daemon to boot the kernel again: ${DAEMON_RESTART_HINT}.`);
+        expect(output).not.toContain("Next: launch a rig");
+        expect(JSON.parse(await run(["--json"])).kernel).toMatchObject({ state: "bootstrap_failed", detail: reason });
+      } finally {
+        await failed.close();
+      }
+    });
+
+    // A degraded kernel hasn't had a seat ready in time, but its boot may still be running and finish: a restart would cut it off.
+    it("a degraded kernel shows the daemon's reason, but not the restart that a failed boot gets", async () => {
+      const reason = "advisor.lead: still starting";
+      const late = createDaemonServer([], { available: false },
+        { code: 200, body: { kernel_state: "degraded", detail: reason, agents: [] } }, { "/api/ps": [] });
+      const latePort = await late.listen();
+      try {
+        const program = new Command();
+        program.addCommand(statusCommand({
+          lifecycleDeps: mockLifecycleDeps({
+            exists: vi.fn((p: string) => p === STATE_FILE),
+            readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(runningState(latePort)) : null)),
+            fetch: vi.fn(async () => ({ ok: true })),
+          }),
+          clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+        }));
+        const output = (await captureLogs(() => program.parseAsync(["node", "rig", "status"]))).join("\n");
+        expect(output).toContain(`Kernel: degraded (boots on daemon-start; distinct from daemon health)\n  ${reason}`);
+        expect(output).not.toContain("restart the daemon");
+        expect(output).toContain("Next: launch a rig with `rig up <rig-spec>`.");
+      } finally {
+        await late.close();
+      }
+    });
+
+    // #5275, as rig start applies it: a seat whose Claude sign-in failed has one recovery, the fresh launch in its seat lines, so
+    // the kernel's reason doesn't also say to continue that seat.
+    it("a failed kernel's reason drops the advice to continue a seat whose Claude sign-in failed, in text and --json", async () => {
+      const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+      const reason = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+        + "Continuing delivers the whole startup again, the refused turn included.; "
+        + "After resolving it in queue-worker@kernel, run: rig seat continue 'queue-worker@kernel'";
+      const stripped = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context.";
+      const agents = [{ session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" }];
+      const nodes = [{ canonicalSessionName: "queue-worker@kernel", runtime: "claude-code", needsAttention: true,
+        startupStatus: "attention_required", latestError: reason, agentActivity: { state: "unknown", reason: "provider_auth_error",
+          evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z", evidence: null, rawEvent: "StopFailure",
+          rawSubtype: "authentication_failed", stale: false } }];
+      const serve = (body: Record<string, unknown>) => createDaemonServer(
+        [{ id: "k1", name: "kernel", nodeCount: 1, latestSnapshotAt: null, latestSnapshotId: null }], { available: false },
+        { code: 200, body: { kernel_state: "bootstrap_failed", detail: reason, agents, ...body } },
+        { "/api/ps": [{ rigId: "k1", rigName: "kernel" }], "/api/rigs/k1/nodes": nodes });
+      const run = async (srvPort: number, args: string[]) => {
+        const program = new Command();
+        program.addCommand(statusCommand({
+          lifecycleDeps: mockLifecycleDeps({
+            exists: vi.fn((p: string) => p === STATE_FILE),
+            readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(runningState(srvPort)) : null)),
+            fetch: vi.fn(async () => ({ ok: true })),
+          }),
+          clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+        }));
+        return (await captureLogs(() => program.parseAsync(["node", "rig", "status", ...args]))).join("\n");
+      };
+      const unconfirmed = serve({ sign_in_unconfirmed: note });
+      const unconfirmedPort = await unconfirmed.listen();
+      try {
+        const output = await run(unconfirmedPort, []);
+        expect(output).toContain(`\n  ${stripped}\n`);
+        expect(output).not.toContain("rig seat continue 'queue-worker@kernel'");
+        expect(output).toContain('    rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
+        expect(JSON.parse(await run(unconfirmedPort, ["--json"])).kernel).toMatchObject({ state: "bootstrap_failed", detail: stripped });
+      } finally {
+        await unconfirmed.close();
+      }
+      // A kernel whose sign-in was confirmed keeps its reason as recorded.
+      const confirmed = serve({});
+      const confirmedPort = await confirmed.listen();
+      try {
+        expect(await run(confirmedPort, [])).toContain(`\n  ${reason}\n`);
+        expect(JSON.parse(await run(confirmedPort, ["--json"])).kernel).toMatchObject({ detail: reason });
+      } finally {
+        await confirmed.close();
+      }
+    });
+
+    it("says, under the kernel, why this home chose a tmux server of its own and how to undo it, in text and --json", async () => {
+      const note = "This home runs its seats on a tmux server of its own (/tmp/tmux-1000/openrig-x), chosen by itself at its first kernel boot "
+        + "(2026-12-24T00:00:00.000Z): … To undo it, run rig config set terminal.tmux_server inherit; it applies at a daemon restart once "
+        + "this home's seats are stopped.";
+      const own = createDaemonServer([{ id: "k1", name: "kernel", nodeCount: 4, latestSnapshotAt: null, latestSnapshotId: null }], { available: false },
+        { code: 200, body: { kernel_state: "ready", tmux_server_note: note } });
+      const ownPort = await own.listen();
+      try {
+        const run = async (args: string[]) => {
+          const program = new Command();
+          program.addCommand(statusCommand({
+            lifecycleDeps: mockLifecycleDeps({
+              exists: vi.fn((p: string) => p === STATE_FILE),
+              readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(runningState(ownPort)) : null)),
+              fetch: vi.fn(async () => ({ ok: true })),
+            }),
+            clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+          }));
+          return (await captureLogs(() => program.parseAsync(["node", "rig", "status", ...args]))).join("\n");
+        };
+        expect(await run([])).toContain(`Kernel: ready (boots on daemon-start; distinct from daemon health)\n  ${note}`);
+        expect(JSON.parse(await run(["--json"])).kernel).toMatchObject({ state: "ready", tmuxServerNote: note });
+      } finally {
+        await own.close();
       }
     });
 

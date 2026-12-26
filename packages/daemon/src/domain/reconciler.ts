@@ -3,11 +3,12 @@ import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import { isMissingTmuxServer, probeShowsNoServer, type SessionProbe, type TmuxAdapter } from "../adapters/tmux.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { readProcessTable, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
+import { readProcessTable, readProcessTableCensus, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
 import { lstartToMinTs } from "./codex-thread-id.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
+import { tmuxSessionHome } from "./tmux-session-home.js";
 import type { Session } from "./types.js";
 
 export interface ReconcileResult {
@@ -34,6 +35,10 @@ export interface ReconcileResult {
    *  from. The tmux session is still there, but the seat's bound pane holds nothing but that shell. The session is left as
    *  it is. `pane` is the bound pane. */
   agentExited?: { sessionId: string; sessionName: string; pane: string }[];
+  /** With `home`: sessions whose name tmux shows, but whose tmux session another OpenRig home started (`home` here is that
+   *  home). Session names are the same in every home, so it isn't this home's seat: the session is read as not on this
+   *  server, so it lands in `unseen` or is detached like any other session this server doesn't show. */
+  otherHome?: { sessionId: string; sessionName: string; home: string }[];
   errors: { sessionId: string; error: string }[];
 }
 
@@ -44,6 +49,9 @@ interface ReconcilerDeps {
   tmuxAdapter: TmuxAdapter;
   /** The OS process table; injectable for tests. */
   readProcesses?: () => Promise<ProcessTableRow[]>;
+  /** The table with the pids it couldn't see (Linux hidepid), for a strict check: a recorded process hidden from this user
+   *  isn't shown gone. Default readProcessTableCensus; none when only `readProcesses` is given (a test's own table). */
+  readProcessCensus?: () => Promise<ProcessTableCensus>;
   /** The process listing the empty-shell check reads (#888); injectable for tests. */
   listPaneProcesses?: NativeProcessLister;
 }
@@ -59,6 +67,7 @@ export class Reconciler {
   private eventBus: EventBus;
   private tmuxAdapter: TmuxAdapter;
   private readProcesses: () => Promise<ProcessTableRow[]>;
+  private readProcessCensus: (() => Promise<ProcessTableCensus>) | null;
   private listPaneProcesses?: NativeProcessLister;
 
   constructor(deps: ReconcilerDeps) {
@@ -74,6 +83,7 @@ export class Reconciler {
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter;
     this.readProcesses = deps.readProcesses ?? readProcessTable;
+    this.readProcessCensus = deps.readProcessCensus ?? (deps.readProcesses ? null : readProcessTableCensus);
     this.listPaneProcesses = deps.listPaneProcesses;
   }
 
@@ -118,7 +128,10 @@ export class Reconciler {
    *  nothing for a seat with a recorded process. Without it, an unreachable tmux counts as gone, as at boot. */
   async reconcile(
     rigId: string,
-    opts?: { nodeIds?: readonly string[]; absenceProof?: "positive" },
+    opts?: { nodeIds?: readonly string[]; absenceProof?: "positive";
+      /** This daemon's OpenRig home. A session tmux shows is checked for the home that started it (tmuxSessionHome), and
+       *  another home's same-named session isn't taken for this home's seat (`otherHome`). Startup passes it. */
+      home?: string },
   ): Promise<ReconcileResult> {
     const only = opts?.nodeIds ? new Set(opts.nodeIds) : null;
     // A seat joined with `rig attach` as an external CLI runs in someone else's program: OpenRig neither launches nor stops
@@ -139,15 +152,28 @@ export class Reconciler {
     const errors: { sessionId: string; error: string }[] = [];
     const provenAbsent: string[] = [];
     const agentExited: NonNullable<ReconcileResult["agentExited"]> = [];
+    const otherHome: NonNullable<ReconcileResult["otherHome"]> = [];
     const positive = opts?.absenceProof === "positive";
-    let table: Promise<ProcessTableRow[] | null> | null = null;
-    const processes = () => (table ??= this.readProcesses().catch(() => null));
+    // One sample of the table per reconcile: the recorded process and the pids hidden from this user (hidepid) are read from
+    // the same census, so a pid can't be hidden in one sample and absent from the other (I8G0a). Without a census reader
+    // (a test's own table), nothing is hidden.
+    let sample: Promise<ProcessTableCensus | null> | null = null;
+    const read = () => (sample ??= (this.readProcessCensus ? this.readProcessCensus()
+      : this.readProcesses().then((rows) => ({ rows, permissionHiddenPids: [] }))).catch(() => null));
+    const processes = () => read().then((c) => c?.rows ?? null);
     /** The seat's recorded process: still running, or, with `strict` (positive proof asked for, or a pending stop),
      *  unknowable because the process table couldn't be read while there was a recorded process to look for. */
+    const hiddenPids = () => read().then((c) => c?.permissionHiddenPids ?? null);
     const census = async (session: { nodeId: string; sessionName: string }, strict: boolean) => {
       let consulted = false;
       const running = await recordedProcessStillRunning(this.db, session, () => { consulted = true; return processes(); });
-      return { running, unreadable: !running && strict && consulted && (await processes()) === null };
+      if (running || !strict || !consulted) return { running, unreadable: false };
+      if ((await processes()) === null) return { running, unreadable: true };
+      // A recorded process hidden from this user (hidepid) isn't shown gone either.
+      const evidence = new SeatIdentityStore(this.db).getProcessEvidence(session.nodeId);
+      const recorded = [evidence?.panePid, evidence?.pid].filter((pid): pid is number => typeof pid === "number" && pid > 0);
+      const hiddenNow = recorded.length ? await hiddenPids() : [];
+      return { running, unreadable: hiddenNow === null || recorded.some((pid) => hiddenNow.includes(pid)) };
     };
     // With positive proof asked for, terminal history is probed too: each session name is probed once per reconcile.
     const probes = new Map<string, Promise<SessionProbe>>();
@@ -199,6 +225,8 @@ export class Reconciler {
 
       let alive: boolean;
       let provenGone: boolean;
+      // Set when tmux shows another home's session under this seat's name: that isn't proof this seat's session is gone.
+      let namesake = false;
       try {
         // Boot-time reconciliation against a dead tmux server must still
         // detach stale rows: transport-absence is treated as detachable HERE,
@@ -208,6 +236,16 @@ export class Reconciler {
         alive = observed.state === "present";
         provenGone = observed.state === "absent" || probeShowsNoServer(observed);
         checked++;
+        // Every home names a seat's session the same way, so on a tmux server two homes share, the session tmux shows can be
+        // another home's. That one isn't this seat, and it isn't proof this seat's session is gone either.
+        if (alive && opts?.home) {
+          const started = await tmuxSessionHome((key) => this.tmuxAdapter.getSessionEnv(session.sessionName, key), opts.home);
+          if (started.owner === "other") {
+            alive = false;
+            namesake = true;
+            otherHome.push({ sessionId: session.id, sessionName: session.sessionName, home: started.home });
+          }
+        }
         // A pending stop is confirmed only on proof that the session is gone, at boot too; and so is any fall when the
         // caller asked for positive proof. An unreachable socket proves nothing: the row stays as it is.
         if (!alive && !provenGone && (requested || positive)) {
@@ -240,9 +278,9 @@ export class Reconciler {
         // A session this server doesn't show isn't gone while its seat's recorded process still runs: the daemon is
         // looking at a different tmux server. Detaching it would have the kernel relaunch duplicates and supersede the
         // live seats. Without that evidence (after a reboot nothing recorded is running), it detaches as before. With
-        // positive proof asked for, or for a pending stop (confirmed only on proof), a process table that couldn't be
-        // read proves nothing either.
-        const recorded = await census(session, positive || requested);
+        // positive proof asked for, for a pending stop (confirmed only on proof), or behind another home's namesake (which
+        // doesn't show this seat gone), a process table that couldn't be read proves nothing either.
+        const recorded = await census(session, positive || requested || namesake);
         if (recorded.running) {
           unseen.push({ sessionId: session.id, sessionName: session.sessionName, ...recorded.running });
           continue;
@@ -308,9 +346,24 @@ export class Reconciler {
 
     return {
       checked, detached, detachedSessionIds, ...(stopsConfirmed.length ? { stopsConfirmed } : {}), unseen,
-      ...(positive || undetermined.length ? { undetermined } : {}), ...(positive ? { provenAbsent, agentExited } : {}), errors,
+      ...(positive || undetermined.length ? { undetermined } : {}), ...(positive ? { provenAbsent, agentExited } : {}),
+      ...(otherHome.length ? { otherHome } : {}), errors,
     };
   }
+}
+
+/** The startup log's line for a session another home started under this seat's name (ReconcileResult.otherHome). Giving
+ *  this home its own server is the step only for a seat that was detached: one whose recorded process still runs elsewhere
+ *  is on this home's own server, and the unseen line that follows says to restart the daemon there; on native Windows psmux
+ *  has no server of a home's own. */
+export function otherHomeSessionNotice(other: { sessionName: string; home: string },
+  opts: { stillRunsElsewhere: boolean; nativeWindows: boolean }): string {
+  const lead = `startup reconcile: the tmux session ${other.sessionName} on this daemon's tmux server was started by another OpenRig home `
+    + `(${other.home}), so it isn't this home's seat; this home's seat is treated as not on this server.`;
+  if (opts.stillRunsElsewhere) return `${lead} Its last observed process still runs, so this home's seat is on another tmux server: the line for it below says what to do.`;
+  return `${lead} Every home uses the same session names, so two homes on one tmux server can't both run this seat. `
+    + (opts.nativeWindows ? "Run one of the two homes at a time on this machine."
+      : "Give this home its own tmux server: rig config set terminal.tmux_server isolated, then restart the daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
 }
 
 /** #2940: positive proof that the seat's process recorded for this very session is gone: the evidence names the session,
