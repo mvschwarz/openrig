@@ -8,11 +8,11 @@ import { waiting } from "../../kit/waiting.mjs";
 
 export const BRING_WORDS = Object.freeze({
   title: "What I bring you", titleOf: (/** @type {string} */ name) => `What OpenRig brings ${name}`, side: "What I bring you", you: "You",
-  lede: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything, and what you write here yourself always wins. Change anything; every change can be undone.",
+  lede: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything, and the daily update never changes what you write here yourself. Change anything, and undo the latest change. Anyone here can change it too; you're told each time and can undo it.",
   // Their own notes, viewed as them on a Studio that acts as someone else: readable, not changeable.
   ledeMineReadOnly: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything.",
   readOnly: "You can read your notes here but not change them: this Studio doesn't know who you are.",
-  ledeOf: (/** @type {string} */ name) => `What OpenRig learned from what ${name} did with their cards. Agents read this before asking ${name} anything. Anyone here can change it: ${name} is told each time and can undo it, and their own words always win.`,
+  ledeOf: (/** @type {string} */ name) => `What OpenRig learned from what ${name} did with their cards. Agents read this before asking ${name} anything. Anyone here can change it: ${name} is told each time and can undo it, and the daily update never changes the lines ${name} wrote themselves.`,
   readOnlyOf: (/** @type {string} */ name) => `You can read ${name}'s notes here but not change them: this Studio doesn't know who you are.`,
   reading: "Reading the notes…",
   empty: "Nothing yet. OpenRig learns from what you do with your cards: answering, setting aside, declining, or \"Fewer like this\" and \"More like this\". It writes down what it learns here, and tells you each time.",
@@ -22,6 +22,7 @@ export const BRING_WORDS = Object.freeze({
   kinds: /** @type {Record<string, string>} */ ({ person: "your own edit", edit: "an edit", distill: "an update from what you did", undo: "an undo" }),
   kindsOf: /** @type {Record<string, string>} */ ({ person: "their own edit", edit: "an edit", distill: "an update from what they did", undo: "an undo" }),
   undo: "Undo this change", undone: "Undone. Your notes are back as they were before it.",
+  notTold: (/** @type {string} */ name) => `Saved, but ${name} couldn't be told just now. Tell them yourself.`,
   edit: "Edit", save: "Save", cancel: "Cancel", saving: "Saving…", saved: "Saved.",
   earlier: "Earlier versions", show: "Show", hide: "Hide",
   others: "Other people's notes", failed: "That didn't go through. Try again.",
@@ -31,6 +32,9 @@ const when = (/** @type {unknown} */ at) => { const t = typeof at === "string" ?
 // Who made a change: "you" (the one reading), a seat's name, or (a write with no sender, from outside any seat) someone outside a seat.
 const whoWords = (/** @type {any} */ change, /** @type {string | null} */ viewerId) => !change?.by ? "someone" : change.by === `${viewerId}@external` ? "you"
   : !/^[A-Za-z0-9][\w.-]*@/.test(String(change.by)) ? "someone outside a seat" : String(change.by).split("@")[0];
+
+/** What the page says after a change: its usual words, unless the person it was for couldn't be told of it (Core's told: false). */
+export const doneWords = (/** @type {any} */ r, /** @type {string} */ name, /** @type {string} */ done) => r?.told === false ? BRING_WORDS.notTold(name) : done;
 
 /** The page. @param {any} d the server's answer @param {{ editing: boolean, busy: boolean, said: { text: string, bad?: boolean } | null, draft: string | null, open: Set<string>, href: (id: string) => string }} st */
 export function bringTpl(d, st) {
@@ -72,7 +76,7 @@ export async function bringMain(el, route, ctx, signal) {
     st.busy = true; draw();
     const r = await Promise.resolve(ctx.api(path, { method: "POST", body })).catch(() => null);
     st.busy = false; if (signal.aborted) return;
-    if (r?.ok) { st.editing = false; st.draft = null; st.said = { text: done }; d = await load(); if (signal.aborted) return; }
+    if (r?.ok) { st.editing = false; st.draft = null; st.said = { text: doneWords(r, String(d?.person?.name ?? ""), done) }; d = await load(); if (signal.aborted) return; }
     else { st.said = { text: String(r?.why || BRING_WORDS.failed), bad: true }; const again = await load(); if (signal.aborted) return; if (again?.ok) d = again; }
     draw();
   };

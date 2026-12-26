@@ -137,7 +137,7 @@ async function notesChange(what, daemon, viewer, cfg, readBody) {
   const session = `${actor}@external`;
   const r = await (what === "save" ? daemon.notes.put(person, { text: b.text, expect: b.expect }, session) : daemon.notes.undo(person, b.of, session)).catch(() => ({ status: 0, body: null }));
   const code = r?.body?.error;
-  if (r?.status === 200 && r.body?.ok) return [200, { ok: true, changed: r.body.changed !== false, revision: r.body.revision, previous: r.body.previous ?? "" }];
+  if (r?.status === 200 && r.body?.ok) return [200, { ok: true, changed: r.body.changed !== false, revision: r.body.revision, previous: r.body.previous ?? "", told: r.body.told ?? null }];
   if (r?.status === 409) return [409, { ok: false, why: what === "save" ? NOTES_WORDS.stale : code === "nothing_to_undo" ? NOTES_WORDS.nothingToUndo : NOTES_WORDS.undoStale }];
   if (r?.status === 413) return [413, { ok: false, why: NOTES_WORDS.tooLong }];
   return [r?.status >= 400 && r.status < 500 ? r.status : 502, { ok: false, why: NOTES_WORDS.failed }];

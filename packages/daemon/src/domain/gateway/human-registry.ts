@@ -967,7 +967,8 @@ export function removeHumanFragment(
     rmSync(availabilityChangePath(entityId, home), { force: true });
     // Their Needs you notes (person-notes.ts, gateway/notes/<id>/) go with the archived fragment: kept, never inherited by a re-add.
     const notesDir = join(home, "gateway", "notes", entityId);
-    if (existsSync(notesDir)) renameSync(notesDir, archivedPath.replace(/\.yaml$/, ".notes"));
+    // Best effort: the person is removed either way, and a folder that can't move stays where it is.
+    if (existsSync(notesDir)) { try { renameSync(notesDir, archivedPath.replace(/\.yaml$/, ".notes")); } catch { /* the notes stay in place; a re-add of the id would see them */ } }
   } catch (err) {
     return { ok: false, error: `failed to archive ${path}: ${(err as Error).message}` };
   }
