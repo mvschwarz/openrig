@@ -1,11 +1,11 @@
 {
   "release": {
-    "upgradeFrom": ["0.8.0", "0.8.1", "0.8.2", "0.8.3"],
+    "upgradeFrom": ["0.8.0", "0.8.1", "0.8.2", "0.8.3", "0.8.4"],
     "customerOwned": ["studio.json", "extensions", "project", "data"]
   },
   "sdk": {
     "package": "@openrig/studio",
-    "rev": "b4ed0938cf94b0e1bfaef1a794f6bb1ed069219f"
+    "rev": "70880554de4ee158e49f6638d9cc0f9dad159ef9"
   },
   "apps": {
     "package": "@openrig/studio-apps",

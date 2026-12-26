@@ -1221,6 +1221,20 @@ export class NetworkInstallationStore {
         : answer.participants.find((p) => (p.kind === "held" || p.kind === "refused") && !p.local
           && (participant.connection ? p.connection === participant.connection : p.previous !== null && p.previous === participant.previous));
       const who = participant.local ?? "this held seat";
+      // A binding carried to another seat while this list was out (network-connector.ts carryHeldBinding) isn't the seat
+      // this entry was sent for. The carry lists it again by its new name once this list's turn is over, and that answer
+      // says where it stands: this one doesn't end it, move its address or name, or note anything on it. A new key for its
+      // own connection is the connection's, whatever its seat, so it's kept.
+      if (binding.nodeId !== participant.nodeId) {
+        if (entry?.kind === "listed" && entry.bearer && participant.connection && entry.connection === participant.connection) {
+          try {
+            bindings.reconnected(binding.id, { token: entry.bearer, hubSeat: binding.hubSeat, connection: participant.connection, network: answer.network.id });
+          } catch (error) {
+            if (!(error instanceof NetworkBindingError)) throw error;
+          }
+        }
+        continue;
+      }
       // No answer for an entry that was sent isn't a removal: the answer is incomplete. The binding, its credential and its
       // work stay, it's said here, and the entry is sent again next time.
       if (!entry) {

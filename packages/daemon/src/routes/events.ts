@@ -8,9 +8,9 @@ export const eventsRoute = new Hono();
 /** A replay is read and written this many events at a time, never built whole. */
 const REPLAY_PAGE = 500;
 
-/** Event types this stream doesn't carry, live or replayed: one-per-send diagnostics the log keeps for their own readers,
- *  which would otherwise fill a viewer's newest-N replay and its cache. */
-const OMITTED_TYPES: readonly string[] = ["transport.delivery_evidence", "transport.prompt_observation"];
+/** Event types this stream doesn't carry, live or replayed: high-volume transport diagnostics and historical private
+ *  conversation wakeups. Current conversation notifications are transient and never enter this stream. */
+const OMITTED_TYPES: readonly string[] = ["transport.delivery_evidence", "transport.prompt_observation", "queue.answer_conversation_stopped"];
 
 function getEventBus(c: { get: (key: string) => unknown }): EventBus {
   return c.get("eventBus" as never) as EventBus;

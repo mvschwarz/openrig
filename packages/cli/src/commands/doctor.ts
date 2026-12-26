@@ -791,7 +791,7 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
     if (!started.ok) {
       return { name, status: "warn",
         message: `A login shell (${shell} -l) finds rig at ${atLogin}, but it doesn't start with that shell's PATH (${started.detail}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, can't start it, so the team's questions won't come into those conversations by themselves.`,
-        fix: `rig runs on node, so the login PATH needs node too: put node's folder (this shell's node is in ${nodeDir}) on PATH ${loginPathLine(shell, nodeDir)}, then restart the app. ${verify(running() !== null)}` };
+        fix: `rig runs on node, so the login PATH needs node too: put node's folder (this shell's node is in ${nodeDir}) on PATH ${loginPathLine(shell, nodeDir)}, then restart the app (Claude Desktop: quit it and open it again, since it reads PATH only when it starts). ${verify(running() !== null)}` };
     }
     let theirs: string | null = null;
     try { theirs = openrigCliPackage(path.dirname(lookup.realpath(atLogin)), deps.readFile); } catch { /* can't tell */ }
@@ -799,7 +799,7 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
       const ran = running();
       return { name, status: "warn",
         message: `A login shell (${shell} -l) finds a different rig, ${atLogin} (from ${theirs}), from the one running now (${own}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, run that one.`,
-        fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>")}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with; then restart the app. ${verify(ran !== null)}` };
+        fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>")}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with; then restart the app (Claude Desktop: quit it and open it again, since it reads PATH only when it starts). ${verify(ran !== null)}` };
     }
     return { name, status: "pass",
       message: `A login shell (${shell} -l) finds rig at ${atLogin}, and it starts with that shell's PATH, so apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, can start it too. This checks the lookup, not an app itself.` };
@@ -810,7 +810,7 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
   const dir = ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>";
   return { name, status: "warn",
     message: `${here ? `rig runs in this shell (${here}), but a login shell (${shell} -l) doesn't find it` : `Neither this shell's PATH nor a login shell's (${shell} -l) has rig`}, and OpenRig's home records no rig. Apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, won't find it, so the team's questions won't come into those conversations by themselves.`,
-    fix: `Start OpenRig's daemon with this rig (${ran ? "rig" : "<the full path of the rig you just ran>"} daemon start; if one is already running, stop it first with daemon stop, and the team's agents keep running): it records its rig in OpenRig's home, and the plugin runs that one. Or put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with. Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect): Claude Code doesn't retry one that failed to start for about 15 minutes, even after a restart. ${verify(ran !== null)}` };
+    fix: `Start OpenRig's daemon with this rig (${ran ? "rig" : "<the full path of the rig you just ran>"} daemon start; if one is already running, stop it first with daemon stop, and the team's agents keep running): it records its rig in OpenRig's home, and the plugin runs that one. Or put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with. Claude Desktop also starts the openrig plugin's server and hooks with a bare node, so its login PATH needs node's folder too${nodeDir !== dir ? ` (${nodeDir})` : ""}, whichever way rig is found. Claude Desktop reads PATH only when it starts: once PATH is set, quit it and open it again. Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect): Claude Code doesn't retry one that failed to start for about 15 minutes, even after a restart. ${verify(ran !== null)}` };
 }
 
 /** The standalone doctor's command runner. A command with `timeoutMs` is bounded (the tmux capture probe passes one); others

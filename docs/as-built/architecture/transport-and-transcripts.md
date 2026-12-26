@@ -518,7 +518,12 @@ remote daemon's ordinary local routes; the cross-host logic is in the CLI.
    routes check capture health first and can start capture lazily for a seat
    that has none.
 4. `rig transcript <session> --tail N / --grep "pattern"` provides
-   agent-facing access.
+   agent-facing access. With `--json`, a `--grep` read puts its hits in
+   `matches[]`, and a `--tail` read (the default without `--grep`) puts its
+   text in `content`. A read from another machine (by `--host`, an
+   `agent@rig@host` target, or the selected host) nests the same body under
+   `result.data`. A grep's JSON also echoes your pattern, so a scan of the
+   whole output will match it.
 5. On restore: a `--- SESSION BOUNDARY: … ---` marker is written before
    re-launch (`RestoreOrchestrator`); each rotation tick keeps each
    distinct boundary line once, as a header above the fresh capture

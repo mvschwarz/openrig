@@ -1068,7 +1068,11 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   // The program's own /model picker: its highlighted row can sit above the scan window, and Enter there confirms it.
   const modelPicker = options.runtime === "codex" ? currentCodexModelPicker(paneContent)
     : options.runtime === undefined || options.runtime === "claude-code" ? currentClaudeModelMenu(paneContent) : null;
-  const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? currentClaudeMcpMenu(paneContent) ?? findCurrentClaudeQuestion(paneContent);
+  // Claude's MCP approval prompts, likewise: read on a Claude seat, one read without its runtime, or a plain terminal (where a
+  // person may run Claude); on an agent of another kind (Codex, Pi, OMP, a community harness) one on the screen is its output.
+  const mcpMenu = options.runtime == null || options.runtime === "claude-code" || options.runtime === "terminal"
+    ? currentClaudeMcpMenu(paneContent) : null;
+  const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? mcpMenu ?? findCurrentClaudeQuestion(paneContent);
   // A Claude permission dialog draws its answers as numbered rows (`❯ 1. Yes`), which the generic selector below reads as a
   // choice, and the wake ladder then routes as one. Its footer names it, so it's read as the permission prompt it is. The
   // program's own menus and AskUserQuestion above stay choices; either way nothing is typed into it. Only the current
@@ -4572,7 +4576,11 @@ export class SessionTransport {
             error: "--dangerously-interact requires --reason explaining why the prompt is being driven. No text was sent.",
           };
         }
-        const auditInput = { sessionName, readiness, actorSession: opts.actorSession ?? null, overrideReason: opts.reason ?? null };
+        // Away from a recognized prompt the override goes ahead without a reason (a broadcast's seats); its record and the
+        // result then say that no reason was given.
+        const noReasonGiven = typeof opts.reason !== "string" || opts.reason.trim().length === 0;
+        const auditInput = { sessionName, readiness, actorSession: opts.actorSession ?? null, overrideReason: opts.reason ?? null,
+          ...(noReasonGiven ? { noReasonGiven: true as const } : {}) };
         const target = this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName);
         // Native menus retain their audited key-driving path. Otherwise inspect under the same lease,
         // after buffer preparation, immediately before the adapter's final identity check and paste.
@@ -4593,7 +4601,7 @@ export class SessionTransport {
             const audit = this.recordPromptOverride({ ...auditInput, input: { classification, visibleRows: existingInput.rows.length,
               suggestionRows: existingInput.suggestionRows.length, choice: unchecked ? "type_without_checking" : "inspect",
               outcome: stopped ? "stopped" : "proceed", clearAttempted: false } });
-            if (!audit.ok) sendAdvisory = `prompt-override: audit unavailable (${audit.reason}).`;
+            if (!audit.ok) sendAdvisory = [sendAdvisory, `prompt-override: audit unavailable (${audit.reason}).`].filter(Boolean).join(" ");
             if (stopped) throw new DeliveryGuardError("override_input_present",
               "Existing typed or pasted input (author unknown). Nothing was typed. Inspect the shown input, deliberately clear the prompt with native/tmux controls, then retry. Manual clearing is outside OpenRig's lease and observation checks and is not recorded.");
             if (classification === "unreadable") sendAdvisory = [sendAdvisory, "Input could not be read and was not cleared; this send may join or submit existing text."].filter(Boolean).join(" ");
@@ -4613,6 +4621,7 @@ export class SessionTransport {
           };
         }
         if (!audit.ok) sendAdvisory = "prompt-override: audit unavailable (" + audit.reason + "); input sent anyway.";
+        if (noReasonGiven) sendAdvisory = [sendAdvisory, "No reason was given for --dangerously-interact."].filter(Boolean).join(" ");
       }
       if (readiness.state === "needs_input") {
         const draft = readiness.reason === "prompt_draft" && readiness.evidenceSource === "pane_heuristic";
@@ -5872,6 +5881,7 @@ export class SessionTransport {
     readiness: AgentActivity;
     actorSession: string | null;
     overrideReason: string | null;
+    noReasonGiven?: true;
     input?: OverrideInputAudit;
   }): { ok: true } | { ok: false; reason: string } {
     if (!this.eventBus) return { ok: false, reason: "audit_unconfigured" };
@@ -5888,6 +5898,7 @@ export class SessionTransport {
         detectedReason: input.readiness.reason,
         evidenceSource: input.readiness.evidenceSource,
         overrideReason: input.overrideReason,
+        ...(input.noReasonGiven ? { noReasonGiven: true as const } : {}),
         ...(input.input ? { input: input.input } : {}),
       });
       return { ok: true };

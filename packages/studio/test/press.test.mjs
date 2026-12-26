@@ -2,6 +2,7 @@
 // spine, one piece, the sandboxed frame) and the page's markup. Invented cafés, seats and days only; no real daemon.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -245,6 +246,19 @@ test("a refresh reads only what changed (each file kept by its modified time and
   // A stray file at the top of the Press folder is listed as unreadable, never silently dropped.
   fs.writeFileSync(path.join(dir, "notes.md"), "x");
   assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel), ["notes.md"]);
+  // The Studio's own workstreams copy (press-streams.mjs) belongs there: never a stray, so Home never shows it as an error.
+  fs.writeFileSync(path.join(dir, "workstreams.json"), JSON.stringify({ schema: "openrig.press-workstreams.v1", streams: [], retiredCodes: [] }));
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel), ["notes.md"], "the copy isn't listed");
+  // A folder by that name is no copy: still a stray.
+  fs.rmSync(path.join(dir, "workstreams.json")); fs.mkdirSync(path.join(dir, "workstreams.json"));
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel).sort(), ["notes.md", "workstreams.json"]);
+  // Nor is a link by that name, even to a real copy: a link in the Press folder is listed, never silently skipped.
+  const real = path.join(tmp(), "workstreams.json"); fs.writeFileSync(real, JSON.stringify({ schema: "openrig.press-workstreams.v1", streams: [], retiredCodes: [] }));
+  fs.rmdirSync(path.join(dir, "workstreams.json")); fs.symlinkSync(real, path.join(dir, "workstreams.json"));
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel).sort(), ["notes.md", "workstreams.json"], "the link is listed");
+  // Or a FIFO: only a regular file is the copy.
+  fs.unlinkSync(path.join(dir, "workstreams.json")); execFileSync("mkfifo", [path.join(dir, "workstreams.json")]);
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel).sort(), ["notes.md", "workstreams.json"], "the FIFO is listed");
 });
 
 test("buildDay: a drewOn id with no such post adds nothing; a journal that drew on nothing still lists", () => {

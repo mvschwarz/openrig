@@ -347,14 +347,14 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", { session: seat, binding: opts.binding },
           { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
         finish(res.status, res.data, opts.json, (raw) => {
-          type Carry = { from: string | null; moved?: Array<{ from: string; to: string }>; listed?: boolean; problem?: string | null };
+          type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
           const b = raw as unknown as Binding & { carried?: Carry };
           const carried: Carry = b.carried ?? { from: null };
           const moved = carried.moved ?? [];
           const lines = [`Carried ${line(b)}`];
           if (carried.from === null) lines.push(`It was on ${seat} already, so nothing moved.`);
           else lines.push(moved.length
-            ? `Its open work moved from ${carried.from}: ${moved.map((m) => (m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`)).join(", ")}.`
+            ? `Its open work moved from ${carried.from}: ${moved.map((m) => `${m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`}${m.wake ? ` (${m.wake})` : ""}`).join(", ")}.`
             : `It had no open work at ${carried.from} to move.`);
           // A binding still active kept a key that works; one carried from a held seat waits, with no key, for its new one,
           // and only a list brings that: this command again, or the daemon's start.
