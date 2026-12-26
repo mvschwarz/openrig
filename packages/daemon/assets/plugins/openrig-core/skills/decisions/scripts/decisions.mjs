@@ -47,6 +47,8 @@ export function covers(scope = {}, work = {}) {
   if (scope.network) {
     if (scope.network !== work.network) return false;
     const { network, ...rest } = scope;
+    // A rig named beside it holds too, even with a work node (which, without a network, decides alone).
+    if (rest.rig && rest.rig !== work.rig) return false;
     return ["project", "mission", "slice", "rig"].some((k) => rest[k]) ? covers(rest, work) : true;
   }
   const node = ["project", "mission", "slice"];
@@ -137,7 +139,9 @@ export function citesOf(all, run = rig, incomplete = null) {
 // isn't listed for a row outside it. A row whose area is unknown (no project, mission or slice tag) keeps it, so unknown never hides it.
 const linked = (d, w, cites) => w.chain.includes(d.source?.qitemId) || w.chain.some((row) => cites?.get(d.id)?.has(row));
 const known = (s = {}) => !!(s.project || s.mission || s.slice);
-const mine = (d, w, cites) => linked(d, w, cites) && (d.kind !== "standing" || !known(w.scope) || covers(d.scope, w.scope));
+// A network's decision is only ever the network's work's (a citation on another row doesn't carry it there).
+const ownNetwork = (d, w) => !d.scope?.network || d.scope.network === w.scope?.network;
+const mine = (d, w, cites) => ownNetwork(d, w) && linked(d, w, cites) && (d.kind !== "standing" || !known(w.scope) || covers(d.scope, w.scope));
 
 /** For each piece of work: its own active decisions, then the area's active Standing ones that aren't already its own. */
 export function forWork(all, work, cites = new Map()) {

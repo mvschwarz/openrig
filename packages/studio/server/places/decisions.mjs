@@ -177,7 +177,8 @@ export async function handle(req, res, args) {
   if (reach && (old.kind !== "standing" || !reachesIn(area).includes(reach))) return json(res, 400, { ok: false, outcome: "refused", why: "It can't apply there." });
   const only = reach && !oneLine(body?.decision);
   if (only && reachOf(old.scope) === reach) return json(res, 400, { ok: false, outcome: "refused", why: "It already applies there." });
-  const scope = reach ? { ...reachScope(area, reach), rig: old.scope.rig } : old.scope;
+  // A network's decision keeps its network at any reach: it stays that network's work's.
+  const scope = reach ? { ...reachScope(area, reach), rig: old.scope.rig, ...(old.scope.network ? { network: old.scope.network } : {}) } : old.scope;
   const decision = only ? old.decision : oneLine(body?.decision);
   if (!decision) return json(res, 400, { ok: false, outcome: "refused", why: "Say what the decision is now." });
   // With no work area (no project and no mission), a Standing decision reaches the whole rig, so it's saved Standing only when

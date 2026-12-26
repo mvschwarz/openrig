@@ -17,6 +17,8 @@ export const ID_RE = /^decision-\d{8}-\d{4}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const QITEM = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 const SESSION = /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}(?:@[A-Za-z0-9][\w.-]{0,63})?$/;
 const SCOPE_PART = /^[A-Za-z0-9][\w.-]{0,120}$/;
+// A network's id as its binding takes one (network-bindings.ts): one word of up to 200 characters, kept exactly.
+const NETWORK_ID = /^\S{1,200}$/;
 // The work node the ask was tagged with, project[/mission[/slice]], so a Standing decision's reach can be changed within it later.
 // project[/mission[/slice]], or /mission[/slice] for work with a mission and no project (a kernel's asks).
 const AREA = /^(?:[A-Za-z0-9][\w.-]{0,120}(?:\/[A-Za-z0-9][\w.-]{0,120}){0,2}|(?:\/[A-Za-z0-9][\w.-]{0,120}){1,2})$/;
@@ -67,7 +69,8 @@ export function validate(input) {
   if (rec.source && !QITEM.test(rec.source)) return { ok: false, why: "source isn't a queue row id" };
   if (rec["asked-by"] && !SESSION.test(rec["asked-by"])) return { ok: false, why: "asked-by isn't a seat address" };
   if (rec.path && rec.path.some((s) => !SESSION.test(s))) return { ok: false, why: "path holds something that isn't a seat address" };
-  for (const k of ["project", "mission", "slice", "rig", "network"]) if (rec[k] && !SCOPE_PART.test(rec[k])) return { ok: false, why: `${k} isn't a plain name` };
+  for (const k of ["project", "mission", "slice", "rig"]) if (rec[k] && !SCOPE_PART.test(rec[k])) return { ok: false, why: `${k} isn't a plain name` };
+  if (rec.network && !NETWORK_ID.test(rec.network)) return { ok: false, why: "network isn't a network's id" };
   if (rec.slice && !rec.mission) return { ok: false, why: "a slice scope needs its mission" };
   if (rec["asked-in"] && !AREA.test(rec["asked-in"])) return { ok: false, why: "asked-in isn't project[/mission[/slice]]" };
   if (rec.replaces && (!ID_RE.test(rec.replaces) || rec.replaces === rec.id)) return { ok: false, why: "replaces isn't another decision's id" };
@@ -146,6 +149,8 @@ export function covers(scope, work) {
   if (scope.network) {
     if (scope.network !== work.network) return false;
     const { network, ...rest } = scope;
+    // A rig named beside it holds too, even with a work node (which, without a network, decides alone).
+    if (rest.rig && rest.rig !== work.rig) return false;
     return ["project", "mission", "slice", "rig"].some((k) => rest[k]) ? covers(rest, work) : true;
   }
   const node = ["project", "mission", "slice"];
