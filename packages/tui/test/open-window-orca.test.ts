@@ -45,7 +45,7 @@ console.log(${JSON.stringify(JSON.stringify(result))});process.exitCode=${exitCo
 
 beforeEach(() => {
   Object.defineProperty(process, "platform", { value: "darwin" });
-  for (const key of ["TMUX", "TMUX_PANE", "HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "REX_SESSION", "REX_BLOCK", "REX_SERVER", "CMUX_SOCKET_PATH", "CMUX_SURFACE_ID", "ORCA_WORKTREE_ID"]) vi.stubEnv(key, undefined);
+  for (const key of ["TMUX", "TMUX_PANE", "HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "REX_SESSION", "REX_BLOCK", "REX_SERVER", "CMUX_SOCKET_PATH", "CMUX_SURFACE_ID", "ORCA_WORKTREE_ID", "WSL_DISTRO_NAME", "WSL_INTEROP"]) vi.stubEnv(key, undefined);
   vi.stubEnv("TERM_PROGRAM", "Orca");
   vi.stubEnv("ORCA_TERMINAL_HANDLE", "term_fixture");
   vi.stubEnv("ORCA_WORKSPACE_ID", workspace);
@@ -76,9 +76,17 @@ describe("TUI Orca placement", () => {
       expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
     });
 
-  it("does not detect Orca on Linux, or override cmux and Herdr when they already own the terminal", async () => {
+  it("detects a direct Orca terminal on Linux, but not in WSL or on Windows", async () => {
     Object.defineProperty(process, "platform", { value: "linux" });
+    expect(await windowTarget(viewer)).toEqual({ provider: "orca" });
+    vi.stubEnv("WSL_DISTRO_NAME", "Ubuntu");
     expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
+    vi.stubEnv("WSL_DISTRO_NAME", undefined);
+    Object.defineProperty(process, "platform", { value: "win32" });
+    expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
+  });
+
+  it("does not override cmux and Herdr when they already own the terminal", async () => {
     Object.defineProperty(process, "platform", { value: "darwin" });
     vi.stubEnv("CMUX_SOCKET_PATH", "/tmp/cmux.sock");
     vi.stubEnv("CMUX_SURFACE_ID", "surface:3");

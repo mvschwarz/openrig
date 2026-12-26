@@ -389,7 +389,7 @@ unseen — which makes messages the one delivery channel that never gets skipped
   the failure. In the window's `--json` output, `reusedWorkspace` with no new tiles means an
   existing view was reused, which is success. `--provider herdr` or `--provider cmux` opens the
   view in a provider that is already running, without opening a window. Since 0.7.24
-  `--provider orca` (experimental, macOS only, opt-in) opens the seats in an existing Orca workspace
+  `--provider orca` (experimental, macOS and Linux, opt-in) opens the seats in an existing Orca workspace
   (`--orca-workspace <selector>`, by default the calling Orca terminal's). Herdr reuses a workspace
   that still shows the view with live attachments (`reusedWorkspace`, no new tiles); otherwise an
   ordinary open adds a new workspace. Task follow mode reuses one.

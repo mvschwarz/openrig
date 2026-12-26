@@ -1,3 +1,4 @@
+import { release } from "node:os";
 import { setTimeout as wait } from "node:timers/promises";
 import { terminalAuthHeaders, type DaemonClient } from "./client.js";
 import type { OpenViewResult, OrcaFocusResult } from "./commands/terminal.js";
@@ -22,6 +23,13 @@ const OPEN_TIMEOUT_MS = 15_000;
 // accepted by status or worktree show in that version; never fall back to an ambient paired runtime.
 const LOCAL_RUNTIME_ARGS = ["--environment", "local"] as const;
 const hasLocalRuntimeFlag = (help: string) => /^\s+--environment\b/m.test(help);
+/** Hosts the experimental provider supports. Windows and WSL2 are not; WSL reports itself as linux. */
+const ORCA_PLATFORMS: readonly string[] = ["darwin", "linux"];
+export function orcaHostSupported(platform: string, env: NodeJS.ProcessEnv, kernel = release()): boolean {
+  return ORCA_PLATFORMS.includes(platform)
+    && !(platform === "linux" && (env.WSL_DISTRO_NAME || env.WSL_INTEROP || /microsoft/i.test(kernel)));
+}
+
 export type OrcaDeps = Pick<WindowDeps, "platform" | "env" | "exec">;
 class OrcaProtocolError extends Error {}
 class OrcaLocalSelectorError extends Error {}
@@ -58,7 +66,7 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
   const result: OpenViewResult = { provider: "orca", ok: false, opened: [], remote: [], absent: [], degraded: [], pages: 0,
     ...(reveal ? { orcaFocus: { state: "skipped" } } : {}) };
   const fail = (code: string, error: string) => ({ ...result, code, error });
-  if (deps.platform !== "darwin") return fail("orca_unsupported_platform", "The experimental Orca provider supports macOS only.");
+  if (!orcaHostSupported(deps.platform, deps.env)) return fail("orca_unsupported_platform", "The experimental Orca provider supports macOS and Linux only.");
   const env = deps.env;
   const caller = env.ORCA_WORKSPACE_ID?.trim() || env.ORCA_WORKTREE_ID?.trim();
   const callerHandle = env.ORCA_TERMINAL_HANDLE;
@@ -232,7 +240,7 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
         if (index === 0) {
           const { terminal } = await call<{ terminal: Terminal }>(["terminal", "create", "--worktree", exact, "--title", title, "--command", command], OPEN_TIMEOUT_MS);
           if (terminal.worktreeId !== workspaceId || !terminal.tabId || (terminal.executionHostId !== undefined && terminal.executionHostId !== "local")
-            || (terminal.hostPlatform !== undefined && terminal.hostPlatform !== "darwin")
+            || (terminal.hostPlatform !== undefined && terminal.hostPlatform !== deps.platform)
             || (reveal && (terminal.tabId === origin?.tabId || createdTabs.has(terminal.tabId)))) throw new Error("Orca tab unconfirmed");
           ({ tabId, handle } = terminal);
           if (reveal) createdTabs.add(tabId);

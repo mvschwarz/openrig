@@ -265,17 +265,20 @@ before retrying. `rig terminal status` gives Rex about a second to answer.
 # From within an Orca terminal, use that terminal's workspace:
 rig terminal open saved:kernel --provider orca
 
-# From another macOS shell, select an existing workspace explicitly:
+# From another shell on the same machine, select an existing workspace explicitly:
 rig terminal open future-rig --provider orca --orca-workspace 'path:/path/to/worktree' --json
 ```
 
-This experimental provider is macOS-only and was tested with **Orca 1.4.263**.
-Run it on the same Mac and under the same account as the running OpenRig daemon
+This experimental provider supports macOS and Linux; Windows and WSL2 are not
+supported. It was tested on macOS with **Orca 1.4.263**, and on one Linux setup
+(Pop!_OS 24.04, the Orca 1.4.304 AppImage).
+Run it on the same machine and under the same account as the running OpenRig daemon
 and Orca desktop. Register the [Orca CLI](https://orca.dev/docs/cli/reference)
-in Orca's settings if needed, and use `orca worktree ps --json` to find workspace
+in Orca's settings if needed. If its command is not on `PATH`, as with a Linux
+AppImage, set `ORCA_CLI_COMMAND` to it. Use `orca worktree ps --json` to find workspace
 selectors. The OpenRig for Orca plugin and Herdr are not required.
 
-Run `rig tui` directly in a macOS Orca terminal and choose **Open terminals**
+Run `rig tui` directly in an Orca terminal on macOS or Linux and choose **Open terminals**
 to open the view in that Orca workspace. **Topology** prepares a fresh plan on
 click; **Terminals** lets you preview the plan before opening. OpenRig asks Orca
 to show the first new tab only if the plan still matches and the calling terminal
@@ -297,7 +300,7 @@ read-only views. Orca placement runs on the CLI side and does not change setup
 or the daemon API. Remote seats and remote Orca workspaces are not supported.
 
 To close a split Orca tab all at once, click the **×** on the tab itself.
-With a terminal pane focused, Orca's default **⌘W** closes that pane instead.
+With a terminal pane focused, Orca's close-pane shortcut (**⌘W** by default on macOS) closes that pane instead.
 Closing the Orca tab disconnects the viewers without stopping the OpenRig seats.
 
 The CLI opens without requesting focus by default; Orca may still activate a
