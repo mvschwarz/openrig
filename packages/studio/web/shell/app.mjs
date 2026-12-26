@@ -3,7 +3,7 @@
 // full-screen sidebar), the right-hand viewer, and routes paths to places. A place draws only inside its two slots.
 import { createScrolls, createBackRestore } from "./scrolls.mjs";
 import { backOf, backWords } from "./back.mjs";
-import { PLACES } from "./registry.mjs";
+import { PLACES, shownPlacesFor, landingFor } from "./registry.mjs";
 import { esc } from "./html.mjs";
 import { api } from "./api.mjs";
 import { peopleOutcome } from "./people.mjs";
@@ -161,14 +161,9 @@ function drawYouMenu() {
   const box = app.querySelector("[data-viewing-list]"); if (box) box.innerHTML = viewingHtml();
 }
 
-// A place can say when it belongs on this Studio (shown(info)); the rest are left out of the strip, the phone bar, badges and routing.
-// A machine page shows only this machine's Agents and its Accounts (where its agents are signed in).
-// No Settings icon until Settings has a page (no icon leads to an empty page).
-const MACHINE_PLACES = ["accounts", "agents"];
-const shownPlaces = () => PLACES.filter((p) => (typeof p.shown !== "function" || p.shown(S.info) === true) && (!S.info.machinePage || MACHINE_PLACES.includes(p.id)));
-/** Where a place this Studio doesn't show (or '/') opens: Accounts on a machine page, else Home, else (a Studio whose Home isn't shown: no
- *  folder for the Press) the first place it shows. */
-const landing = () => (S.info.machinePage ? "/accounts" : shownPlaces().some((p) => p.id === "home") ? "/home" : `/${shownPlaces()[0]?.id ?? "agents"}`);
+// Which places this Studio shows, and where '/' opens: the registry's pure shownPlacesFor / landingFor, for this host's info.
+const shownPlaces = () => shownPlacesFor(S.info);
+const landing = () => landingFor(S.info);
 
 const store = () => { try { return localStorage; } catch { return null; } };
 // A self-hosted Studio's enrollments (the host's info.networks, connected first) and the one this browser last chose (several connected: the chooser names the last chosen here, else the first). A per-browser convenience, so storage may fail.

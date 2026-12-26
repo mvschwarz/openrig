@@ -488,6 +488,8 @@ const copyBtn = (text) => html`<button class="or-btn small acct-copy" type="butt
 export default /** @satisfies {import("../../types").Place} */ ({
   // "Sign-ins": the services agents sign in to; "Account" now means only the person's own. The id and /accounts stay, so links hold.
   id: "accounts", label: "Sign-ins", glyph: "sign-ins", order: 65, sideButton: "Sign-ins",
+  /** Sign-ins shows unless the host says this Studio has no machine to sign agents in on (a network-only Studio). */
+  shown: (/** @type {any} */ info) => info?.signins !== false,
   parse() { return {}; },
   href() { return ""; },
 

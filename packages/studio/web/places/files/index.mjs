@@ -197,6 +197,8 @@ async function view(el, root, path, ctx, signal, { compact = false } = {}) {
 
 export default /** @satisfies {import("../../types").Place} */ ({
   id: "files", label: "Files", glyph: "files", order: 40, sideButton: "Files",
+  /** Files shows unless the host says this Studio has no folders of its own (a network-only Studio, where files stay on their machines). */
+  shown: (/** @type {any} */ info) => info?.files !== false,
   parse(segments) { const [root = "", ...rest] = segments; return { root, path: rest.join("/") }; },
   href(r = {}) { const f = r.file ?? r; return f.root ? `/${encodeURIComponent(f.root)}${f.path ? "/" + f.path.split("/").map(encodeURIComponent).join("/") : ""}` : ""; },
 

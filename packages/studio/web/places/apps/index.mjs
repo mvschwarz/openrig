@@ -155,6 +155,8 @@ let sideQuery = "";
 
 export default /** @satisfies {import("../../types").Place} */ ({
   id: "apps", label: "Apps", glyph: "apps", order: 60, sideButton: "Apps",
+  /** Apps shows unless the host says this Studio runs no apps of its own (a network-only Studio: apps run on a machine). */
+  shown: (/** @type {any} */ info) => info?.apps !== false,
   parse(segments) {
     return segments.length > 1 ? null : { app: segments[0] ?? "" };
   },

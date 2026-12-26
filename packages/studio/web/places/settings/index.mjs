@@ -103,6 +103,8 @@ export function pageTpl(d, where, q, onFind, ed = {}) {
 
 export default /** @satisfies {import("../../types").Place} */ ({
   id: "settings", label: "Settings", glyph: "settings", order: 70, sideButton: "Settings",
+  /** Settings (a machine's OpenRig settings) shows unless the host says this Studio has no machine of its own (a network-only Studio). */
+  shown: (/** @type {any} */ info) => info?.settings !== false,
   parse(segments) { return !segments.length ? {} : segments.length === 2 && segments[0] === "m" && segments[1] ? { machine: segments[1] } : null; },
   href(r = {}) { return r.machine ? `/m/${encodeURIComponent(r.machine)}` : ""; },
 
