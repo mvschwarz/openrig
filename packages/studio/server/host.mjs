@@ -4038,21 +4038,34 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
       if (asPage && r.status === 200 && /\.html?$/i.test(rel) && !req.headers.range && Number.isFinite(pageLen) && pageLen <= INLINE_PAGE_MAX) {
         const folder = path.dirname(abs);
         let realFolder = null; try { realFolder = realpath(folder); } catch { realFolder = null; }
-        const read = async (/** @type {string} */ p) => {
+        // The assembly is tied to the viewer: once they leave (the answer's connection closes) or one deadline for the whole page passes, no
+        // further read starts, so an abandoned preview releases its share of Files (CodeRabbit on #5536).
+        let gone = false; res.on("close", () => { gone = true; });
+        const until = Date.now() + timeoutMs;
+        const read = async (/** @type {string} */ p, /** @type {number} */ max = INLINE_FILE_MAX) => {
+          if (gone || Date.now() > until) return null;
+          const cap = Math.min(INLINE_FILE_MAX, Math.max(0, Number(max) || 0));
           const f = path.resolve(folder, p);
           let real = null; try { real = realpath(f); } catch { return null; }
           if (!realFolder || !real.startsWith(realFolder + path.sep)) return null;
           const a = await ask(up("/api/files/raw", { path: f }));
-          // A file whose size isn't said, or is past INLINE_FILE_MAX, isn't read: it stays a reference.
+          // A file whose size isn't said, or is past what may still be read (its own bound, or what's left of the page's), isn't read: it stays
+          // a reference.
           const len = Number(a?.headers.get("content-length") ?? NaN);
-          if (!a?.ok || !Number.isFinite(len) || len > INLINE_FILE_MAX) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
-          return readBounded(a, INLINE_FILE_MAX);
+          if (!a?.ok || !Number.isFinite(len) || len > cap) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
+          return readBounded(a, cap);
         };
-        const bytes = await readBounded(r, INLINE_PAGE_MAX), text = bytes ? new TextDecoder().decode(bytes) : null;
+        const bytes = await readBounded(r, INLINE_PAGE_MAX);
         // The page's body is read now: a read that failed can't fall back to streaming it, so it says Files didn't answer.
-        if (text === null) { res.writeHead(503, SEC); return res.end(); }
+        if (!bytes) { res.writeHead(503, SEC); return res.end(); }
+        // Only a page that is UTF-8 is rewritten (a UTF-16 byte-order mark, or bytes that aren't UTF-8, go out as they came), and a page with
+        // nothing inlined goes out as its original bytes, its own encoding marks and all (CodeRabbit on #5536).
+        const utf16 = bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff));
+        let text = null; if (!utf16) { try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { text = null; } }
+        const { html, inlined } = text === null ? { html: "", inlined: 0 } : await inlinePage(text, read);
+        if (gone) return res.end();
+        if (!inlined) return sendBytes(res, new Response(bytes, { status: 200, headers: new Headers(r.headers) }), rel);
         {
-          const { html } = await inlinePage(text, read);
           const headers = new Headers(r.headers); headers.delete("content-length"); headers.delete("content-encoding");
           return sendBytes(res, new Response(html, { status: 200, headers }), rel);
         }

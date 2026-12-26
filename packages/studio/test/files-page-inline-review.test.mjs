@@ -190,3 +190,42 @@ test("an undecoded character reference is never read or rewritten in an img src,
     assert.equal((await inlinePage(tag, r)).html, tag, tag);
   assert.deepEqual(asked, [], "never read: inlineRef refuses the path");
 });
+
+// CodeRabbit review 6511698785 on #5536.
+test("the read budget is checked before each read, and the reader is told what may still be read", async () => {
+  const asked = [];
+  const r = async (p, max) => { asked.push([p, max]); return new Uint8Array(Math.min(max, INLINE_FILE_MAX)); };
+  const css = Array.from({ length: 20 }, (_, i) => `<link rel="stylesheet" href="s${i}.css">`).join("");
+  await inlinePage(css, r);
+  assert.ok(asked.length <= Math.ceil(2 * 1024 * 1024 / INLINE_FILE_MAX), `stops once the total is spent: ${asked.length} reads`);
+  assert.ok(asked.every(([, max]) => max > 0 && max <= INLINE_FILE_MAX), JSON.stringify(asked.map((x) => x[1])));
+});
+
+test("a stylesheet's nonce goes onto its <style>; a CSS-escaped scheme is never rebased; a script with </script stays external", async () => {
+  const r = reader({ "s.css": "a{}", "css/site.css": "a{b:url(\\68ttps://cdn.example/a.png)}", "raw.js": "x = String.raw`</script>`" });
+  assert.equal((await inlinePage(`<link rel="stylesheet" nonce="YWJj" href="s.css">`, r)).html, `<style nonce="YWJj">a{}</style>`);
+  assert.equal((await inlinePage(`<link rel="stylesheet" href="css/site.css">`, r)).html, `<style>a{b:url(\\68ttps://cdn.example/a.png)}</style>`);
+  const raw = `<script src="raw.js"></script>`;
+  assert.equal((await inlinePage(raw, r)).html, raw);
+});
+
+test("an img with crossorigin keeps its src and srcset: it asked the browser to check it", async () => {
+  const tag = `<img crossorigin="anonymous" src="a.png" srcset="a.png 2x">`;
+  assert.equal((await inlinePage(tag, reader({ "a.png": "A" }))).html, tag);
+});
+
+test("the bridge sends a UTF-16 page, and a page with nothing inlined, as its original bytes", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-bytes-"));
+  const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('<link rel="stylesheet" href="s.css">', "utf16le")]);
+  const plainBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("<p>café</p>")]);
+  fs.writeFileSync(path.join(root, "w.html"), utf16); fs.writeFileSync(path.join(root, "p.html"), plainBom); fs.writeFileSync(path.join(root, "s.css"), "a{}");
+  const fetchImpl = async (u) => { const p = new URL(u).searchParams.get("path"); const b = fs.readFileSync(p);
+    return new Response(b, { status: 200, headers: { "content-type": p.endsWith(".html") ? "text/html" : "text/css", "content-length": String(b.length) } }); };
+  const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl);
+  const http = (await import("node:http")).default;
+  const srv = http.createServer((req, res) => bridge(req, res, new URL(req.url, "http://x")));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close());
+  const get = async (f) => Buffer.from(await (await fetch(`http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/${f}`)).arrayBuffer());
+  assert.ok((await get("w.html")).equals(utf16), "UTF-16: byte for byte, nothing rewritten");
+  assert.ok((await get("p.html")).equals(plainBom), "nothing inlined: byte for byte, its BOM kept");
+});

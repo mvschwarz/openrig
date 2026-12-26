@@ -42,9 +42,9 @@ test("a page's stylesheets, scripts and images go into the document; what can't 
 test("an inlined body can't close its tag early; a page with nothing to inline is returned as it is", async () => {
   assert.equal(breakClose("a</script>b</SCRIPT>", "script"), "a<\\/script>b<\\/SCRIPT>");
   const { html } = await inlinePage(`<script src="a.js"></script><link rel="stylesheet" href="s.css">`, reader({ "a.js": "x='</script><img src=x onerror=alert(1)>'", "s.css": "a{}</style><script>alert(1)</script>" }));
-  // Each body's own closing tag is broken, so the browser ends the element only at the one Studio wrote (a "</script>" inside a <style>
-  // body is inert text there, as in any page).
-  assert.equal(html, `<script>x='<\\/script><img src=x onerror=alert(1)>'</script><style>a{}<\\/style><script>alert(1)</script></style>`);
+  // A script whose text has "</script" stays external (escaping it would change a raw template's value); a stylesheet's own closing tag
+  // is broken, so the browser ends the <style> only at the one Studio wrote (a "</script>" inside a <style> body is inert text there).
+  assert.equal(html, `<script src="a.js"></script><style>a{}<\\/style><script>alert(1)</script></style>`);
   const plain = "<p>Hello</p>";
   assert.deepEqual(await inlinePage(plain, reader({})), { html: plain, inlined: 0 });
 });

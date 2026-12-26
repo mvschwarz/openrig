@@ -4,8 +4,9 @@
 // are put into that document: its stylesheets as <style>, its scripts inline, its images (and CSS url()s) as data: URIs.
 //
 // Only what the page names relatively, inside its own folder (and below), by the types a page loads, within the bounds below. Anything else
-// (an outside address, a path out of the folder, a dot file, an unknown type, a file past a bound) is left as the page wrote it. Nothing is
-// granted that the page didn't already have: its scripts could read these same files.
+// (an outside address, a path out of the folder, a dot file, an unknown type, a file past a bound) is left as the page wrote it. What may go in,
+// said plainly: a page whose own scripts run can read what's inlined, so only the page's own sibling files of those types, never one the page
+// asked the browser to check (crossorigin, integrity), are put in.
 //
 // The page is read by a small single-pass scanner, not a regular expression over the whole text: comments and the bodies of raw-text
 // elements (script, style, textarea, title, noscript, …) are never rewritten, attributes are walked with their quotes, and the scan never
@@ -177,9 +178,11 @@ export function cssUrlSpans(css) {
 }
 
 /**
- * The page with its own files inlined. `read(path)` gives a file's bytes by its path inside the page's folder (already checked by the caller:
- * inside the folder's real path), or null; it's asked at most INLINE_REFS_MAX times. Returns the page unchanged when nothing applies.
- * @param {string} html @param {(path: string) => Promise<Uint8Array | null>} read
+ * The page with its own files inlined. `read(path, max)` gives a file's bytes by its path inside the page's folder (already checked by the
+ * caller: inside the folder's real path), or null; it's asked at most INLINE_REFS_MAX times, and never once INLINE_TOTAL_MAX is spent. `max`
+ * is what may still be read (the smaller of INLINE_FILE_MAX and what's left of INLINE_TOTAL_MAX), so a reader can refuse a file past it
+ * before reading its body. Returns the page unchanged when nothing applies.
+ * @param {string} html @param {(path: string, max: number) => Promise<Uint8Array | null>} read
  * @returns {Promise<{ html: string, inlined: number }>}
  */
 export async function inlinePage(html, read) {
@@ -190,9 +193,9 @@ export async function inlinePage(html, read) {
   /** A file inside the page's folder, within the read bounds, or null. @param {string} p */
   const get = async (p) => {
     if (cache.has(p)) return cache.get(p);
-    if (asked >= INLINE_REFS_MAX || !inlineType(p)) return null;
+    if (asked >= INLINE_REFS_MAX || !inlineType(p) || total >= INLINE_TOTAL_MAX) return null;
     asked++;
-    let bytes = null; try { bytes = await read(p); } catch { bytes = null; }
+    let bytes = null; try { bytes = await read(p, Math.min(INLINE_FILE_MAX, INLINE_TOTAL_MAX - total)); } catch { bytes = null; }
     const ok = bytes && bytes.byteLength <= INLINE_FILE_MAX && total + bytes.byteLength <= INLINE_TOTAL_MAX ? bytes : null;
     if (ok) total += ok.byteLength;
     cache.set(p, ok);
@@ -229,7 +232,8 @@ export async function inlinePage(html, read) {
       parts.push(css.slice(at, u.from)); at = u.to;
       const ref = u.ref, was = u.to - u.from;
       const d = await dataUri(ref, base, room - grew);
-      const relative = !!ref && !/^[a-z][a-z0-9+.-]*:/i.test(ref) && !ref.startsWith("/") && !ref.startsWith("#");
+      // A CSS escape (\68ttps:) could hide a scheme: a reference with a backslash is never rebased (it stays as written).
+      const relative = !!ref && !ref.includes("\\") && !/^[a-z][a-z0-9+.-]*:/i.test(ref) && !ref.startsWith("/") && !ref.startsWith("#");
       const next = d ? `url("${d}")` : relative && base ? `url("${encBase}/${ref.replace(/"/g, "%22")}")` : css.slice(u.from, u.to);
       grew += next.length - was; if (grew > room) return null;
       if (d) n++;
@@ -278,18 +282,21 @@ export async function inlinePage(html, read) {
             linked.set(p, x ? { css: breakClose(x.text, "style"), n: x.n + 1 } : null);
           }
           const x = linked.get(p), media = attrOf(t.attrs, "media")?.value;
-          if (x) { out = `<style${media ? ` media="${escAttr(media)}"` : ""}>${x.css}</style>`; n = x.n; }
+          // The link's nonce goes with it: a page whose CSP allows styles by nonce allows this one as it allowed the link.
+          const nonce = attrOf(t.attrs, "nonce")?.value;
+          if (x) { out = `<style${media ? ` media="${escAttr(media)}"` : ""}${nonce ? ` nonce="${escAttr(nonce)}"` : ""}>${x.css}</style>`; n = x.n; }
         }
       }
     } else if (t.name === "script" && attrOf(t.attrs, "src") && t.body && !page.slice(t.body.from, t.body.to).trim()) {
       // Only a classic script that runs where it stands: a deferred, async or module script runs at another time once inlined, an
       // integrity-pinned or crossorigin one would skip its check, and an event handler (onload) would never fire, so each stays external.
-      // So does one whose text has "<!--" or "<script": inline, that text changes where the browser ends the script.
+      // So does one whose text has "<!--", "<script" or "</script": inline, that text changes where the browser ends the script, and escaping
+      // it would change a raw template's value (String.raw`</script>`).
       const type = (attrOf(t.attrs, "type")?.value ?? "").trim().toLowerCase();
       if (!t.attrs.some((a) => a.name.startsWith("on") || ["defer", "async", "integrity", "crossorigin"].includes(a.name)) && type !== "module") {
         const p = inlineRef(attrOf(t.attrs, "src")?.value ?? ""); const b = p && inlineType(p) === "text/javascript" ? await get(p) : null;
         const js = b ? Buffer.from(b).toString("utf8") : "";
-        if (b && !/<!--|<script/i.test(js) && js.length <= INLINE_OUTPUT_MAX - added) { out = `${rewrite(tagText, t.at, t.attrs, new Map(), new Set(["src"]))}${breakClose(js, "script")}</script>`; n = 1; }
+        if (b && !/<!--|<\/?script/i.test(js) && js.length <= INLINE_OUTPUT_MAX - added) { out = `${rewrite(tagText, t.at, t.attrs, new Map(), new Set(["src"]))}${js}</script>`; n = 1; }
       }
     } else if (t.name === "style" && t.body) {
       const css = page.slice(t.body.from, t.body.to);
@@ -301,7 +308,8 @@ export async function inlinePage(html, read) {
     // reference this file doesn't decode is never rewritten.
     if (out === null) {
       const set = new Map(), room = () => INLINE_OUTPUT_MAX - added;
-      if (t.name === "img") {
+      // An img with crossorigin asked the browser to check it, as a link or script does: its src and srcset stay as written.
+      if (t.name === "img" && !attrOf(t.attrs, "crossorigin")) {
         const src = attrOf(t.attrs, "src"), srcset = attrOf(t.attrs, "srcset");
         if (src?.value) { const d = await dataUri(src.value, "", room()); if (d) { set.set("src", d); n++; } }
         if (srcset?.value && !srcset.opaque) {
