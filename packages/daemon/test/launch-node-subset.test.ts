@@ -780,6 +780,32 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     expect(error).toContain(`attach to tmux session '${session.sessionName}'`);
   });
 
+  it.each([
+    ["its own launch's run grant", "sess-0", "that snapshot records no resume token, and launch resumes the session file Pi wrote for this occupant"],
+    ["another occupant's run grant", "sess-other", "has no resume token for this seat, so launch would start nothing and ask for a decision"],
+  ])("a tokenless Pi occupant whose written session file has %s is told what stop-then-launch really does (#5224)", async (_label, grantSession, says) => {
+    const { rigId, nodeIds, session, snapshotId } = seedPreservedShell("pi");
+    setSavedSession(snapshotId, { restorePolicy: "resume_if_possible", resumeType: null, resumeToken: null });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-written-"));
+    try {
+      const file = path.join(dir, "2026-12-21T00-00-00-000Z_0197.jsonl");
+      fs.writeFileSync(file, "first message\n");
+      db.prepare(`INSERT INTO activity_grants (grant_id, node_id, generation, token_sha256, issued_by, issued_at, run_id, session_id)
+        VALUES ('agrant-pi', ?, 'g', 'sha-pi', 'runner-launch', '2026-12-21T00:00:00Z', 'launch-own', ?)`).run(nodeIds[0], grantSession);
+      const pi = { readRunnerSidecar: () => ({ state: { launchId: "launch-own", sessionFile: file } }) };
+      const error = (await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { adapters: { pi } as never })).launched![0].error!;
+      expect(error).toContain(says);
+      // The resume route is offered only with the occupant's own evidence; the pane is kept until the person chooses.
+      const resumable = grantSession === "sess-0";
+      expect(error.includes(`rig seat stop ${session.sessionName} --reason`)).toBe(resumable);
+      expect(error.includes(`rig launch ${rigId} dev.driver --snapshot-id ${snapshotId}`)).toBe(resumable);
+      if (!resumable) expect(error).toContain(`launching from snapshot ${snapshotId} won't resume this conversation`);
+      expect(error).not.toContain("resumes from that snapshot's resume token");
+      expect(error).toContain(`rig seat launch ${session.sessionName} --fresh --stop --reason`);
+      expect(tmux.killSession).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it.each(["subset", "single-seat"])("%s launch leaves an agent starting between the two samples running, not told to restart", async (route) => {
     const { rigId } = seedPreservedShell();
     const startedAt = "Fri Oct 9 07:00:01 2026";

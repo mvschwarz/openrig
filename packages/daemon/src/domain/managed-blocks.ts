@@ -193,6 +193,13 @@ function managedBlockPattern(blockId: string): RegExp {
   return new RegExp(`${escapeRegex(MANAGED_BLOCK_START(blockId))}([\\s\\S]*?)${escapeRegex(MANAGED_BLOCK_END(blockId))}`, "g");
 }
 
+/** Each `blockId` block in either marker form (OpenRig's, or the legacy RIGGED form a person may have put back): teardown's own
+ *  match, so a person's edit is kept in either form (#5439). The writer's merge keeps managedBlockPattern. */
+function anyFormBlockPattern(blockId: string): RegExp {
+  const id = escapeRegex(blockId);
+  return new RegExp(`<!-- BEGIN (OpenRig|RIGGED) MANAGED BLOCK: ${id} -->([\\s\\S]*?)<!-- END \\1 MANAGED BLOCK: ${id} -->`, "g");
+}
+
 /** A block body without the writer's own framing: CRLF line endings become LF, and newlines at either end go. */
 export function frameManagedBlockBody(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
@@ -292,7 +299,7 @@ export function removeManagedBlocksFromFile(
   const kept: string[] = [];
   let working = original;
   for (const [id, body] of Object.entries(writtenBodies)) {
-    working = working.replace(managedBlockPattern(id), (whole: string, inner: string) => {
+    working = working.replace(anyFormBlockPattern(id), (whole: string, _form: string, inner: string) => {
       if (managedBlockBodyMatches(inner, body)) return whole;
       if (!keptEdited.includes(id)) keptEdited.push(id);
       kept.push(whole);
@@ -300,9 +307,9 @@ export function removeManagedBlocksFromFile(
     });
   }
   if (isEdited) {
-    const ids = [...new Set([...working.matchAll(/<!-- BEGIN OpenRig MANAGED BLOCK: (.+?) -->/g)].map((m) => m[1]!))].filter((id) => !(id in writtenBodies));
+    const ids = [...new Set([...working.matchAll(/<!-- BEGIN (?:OpenRig|RIGGED) MANAGED BLOCK: (.+?) -->/g)].map((m) => m[1]!))].filter((id) => !(id in writtenBodies));
     for (const id of ids) {
-      working = working.replace(managedBlockPattern(id), (whole: string, inner: string) => {
+      working = working.replace(anyFormBlockPattern(id), (whole: string, _form: string, inner: string) => {
         if (!isEdited(id, inner)) return whole;
         if (!keptEdited.includes(id)) keptEdited.push(id);
         kept.push(whole);

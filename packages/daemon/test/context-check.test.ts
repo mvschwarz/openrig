@@ -79,6 +79,48 @@ describe("findByName", () => {
     expect(cut.length).toBeLessThan(30);
     expect(cut.complete).toBe(false);
   });
+
+  it.skipIf(process.getuid?.() === 0)("says a search with a folder it couldn't read is incomplete: a twin may be in it (#5439)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "find-unreadable-"));
+    write(path.join(root, "a", "STYLE.md"), "x");
+    write(path.join(root, "locked", "STYLE.md"), "x");
+    fs.chmodSync(path.join(root, "locked"), 0o000);
+    try {
+      const found = findByName(root, "STYLE.md");
+      expect([...found]).toEqual([path.join(root, "a", "STYLE.md")]);
+      expect(found.complete).toBe(false);
+    } finally { fs.chmodSync(path.join(root, "locked"), 0o755); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("searches a real OpenRig project to the end: its own plugin folders (.claude/plugins/shared:openrig-core/hooks/scripts) sit 5 deep, so one match is still the one (#5439)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "find-in-project-"));
+    fs.mkdirSync(path.join(root, "guides"), { recursive: true });
+    fs.writeFileSync(path.join(root, "guides", "STYLE.md"), "x");
+    for (const h of [".claude", ".codex"]) {
+      const d = path.join(root, h, "plugins", "shared:openrig-core", "hooks", "scripts");
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "activity.sh"), "x");
+    }
+    const found = findByName(root, "STYLE.md");
+    expect([...found]).toEqual([path.join(root, "guides", "STYLE.md")]);
+    expect(found.complete).toBeUndefined();
+  });
+
+  it("says a search the depth bound cut is incomplete: a twin deeper down may exist (#5439)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "find-by-depth-"));
+    write(path.join(root, "a", "STYLE.md"), "x");
+    write(path.join(root, "b", "c", "d", "STYLE.md"), "x");
+    const shallow = findByName(root, "STYLE.md", { maxDepth: 2 });
+    expect([...shallow]).toEqual([path.join(root, "a", "STYLE.md")]);
+    expect(shallow.complete).toBe(false);
+    const deep = findByName(root, "STYLE.md", { maxDepth: 4 });
+    expect(deep).toHaveLength(2);
+    expect(deep.complete).toBeUndefined();
+    // Within the bound with nothing deeper, it's complete.
+    const flat = fs.mkdtempSync(path.join(os.tmpdir(), "find-by-flat-"));
+    write(path.join(flat, "a", "STYLE.md"), "x");
+    expect(findByName(flat, "STYLE.md", { maxDepth: 1 }).complete).toBeUndefined();
+  });
 });
 
 describe("foreignPath", () => {
@@ -91,6 +133,14 @@ describe("foreignPath", () => {
   it("is this machine's when it reaches into this machine's own tree, a typo included", () => {
     expect(foreignPath("/home/me/wrok/a.md", exists, "/home/me")).toBe(false);
     expect(foreignPath("/home/me/work/missing.md", exists, "/home/me")).toBe(false);
+  });
+  it("on a Mac, another person's /Users folder is another machine's, wherever this daemon's own home is; a typo in your own is a gap", () => {
+    const mac = new Set(["/", "/Users", "/Users/maya", "/Users/maya/code", "/private/var/run/openrig-home"]);
+    const onMac = (p: string) => mac.has(p);
+    expect(foreignPath("/Users/rosa/code/x.md", onMac, "/Users/maya")).toBe(true);
+    expect(foreignPath("/Users/rosa/code/x.md", onMac, "/private/var/run/openrig-home")).toBe(true);   // a home outside /Users
+    expect(foreignPath("/Users/maya/cdoe/x.md", onMac, "/Users/maya")).toBe(false);
+    expect(foreignPath("/Users/maya/code/missing.md", onMac, "/private/var/run/openrig-home")).toBe(false);
   });
 });
 
@@ -149,11 +199,90 @@ describe("checkSeatContext", () => {
     expect(found[0]!.message).toBe("dev1-impl@acme imports docs/gone.md into what it reads at its start, which isn't there: Claude Code skips a missing import without saying so.");
   });
 
+  it("reads the imports inside a managed block, at their line in the file, and reads the ones that are there (#5439)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nFollow @docs/gone.md.\nAnd @docs/here.md.");
+    write(path.join(s.cwd, "docs", "here.md"), "# Here\nthe imported text");
+    const ctx = buildSeatContext(s.input);
+    const lines = fs.readFileSync(s.guidanceFile, "utf8").split("\n");
+    const gone = checkSeatContext(ctx, s.env()).findings.find((f) => f.ref === "docs/gone.md")!;
+    expect(gone).toMatchObject({ severity: "gap", kind: "path", at: { file: s.guidanceFile } });
+    expect(lines[gone.at!.line - 1]).toBe("Follow @docs/gone.md.");
+    expect(ctx.pieces.some((p) => p.file === path.join(s.cwd, "docs", "here.md"))).toBe(true);
+  });
+
   it("never repairs text built into OpenRig", () => {
     const s = seat(() => "# dev1-impl");
     const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings.find((f) => f.ref === "/nowhere/at/all.md")!;
     expect(finding.severity).toBe("note");
     expect(finding.repair).toBeUndefined();
+  });
+
+  it("never repairs another install's shipped file either, even outside the running install's folders (#5439)", () => {
+    // The probe's path: a managed block whose source is a built-in from an install that isn't the running one (a seat from before an upgrade).
+    const s = seat(() => "# dev1-impl");
+    const text = `# OpenRig culture\nRead ${s.home}/docs/playbook.md before you start.`;
+    write(path.join(s.home, "docs", "team", "playbook.md"), "the playbook");
+    const run = (owner: string) => {
+      const src = write(path.join(owner, "guidance", "CULTURE-default.md"), text);
+      fs.writeFileSync(s.guidanceFile, `# dev1-impl\n\n${block("CULTURE-default.md", text)}\n`);
+      const files = [{ path: "CULTURE-default.md", absolutePath: src, ownerRoot: owner, deliveryHint: "guidance_merge" as const, required: true, appliesOn: ["fresh_start" as const] }];
+      return checkSeatContext(buildSeatContext({ ...s.input, startupFiles: files }), s.env({ protectedRoots: [] }))
+        .findings.find((x) => x.kind === "path" && x.severity === "gap")!;
+    };
+    const rigOwn = run(path.join(s.root, "rig-assets"));
+    expect(rigOwn.repair?.file, "a source that isn't OpenRig's is repairable").toBe(path.join(s.root, "rig-assets", "guidance", "CULTURE-default.md"));
+    expect(run(path.join(s.root, "old", "node_modules", "@openrig", "cli", "daemon", "assets")).repair, "another install's shipped file never is").toBeUndefined();
+  });
+
+  it("reads a block's commands from its source as the next start writes it, not the copy the seat started with (#5439)", () => {
+    // The seat started with a broken ref in the rig's culture block; the source has since been fixed, and has a new broken one.
+    const s = seat(() => "# dev1-impl", "# Team culture\nFirst run rig context get team/start.md");
+    fs.writeFileSync(s.rigCultureFile, "# Team culture\nFirst run rig context get team/start-here.md\nThen rig context get team/gone.md");
+    const refs = checkSeatContext(buildSeatContext(s.input), s.env()).findings.filter((f) => f.kind === "context-ref").map((f) => [f.ref, f.at]);
+    expect(refs).toEqual([["team/gone.md", { file: s.rigCultureFile, line: 3 }]]);
+  });
+
+  it("repairs a command in a block a start keeps on the line that names it, below the block's BEGIN marker (#5439)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nFirst run rig context get team/old/guide.md");
+    const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
+    const env = s.env({ resolveLibrary: (ref) => ref === "team/old/guide.md" ? { ok: false, message: "no file by that name.", candidates: ["team/new/guide.md"] } : { ok: true } });
+    const f = checkSeatContext(buildSeatContext(kept), env).findings.find((x) => x.kind === "context-ref")!;
+    const lines = fs.readFileSync(s.guidanceFile, "utf8").split("\n");
+    expect(f.repair?.file).toBe(s.guidanceFile);
+    expect(lines[f.repair!.line - 1]).toBe("First run rig context get team/old/guide.md");
+    expect(f.repair!.after).toBe("First run rig context get team/new/guide.md");
+    expect(f.at).toEqual({ file: s.guidanceFile, line: f.repair!.line });
+  });
+
+  it("offers a replacement only when the whole replacement loads, its #heading included (IyK-c)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nFirst run rig context get team/old/guide.md#setup");
+    const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
+    const env = (headingThere: boolean) => s.env({ resolveLibrary: (ref) => ref === "team/new/guide.md#setup" ? (headingThere ? { ok: true } : { ok: false, message: "no heading 'setup' in it." })
+      : ref.startsWith("team/old/") ? { ok: false, message: "no file by that name.", candidates: ["team/new/guide.md"] } : { ok: true } });
+    expect(checkSeatContext(buildSeatContext(kept), env(true)).findings.find((x) => x.kind === "context-ref")!.repair?.after).toBe("First run rig context get team/new/guide.md#setup");
+    const f = checkSeatContext(buildSeatContext(kept), env(false)).findings.find((x) => x.kind === "context-ref")!;
+    expect(f.repair).toBeUndefined();
+    expect(f.decide).toContain("team/new/guide.md");
+  });
+
+  it("never offers a replacement with no #heading that doesn't load either: the pack lists it, but it can't be read (#5439)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nFirst run rig context get team/old/guide.md");
+    const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
+    const env = s.env({ resolveLibrary: (ref) => ref === "team/new/guide.md" ? { ok: false, message: "it can't be read." }
+      : ref.startsWith("team/old/") ? { ok: false, message: "no file by that name.", candidates: ["team/new/guide.md"] } : { ok: true } });
+    const f = checkSeatContext(buildSeatContext(kept), env).findings.find((x) => x.kind === "context-ref")!;
+    expect(f.repair).toBeUndefined();
+    expect(f.decide).toContain("team/new/guide.md doesn't load");
+  });
+
+  it("repairs the line that runs the command, not an earlier line that only mentions the ref (IyK-Z)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nThe guide (team/old/guide.md) moved.\nFirst run rig context get team/old/guide.md");
+    const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
+    const env = s.env({ resolveLibrary: (ref) => ref === "team/old/guide.md" ? { ok: false, message: "no file by that name.", candidates: ["team/new/guide.md"] } : { ok: true } });
+    const f = checkSeatContext(buildSeatContext(kept), env).findings.find((x) => x.kind === "context-ref")!;
+    const lines = fs.readFileSync(s.guidanceFile, "utf8").split("\n");
+    expect(lines[f.repair!.line - 1]).toBe("First run rig context get team/old/guide.md");
+    expect(f.at).toEqual({ file: s.guidanceFile, line: f.repair!.line });
   });
 
   it("says a path from another machine is a note, and a typo in this machine's tree is a gap", () => {

@@ -132,6 +132,16 @@ describe("what became of a stream observation", () => {
     expect(loop).toMatchObject({ stage: "work_unknown", work: [{ unknown: "too_many_handoffs" }] });
   });
 
+  it("citations: every row a reader acted on it for, from the whole history, where readers keep each reader's newest action only", async () => {
+    const ACTIONS = "/api/stream/S1/actions";
+    const a = (reader: string, work: string, at: string) => ({ readerSession: reader, action: "act", workQitemId: work, duplicateOf: null, reason: null, actedAt: at });
+    const first = a("dev-lead@rig", "q-1", "t5"), second = a("dev-lead@rig", "q-2", "t6");
+    const got = await streamOutcome(client({ [ACTIONS]: { status: 200, data: { streamItemId: "S1", current: [second], history: [first, second] } } }), "S1");
+    expect(got).toMatchObject({ readers: [{ reader: "dev-lead@rig", work: "q-2" }], citations: [{ reader: "dev-lead@rig", work: "q-1", at: "t5" }, { reader: "dev-lead@rig", work: "q-2", at: "t6" }] });
+    const noHistory = await streamOutcome(client({ [ACTIONS]: { status: 200, data: { streamItemId: "S1", current: [second] } } }), "S1");
+    expect(noHistory).not.toHaveProperty("citations");
+  });
+
   it("readers' actions: shown beside the outcome, and reader-linked work decides the stage when nothing automatic linked any", async () => {
     const ACTIONS = "/api/stream/S1/actions";
     const actions = (...current: Array<Record<string, unknown>>) => ({ status: 200, data: { streamItemId: "S1", current, history: current } });

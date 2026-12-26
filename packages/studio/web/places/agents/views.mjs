@@ -16,6 +16,7 @@ import { layoutGraph, installCanvas } from "./graph-canvas.mjs";   // the Graph 
 import { sparkline } from "../../kit/sparkline.mjs";
 import { sinceWords, shortAsOf } from "../../shell/times.mjs";
 import { HOSTED_RIG } from "./agent-page.mjs";
+import { herdrAppHref } from "./agent-page.mjs";
 import { EWORDS } from "./everything.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
 import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
@@ -25,7 +26,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -341,7 +342,7 @@ export function treeTpl(model, sel, ctx, { open = {}, pins = [], query = "", lab
     const ic = l ? locIcon(l) : treeIcon(node.kind === "person" ? "people" : "agents");
     const head = row(b, { key, toggle: kids.length ? on : undefined, controls: g, ic, label: html`<b>${node.name}</b>`, text: node.name, sub: l?.sub ?? "", count: kids.length || "",
       href: l ? agentsLink({ scope: scopeKey.loc(l.key) }) : node.kind === "person" ? "/people" : agentsLink(), current: !!l && scope.kind === "loc" && scope.loc === l.key });
-    return html`${head}<div class="or-tree-group" id=${g} ?hidden=${!on}>${kids.map((/** @type {any} */ k) => k.kind === "machine" ? draw(k, b + 1) : seatRow(b + 1, k.state, node.kind === "apps" ? k.state.whose && k.state.whose !== "yours" ? k.state.whose : appName(k.state.app) : appName(k.state.app)))}</div>`;
+    return html`${head}<div class="or-tree-group" id=${g} ?hidden=${!on}>${kids.map((/** @type {any} */ k) => k.kind === "machine" ? draw(k, b + 1) : seatRow(b + 1, k.state, node.kind === "apps" ? k.state.whose && k.state.whose !== "yours" ? k.state.whose : k.state.place ? k.state.place : appName(k.state.app) : appName(k.state.app)))}</div>`;
   };
   const locRows = topo.nodes.map((n) => draw(n, 0));
   return html`<nav class="or-tree" aria-label=${label}>${row(0, { key: "all", ic: treeIcon("agents"), label: html`<b>${LWORDS.allAgents}</b>`, text: LWORDS.allAgents, count: model.rows.length,
@@ -472,7 +473,7 @@ export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @ty
   if (r.net && /^[rh]:/.test(r.loc)) return [app, locName].filter(Boolean).join(" · ");
   if (r.net) {
     const whose = r.whose === "yours" ? "yours" : r.whose === "shared" ? "shared" : r.whose ? `${r.whose}'s` : "";
-    const what = r.loc === "chat" ? `${whose ? `${whose} ` : "a "}chat agent` : r.loc === "coding" ? whose || "a coding agent" : r.loc === "personal" ? whose || "a personal agent" : r.loc === "elsewhere" ? "on another computer" : "";
+    const what = r.loc === "chat" ? `${whose ? `${whose} ` : "a "}chat agent` : r.loc === "coding" ? whose || "a coding agent" : r.loc === "personal" ? whose || "a personal agent" : r.loc === "elsewhere" ? (r.place && r.place !== LWORDS.anotherComputer ? `on ${r.place}` : "on another computer") : "";
     return [app, what].filter(Boolean).join(" · ");
   }
   // A Hosted box's generic rig ("hosted") is left out, and so is its pod: the location's name says which team (e.g. "Claude Code ·
@@ -758,12 +759,15 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
 // ---- Herdr's "Open all terminals", for this machine's location and a rig on it --------------------------------------------------
 async function herdrAt(/** @type {any} */ ctx, /** @type {AbortSignal} */ signal) {
   const h = await ctx.api("/api/studio/terminal/herdr", { signal }).catch(() => null);
+  // The Herdr app on this Studio: the terminals open here, in Studio.
+  if (h?.app === true) return "app";
   if (h?.herdr === "desktop") return "desktop";
   if (h?.herdr === "forwarded" && (await ctx.api("/api/studio/place", { signal }).catch(() => null))?.team === "/team/") return "forwarded";
   return null;
 }
 function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /** @type {string} */ rig, /** @type {{ busy: boolean, said: string }} */ st, /** @type {() => void} */ redraw, /** @type {AbortSignal} */ signal) {
   if (!at) return nothing;
+  if (at === "app") return html`<a class="or-btn small" href=${herdrAppHref(rig)} title=${HERDR_APP_TIP}>${HERDR_LABEL}</a>`;
   if (at === "forwarded") return rig ? nothing : html`<a class="or-btn small" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`;
   const where = ctx.workspace || "this computer";
   const go = async () => {

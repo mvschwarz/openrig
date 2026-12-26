@@ -34,10 +34,10 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function checkApp() {
+function checkApp(operatorToken: string | null = null) {
   const app = new Hono();
   app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); await next(); });
-  app.route("/api/context", contextCheckRoutes());
+  app.route("/api/context", contextCheckRoutes({ operatorToken }));
   return app;
 }
 
@@ -91,11 +91,59 @@ describe("/api/context", () => {
     expect(((await again.json()) as { counts: { gaps: number } }).counts.gaps).toBe(0);
   });
 
+  it("with an operator bearer configured, proposing, applying and undoing a repair take a seat on this machine or the bearer; reading and checking take neither (#5439)", async () => {
+    const app = checkApp("op-secret");
+    const checked = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme" }), headers: { "content-type": "application/json" } });
+    expect(checked.status).toBe(200);
+    const id = ((await checked.json()) as { seats: Array<{ findings: Array<{ repair?: { id: string } }> }> }).seats.flatMap((s) => s.findings).find((f) => f.repair)!.repair!.id;
+    expect((await app.request(`/api/context/repairs/${id}`)).status).toBe(200);
+    for (const verb of ["propose", "apply", "undo"]) {
+      const res = await app.request(`/api/context/repairs/${id}/${verb}`, { method: "POST", body: JSON.stringify({ person: "pat" }), headers: { "content-type": "application/json" } });
+      expect(res.status, verb).toBe(401);
+    }
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/playbook.md first.`);
+    // A seat on this machine holds no bearer: its own apply and undo go through, recorded as that seat.
+    const local = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+    const bySeat = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, local);
+    expect(bySeat.status).toBe(200);
+    // Another seat's repair (dev1.impl's) acted on by dev2-qa: allowed in this trusted room, and recorded as attribution with how the name
+    // came, never as the repair seat's own act (A1).
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ applied: { by: "dev2-qa@acme", via: "local-client" } });
+    expect((await app.request(`/api/context/repairs/${id}/undo`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, local)).status).toBe(200);
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ undone: { by: "dev2-qa@acme", via: "local-client" } });
+    // A seat header from off this machine, or naming another host, isn't a seat here.
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, { incoming: { socket: { remoteAddress: "203.0.113.9" } } })).status).toBe(401);
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme@other-host" } }, local)).status).toBe(401);
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme", "x-forwarded-for": "203.0.113.9" } }, local)).status).toBe(401);
+    // Nor one its own client marked origin-unknown: a seat on a direct endpoint that couldn't show it's on this machine (a forwarded port
+    // from another machine looks local), which the queue doesn't count as this machine's own either.
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme", "x-openrig-origin-unknown": "true" } }, local)).status).toBe(401);
+    // The operator's bearer, with no seat.
+    const applied = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { authorization: "Bearer op-secret" } });
+    expect(applied.status).toBe(200);
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ applied: { by: null, via: "operator-token" } });
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/team/playbook.md first.`);
+  });
+
   it("says plainly what's wrong with a request", async () => {
     const app = checkApp();
     expect((await app.request("/api/context/check", { method: "POST", body: "{}", headers: { "content-type": "application/json" } })).status).toBe(400);
     expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "nope" }), headers: { "content-type": "application/json" } })).status).toBe(404);
     expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme", seat: "x.y" }), headers: { "content-type": "application/json" } })).status).toBe(404);
+    // An adopted seat keeps the session name it came with: found by that name, with or without its rig (#5439).
+    const node = db.prepare("SELECT id FROM nodes WHERE rig_id = ? AND logical_id = 'dev1.impl'").get(rigId) as { id: string };
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-adopted', ?, 'my-existing-claude', 'running')").run(node.id);
+    for (const body of [{ seat: "my-existing-claude" }, { rig: "acme", seat: "my-existing-claude" }]) {
+      const res = await app.request("/api/context/check", { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
+      expect(res.status, JSON.stringify(body)).toBe(200);
+    }
+    // A rig that isn't on this daemon is a 404, never "any rig": a same-named seat elsewhere isn't checked in its place (IyK-i).
+    const elsewhere = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "nope", seat: "my-existing-claude" }), headers: { "content-type": "application/json" } });
+    expect(elsewhere.status).toBe(404);
+    expect((await app.request("/api/context/seat?seat=my-existing-claude&rig=nope")).status).toBe(404);
+    // Nothing after the "@" is not found, never a lookup that repeats until the stack runs out (I1LoC).
+    expect((await app.request("/api/context/seat?seat=missing@")).status).toBe(404);
+    expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ seat: "missing@" }), headers: { "content-type": "application/json" } })).status).toBe(404);
     expect((await app.request("/api/context/repairs/0123456789abcdef")).status).toBe(404);
     expect((await app.request("/api/context/repairs/..%2F..%2Fx/apply", { method: "POST" })).status).toBe(404);
   });

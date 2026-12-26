@@ -73,6 +73,15 @@ describe("SSE events route", () => {
     db.close();
   });
 
+  it.each(["live", "replay"])("keeps historical conversation stop metadata out of the global %s stream", async mode => {
+    if (mode === "replay") eventBus.emit({ type: "queue.answer_conversation_stopped", conversationKey: "private-history", summary: null });
+    const res = await app.request("/api/events?replay=all");
+    if (mode === "live") eventBus.emit({ type: "queue.answer_conversation_stopped", conversationKey: "private-live", summary: null });
+    const visible = eventBus.emit({ type: "rig.created", rigId: "visible" });
+    const events = await readSSEEvents(res, 1);
+    expect(events.map(event => JSON.parse(event.data))).toEqual([expect.objectContaining({ type: "rig.created", seq: visible.seq })]);
+  });
+
   it("connect to SSE -> receives content-type text/event-stream", async () => {
     const rig = rigRepo.createRig("r01");
     const res = await app.request(`/api/events?rigId=${rig.id}`);

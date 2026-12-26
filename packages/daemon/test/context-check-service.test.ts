@@ -63,6 +63,16 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(culture, "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
   });
 
+  it("refuses a source whose folder is a link into OpenRig's files: where the write lands decides, not the name (#5439)", () => {
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!.repair!.id;
+    const inside = path.join(assets, "rigs", "shared");
+    fs.mkdirSync(path.dirname(inside), { recursive: true });
+    fs.renameSync(rigDir, inside);
+    fs.symlinkSync(inside, rigDir);
+    expect(applyRepair(deps(), id)).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringContaining("built into OpenRig") });
+    expect(fs.readFileSync(path.join(inside, path.basename(culture)), "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
+  });
+
   it("keeps each repair, and applying one fixes that gap at its source and says the seat keeps its old context until its next start", () => {
     const check = checkSeat(deps(), rigId, "dev1.impl")!;
     const inRig = check.findings.find((f) => f.repair?.file === culture)!;
@@ -78,6 +88,55 @@ describe("checkSeat and applyRepair", () => {
     expect(applied.takesEffect).toBe("dev1.impl keeps the context it started with until the rig is brought back up (rig down acme, then rig up acme --existing), which writes this change into its CLAUDE.md; rig seat restart keeps the old text.");
     // The projected block still has the old line until the next start rewrites it: the view says so.
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
+  });
+
+  // The record can't be written however privileged the run (I1LoF): at the moment the change is made, a folder takes the record's place.
+  const recordBlocked = (record: string, then?: () => void) => ({
+    moment: (at: string) => { if (at !== "applied") return; fs.renameSync(record, `${record}.kept`); fs.mkdirSync(record); then?.(); } });
+  const unblock = (record: string) => { if (fs.existsSync(`${record}.kept`)) { fs.rmSync(record, { recursive: true, force: true }); fs.renameSync(`${record}.kept`, record); } };
+
+  it("an apply whose record can't be kept takes its change back and says so, so a later undo isn't told it was never applied (IyK-P)", () => {
+    const inRig = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    const before = fs.readFileSync(culture, "utf8");
+    const record = path.join(repairsDir(deps().openrigHome), `${inRig.repair!.id}.json`);
+    try {
+      const applied = applyRepair({ ...deps(), ...recordBlocked(record) }, inRig.repair!.id);
+      expect(applied).toMatchObject({ ok: false, code: "not_recorded", message: expect.stringContaining("taken back") });
+      expect(fs.readFileSync(culture, "utf8")).toBe(before);
+    } finally { unblock(record); }
+    // With its record writable again, the same repair applies, and its undo finds it.
+    expect(applyRepair(deps(), inRig.repair!.id).ok).toBe(true);
+    expect(undoRepair(deps(), inRig.repair!.id).ok).toBe(true);
+  });
+
+  it("a save in between is never overwritten: apply and undo stop and say the file changed (A2)", () => {
+    const inRig = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    const saved = `${fs.readFileSync(culture, "utf8")}\nA line the person just saved.`;
+    const saving = { moment: (at: string, file: string) => { if (at === "staged") fs.writeFileSync(file, saved); } };
+    expect(applyRepair({ ...deps(), ...saving }, inRig.repair!.id)).toMatchObject({ ok: false, code: "changed", message: expect.stringContaining("changed while this repair was being written") });
+    expect(fs.readFileSync(culture, "utf8")).toBe(saved);
+    // Undo too: apply on the saved file's fresh check, then a save while the line goes back.
+    const again = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    expect(applyRepair(deps(), again.repair!.id).ok).toBe(true);
+    const later = `${fs.readFileSync(culture, "utf8")}\nAnother saved line.`;
+    expect(undoRepair({ ...deps(), moment: (at: string, file: string) => { if (at === "staged") fs.writeFileSync(file, later); } }, again.repair!.id))
+      .toMatchObject({ ok: false, code: "changed" });
+    expect(fs.readFileSync(culture, "utf8")).toBe(later);
+  });
+
+  it("a take-back never reverses someone else's revision: it says the change couldn't be taken back, never 'Nothing changed' (A3)", () => {
+    const inRig = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    const record = path.join(repairsDir(deps().openrigHome), `${inRig.repair!.id}.json`);
+    let theirs = "";
+    try {
+      // Another writer's revision after the apply keeps the repaired line where it was, and adds its own.
+      const applied = applyRepair({ ...deps(), ...recordBlocked(record, () => { theirs = `${fs.readFileSync(culture, "utf8")}\nTheir own line.`; fs.writeFileSync(culture, theirs); }) }, inRig.repair!.id);
+      expect(applied).toMatchObject({ ok: false, code: "not_recorded" });
+      if (applied.ok) return;
+      expect(applied.message).toContain("couldn't be taken back (the file changed after this repair wrote it)");
+      expect(applied.message).not.toContain("Nothing changed");
+      expect(fs.readFileSync(culture, "utf8")).toBe(theirs);
+    } finally { unblock(record); }
   });
 
   it("says the gap is still there when the file it points to went away after the check", () => {
@@ -100,6 +159,31 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(guidance, "utf8")).toBe(before);
     expect(readRepair(deps(), id)).toMatchObject({ undone: { by: "pat@external" } });
     expect(readRepair(deps(), id)!.applied).toBeUndefined();
+  });
+
+  it("undo never writes a moved line inside a block a start rewrites, even when the line's old place is outside (#5439)", () => {
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    expect(applyRepair(deps(), id).ok).toBe(true);
+    const repaired = `Your notes: ${home}/notes/archive/today.md`;
+    // The repaired line now sits only inside OpenRig's block (its source says the same, so a start rewrites it as is).
+    const builtin = path.join(assets, "guidance", "CULTURE-default.md");
+    fs.writeFileSync(builtin, `# OpenRig culture\n${repaired}`);
+    const text = fs.readFileSync(guidance, "utf8").replace(`${repaired}\n`, "Another line.\n").replace("# OpenRig culture\nBe plain.", `# OpenRig culture\n${repaired}`);
+    fs.writeFileSync(guidance, text);
+    expect(undoRepair(deps(), id)).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringContaining("inside one of OpenRig's blocks") });
+    expect(fs.readFileSync(guidance, "utf8")).toBe(text);
+  });
+
+  it("an applied repair that can't be undone always says which line to put back by hand, and what it was (#5439)", () => {
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    expect(applyRepair(deps(), id).ok).toBe(true);
+    const repair = readRepair(deps(), id)!;
+    // The file is now a link: refused before the line is looked at, and the way back is still said.
+    const real = `${guidance}.real`;
+    fs.renameSync(guidance, real); fs.symlinkSync(real, guidance);
+    const refused = undoRepair(deps(), id);
+    expect(refused).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringContaining("It is a link") });
+    expect(!refused.ok && refused.message).toContain(`Put line ${repair.line} of ${guidance} back by hand if it should be: ${repair.before}`);
   });
 
   it("undo finds the repaired line after other edits moved it, and refuses when it can't tell which line", () => {

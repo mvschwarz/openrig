@@ -204,6 +204,50 @@ describe("buildSeatContext", () => {
     const typed = buildSeatContext({ ...base, startupFiles: f.files });
     expect(typed.pieces.find((p) => p.kind === "identity")!.text!.endsWith("End of generated identity context.")).toBe(true);
   });
+
+  it("folds the first typed file into the first input whatever its size, as a start does, and types a later one that doesn't fit (#5439)", () => {
+    const f = fixture();
+    const identity = { type: "send_text", value: "OpenRig session identity:\n- rig: acme", phase: "after_files", appliesOn: ["fresh_start", "restore"], idempotent: true, builtin: "session_identity" } as const;
+    const big = path.join(f.root, "big.md"), small = path.join(f.root, "small.md");
+    fs.writeFileSync(big, `# Big\n${"x".repeat(60 * 1024)}`);
+    fs.writeFileSync(small, "# Small\nshort");
+    const typed = (p: string) => ({ path: path.basename(p), absolutePath: p, ownerRoot: f.root, deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const ctx = buildSeatContext({ rigId: "r1", rigName: "acme", logicalId: "dev1.impl", session: null, runtime: "claude-code", cwd: f.cwd,
+      launchedAt: "2026-12-24T08:30:57.000Z", guidanceFile: f.guidanceFile, startupActions: [identity], projectionEntries: [], seatSkills: [], assetsRoot: f.assets, home: f.home, changedAt: () => null,
+      startupFiles: [typed(big), typed(small)] });
+    const note = (title: string) => ctx.pieces.find((p) => p.title === title)!.notes.some((n) => n.startsWith("Typed after the first input"));
+    expect(note("Big")).toBe(false);
+    expect(note("Small")).toBe(true);
+  });
+
+  it("stops the fold at an empty or unreadable file, as a start does: it and every file after it are typed after the first input (IyK-g)", () => {
+    const f = fixture();
+    const identity = { type: "send_text", value: "OpenRig session identity:\n- rig: acme", phase: "after_files", appliesOn: ["fresh_start", "restore"], idempotent: true, builtin: "session_identity" } as const;
+    const one = path.join(f.root, "one.md"), empty = path.join(f.root, "empty.md"), gone = path.join(f.root, "gone.md"), last = path.join(f.root, "last.md");
+    fs.writeFileSync(one, "# One\nfirst"); fs.writeFileSync(empty, ""); fs.writeFileSync(last, "# Last\nshort");
+    const typed = (p: string) => ({ path: path.basename(p), absolutePath: p, ownerRoot: f.root, deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const build = (files: string[]) => buildSeatContext({ rigId: "r1", rigName: "acme", logicalId: "dev1.impl", session: null, runtime: "claude-code", cwd: f.cwd,
+      launchedAt: "2026-12-24T08:30:57.000Z", guidanceFile: f.guidanceFile, startupActions: [identity], projectionEntries: [], seatSkills: [], assetsRoot: f.assets, home: f.home, changedAt: () => null,
+      startupFiles: files.map(typed) });
+    const after = (ctx: ReturnType<typeof build>, file: string) => ctx.pieces.find((p) => p.file === file)!.notes.some((n) => n.startsWith("Typed after the first input"));
+    for (const stop of [empty, gone]) {
+      const ctx = build([one, stop, last]);
+      expect([after(ctx, one), after(ctx, stop), after(ctx, last)]).toEqual([false, true, true]);
+    }
+  });
+
+  it("a harness that isn't a typed runtime keeps folding past an empty file, as a community harness's first input does (I1Ln9)", () => {
+    const f = fixture();
+    const identity = { type: "send_text", value: "OpenRig session identity:\n- rig: acme", phase: "after_files", appliesOn: ["fresh_start", "restore"], idempotent: true, builtin: "session_identity" } as const;
+    const one = path.join(f.root, "one.md"), empty = path.join(f.root, "empty.md"), last = path.join(f.root, "last.md");
+    fs.writeFileSync(one, "# One\nfirst"); fs.writeFileSync(empty, ""); fs.writeFileSync(last, "# Last\nshort");
+    const typed = (p: string) => ({ path: path.basename(p), absolutePath: p, ownerRoot: f.root, deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const ctx = buildSeatContext({ rigId: "r1", rigName: "acme", logicalId: "dev1.impl", session: null, runtime: "community-harness", cwd: f.cwd,
+      launchedAt: "2026-12-24T08:30:57.000Z", guidanceFile: f.guidanceFile, startupActions: [identity], projectionEntries: [], seatSkills: [], assetsRoot: f.assets, home: f.home, changedAt: () => null,
+      startupFiles: [one, empty, last].map(typed) });
+    const after = (file: string) => ctx.pieces.find((p) => p.file === file)!.notes.some((n) => n.startsWith("Typed after the first input"));
+    expect([after(one), after(empty), after(last)]).toEqual([false, false, false]);
+  });
 });
 
 describe("lastStartedAt", () => {
@@ -278,6 +322,85 @@ describe("readSeatContext for a taken-down seat", () => {
       const ctx = readSeatContext(db, rigId, "dev.build")!;
       expect(ctx.pieces.filter((p) => p.channel === "skills").map((p) => p.title)).toContain("openrig:systematic-debugging");
       expect(ctx.notes.some((n) => /isn't running/.test(n))).toBe(true);
+      // A seat whose skills folder is there but empty (a running seat that lost its last skill) has none: never the record's (#5439).
+      fs.mkdirSync(paths.skillsRoot, { recursive: true });
+      const empty = readSeatContext(db, rigId, "dev.build")!;
+      expect(empty.pieces.filter((p) => p.channel === "skills" && p.title === "openrig:systematic-debugging")).toEqual([]);
+      expect(empty.notes.some((n) => /isn't running/.test(n))).toBe(false);
+      // A seat that's running with its skills folder gone isn't taken down: no skills from the record, and no "isn't running" (#5439).
+      fs.rmSync(paths.skillsRoot, { recursive: true, force: true });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status, startup_status) VALUES ('s1', ?, 'dev-build@acme', 'running', 'ready')").run(node.id);
+      const live = readSeatContext(db, rigId, "dev.build")!;
+      expect(live.pieces.filter((p) => p.channel === "skills" && p.title === "openrig:systematic-debugging")).toEqual([]);
+      expect(live.notes.some((n) => /isn't running/.test(n))).toBe(false);
+      expect(live.notes.some((n) => /skills folder isn't there/.test(n))).toBe(true);
+      db.close();
+    } finally {
+      if (saved === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readSeatContext after an upgrade (#5439)", () => {
+  it("re-anchors a built-in startup file recorded under the old install, so it reads as OpenRig's from the running install, never 'the rig's startup file'", async () => {
+    const { cloneAllMigrationsTestDb } = await import("./helpers/test-db-template.js");
+    const { RigRepository } = await import("../src/domain/rig-repository.js");
+    const { readSeatContext } = await import("../src/domain/seat-context.js");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-upgrade-"));
+    const saved = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = path.join(root, "openrig");
+    try {
+      const OLD = "/mise/installs/npm-openrig-cli/0.6.2/node_modules/@openrig/cli/daemon/assets";
+      const running = path.join(root, "running", "assets");
+      fs.mkdirSync(path.join(running, "guidance"), { recursive: true });
+      fs.writeFileSync(path.join(running, "guidance", "openrig-start.md"), "# OpenRig Start\nnew words\n");
+      const db = cloneAllMigrationsTestDb();
+      const rigs = new RigRepository(db);
+      const rigId = rigs.createRig("acme").id;
+      const node = rigs.addNode(rigId, "dev.build", { runtime: "claude-code", cwd: path.join(root, "work") });
+      const stored = [{ path: "openrig-start.md", absolutePath: `${OLD}/guidance/openrig-start.md`, ownerRoot: OLD, deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] }];
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'claude-code')").run(node.id, JSON.stringify(stored));
+      const ctx = readSeatContext(db, rigId, "dev.build", { assetsRoot: running })!;
+      const piece = ctx.pieces.find((p) => p.title === "OpenRig Start" || p.source.path?.endsWith("openrig-start.md"));
+      expect(piece, JSON.stringify(ctx.pieces.map((p) => [p.kind, p.title, p.source]))).toBeTruthy();
+      expect(piece!.source.layer).toBe("openrig");
+      expect(piece!.source.path).toBe(path.join(running, "guidance", "openrig-start.md"));
+      expect(JSON.stringify(ctx.pieces)).not.toContain(OLD);
+      db.close();
+    } finally {
+      if (saved === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readSeatContext for a seat with its own runtime home (#5439)", () => {
+  it("lists the user files from the home its launch names (CLAUDE_CONFIG_DIR), not the daemon user's ~/.claude", async () => {
+    const { cloneAllMigrationsTestDb } = await import("./helpers/test-db-template.js");
+    const { RigRepository } = await import("../src/domain/rig-repository.js");
+    const { readSeatContext } = await import("../src/domain/seat-context.js");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-runtime-home-"));
+    const saved = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = path.join(root, "openrig");
+    try {
+      const home = path.join(root, "home");
+      const own = path.join(root, "accounts", "dev");
+      fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".claude", "CLAUDE.md"), "the daemon user's own\n");
+      fs.mkdirSync(path.join(own, "rules"), { recursive: true });
+      fs.writeFileSync(path.join(own, "CLAUDE.md"), "the seat's own\n");
+      fs.writeFileSync(path.join(own, "rules", "style.md"), "a rule\n");
+      const db = cloneAllMigrationsTestDb();
+      const rigs = new RigRepository(db);
+      const rigId = rigs.createRig("acme").id;
+      const node = rigs.addNode(rigId, "dev.build", { runtime: "claude-code", cwd: path.join(root, "work") });
+      db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CLAUDE_CONFIG_DIR: own }), node.id);
+      const ctx = readSeatContext(db, rigId, "dev.build", { home, assetsRoot: path.join(root, "assets") })!;
+      const files = ctx.pieces.map((p) => p.file);
+      expect(files).toContain(path.join(own, "CLAUDE.md"));
+      expect(files).toContain(path.join(own, "rules", "style.md"));
+      expect(files).not.toContain(path.join(home, ".claude", "CLAUDE.md"));
       db.close();
     } finally {
       if (saved === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved;
