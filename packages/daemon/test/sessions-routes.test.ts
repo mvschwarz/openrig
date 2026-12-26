@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import type Database from "better-sqlite3";
 import { CmuxAdapter } from "../src/adapters/cmux.js";
 import type { CmuxTransportFactory } from "../src/adapters/cmux.js";
@@ -418,6 +419,22 @@ describe("Session routes", () => {
     expect(freshLaunch).not.toHaveBeenCalled();
     expect(body.ok).toBe(false);
     expect(JSON.stringify(body.launched)).toContain("tmux new-session failed");
+  });
+
+  // rig launch <rig> --seats a,b names its seats: the route asks for each to be launched as a one-seat launch of it would be.
+  it("POST .../nodes/launch-subset launches the named seats as named seats", async () => {
+    const spy = vi.spyOn(RestoreOrchestrator.prototype, "launchNodeSubset");
+    try {
+      const { app, rigRepo } = createTestApp(db);
+      const podRepo = new PodRepository(db);
+      const rig = rigRepo.createRig("named-subset-rig");
+      const pod = podRepo.createPod(rig.id, "dev", "Development");
+      rigRepo.addNode(rig.id, "dev.driver", { runtime: "claude-code", podId: pod.id });
+      await app.request(`/api/rigs/${rig.id}/nodes/launch-subset`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seats: ["dev.driver"] }),
+      });
+      expect(spy).toHaveBeenCalledWith(rig.id, ["dev.driver"], expect.objectContaining({ namedSeats: true }));
+    } finally { spy.mockRestore(); }
   });
 
   it("POST .../nodes/launch-subset returns no_usable_snapshot without snapshot", async () => {

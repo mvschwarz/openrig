@@ -191,7 +191,10 @@ At most 12 stories and 30 briefs.
   - a journal: `/home/<date>/journals/<workstream>`;
   - a post: `/home/<date>/posts/<id>`;
   - a Work item: `/work/item/<id>`; a decision: `/work/decision/<id>`;
-  - an app in Apps: `/apps/<app>`;
+  - an app in Apps: `/apps/<app>`. A preview of work in progress is the app it built, or the project's preview (`/apps/local-preview`),
+    so it opens in Studio; only a preview Studio doesn't serve is an `https://` link;
+  - a change: `/work/change/<repo>@<base>..<revision>`, the same repo and commits as its code result (add `#tests` for its tests). It opens
+    in Studio, read from the checkout here;
   - a file or folder in Files: `/files/<root>/<path>`, where `<root>` is the Files root's name (usually `work`) and the path is relative to it;
   - an agent: `/agents/<seat>`, which opens its conversation;
   - anything outside Studio: a full `https://` address (it opens in a new tab).
@@ -215,11 +218,13 @@ A Work item counts as shipped on the day its delivery row (a merge, a pin or a r
 manifest as its evidence. QA passes, reviews and acceptances never count. When you merge, pin or release:
 
 ```bash
-node <this skill's folder>/scripts/code-result.mjs <your delivery row> --repo <checkout> --base <commit before> --revision <commit delivered> --close
+node <this skill's folder>/scripts/code-result.mjs <your delivery row> --repo <checkout> --base <commit before> --revision <commit delivered> --close \
+  --tests-passed <n> --tests-failed <n> [--tests-skipped <n>] [--tests-command "<command>"] [--tests-failing "<name>,<name>"]
 ```
 
 It writes the manifest where the daemon can read it, closes the row with it, and checks that the daemon reads it back. Your team's post
-links that change.
+links that change, and it opens in Studio: the files and lines it changed, read from the checkout, with the tests you recorded. Give
+the tests flags from the run you did at that revision (the counts, never the output); leave them out only when no tests ran.
 
 ## Setting up a workstream (when a person asks)
 

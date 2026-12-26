@@ -815,8 +815,9 @@ export class RunnerPermissions {
         `- **Its options here:** ${optionNames}. A remembered choice ("don't ask again") is only in the seat's terminal.`,
         "",
         ...(byRoute ? [
-          // With Studio on, the prompt is already a card in the person's Needs you: a second ask would be a second card.
-          studioUrl
+          // With Studio on, a prompt routed to a conversation is already a card in the person's Needs you: a second ask would be
+          // a second card. A route that names a seat (a front door's own) gets a task here, not a card, so it asks its person.
+          studioUrl && toConversation
             ? `Studio's Needs you already shows this prompt to your person as a card, with the action above: don't ask about it again or file a decision for it. Tell them in one line, naming the agent and the action in your words: "<agent> is waiting for your OK to run <command>. It's in Needs you in Studio (${studioUrl.replace(/\/+$/, "")}/needs), or answer in its terminal."${studioAddressIsLocal(studioUrl) ? ` ${STUDIO_LOCAL_ADDRESS_LINE} If that lookup offers no address for their situation, leave the link out: "<agent> is waiting for your OK to run <command>. ${STUDIO_NO_LINK_LINE} Or answer in its terminal."` : ""} When they answer you instead, or they've already told you how to handle actions like it, record their answer:`
             : "Ask your person, showing them the action above, unless they've already told you how to handle actions like it. Then record their answer:",
           "- **Their words go to OpenRig as data, never through the shell.** The openrig plugin's `rig_seat_decide_permission` tool takes them as they are. With the command, keep their words and your reason in single quotes, as below, and write each `'` inside them as `'\\''`. Inside double quotes, a backtick or `$(` in their words would run as a command before OpenRig records them.",

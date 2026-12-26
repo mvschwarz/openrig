@@ -1138,6 +1138,27 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
 | Launch reports no usable snapshot | Inspect the existing rig and retained project files, then follow the same-seat recovery below. |
 | Work is waiting on a prompt or decision | Read the row, transition and named prompt; preserve the obligation until the missing decision arrives. |
 
+**After a hard kill** (the machine lost power, or every process was killed): bring the seats back on the safe path first.
+
+1. `rig up <rig> --existing`. It restores the rig as a whole from its latest usable snapshot, resuming each seat's
+   conversation where its restore policy allows: `resume_if_possible`, an agent seat's default. A seat set to
+   `relaunch_fresh` or `checkpoint_only` starts fresh without trying.
+2. For any seat it can't bring back, `rig launch <rig> <seat>`, one seat per command. It resumes that seat's current
+   recorded conversation under the same policy; after a hard kill, the same conversations came back. It needs a
+   usable snapshot too: if the rig has none, take one with `rig snapshot <rig>` first (launch's refusal says the same).
+3. Only for a seat with no conversation to resume: `rig seat launch <seat> --fresh --recap --reason "<why>"`, which starts a new
+   conversation. It needs the seat's saved startup context and refuses without it; then the original session has to be
+   restored by hand. `--recap` adds a recap of the seat's earlier session when its record can be read (Claude Code and Codex);
+   when it can't, the seat still starts fresh, with a warning that no recap was sent.
+
+None of these starts a second copy of a seat that's still running. `rig up --existing` refuses a rig with live sessions
+("has live sessions"), `rig launch` leaves a running seat as it is, and `rig seat launch --fresh` refuses a live seat
+unless you add `--stop`.
+
+A fresh Claude seat on the same home and folder can still recall things on its own: Claude Code keeps an automatic
+memory per project folder (under `~/.claude/projects/<folder>/memory/`, as Claude Code 2.1.330 does), apart from the
+recap OpenRig gives it. What it recalls from there may be older than the recap.
+
 **When the shared kernel dashboard is missing.** The dashboard runs in the
 kernel's `operator.human` terminal seat. Restoring the Operator, your Advisor and
 the queue worker does not also restore an unselected terminal. Read
