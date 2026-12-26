@@ -175,7 +175,8 @@ time-bounded evidence. Rungs, top down, with each rung's retirement condition:
   v2.1.139): standing, above hooks for working/idle. Undocumented internal — unreadable
   means fall down the ladder, never error.
 - **r2 — lifecycle hooks** (Claude SessionStart/UserPromptSubmit/PostToolBatch/Stop/StopFailure/Notification;
-  Codex SessionStart/UserPromptSubmit/Stop/PermissionRequest): standing for Claude; Codex's
+  Codex SessionStart/UserPromptSubmit/Stop/PermissionRequest/PostToolUse, where a PostToolUse
+  counts only as the answer to the pending permission request for the same tool call): standing for Claude; Codex's
   hook rung starts at trial and is promoted after 50 agreeing observations over at least an
   hour. Exactly-once turn boundaries; SubagentStop filtered (it
   can fire post-turn and must never revive an idle seat). Working and idle posts are taken

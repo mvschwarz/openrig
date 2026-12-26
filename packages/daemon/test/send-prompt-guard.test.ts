@@ -797,6 +797,26 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect((await t.send(seat, "hi")).ok).toBe(true);
   });
 
+  // #896: a newer hook that answers the request ends K-5's refusal: the tool the request asked about has run. A result for
+  // any other tool call answers nothing, so the request still refuses as above.
+  it("#896: inside K-5's 15 s, a Codex request still refuses after another tool's PostToolUse and sends once its own arrives", async () => {
+    const seat = seedCodexSeat();
+    const now = new Date();
+    const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
+    const result = (fingerprint: string, ms: number) => agentActivityStore.recordHookEvent({ runtime: "codex", sessionName: seat,
+      hookEvent: "PostToolUse", subtype: "Bash", turnId: "turn", toolCallFingerprint: fingerprint, occurredAt: ago(ms), generation: "gen-1" });
+    agentActivityStore.recordHookEvent({ runtime: "codex", sessionName: seat, hookEvent: "PermissionRequest", subtype: "Bash",
+      turnId: "turn", toolCallFingerprint: "a".repeat(32), occurredAt: ago(5_000), generation: "gen-1" });
+    expect(result("b".repeat(32), 4_000)).toEqual({ ok: true, ignored: "not_a_permission_answer" });
+    const { sendText, sendKeys } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: async () => "› ready\n\n  gpt-5.5 xhigh fast · Context [████ ] · ~/code", sendText, sendKeys }), { now: () => now });
+    expect(await t.send(seat, "hi")).toMatchObject({ ok: false, reason: "target_needs_input", activity: { reason: "permission_request_pending" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(result("a".repeat(32), 3_000)).toMatchObject({ ok: true, activity: { reason: "permission_request_answered" } });
+    expect((await t.send(seat, "hi")).ok).toBe(true);
+    expect(sendText).toHaveBeenCalledWith(seat, "hi");
+  });
+
   it.each([15_001, 90_000, 300_000, 300_001, 600_000])("a pending Codex permission %sms old allows a send into a readable empty composer", async ageMs => {
     const fixedNow = new Date("2026-10-11T05:00:00.000Z");
     const seat = seedCodexSeat();

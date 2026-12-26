@@ -957,7 +957,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * OPR.0.4.1.10 FR-A — write the OpenRig activity hooks into Codex's config layer
    * (`~/.codex/config.toml` inline `[hooks]`) so an OpenRig-launched Codex seat is
    * hook-PRIMARY from clean shipped config. Idempotent managed-block upsert for the
-   * four events SessionStart / UserPromptSubmit / Stop / PermissionRequest; each
+   * events SessionStart / UserPromptSubmit / Stop / PermissionRequest / PostToolUse
+   * (PostToolUse tells the daemon a pending permission request was answered); each
    * command is `node "<activityRelayPath>"` (the daemon's OWN shipped relay, FR-B —
    * cwd-independent, version-matched, NOT `${PLUGIN_ROOT}` nor a per-cwd copy). Also
    * pins `[features].hooks = true` (canonical key; the deprecated `codex_hooks` alias
@@ -972,7 +973,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * — all four events, SessionStart included, deliver as runtime_hook activity. Without the
    * relay env the hooks are still trusted/visible but no activity rows land. (A bare/manual
    * codex TUI launch lacks that context and may not deliver SessionStart — not how OpenRig
-   * launches seats.)
+   * launches seats.) PostToolUse was added later: on Codex 0.171.0 its trust key and hash
+   * matched Codex's own "Trust all" record, and it fired after an approved request, never
+   * while one waited on a person.
    */
   ensureCodexActivityHooks(home?: string): void {
     const relay = this.activityRelayPath;
@@ -1098,7 +1101,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
     const document = parseToml(withHooks);
     if (OPENRIG_ACTIVITY_HOOK_EVENTS.some(event => openRigInlineGroupIndex(document, event, `node "${relay}"`) < 0)) {
-      throw new Error("the inline destination does not contain all four OpenRig activity hooks");
+      throw new Error("the inline destination does not contain all of OpenRig's activity hooks");
     }
     return this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables, requireTrust);
   }
@@ -1174,7 +1177,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   }
 
   /**
-   * OPR.0.4.3.33 — compute + splice Codex's `[hooks.state."<key>"] trusted_hash` for our 4
+   * OPR.0.4.3.33 — compute + splice Codex's `[hooks.state."<key>"] trusted_hash` for our
    * authored activity hooks into `content`, keyed by the config file's resolved path (see
    * codexHookTrustSource); an off choice recorded under any spelling (codexHookSourcePaths) is carried there. The command
    * string is the value Codex deserializes from our TOML literal `'node "<relay>"'` — i.e.
@@ -3550,7 +3553,8 @@ function upsertCodexProjectTrust(content: string, projectPath: string): string {
 //     layer identity; confirmed by codex-rs/app-server/tests/suite/v2/hooks_list.rs which keys
 //     `{canonicalize(config.toml).display()}:pre_tool_use:0:0`).
 //   - event_label: `hook_event_key_label()` — SessionStart→session_start,
-//     UserPromptSubmit→user_prompt_submit, Stop→stop, PermissionRequest→permission_request.
+//     UserPromptSubmit→user_prompt_submit, Stop→stop, PermissionRequest→permission_request,
+//     PostToolUse→post_tool_use.
 //   - group_index/handler_index: positional. Our managed block writes exactly one
 //     `[[hooks.<Ev>]]` group (0) with one `[[hooks.<Ev>.hooks]]` handler (0) per event ⇒ 0:0.
 //     (Positional keying is a known upstream fragility (#23259); if a user pre-authored hooks
@@ -3575,12 +3579,16 @@ function upsertCodexProjectTrust(content: string, projectPath: string): string {
 //   CONFIDENCE: the HASH is fully deterministic from the open source (JSON+sha256) — HIGH.
 //   The KEY's exact key_source canonical form + the positional indices are what the VM
 //   read-back must confirm — PROVISIONAL until then.
+//   Read back on Codex 0.171.0 (Linux): after "Trust all", the config.toml layer's keys
+//   (`<canonical config.toml>:<label>:0:0`) and hashes for user_prompt_submit, pre_tool_use,
+//   permission_request, post_tool_use and stop matched this recipe byte for byte.
 
 const CODEX_HOOK_EVENT_KEY_LABEL: Record<(typeof OPENRIG_ACTIVITY_HOOK_EVENTS)[number], string> = {
   SessionStart: "session_start",
   UserPromptSubmit: "user_prompt_submit",
   Stop: "stop",
   PermissionRequest: "permission_request",
+  PostToolUse: "post_tool_use",
 };
 
 export interface CodexHookTrustInput {
@@ -3772,7 +3780,8 @@ const OPENRIG_ACTIVITY_HOOKS_BEGIN = "# BEGIN OPENRIG MANAGED ACTIVITY HOOKS";
 /** The status Codex shows while OpenRig's hooks.json activity hook runs; it also marks the group as OpenRig's. */
 const OPENRIG_ACTIVITY_STATUS = "OpenRig activity";
 const OPENRIG_ACTIVITY_HOOKS_END = "# END OPENRIG MANAGED ACTIVITY HOOKS";
-const OPENRIG_ACTIVITY_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
+// PostToolUse answers a pending PermissionRequest (#896). It is last so the earlier events keep their block positions.
+const OPENRIG_ACTIVITY_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "PostToolUse"] as const;
 
 function parseParkedActivityHookDisables(saved: string): Set<string> {
   const record = JSON.parse(saved) as { schema?: unknown; disabledEvents?: unknown } | null;

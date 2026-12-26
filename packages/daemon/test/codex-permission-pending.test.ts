@@ -303,11 +303,16 @@ describe("real Codex permission hook chain", () => {
       await next();
     });
     app.route("/activity", activityRoutes);
-    const hook = async (hookEvent: string, turnId = "turn") => {
+    const responses: unknown[] = [];
+    // `command`: the tool call's input. As Codex 0.171.0 sends them, a PermissionRequest adds its approval reason to the
+    // input, and a PostToolUse carries the call's id and output.
+    const hook = async (hookEvent: string, turnId = "turn", command = "echo hello") => {
       const payload = buildOpenRigPayload({
         hook_event_name: hookEvent, session_id: "codex-session", turn_id: turnId,
         transcript_path: null, cwd: "/project", model: "test-model", permission_mode: "default",
-        tool_name: "shell", tool_input: { command: "echo hello" },
+        tool_name: "shell",
+        tool_input: hookEvent === "PermissionRequest" ? { command, description: "Allow this command?" } : { command },
+        ...(hookEvent === "PostToolUse" ? { tool_use_id: "call-1", tool_response: "hello" } : {}),
       }, { OPENRIG_SESSION_NAME: sessionName, OPENRIG_RUNTIME: "codex",
         ...(occupant ? { OPENRIG_OCCUPANT_GENERATION: occupant } : {}) }, now);
       const response = await app.request("/activity/hooks", {
@@ -315,10 +320,11 @@ describe("real Codex permission hook chain", () => {
         body: JSON.stringify(payload),
       });
       expect(response.status).toBe(200);
+      responses.push(await response.json());
       return payload;
     };
     return {
-      db, node, sessionName, store, service, reader, hook,
+      db, node, sessionName, store, service, reader, hook, responses,
       advance: (value: number) => { nowMs = value; },
       visible: (value: boolean) => { visible = value; },
       count: () => service.getSeatState(node.id)!.needsInput.count,
@@ -461,5 +467,279 @@ describe("real Codex permission hook chain", () => {
     expect(fixture.count()).toBe(1);
     expect(fixture.reader).not.toHaveBeenCalled();
     expect(fixture.store.getLatestForNode({ sessionName: fixture.sessionName })!.state).toBe("needs_input");
+  });
+
+  // #896: Codex sends PostToolUse once a tool has run, so a request for that tool call has been answered. On Codex 0.171.0
+  // it came after an auto-approved request and after a person's approval, and never while a request waited.
+  const IGNORED = { ok: true, ignored: "not_a_permission_answer" };
+  const CURL = "curl -sS https://example.com";
+
+  it("#896: a request Codex answered on its own stops counting once that tool's PostToolUse arrives, where the pane can't be read", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    await at(fixture, 3_000);
+    // As before: a request on a pane that can't be read fails safe.
+    expect(fixture.count()).toBe(1);
+    expect(ladder.permission()).toBe("blocked");
+    fixture.advance(4_000);
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toMatchObject({ ok: true, activity: { reason: "permission_request_answered", state: "unknown" } });
+    expect(fixture.count()).toBe(0);
+    for (const ms of [4_000, 120_000, 305_000]) {
+      await at(fixture, ms);
+      expect([ms, fixture.count()]).toEqual([ms, 0]);
+      expect([ms, ladder.permission()]).toEqual([ms, "clear"]);
+      expect([ms, ladder.prompt(3_500)]).toEqual([ms, "clear"]);
+    }
+  });
+
+  it("#896: another tool's result, one from another turn or from before the request doesn't end a request still waiting", async () => {
+    const fixture = setup("tmux", "gen-1");
+    // The service rebuilt: no request tracked, so only the hooks decide, as for a request still waiting on a person.
+    const rebuilt = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null } as never, defaultWindowSeconds: 3,
+      now: () => new Date(0) });
+    const ladder = ladderReaders(fixture, rebuilt);
+    // Codex's first, sandboxed try of the same command, before it asked to run it with network access.
+    await fixture.hook("PostToolUse", "turn", CURL);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("PostToolUse", "turn", "sleep 4 && echo done"); // a parallel tool that needed no approval
+    await fixture.hook("PostToolUse", "turn-2", CURL);
+    expect([fixture.responses[0], ...fixture.responses.slice(2)]).toEqual([IGNORED, IGNORED, IGNORED]);
+    expect(fixture.store.getLatestForNode({ sessionName: fixture.sessionName }))
+      .toMatchObject({ rawEvent: "PermissionRequest", reason: "permission_request_pending" });
+    fixture.advance(120_000);
+    expect(ladder.prompt(1_000)).toBe("blocked");
+    expect(ladder.permission()).toBe("blocked");
+  });
+
+  // #896: arrival order alone can't settle a newer request.
+  it("#896: a delayed or replayed older request and result, after a newer request, leave the newer one waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("UserPromptSubmit", "turn-b");
+    fixture.advance(3_000);
+    await fixture.hook("PermissionRequest", "turn-b", "curl -sS https://example.org");
+    await at(fixture, 7_000);
+    expect(fixture.count()).toBe(1); // B waits; its pane can't be read
+    // A's pair again, with its original times, arriving after B.
+    fixture.advance(0);
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    await at(fixture, 12_000);
+    // B still waits, and so does the replayed request itself: A's replayed result answered neither.
+    expect(fixture.count()).toBe(2);
+    expect(ladder.permission()).toBe("blocked");
+  });
+
+  it("#896: one of two requests pending together is answered only once the other is too, so the other keeps waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    await fixture.hook("PermissionRequest", "turn", "curl -sS https://example.org");
+    await at(fixture, 4_000);
+    expect(fixture.count()).toBe(1);
+    await fixture.hook("PostToolUse", "turn", "curl -sS https://example.org");
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    expect(fixture.count()).toBe(1);
+  });
+
+  // #896: two requests with the same input in one turn are ambiguous, so neither is answered.
+  it("#896: of two requests with the same input in one turn, the first result answers neither, so the other keeps waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    fixture.advance(500);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    await at(fixture, 4_000);
+    expect(fixture.count()).toBe(1);
+    fixture.advance(5_000);
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    expect(fixture.count()).toBe(1);
+  });
+
+  // #896: a read that more than its window of replayed records fills can't show the newer request, so it answers nothing.
+  it("#896: an older pair replayed past the read's window, after a newer request, still leaves the newer one waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    await fixture.hook("UserPromptSubmit", "turn-a");
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("UserPromptSubmit", "turn-b");
+    fixture.advance(3_000);
+    await fixture.hook("PermissionRequest", "turn-b", "curl -sS https://example.org");
+    await at(fixture, 7_000);
+    fixture.advance(0);
+    for (let i = 0; i < 201; i++) await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    await at(fixture, 12_000);
+    expect(fixture.count()).toBe(2); // B, and the replayed request
+    expect(ladder.permission()).toBe("blocked");
+  });
+
+  // #896: the turn's history decides, not a window by arrival.
+  it("#896: replayed turn starts and a replayed request, past the window, after a newer request, still leave it waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    await fixture.hook("UserPromptSubmit", "turn-a");
+    fixture.advance(1_000);
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    fixture.advance(3_000);
+    await fixture.hook("UserPromptSubmit", "turn-b");
+    fixture.advance(4_000);
+    await fixture.hook("PermissionRequest", "turn-b", "curl -sS https://example.org");
+    await at(fixture, 8_000);
+    fixture.advance(0);
+    for (let i = 0; i < 199; i++) await fixture.hook("UserPromptSubmit", "turn-a");
+    fixture.advance(1_000);
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    await at(fixture, 12_000);
+    expect(fixture.count()).toBe(2); // B, and the replayed request
+    expect(ladder.permission()).toBe("blocked");
+  });
+
+  // #896: a rival turn at the same millisecond can't be shown earlier, so the request isn't answered.
+  it("#896: another turn's start and request at the same time as the request leave it unanswered; strictly earlier ones don't", async () => {
+    for (const rivalAt of [1_000, 999]) {
+      const fixture = setup("external_cli", "gen-1");
+      await fixture.hook("UserPromptSubmit", "turn-a");
+      fixture.advance(1_000);
+      await fixture.hook("PermissionRequest", "turn-a", CURL);
+      fixture.advance(rivalAt);
+      await fixture.hook("UserPromptSubmit", "turn-b");
+      await fixture.hook("PermissionRequest", "turn-b", "curl -sS https://example.org");
+      fixture.advance(2_000);
+      await fixture.hook("PostToolUse", "turn-a", CURL);
+      if (rivalAt === 1_000) expect([rivalAt, fixture.responses.at(-1)]).toEqual([rivalAt, IGNORED]);
+      else expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
+    }
+  });
+
+  // #896: a result dated in the request's own millisecond can't be shown to come after it.
+  it("#896: a result dated in its request's millisecond doesn't answer it; a later result still does", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    fixture.advance(1_000);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    // Codex's first, sandboxed try of the same command, dated in the request's millisecond, its relay posting second.
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    await at(fixture, 4_000);
+    expect(fixture.count()).toBe(1);
+    expect(ladder.permission()).toBe("blocked");
+    fixture.advance(5_000);
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
+    expect(fixture.count()).toBe(0);
+  });
+
+  it("#896: older records arriving late, however many, don't stop a request's own answer", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    fixture.advance(100);
+    await fixture.hook("UserPromptSubmit", "turn");
+    fixture.advance(50);
+    for (let i = 0; i < 200; i++) await fixture.hook("Stop", "turn-old");
+    fixture.advance(200);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    fixture.advance(300);
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
+  });
+
+  // #896: the pane check's own records can't hide a request from its answer.
+  it("#896: a request still matches its answer after many pane-check records; a new turn in between still stops it", async () => {
+    for (const newTurn of [false, true]) {
+      const fixture = setup("external_cli", "gen-1");
+      await fixture.hook("PermissionRequest", "turn", CURL);
+      for (let i = 1; i <= 20; i++) {
+        fixture.advance(i * 100);
+        fixture.store.recordHookEvent({ sessionName: fixture.sessionName, runtime: "codex", generation: "gen-1",
+          hookEvent: "PermissionPromptConfirmed", ...(i % 2 ? { subtype: "unverified" } : {}) });
+      }
+      if (newTurn) await fixture.hook("UserPromptSubmit", "turn-2");
+      fixture.advance(3_000);
+      await fixture.hook("PostToolUse", "turn", CURL);
+      if (newTurn) expect(fixture.responses.at(-1)).toEqual(IGNORED);
+      else expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
+    }
+  });
+
+  // #896: the answer ends the person's wait at its own time.
+  it("#896: a confirmed wait ends at its request's answer, not at the turn's much later Stop; an unverified one earns nothing", async () => {
+    for (const unverified of [false, true]) {
+      const fixture = setup("external_cli", "gen-1");
+      await fixture.hook("PermissionRequest", "turn", CURL);
+      fixture.advance(3_000);
+      fixture.store.recordHookEvent({ sessionName: fixture.sessionName, runtime: "codex", generation: "gen-1",
+        hookEvent: "PermissionPromptConfirmed", ...(unverified ? { subtype: "unverified" } : {}) });
+      fixture.advance(10_000);
+      await fixture.hook("PostToolUse", "turn", CURL);
+      const waited = () => fixture.store.endedPersonWaits({ sessionName: fixture.sessionName, sinceMs: 0, untilMs: 500_000 });
+      expect(waited()).toEqual(unverified ? null : { waitedMs: 7_000, lastEndedAt: new Date(10_000).toISOString() });
+      fixture.advance(400_000);
+      await fixture.hook("Stop", "turn");
+      expect(waited()).toEqual(unverified ? null : { waitedMs: 7_000, lastEndedAt: new Date(10_000).toISOString() });
+    }
+  });
+
+  it("#896: an answered request doesn't hide the turn's next one", async () => {
+    const fixture = setup("tmux", "gen-1");
+    const rebuilt = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null } as never, defaultWindowSeconds: 3,
+      now: () => new Date(0) });
+    const ladder = ladderReaders(fixture, rebuilt);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    fixture.advance(100);
+    await fixture.hook("PostToolUse", "turn", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn", CURL); // the same result again (a repeat post) answers nothing more
+    await fixture.hook("PermissionRequest", "turn", "curl -sS https://example.org");
+    expect(fixture.responses.slice(1, 3)).toEqual([expect.objectContaining({ activity: expect.anything() }), IGNORED]);
+    fixture.advance(120_000);
+    expect(ladder.prompt(500)).toBe("blocked");
+    expect(ladder.permission()).toBe("blocked");
+  });
+});
+
+const CURL_INPUT = "curl -sS -o /dev/null -w %{http_code} https://example.com";
+
+describe("#896: the relay's Codex tool-call fingerprint", () => {
+  const env = { OPENRIG_SESSION_NAME: "worker@rig", OPENRIG_RUNTIME: "codex" };
+  const post = (event: string, input: unknown, extra: Record<string, unknown> = {}, runtime = env) => buildOpenRigPayload({
+    hook_event_name: event, session_id: "codex-session", turn_id: "turn", tool_name: "Bash", tool_input: input, ...extra,
+  }, runtime, () => new Date(0));
+
+  it("gives a request and its tool's result the same fingerprint, leaving out the request's approval reason", () => {
+    const request = post("PermissionRequest", { command: CURL_INPUT, description: "Allow network access?" });
+    const result = post("PostToolUse", { command: CURL_INPUT }, { tool_use_id: "exec-1", tool_response: "200" });
+    expect(request.toolCallFingerprint).toMatch(/^[0-9a-f]{32}$/);
+    expect(result.toolCallFingerprint).toBe(request.toolCallFingerprint);
+    // Only the hash leaves the relay.
+    expect(JSON.stringify([request, result])).not.toContain("example.com");
+  });
+
+  it("tells another command, turn or conversation apart, and adds nothing to other events or runtimes", () => {
+    const base = post("PostToolUse", { command: CURL_INPUT }).toolCallFingerprint;
+    expect(post("PostToolUse", { command: "curl -sS https://example.org" }).toolCallFingerprint).not.toBe(base);
+    expect(post("PostToolUse", { command: CURL_INPUT }, { turn_id: "turn-2" }).toolCallFingerprint).not.toBe(base);
+    expect(post("PostToolUse", { command: CURL_INPUT }, { session_id: "other" }).toolCallFingerprint).not.toBe(base);
+    expect(post("Stop", {})).not.toHaveProperty("toolCallFingerprint");
+    expect(post("PostToolUse", { command: CURL_INPUT }, {}, { ...env, OPENRIG_RUNTIME: "claude-code" }))
+      .not.toHaveProperty("toolCallFingerprint");
+    expect(post("PostToolUse", { command: CURL_INPUT }, { turn_id: undefined })).not.toHaveProperty("toolCallFingerprint");
   });
 });

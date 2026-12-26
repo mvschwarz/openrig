@@ -74,6 +74,8 @@ export function evidenceFromHookActivity(input: {
   if (input.activity.reason === "permission_request_pending") {
     return { ...base, permissionRequest: { id: input.activity.turnId ?? "uncorrelated" } };
   }
+  // #896: the tool a Codex request asked about has run, so the request was answered. The oracle's pane check of it ends.
+  if (input.activity.reason === "permission_request_answered") return { ...base, permissionResolved: true };
   if (input.runtime === "claude-code" && input.activity.rawEvent === "Notification"
       && input.activity.reason === "permission_prompt") {
     const hookAgentId = input.activity.hookAgentId;
@@ -1106,7 +1108,7 @@ function observeRemoteControl(c: Context, store: AgentActivityStore, body: Recor
 /** Record one hook event for its seat and feed it to the activity oracle: the tail of the hook ingress, also used when a
  *  runner's permission request is submitted (its permission prompt). */
 function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<string, unknown>):
-  { activity: AgentActivity } | { refused: Response } | { ignored: WorkingLivenessIgnored } {
+  { activity: AgentActivity } | { refused: Response } | { ignored: WorkingLivenessIgnored | "not_a_permission_answer" } {
   const oracle = c.get("seatActivityService" as never) as
     | import("../domain/seat-activity-service.js").SeatActivityService
     | undefined;
@@ -1145,12 +1147,14 @@ function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<
     resetsAt: limitResetsAt(body),
     sessionId: stringOrNull(body.sessionId),
     permissionMode: stringOrNull(body.permissionMode),
+    toolCallFingerprint: stringOrNull(body.toolCallFingerprint),
   });
 
   if (!result.ok) {
     const status = result.code === "missing_session_identity" ? 400 : 404;
     return { refused: c.json({ ok: false, code: result.code, error: result.error }, status) };
   }
+  if ("ignored" in result) return { ignored: result.ignored };
   recordPromptObservation(c, body, (result.event as { sessionName?: string } | undefined)?.sessionName ?? stringOrNull(body.sessionName));
 
   // S19 A4 — feed the ONE oracle through the adapter seam: the recorded (store-
