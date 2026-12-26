@@ -340,6 +340,21 @@ it("human escalation requires both an admitted agent disposition and ready deliv
   expect(service.show(id).humanDelivery?.outcome).toBe("posted");
 });
 
+it("a human escalation is not sent when the disposition stops admitting it while delivery readiness is read", async () => {
+  const t = setup(); const p = t.policy.read().policy;
+  t.policy.apply({ ...p, diagnosis: { ...p.diagnosis, enabled: true, owner: "owner@rig" }, human: { address: "operator@external", conditions: ["established pathology"] } }, "actor@rig");
+  const id = (await t.service.evaluate("actor@rig", true)).actions[0]!.qitemId;
+  const disposition = (verdict: string) => ({ verdict, causalStart: "fixture:initial-reminder", steering: "Retire stale directive at next boundary", uncertainty: "Fixture evidence only", evidenceRefs: ["fixture:stale-conductor"] });
+  let service: HealthDiagnosisService;
+  // The owner revises the verdict while the readiness read is in flight.
+  const readiness = vi.fn(async () => { service.dispose(id, "owner@rig", disposition("insufficient evidence")); return { ready: true, reason: "fixture readiness" }; });
+  service = new HealthDiagnosisService({ queue: t.queue, projection: t.projection, policy: t.policy, authority: () => [], humanReadiness: readiness });
+  service.dispose(id, "owner@rig", disposition("established pathology"));
+  await expect(service.notify(id, "owner@rig")).rejects.toThrow("policy");
+  expect(readiness).toHaveBeenCalledTimes(1);
+  expect(t.queue.list({ limit: 100 })).toHaveLength(1);
+});
+
 it("automatically evaluates enabled policy, never sends a human notification, and stops cleanly", async () => {
   vi.useFakeTimers(); vi.setSystemTime(new Date("2026-09-05T21:00:00Z"));
   const t = setup(); const p = t.policy.read().policy;
