@@ -77,7 +77,6 @@ export const readFailureOf = (r) => unreachable(r) ? "unreachable" : older(r) ? 
 
 /** @param {{ machines?: any }} [o] */
 export function createMachineFiles({ machines = machinesDefault } = {}) {
-  /** Folder listings from that machine, kept a moment for the mirror check (a film asks for many parts in a row). */
   return async function handle(/** @type {any} */ req, /** @type {any} */ res, /** @type {any} */ { path: p, daemon, json, by = null, body = null, bytes = null, noBytes = null, mirror = null }) {
     const m = /^\/([^/]+)\/(roots|tree|read|versions|raw|write|resolve)$/.exec(p ?? ""); if (!m) return false;
     if (m[2] === "write" ? req.method !== "POST" : req.method !== "GET") return false;

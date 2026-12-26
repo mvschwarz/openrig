@@ -53,6 +53,9 @@ export const FWORDS = Object.freeze({
   saved: (/** @type {string} */ m) => `Saved on ${m}.`,
   // Opening it to edit: only a whole text file with its version known can be saved without overwriting a change made since.
   cantEdit: "This file can't be edited here: open it again, or change it on its own machine.",
+  mixedEnds: (/** @type {string} */ m) => `This file mixes line endings, so a change here would rewrite them all. Change it on ${m} itself.`,
+  theirs: (/** @type {string} */ m) => `What's on ${m} now. Your words are still in the box.`,
+  saveOver: "Save mine over it",
   noMachineFolders: (/** @type {string} */ m) => `${m} shares no folders.`,
   openThere: (/** @type {string} */ m) => `This didn't come through from ${m}. Open it on ${m} itself, or try again in a moment.`,
   readOnly: (/** @type {string} */ m) => `Read only: change it on ${m}.`,
@@ -371,28 +374,45 @@ async function mainOf(el, route, ctx, signal, show, again) {
   // answers are machinefiles' own (saved; changed since, so nothing saved; may have been saved; folder doesn't take changes; gone).
   async function edit() {
     const r = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted) return;
-    if (!r || r.ok === false || typeof r.text !== "string" || r.truncated || !Number.isFinite(r.mtime)) { ed.note = FWORDS.cantEdit; redrawHead(); return; }
+    if (!r || r.ok === false || typeof r.text !== "string" || r.truncated || !Number.isFinite(r.mtime)) { ed.note = (r?.ok === false && r.why) || FWORDS.cantEdit; redrawHead(); return; }
+    // The file's own line endings are kept: a text box turns every CRLF into LF, so its text goes back with the file's CRLF. A file that
+    // mixes them isn't changed here (any save would rewrite them all). A byte-order mark stays as it is.
+    const crlf = r.text.includes("\r\n");
+    if (crlf && /(^|[^\r])\n/.test(r.text)) { ed.note = FWORDS.mixedEnds(there); redrawHead(); return; }
+    const ends = (/** @type {string} */ t) => (crlf ? t.replace(/\r?\n/g, "\r\n") : t);
     ed.editing = true; ed.note = ""; redrawHead();
-    const base = /** @type {number} */ (r.mtime); let busy = false;
+    let base = /** @type {number} */ (r.mtime), busy = false;
     const say = (/** @type {string} */ t) => { const s = fv()?.querySelector("[data-file-state]"); if (s) s.textContent = t; };
     const stop = async (/** @type {string} */ note) => { ed.editing = false; ed.note = note; redrawHead(); await view(fv(), root, path, ctx, signal); };
-    const save = async (/** @type {SubmitEvent} */ e) => {
-      e.preventDefault(); if (busy) return;
+    const put = async () => {
+      if (busy) return;
       const box = /** @type {HTMLTextAreaElement | null} */ (fv()?.querySelector("textarea[data-file-text]")), btn = /** @type {HTMLButtonElement | null} */ (fv()?.querySelector("[data-file-save]"));
       if (!box) return;
       busy = true; if (btn) btn.disabled = true; say(FWORDS.saving);
-      const a = await ctx.api("/api/studio/files/write", { method: "POST", body: { root, path, content: box.value, baseMtime: base }, signal }); if (signal.aborted) return;
+      const a = await ctx.api("/api/studio/files/write", { method: "POST", body: { root, path, content: ends(box.value), baseMtime: base }, signal }); if (signal.aborted) return;
       busy = false;
       if (a && a.ok !== false) { await stop(FWORDS.saved(there)); return; }
       // Not saved, or not known: the person's text stays in the box, and the server's own words say which. A save that may have gone
       // through keeps Save off, so a second press can't read the person's own words as someone else's change.
       say(a?.why || "That didn't save. Nothing was changed.");
       if (btn) btn.disabled = a?.code === "maybe_saved";
+      // Changed there since it was opened: what's there now is shown beside the person's words, and Save mine over it saves against that
+      // version (the person has seen it). Nothing is lost either way; Cancel still leaves the file as it is there.
+      if (a?.status === 409 && a.code !== "maybe_saved") {
+        const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted) return;
+        const slot = fv()?.querySelector("[data-file-conflict]");
+        if (slot && now && now.ok !== false && typeof now.text === "string" && Number.isFinite(now.mtime) && now.mtime !== base) {
+          const theirsAt = /** @type {number} */ (now.mtime);
+          draw(slot, html`<p class="sub">${FWORDS.theirs(there)}</p><pre class="term" data-file-theirs style="white-space:pre-wrap;box-shadow:none;max-height:40vh;overflow:auto">${now.text}</pre>
+            <p class="row" style="gap:8px"><button class="or-btn small" type="button" data-file-over @click=${() => { base = theirsAt; put(); }}>${FWORDS.saveOver}</button></p>`);
+        }
+      }
     };
+    const save = async (/** @type {SubmitEvent} */ e) => { e.preventDefault(); await put(); };
     draw(fv(), html`<form class="fl-edit" data-file-editor @submit=${save}><label class="sr-only" for="fl-edit-text">${name}</label>
       <textarea id="fl-edit-text" data-file-text spellcheck="false" style="display:block;width:100%;min-height:50vh;box-sizing:border-box;font:13px/1.5 var(--mono, ui-monospace, monospace)">${r.text}</textarea>
       <p class="row" style="margin-top:8px;gap:8px"><button class="or-btn small pri" type="submit" data-file-save>${FWORDS.save}</button>
-      <button class="or-btn small ghost" type="button" data-file-cancel @click=${() => stop("")}>${FWORDS.cancel}</button><span class="sub" role="status" data-file-state></span></p></form>`);
+      <button class="or-btn small ghost" type="button" data-file-cancel @click=${() => stop("")}>${FWORDS.cancel}</button><span class="sub" role="status" data-file-state></span></p><div data-file-conflict></div></form>`);
   }
 }
 

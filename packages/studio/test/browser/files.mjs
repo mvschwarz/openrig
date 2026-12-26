@@ -203,6 +203,24 @@ window.harness.run = async () => {
   await until(() => /It changed since you opened it/.test(pv.textContent));
   check("a stale save: refused in the machine's words, nothing saved, the person's text kept and Save still there", /It changed since you opened it, so nothing was saved\./.test(pv.textContent)
     && A.text === "changed on the lab box\n" && A.versions === 2 && pv.querySelector("textarea[data-file-text]")?.value === "my stale edit\n" && !pv.querySelector("[data-file-save]").disabled, `${A.text}|${A.versions}`);
+  // The conflict is resolved from the editor: theirs is shown beside the person's words, and Save mine over it saves against the version
+  // that's there now; the person's words were never lost.
+  await until(() => pv.querySelector("[data-file-theirs]"));
+  check("a conflict: theirs shown beside, the person's words kept", pv.querySelector("[data-file-theirs]")?.textContent === "changed on the lab box\n" && !!pv.querySelector("[data-file-over]"), pv.textContent.slice(0, 300));
+  const before = A.posts.length; pv.querySelector("[data-file-over]")?.click();
+  await until(() => /Saved on Lab box\./.test(pv.textContent));
+  check("Save mine over it: saved against the version there now", A.posts.length === before + 1 && A.posts.at(-1).baseMtime === A.mtime - 1 && A.text === "my stale edit\n" && /Saved on Lab box\./.test(pv.textContent), JSON.stringify(A.posts.at(-1)));
+  // A file made on Windows (CRLF, with a byte-order mark): a save keeps its line endings and the mark; only what was typed changes.
+  A.text = "\ufeffline1\r\nline2\r\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  type(pv, "\ufeffline1\nline2\nx"); pv.querySelector("[data-file-save]").click();
+  await until(() => /Saved on Lab box\./.test(pv.textContent));
+  check("a CRLF file: saved with its CRLF and its mark kept", A.posts.at(-1)?.content === "\ufeffline1\r\nline2\r\nx", JSON.stringify(A.posts.at(-1)?.content));
+  // A file that mixes line endings: not offered for a change here, said why (a box would rewrite them all).
+  A.text = "a\r\nb\nc\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => /mixes line endings/.test(pv.textContent));
+  check("a file with mixed line endings: no box, and why", !pv.querySelector("textarea[data-file-text]") && /mixes line endings/.test(pv.textContent), pv.textContent.slice(0, 200));
+  A.text = "first line\n";
   // A save that may have gone through: said, and Save stays off (a second press would read the person's own words as someone else's).
   pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
   A.mode = "maybe"; type(pv, "uncertain\n"); pv.querySelector("[data-file-save]").click();
