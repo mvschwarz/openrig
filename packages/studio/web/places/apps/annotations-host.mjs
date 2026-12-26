@@ -115,6 +115,9 @@ export function annotationStore(ctx, signal) {
   /** @type {Map<string, unknown[]>} */ const held = new Map();
   /** @type {Map<string, Promise<void>>} */ const saves = new Map();
   let saving = 0, loading = 0;
+  // A board whose latest save failed holds marks only the layer has (drawn while the board couldn't be read): until a save or a load of
+  // it works, the poll never reloads over them.
+  /** @type {Set<string>} */ const unsaved = new Set();
   /** The stored board, or null when it couldn't be read. */
   const read = async (/** @type {string} */ scope, /** @type {AbortSignal} */ sig = signal) => {
     const r = await ctx.api(`/api/annotations?scope=${encodeURIComponent(scope)}`, { fresh: true, ...(sig ? { signal: sig } : {}) });
@@ -127,6 +130,7 @@ export function annotationStore(ctx, signal) {
       loading++;
       const records = await read(scope).finally(() => { loading--; });
       if (!records) return copy(held.get(scope) ?? []);
+      unsaved.delete(scope);
       held.set(scope, copy(records));
       return records;
     },
@@ -136,8 +140,8 @@ export function annotationStore(ctx, signal) {
       saving++;
       const run = (saves.get(scope) ?? Promise.resolve()).then(async () => {
         const r = await ctx.api("/api/annotations", { method: "POST", body: { scope, base: held.get(scope) ?? [], records } });
-        if (r?.ok !== true) throw new Error(r?.why || r?.error || "annotations save failed");
-        held.set(scope, copy(records));
+        if (r?.ok !== true) { unsaved.add(scope); throw new Error(r?.why || r?.error || "annotations save failed"); }
+        held.set(scope, copy(records)); unsaved.delete(scope);
       }).finally(() => { saving--; });
       const tail = run.catch(() => {}); saves.set(scope, tail); void tail.then(() => { if (saves.get(scope) === tail) saves.delete(scope); });
       return run;
@@ -146,6 +150,8 @@ export function annotationStore(ctx, signal) {
     busy: () => saving > 0,
     /** Whether a layer's load is under way (its board isn't held yet because it's still being read, not because the read failed). */
     loading: () => loading > 0,
+    /** Whether this board's latest save failed, so the layer holds marks the board doesn't yet. */
+    unsaved: (/** @type {string} */ scope) => unsaved.has(scope),
     read,
   };
 }
@@ -298,6 +304,8 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
     if (gone || !store || !id || !scope || !visible()) return;
     // Busy: no read this time; the next poll looks again.
     if (!quiet()) { stirred = false; return schedulePoll(); }
+    // A new document that loaded while the person was busy: the layer reads its board now (that is its reload).
+    if (loadedWhileBusy) { loadedWhileBusy = false; each(surfaceListeners, id); return schedulePoll(); }
     const ac = new AbortController(); pollRead = ac;
     /** @type {unknown[] | null} */ let board = null;
     try { board = await store.read(scope, ac.signal); } catch { board = null; }
@@ -306,9 +314,10 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
     const mine = store.held(scope);
     // Reload only the board read for the app still shown, and only if the person is still not drawing (the read took a moment): when it
     // differs from what the page holds, or when the page holds nothing for it because its load's read failed (never while that load is
-    // still under way), so a board whose first read failed shows once a read works.
+    // still under way), so a board whose first read failed shows once a read works; never while a save the person made since has failed,
+    // so a mark drawn during the same outage isn't replaced before it's saved.
     const differs = mine ? !sameMarks(board ?? [], mine) : !store.loading();
-    if (board && differs && activeId() === id && shell.scope() === scope && quiet()) each(surfaceListeners, id);
+    if (board && differs && !store.unsaved(scope) && activeId() === id && shell.scope() === scope && quiet()) each(surfaceListeners, id);
     // The app itself may have moved what a mark is anchored to (an agent's drive op redraws it), with nothing for the layer to notice: each
     // quiet read also re-measures, so a mark follows its element within a poll, in any app.
     else if (activeId() === id && quiet()) each(refreshListeners);
@@ -349,8 +358,13 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
 
   // The app on screen loading a new document in its frame (a link inside it, a reload) is the same event as a new app for the layer: the
   // old document's declaration no longer applies (heldFor), so the board is the new document's (its default until it declares again).
-  let watched = /** @type {any} */ (null);
-  const onFrameLoad = () => { if (!gone && shown && watched === shownFrame) each(surfaceListeners, shown); };
+  // Never while the person is drawing or editing (an app's own timer or live reload): then it's told at the poll's next quiet moment.
+  let watched = /** @type {any} */ (null), loadedWhileBusy = false;
+  const onFrameLoad = () => {
+    if (gone || !shown || watched !== shownFrame) return;
+    if (!quiet()) { loadedWhileBusy = true; return; }
+    each(surfaceListeners, shown);
+  };
   const watch = (/** @type {any} */ frame) => {
     if (watched === frame) return;
     watched?.removeEventListener?.("load", onFrameLoad); watched = frame ?? null; watched?.addEventListener?.("load", onFrameLoad);
@@ -365,7 +379,7 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
       if (id === shown && frame === shownFrame) return;
       // Markup belongs to the app being marked; it doesn't follow the person into the next one.
       if (markupOn) setMarkup(false, shown);
-      shown = id; shownFrame = frame; watch(frame);
+      shown = id; shownFrame = frame; watch(frame); loadedWhileBusy = false;
       each(surfaceListeners, id);
       // The poll follows the app on screen: the one left stops, the next one (if any) starts.
       startPoll();

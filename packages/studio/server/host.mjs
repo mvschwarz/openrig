@@ -2689,11 +2689,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
    *  turn, the same one agent writes take, to the board as it is then (mergeBoard), so a mark an agent or another page made since that
    *  page's read stays. A save with no base goes to the runtime as it came. */
   const pageBoardSave = async (/** @type {any} */ req, /** @type {any} */ res, /** @type {URL} */ url) => {
-    // A save is the page's only while the page waits for it: one whose page has gone before its turn, or before the write, isn't made.
-    let left = false;
-    res.on("close", () => { if (!res.writableEnded) left = true; });
+    // A save is written even if its page has gone while it waited (its tab closed): it carries only that page's own change, applied by
+    // mark id to the board as it is in its turn, so it can't bring back or erase anyone else's mark, and dropping it would lose the
+    // person's last mark. (An agent's write is dropped in that case only because its caller was already told nothing was written.)
     const viewer = viewerOf(req, cfg);
-    const raw = await readBody(req, 4 * 1024 * 1024).catch(() => null);
+    // The save carries what the page last read (base) and its list now, each up to a board's size: room for both, so a board up to 4 MB
+    // saves from a page as it does from an agent.
+    const raw = await readBody(req, 2 * AGENT_BOARD_MAX).catch(() => null);
     if (raw === null) return json(res, 413, { ok: false, why: "That request is too large." });
     let b = null; try { b = raw ? JSON.parse(raw) : null; } catch { b = null; }
     if (!b || typeof b !== "object" || !Array.isArray(b.base) || !Array.isArray(b.records)) return sdkProxy(req, res, cfg, url, viewer, undefined, raw);
@@ -2702,10 +2704,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!viewer?.admitted) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
     const scope = typeof b.scope === "string" ? b.scope : "";
     return inBoardTurn(scope, async () => {
-      if (left) return;
       const held = await readBoard(scope);
       if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." });
-      if (left) return;
       const { base: _base, ...rest } = b;
       // The page's own Origin goes on with it, so the apps runtime still makes its own check of who may write, as for any page request.
       let r; try {
@@ -2713,8 +2713,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           body: JSON.stringify({ ...rest, scope, records: mergeBoard(held, b.base, b.records) }), redirect: "manual", signal: AbortSignal.timeout(15000) });
       } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
       // The runtime answers a board write with the whole board, so its answer is carried up to the size of a board a merge reads.
-      const text = await readCapped(r.body, AGENT_BOARD_MAX).catch(() => null);
-      if (text === null) return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." });
+      let text; try { text = await readCapped(r.body, AGENT_BOARD_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
+      // Over 4 MB: the write was made (the runtime accepted it); only its answer, the whole board, is too long to carry back.
+      if (text === null) return json(res, 502, { ok: false, why: r.ok ? "The apps runtime saved the board, but its answer was too long to read." : "The apps runtime's answer was too long to read." });
       res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC }); res.end(text);
     });
   };

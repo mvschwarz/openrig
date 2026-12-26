@@ -661,3 +661,40 @@ test("the app on screen loading a new document tells the layer, so it reads that
   assert.equal((el.on.load ?? []).length, 0, "let go with the layer");
   H.forgetDeclared("board");
 });
+
+// A mark drawn while the board couldn't be read (the runtime briefly away) is refused, and the layer keeps it: the next read that works
+// never reloads over it before it's saved, whether nothing was held yet or another writer changed the board meanwhile.
+test("a board whose latest save failed isn't reloaded over by the poll until a save or a load of it works", async () => {
+  const s = await setup({ api: { readOk: false } });
+  assert.deepEqual(await s.layer.seen.loads[0], [], "the first read failed: nothing held");
+  await assert.rejects(s.layer.seen.opts.store.save("board", [{ id: "p1", source: "person", note: "drawn meanwhile" }]), "the save is refused while the board can't be read");
+  s.api.setReadOk(true);
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, [], "the person's unsaved mark isn't replaced by the stored board");
+  // Once a save of it works, the board is the page's again, and the poll follows other writers as before.
+  await s.layer.seen.opts.store.save("board", [{ id: "p1", source: "person", note: "drawn meanwhile" }]);
+  s.api.setBoard("board", [{ id: "p1", source: "person", note: "drawn meanwhile" }, AGENT]);
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"]);
+  s.handle.destroy();
+});
+
+// An app that loads a new document while the person is drawing (its own timer, a live reload) doesn't drop the stroke under way: the
+// layer is told at the next quiet moment.
+test("a new document loaded while the person is drawing tells the layer only once they've stopped", async () => {
+  const el = frame(`${ORIGIN}/surfaces/board.html`, { id: "A" });
+  el.on = {}; el.addEventListener = (t, fn) => { (el.on[t] ??= []).push(fn); }; el.removeEventListener = (t, fn) => { el.on[t] = (el.on[t] ?? []).filter((f) => f !== fn); };
+  const s = await setup({ frames: { board: el } }), overlay = s.layer.seen.shell.overlay;
+  await s.layer.seen.loads[0];
+  overlay.fire("pointerdown");
+  el.contentDocument = { id: "B" }; for (const fn of [...(el.on.load ?? [])]) fn({});
+  assert.deepEqual(s.layer.seen.surfaces, [], "not while the pointer is down");
+  s.win.fire("pointerup");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, [], "nor in the poll right after the stroke");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "then, once quiet, the layer reads the new document's board");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "once");
+  s.handle.destroy();
+});

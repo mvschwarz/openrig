@@ -310,8 +310,9 @@ test("annotations: a write the runtime answers with a board over 1 MB is reporte
   assert.equal(agent.status, 200, JSON.stringify(agent.body)?.slice(0, 200));
 });
 
-// A page's save waiting its board's turn is the page's only while the page waits: one whose page has gone is never written.
-test("annotations: a page's save is never written once the page has gone while it waited its board's turn", async (t) => {
+// A page's save is written even if its page has gone while it waited its board's turn (the tab closed just after a mark): it carries
+// only that page's own change, so writing it late harms no one, and dropping it would lose the person's last mark.
+test("annotations: a page's save is written even after its page has gone while it waited its board's turn", async (t) => {
   const h = await host(t, { liveBoard: true, writeMs: 400 });
   const origin = `http://127.0.0.1:${h.cfg.port}`;
   const first = h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [{ id: "a1", source: "agent" }] } });
@@ -321,5 +322,24 @@ test("annotations: a page's save is never written once the page has gone while i
   await new Promise((r) => setTimeout(r, 30)); ac.abort();
   assert.equal((await first).status, 200); assert.equal(await gone, "aborted");
   await new Promise((r) => setTimeout(r, 600));
-  assert.deepEqual(h.board().map((r) => r.id), ["a1"], "the abandoned page save was never written");
+  assert.deepEqual(h.board().map((r) => r.id).sort(), ["a1", "p1"], "the person's mark from the closed page is written, beside the agent's");
+});
+
+// The runtime accepted the page's save but answered with a board too long to carry back (over 4 MB): said as saved, never as a write
+// that may not have happened.
+test("annotations: a page's save the runtime accepted, answered with a board over 4 MB, says it was saved", async (t) => {
+  const h = await host(t, { liveBoard: true, ack: JSON.stringify({ ok: true, records: [{ id: "x", note: "n".repeat(4_300_000) }] }) });
+  const origin = `http://127.0.0.1:${h.cfg.port}`;
+  const r = await fetch(`${origin}/api/annotations`, { method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ scope: "quickstart", base: [], records: [{ id: "p1", source: "person" }] }) });
+  const b = await r.json();
+  assert.equal(r.status, 502); assert.match(String(b.why), /saved the board, but its answer was too long to read/);
+  assert.deepEqual(h.board().map((x) => x.id), ["p1"], "and it was written");
+});
+// A page's save carries both what the page last read and its list, so a board up to 4 MB still saves from a page.
+test("annotations: a page's save of a board over 2 MB (base and list together over 4 MB) is taken", async (t) => {
+  const h = await host(t, { liveBoard: true });
+  const origin = `http://127.0.0.1:${h.cfg.port}`, big = [{ id: "m1", source: "person", note: "n".repeat(2_200_000) }];
+  h.board().push(...big);
+  const r = await fetch(`${origin}/api/annotations`, { method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ scope: "quickstart", base: big, records: [...big, { id: "p2", source: "person" }] }) });
+  assert.equal(r.status, 200, (await r.text()).slice(0, 200));
 });
