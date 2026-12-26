@@ -90,12 +90,27 @@ describe("daemon start caller budget", () => {
     const source = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
     expect(source.match(/startTimeoutMs\((?:true)?\)\.then\(\(timeout\) =>/g)).toHaveLength(3);
     // The restore start runs the bare `rig`, so it reads the wait from the bare `rig` too.
-    expect(source).toMatch(/startTimeoutMs\(true\)\.then\(\(timeout\) => new Promise<void>\(\(resolve, reject\) =>\s+runDaemonStart\("rig", \["daemon", "start"\]/);
+    expect(source).toMatch(/startTimeoutMs\(true\)\.then\(\(timeout\) => new Promise<string>\(\(resolve, reject\) =>\s+runDaemonStart\("rig", \["daemon", "start"\]/);
     // All three read the CLI's output as it arrives (runDaemonStart), never through execFile's maxBuffer.
     expect(source.match(/runDaemonStart\([^\n]*\{ cwd: helperCwd\(\), timeout \}/g)).toHaveLength(3);
     expect(source).not.toMatch(/execFile\([^\n]*\{ cwd: helperCwd\(\), timeout \}/);
     expect(source).not.toMatch(/DAEMON_START_COMMAND_TIMEOUT_MS/);
     expect(source).not.toMatch(/execFileSync/);
+  });
+
+  it("shows a successful start's stderr in all three: a started daemon whose Studio isn't ready exits 0 and says why there", () => {
+    const source = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    // Each start's success branch, from its runDaemonStart call to the next one (or the end of the restore's promise).
+    const calls = source.split(/runDaemonStart\(/).slice(1).map((s) => s.slice(0, 1600));
+    expect(calls).toHaveLength(3);
+    // The startup controller hands it to the startup screen, which shows it under its own notice (startup.test.ts draws it), and shows
+    // it as the view's notice when the startup screen was closed during the start. The restore always sets its stderr as the notice
+    // before going on, so a clean start clears an earlier restore's reason.
+    expect(calls[0]).toMatch(/else \{\s+const studio = stderr\.trim\(\);\s+if \(studio && !startup\?\.state\.open\) view\.dispatch\(\{ type: "notice", message: studio \}\);\s+resolve\(studio\);/);
+    // The restore also hands it to its own view (crash-cart-restore-render.test.ts draws it).
+    expect(calls[1]).toMatch(/if \(err\) return reject\(err\);[\s\S]*?\n\s+view\.dispatch\(\{ type: "notice", message: stderr\.trim\(\) \}\);\s+resolve\(stderr\.trim\(\)\);/);
+    // The crash cart's start adds it to its "Daemon started" notice, or shows it alone without the startup screen.
+    expect(calls[2]).toMatch(/const studio = stderr\.trim\(\);[\s\S]*?\+ \(studio \? `\\n\$\{studio\}` : ""\)[\s\S]*?else if \(studio\) view\.dispatch\(\{ type: "notice", message: studio \}\);/);
   });
 });
 

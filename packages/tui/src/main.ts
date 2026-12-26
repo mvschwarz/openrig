@@ -268,10 +268,16 @@ async function run(): Promise<void> {
     });
   if (client) startup = new StartupController({
     client, home: process.env["OPENRIG_HOME"] ?? "default local instance", probe: runCrashCartVerb,
-    startDaemon: () => startTimeoutMs().then((timeout) => new Promise<void>((resolve, reject) => {
+    startDaemon: () => startTimeoutMs().then((timeout) => new Promise<string>((resolve, reject) => {
       runDaemonStart(cliExecutable, cliArgs(daemonStartArgs(client.baseUrl)), { cwd: helperCwd(), timeout }, (error, stdout, stderr) => {
         if (error) reject(new Error(`Daemon start did not confirm completion: ${stderr.trim() || stdout.trim() || error.message}`));
-        else resolve();
+        // A started daemon whose Studio isn't ready exits 0 and says why on stderr: the startup screen shows it under its own notice,
+        // or the view does when the person left the startup screen while the daemon was starting.
+        else {
+          const studio = stderr.trim();
+          if (studio && !startup?.state.open) view.dispatch({ type: "notice", message: studio });
+          resolve(studio);
+        }
       });
     })),
     onChange: () => {
@@ -335,13 +341,13 @@ async function run(): Promise<void> {
   // restore and by reattach (attemptId set) from the detached view. The driver TOLERATES transient poll
   // errors internally (it detaches after a sustained streak, never throws on a blip), so this .catch
   // fires ONLY on a genuine kick/start-side failure — never on a single blipped poll (r1 refinement 2).
-  function pollRestore(daemonClient: DaemonClient, attemptId?: string): void {
+  function pollRestore(daemonClient: DaemonClient, attemptId?: string, studio = ""): void {
     void driveRestoreLifecycle({
       client: daemonClient,
       attemptId,
       onFrame: (frame) => {
         // render progress from the poll stream — a mid-run frame every poll, not only at completion
-        crashCartOpts = { ...crashCartOpts, restore: buildRestoreLifecycleVM(frame) };
+        crashCartOpts = { ...crashCartOpts, restore: { ...buildRestoreLifecycleVM(frame), ...(studio ? { studio } : {}) } };
         draw();
       },
       isCancelRequested: () => restoreCancelRequested,
@@ -361,10 +367,16 @@ async function run(): Promise<void> {
     const daemonClient = client;
     restoreCancelRequested = false;
     restoreScrollOffset = 0;
-    startTimeoutMs(true).then((timeout) => new Promise<void>((resolve, reject) =>
-      runDaemonStart("rig", ["daemon", "start"], { cwd: helperCwd(), timeout }, (err) => (err ? reject(err) : resolve())),
+    startTimeoutMs(true).then((timeout) => new Promise<string>((resolve, reject) =>
+      runDaemonStart("rig", ["daemon", "start"], { cwd: helperCwd(), timeout }, (err, _stdout, stderr) => {
+        if (err) return reject(err);
+        // Core is running and the restore goes on; why its Studio isn't ready stays visible: on the restore view while it's open, and
+        // as the notice after. A clean start clears an earlier restore's reason.
+        view.dispatch({ type: "notice", message: stderr.trim() });
+        resolve(stderr.trim());
+      }),
     ))
-      .then(() => pollRestore(daemonClient))
+      .then((studio) => pollRestore(daemonClient, undefined, studio))
       .catch((e: unknown) => {
         crashCartOpts = { ...crashCartOpts, restore: undefined };
         view.dispatch({ type: "notice", message: `fleet restore failed: ${e instanceof Error ? e.message : String(e)}` });
@@ -408,7 +420,11 @@ async function run(): Promise<void> {
           void refreshCrashCart();
           void live?.refresh();
           // Daemon only: no seat was started. Start and return lists the rigs, with a kernel first if there is one, to bring one back.
-          if (startup) view.dispatch({ type: "notice", message: "Daemon started; this start didn't start any seats. Press S to choose seats to bring back; a kernel, if you have one, is listed first." });
+          // With why its Studio isn't ready, when the start said so on stderr.
+          const studio = stderr.trim();
+          if (startup) view.dispatch({ type: "notice", message: "Daemon started; this start didn't start any seats. Press S to choose seats to bring back; a kernel, if you have one, is listed first."
+            + (studio ? `\n${studio}` : "") });
+          else if (studio) view.dispatch({ type: "notice", message: studio });
         }
       }));
       return;

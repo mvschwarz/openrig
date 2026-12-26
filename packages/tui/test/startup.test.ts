@@ -26,7 +26,7 @@ function fixture() {
   const controller = new StartupController({ client, home: "/private/instance", startDaemon, onWork, onNative, onChange: () => {},
     probe: async () => JSON.stringify(probeState === "down" ? { state: "down", discovery: { header: { lastActivityAt: null }, foundOnHost: [], whereWorkStopped: [] } } : { state: probeState }),
   });
-  return { controller, client, seat, posts, startDaemon, onWork, onNative, response: (fn: typeof response) => { response = fn; }, down: () => { probeState = "down"; } };
+  return { controller, client, seat, posts, startDaemon, onWork, onNative, response: (fn: typeof response) => { response = fn; }, down: () => { probeState = "down"; }, up: () => { probeState = "up"; } };
 }
 async function chooseOperator(f: ReturnType<typeof fixture>) { await f.controller.open(); await f.controller.key("enter"); }
 
@@ -139,6 +139,20 @@ describe("TUI startup choices", () => {
     expect(f.controller.state.page).toBe("rigs");
     // It names the existing way back for the kernel, and claims nothing about why it isn't running.
     expect(f.controller.state.notice).toBe("Daemon started; this start didn't start any seats. The kernel is listed first: choose it to see its seats and resume one.");
+  });
+  it("a started daemon whose Studio isn't ready: the startup screen itself shows why, and the command, under its own notice", async () => {
+    const why = "Core is running, but Studio could not start. Port 7434 is in use by another program.\nRun: rig daemon stop && rig daemon start\nCore remains available.";
+    const f = fixture(); f.down(); await f.controller.refresh();
+    f.startDaemon.mockImplementationOnce(async () => { f.up(); return why; });
+    await f.controller.key("enter");
+    expect(f.controller.state.page).toBe("rigs");
+    expect(f.controller.state.notice).toBe(`${daemonOnlyNotice([{ name: "kernel" }])}\n${why}`);
+    // The screen as drawn: the startup screen renders its own notice, never the view's.
+    const view = createViewState({ instanceId: "test" });
+    const drawn = renderScreen(view.get(), emptySnapshot(), { cols: 140, rows: 40, startup: f.controller.state }).lines.join("\n");
+    expect(drawn).toContain("Port 7434 is in use by another program.");
+    expect(drawn).toContain("Run: rig daemon stop && rig daemon start");
+    expect(drawn).toContain("Daemon started; this start didn't start any seats.");
   });
   it("with no kernel rig, a daemon-only start points at choosing a rig or setting up a kernel", () => {
     expect(daemonOnlyNotice([{ name: "work" }])).toBe("Daemon started; this start didn't start any seats. Choose a rig, or press k to set up a kernel.");

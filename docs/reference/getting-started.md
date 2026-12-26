@@ -1493,7 +1493,9 @@ For anything that watches the daemon, and for a script that starts it with
   in a loop. `rig daemon start` exits 1 on every failure, so its exit code doesn't
   tell failures apart; only the daemon's own bind failure has a status of its own,
   69, and only a supervisor that runs the daemon process itself sees it (for
-  example, `RestartPreventExitStatus=69` in a systemd unit).
+  example, `RestartPreventExitStatus=69` in a systemd unit). A Studio that isn't
+  ready isn't a failure: the daemon is running, so the start exits 0 and prints
+  `Core is running, but Studio …` on stderr.
 - **Don't let the supervisor clear `daemon-start.lock`.** A reservation from an
   earlier boot is archived by the next start, and so is one whose recorded launcher
   and child are both gone in the same pid namespace, unless `rig daemon stop`

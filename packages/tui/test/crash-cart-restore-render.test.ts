@@ -16,6 +16,20 @@ function frame(over: Partial<RestoreFrame>): RestoreFrame {
   };
 }
 
+describe("renderRestoreLifecycleView — why Studio isn't ready", () => {
+  it("the daemon start before the restore said why Studio isn't ready: the restore view shows it, running and done", () => {
+    const studio = "Core is running, but Studio could not start. Port 7434 is in use by another program.\nRun: rig daemon stop && rig daemon start\nCore remains available.";
+    for (const phase of ["running", "done"] as const) {
+      const vm = { ...buildRestoreLifecycleVM(frame({ phase, done: phase === "done", verdict: "all_fully_restored" })), studio };
+      const body = renderRestoreLifecycleView(vm).map((l) => l.text).join("\n");
+      expect(body).toContain("Port 7434 is in use by another program.");
+      expect(body).toContain("Run: rig daemon stop && rig daemon start");
+    }
+    const plain = renderRestoreLifecycleView(buildRestoreLifecycleVM(frame({ verdict: "all_fully_restored" }))).map((l) => l.text).join("\n");
+    expect(plain).not.toContain("Studio");
+  });
+});
+
 describe("renderRestoreLifecycleView — done", () => {
   it("HIGH-4: the exact attention need AND the not_attempted remediation each render on their own row (unclipped)", () => {
     const vm = buildRestoreLifecycleVM(
