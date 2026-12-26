@@ -1131,6 +1131,13 @@ export function nativeProcessIdentityChanged(previous: NativeProcessObservation,
  *  label with Claude on the pane's console. "startup": `node` needs the console too. "exact": no shell or tool label. */
 type ClaudeLabelRule = "startup" | "exact";
 
+/** The Windows console proof of the Claude and Codex rules alike: the pane's console lists the selected process. A
+ *  console that can't be read proves nothing. */
+async function onPaneConsole(consoleProcesses: typeof readWindowsConsoleProcesses | undefined, panePid: number,
+  selected: NativeProcessObservation): Promise<boolean> {
+  return (await (consoleProcesses ?? readWindowsConsoleProcesses)(panePid))?.includes(selected.process.pid) ?? false;
+}
+
 async function observeNativePaneProcess(input: {
   target: string;
   labelRule?: ClaudeLabelRule;
@@ -1163,7 +1170,7 @@ async function observeNativePaneProcess(input: {
         const label = windowsClaudePaneLabel(await input.tmux.getPaneCommand?.(input.target));
         if (!label || !selected || (label === "child" && input.labelRule === "exact")) return null;
         if (label === "claude" || (label === "node" && input.labelRule !== "startup")) return selected;
-        return (await (input.consoleProcesses ?? readWindowsConsoleProcesses)(pid))?.includes(selected.process.pid) ? selected : null;
+        return await onPaneConsole(input.consoleProcesses, pid, selected) ? selected : null;
       }
       const foreground = windowsExecutableName(await input.tmux.getPaneCommand?.(input.target) ?? "");
       // The npm launcher can remain the psmux foreground while its native Codex
@@ -1173,7 +1180,7 @@ async function observeNativePaneProcess(input: {
         // psmux may report an MCP descendant (node_repl, StudioMCP) instead
         // of the console receiver. Require kernel console membership as well
         // as the unique, exact Codex ancestry; never accept its name alone.
-        if (runtime !== "codex" || !selected || !(await (input.consoleProcesses ?? readWindowsConsoleProcesses)(pid))?.includes(selected.process.pid)) return null;
+        if (runtime !== "codex" || !selected || !await onPaneConsole(input.consoleProcesses, pid, selected)) return null;
       }
     }
     return selected;
