@@ -27,7 +27,8 @@ export const LWORDS = Object.freeze({
   // A machine read last time but not now.
   staleNote: (/** @type {string} */ name, /** @type {string} */ t) => `Couldn't read ${name} at the last check. Showing what it had at ${t}.`,
   // A machine that answered too slowly: slow, never unreadable, with what it had.
-  slowNote: (/** @type {string} */ name, /** @type {string} */ t) => `${name} is slow right now. Showing its agents as of ${t}.`,
+  slowNote: (/** @type {string} */ name, /** @type {string} */ t, /** @type {any} */ busy = null) => `${name} is slow right now. Showing its agents as of ${t}.${
+    Number.isFinite(busy?.load) ? ` It's busy: load ${busy.load} per CPU.` : Number.isFinite(busy?.cpu) ? ` It's busy: its CPU is ${busy.cpu}% busy.` : ""}`,
   // A machine its primary reaches, "<name> · through <primary>", and "as of <time>" when it's stale.
   through: (/** @type {string} */ primary) => `through ${primary}`, asOf: (/** @type {string} */ t) => `as of ${t}`,
   location: "Location", rig: "rig", pod: "pod", noMatch: "No agent, rig or location matches.",
@@ -375,7 +376,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     // (a machine whose rigs all failed read "Running · 0 agents").
     const rigsWhy = Array.isArray(o.unreadRigs) && o.unreadRigs.length ? LWORDS.rigsUnread(o.unreadRigs.map((/** @type {any} */ u) => String(u?.rig ?? u))) : "";
     locations.push({ key, name, ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: o.pending ? LWORDS.stillReading : linkWhy ? LWORDS.notReachable : o.slow === true ? LWORDS.slow : o.lastSeen || o.why ? LWORDS.notReachable : hereName ? LWORDS.through(hereName) : "", kind: "machine", why: linkWhy || String(o.why ?? o.listWhy ?? "") || rigsWhy, page: m.page ?? "", reach: null,
-      readAt: linkWhy ? null : o.lastSeen ?? null, ...(!linkWhy && o.slow === true ? { slow: true } : {}), ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
+      readAt: linkWhy ? null : o.lastSeen ?? null, ...(!linkWhy && o.slow === true ? { slow: true, ...(o.busy ? { busy: o.busy } : {}) } : {}), ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
       rows: (o.agents ?? []).map((/** @type {any} */ x) => local(x, key, { machine: name, machineId: m.id, seen: o.lastSeen ?? undefined },
         isMachineAgent(x.id) ? x.id : machineRoute(m.id, x.seat ?? x.id))),
       // Its services (terminal and infrastructure seats): in the tree as services, never in rows (counts, cards, Needs you, Ask).

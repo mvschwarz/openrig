@@ -26,6 +26,7 @@ function fakeDaemon(state) {
     const ok = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (u.pathname === "/api/hosts") return state.hostsDown ? ok({ error: "invalid_registry" }, 500) : ok({ ownName: "home", selected: "local", hosts: state.hosts ?? HOSTS });
     const host = u.searchParams.get("host");
+    if (u.pathname === "/api/ps/resources" && host) return state.resources?.[host] ? ok(state.resources[host]) : ok({}, 404);
     // Core's one-trip read of every rig's nodes (GET /api/rigs/nodes): answered only when the state offers it (else 404, an older Core).
     if (u.pathname === "/api/rigs/nodes" && host) {
       if (state.slow?.get(host) === "core") return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 10000ms" }, 502);
@@ -138,6 +139,22 @@ test("a slow machine reads as slow, never as unreachable: its last good agents h
   await get("/api/places/machines/laptop/agents"); await settle();
   const d = await get("/api/places/machines/laptop/agents");
   assert.equal(d.body.why, undefined, "fresh again"); assert.equal(d.body.slow, undefined); assert.equal(d.body.agents.length, 3);
+});
+
+test("a slow machine says why when Core reports it busy (its load read once, in the background); not when it isn't busy", async (t) => {
+  const s = state(); s.batch = true; s.resources = { laptop: { loadPerCpu: [6.53, 4, 2], cpu: { busyPercent: 97.4 } } };
+  const { get, seen } = await serve(t, s);
+  await get("/api/places/machines/laptop/agents");
+  s.slow = new Map([["laptop", "core"]]); s.t += AGENTS_MS + 1;
+  await get("/api/places/machines/laptop/agents"); await new Promise((r) => setTimeout(r, 50));
+  const a = await get("/api/places/machines/laptop/agents");
+  assert.deepEqual(a.body.busy, { load: 6.5, cpu: 97 }); assert.equal(a.body.slow, true);
+  assert.equal(seen.filter((x) => x.path.startsWith("/api/ps/resources?host=laptop")).length, 1, "read once per slow spell");
+  const q = state(); q.batch = true; q.resources = { laptop: { loadPerCpu: [0.4], cpu: { busyPercent: 12 } } };
+  const calm = await serve(t, q);
+  await calm.get("/api/places/machines/laptop/agents"); q.slow = new Map([["laptop", "core"]]); q.t += AGENTS_MS + 1;
+  await calm.get("/api/places/machines/laptop/agents"); await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await calm.get("/api/places/machines/laptop/agents")).body.busy, undefined, "slow, but not busy: no reason claimed");
 });
 
 test("a slow machine never read before says it's slow, with none; a machine Core itself can't reach still says so", async (t) => {

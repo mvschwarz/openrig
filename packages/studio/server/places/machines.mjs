@@ -218,6 +218,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
   // slowness: a machine whose last agents read was only slow, and when it may be read again ({ wait, until }); gone once it answers or can't be reached.
   const slowness = new Map();
+  // busy: a slow machine's load as Core reports it (GET /api/ps/resources, read once per slow spell, in the background), so the page can say
+  // why it's slow: { load: the last minute's load per CPU, cpu: percent busy } when either is high; gone once it answers.
+  const busyOf = new Map();
 
   // One machine, one name. A name the person gave always wins, in every state: a machine linked without Tailscale
   // is linked under the name they typed (its entry id). Where nobody typed one, the rule (Core's name or the entry note's, else its one
@@ -371,6 +374,17 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     return r?.status === 502 && r.body?.error === "remote_read_failed" && /\btimed out\b/.test(String(r.body?.detail ?? ""));
   }
 
+  /** A slow machine's load, once (Core's GET /api/ps/resources through home's read-through): kept as busy when the last minute's load is
+   *  at least 1.5 per CPU or the CPU is at least 85% busy. Memory isn't judged here (macOS counts its reclaimable cache as used). A read that
+   *  fails, or a machine that isn't busy, leaves nothing. @param {any} daemon @param {any} m */
+  async function readBusy(daemon, m) {
+    const r = await Promise.resolve().then(() => daemon(`/api/ps/resources?host=${enc(m.id)}`)).catch(() => null);
+    const load = Number(r?.body?.loadPerCpu?.[0]), cpu = Number(r?.body?.cpu?.busyPercent);
+    if (r?.status !== 200 || !slowness.has(m.id)) return;
+    const high = (Number.isFinite(load) && load >= 1.5) || (Number.isFinite(cpu) && cpu >= 85);
+    if (high) busyOf.set(m.id, { ...(Number.isFinite(load) ? { load: Math.round(load * 10) / 10 } : {}), ...(Number.isFinite(cpu) ? { cpu: Math.round(cpu) } : {}) });
+  }
+
   async function agents(daemon, id) {
     const { machines: ms, why } = await machines(daemon);
     const m = ms.find((x) => x.id === id);
@@ -388,21 +402,25 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       if (!f) {
         f = readAgents(daemon, m).catch(() => null).then((r) => {
           if (r && !r.slow) { byMachine.set(id, { at: now(), value: r }); slowness.delete(id); }
-          else if (r?.slow) { const wait = Math.min(slowness.has(id) ? slowness.get(id).wait * 2 : SLOW_FIRST_MS, SLOW_MAX_MS); slowness.set(id, { wait, until: now() + wait }); }
-          else slowness.delete(id);
+          else if (r?.slow) {
+            const first = !slowness.has(id), wait = Math.min(first ? SLOW_FIRST_MS : slowness.get(id).wait * 2, SLOW_MAX_MS); slowness.set(id, { wait, until: now() + wait });
+            if (first) void readBusy(daemon, m);
+          } else slowness.delete(id);
+          if (!r?.slow) busyOf.delete(id);
           return r;
         }).finally(() => flights.delete(id));
         flights.set(id, f);
       }
       return f;
     };
+    const busy = () => (busyOf.has(id) ? { busy: busyOf.get(id) } : {});
     const lastSeen = (/** @type {(name: string) => string} */ words, slow = false) => { const machine = machineOf(kept.value.agents);
-      return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: words(machine.name), ...(slow ? { slow: true } : {}) } }; };
+      return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: words(machine.name), ...(slow ? { slow: true, ...busy() } : {}) } }; };
     // A slow machine: its last good agents at once, however old, never waiting on it; a read again only once its wait is over, in the
     // background. With none kept, it says it's slow, and isn't read again until its wait is over either.
     const was = slowness.get(id);
     if (was && kept) { if (now() >= was.until) void start(); return lastSeen(WORDS.slowLastSeen, true); }
-    if (was && now() < was.until) return { status: 200, body: { machine: machineOf([]), agents: [], why: WORDS.slow(machineOf([]).name), slow: true } };
+    if (was && now() < was.until) return { status: 200, body: { machine: machineOf([]), agents: [], why: WORDS.slow(machineOf([]).name), slow: true, ...busy() } };
     const got = await start();
     if (got && !got.slow) return { status: 200, body: { machine: machineOf(got.agents, true), ...got } };
     // Slow (above) reads as slow, with its last good agents however old; only a machine Core can't reach reads as couldn't be reached.
@@ -410,7 +428,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     if (kept && slow) return lastSeen(WORDS.slowLastSeen, true);
     if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: (slow ? WORDS.slowLastSeen : WORDS.lastSeen)(machine.name), ...(slow ? { slow: true } : {}) } }; }
     const machine = machineOf([]);
-    return { status: 200, body: { machine, agents: [], why: (slow ? WORDS.slow : WORDS.unreachable)(machine.name), ...(slow ? { slow: true } : {}) } };
+    return { status: 200, body: { machine, agents: [], why: (slow ? WORDS.slow : WORDS.unreachable)(machine.name), ...(slow ? { slow: true, ...busy() } : {}) } };
   }
 
   async function handle(req, res, { path: p, json, daemon, cfg, deskNetwork }) {
