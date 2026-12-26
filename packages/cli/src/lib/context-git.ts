@@ -2,7 +2,7 @@
 // a failed update never publishes a half-merged checkout as agent context.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { assertDestinationNamespaceContained, assertSafeInstallRef, assertTreeHasNoSymlinks, validateContextPackManifestForInstall } from "./context-install.js";
@@ -151,9 +151,15 @@ function selectPack(checkout: string, pack: string, target: string, libraryRoot:
     try { renameSync(staging, target); }
     catch (err) { renameSync(retained, target); throw err; }
   } else {
-    if (existsSync(target)) throw new Error(`Context destination already exists: ${target}`);
-    mkdirSync(dirname(target), { recursive: true });
-    renameSync(staging, target);
+    // Another add may publish the same name first: this one's staging is its own copy, so it goes with the failure.
+    try {
+      if (existsSync(target)) throw new Error(`Context destination already exists: ${target}`);
+      mkdirSync(dirname(target), { recursive: true });
+      renameSync(staging, target);
+    } catch (err) {
+      rmSync(staging, { recursive: true, force: true });
+      throw err;
+    }
   }
   return selection;
 }
@@ -246,9 +252,32 @@ export function addGitContext(source: string, opts: { pack?: string; name?: stri
   assertSafeInstallRef(name);
   assertDestinationNamespaceContained(targetRoot, name);
   const target = join(targetRoot, name);
-  try { lstatSync(target); throw new Error(`Context destination already exists: ${target}. Checkout retained at ${checkout}`); }
+  // The same pack (the same repository and pack path) already served under this name, by an earlier add or one that ran
+  // at the same time: this add succeeds as already present, and a checkout it made itself is removed. A different pack
+  // under the name is still refused, its checkout kept for inspection.
+  const created = opts.checkout ? null : checkout;
+  const samePack = (): boolean => {
+    try {
+      const served = readSelection(target);
+      const origin = (dir: string) => optionalGit(dir, ["config", "--get", "remote.origin.url"]);
+      if (served.pack !== pack) return false;
+      // A --checkout names one the person keeps: only that same checkout served is this pack already present.
+      if (opts.checkout) return realpathSync(checkoutRoot(served.checkout)) === realpathSync(checkout);
+      return !!origin(checkout) && origin(checkoutRoot(served.checkout)) === origin(checkout);
+    } catch { return false; }
+  };
+  const present = () => {
+    if (created) rmSync(created, { recursive: true, force: true });
+    return { installedAt: target, selected: readSelection(target), alreadyPresent: true as const, ...(warning ? { warning } : {}) };
+  };
+  try { lstatSync(target); if (samePack()) return present(); throw new Error(`Context destination already exists: ${target}. Checkout retained at ${checkout}`); }
   catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
-  const selected = selectPack(checkout, pack, target, targetRoot);
+  let selected: Selection;
+  try { selected = selectPack(checkout, pack, target, targetRoot); }
+  catch (err) {
+    if (existsSync(target) && samePack()) return present();
+    throw err;
+  }
   return { installedAt: target, selected, ...(warning ? { warning } : {}) };
 }
 

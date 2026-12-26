@@ -135,3 +135,53 @@ describe("Git context selections preserve author work", () => {
     expect(readFileSync(join(f.target, "upstream.md"), "utf8")).toBe("Revision A\n");
   });
 });
+
+// A --checkout add names a checkout the person keeps: it's already present only when that same checkout is the one served.
+// Another checkout of the same repository is a different source, and is refused as before.
+describe("--checkout and an already served pack", () => {
+  it("counts only the same checkout as already present; another checkout of the same repository is refused", () => {
+    const f = fixture();
+    const other = join(f.home, "other-checkout");
+    execFileSync("git", ["clone", "-q", "--", f.upstream, other], { stdio: ["ignore", "pipe", "pipe"] });
+    expect(() => addGitContext(other, { checkout: true, pack: f.pack }, f.root)).toThrow(/already exists/);
+    const same = addGitContext(f.checkout, { checkout: true, pack: f.pack }, f.root) as { alreadyPresent?: boolean };
+    expect(same.alreadyPresent).toBe(true);
+    expect(existsSync(f.checkout)).toBe(true);
+  });
+});
+
+// Four simultaneous adds of one pack, each its own process (a real race, not a mock of it). One installs it;
+// the others find it already present and succeed, and each loser removes the checkout and staging it made.
+describe("concurrent adds of one Git pack", () => {
+  it("all succeed, one installs it, the rest find it present, and no loser's checkout or staging is left", async () => {
+    const home = mkdtempSync(join(tmpdir(), "openrig-git-context-race-")); homes.push(home);
+    const upstream = join(home, "upstream"); mkdirSync(upstream);
+    git(upstream, "init", "-b", "main");
+    const pack = ".openrig/context-packs/guide";
+    mkdirSync(join(upstream, pack), { recursive: true });
+    writeFileSync(join(upstream, pack, "manifest.yaml"), "name: guide\nversion: 1\ntaxonomy: world\nfiles:\n  - path: guide.md\n    role: reference\n");
+    writeFileSync(join(upstream, pack, "guide.md"), "Guide\n");
+    commit(upstream, "A");
+    const root = join(home, "context");
+    const script = join(home, "add.mts");
+    writeFileSync(script, `import { addGitContext } from ${JSON.stringify(join(process.cwd(), "src/lib/context-git.ts"))};
+try { const r = addGitContext(process.argv[2]!, {}, process.argv[3]!); console.log(JSON.stringify({ ok: true, alreadyPresent: !!(r as { alreadyPresent?: boolean }).alreadyPresent })); }
+catch (e) { console.log(JSON.stringify({ ok: false, error: (e as Error).message })); }
+`);
+    const tsx = join(process.cwd(), "../../node_modules/.bin/tsx");
+    const { spawn } = await import("node:child_process");
+    const run = () => new Promise<{ ok: boolean; alreadyPresent?: boolean; error?: string }>((done) => {
+      const child = spawn(tsx, [script, upstream, root], { stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      child.stdout.on("data", (d: Buffer) => { out += d.toString(); });
+      child.on("close", () => { try { done(JSON.parse(out.trim().split("\n").at(-1)!)); } catch { done({ ok: false, error: out }); } });
+    });
+    const results = await Promise.all([run(), run(), run(), run()]);
+    expect(results.filter((r) => !r.ok), JSON.stringify(results)).toEqual([]);
+    expect(results.filter((r) => !r.alreadyPresent)).toHaveLength(1);
+    expect(readdirSync(`${root}-git-checkouts`)).toHaveLength(1);
+    const history = `${root}-git-history`;
+    expect(existsSync(history) ? readdirSync(history).filter((name) => name.startsWith("staging-")) : []).toEqual([]);
+    expect(readFileSync(join(root, "guide", "guide.md"), "utf8")).toBe("Guide\n");
+  }, 60_000);
+});
