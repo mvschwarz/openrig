@@ -2916,7 +2916,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // redirect, which would carry the key away).
     { const p0 = new URL(req.url ?? "/", "http://x").pathname;
       if (p0.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade && sameSecret(req.headers["x-openrig-daemon-key"], cfg.daemonKey)) return agentWrite(req, res, new URL(req.url, "http://x")); }
-    // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz is answered before it.
+    // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz and the key-carried
+    // agent request above are answered before it.
     if (theDoor) {
       const principal = await admitHttp(theDoor, req, res, doorMs);
       if (!principal) return;
