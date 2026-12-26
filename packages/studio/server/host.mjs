@@ -3421,12 +3421,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         };
         if (!a) { r = await roster(viewer); a = r.list?.find((x) => x.seat === id); }
         if (!a) { const why = rosterReadWhy(r, id); return json(res, why ? 503 : 404, { ok: false, why: why || "This agent isn't on this machine." }); }
-        // What this agent's seat knows (its LEARNED.md and RECAP.md), through the one adapter Core's own read replaces later.
+        // What this agent's seat knows (its LEARNED.md and RECAP.md), through Core's own read (lib/seatknow.mjs).
         // ?name=<a file its listing gave>: that one file, for the right-hand drawer.
         // The seat's launch folder (Core's node cwd, from the shared agents read) for its managed restore maps.
         if (what === "knows") return json(res, 200, url.searchParams.get("name") ? seatFile(a, url.searchParams.get("name"))
           // The roster entry here is { seat, key, … } with no id, so the session name is a.seat.
-          : await seatKnowledge(a, { daemon: cfg.daemon, roots: cfg.roots, cwd: await seatCwdOf(daemon, cfg, a.seat ?? a.id).catch(() => null) }));
+          : await seatKnowledge(a, { daemon: cfg.daemon, get: daemon, roots: cfg.roots, cwd: await seatCwdOf(daemon, cfg, a.seat ?? a.id).catch(() => null) }));
         // Watch: THIS agent's own screen, read through box-chat's curtain (its seat, never a generic box terminal). Typing comes next.
         if (what === "terminal") {
           if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });

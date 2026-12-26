@@ -1,10 +1,9 @@
 // "What this agent knows": a seat's own knowledge, LEARNED.md and
-// RECAP.md, which the seat keeps when its agent is replaced. ONE adapter: Core has no HTTP read of a seat's
-// knowledge yet (it is planned). Until then the host asks the local OpenRig CLI,
-// `rig context trace --rig <rig> --seat <seat> --name <file> --json`, which resolves the topology root the same way the
-// seats do. It answers only where Core runs on this machine (a loopback daemon); anywhere else it says the knowledge isn't available here.
-// Core's read replaces runTrace() below and nothing else changes.
-import { execFile } from "node:child_process";
+// RECAP.md, which the seat keeps when its agent is replaced. ONE adapter: Core's own read of a seat's two files,
+// GET /api/context-packs/seat-knowledge?rig=&seat=, the same resolver `rig context trace` uses, without spawning the CLI. A Core that reads a
+// seat's notes from its logical id's folder (seats/advisor.lead/ for advisor-lead) when the seat's own has neither file says so in the
+// answer's logicalIdFolder; without that field the seat's own folder is the one listed, as before.
+// It answers only where Core runs on this machine (a loopback daemon); anywhere else it says the knowledge isn't available here.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -12,7 +11,7 @@ export const KNOW_FILES = ["RECAP.md", "LEARNED.md"];
 const TEXT_MAX = 256 * 1024, KEEP_MS = 30_000, KEEP_MAX = 200;
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 const kept = new Map();   // `${rig}\n${seat}` -> { at, answer }
-export function _resetSeatKnow() { kept.clear(); seatDirs.clear(); }
+export function _resetSeatKnow() { kept.clear(); seatDirs.clear(); viaLogical.clear(); }
 
 /** The machine Core runs on, by the name this host reaches it at ("kept on <machine name>"). */
 export function daemonMachine(daemonUrl) { try { return new URL(String(daemonUrl)).hostname.replace(/^\[|\]$/g, "") || null; } catch { return null; } }
@@ -29,15 +28,26 @@ export function seatOf(agent) {
   return SAFE.test(rig) && SAFE.test(seat) ? { rig, seat } : null;
 }
 
-/** The CLI read: resolves {status, levels} or rejects. Replaced by Core's generic read when it lands. */
-export function runTrace({ rig, seat, name }, { bin = process.env.OPENRIG_RIG_BIN || "rig", run = execFile, timeoutMs = 8000 } = {}) {
-  return new Promise((resolve, reject) => {
-    run(bin, ["context", "trace", "--rig", rig, "--seat", seat, "--name", name, "--json"], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
-      (err, stdout) => {
-        if (err) return reject(err);
-        try { resolve(JSON.parse(String(stdout))); } catch (e) { reject(e); }
-      });
-  });
+/** Core's read of a seat's two files, one request per open, answered in the trace's shape (the seat level per file name): resolves
+ *  { name, levels, logicalId } or rejects. path is where Core actually read the file (resolvedPath: the logical id's folder
+ *  when OpenRig's own has neither file), so the folder Studio lists is the one the notes are in; logicalId names that folder when it was used.
+ *  @param {(p: string) => Promise<any>} get the daemon read ({ status, body }) */
+export function coreSeatRead(get) {
+  /** @type {Map<string, Promise<any>>} */
+  const reads = new Map();
+  return async (/** @type {{ rig: string, seat: string, name: string }} */ { rig, seat, name }) => {
+    const k = `${rig}\n${seat}`;
+    if (!reads.has(k)) reads.set(k, Promise.resolve(get(`/api/context-packs/seat-knowledge?${new URLSearchParams({ rig, seat })}`)));
+    const r = await reads.get(k);
+    if (r?.status !== 200 || !Array.isArray(r.body?.files)) throw Object.assign(new Error(`seat-knowledge answered ${r?.status ?? "nothing"}`), { code: "CORE_READ", status: r?.status ?? null });
+    const f = r.body.files.find((/** @type {any} */ x) => x?.name === name);
+    const lf = r.body.logicalIdFolder, used = lf?.used === true && typeof lf.logicalId === "string" && lf.logicalId ? lf.logicalId.slice(0, 120) : null;
+    // OpenRig's own folder has files AND the logical id's folder does too: a Core that names that folder (hasFiles, no content) lets the page
+    // say that notes are there too, so they don't vanish from What it knows without a hint.
+    const also = !used && lf?.used === false && lf?.hasFiles === true && typeof lf.logicalId === "string" && lf.logicalId ? lf.logicalId.slice(0, 120) : null;
+    return { name, logicalId: used, alsoIn: also, folder: used && typeof lf.path === "string" ? lf.path : null,
+      levels: f ? [{ ...f, altitude: "seat", path: typeof f.resolvedPath === "string" ? f.resolvedPath : f.path }] : [] };
+  };
 }
 
 // One layout at any age. Beside the recap and lessons, the seat folder's other
@@ -106,7 +116,8 @@ export function filesRefOf(dir, roots) {
   }
   return null;
 }
-const seatDirs = new Map();   // `${rig}\n${seat}` -> the folder Core's trace named
+const seatDirs = new Map();   // `${rig}\n${seat}` -> the folder Core named (the one its files open from)
+const viaLogical = new Set();   // seats Core named another folder for (read from it, or notes there too): asked again each open, never read from disk alone
 /** One file of the seat's folder, by a name its listing gave; the text, bounded. */
 export function seatFile(agent, name) {
   const s = seatOf(agent), dir = s ? seatDirs.get(`${s.rig}\n${s.seat}`) : null;
@@ -132,7 +143,7 @@ export function seatFile(agent, name) {
 }
 
 /** What a seat knows: { ok: true, files: [{ name, text, truncated }], notes, handovers, filesRef } (files only when present), or { ok: false, why }. */
-export async function seatKnowledge(agent, { daemon, trace = runTrace, now = Date.now, roots = null, cwd = null } = {}) {
+export async function seatKnowledge(agent, { daemon, get = null, trace = get ? coreSeatRead(get) : null, now = Date.now, roots = null, cwd = null } = {}) {
   if (!localDaemon(daemon)) { const m = daemonMachine(daemon); return { ok: false, why: `What this agent knows is kept on ${m ?? "the machine it runs on"}, and can be read only from that machine.` }; }
   const s = seatOf(agent);
   if (!s) return { ok: false, why: "This agent has no seat folder OpenRig can name." };
@@ -145,34 +156,38 @@ export async function seatKnowledge(agent, { daemon, trace = runTrace, now = Dat
   // only RECAP, LEARNED and the top folder kept the Notes and Handovers lists forever, missing a new handover in recap-superseded/ and an
   // edited note's date and size. A folder Core named that isn't on this disk keeps the trace's text for 30 s.
   const known = seatDirs.get(key);
-  if (known && isDir(known)) return answerFrom(s, known, readKnow(known), roots, launch);
+  if (known && isDir(known) && !viaLogical.has(key)) return answerFrom(s, known, readKnow(known), roots, launch);
   if (hit && now() - hit.at < KEEP_MS) return hit.answer;
   let answer;
+  if (typeof trace !== "function") return { ok: false, why: "What this agent knows couldn't be read just now." };
   try {
     const files = [];
-    let dir = null;
+    let dir = null, foundUnder = null, alsoIn = null;
     for (const name of KNOW_FILES) {
       const t = await trace({ ...s, name });
+      foundUnder ??= typeof t?.logicalId === "string" && t.logicalId ? t.logicalId : null;
+      alsoIn ??= typeof t?.alsoIn === "string" && t.alsoIn ? t.alsoIn : null;
+      // The folder Core read from wins over a path an absent file names (OpenRig's own, perhaps an empty folder on this disk).
+      if (foundUnder && typeof t?.folder === "string" && path.isAbsolute(t.folder)) dir = t.folder;
       // Only the seat's own level: the rig's and the instance's files are everyone's, not this seat's.
       const lv = Array.isArray(t?.levels) ? t.levels.find((x) => x?.altitude === "seat") : null;
       if (lv && typeof lv.path === "string" && path.isAbsolute(lv.path)) dir ??= path.dirname(lv.path);
-      // The folder is on this disk: read both files from it (one spawn, not two).
-      if (dir && isDir(dir)) { seatDirs.set(key, dir); return answerFrom(s, dir, readKnow(dir), roots, launch); }
+      // The folder is on this disk: read both files from it (one read, not two). A folder Core read only because OpenRig's own was empty
+      // (its logical id's) isn't kept for later opens: Core is asked again, so the seat's own folder wins the moment it has a file.
+      if (dir && isDir(dir)) {
+        if (foundUnder || alsoIn) viaLogical.add(key); else viaLogical.delete(key);
+        answer = { ...answerFrom(s, dir, readKnow(dir), roots, launch), ...(foundUnder ? { foundUnder } : {}), ...(alsoIn ? { alsoIn } : {}) };
+        break;
+      }
       if (!lv || lv.source === "absent" || typeof lv.content !== "string") continue;
       files.push({ name, text: lv.content.slice(0, TEXT_MAX), truncated: lv.content.length > TEXT_MAX });
     }
-    answer ??= answerFrom(s, dir, files, roots, launch);
+    answer ??= { ...answerFrom(s, dir, files, roots, launch), ...(foundUnder ? { foundUnder } : {}), ...(alsoIn ? { alsoIn } : {}) };
+    if (!foundUnder && !alsoIn && answer.ok && dir && isDir(dir)) return answer;   // the folder is kept: later opens read it from disk
   } catch (e) {
-    // The host's unit had no `rig` on its PATH and no OPENRIG_RIG_BIN, so every trace failed with
-    // ENOENT and the page said only "couldn't be read". Log the real reason, and say plainly when the command isn't there.
-    console.error("what it knows: the trace failed", JSON.stringify({ rig: s.rig, seat: s.seat, code: e?.code ?? null, message: String(e?.message ?? e).slice(0, 200) }));
-    // A `rig` on the PATH that can't be run (a symlink into another user's folder) fails EACCES, not ENOENT;
-    // the person's fix is the same, so it gets the same plain words.
-    // Missing is "can't find", present but failing (EACCES) is "can't run"; both keep the setup line.
-    const setup = "Its setup needs OPENRIG_RIG_BIN (or rig on its PATH).";
-    answer = { ok: false, why: e?.code === "ENOENT" ? `This Studio can't find OpenRig's rig command, so it can't read what this agent knows. ${setup}`
-      : e?.code === "EACCES" ? `This Studio can't run OpenRig's rig command, so it can't read what this agent knows. ${setup}`
-      : "What this agent knows couldn't be read just now." };
+    // Log the real reason; the page says only that it couldn't be read now.
+    console.error("what it knows: Core's read failed", JSON.stringify({ rig: s.rig, seat: s.seat, code: e?.code ?? null, status: e?.status ?? null, message: String(e?.message ?? e).slice(0, 200) }));
+    answer = { ok: false, why: "What this agent knows couldn't be read just now." };
   }
   return keep(key, { at: now(), answer });
 }

@@ -58,6 +58,10 @@ export const KWORDS = Object.freeze({
   shown: (/** @type {number} */ n, /** @type {number} */ m) => `Showing ${n} of ${m}`,
   decided: (/** @type {string} */ who) => `Decided by ${who}`, cited: (/** @type {number} */ n) => (n === 1 ? "cited once" : n > 1 ? `cited ${n} times` : ""),
   decisionsUnread: "Decisions couldn't be read just now.",
+  // Core read the seat's notes from its logical id's folder, because its own folder had neither file (Core's logicalIdFolder).
+  foundUnder: (/** @type {string} */ name, /** @type {string} */ folder) => `These are from a folder named ${folder}, not ${name}'s own folder.`,
+  // Its own folder has notes, and its logical id's folder has notes too, which Core names but doesn't include (it can't tell which are newer).
+  alsoIn: (/** @type {string} */ folder) => `This seat also has notes in seats/${folder}/ (its logical id's folder), which aren't shown here.`,
 });
 /** @typedef {{ key: string, title: string, meta: string, kicker: string, body?: string, file?: string, fileText?: string, at?: string, decision?: string, section?: string }} KItem */
 /** A lesson's words after its bold lead (the title), or "" when the lead is all it says. @param {{ t: string, text: string }} it */
@@ -142,7 +146,9 @@ export async function knowsView(el, a, ctx, signal) {
     const tools = html`<div class="or-searchbar"><label class="or-search">${trusted(icon("search", { size: 14 }))}<input type="search" data-kq placeholder=${KWORDS.search(a.name)} aria-label=${KWORDS.search(a.name)} .value=${st.q} @input=${(/** @type {any} */ e) => { st.q = e.target.value; draw(); }}></label><select class="or-select" data-ksort aria-label=${KWORDS.order} @change=${(/** @type {any} */ e) => { st.newest = e.target.value === "new"; draw(); }}><option value="new" ?selected=${st.newest}>${KWORDS.newest}</option><option value="old" ?selected=${!st.newest}>${KWORDS.oldest}</option></select></div>`;
     const body = g.why ? html`<p class="v2a-muted">${g.why}</p>`
       : html`<div class="or-split v2a-ksplit" ?data-open=${st.open}><nav class="or-split-list" aria-label=${KWORDS.groups[g.key]}>${list.length ? list.map((it) => html`<button type="button" data-kitem=${it.key} aria-current=${cur?.key === it.key ? "true" : nothing} @click=${() => pick(it)}><span class="or-split-title">${it.title}</span>${it.meta ? html`<span class="or-split-meta">${it.meta}</span>` : nothing}</button>`) : html`<p class="v2a-none">${KWORDS.none}</p>`}</nav>${detail(cur)}</div><p class="v2a-hint">${g.key === "learned" ? KWORDS.learnedShown(list.length, g.items.length) : KWORDS.shown(list.length, g.items.length)}</p>`;
-    render(html`<div class="v2a-pane v2a-knows"><p class="v2a-lede">${KWORDS.lede}</p><div class="v2a-kbar">${seg}${tools}</div>${body}${
+    const under = typeof r.foundUnder === "string" && r.foundUnder ? html`<p class="v2a-hint" data-knows-found-under>${KWORDS.foundUnder(a.name, r.foundUnder)}</p>`
+      : typeof r.alsoIn === "string" && r.alsoIn ? html`<p class="v2a-hint" data-knows-also-in>${KWORDS.alsoIn(r.alsoIn)}</p>` : nothing;
+    render(html`<div class="v2a-pane v2a-knows"><p class="v2a-lede">${KWORDS.lede}</p>${under}<div class="v2a-kbar">${seg}${tools}</div>${body}${
       r.filesRef ? html`<p class="v2a-hint"><a class="v2a-go" data-open-folder href=${ctx.href({ file: { root: r.filesRef.root, path: r.filesRef.path ?? "" } })}>${KWORDS.openFolder}</a></p>` : nothing}</div>`, root);
   };
   draw();

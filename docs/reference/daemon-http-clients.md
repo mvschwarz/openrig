@@ -931,12 +931,25 @@ All watchdog evaluation for the held rig waits, including the context-usage watc
 It uses the same configured topology root and per-file legacy fallback as `rig context trace`.
 The response includes `rig`, `seat`, `topologyRoot` and `files` in that order of filenames.
 
-Each file carries its canonical `path`, `source` (`topology.root`, `legacy` or `absent`),
+Each file carries its canonical `path`, `source` (`topology.root`, `legacy`, `absent`, or `logical-id` as below),
 `resolvedPath`, verbatim `content` and `extent`. A present file has `extent: "whole-file"`,
 including an empty string for an empty file. An absent file has `extent: "absent"`, null
 content and null resolved path. Legacy reads retain the trace's named migration advisory.
 Only the seat level is read; ancestor knowledge is not included. A read failure returns
 HTTP 503 rather than claiming absence. A missing/invalid rig or seat path segment returns 400.
+
+OpenRig's folder for a seat is the part of its session name before `@` (`seats/advisor-lead` for `advisor-lead@team`).
+Some seats write their notes under their logical id instead (`seats/advisor.lead`). The daemon looks there only when
+the rig's records name exactly one seat with this folder, that seat's logical id differs from it, and no seat of the
+rig has the logical id as its own folder. It reads only under the topology root, and never writes, moves or copies a file.
+
+- When OpenRig's folder has neither file, both are read from the logical-id folder. A file found there has
+  `source: "logical-id"`, keeps `path` as its place in OpenRig's folder, has `resolvedPath` where it was read, and
+  carries an `advisory` naming both. `logicalIdFolder` is `{ logicalId, path, used: true, note }`. If a file there
+  can't be read, the answer is OpenRig's folder's, with `logicalIdFolder.used: false` and a note saying so.
+- When OpenRig's folder has a file and the logical-id folder has one too (an empty file counts), the answer has only
+  OpenRig's folder's files, and `logicalIdFolder` is `{ logicalId, path, used: false, hasFiles: true, note }`, the note
+  naming both folders. A file there that can't be read gives no such hint.
 
 This read does not prove that a seat is active, summarize or excerpt its notes, enumerate
 other files, or write a recap. Existing daemon read-access conventions apply.

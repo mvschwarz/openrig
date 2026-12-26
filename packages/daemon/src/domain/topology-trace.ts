@@ -85,7 +85,8 @@ export interface TopologyTraceInput {
   rig: string;
   pod?: string | null;
   seat?: string | null;
-  legacyRigsRoot: string;
+  /** The pre-convention rigs root, read where topology.root has nothing; null reads topology.root alone. */
+  legacyRigsRoot: string | null;
   /** Optional selection before filesystem reads; omitted means the complete chain. */
   altitudes?: readonly TraceAltitude[];
   fs?: TraceFs;
@@ -109,7 +110,7 @@ export function traceTopologyChain(input: TopologyTraceInput): TraceResult {
     {
       altitude: "rig",
       canonical: join(input.topologyRoot, "rigs", input.rig, input.name),
-      legacy: join(legacyRigsRoot, input.rig, input.name),
+      legacy: legacyRigsRoot === null ? null : join(legacyRigsRoot, input.rig, input.name),
     },
     ...(input.pod
       ? [{
@@ -122,7 +123,7 @@ export function traceTopologyChain(input: TopologyTraceInput): TraceResult {
       ? [{
           altitude: "seat" as const,
           canonical: join(input.topologyRoot, "rigs", input.rig, "seats", input.seat, input.name),
-          legacy: join(legacyRigsRoot, input.rig, "seats", input.seat, input.name),
+          legacy: legacyRigsRoot === null ? null : join(legacyRigsRoot, input.rig, "seats", input.seat, input.name),
         }]
       : []),
   ];
