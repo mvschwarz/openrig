@@ -829,6 +829,17 @@ test("an admitted email longer than the record's 120 characters is shortened as 
   assert.match(rec.decidedBy?.name ?? rec["decided-by"], /^a{100}.*…$/, "its start kept, shortened");
 });
 
+test("a Change by an admitted email longer than the record's 120 characters is saved, its who-decided shortened", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const long = `${"a".repeat(130)}@example.com`;
+  const visitor = { owner: true, actorEntityId: null, actorLocal: false, admittedEmail: long };
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: null, decision: "Postgres everywhere." }, who: visitor });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body)); assert.equal(ch.body.outcome, "changed");
+  assert.ok(ch.body.decision.decidedBy.name.length <= 120, ch.body.decision.decidedBy.name);
+  assert.match(ch.body.decision.decidedBy.name, /^a{100}.*…$/, "its start kept, shortened");
+});
+
 test("an admitted email with characters outside the basic plane, within 120 characters but over 120 UTF-16 units, is shortened whole and the decision kept", async () => {
   const { withinName } = await import("../server/places/lib/decision-from-answer.mjs");
   const core = fakeCore();
