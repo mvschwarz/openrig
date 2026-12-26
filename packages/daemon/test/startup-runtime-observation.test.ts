@@ -78,15 +78,32 @@ describe("startup completion observes its runtime instead of inheriting cached i
     return { start, store, cached, bus, node, session, tmux, registry, listProcesses };
   }
 
-  it.each(["git", "node", "bash"])("blocks startup on a Windows %s label when the process listing fails", async label => {
+  // A failed listing is unknown, not a wrong process: as on main for `bash`, startup finishes with a warning.
+  it.each(["git", "node", "bash"])("finishes startup with a warning on a Windows %s label when the process listing fails", async label => {
     const f = fixture("claude-code", "runtime");
     f.registry.updateResumeToken(f.session.id, "claude_id", "win-token");
     vi.spyOn(f.tmux, "isNativeWindows", "get").mockReturnValue(true);
     vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue(label);
     f.listProcesses.mockRejectedValue(new Error("process table unavailable"));
-    expect(await f.start(false)).toMatchObject({ ok: false, startupStatus: "attention_required" });
-    expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)?.readinessCode).toBe("runtime_identity_unverified");
-    expect(f.store.getForNode(f.node.id)?.verdict).not.toBe("verified");
+    expect(await f.start(false)).toMatchObject({ ok: true, startupStatus: "ready",
+      submission: { reasons: expect.arrayContaining([expect.stringContaining("Startup runtime observation is unavailable: tmux pane identity lookup failed: native process listing failed")]) } });
+    expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)).toBeNull();
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
+  });
+
+  // Red when the failed listing writes its tmux_unavailable over a verdict that keeps the pane in identity attention: the
+  // operator's word alone would then clear it.
+  it.each([["mismatch", "process_identity_mismatch"], ["pane_missing", "session_missing"]] as const)(
+    "keeps a stored %s when the process listing fails under a Windows git label", async (verdict, reason) => {
+    const f = fixture("claude-code", "runtime");
+    f.registry.updateResumeToken(f.session.id, "claude_id", "win-token");
+    vi.spyOn(f.tmux, "isNativeWindows", "get").mockReturnValue(true);
+    vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("git");
+    f.listProcesses.mockRejectedValue(new Error("process table unavailable"));
+    f.store.upsert({ ...f.cached, verdict, reason, observedAt: new Date().toISOString() });
+    const before = f.store.getForNode(f.node.id);
+    expect(await f.start(false)).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(f.store.getForNode(f.node.id)).toEqual(before);
   });
 
   // The failed read is the recheck's, after both process checks read the console. Red when it is a startup warning

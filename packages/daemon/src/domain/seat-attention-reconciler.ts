@@ -212,9 +212,10 @@ export async function rebindAndVerifyPaneIdentity(input: {
   let observedAt: string;
   const identityStore = new SeatIdentityStore(input.db);
   let sessionObserved = false;
-  const unavailable = (error: unknown): PaneIdentityReconcileResult => {
+  /** `keepBlocking`: a stored verdict that keeps the pane in identity attention (keepsStoredVerdict, below) stays. */
+  const unavailable = (error: unknown, keepBlocking = false): PaneIdentityReconcileResult => {
     const sampledAt = now();
-    if (!input.assertCurrent || input.assertCurrent()) {
+    if ((!input.assertCurrent || input.assertCurrent()) && !(keepBlocking && keepsStoredVerdict())) {
       identityStore.upsert(tmuxUnavailableIdentity({ nodeId: input.nodeId, runtime: input.runtime,
         sessionName: input.sessionName, observedAt: sampledAt,
         registeredPane: input.sessionRegistry.getBindingForNode(input.nodeId)?.tmuxPane ?? null,
@@ -407,8 +408,9 @@ export async function rebindAndVerifyPaneIdentity(input: {
     if (windowsRotation !== undefined && !storedClaudeRecordMatches(input.db, input.nodeId, expectedResumeToken!, windowsRotation)) {
       return { ok: false, reason: "identity_unverified", detail: "The seat's recorded conversation changed or could not be read. Nothing was published." };
     }
-    // Startup treats "unavailable" as a warning. A child label alone still fails verification.
-    if (processReadFailure && !claudeChildLabel) return unavailable(processReadFailure);
+    // A failed listing is unknown, as on main: startup takes "unavailable" as a warning. Under a child label it never
+    // replaces a stored mismatch or pane_missing.
+    if (processReadFailure) return unavailable(processReadFailure, claudeChildLabel);
     // A child label alone still fails verification. A failed read never weakens what is stored: a verdict that already
     // blocks stays, and otherwise it stores what a failed check does, so the seat's identity attention stays until one passes.
     if (claudeChildLabel && !current.ok) {

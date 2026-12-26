@@ -585,7 +585,7 @@ describe("a Node-run Claude's pane identity", () => {
   });
   // Red when a check that found no proof publishes over a verdict that already blocks, or moves the binding: on a ready seat
   // `unconfirmed` holds no attention, so the operator's word alone would then clear the mismatch.
-  it.each(["console can't be read", "process listing fails"])("keeps a ready seat's mismatch and binding when the %s", async (what) => {
+  it.each([["console can't be read", "identity_unverified"], ["process listing fails", "tmux_unavailable"]])("keeps a ready seat's mismatch and binding when the %s", async (what, reason) => {
     const f = labelled("git", [pane, nativeClaude("win-token")]);
     if (what === "process listing fails") f.listProcesses.mockRejectedValue(new Error("process table unavailable"));
     f.registry.updateStartupStatus(f.session.id, "ready");
@@ -593,11 +593,24 @@ describe("a Node-run Claude's pane identity", () => {
     f.store.upsert({ nodeId: f.node.id, verdict: "mismatch", evidenceSource: "pane_process", reason: "process_identity_mismatch", sessionName: f.name,
       evidence: { registeredPane: "%99", observedPid: 101, observedCommand: "git", matchedLayer: null }, observedAt: new Date().toISOString() });
     const before = f.store.getForNode(f.node.id);
-    expect(await check(f, frozenExe, onConsole(what === "console can't be read" ? null : [100, 101]))).toMatchObject({ ok: false, reason: "identity_unverified" });
+    expect(await check(f, frozenExe, onConsole(what === "console can't be read" ? null : [100, 101]))).toMatchObject({ ok: false, reason });
     expect(f.store.getForNode(f.node.id)).toEqual(before);
     expect(f.registry.getBindingForNode(f.node.id)?.tmuxPane).toBe("%99");
     expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: false, code: "not_demonstrably_responsive",
       detail: expect.stringContaining("Uncleared attention class pane_identity") });
+  });
+  // A failed listing is unknown, as on main: no later successful check is needed to clear the startup attention.
+  // Red when it stores `unconfirmed` (process_identity_ambiguous), which keeps that attention until a check passes.
+  it.each(["git", "bash", "node"])("reads as unavailable when the process listing fails under %s, and --reason clears startup", async (label) => {
+    const f = labelled(label, [pane, nativeClaude("win-token")]);
+    f.store.upsert({ nodeId: f.node.id, verdict: "verified", evidenceSource: "pane_process", reason: null, sessionName: f.name,
+      evidence: { registeredPane: f.pane, observedPid: 101, observedCommand: label, matchedLayer: 1 }, observedAt: new Date().toISOString() });
+    f.listProcesses.mockRejectedValue(new Error("process table unavailable"));
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "tmux_unavailable",
+      detail: expect.stringContaining("native process listing failed") });
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
+    expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: true, code: "cleared", clearedBy: "operator_attestation" });
+    expect(f.startup()).toBe("ready");
   });
   // Red when the failed recheck is written before the record is compared: it would replace the newer conversation's verdict.
   it("drops a failed recheck unwritten if the token changes during the last console read", async () => {
