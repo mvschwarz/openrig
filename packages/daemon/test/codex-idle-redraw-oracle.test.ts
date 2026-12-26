@@ -63,6 +63,16 @@ const STREAMING_NO_SPINNER = [
 const WORKING_SPINNER_HIDDEN = WORKING_SCREEN.split("\n")
   .filter((row) => !/Working \(|Tip:/.test(row)).join("\n");
 
+// #5213: the same screen as Codex 0.179 draws it, the box's padding rows above and below its prompt row drawn as rules.
+function framedComposer(screen: string): string {
+  const lines = screen.split("\n");
+  const prompt = lines.findIndex((row) => row.startsWith("› "));
+  if (lines[prompt - 1] !== "" || lines[prompt + 1] !== "") throw new Error("the box's padding rows aren't blank");
+  lines[prompt - 1] = "─".repeat(40);
+  lines[prompt + 1] = "─".repeat(40);
+  return lines.join("\n");
+}
+
 // A completed frame drawn by a Codex version OpenRig has not recorded.
 const UNKNOWN_VERSION_IDLE = [
   "╭──────────────────────────╮",
@@ -128,6 +138,8 @@ describe("Codex idle no-op PTY redraws never flip the activity oracle to working
   it.each([
     ["completed idle prompt without warnings", COMPLETED_NO_WARNINGS],
     ["warning banner above idle prompt", WARNING_ABOVE_IDLE_PROMPT],
+    ["completed idle prompt without warnings, its box between two rules", framedComposer(COMPLETED_NO_WARNINGS)],
+    ["warning banner above idle prompt, its box between two rules", framedComposer(WARNING_ABOVE_IDLE_PROMPT)],
   ])("keeps %s idle across periodic window_activity bumps with identical pane text", async (_label, idleScreen) => {
     const h = makeCodexHarness(idleScreen);
     // Establish settled idle state (two captures of identical screen).

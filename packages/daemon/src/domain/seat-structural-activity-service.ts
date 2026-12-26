@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { PaneCapture, TmuxAdapter } from "../adapters/tmux.js";
-import { communityHarnessPaneActivity, classifyPaneActivity, codexWorkingElapsed, isCodexLiveWorkingFrame, namesAnotherClientVersion, readSeatBeforePaste, type PaneActivityClassification } from "./session-transport.js";
+import { communityHarnessPaneActivity, classifyPaneActivity, codexFrameRulesAsBlank, codexWorkingElapsed, isCodexLiveWorkingFrame, namesAnotherClientVersion, readSeatBeforePaste, type PaneActivityClassification } from "./session-transport.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { detectCodexLimitBanner, type CodexLimitBanner } from "./provider/codex-limit-banner.js";
 import { IDLE_FULL_CAPTURE_MS, windowSnapshot } from "./transcript-rotation.js";
@@ -53,7 +53,8 @@ export function codexIdleEvidence(content: string, sessionName?: string): boolea
   const reading = readSeatBeforePaste(content, "codex", sessionName);
   if (reading === "idle") return true;
   if (reading === "not-idle") return false;
-  const lines = content.split("\n").map((row) => row.trimEnd());
+  // A complete framed box's opening rule (#5213) reads as the blank row it replaces, so the row above the box is the notice's.
+  const lines = codexFrameRulesAsBlank(content.split("\n")).map((row) => row.trimEnd());
   let composer = -1;
   for (let i = lines.length - 1; i >= 0; i--) if (/^›(?:\s|$)/.test(lines[i]!)) { composer = i; break; }
   let row = composer - 1;
