@@ -26,6 +26,10 @@ function fakeDaemon(state) {
     const host = u.searchParams.get("host");
     if (u.pathname === "/api/ps" && host) {
       if (state.down.has(host)) return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable" }, 502);
+      // Slow: Core's read of the machine timed out (its read-through files that under "unreachable", saying it timed out), or this
+      // Studio's own wait ran out (the fetch fails; the host's daemon() answers 503 with no body).
+      if (state.slow?.get(host) === "core") return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 10000ms" }, 502);
+      if (state.slow?.get(host) === "studio") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
       return ok(state.rigs[host] ?? []);
     }
     const nm = /^\/api\/rigs\/([^/]+)\/nodes$/.exec(u.pathname);
@@ -98,6 +102,22 @@ test("a machine's agents through the read-through: each rig's nodes, agents only
   assert.ok(seen.filter((x) => x.path.includes("host=")).every((x) => !/\/(queue|files|transport|sessions)\//.test(x.path)), "reads only the read-through's agent paths");
   const remote = () => seen.filter((x) => x.path.includes("host=")).length;
   const n = remote(); await get("/api/places/machines/laptop/agents"); assert.equal(remote(), n, "reused within 5 s");
+});
+
+test("a slow machine reads as slow, never as unreachable: its last good agents while kept, then slow with none; Core's own unreachable still says so", async (t) => {
+  const s = state(), { get } = await serve(t, s);
+  await get("/api/places/machines/laptop/agents");
+  s.slow = new Map([["laptop", "core"]]); s.t += AGENTS_MS + 1;
+  const a = await get("/api/places/machines/laptop/agents");
+  assert.equal(a.body.agents.length, 3, "its last good agents stay");
+  assert.doesNotMatch(String(a.body.why), /couldn't be reached/, "slow, never unreachable"); assert.equal(a.body.why, WORDS.slowLastSeen("laptop")); assert.equal(a.body.slow, true); assert.match(a.body.readAt, /^\d{4}-\d\d-\d\dT/);
+  s.slow.set("laptop", "studio"); s.t += KEEP_MS;
+  const b = await get("/api/places/machines/laptop/agents");
+  assert.deepEqual(b.body.agents, []); assert.doesNotMatch(String(b.body.why), /couldn't be reached/, "this Studio's own wait ran out: slow, not unreachable"); assert.equal(b.body.why, WORDS.slow("laptop")); assert.equal(b.body.slow, true);
+  // A machine Core's own check says is unreachable reads as couldn't be reached, even when the read only timed out.
+  s.slow.set("hosted-2", "core"); s.t += AGENTS_MS + 1;
+  const c = await get("/api/places/machines/hosted-2/agents");
+  assert.match(c.body.why, /couldn't be reached just now\.$/); assert.equal(c.body.slow, undefined);
 });
 
 test("an unreachable machine: its last good agents for 10 minutes, marked; then it says so; a rig that fails is named", async (t) => {

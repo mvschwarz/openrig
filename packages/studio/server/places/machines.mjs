@@ -59,6 +59,9 @@ export const WORDS = {
   unknown: "That machine isn't connected to your Studio.",
   unreachable: (name) => `${name} couldn't be reached just now.`,
   lastSeen: (name) => `${name} couldn't be reached just now. These are its agents as last seen.`,
+  // A machine that answered too slowly (Core reached it, or hasn't said it can't): slow, never unreachable.
+  slow: (name) => `${name} is slow to answer right now.`,
+  slowLastSeen: (name) => `${name} is slow to answer right now. These are its agents as last seen.`,
   // A paired machine's Terminal: the host's plain refusals before it opens anything.
   noTerminal: (name) => `${name}'s terminals can't be opened from this Studio.`,
   notNow: (name) => `That agent isn't on ${name} now.`,
@@ -314,7 +317,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   async function readAgents(daemon, m) {
     const q = `host=${enc(m.id)}`;
     const ps = await daemon(`/api/ps?${q}`).catch(() => ({ status: 0, body: null }));
-    if (ps.status !== 200 || !Array.isArray(ps.body)) return null;
+    if (ps.status !== 200 || !Array.isArray(ps.body)) return slowAnswer(ps, m) ? { slow: true } : null;
     const rigs = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId).slice(0, MAX_RIGS);
     const groups = new Array(rigs.length); let next = 0;
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, rigs.length) }, async () => {
@@ -335,6 +338,15 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     return { agents, ...(services.length ? { services } : {}), ...(unreadRigs.length ? { unreadRigs } : {}) };
   }
 
+  /** A failed agents read that was only slow: this Studio's wait ran out (the host's daemon() answers 503 with no body), or Core's read of
+   *  the machine timed out (its read-through: failureClass "unreachable" with "timed out" in its detail). Never when Core's own check of
+   *  the machine says it's unreachable, nor for any other failure: those read as couldn't be reached. @param {any} r @param {any} m */
+  function slowAnswer(r, m) {
+    if (m?.reach === "unreachable") return false;
+    if ((r?.status === 503 || r?.status === 0) && (r.body === null || r.body === undefined)) return true;
+    return r?.status === 502 && r.body?.error === "remote_read_failed" && /\btimed out\b/.test(String(r.body?.detail ?? ""));
+  }
+
   async function agents(daemon, id) {
     const { machines: ms, why } = await machines(daemon);
     const m = ms.find((x) => x.id === id);
@@ -348,10 +360,12 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     let flight = flights.get(id);
     if (!flight) { flight = readAgents(daemon, m).finally(() => flights.delete(id)); flights.set(id, flight); }
     const got = await flight;
-    if (got) { byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, true), ...got } }; }
-    if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: WORDS.lastSeen(machine.name) } }; }
+    if (got && !got.slow) { byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, true), ...got } }; }
+    // Slow (above) reads as slow, with its last good agents while they're kept; only a machine Core can't reach reads as couldn't be reached.
+    const slow = got?.slow === true;
+    if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: (slow ? WORDS.slowLastSeen : WORDS.lastSeen)(machine.name), ...(slow ? { slow: true } : {}) } }; }
     const machine = machineOf([]);
-    return { status: 200, body: { machine, agents: [], why: WORDS.unreachable(machine.name) } };
+    return { status: 200, body: { machine, agents: [], why: (slow ? WORDS.slow : WORDS.unreachable)(machine.name), ...(slow ? { slow: true } : {}) } };
   }
 
   async function handle(req, res, { path: p, json, daemon, cfg, deskNetwork }) {
