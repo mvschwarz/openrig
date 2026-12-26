@@ -270,6 +270,12 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
   },
   {
     scope: "project",
+    runtime: "claude-code",
+    path: ".git/info/exclude",
+    purpose: "Ignore entries for the openrig-core plugin files OpenRig newly creates under .claude/plugins in a git checkout, as for Codex seats. For another new file, such as a new skill copy, nothing is written.",
+  },
+  {
+    scope: "project",
     runtime: "codex",
     path: "AGENTS.md",
     purpose: "The same OpenRig managed blocks, for Codex seats.",

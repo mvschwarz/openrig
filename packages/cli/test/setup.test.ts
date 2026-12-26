@@ -134,12 +134,12 @@ it.each([false, true])("names hooks.json for the activity hooks only when the Co
   const hooksJson = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/hooks.json"));
   expect(config).toContain("Codex hooks turned on");
   if (hasHooksJson) {
-    expect(result.runtimeConfig).toHaveLength(9);
+    expect(result.runtimeConfig).toHaveLength(10);
     expect(hooksJson?.purpose).toContain("OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest)");
     expect(config).toContain("the trust for OpenRig's four activity hooks");
     expect(config).not.toContain("OpenRig's four activity hooks and their trust");
   } else {
-    expect(result.runtimeConfig).toHaveLength(8);
+    expect(result.runtimeConfig).toHaveLength(9);
     expect(hooksJson).toBeUndefined();
     expect(config).toContain("OpenRig's four activity hooks and their trust");
   }
@@ -147,13 +147,13 @@ it.each([false, true])("names hooks.json for the activity hooks only when the Co
 
 function expectRuntimeConfigDisclosure(result: SetupResult): void {
   // Setup leaves cmux configuration alone; only managed runtime disclosures remain.
-  expect(result.runtimeConfig).toHaveLength(8);
+  expect(result.runtimeConfig).toHaveLength(9);
   expect(result.runtimeConfig.find((d) => d.path === "~/.claude/settings.json")).toBeUndefined();
   // The other writes are disclosed beside the router-line choice: guidance blocks, plugins, ignore entries.
   // (The context collector no longer writes into the project: it lives in instance state, #3768.)
   expect(result.runtimeConfig.map((d) => `${d.runtime} ${d.path}`)).toEqual(expect.arrayContaining([
     "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md",
-    "codex .codex/plugins/<plugin>", "codex .git/info/exclude",
+    "codex .codex/plugins/<plugin>", "codex .git/info/exclude", "claude-code .git/info/exclude",
   ]));
   expect(result.runtimeConfig).toEqual(expect.arrayContaining([
     {
