@@ -54,3 +54,12 @@ test("an open FYI is never open work: a slice's next step, owner and counts, and
   assert.equal(runOf([fyi, ask]).next?.id, "q"); assert.equal(healthOf([fyi, ask]).open, 1);
   assert.equal(derive(spec, proof, [done, ask]).stage.key, "build", "an ask still holds it");
 });
+
+test("an open FYI alone doesn't move an unproven slice to Prove: with no work it stays at the plan, and finished work still proves", () => {
+  const spec = parseSpec("# Slice\n\n## Requirements\n- **R1.** A thing. *Observable:* seen.\n");
+  const fyi = { id: "u", title: "Your page is ready", open: true, state: "pending", assignee: { kind: "you" }, fyi: true };
+  const done = { id: "d", title: "Build the page", open: false, state: "done", assignee: { kind: "agent", name: "dev-build", address: "dev-build@starter" } };
+  assert.equal(derive(spec, parseProof(""), []).stage.key, "plan");
+  assert.equal(derive(spec, parseProof(""), [fyi]).stage.key, "plan", "an update to read is no work");
+  assert.equal(derive(spec, parseProof(""), [done, fyi]).stage.key, "prove", "finished work still proves");
+});

@@ -40,3 +40,14 @@ test("Sign-ins starts it through the button's own start (the same act and body),
   assert.ok(src.includes("let want = takeStartParam();"));
   assert.ok(src.includes('if (want && !signal.aborted) { const p = startFromLink(st.data, want); want = ""; if (p) act(p, "/api/signin/start", startBody(p)); }'));
 });
+
+test("the link starts any sign-in this machine still needs, not only the first: Home's line can ask for the lead's app while another is first", async () => {
+  const both = { signin: { current: { claude: { signedIn: false }, codex: { signedIn: false } } }, roster: null, place: {} };
+  assert.equal(startFromLink(both, "claude", NOW), "claude");
+  assert.equal(startFromLink(both, "codex", NOW), "codex", "the lead's Codex sign-in, linked from Home, starts though Claude is first on Sign-ins");
+  // Home's own line picks the lead's app here (a reviewer elsewhere needs Claude), and the link it gives starts that one.
+  const { leadSigninOf } = await import("../web/places/home/index.mjs");
+  const ro = { ok: true, agents: [{ id: "lead@kernel", rig: "kernel", app: "codex", about: { thisMachine: true } }, { id: "rev@team", rig: "team", app: "claude-code", about: { thisMachine: true } }] };
+  const line = leadSigninOf(both.signin, ro, "lead@kernel");
+  assert.equal(startFromLink({ ...both, roster: ro }, line, NOW), line, `Home's ${line} link starts it`);
+});

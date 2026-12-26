@@ -43,3 +43,25 @@ test("a run of '**Key:** value' lines keeps one line each where single breaks do
   const both = await markdown("---\ntitle: Plan\n---\n**Status:** draft\n**Owner:** Sam\n", { ctx, file: FILE });
   assert.match(both, /md-meta[^>]*>title: Plan<\/pre><p><strong>Status:<\/strong> draft<br><strong>Owner:<\/strong> Sam<\/p>/);
 });
+
+test("key lines inside any fence stay as written: a four-backtick fence, a closer of another kind or shorter, an unclosed fence; one pass", async () => {
+  const { keyLines } = await import("../web/shell/markdown.mjs");
+  const keys = "**Key:** a\n**Key:** b";
+  for (const doc of [`\`\`\`\`\n${keys}\n\`\`\`\n${keys}\n\`\`\`\`\n`, `~~~\n${keys}\n\`\`\`\n${keys}\n~~~\n`, `\`\`\`\`\n${keys}\n\`\`\`\n`, `\`\`\`\n${keys}\n`])
+    assert.equal(keyLines(doc), doc, JSON.stringify(doc));
+  // After a fence closes (same character, at least as long), key lines read apart again.
+  assert.equal(keyLines(`\`\`\`\nx\n\`\`\`\`\n${keys}\n`), `\`\`\`\nx\n\`\`\`\`\n**Key:** a  \n**Key:** b\n`);
+  // Many lines that look like fences are read in one pass, not one search per line.
+  const many = "````\n".repeat(16000), t0 = Date.now();
+  keyLines(many);
+  assert.ok(Date.now() - t0 < 500, `took ${Date.now() - t0} ms`);
+});
+
+test("a CRLF key line that already ends in a backslash hard break is left as written, as its LF twin is", async () => {
+  const { keyLines } = await import("../web/shell/markdown.mjs");
+  assert.equal(keyLines("**Key:** a\\\n**Key:** b\n"), "**Key:** a\\\n**Key:** b\n");
+  assert.equal(keyLines("**Key:** a\\\r\n**Key:** b\r\n"), "**Key:** a\\\r\n**Key:** b\r\n");
+  assert.equal(keyLines("**Key:** a  \r\n**Key:** b\r\n"), "**Key:** a  \r\n**Key:** b\r\n");
+  // A CRLF key line with no break of its own gets the two spaces before its CR.
+  assert.equal(keyLines("**Key:** a\r\n**Key:** b\r\n"), "**Key:** a  \r\n**Key:** b\r\n");
+});

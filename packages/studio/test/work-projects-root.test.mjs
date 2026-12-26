@@ -196,3 +196,11 @@ test("only the workspace root's own project.yaml reads as \"default\"; a recorde
   assert.ok((await findMission(named.roots, "first-steps", "default")).missing, "a recorded id is never read as default");
   assert.equal((await findMission(named.roots, "first-steps", "bakery")).dir?.rel, "missions/first-steps");
 });
+
+test("a workspace root whose id is recorded but rejected (flow style, duplicated or invalid) is no project, never \"default\"", async () => {
+  for (const meta of ["metadata: { id: bakery, id: orchard }", "metadata: { id: bad/id }", "metadata:\n  id: bakery\n  id: orchard"]) {
+    const cfg = root(fresh({ "project.yaml": `schema: openrig.project/v0alpha1\nkind: project\n${meta}\nmissions:\n  root: missions\n` }));
+    assert.deepEqual((await get(cfg, "/projects")).projects, [], meta);
+    assert.ok((await findMission(cfg.roots, "first-steps", "default")).missing, `${meta}: not read as default`);
+  }
+});

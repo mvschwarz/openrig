@@ -645,7 +645,8 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
   // complete, so the glance and the slice table never disagree. Core's count stands for every slice whose readiness it reports.
   // Its Next then skips those slices, chosen as Core chooses it (exec-view.mjs reduceExecution).
   const ownProven = new Set(core ? slices.map(exOf).filter((e, i) => e && !e.outcomeKnown && sliceStep(slices[i], { owners: e.owners }) === "proven") : []);
-  const x = core && ownProven.size ? (() => { const complete = core.complete + ownProven.size, left = [...ex.values()].filter((e) => !ownProven.has(e));
+  const x = core && ownProven.size ? (() => { const complete = core.complete + ownProven.size, left = [...ex.values()].filter((e) => !ownProven.has(e))
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));   // in Core's own order, as reduceExecution chooses Next, not the waves' grouping
     const nx = core.next && ![...ownProven].some((e) => e.dir === core.next.dir) ? core.next
       : (() => { const e = left.find((s) => s.next === "ready to start") ?? left.find((s) => s.state !== "outcome complete" && !s.work.length); return e ? { id: e.id, dir: e.dir, words: e.next ?? "dependency eligibility unknown" } : null; })();
     return { ...core, complete, open: complete < core.total, proofUnknown: Math.max(0, core.proofUnknown - ownProven.size), next: nx,

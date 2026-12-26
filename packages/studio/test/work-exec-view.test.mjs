@@ -134,3 +134,18 @@ test("After names a slice only when exactly one is meant: an exact folder wins o
   assert.doesNotMatch(t, /Prices on a phone|Menu|Old one/);
 });
 
+
+test("the Next that replaces a slice the page shows as Proven is chosen in Core's slice order, not the waves' grouping", () => {
+  const ctx = { href: (t) => JSON.stringify(t) };
+  // Core's order is A, B, C; the waves group them spring (A, C), summer (B). A is Proven on the page, so Next is B, as Core's rule picks.
+  const row = { derived_at: "2026-12-16T05:00:00Z", q2_sequencing: [seq("01-a", "M.1"), seq("02-b", "M.2"), seq("03-c", "M.3")],
+    q3_care: [care("M.1", "spring"), care("M.2", "summer"), care("M.3", "spring")],
+    q4_ladder: [ladder("01-a", "M.1"), ladder("02-b", "M.2"), ladder("03-c", "M.3")], q1_lanes: [], q5_park: [], readiness: { slices: [] } };
+  const ex = reduceExecution(row);
+  assert.equal(ex.next?.dir, "01-a", "Core's own Next is A");
+  const d = { mission: { id: "m", title: "Menu", project: "p", execution: ex }, slices: [
+    { key: "01-a", id: "M.1", title: "Alpha", scope: { paired: 4, total: 4 } }, { key: "02-b", id: "M.2", title: "Bravo", scope: { paired: 0, total: 4 } },
+    { key: "03-c", id: "M.3", title: "Charlie", scope: { paired: 0, total: 4 } }] };
+  const t = toHtml(plan.executionHtml(d, ctx)).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  assert.match(t, /Next Bravo/, t.slice(0, 400));
+});

@@ -228,9 +228,43 @@ test("a paired agent's kept conversation survives a machine list or agents read 
     assert.deepEqual([failed.status, body.ok], [503, false], `${which}: the failed read is answered as it is: ${JSON.stringify(body)}`);
     assert.match(String(body.why), /couldn't read|couldn't be read/, `${which}: said as a read that failed`);
     unread = null; const slow = hold();
-    setTimeout(() => slow.open(), PAIRED_CURRENT_WAIT_MS + 200);
-    const next = await cur();
-    assert.deepEqual([typeof next.keptAt, next.keptFailed], ["string", true], `${which}: the kept answer is still shown, marked failed: ${JSON.stringify(next)}`);
-    await new Promise((r) => setTimeout(r, PAIRED_CURRENT_WAIT_MS + 300)); gate = null;
+    // The fresh read stays held until the kept answer has been checked, however long the request takes to arrive; then it's let go, and
+    // the next case starts only once that read has landed (the answer is fresh again), never after a guessed sleep.
+    try {
+      const next = await cur();
+      assert.deepEqual([typeof next.keptAt, next.keptFailed], ["string", true], `${which}: the kept answer is still shown, marked failed: ${JSON.stringify(next)}`);
+    } finally { slow.open(); }
+    let fresh = null;
+    for (let n = 0; n < 100 && !(fresh && fresh.ok === true && !("keptAt" in fresh)); n++) { await new Promise((r) => setTimeout(r, 50)); fresh = await cur(); }
+    assert.ok(fresh && fresh.ok === true && !("keptAt" in fresh), `${which}: the held read landed: ${JSON.stringify(fresh)}`);
+    gate = null;
+  }
+});
+
+// A roster cut at its bound (the machines place reads 20 machines, 50 rigs and 300 agents at a time) says nothing about what it left out:
+// the kept conversation stays, and the answer says why it can't tell, never "gone".
+test("a paired agent's kept conversation survives a machine list or agents list cut at its bound", { timeout: 15_000 }, async (t) => {
+  const { WORDS } = await import("../server/places/machines.mjs");
+  let bounded = null;
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
+    : verb === "remote/peer/work-builder@peerwork/sessions" ? [200, { supported: true, host: "peer", sessions: [{ id: "01PNEW", current: true, startedAt: "2026-12-04T23:00:00.000Z", continuity: "fresh", recap: "consumed" }] }]
+    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? [200, { messages: [{ from: "agent", text: "What's next?", at: "2026-12-04T23:01:00.000Z" }] }]
+    : [200, { messages: [] }] };
+  const machines = { machines: async () => bounded === "list" ? { machines: [{ id: "other", name: "other" }], bounded: true } : { machines: [{ id: "peer", name: "peerwork" }] },
+    agents: async (_get, id) => ({ status: 200, body: bounded === "agents" ? { machine: { id }, agents: [{ seat: "someone@peerwork" }], bounded: true } : { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } }) };
+  const cfg = { origins: [], dataDir: null, ...CFG };
+  const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) }); const srv = http.createServer(h);
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close()); cfg.port = srv.address().port;
+  forgetPairedSessions(); t.after(() => forgetPairedSessions());
+  const url = `http://127.0.0.1:${cfg.port}/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current`;
+  for (const [which, words] of [["list", WORDS.boundedMachines], ["agents", WORDS.boundedAgents]]) {
+    forgetPairedSessions(); bounded = null;
+    assert.equal((await (await fetch(url)).json()).ok, true, `${which}: a first read keeps the answer`);
+    bounded = which;
+    const r = await fetch(url), body = await r.json();
+    assert.deepEqual([r.status, body.ok, body.why], [503, false, words], `${which}: a bounded list is no roll call: ${JSON.stringify(body)}`);
+    bounded = null;
+    const again = await (await fetch(url)).json();
+    assert.equal(again.ok, true, `${which}: the kept conversation was never dropped: ${JSON.stringify(again)}`);
   }
 });

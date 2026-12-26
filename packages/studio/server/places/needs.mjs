@@ -1518,7 +1518,8 @@ async function answer(c, body, { daemon, json, res, cfg = null }) {
   const judging = last?.answer?.judging === true || (looked && judgedWords(card));
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
   // With no reader here, a Standing answer saves one-time, whatever a page or the asking agent's proposal said.
-  if (body.decision?.kind === "standing" && !(await standingReader(daemon, cfg))) body = { ...body, decision: { ...body.decision, kind: "one-time" } };
+  const askedStanding = body.decision?.kind === "standing";
+  if (askedStanding && !(await standingReader(daemon, cfg))) body = { ...body, decision: { ...body.decision, kind: "one-time" } };
   const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
@@ -1529,7 +1530,10 @@ async function answer(c, body, { daemon, json, res, cfg = null }) {
   // Where the answer actually went, and Your replies' note of it, by the same rule a retry that finds it landed uses (landedReceipt).
   const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId });
   return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt,
-    ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
+    // The kind it was saved as, and whether a Standing answer was saved for this answer only (no reader here, or nowhere for it to apply),
+    // so the card says so: the answer itself stands, and the closed question isn't asked again.
+    ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title, kind: saved.decision.kind,
+      ...(askedStanding && saved.decision.kind !== "standing" ? { onceOnly: true } : {}) } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
 }
 async function decide(c, daemon, it, body, actor) {

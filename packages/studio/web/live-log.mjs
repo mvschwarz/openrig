@@ -36,7 +36,8 @@ export function stepOf(e, { isPerson = () => false } = {}) {
       // An update for a person (Core's humanIntent "update", Work's FYI) is something to read, never a need: it waits on no one. Core's
       // queue.created event and the open requests' snapshot both carry humanIntent.
       const fyi = e.humanIntent === "update" && isPerson(e.destinationSession);
-      return { ...base, k: isPerson(e.destinationSession) && !fyi ? "need" : "ask", ...(fyi ? { fyi: true } : {}), from: e.sourceSession, to: e.destinationSession, title: e.summary ?? null,
+      // The request's intent goes with it (update), so a reroute can say again whether it's an FYI or a need.
+      return { ...base, k: isPerson(e.destinationSession) && !fyi ? "need" : "ask", ...(fyi ? { fyi: true } : {}), ...(e.humanIntent === "update" ? { update: true } : {}), from: e.sourceSession, to: e.destinationSession, title: e.summary ?? null,
         mission: e.mission ?? null, slice: e.slice ?? null, ...(e.project !== undefined ? { project: e.project } : {}),
         // Where it was asked: known when the event carries all three place fields (null is "none"; the daemon always sends them now).
         // An older daemon's event lacks them, so its place then isn't known (placeKnown: false), and a snapshot may lend today's.
@@ -103,7 +104,7 @@ export function applyLog(steps, upTo = Infinity, { doneHoldMs = 0 } = {}) {
     let r = requests.get(s.id);
     if (s.k === "ask" || s.k === "need") {
       if (r) continue;   // a replayed ask never deals a second lane
-      r = { id: s.id, title: s.title, from: s.from, to: s.to, known: !s.opening, placed: !s.opening && s.placeKnown !== false, gates: s.opening ? null : s.gates, mission: s.mission, slice: s.slice, ...(s.project !== undefined ? { project: s.project } : {}), missions: s.missions ?? (s.mission ? [s.mission] : []), inherited: s.inherited ?? null, filed: null, ...(unseen.has(s.id) ? { closedUnseen: true } : {}), st: "wait", need: s.k === "need", ...(s.fyi ? { fyi: true } : {}), asked: s.t, since: s.t, backs: 0, how: null, lane: null };
+      r = { id: s.id, title: s.title, from: s.from, to: s.to, known: !s.opening, placed: !s.opening && s.placeKnown !== false, gates: s.opening ? null : s.gates, mission: s.mission, slice: s.slice, ...(s.project !== undefined ? { project: s.project } : {}), missions: s.missions ?? (s.mission ? [s.mission] : []), inherited: s.inherited ?? null, filed: null, ...(unseen.has(s.id) ? { closedUnseen: true } : {}), st: "wait", need: s.k === "need", ...(s.fyi ? { fyi: true } : {}), ...(s.update ? { update: true } : {}), asked: s.t, since: s.t, backs: 0, how: null, lane: null };
       requests.set(s.id, r); take(r); continue;
     }
     if (r && r.st === "done" && s.k === "reopen") {   // closed, then opened again: open from now, in a lane again
@@ -113,7 +114,9 @@ export function applyLog(steps, upTo = Infinity, { doneHoldMs = 0 } = {}) {
     // When the log last saw it change hands or state (claimed, sent back, held, let go, rerouted; an event, not today's snapshot): a
     // judgement made of it before then (Core's stuck reading) no longer describes it.
     if (!s.opening && ["claim", "back", "hold", "unhold", "route"].includes(s.k)) r.movedAt = s.t;
-    if (s.k === "route") { if (s.to) { r.to = s.to; r.known = true; if (typeof s.need === "boolean") r.need = s.need; } continue; }
+    // A reroute says again what the request is for its new destination: an update to a person is an FYI, any other request to a person a
+    // need, and anything to an agent open work.
+    if (s.k === "route") { if (s.to) { r.to = s.to; r.known = true; if (typeof s.need === "boolean") { const fyi = s.need && r.update === true; r.need = s.need && !fyi; if (fyi) r.fyi = true; else delete r.fyi; } } continue; }
     if (s.k === "gate") { r.gates = s.gates; continue; }
     if (s.k === "file") {   // filed: it moves into its mission's row (a new lane there), keeping its state
       free(r); if (s.project !== undefined) r.project = s.project; if (s.mission !== undefined) r.mission = s.mission; if (s.slice !== undefined) r.slice = s.slice; if (s.placeKnown) r.placed = true;

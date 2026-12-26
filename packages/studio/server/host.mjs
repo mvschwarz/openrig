@@ -36,7 +36,7 @@ import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
-import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, WORDS as MACHINE_WORDS } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -3352,13 +3352,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const mach = (list?.machines ?? []).find((x) => x.id === mid);
           // Only a list that was read whole says a machine or agent is gone (404). A list that couldn't be read, or an agents list missing a
           // rig it couldn't read (unreadRigs), says nothing about them: a passing failure (503), so a kept answer stays, marked failed.
-          if (!mach) return !!list && !list.why ? [404, { ok: false, why: "That machine isn't connected to your Studio." }, true]
-            : [503, { ok: false, why: "Your Studio couldn't read its machines just now." }, false];
+          // A list cut at its bound (bounded) can't say a machine is gone either.
+          if (!mach) return !!list && !list.why && !list.bounded ? [404, { ok: false, why: "That machine isn't connected to your Studio." }, true]
+            : [503, { ok: false, why: list?.bounded && !list.why ? MACHINE_WORDS.boundedMachines : "Your Studio couldn't read its machines just now." }, false];
           const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
           mark("agents");
-          const whole = !!ag?.body && !ag.body.why && !(Array.isArray(ag.body.unreadRigs) && ag.body.unreadRigs.length > 0);
+          const unread = !ag?.body || !!ag.body.why || (Array.isArray(ag.body.unreadRigs) && ag.body.unreadRigs.length > 0);
+          const whole = !unread && !ag.body.bounded;
           if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return whole ? [404, { ok: false, why: "That agent isn't on that machine now." }, true]
-            : [503, { ok: false, why: "That machine's agents couldn't be read just now." }, false];
+            : [503, { ok: false, why: unread ? "That machine's agents couldn't be read just now." : MACHINE_WORDS.boundedAgents }, false];
           // The seat's session list on that machine, kept PAIRED_SESSIONS_MS (a slow read, needed on every Conversation poll for
           // the current session's id, which changes only when the seat restarts). Only a full answer is kept; /sessions and /current share it.
           const sessionsOf = async () => {

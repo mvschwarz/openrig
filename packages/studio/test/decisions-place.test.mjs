@@ -839,3 +839,20 @@ test("a card read that failed once, then a Decide read that succeeds: Standing s
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
   assert.equal(rec.kind, "one-time");
 });
+
+// A Standing answer Studio saved one-time (nothing here reads standing decisions, even if the switch showed when the card was drawn)
+// says so in its receipt: the kind it was saved as, and that agents won't follow it from now on.
+test("the answer's receipt names the kind saved, and says when a Standing answer was saved for this answer only", async () => {
+  const none = fakeCore({ reader: false }), cfg = cfgOf();
+  const r = await decideInNeeds(none, cfg, { kind: "standing", reach: "project" });
+  assert.equal(r.body.outcome, "recorded");
+  assert.equal(r.body.decision.kind, "one-time"); assert.equal(r.body.decision.onceOnly, true, JSON.stringify(r.body.decision));
+  const has = fakeCore(), cfg2 = cfgOf();
+  const s = await decideInNeeds(has, cfg2);
+  assert.equal(s.body.decision.kind, "standing"); assert.equal(s.body.decision.onceOnly, undefined);
+  const { savedLine } = await import("../web/places/needs/index.mjs");
+  const { toHtml } = await import("./browser/tpl-string.mjs");
+  const line = (d) => toHtml(savedLine({ decision: d }, { href: () => "/d" })).replace(/<[^>]*>/g, "").replace(/&#39;/g, "'");
+  assert.equal(line({ id: "x", kind: "one-time", onceOnly: true }), "Saved to Decisions for this answer only; agents won't follow it from now on →");
+  assert.equal(line({ id: "x", kind: "standing" }), "Saved to Decisions →");
+});

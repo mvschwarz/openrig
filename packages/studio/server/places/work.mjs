@@ -133,7 +133,9 @@ function metadataId(text, schema) {
  *  the project folder @param {string | null | undefined} text its project.yaml */
 async function projectIdAt(roots, dir, text) {
   const id = metadataId(text, "openrig.project/v0alpha1");
-  if (id || !hasSchema(text, "openrig.project/v0alpha1") || /^\s*id\s*:/m.test(String(text))) return id;
+  // "default" is only for an id that's absent: one recorded in any style (a line of its own, or inside a flow mapping) but rejected, as a
+  // duplicate or an invalid id, stays no id.
+  if (id || !hasSchema(text, "openrig.project/v0alpha1") || /(?:^|[\s{,])["']?id["']?\s*:/m.test(String(text))) return id;
   const real = await fs.realpath(dir).catch(() => null);
   if (!real) return null;
   for (const base of Object.values(roots ?? {})) if (real === await fs.realpath(base).catch(() => null)) return "default";

@@ -248,3 +248,20 @@ test("a request rerouted from a person to an agent is no longer waiting on a per
     assert.match(back, /1 waiting on a person/, `rerouted to ${person}`);
   }
 });
+
+test("an update rerouted to another person stays an FYI, and rerouted to an agent is open work: Live recomputes both from its intent", async () => {
+  const page = async (events) => {
+    const api = async (p) => (p === "/api/live/open" ? { events, viewer: { known: true, address: "maya@external" }, people: { "rosa@external": "Rosa", "maya@external": "Maya" } } : p === "/api/live/seen" ? { seq: 0 } : p === "/api/live/usual" ? usual : p.startsWith("/api/live/page") ? { events: [], next: null } : null);
+    const el = fakeEl({}), ac = new AbortController();
+    try { await liveMain(el, { api, href: () => "/" }, ac.signal, { win: {}, now: () => NOW }); return el.innerHTML; } finally { ac.abort(); }
+  };
+  const told = (to) => ({ type: "queue.created", qitemId: "u7", seq: 1, createdAt: "2026-12-20T08:40:00.000Z", sourceSession: "maker@ops", destinationSession: to, summary: "The menu page is live", humanIntent: "update" });
+  const moved = (from, to) => ({ type: "qitem.fallback_routed", qitemId: "u7", seq: 2, createdAt: "2026-12-20T08:45:00.000Z", originalDestination: from, rerouteDestination: to });
+  const toPerson = await page([told("rosa@external"), moved("rosa@external", "maya@external")]);
+  assert.doesNotMatch(toPerson, /needs you|waiting on you/, "still something to read, not a need"); assert.match(toPerson, /0 open|>Live</);
+  assert.doesNotMatch(toPerson, /1 open/, "an FYI isn't open work");
+  const toAgent = await page([told("rosa@external"), moved("rosa@external", "lead@ops")]);
+  assert.match(toAgent, /1 open/, "rerouted to an agent, it's that agent's open work");
+  const back = await page([told("lead@ops"), moved("lead@ops", "maya@external")]);
+  assert.doesNotMatch(back, /1 open|needs you/, "an update rerouted to a person is an FYI again");
+});

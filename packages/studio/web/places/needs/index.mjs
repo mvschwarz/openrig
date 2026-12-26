@@ -449,9 +449,11 @@ function replyBox(i, from, answered, draft = "", asking = false, named = pageNam
 // you." / "Answered by you, in Slack." / "For Sam · answered as you.", never a lowercase fragment ("Green. as you." / "Green. you.").
 const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") ? ` Answered ${a}.` : ` Answered by ${a}.`;
 /** A card Core just recorded as decided (it stays at the top of this view for the session). */
+const SAVED_ONCE = "Saved to Decisions for this answer only; agents won't follow it from now on";
 // A decision that was saved links to it, quietly: "Saved to Decisions →"; one that
 // wasn't says the server's reason instead. The answer stands either way.
-const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk" href=${ctx.href({ work: { decision: n.decision.id } })}>Saved to Decisions →</a>`
+// A Standing answer saved for this answer only says so on the same link.
+export const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk" href=${ctx.href({ work: { decision: n.decision.id } })}>${n.decision.onceOnly ? SAVED_ONCE : "Saved to Decisions"} →</a>`
   : n.decisionWhy ? html`<span class="sub">${n.decisionWhy}</span>` : nothing);
 // Where the answer went: a person's own conversation by the card's words ("your conversation with Claude Code"), never its issued id.
 const sentToWords = (n, named = pageNamed) => (n.sentWho?.kind === "conversation" && n.sentWho.address === n.sentTo ? whoWords(n.sentWho)
@@ -1589,7 +1591,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
           ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),
           ...(typeof wordsKept === "string" && wordsKept ? { wordsKept } : {}),
-          ...(res.decision?.id ? { decision: { id: res.decision.id, title: res.decision.title ?? null } } : {}), ...(typeof res.decisionWhy === "string" ? { decisionWhy: res.decisionWhy } : {}) }
+          ...(res.decision?.id ? { decision: { id: res.decision.id, title: res.decision.title ?? null, ...(res.decision.onceOnly === true ? { onceOnly: true } : {}) } } : {}), ...(typeof res.decisionWhy === "string" ? { decisionWhy: res.decisionWhy } : {}) }
         : notSent ? { outcome: "notsent", answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, why: res.why ?? "This is closed now, so your answer wasn't sent.",
             typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
         : res.ok && !res.item ? { outcome: "unknown", answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream, why: again ? NOT_SAVED : CHECKING }

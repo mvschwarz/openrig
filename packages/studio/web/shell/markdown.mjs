@@ -58,11 +58,22 @@ export const withPaths = (text, found) => String(text ?? "").split(/(```[\s\S]*?
 // A header block of "**Key:** value" lines (a document's Status, Owner, Date) keeps one line each where single breaks don't show (files and
 // item bodies): each such line followed by another gets Markdown's own hard break. Ordinary prose and code are left as written.
 const KEY_LINE = /^ {0,3}\*\*[^*\n]{1,80}?(?::\*\*|\*\*:)(?:[ \t]|$)/;
-export const keyLines = (/** @type {string} */ text) => String(text).split(/(^ {0,3}(?:```|~~~)[\s\S]*?^ {0,3}(?:```|~~~)[ \t]*$)/m).map((part, i) => {
-  if (i % 2) return part;
-  const lines = part.split("\n");
-  return lines.map((l, j) => (KEY_LINE.test(l) && KEY_LINE.test(lines[j + 1] ?? "") && !/ {2,}$|\\$/.test(l) ? `${l.replace(/\r$/, "")}  ` : l)).join("\n");
-}).join("");
+// Code is found in one pass, as CommonMark reads fences: an opener of three or more backticks or tildes, closed only by the same character
+// at least as long with nothing after it but spaces; an unclosed fence is code to the end.
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+export const keyLines = (/** @type {string} */ text) => {
+  const lines = String(text).split("\n"), bare = lines.map((l) => l.replace(/\r$/, ""));
+  let fence = /** @type {string | null} */ (null);
+  const code = bare.map((l) => {
+    const m = FENCE.exec(l);
+    if (fence) { if (m && m[1][0] === fence[0] && m[1].length >= fence.length && !m[2].trim()) fence = null; return true; }
+    if (m && !(m[1][0] === "`" && m[2].includes("`"))) { fence = m[1]; return true; }   // a backtick opener's info has no backtick
+    return false;
+  });
+  const key = (/** @type {number} */ j) => j < lines.length && !code[j] && KEY_LINE.test(bare[j]);
+  // A line that already ends in a hard break (two spaces, or a backslash) keeps it, whatever its line ending.
+  return lines.map((l, j) => (key(j) && key(j + 1) && !/ {2,}$|\\$/.test(bare[j]) ? `${bare[j]}  ${l.endsWith("\r") ? "\r" : ""}` : l)).join("\n");
+};
 // breaks: a single line break shows as a break. Messages use it: people and agents write short lines on purpose (lists, steps, addresses),
 // and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
 /**
