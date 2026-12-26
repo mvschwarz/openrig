@@ -187,6 +187,8 @@ export const teamOf = (sl) => { const o = ownerOf(sl); if (o?.kind === "you") re
  * @param {any[]} rs the slice's requests at that moment (applyLog's) @returns {[string, string | null]}
  */
 export function stoodBy(rs) {
+  // An update to a person (an FYI) is no work on the slice, then as now: it never holds the slice, and never hides the agent who does.
+  rs = rs.filter((q) => !q.fyi);
   if (!rs.length) return ["unknown", null];
   // A request's gates are the list it was asked with, or null when the log doesn't record them (an older daemon's event, or today's
   // snapshot). Null is unknown, never "no gates": it can't rule a step out.
