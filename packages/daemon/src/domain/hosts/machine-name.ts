@@ -23,6 +23,16 @@ export function machineName(input: {
   return rigs.length === 1 ? rigs[0]! : null;
 }
 
+/** A registered machine's person-given name, as written into its hosts.yaml notes: `name <label>`, at the start or after
+ *  `; `, plain text up to 60 characters. Null when the notes name none. The daemon's one reader of that note; Studio's
+ *  `nameOf` (studio/server/places/machines.mjs) reads it the same way, as its fallback for a daemon that sends no name.
+ *  Display only, like machineName: never an id, an alias or a routing key. */
+const NOTE_NAME = /(?:^|; )name ([^;\x00-\x1f\x7f]{1,60})(?=$|;)/;
+export function hostNoteName(notes: string | null | undefined): string | null {
+  const m = NOTE_NAME.exec(String(notes ?? ""));
+  return m?.[1]!.trim() || null;
+}
+
 /** This machine's name, from its own settings, hostname and rigs. A failed read leaves that step out. */
 export function thisMachineName(deps: {
   setting: () => Pick<ResolvedSetting, "value" | "source"> | null | undefined;

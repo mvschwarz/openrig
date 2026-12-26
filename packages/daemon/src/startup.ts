@@ -3781,6 +3781,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
     const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId });
+    let inventoryOsName: Promise<string | null> | undefined;
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
       // Each enrollment's seat runtimes, in the same rounds, shared or not: sent again only when they changed.
@@ -3788,6 +3789,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),
       activeBindings: () => bindings.active(),
+      // This machine's name as a person gave it, as enrollment sends it: host.name read each round, the operating
+      // system's name once per daemon run (it's a command, with its own bound).
+      selfName: async () => {
+        const { thisMachineDisplayName, osDisplayName } = await import("./domain/hosts/machine-name.js");
+        return thisMachineDisplayName({ setting: () => deps.settingsStore?.resolveOne("host.name"), osName: () => (inventoryOsName ??= osDisplayName()) });
+      },
       loadRegistry: () => loadInventoryRegistry(),
       readLocal: async (path) => {
         const res = await app.request(path);
