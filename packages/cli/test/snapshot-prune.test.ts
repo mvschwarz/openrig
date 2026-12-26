@@ -39,12 +39,17 @@ describe("rig snapshot prune", () => {
   let out: string[];
   let err: string[];
   let post: ReturnType<typeof vi.fn>;
-  let rigs: Array<{ id: string; name: string; archivedAt: null }>;
+  let rigs: Array<{ id: string; name: string; archivedAt: string | null }>;
+  /** Stored snapshots by exact rig id, a removed rig's included; `readHistory` can be replaced to make that read fail. */
+  let history: Record<string, unknown[]>;
+  let readHistory: (id: string) => Promise<{ status: number; data: unknown }>;
 
   beforeEach(() => {
     out = [];
     err = [];
     rigs = [{ id: RIG_ID, name: "solo", archivedAt: null }];
+    history = {};
+    readHistory = async (id) => ({ status: 200, data: history[id] ?? [] });
     post = vi.fn(async (_path: string, body: { apply: boolean }) => ({ status: 200, data: answer(body.apply, 3) }));
     vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { out.push(a.join(" ")); });
     vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { err.push(a.join(" ")); });
@@ -52,7 +57,11 @@ describe("rig snapshot prune", () => {
   afterEach(() => { vi.restoreAllMocks(); process.exitCode = undefined; });
 
   async function run(...args: string[]): Promise<void> {
-    const client = { get: vi.fn(async () => ({ status: 200, data: rigs })), post };
+    const get = vi.fn(async (path: string) => {
+      const kept = /^\/api\/rigs\/([^/]+)\/snapshots$/.exec(path);
+      return kept ? readHistory(decodeURIComponent(kept[1]!)) : { status: 200, data: rigs };
+    });
+    const client = { get, post };
     const deps: StatusDeps = { lifecycleDeps: lifecycleDeps(), clientFactory: () => client as unknown as DaemonClient };
     const command = snapshotCommand(deps);
     for (const sub of [command, ...command.commands]) sub.exitOverride().configureOutput({ writeErr: () => {} });
@@ -107,6 +116,59 @@ describe("rig snapshot prune", () => {
     await run("solo", "--keep", "1", "--apply");
     expect(post).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(1);
+  });
+
+  // A removed rig's snapshots stay under its id, and another rig can later be given that id as its name.
+  const REMOVED_ID = "01M5REMOVEDRIG";
+  const keptRow = { ...row(1), kind: "manual", status: "complete" };
+  const modes: Array<[string, string[]]> = [["the preview", []], ["--apply", ["--apply"]]];
+
+  it.each(modes)("%s takes a removed rig's id with kept snapshots before an active rig of that name", async (_mode, flags) => {
+    rigs = [{ id: RIG_ID, name: REMOVED_ID, archivedAt: null }];
+    history = { [REMOVED_ID]: [keptRow] };
+    await run(REMOVED_ID, "--keep", "1", ...flags);
+    expect(post.mock.calls.map((call) => call[0])).toEqual([`/api/rigs/${REMOVED_ID}/snapshots/prune`]);
+  });
+
+  it.each(modes)("%s stops when the snapshots under the exact id can't be read", async (_mode, flags) => {
+    for (const failed of [
+      async () => ({ status: 503, data: { error: "unavailable" } }),
+      async () => { throw new Error("socket hang up"); },
+    ]) {
+      process.exitCode = undefined;
+      err.length = 0;
+      readHistory = failed;
+      await run("solo", "--keep", "1", ...flags);
+      expect(post).not.toHaveBeenCalled();
+      expect(err.join("\n")).toContain("Nothing was deleted");
+      expect(process.exitCode).toBe(1);
+    }
+  });
+
+  it.each(modes)("%s stops at a name an archived rig has too, and names both ids", async (_mode, flags) => {
+    rigs = [{ id: "rig-old", name: "solo", archivedAt: "2026-12-01 00:00:00" }, { id: "rig-new", name: "solo", archivedAt: null }];
+    await run("solo", "--keep", "1", ...flags);
+    expect(post).not.toHaveBeenCalled();
+    expect(err.join("\n")).toContain("rig-old, rig-new");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    ["a name", "solo", {}],
+    ["an id", RIG_ID, {}],
+    ["a removed rig's id that is now a name", REMOVED_ID, { [REMOVED_ID]: [keptRow] }],
+  ] as Array<[string, string, Record<string, unknown[]>]>)("preview and --apply go to the same rig for %s", async (_what, handle, kept) => {
+    rigs = [{ id: RIG_ID, name: handle === RIG_ID ? "solo" : handle, archivedAt: null }];
+    history = kept;
+    await run(handle, "--keep", "1");
+    await run(handle, "--keep", "1", "--apply");
+    // The preview's own next command names the id, so it still means that rig if the name means another one by then.
+    const next = /rig snapshot prune (\S+) --keep 1 --apply/.exec(out.join("\n"));
+    expect(next).not.toBeNull();
+    rigs = [{ id: next![1]!, name: "renamed", archivedAt: null }, { id: "rig-other", name: handle, archivedAt: null }];
+    await run(next![1]!, "--keep", "1", "--apply");
+    const [preview, ...applied] = post.mock.calls.map((call) => call[0]);
+    expect(applied).toEqual([preview, preview]);
   });
 
   it.each([[[]], [["--keep", "0"]], [["--keep", "all"]]])("refuses %j without asking the daemon", async (args) => {

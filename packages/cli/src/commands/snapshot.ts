@@ -143,18 +143,30 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
       "also kept are the newest one that can be restored, those a seat needs to come back, and the one an unfinished",
       "restore uses. --apply checks all of that again and doesn't rely on an earlier preview. If it can't be read,",
       "nothing is deleted. The freed space is reused inside the database; the file doesn't shrink by itself.",
-      "For a rig that has been removed, give its id: its snapshots are still there.",
+      "For a rig that has been removed, give its id: its snapshots are still there. An id with kept snapshots comes",
+      "before a rig of that name. A name that several rigs have, archived ones included, is refused with their ids.",
     ].join("\n"))
     .action(async (rig: string, opts: { keep: number; apply?: boolean; json?: boolean }) => {
       const deps = getDeps();
       const client = await getClient(deps);
       if (!client) { process.exitCode = 1; return; }
 
-      const target = await rigIdForHandle(client, rig);
-      if (!target.ok) { console.error(target.message); process.exitCode = 1; return; }
+      // The same lookup as `snapshot list`: kept snapshots under the exact id come before a rig of that name.
+      const target = await snapshotRigIds(client, rig);
+      if (target.unreadable) {
+        console.error(`Snapshot history is unresolved: ${target.unreadable}. Nothing was deleted: the name match could be another rig; retry once the read answers.`);
+        process.exitCode = 1;
+        return;
+      }
+      if (target.ids.length !== 1) {
+        console.error(`'${rig}' matches ${target.ids.length} rigs, archived ones included (${target.ids.join(", ")}). Nothing was deleted; pass one of these ids instead. \`rig ps --include-archived --json\` shows which one is archived.`);
+        process.exitCode = 1;
+        return;
+      }
+      const rigId = target.ids[0]!;
 
       const res = await client.post<PruneResult & { error?: string }>(
-        `/api/rigs/${encodeURIComponent(target.id)}/snapshots/prune`,
+        `/api/rigs/${encodeURIComponent(rigId)}/snapshots/prune`,
         { keep: opts.keep, apply: opts.apply === true },
         { timeoutMs: PRUNE_TIMEOUT_MS },
       );
@@ -181,7 +193,7 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
         for (const row of gone.slice(0, PRUNE_ROWS_SHOWN)) console.log(`  ${row.id}  ${row.createdAt}`);
         if (gone.length > PRUNE_ROWS_SHOWN) console.log(`  ... and ${gone.length - PRUNE_ROWS_SHOWN} more (--json lists them all)`);
       }
-      if (!applied && gone.length > 0) console.log("Nothing was deleted. Run it again with --apply to delete; it checks again first.");
+      if (!applied && gone.length > 0) console.log(`Nothing was deleted. To delete: rig snapshot prune ${rigId} --keep ${opts.keep} --apply (it checks again first)`);
     });
 
   return cmd;

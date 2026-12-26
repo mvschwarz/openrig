@@ -416,6 +416,9 @@ Automatic retention never deletes a snapshot of kind `manual`. `rig snapshot pru
 (`POST /api/rigs/:rigId/snapshots/prune`) deletes one rig's older ones on request; the rig can be
 active, or already removed (then by its id).
 
+- `<rig>` is looked up as `rig snapshot list` does it (`snapshotRigIds`), for the preview and for `--apply`: an exact
+  id, also a removed rig's with kept snapshots, comes before a name. It stops, with nothing deleted, when the
+  snapshots under that id can't be read or when several rigs, archived ones included, have the name.
 - Without `--apply` it shows what it would delete and keep, and changes nothing. With `--apply` it works that out
   again and deletes in the same write transaction. It takes no snapshot ids and doesn't use an earlier preview.
 - `--keep` is a target, not a cap. Besides the newest N it keeps, with the reason in the result:
