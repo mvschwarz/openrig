@@ -237,6 +237,38 @@ describe("TerminalSessionBroker", () => {
     expect(calls).toEqual(["text:ls", "keys:Enter"]);
   });
 
+  it("typed characters that wait behind a write go together, in order, and a refused batch goes again key by key", async () => {
+    const calls: string[] = [];
+    let slow = true, refuseLists = false;
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => {
+      if (slow) await new Promise((r) => setTimeout(r, 40));
+      if (refuseLists && keys.length > 1) return { ok: false as const, code: "input_refused", message: "client is read-only" };
+      calls.push(`keys:${keys.join(",")}`); return { ok: true as const };
+    });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0;
+    // a b c d arrive before the first write starts, so they go together; the text keeps its place; "e" after it goes on its own; Enter is
+    // never batched. Then keys typed while a write is in flight wait and go together.
+    await Promise.all([
+      broker.input({ type: "keys", keys: ["a"] }), broker.input({ type: "keys", keys: ["b"] }), broker.input({ type: "keys", keys: ["c"] }),
+      broker.input({ type: "keys", keys: ["d"] }), broker.input({ type: "text", text: "X" }), broker.input({ type: "keys", keys: ["e"] }),
+      broker.input({ type: "keys", keys: ["Enter"] }),
+    ]);
+    expect(calls).toEqual(["keys:a,b,c,d", "text:X", "keys:e", "keys:Enter"]);
+    calls.length = 0;
+    const first = broker.input({ type: "keys", keys: ["f"] });
+    await new Promise((r) => setTimeout(r, 10));   // "f" is being written
+    await Promise.all([first, ...["g", "h", "i"].map((k) => broker.input({ type: "keys", keys: [k] }))]);
+    expect(calls).toEqual(["keys:f", "keys:g,h,i"]);
+    // A read-only client refuses a list: each key goes again on its own (where the adapter has its lone-key fallback).
+    calls.length = 0; refuseLists = true;
+    await Promise.all(["p", "q", "r"].map((k) => broker.input({ type: "keys", keys: [k] })));
+    expect(calls).toEqual(["keys:p", "keys:q", "keys:r"]);
+    slow = false;
+  });
+
   it("output reaches viewers as tmux writes it, not on the next poll", async () => {
     let file = "";
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ startPipePane: async (_n, f) => { file = f; fs.writeFileSync(f, ""); return { ok: true as const }; } }),

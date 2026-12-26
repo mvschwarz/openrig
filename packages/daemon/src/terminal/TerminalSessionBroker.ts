@@ -67,6 +67,8 @@ const MENU_REASONS = new Set(["selection_prompt", "permission_prompt", "hook_tru
 /** How long a composer submit waits for its words to show in the input box before judging them: up to STAGED_READS reads, STAGED_READ_MS
  *  apart. A box that stays empty that long gets its Enter (nothing joined the words); only other text holds it back. */
 const STAGED_READS = 8, STAGED_READ_MS = 40;
+/** One typed character: a single code point, not a control character (Studio sends each keystroke this way; term-socket.mjs frameFor). */
+const TYPED_CHAR = /^[^\u0000-\u001f\u007f]$/u;
 
 /**
  * The subset of TmuxAdapter the broker drives. Declared structurally so the
@@ -260,6 +262,8 @@ export class TerminalSessionBroker {
   private tailInterval: ReturnType<typeof setInterval> | null = null;
   /** Reads the output file as soon as tmux writes to it (pollMs stays as the backstop): typed characters echo without waiting out a poll. */
   private tailWatcher: fs.FSWatcher | null = null;
+  /** Typed characters waiting for their turn to go together (input): the batch still open to more. */
+  private keyBatch: { keys: string[]; done: Promise<void> } | null = null;
   private tailReadQueued = false;
   private livenessInterval: ReturnType<typeof setInterval> | null = null;
   private lastSize = 0;
@@ -423,6 +427,30 @@ export class TerminalSessionBroker {
   async input(msg: TerminalInputMessage, from?: TerminalSubscriber): Promise<void> {
     if (from && this.fit?.sub === from) this.fit.lastInputAt = Date.now();
     if (this.torndown) return;
+    // A typed character waiting behind a write still in progress joins the characters typed after it: when its turn comes they go as one
+    // send-keys (one input check, one tmux call), so a fast burst doesn't pay each key's cost in turn. Only lone typed characters join; a
+    // named key (Backspace, an arrow, Enter, Ctrl-C) or text closes the open batch, so nothing ever moves ahead of it.
+    if (msg.type === "keys" && msg.keys.length === 1 && TYPED_CHAR.test(msg.keys[0]!)) {
+      if (this.keyBatch) { this.keyBatch.keys.push(msg.keys[0]!); return this.keyBatch.done; }
+      const batch: { keys: string[]; done: Promise<void> } = { keys: [msg.keys[0]!], done: Promise.resolve() };
+      this.keyBatch = batch;
+      batch.done = this.enqueueInput(async () => {
+        if (this.keyBatch === batch) this.keyBatch = null;
+        if (this.torndown) return;
+        const send = async (keys: string[]) => {
+          const write = async () => {
+            const result = await this.tmux.sendKeys(this.sessionName, keys);
+            if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code });
+          };
+          if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write); else await write();
+        };
+        // A refused batch goes again one key at a time: a lone character has the adapter's own fallback (a read-only client attached).
+        if (batch.keys.length === 1) await send(batch.keys);
+        else try { await send(batch.keys); } catch { for (const k of batch.keys) await send([k]); }
+      });
+      return batch.done;
+    }
+    this.keyBatch = null;
     await this.enqueueInput(async () => {
       // A caller may have queued this write while an earlier input was in
       // flight. Drop it if the last subscriber detached before its turn;
