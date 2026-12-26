@@ -64,8 +64,11 @@ describe("a network's decisions in this machine's stream", () => {
     stream.emit({ streamItemId: "claims-1", sourceSession: "lead@lab", body: "keep me forever", hintType: "decision" });
     stream.emit({ streamItemId: "claims-2", sourceSession: "lead@lab", body: JSON.stringify({ ...record(2), id: "decision-20261225-1002-other" }), format: "json", hintType: "decision" });
     stream.emit({ streamItemId: "claims-3", sourceSession: "lead@lab", body: "{not json", hintType: "decision" });
-    expect(pruneStreamItems(db, { nowIso: new Date(Date.now() + 31 * 86_400_000).toISOString() })).toEqual({ deletedRows: 4 });
-    for (const id of ["claims-1", "claims-2", "claims-3"]) expect(stream.getById(id)).toBeNull();
+    // JSON with no schema, with and without the hint: the keep test is NULL there, which must never read as "keep".
+    stream.emit({ streamItemId: "json-1", sourceSession: "lead@lab", body: JSON.stringify({ note: "ordinary JSON" }), format: "json" });
+    stream.emit({ streamItemId: "claims-4", sourceSession: "lead@lab", body: JSON.stringify({ note: "decided blue" }), format: "json", hintType: "decision" });
+    expect(pruneStreamItems(db, { nowIso: new Date(Date.now() + 31 * 86_400_000).toISOString() })).toEqual({ deletedRows: 6 });
+    for (const id of ["claims-1", "claims-2", "claims-3", "json-1", "claims-4"]) expect(stream.getById(id)).toBeNull();
     expect(stream.list({ hintTag: "decision" }).map((i) => i.streamItemId).sort()).toEqual([changed.id, record(1).id].sort());
     expect(stream.getById("note-1")).toBeNull();
   });

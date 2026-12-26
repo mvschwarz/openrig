@@ -552,7 +552,8 @@ export function pruneStreamItems(
   // action, so this gives no seat a new power; it only stops the prune from deleting what readers treat as standing records.
   const decisionRecord = (alias: string): string => `(${alias}.hint_type = 'decision' AND CASE WHEN json_valid(${alias}.body)
     THEN json_extract(${alias}.body, '$.schema') = 'openrig.decision/v1' AND json_extract(${alias}.body, '$.id') = ${alias}.stream_item_id ELSE 0 END)`;
-  const refs = (alias: string): string => `NOT ${decisionRecord(alias)}`
+  // COALESCE: a JSON body with no schema makes the test NULL, and NOT NULL would keep the item (and leave it out of the cap) forever.
+  const refs = (alias: string): string => `NOT COALESCE(${decisionRecord(alias)}, 0)`
     + (lists.length ? ` AND ${alias}.stream_item_id NOT IN (${lists.join(" UNION ")})` : "");
   const floor = tables.has("stream_retention_floor")
     ? db.prepare("SELECT floor_ts AS ts, floor_key AS key FROM stream_retention_floor WHERE id = 1").get() as { ts: string; key: string } | undefined
