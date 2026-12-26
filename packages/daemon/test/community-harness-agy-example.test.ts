@@ -201,7 +201,12 @@ function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.P
   const logFile = join(dir, "agy.log");
   const launchResult = join(dir, "launch", "result.json");
   mkdirSync(join(dir, "launch"));
-  const args = opts.args ?? ["--agy-home", agyHome, "--agy", fake, "--key-file", keyFile, "--model", "gemini-4-neon-high"];
+  // Windows can't start the stand-in by its shebang (spawn EFTYPE). There it runs as Node's main module: the runner
+  // starts `<agy> acp`, so `node acp` loads ./acp.js from the seat's folder, which hands over to the stand-in with the
+  // subcommand as the runner spelled it (Node keeps argv[1] as typed).
+  const nodeAgy = process.platform === "win32";
+  if (nodeAgy) writeFileSync(join(dir, "acp.js"), `import { basename } from "node:path";\nprocess.argv.splice(2, 0, basename(process.argv[1]));\nawait import("./fake-agy.mjs");\n`);
+  const args = opts.args ?? ["--agy-home", agyHome, "--agy", nodeAgy ? process.execPath : fake, "--key-file", keyFile, "--model", "gemini-4-neon-high"];
   if (opts.mcp || opts.mcpRaw !== undefined) {
     const config = join(dir, ".mcp.json");
     writeFileSync(config, opts.mcpRaw ?? JSON.stringify(opts.mcp?.(dir)));
