@@ -183,3 +183,12 @@ test("an indented code line whose text also appears in the prose before it: the 
   assert.doesNotMatch(out, /<code>[^<]*\]\(/, "nothing made a link inside the code");
 });
 
+// A reference definition takes text but makes no token: code is still told apart from prose by the lexer, never by where words appear.
+test("a reference definition whose title holds the code line's text: the code stays literal, the prose after it links", async () => {
+  const P = "/home/ana/seed-swap/index.html";
+  const out = await markdown(`[ref]: https://example.invalid/ "    ${P}"\n\n    ${P}\n\nYour page is ${P} now.\n`, { ctx, pathLinks: true });
+  assert.match(out, /<pre><code>\/home\/ana\/seed-swap\/index\.html\n?<\/code><\/pre>/, out);
+  assert.doesNotMatch(out, /<code>[^<]*\]\(/, "nothing made a link inside the code");
+  assert.match(out, /Your page is <a class="lnkin" href="\/files\/seed-swap\/index\.html">index\.html in Seed swap<\/a> now\./, out);
+});
+

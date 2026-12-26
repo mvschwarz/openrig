@@ -73,54 +73,45 @@ export const BARE_TITLE = "\uE000";
 // prose around it still links.
 const BARE_PATH = /(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/gm;
 /**
- * Where Marked's code is in `src`, from the lexer's tokens themselves: every token, prose included, takes its own place in the text in
- * document order, so a code line is found only after everything before it (never the same words earlier in prose). A token's lines are
- * looked for one by one from where its earlier sibling ended, within its parent's place (inside a blockquote or list item a child's lines
- * lose their prefix, so each line is found on its own). -> { spans: [start, end) for each line of each code, codespan and html token,
- * whole: the raw text of a code token that couldn't be placed, whose paths then stay as written everywhere }, or null when it can't be lexed.
- * @param {string} src
+ * Which bare paths in `src` the lexer reads as prose. Each candidate occurrence gets a numbered marker (private-use characters, which Marked
+ * reads as plain text) and the marked text is lexed: an occurrence whose marker lands in a plain text token is prose; one in a code, codespan
+ * or html token is code; one in a link's words, in nothing the lexer keeps (a reference definition), or anywhere else is left as written.
+ * Nothing is placed by searching for words, so the same text elsewhere can never stand in for it. -> the prose occurrences' numbers, or
+ * null when it can't be lexed. @param {string} src
  */
-const codeSpans = (src) => {
-  const spans = /** @type {[number, number][]} */ ([]), whole = /** @type {string[]} */ ([]);
-  const CODE = new Set(["code", "codespan", "html"]);
-  /** The token's lines placed from `from` within [from, hi): their spans, or null when one isn't there. */
-  const place = (/** @type {string} */ raw, /** @type {number} */ from, /** @type {number} */ hi) => {
-    const out = /** @type {[number, number][]} */ ([]);
-    let at = from;
-    for (const line of raw.split("\n")) {
-      if (!line.trim()) continue;
-      const j = src.indexOf(line, at);
-      if (j < 0 || j + line.length > hi) return null;
-      out.push([j, j + line.length]); at = j + line.length;
-    }
-    return out;
-  };
+const MARK = (/** @type {number} */ n) => `\uE001${n}\uE002`;
+const MARKED = /\uE001(\d+)\uE002/g;
+const proseOccurrences = (src) => {
+  let n = 0;
+  const marked = src.replace(BARE_PATH, (all, pre, p) => (pre === "(" ? all : `${pre}${p}${MARK(n++)}`));
+  if (!n) return new Set();
+  const prose = new Set(), code = new Set();
+  const ids = (/** @type {string} */ raw, /** @type {Set<number>} */ into) => { for (const m of String(raw ?? "").matchAll(MARKED)) into.add(Number(m[1])); };
   /** Each token's children: its inline or block tokens, a list's items, a table's cells. */
   const kids = (/** @type {any} */ t) => [...(Array.isArray(t?.tokens) ? t.tokens : []), ...(Array.isArray(t?.items) ? t.items : []),
     ...(Array.isArray(t?.header) ? t.header.flatMap((/** @type {any} */ c) => c?.tokens ?? []) : []),
     ...(Array.isArray(t?.rows) ? t.rows.flatMap((/** @type {any} */ r) => (r ?? []).flatMap((/** @type {any} */ c) => c?.tokens ?? [])) : [])];
-  const walk = (/** @type {any[]} */ tokens, /** @type {number} */ lo, /** @type {number} */ hi) => {
-    let at = lo;
+  const walk = (/** @type {any[]} */ tokens) => {
     for (const t of tokens) {
-      const raw = String(t?.raw ?? ""), got = raw ? place(raw, at, hi) : [];
-      if (!got) {   // not placed: a code token's paths stay as written everywhere; any other's children are looked for from here
-        if (CODE.has(t?.type)) whole.push(raw); else walk(kids(t), at, hi);
-        continue;
-      }
-      if (CODE.has(t.type)) spans.push(...got);
-      if (got.length) { walk(kids(t), got[0][0], got[got.length - 1][1]); at = got[got.length - 1][1]; }
-      else walk(kids(t), at, hi);
+      if (t?.type === "code" || t?.type === "codespan" || t?.type === "html") { ids(t.raw, code); continue; }
+      if (t?.type === "link" || t?.type === "image") continue;   // a link's words: never a link inside a link
+      const k = kids(t);
+      if (k.length) walk(k);
+      else if (t?.type === "text") ids(t.raw, prose);
     }
   };
-  try { const p = new M.Marked({ gfm: true }); walk(p.lexer(src), 0, src.length); return { spans, whole }; }
-  catch { return null; }
+  try { walk(new M.Marked({ gfm: true }).lexer(marked)); } catch { return null; }
+  for (const c of code) prose.delete(c);
+  return prose;
 };
 export const withPaths = (text, found, keep = () => false) => {
-  const src = String(text ?? ""), code = codeSpans(src);
-  if (!code) return src;   // not lexed: nothing is made a link, never one inside code
-  return src.replace(BARE_PATH, (all, pre, p, off) => {
-    const a = off + pre.length, b = a + p.length;
-    if (pre === "(" || keep(p) || code.spans.some(([x, y]) => a < y && b > x) || code.whole.some((c) => c.includes(p))) return all;
+  const src = String(text ?? ""), prose = proseOccurrences(src);
+  if (!prose) return src;   // not lexed: nothing is made a link, never one inside code
+  let n = 0;
+  return src.replace(BARE_PATH, (all, pre, p) => {
+    if (pre === "(") return all;
+    const i = n++;
+    if (!prose.has(i) || keep(p)) return all;
     found?.add(p);
     return `${pre}[${p}](<${p}> "${BARE_TITLE}")`;
   });
