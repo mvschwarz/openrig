@@ -1109,9 +1109,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
           // The server names the folder only when a card like this opens.
           const relative = !/^[a-z][a-z0-9+.-]*:/i.test(opened.evidence) && !opened.evidence.startsWith("/");
           const base = !there && relative && opened.project ? await projectBase(opened.project, opened.evidence) : null;
-          md.set(evKey, base ? await markdown(src, { ctx, signal, file: base, quiet: true }).catch(() => null) ?? await render1(src, ctx, signal) : await render1(src, ctx, signal));
-        }
-        evidenceHtml = md.get(evKey);
+          // Kept only when every lookup was answered, as the body is: evidence drawn while that machine couldn't be reached is looked up again.
+          const seen = { asked: 0, sure: 0 };
+          const out = base ? await markdown(src, { ctx, signal, file: base, quiet: true }).catch(() => null) ?? await render1(src, ctx, signal, seen) : await render1(src, ctx, signal, seen);
+          if (seen.sure === seen.asked) md.set(evKey, out);
+          evidenceHtml = out;
+        } else evidenceHtml = md.get(evKey);
       }
     };
     const summaryFor = (data) => {

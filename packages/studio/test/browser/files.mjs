@@ -136,6 +136,13 @@ window.harness.run = async () => {
   await files.main(main, { root: "work", path: "docs/plan.md" }, read(`# Plan\n\nPick **A4**.\n\n<script>window.PWN=1</script> ${XSS}`), sig());
   check("Markdown renders, raw HTML in it stays text", main.querySelector("article.doc h1")?.textContent === "Plan" && main.querySelector("article.doc strong")?.textContent === "A4"
     && !main.querySelector("article.doc script, article.doc img") && main.querySelector("article.doc").textContent.includes("<script>") && !window.PWN, main.querySelector("article.doc")?.innerHTML.slice(0, 200));
+  // This machine's file offers no "Edit in" link and asks nothing of the Apps list, even when an Apps answer names this folder.
+  main = fresh("main"); H.reads = [];
+  await files.main(main, { root: "work", path: "docs/plan.md" }, ctxOf((u) => (u.startsWith("/api/studio/apps") ? { apps: [{ id: "files", name: "Files", roots: ["work"] }] }
+    : u.includes("/tree") ? { ok: false, status: 404 } : u.includes("/files/read") ? { text: "# Plan" } : { ok: false })), sig());
+  await wait(50);
+  check("this machine's file: no Edit in link, and no Apps lookup", !/Edit in/.test(main.textContent) && !main.querySelector('a[href^="/apps/"]') && !H.reads.some(([u]) => u.startsWith("/api/studio/apps"))
+    && !!main.querySelector('.v2-switches a[download="plan.md"]'), `${main.querySelector(".v2-switches")?.textContent} | ${JSON.stringify(H.reads)}`);
   v = fresh("main");
   await files.peek(v, { file: { root: "work", path: "docs/plan.md" } }, read("# Plan"), sig());
   check("Markdown in the quick look is compact", v.querySelector("#pv article.doc")?.getAttribute("style") === "font-size:15px");
@@ -244,6 +251,18 @@ window.harness.run = async () => {
   A.mode = "maybe"; type(pv, "uncertain\n"); pv.querySelector("[data-file-save]").click();
   await until(() => /It may have been saved/.test(pv.textContent)); A.mode = "";
   check("a save that may have gone through: said, Save off, text kept", /It may have been saved/.test(pv.textContent) && pv.querySelector("[data-file-save]").disabled && pv.querySelector("textarea[data-file-text]")?.value === "uncertain\n");
+  // The same from a conflict: Save mine over it may have gone through, so it goes off too, beside Save (a second press would show the
+  // person's own words as someone else's change).
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.text = "changed on the lab box again\n"; A.mtime += 5;
+  type(pv, "mine, uncertain\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => pv.querySelector("[data-file-over]"));
+  A.mode = "maybe"; const overPosts = A.posts.length; pv.querySelector("[data-file-over]")?.click();
+  await until(() => /It may have been saved/.test(pv.textContent)); A.mode = "";
+  check("Save mine over it may have gone through: said, both Save and Save mine over it off, text kept", /It may have been saved/.test(pv.textContent) && A.posts.length === overPosts + 1
+    && pv.querySelector("[data-file-save]")?.disabled && pv.querySelector("[data-file-over]")?.disabled && pv.querySelector("textarea[data-file-text]")?.value === "mine, uncertain\n",
+    `save ${pv.querySelector("[data-file-save]")?.disabled} over ${pv.querySelector("[data-file-over]")?.disabled} posts ${A.posts.length - overPosts}`);
+  A.text = "first line\n";
   // Read-only controls: the folder says writes: false, or says nothing.
   for (const w of [false, undefined]) {
     const ro = await openPaired(w);

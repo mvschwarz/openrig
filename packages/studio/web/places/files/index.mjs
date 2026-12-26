@@ -40,7 +40,7 @@ const machineName = (list, id) => (Array.isArray(list) ? list.find((m) => m?.id 
 export const FWORDS = Object.freeze({
   files: "Files", pinned: "Pinned", locations: "Locations", where: "Where",
   name: "Name", changed: "Changed", size: "Size",
-  pin: "Pin", pinnedOn: "Pinned", download: "Download", editIn: "Edit in Files",
+  pin: "Pin", pinnedOn: "Pinned", download: "Download",
   empty: "This folder is empty.", noFolders: "No folders are shared on this machine.",
   // No folders shared here while other machines are paired: Files reads only this machine, and the project files are on the others.
   noFoldersFleet: (/** @type {string} */ here) => `${here} shares no folders. Your other machines' shared folders are listed under Locations.`,
@@ -359,17 +359,11 @@ async function mainOf(el, route, ctx, signal, show, again) {
   const writable = !!mr && (KIND(path) === "text" || KIND(path) === "markdown") && await folderWrites(ctx, mr, root, signal); if (signal.aborted) return;
   /** @type {{ editing: boolean, note: string }} */ const ed = { editing: false, note: "" };
   const sub = () => (!mr ? nothing : html`<p class="v2-sub" data-file-where>${ed.note || (writable ? FWORDS.onMachine(there) : FWORDS.readOnly(there))}</p>`);
-  // This machine's file, when the Files app is listed here and binds its folder: Edit in Files opens the same file there (its
-  // #open=<folder>/<path>); never a button that ends in "That file isn't in this Studio's folders". The button comes when the Apps list
-  // answers; the page never waits on it.
-  let editable = false;
-  const acts = () => (ed.editing ? nothing : html`<div class="v2-switches">${!mr && editable ? html`<a class="or-btn small" href=${`/apps/files#${new URLSearchParams({ open: `${root}/${path}` })}`} data-file-edit>${FWORDS.editIn}</a>` : nothing}${
+  const acts = () => (ed.editing ? nothing : html`<div class="v2-switches">${
     writable ? html`<button class="or-btn small" type="button" data-file-edit @click=${() => edit()}>${FWORDS.edit}</button>` : nothing}<a class="or-btn small" href=${rawUrl(root, path)} download=${name}>${trusted(icon("download", { size: 14 }))}${FWORDS.download}</a></div>`);
   const head = () => html`${crumbs(parts)}<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${name}</h1>${sub()}</div>${acts()}</header>`;
   show(() => html`<div class="v2-page fl-page"><div data-file-head>${head()}</div><div id="fv" class="fl-view"></div></div>`);
   const redrawHead = () => { const h = el.querySelector("[data-file-head]"); if (h) draw(h, head()); };
-  if (!mr) Promise.resolve(ctx.api("/api/studio/apps", { signal })).then((r) => Array.isArray(r?.apps) && r.apps.some((/** @type {any} */ a) => a?.id === "files" && !a.archived && Array.isArray(a.roots) && a.roots.includes(root)))
-    .catch(() => false).then((ok) => { if (ok && !signal?.aborted) { editable = true; redrawHead(); } });
   const fv = () => el.querySelector("#fv");
   await view(fv(), root, path, ctx, signal);
 
@@ -398,9 +392,9 @@ async function mainOf(el, route, ctx, signal, show, again) {
       busy = false;
       if (a && a.ok !== false) { await stop(FWORDS.saved(there)); return; }
       // Not saved, or not known: the person's text stays in the box, and the server's own words say which. A save that may have gone
-      // through keeps Save off, so a second press can't read the person's own words as someone else's change.
+      // through keeps Save and Save mine over it off, so a second press can't read the person's own words as someone else's change.
       say(a?.why || "That didn't save. Nothing was changed.");
-      if (btn) btn.disabled = a?.code === "maybe_saved";
+      for (const b of fv()?.querySelectorAll("[data-file-save],[data-file-over]") ?? []) /** @type {HTMLButtonElement} */ (b).disabled = a?.code === "maybe_saved";
       // Changed there since it was opened: what's there now is shown beside the person's words, and Save mine over it saves against that
       // version (the person has seen it). Nothing is lost either way; Cancel still leaves the file as it is there.
       if (a?.status === 409 && a.code !== "maybe_saved") {
