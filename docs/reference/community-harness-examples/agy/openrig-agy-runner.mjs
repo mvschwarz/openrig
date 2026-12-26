@@ -3,6 +3,7 @@
 // version of the dsh example runner (community-harness-examples/dsh/) and checked once with agy 1.5.13 on a Gemini API key.
 // ACP protocol 1, Node 22 or later, no dependencies. Setup arrives as arguments, because the pane has a minimal environment:
 //   openrig-agy-runner.mjs [--agy-home DIR] [--agy PATH] [--key-file PATH] [--model ID] [--rig-path DIR] [--mcp-config PATH]
+// --model requests a selection; conversation readiness does not establish model confirmation.
 //
 // It follows docs/reference/harness-runner-contract.md: it hosts `agy acp` over ACP on stdio, writes the
 // launch record once the conversation is open, turns each submitted block into one prompt, reports turn boundaries as
@@ -30,6 +31,7 @@ const WORK_LIVENESS_SECONDS = 30;
 const WORK_BEAT_MS = 10_000;
 const ACTIVE_EVERY_MS = 15_000;
 const POST_TIMEOUT_MS = 2_000;
+const MODEL_SELECTION_TIMEOUT_MS = 5_000;
 const WAIT_SECONDS = 25;
 const READ_TRIES = 3; // reads in a row that get no answer before the runner permits
 // Refusals that say the request certainly isn't the seat's current occupant's live one: cancel it, and hold nothing.
@@ -135,9 +137,17 @@ class AgentPeer {
     });
   }
 
-  request(method, params) {
+  request(method, params, timeoutMs) {
     const id = this.#next++;
-    return new Promise((resolve, reject) => { this.#waiting.set(id, { resolve, reject }); this.#write({ id, method, params }); });
+    let timer;
+    return new Promise((resolve, reject) => {
+      this.#waiting.set(id, { resolve, reject });
+      if (timeoutMs !== undefined) timer = setTimeout(() => {
+        this.#waiting.delete(id);
+        reject(new Error(`${method} did not answer within ${timeoutMs} ms`));
+      }, timeoutMs);
+      this.#write({ id, method, params });
+    }).finally(() => clearTimeout(timer));
   }
 
   notify(method, params) { this.#write({ method, params }); }
@@ -399,7 +409,7 @@ async function main() {
   if (keyFile) {
     try { agentEnv.GEMINI_API_KEY = readFileSync(keyFile, "utf8").trim(); } catch (error) { console.error(`openrig-agy-runner: the key file couldn't be read (${error.code ?? "error"}); not starting`); process.exit(2); }
   }
-  const pinnedModel = argValue("--model");
+  const requestedModel = argValue("--model");
   const rigPath = argValue("--rig-path");
   if (rigPath) agentEnv.PATH = `${rigPath}:${env.PATH ?? ""}`; // so the agent can run `rig`
 
@@ -788,6 +798,10 @@ async function main() {
   const reported = init?.agentInfo?.version ? `${init.agentInfo.version} (as its ACP handshake reports it)` : "(version not reported)";
   const producer = `${RUNNER}; agy ${version ?? reported}; ACP ${init?.protocolVersion ?? "?"}`;
   const resumeRef = env.OPENRIG_RESUME_REF;
+  const reportedModel = (response) => {
+    const id = response?.models?.currentModelId;
+    return typeof id === "string" && id.trim() ? id : null;
+  };
   // Whether agy's own session list names a conversation, following its pages: true, false when every page was read and
   // none names it, or undefined when the list fails, answers in another shape, or runs past LIST_PAGES pages. An ACP
   // cursor is an opaque string, possibly empty, passed back unchanged; an absent or null one ends the list.
@@ -811,7 +825,7 @@ async function main() {
     const method = capabilities.sessionCapabilities?.resume ? "session/resume" : null;
     if (!method) return fatal(`agy doesn't advertise session/resume; refusing to resume conversation ${resumeRef}`, 4);
     try {
-      await peer.request(method, { sessionId: resumeRef, cwd, mcpServers });
+      state.model = reportedModel(await peer.request(method, { sessionId: resumeRef, cwd, mcpServers }));
     } catch (error) {
       const listed = capabilities.sessionCapabilities?.list ? await listsConversation(resumeRef) : undefined;
       if (listed === false) {
@@ -825,20 +839,28 @@ async function main() {
     try {
       const created = await peer.request("session/new", { cwd, mcpServers });
       state.sessionId = created?.sessionId ?? null;
-      state.model = created?.models?.currentModelId ?? null;
+      state.model = reportedModel(created);
     } catch (error) {
       return fatal(`agy couldn't open a conversation (${mcpSelected ? MCP_DIAGNOSTICS : error.message})`, 1);
     }
     if (!state.sessionId) return fatal("agy opened a conversation without naming it", 1);
   }
   if (mcpSelected) say(`[openrig-agy] MCP sent: ${JSON.stringify(mcpServers.map((server) => server.name))}`);
-  // agy's default model on API-key auth is Gemini 3.1 Pro (Low), not Neon: pin it with session/set_model, then report what we set.
-  if (pinnedModel) {
-    try { await peer.request("session/set_model", { sessionId: state.sessionId, modelId: pinnedModel }); state.model = pinnedModel; }
-    catch (error) { say(`[openrig-agy] couldn't pin model ${pinnedModel} (${error.message}); agy's own default stays`); }
+  // A setter acknowledgement is not a report of the effective model. A pre-selection report is no longer current
+  // after the attempt, even if it fails. Keep the conversation and startup input, but never infer a default or model id.
+  let modelSelection;
+  if (requestedModel) {
+    state.model = null;
+    try {
+      state.model = reportedModel(await peer.request("session/set_model", { sessionId: state.sessionId, modelId: requestedModel }, MODEL_SELECTION_TIMEOUT_MS));
+      modelSelection = state.model === requestedModel ? "confirmed" : "accepted, not confirmed";
+    } catch (error) {
+      modelSelection = "not applied or confirmed";
+      say(`[openrig-agy] couldn't apply or confirm requested model ${requestedModel} (${mcpSelected ? MCP_DIAGNOSTICS : error.message}); effective model unknown`);
+    }
   }
   writeLaunchRecord({ nativeRef: state.sessionId, producer });
-  say(`[openrig-agy] ready · ${producer} · conversation ${state.sessionId}${state.model ? ` · model ${state.model}` : ""}`);
+  say(`[openrig-agy] ready · ${producer} · conversation ${state.sessionId} · effective model ${state.model ?? "unknown"}${requestedModel ? ` · requested model ${requestedModel}: ${modelSelection}` : ""}`);
   say(`[openrig-agy] HOME ${home}`);
   say("[openrig-agy] each submitted message is one prompt; /abort or Ctrl-C cancels the running turn");
 

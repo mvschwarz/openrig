@@ -419,9 +419,15 @@ below predate that policy and do not qualify it.
   - **The key:** the runner reads it from the file `--key-file` names, and sets `GEMINI_API_KEY` in agy's environment
     only. It never goes in the runner's arguments, its output or the preset.
   - **The limit:** agy's shell tools inherit `GEMINI_API_KEY`.
-- **Pin the model.** On API-key auth, agy's default is Gemini 3.1 Pro (Low). After the conversation opens, the runner
-  sends `session/set_model` with `--model`, then reports that model. `rig acp run -- agy acp` can't pin a model, so it runs
-  agy's default.
+- **Request the model.** After opening or resuming a conversation, `--model` requests `session/set_model`. The ready line
+  distinguishes conversation readiness from model confirmation. It reports an effective model only from a provider
+  response, otherwise unknown; accepting the setter without reporting the model does not confirm the requested id.
+  A rejected selection, or no answer within the example's five-second model-selection deadline, reports that the requested
+  model could not be applied or confirmed. Late setter replies are ignored; with MCP selected, raw error diagnostics are withheld.
+  The launch record still
+  identifies the same conversation, and `OPENRIG_FIRST_INPUT` can still be submitted with an unconfirmed model.
+  This reporting does not enforce strict model fidelity. With no explicit selection, the runner uses the model report
+  from opening or resuming the conversation, if present.
 - **When agy carries on by itself,** after a background task finishes, it sends output or a permission request with no
   prompt open. The runner treats that as a turn the agent started:
   - the seat reads working while agy talks, and idle after 20 seconds of quiet;
@@ -456,8 +462,8 @@ connectors authenticated or connected.
 The plain preset runs agy's own terminal UI and doesn't use `agy acp`. It was checked twice, with agy 1.5.13 and Gemini 4
 Neon: once on an agy sign-in, and once on a Gemini API key on OpenRig 0.7.20, where a queue wake and a same-conversation
 resume worked.
-- **The key and the model:** `--key-file` and `--model` work as the runner's do. On an agy sign-in, leave them out and
-  don't set `modelProvider`.
+- **The key and the model:** `--key-file` supplies the key only to agy; `--model` is passed to agy's CLI for its first
+  turn and terminal UI. On an agy sign-in, leave them out and don't set `modelProvider`.
 - **A fresh launch spends one small model turn.** agy allocates a conversation id only at its first prompt. So the
   launcher runs one headless turn (`agy -p "Reply with exactly: ready" --output-format json`), reads `conversation_id`
   from its JSON, reports it, then opens that conversation with `agy --conversation <id>`. On a key, that turn measured

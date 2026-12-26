@@ -6,7 +6,7 @@
 #               "modelProvider": "gemini"
 #   --agy       the agy executable
 #   --key-file  a file holding the Gemini API key; the runner reads it into agy's environment as GEMINI_API_KEY
-#   --model     the model the runner pins after the conversation opens
+#   --model     request a model after opening or resuming; ready reports confirmation separately
 #   --rig-path  the folder holding the `rig` executable, so the agent can run `rig` as the seat
 # Keep each limits item quoted: an unquoted item with a colon in it isn't read as text.
 format: 1
@@ -20,7 +20,7 @@ resume: true
 limits:
   - "checked once with Antigravity CLI 1.5.13 over agy acp, on a Gemini API key with Gemini 4 Neon High; not a Google-supported integration"
   - "the key goes from --key-file into agy's environment only (never argv, logs or this file), and agy's shell tools inherit it"
-  - "agy's default model on API-key auth is Gemini 3.1 Pro (Low), so the runner pins --model with session/set_model and reports it"
+  - "--model requests session/set_model; the effective model comes only from a provider report, otherwise unknown; readiness and startup input continue if selection is rejected or unconfirmed"
   - "resume uses session/resume only; agy's session/load of an unknown id succeeds silently"
   - "permissions go through OpenRig; agy offers allow once and reject once only"
   - "a request or output agy raises after its turn ended (a background task) is treated as an agent-initiated turn; this also fired once, harmlessly, right after a resume"
