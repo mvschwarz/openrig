@@ -219,13 +219,29 @@ describe("a copy the stream can keep whole, from a live binding, read to the end
     const wide = (n: number) => "\u6c7a".repeat(n);
     const big = record(1, { title: wide(120), decision: wide(600), reason: wide(600), decidedBy: { name: wide(120) }, words: wide(4000) });
     expect(hubDecision(big)).not.toBeNull();
-    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([big]));
+    const lines: string[] = [];
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([big]), () => true, (l) => lines.push(l));
+    expect(lines).toEqual([`network decision ${big.id} from ${NET}: the person's words were shortened to fit the stream`]);
     const item = stream.getById(big.id)!;
     expect(Buffer.byteLength(item.body)).toBeLessThanOrEqual(STREAM_BODY_CAP_BYTES);
     const body = JSON.parse(item.body);
     expect([body.title, body.decision, body.reason, body.decidedBy.name]).toEqual([big.title, big.decision, big.reason, wide(120)]);
     expect(body.words.length).toBeLessThan(4000);
-    expect((big.words as string).startsWith(body.words)).toBe(true);
+    // Shortened words end with a visible mark, inside the fit, so no reader shows a cut quote as the whole words.
+    expect(body.words.endsWith(" \u2026")).toBe(true);
+    expect((big.words as string).startsWith(body.words.slice(0, -2))).toBe(true);
+  });
+
+  // This network's own copy of the decision already in the stream (written by an earlier OpenRig, or archived by a person) is that
+  // decision already read: never a second, active copy under the network's id.
+  it("takes this network's own earlier or archived copy as already read, never copying it again", async () => {
+    const older = { ...record(1), words: "said before this version", source: { network: NET, via: "chat", app: null } };
+    stream.emit({ streamItemId: record(1).id, sourceSession: "s@r", body: JSON.stringify(older), format: "json", hintType: "decision", hintTags: ["decision", `network:${NET}`] });
+    const lines: string[] = [];
+    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([record(1)]), () => true, (l) => lines.push(l))).toBe(1);
+    expect(stream.getById(networkDecisionId(record(1).id, NET))).toBeNull();
+    expect(stream.list({ hintTag: "decision" })).toHaveLength(1);
+    expect(lines).toEqual([]);
   });
 
   it("writes nothing, and keeps its place, when the binding ends while a page is read", async () => {
