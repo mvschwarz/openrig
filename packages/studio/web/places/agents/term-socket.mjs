@@ -112,6 +112,9 @@ export function geometryFrame(data) {
   } catch { return null; }
 }
 
+/** Why Core held a composer submit back: a menu on the screen, text already in the input box, or other text that joined the words
+ *  while they were pasted (then they're at the prompt, unsubmitted). */
+const HELD_WHY = new Set(["choice_waiting", "draft_waiting", "words_changed"]);
 /** Core's held-input frame (routes/terminal-ws.ts): { why } from a binary frame {"type":"input","sent":false,"why":"choice_waiting"}, or null
  *  for anything else. @param {any} data an ArrayBuffer or a typed array */
 export function inputFrame(data) {
@@ -119,7 +122,7 @@ export function inputFrame(data) {
     const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
     if (!bytes || bytes.byteLength > 256) return null;
     const j = JSON.parse(new TextDecoder().decode(bytes));
-    return j?.type === "input" && j.sent === false && j.why === "choice_waiting" ? { why: j.why } : null;
+    return j?.type === "input" && j.sent === false && HELD_WHY.has(j.why) ? { why: j.why } : null;
   } catch { return null; }
 }
 

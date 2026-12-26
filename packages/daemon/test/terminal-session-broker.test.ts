@@ -204,6 +204,39 @@ describe("TerminalSessionBroker", () => {
     expect(calls).toEqual(["text:unread screen", "keys:Enter"]);
   });
 
+  it("test 3a3: the composer's words don't join text already in the input box, and Enter goes only for the words as sent", async () => {
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● The earlier turn was interrupted.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let screens: Array<string | null> = [];
+    let shown: string | null = null;
+    const capturePaneScreen = async () => (screens.length ? screens.shift()! : shown);
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    // A prompt Claude Code put back after an interrupt is in the box: the words don't go at all.
+    calls.length = 0; shown = box("Please use your AskUserQuestion tool now");
+    await expect(broker.input({ type: "text", text: "Reply with just the three words", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+    // It arrives while the words are pasted: the box settles on the two together, and Enter isn't pressed.
+    calls.length = 0; screens = [box("")]; shown = box("Reply with just the three worPlease use your AskUserQuestion tool nowds");
+    await expect(broker.input({ type: "text", text: "Reply with just the three words", submit: true })).rejects.toMatchObject({ code: "words_changed" });
+    expect(calls).toEqual(["text:Reply with just the three words"]);
+    // The words alone, drawn a read later: Enter goes.
+    calls.length = 0; screens = [box(""), box(""), box("Reply with just")]; shown = box("Reply with just the three words");
+    await broker.input({ type: "text", text: "Reply with just the three words", submit: true });
+    expect(calls).toEqual(["text:Reply with just the three words", "keys:Enter"]);
+    // A long paste Claude shows as its label: Enter goes.
+    calls.length = 0; screens = [box("")]; shown = box("[Pasted text #2 +3 lines]");
+    await broker.input({ type: "text", text: "a\nb\nc\nd", submit: true });
+    expect(calls).toEqual(["text:a\nb\nc\nd", "keys:Enter"]);
+    // A plain shell has no input box to read: as before.
+    calls.length = 0; screens = []; shown = "lead@box:~$ ";
+    await broker.input({ type: "text", text: "ls", submit: true });
+    expect(calls).toEqual(["text:ls", "keys:Enter"]);
+  });
+
   it("output reaches viewers as tmux writes it, not on the next poll", async () => {
     let file = "";
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ startPipePane: async (_n, f) => { file = f; fs.writeFileSync(f, ""); return { ok: true as const }; } }),

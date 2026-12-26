@@ -68,6 +68,7 @@ test("Core's held-input frame reaches onRefused; a fit or geometry frame doesn't
   assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why: "choice_waiting" })), { why: "choice_waiting" });
   assert.equal(inputFrame(bin({ type: "input", sent: true, why: "choice_waiting" })), null);
   assert.equal(inputFrame(bin({ type: "input", sent: false, why: "something else" })), null);
+  for (const why of ["draft_waiting", "words_changed"]) assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why })), { why });
   assert.equal(inputFrame(bin({ type: "fit", holder: null, you: false })), null);
   const sockets = [], fits = [], held = [];
   const term = { options: {}, onData() {}, write() {}, focus() {}, blur() {} };

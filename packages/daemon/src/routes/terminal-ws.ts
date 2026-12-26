@@ -299,7 +299,7 @@ export function registerTerminalWs(
           const reason = (error as { code?: unknown })?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
           // A viewer that reads control frames hears a held-back submit there (its page says it in words and keeps the words).
-          if (code === "choice_waiting" && subscriber?.refused) { subscriber.refused(code); return; }
+          if ((code === "choice_waiting" || code === "draft_waiting" || code === "words_changed") && subscriber?.refused) { subscriber.refused(code); return; }
           // Terminal frames are text, written directly by every viewer. Report to this sender only, without echoing input.
           try { subscriber?.send(`\r\n[OpenRig: terminal input was not sent (${code}).]\r\n`); } catch { /* disconnected */ }
         }

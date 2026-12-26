@@ -213,6 +213,13 @@ window.harness.run = async () => {
     check("held back by Core: the words come back to the box, and the page says a choice is waiting",
       cbox.value === "these words should be held back" && /waiting on a choice/.test(main().querySelector("#tcsaid")?.textContent ?? ""),
       JSON.stringify({ box: cbox.value, said: main().querySelector("#tcsaid")?.textContent }));
+    // Words joined by other text at the prompt stay there (unsubmitted): they don't come back to the box too.
+    cbox.value = "second words"; cform.requestSubmit();
+    await until(() => frames().some((f) => f.type === "text" && f.text === "second words"), 1000);
+    FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "input", sent: false, why: "words_changed" })).buffer });
+    await until(() => /other text joined them/.test(main().querySelector("#tcsaid")?.textContent ?? ""), 1000);
+    check("joined by other text at the prompt: the page says so, and the words don't come back to the box",
+      cbox.value === "" && /other text joined them/.test(main().querySelector("#tcsaid")?.textContent ?? ""), JSON.stringify({ box: cbox.value }));
   } else check("the composer is there in Type", false, "no #tcbox or #tcompose");
   ctrl?.abort(); main().replaceChildren();
   return out;

@@ -17,6 +17,8 @@ export const COMPOSER_WORDS = Object.freeze({
   down: "The terminal isn't connected, so nothing was sent.",
   waiting: (/** @type {string} */ n) => `${n} is waiting on a choice. Answer it first (Esc clears it), then send the picture.`,
   waitingWords: (/** @type {string} */ n) => `${n} is waiting on a choice, so your words weren't sent: Enter would pick an option. Answer it first (Esc clears it), then Send.`,
+  draftWords: (/** @type {string} */ n) => `${n}'s prompt already has text in it, so your words weren't sent: Enter would send both together. Clear it in the terminal, then Send.`,
+  joinedWords: (/** @type {string} */ n) => `Your words reached ${n}'s prompt, but other text joined them there, so Enter wasn't pressed. Check the terminal: send it from there, or clear it.`,
 });
 
 /** Whether the agent is waiting on a choice in its terminal: the roster's own "waiting" state, or the agent page's own rule for a

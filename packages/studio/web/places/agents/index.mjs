@@ -1627,10 +1627,12 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // Core reads the screen itself before the words and Enter go: a menu that came up before the agent's state says so holds them
       // back, and they come back to the box (unless the person has started writing something else).
       composerHeld = (why) => {
-        if (why !== "choice_waiting") return;
+        // Joined by other text at the prompt: the words are there already (unsubmitted), so they don't come back to the box too.
+        if (why === "words_changed") { sayC(COMPOSER_WORDS.joinedWords(a.name)); return; }
+        if (why !== "choice_waiting" && why !== "draft_waiting") return;
         if (!box.value && lastSent.words) box.value = lastSent.words;
         pictureWaiting = pictureWaiting || lastSent.picture;
-        sayC(COMPOSER_WORDS.waitingWords(a.name));
+        sayC(why === "draft_waiting" ? COMPOSER_WORDS.draftWords(a.name) : COMPOSER_WORDS.waitingWords(a.name));
       };
       form.onsubmit = async (e) => {
         e.preventDefault();

@@ -6,6 +6,7 @@ import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/t
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
 import { SEAT_PIN_WIDTH_OPTION, SEAT_PIN_HEIGHT_OPTION } from "../domain/terminal/tile-attach.js";
 import { classifyPaneActivity } from "../domain/session-transport.js";
+import { COLLAPSED_PASTE, composerRegion, inspectStartupStagedText, QUEUED_PLACEHOLDER } from "../domain/startup-submission-evidence.js";
 
 // OPR.0.4.0.38 - real-terminal session broker.
 //
@@ -54,14 +55,18 @@ export interface TerminalSubscriber {
   /** Present only for a viewer that asked for geometry: who holds "Fit to my phone" now (null: nobody) and whether it's this
    *  viewer. Told on every change. */
   fit?(holder: string | null, you: boolean, why?: string): void;
-  /** Present only for a viewer that asked for geometry: input from this viewer that wasn't written, and why (choice_waiting: its words
-   *  and Enter would have answered a menu on the screen). */
+  /** Present only for a viewer that asked for geometry: a composer submit from this viewer that was held back, and why: choice_waiting
+   *  (a menu on the screen), draft_waiting (text already in the input box) or words_changed (other text joined the words, which stay at
+   *  the prompt without Enter). */
   refused?(why: string): void;
 }
 
 /** The reasons the daemon's own screen reader gives for a menu waiting on the person: a question's choices, a permission, a hook's
  *  trust gate. Enter there picks an option. */
 const MENU_REASONS = new Set(["selection_prompt", "permission_prompt", "hook_trust_gate"]);
+/** How long a composer submit waits for its words to show in the input box before judging them: up to STAGED_READS reads, STAGED_READ_MS
+ *  apart. A box that stays empty that long gets its Enter (nothing joined the words); only other text holds it back. */
+const STAGED_READS = 8, STAGED_READ_MS = 40;
 
 /**
  * The subset of TmuxAdapter the broker drives. Declared structurally so the
@@ -434,6 +439,12 @@ export class TerminalSessionBroker {
         if (seen?.state === "attention" && MENU_REASONS.has(seen.reason)) {
           throw Object.assign(new Error("A menu is waiting on the screen, so the words weren't sent."), { code: "choice_waiting" });
         }
+        // Text already in the agent's input box would go with them (Claude Code puts a prompt back there when a turn is interrupted,
+        // and it can arrive a moment later): the words don't join it.
+        const before = screen ? composerRegion(screen).body : null;
+        if (before && before !== QUEUED_PLACEHOLDER) {
+          throw Object.assign(new Error("The agent's input box already has text in it, so the words weren't sent."), { code: "draft_waiting" });
+        }
       }
       const write = async () => {
         const result = msg.type === "keys"
@@ -443,6 +454,12 @@ export class TerminalSessionBroker {
         // The composer's Enter belongs to its words: pressed in the same guarded write, and never when the words didn't land
         // (an Enter on its own would submit whatever else sits at the prompt).
         if (msg.type === "text" && msg.submit === true) {
+          // Enter only for the words as sent: where the input box can be read and holds something else (text that arrived while they
+          // were pasted), Enter isn't pressed and the words stay there for the person to see. A box that can't be read (a shell, an
+          // agent without one) has no evidence either way, as before.
+          if (!(await this.stagedAsSent(msg.text))) {
+            throw Object.assign(new Error("Other text joined the words in the agent's input box, so Enter wasn't pressed."), { code: "words_changed" });
+          }
           const enter = await this.tmux.sendKeys(this.sessionName, ["Enter"]);
           if (!enter.ok) throw Object.assign(new Error(enter.message ?? "Enter was not sent."), { code: enter.code });
         }
@@ -450,6 +467,26 @@ export class TerminalSessionBroker {
       if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
       else await write();
     });
+  }
+
+  /** Whether the input box shows exactly `text` (or Claude's collapsed label for it), read a few times while the agent draws the paste.
+   *  True as well when the box can't be read at all. False only on evidence: a readable box that settled on something else. */
+  private async stagedAsSent(text: string): Promise<boolean> {
+    let last: string | null | undefined;
+    for (let i = 0; i < STAGED_READS; i++) {
+      if (i) await new Promise((r) => setTimeout(r, STAGED_READ_MS));
+      const screen = await this.tmux.capturePaneScreen(this.sessionName).catch(() => null);
+      if (!screen) return true;
+      if (inspectStartupStagedText(screen, text) === "staged") return true;
+      const body = composerRegion(screen).body;
+      // Claude shows a long paste as its label ("[Pasted text #2 +3 lines]"), with a count that can differ from the text's own: the
+      // label alone is the paste; other text beside it would make the body something else.
+      if (body === null || COLLAPSED_PASTE.test(body)) return true;
+      // Still empty, or still growing: the agent hasn't drawn the whole paste yet.
+      if (body === "" || body !== last) { last = body; continue; }
+      return false;
+    }
+    return last === "" || last === undefined;
   }
 
   /**
