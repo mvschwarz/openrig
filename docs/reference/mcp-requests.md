@@ -20,6 +20,18 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
 - **Judge a member by what the list records** (its label, `participant.app` and `participant.kind`), never by a product
   name. What the list doesn't record is unknown.
 
+## Asking a person to choose
+
+A decision for a person (`<name>@external`) with a few clear choices can carry `humanQuestions`, as `rig queue create
+--human-questions-file` does: 1–4 questions, each with 2–4 options (`id`, `label` up to 75 characters, `recommended` on
+at most one).
+
+- **Give each option a `then`:** one line on what happens next if the person picks it, in their terms (who does what, and
+  when), up to 160 characters. Slack lists it beside the option, and leaves it out when the message would be too long with
+  it. An option without one shows only its label.
+- Each answer is recorded on the item, and the item resolves once every question has one. A question set that doesn't fit
+  these limits fails with `invalid_human_questions` and its reason; nothing is written.
+
 ## Request IDs: one request, one id
 
 `rig_queue_create` accepts an id you choose (`qitemId`). Choose it before you send, and keep it.
