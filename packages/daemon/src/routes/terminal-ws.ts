@@ -12,7 +12,7 @@ import {
   type TerminalSubscriber,
   type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
-import { TalkGate, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { OutputClock, TalkGate, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
@@ -237,8 +237,9 @@ export function registerTerminalWs(
       let earlyFrameBytes = 0;
       // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter; its lines name this machine.
       let talk: TalkGate | null = null;
-      // When the pane last wrote to this viewer: Talk's sign that the agent is writing (a Codex answer streaming draws no "working" row).
-      let lastOutputAt = 0;
+      // When the pane last wrote to this viewer on its own: Talk's sign that the agent is writing (a Codex answer streaming draws no
+      // "working" row). The echo of this viewer's own frames isn't counted, or a Ctrl-C after typing would pass as if Codex were writing.
+      const outClock = new OutputClock();
       let sendTalk: ((frame: Record<string, unknown>) => void) | null = null;
       let frontTimer: ReturnType<typeof setTimeout> | null = null;
       const settings = c.get("settingsStore") as { resolveOne?: (k: string) => { value: unknown; source: string } | undefined } | undefined;
@@ -249,7 +250,8 @@ export function registerTerminalWs(
       let inputChain: Promise<void> = Promise.resolve();
 
       const handleFrame = (target: TerminalSessionBroker, data: string): Promise<void> => {
-        const run = inputChain.then(() => handleOne(target, data));
+        outClock.input();
+        const run = inputChain.then(() => handleOne(target, data)).finally(() => outClock.input());
         inputChain = run.catch(() => {});
         return run;
       };
@@ -263,6 +265,7 @@ export function registerTerminalWs(
             : msg.type === "text" && typeof msg.text === "string" ? { type: "text", text: msg.text } : null;
           if (input && talk && modeNow() === "talk") {
             const d = await talk.admit(input);
+            outClock.input();
             if (!d.ok) {
               if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel), ...(d.quiet ? { quiet: true } : {}) });
               else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
@@ -298,7 +301,7 @@ export function registerTerminalWs(
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
           // the seed, the fanout, honest session-death close, and cleanup.
           const sub: TerminalSubscriber = {
-            send: (data: string) => { lastOutputAt = Date.now(); try { ws.send(data); } catch { /* closed socket */ } },
+            send: (data: string) => { outClock.output(); try { ws.send(data); } catch { /* closed socket */ } },
             close: (code: number, reason: string) => { try { ws.close(code, reason); } catch { /* already closed */ } },
           };
           if (wantsGeometry) {
@@ -310,7 +313,7 @@ export function registerTerminalWs(
           if (wantsTalk) sendTalk = (frame) => { try { ws.send(new TextEncoder().encode(JSON.stringify(frame))); } catch { /* closed socket */ } };
           // Async so a tmux without these reads (or one that throws) fails open inside the gate, never failing the frame.
           talk = new TalkGate({
-            lastOutputAt: () => (lastOutputAt > 0 ? lastOutputAt : null),
+            lastOutputAt: () => outClock.last(),
             foreground: async () => (typeof tmux.getPaneCommand === "function" ? tmux.getPaneCommand(sessionName, true) : null),
             screen: async () => (typeof tmux.capturePaneContent === "function" ? tmux.capturePaneContent(sessionName, 20, undefined, true) : null),
             composer: async () => {
@@ -336,6 +339,8 @@ export function registerTerminalWs(
           // broker does not retain a dead subscriber (detach is idempotent).
           attached = b;
           if (closed) { b.detach(sub); return; }
+          // The seed screen answered this socket opening; it isn't the agent writing.
+          outClock.opened();
           // Drain any frames that arrived while attach was in flight, in order. The broker stays unset until the queue is
           // empty, so a frame that arrives during the drain is queued behind the earlier ones instead of passing them.
           while (earlyFrames.length > 0 && !closed) {

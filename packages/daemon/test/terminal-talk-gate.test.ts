@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { TalkGate, TALK_WORDS, talkLine, type TalkProbe } from "../src/terminal/talk-gate.js";
+import { OutputClock, TalkGate, TALK_WORDS, talkLine, type TalkProbe } from "../src/terminal/talk-gate.js";
 import { composerShellMode } from "../src/domain/composer-prompts.js";
 import { readTerminalMode, writeTerminalMode } from "../src/domain/terminal/terminal-mode.js";
 
@@ -444,5 +444,62 @@ describe("TalkGate: Codex streaming its answer (Codex pass 3)", () => {
     // No output reading (an older broker): judged by the screen, as before.
     const h = new TalkGate({ foreground: async () => "codex", screen: async () => screen, composer: async () => "" }, () => t);
     expect(await h.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+  });
+});
+
+describe("TalkGate + OutputClock: the echo of the person's own keys isn't Codex writing (review round, Codex pass 3)", () => {
+  // As terminal-ws drives it: input() when a frame arrives and when it's done, output() for each frame the pane sends this viewer.
+  const setup = () => {
+    let t = 10_000, composer = "";
+    const clock = new OutputClock(() => t);
+    const screen = () => ["• done", "", `› ${composer}`, "", "  model-x default · ~/project"].join("\n");
+    const g = new TalkGate({ foreground: async () => "codex", screen: async () => screen(), composer: async () => composer, lastOutputAt: () => clock.last() }, () => t);
+    clock.opened();
+    const send = async (msg: Parameters<TalkGate["admit"]>[0], after: string) => {
+      clock.input(); const d = await g.admit(msg); clock.input();
+      if (d.ok) composer = after;
+      t += 40; clock.output();   // the pane redraws for it
+      return d;
+    };
+    return { clock, g, send, wait: (ms: number) => { t += ms; } };
+  };
+
+  it("draft 'hello', Ctrl-C clears it (Codex redraws), Ctrl-C 300 ms later at the empty composer is refused", async () => {
+    const { send, wait } = setup();
+    wait(5_000);
+    let typed = "";
+    for (const ch of "hello") { typed += ch; expect(await send({ type: "text", text: ch }, typed)).toEqual({ ok: true }); wait(80); }
+    expect(await send({ type: "keys", keys: ["C-c"] }, "")).toEqual({ ok: true });
+    wait(260);
+    expect(await send({ type: "keys", keys: ["C-c"] }, "")).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+  });
+
+  it("a key and Backspace (both echoed), then Ctrl-C within 1.5 s is refused", async () => {
+    const { send, wait } = setup();
+    wait(5_000);
+    expect(await send({ type: "text", text: "x" }, "x")).toEqual({ ok: true });
+    wait(150);
+    expect(await send({ type: "keys", keys: ["BSpace"] }, "")).toEqual({ ok: true });
+    wait(300);
+    expect(await send({ type: "keys", keys: ["C-c"] }, "")).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+  });
+
+  it("an answer streaming after Enter still lets Ctrl-C through: output well past the echo, with no keys from this viewer", async () => {
+    const { clock, send, wait } = setup();
+    expect(await send({ type: "text", text: "tell me a story" }, "tell me a story")).toEqual({ ok: true });
+    expect(await send({ type: "keys", keys: ["Enter"] }, "")).toEqual({ ok: true });
+    for (let i = 0; i < 20; i++) { wait(100); clock.output(); }   // Codex writes its answer for 2 s
+    wait(100);
+    expect(await send({ type: "keys", keys: ["C-c"] }, "")).toEqual({ ok: true });
+  });
+
+  it("the seed screen before the socket is attached isn't counted as writing", async () => {
+    let t = 10_000;
+    const clock = new OutputClock(() => t);
+    clock.output();   // the seed, during attach
+    t += 600; clock.opened();
+    expect(clock.last()).toBeNull();
+    t += 600; clock.output();
+    expect(clock.last()).toBe(t);
   });
 });

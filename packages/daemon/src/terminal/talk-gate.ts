@@ -38,8 +38,9 @@ export interface TalkProbe {
   /** The agent's composer input as Core's composer reader sees it (session-transport inspectComposerInput: the input box at the cursor,
    *  a dim suggestion left out): "" when it's empty, its text, or null when it can't be read. Optional: without it, "unknown". */
   composer?(): Promise<string | null>;
-  /** When the pane last wrote output to this viewer (ms, the broker's stream), or null when unknown. Optional: a Codex answer streaming
-   *  draws no "esc to interrupt" row after its first moments, so recent output is how Talk knows it's working. */
+  /** When the pane last wrote output to this viewer on its own (ms, the broker's stream; OutputClock leaves out the echo of this viewer's
+   *  own input), or null when unknown. Optional: a Codex answer streaming draws no "esc to interrupt" row after its first moments, so
+   *  recent output is how Talk knows it's working. */
   lastOutputAt?(): number | null;
 }
 
@@ -75,6 +76,25 @@ const EXIT_ARMED = /ctrl\s*[-+]?\s*c\s+again\s+to\s+(exit|quit)/i;
 const SECOND_CTRL_C = "a second Ctrl-C";
 /** Output this recent means the agent is writing (an answer streaming): a Ctrl-C then stops it, never quits it. */
 const WRITING_MS = 1500;
+/** Output this soon after one of this viewer's own frames is the pane answering it (the echo of a key, the redraw after a Ctrl-C clears a
+ *  draft, a scroll or the seed at open), not the agent writing. */
+const ECHO_MS = 500;
+
+/** When the pane last wrote on its own, for TalkProbe.lastOutputAt: output that isn't within ECHO_MS of this viewer's own input. Another
+ *  viewer's typing still counts as writing; that only lets a Ctrl-C through, as before this check. */
+export class OutputClock {
+  private inAt = 0;
+  private outAt = 0;
+  private open = false;
+  constructor(private readonly now: () => number = Date.now) {}
+  /** The socket is attached: what came before (the seed screen) answered the opening, and isn't counted. */
+  opened(): void { this.open = true; this.inAt = this.now(); }
+  /** This viewer did something the pane answers: a key or text frame (passed or refused), a scroll. */
+  input(): void { this.inAt = this.now(); }
+  /** The pane wrote to this viewer. */
+  output(): void { const t = this.now(); if (this.open && t - this.inAt >= ECHO_MS) this.outAt = t; }
+  last(): number | null { return this.outAt > 0 ? this.outAt : null; }
+}
 /** A Ctrl-C this soon after one that passed, at an idle prompt, is the harness's quit (before its "again to exit" line is even drawn). */
 const SECOND_CTRL_C_MS = 1000;
 /** The harness is working (Ctrl-C there stops the work): Claude Code and Codex both say "esc to interrupt" while they run. */
