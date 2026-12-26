@@ -1003,6 +1003,43 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendKeys).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["an approval on screen", CODEX_APPROVAL],
+    ["a pending request the screen can't settle", "\n\n"],
+  ])("a turn that starts during the enlarged read doesn't lift %s", async (_case, screen) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "", started = false;
+    const read = async () => {
+      if (height < 24) return "\n\n";
+      if (!started) {
+        started = true;
+        agentActivityStore.recordHookEvent({ runtime: "codex", sessionName: seat, hookEvent: "UserPromptSubmit",
+          occurredAt: fixedNow.toISOString(), now: fixedNow });
+      }
+      return screen;
+    };
+    const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: read,
+    });
+    const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", { force: true });
+    expect(started).toBe(true);
+    expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
   it("a clock-stale pending permission still fails safe on an unreadable pane", async () => {
     const fixedNow = new Date("2026-10-11T05:00:00.000Z");
     const seat = seedCodexSeat();

@@ -5748,8 +5748,10 @@ export class SessionTransport {
           && (latestHookPermissionPending(latest, input.runtime) || latestHookWaitsOnPerson(latest, input.runtime))) {
         return { ...latest, state: "needs_input" };
       }
-      // Nor is a turn that started meanwhile.
-      if (latest && latest.eventSeq !== hookActivity?.eventSeq && latest.evidenceSource === "runtime_hook"
+      // Nor is a turn that started meanwhile. It lifts no hold: a prompt on screen, or a request the screen can't settle.
+      const held = probe.state === "needs_input" || (probe.state === "unknown"
+        && (permissionPending || (hookActivity != null && latestHookWaitsOnPerson(hookActivity, input.runtime))));
+      if (!held && latest && latest.eventSeq !== hookActivity?.eventSeq && latest.evidenceSource === "runtime_hook"
           && latest.stale !== true && latest.state === "running" && this.hookFreshForSend(latest, this.now())) {
         return latest;
       }
