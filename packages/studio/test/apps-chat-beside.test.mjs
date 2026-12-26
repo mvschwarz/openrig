@@ -40,7 +40,7 @@ test("chatOf: an unknown seat opens it with no one picked: a choice of the agent
   const v = await chatOf("ghost@nowhere", ctxFor(ROSTER, peeks), new AbortController().signal);
   assert.deepEqual(v.head, { kind: "Talk to", name: "an agent" });
   const h = toHtml(v.tpl);
-  assert.match(h, /data-app-chat-pick/); assert.match(h, new RegExp(AWORDS.chatPickLine.replace(/[?]/g, "\\?")));
+  assert.match(h, /data-app-chat-pick/); assert.ok(h.includes(AWORDS.chatPickLine), "the choice line");
   assert.match(h, /data-app-chat-agent="keeper@team">keeper<\/button>/); assert.match(h, /data-app-chat-agent="lead@team">lead<\/button>/);
   assert.doesNotMatch(h, /quiet@team/, "only agents with a conversation to show");
   const none = await chatOf("-", ctxFor({ agents: [ROSTER.agents[2]] }), new AbortController().signal);
