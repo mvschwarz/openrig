@@ -71,7 +71,7 @@ test("undo: the current change, by its revision, as the person; anything else sa
 
 // The page (web/places/settings/notes.mjs) and its route.
 import settingsPlace from "../web/places/settings/index.mjs";
-import { bringTpl, BRING_WORDS } from "../web/places/settings/notes.mjs";
+import { bringTpl, BRING_WORDS, doneWords } from "../web/places/settings/notes.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
 test("the route: /notes is mine, /notes/<id> someone's; the machines' pages are as before", () => {
@@ -186,4 +186,16 @@ test("the host sends a notes change as the person acting, for anyone's notes; ne
   await fetch(`http://127.0.0.1:${cfg.port}/api/places/settings/`);
   assert.deepEqual(got, [200, 200, 403, 403]);
   assert.deepEqual(sent, [["PUT", "/api/gateway/human/maya/notes", "rosa@external"], ["POST", "/api/gateway/human/maya/notes/undo", "maya@external"]]);
+});
+
+// A teammate's change whose update to the person couldn't be filed: saved, and said, never a plain "Saved." beside "is told each time".
+test("a change the person couldn't be told of says so, and tells the one who made it to tell them", async () => {
+  const r = await run("POST", "/notes/save", { viewer: { entityId: "maya", actorEntityId: "rosa" },
+    daemon: core({ put: { status: 200, body: { ok: true, changed: true, revision: "def456", previous: "abc123", told: false } } }), body: { person: "maya", text: "x", expect: "abc123" } });
+  assert.equal(r.code, 200); assert.equal(r.body.told, false);
+  assert.equal((await run("POST", "/notes/save", { body: { person: "maya", text: "x", expect: "abc123" } })).body.told, null, "nobody to tell: null");
+  assert.equal(doneWords({ ok: true, told: false }, "Maya", BRING_WORDS.saved), BRING_WORDS.notTold("Maya"));
+  assert.equal(BRING_WORDS.notTold("Maya"), "Saved, but Maya couldn't be told just now. Tell them yourself.");
+  assert.equal(doneWords({ ok: true, told: "qitem-1" }, "Maya", BRING_WORDS.saved), BRING_WORDS.saved);
+  assert.equal(doneWords({ ok: true, told: null }, "Maya", BRING_WORDS.undone), BRING_WORDS.undone);
 });

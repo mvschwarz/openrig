@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -85,6 +85,18 @@ describe("each notes change has its own id", () => {
     writePersonNotes("maya.archive", { text: "overwritten\n", by: "maya.archive@external", kind: "person", reason: "" }, home);
     expect(readFileSync(personNotesPaths("maya", home).archive, "utf8")).toContain("maya's observation, never deleted");
     expect(personNotesPaths("maya", home).dir).toBe(join(home, "gateway", "notes", "maya"));
+  });
+
+  // The notes go with the person on a best-effort basis: a notes folder that can't move never turns a done removal into "failed".
+  it("removing a person whose notes folder can't be moved still removes them, and says so truly", () => {
+    writePersonNotes("rosa", { text: "- Bring Rosa refunds.\n", by: "operator-agent@kernel", kind: "distill", reason: "r" }, home);
+    const dir = personNotesPaths("rosa", home).dir;
+    chmodSync(dir, 0o500);   // a folder without write permission can't be moved to another folder
+    try {
+      const r = removeHumanFragment("rosa", { inflight: [] }, home);
+      expect(r).toMatchObject({ ok: true });
+      expect(readdirSync(join(home, "gateway", "humans", ".archive")).some((f) => f.startsWith("rosa.") && f.endsWith(".yaml"))).toBe(true);
+    } finally { chmodSync(dir, 0o700); }
   });
 
   it("removing a person archives their notes; someone re-added under the id starts with none", async () => {

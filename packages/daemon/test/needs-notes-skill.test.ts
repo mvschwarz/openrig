@@ -84,6 +84,17 @@ describe("needs-notes: gather", () => {
     expect(gather(() => { throw new Error("daemon down"); })).toMatchObject({ error: expect.stringContaining("daemon down") });
   });
 
+  // Notes emptied by an Undo or a clear have a real revision: gather never tells the distill to expect "" for them.
+  it("emptied notes give their revision, never an empty expectation", () => {
+    const notes = { maya: { ok: true, text: "", revision: "0123456789abcdef", bytes: 0,
+      last: { revision: "0123456789abcdef", at: "2026-12-10T00:00:00.000Z", by: "maya@external", kind: "undo", reason: "" }, history: [] } };
+    const signals = { maya: read([card({ answer: { words: "ok" }, createdAt: "2026-12-11T00:00:00.000Z" })]) };
+    const text = gatherText(gather(fakeRig({ people: [maya], notes, signals }), { now: NOW }));
+    expect(text).toContain("Their notes are empty now (revision 0123456789abcdef; last changed 2026-12-10T00:00:00.000Z by maya@external, undo).");
+    expect(text).not.toContain('pass --expect ""');
+    expect(text).toContain('--expect "0123456789abcdef"');
+  });
+
   // Exactly her lines: the ones a version she saved added, still in the notes now; never a distill's line she only kept.
   it("names the lines the person wrote, not the distill's lines around them", () => {
     const v = (kind: string, text: string, at: string) => ({ revision: at, at, by: kind === "person" ? "maya@external" : "operator-agent@kernel", kind, reason: "", text });
