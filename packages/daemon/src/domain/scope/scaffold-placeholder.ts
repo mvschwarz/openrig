@@ -102,7 +102,7 @@ export function isAuthoredContractSection(b: string | null): boolean {
   if (b === null) return false;
   let body = b, prev: string;
   do { prev = body; body = body.replace(/<!--[\s\S]*?(?:-->|$)/g, ""); } while (body !== prev);
-  return body.trim() !== "" && !isPristineScaffoldSection(b);
+  return body.trim() !== "" && !isPristineScaffoldSection(body);
 }
 
 /** KI-5.3-2 second-face follow-up (row e69daaef; r1 A3 confirmed) — the ONE

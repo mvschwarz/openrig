@@ -278,4 +278,12 @@ describe("isAuthoredContractSection", () => {
     expect(isAuthoredContractSection("<!-- unclosed")).toBe(false);
     expect(isAuthoredContractSection("- [ ] A real promise. <!-- proof-item: a -->")).toBe(true);
   });
+
+  it("the pristine scaffold placeholder with a comment beside it authors nothing, as the placeholder alone doesn't", async () => {
+    const { isAuthoredContractSection, isPristineScaffoldSection } = await import("../src/domain/scope/scaffold-placeholder.js");
+    expect(isPristineScaffoldSection("- [ ] [One promised deliverable]")).toBe(true);
+    expect(isAuthoredContractSection("- [ ] [One promised deliverable]")).toBe(false);
+    expect(isAuthoredContractSection("<!-- a note -->\n- [ ] [One promised deliverable]")).toBe(false);
+    expect(isAuthoredContractSection("- [ ] [One promised deliverable] <!-- proof-item: a -->")).toBe(false);
+  });
 });

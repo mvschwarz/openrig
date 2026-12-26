@@ -1006,6 +1006,12 @@ describe("a SPEC in Studio's plan shape (## Requirements with R items)", () => {
     }
   });
 
+  it("a Proof contract holding the scaffold placeholder and a comment authors nothing: the R list stays DELIVERED's promises", () => {
+    const readme = spec("- R1. Book a class. Observable: it shows.") + "\n## Proof contract\n\n<!-- checkboxes go here -->\n- [ ] [One promised deliverable]\n";
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme }));
+    expect(r.delivered.items.map((i) => i.promised.text)).toEqual(["Book a class."]);
+  });
+
   it("a number names the R at that position, even when another R's promise is that number", () => {
     const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, artifacts: [artifact({ artifactType: "qa", evidences: ["2"] })],
       readme: spec("- R1. 2 **Observable:** the number shows.\n- R2. Cancel it. Observable: the place frees.") }));
