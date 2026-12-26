@@ -464,6 +464,9 @@ type RepairQueue = {
  *  failure is logged and noted, never thrown. */
 export function wireContextRepairAnswers(eventBus: Pick<EventBus, "subscribe">, queue: RepairQueue, deps: () => CheckDeps): () => void {
   const accepted = (card: RepairCard | null | undefined) => !!card && repairAnswerOf(card)?.optionId === ACCEPT_OPTION;
+  // What an Accept did, by card, for the answer that comes back after it: a card closed by a relayed answer takes no more notes, and a
+  // repair no longer kept here leaves no record to read the reason from. Kept only until that answer arrives.
+  const outcomes = new Map<string, { note: string; why: string | null }>();
   return eventBus.subscribe((event) => {
     // A person's answer arrives as a click on the card (answer_recorded), or as their words relayed by an agent, which closes the card
     // with closureReason "relayed-answer" and keeps the answer in its relay journal, not in humanAnswers.
@@ -477,7 +480,7 @@ export function wireContextRepairAnswers(eventBus: Pick<EventBus, "subscribe">, 
       try {
         const answer = repairAnswerOf(row);
         const result = applyRepair(deps(), id, answer?.by ?? event.actorSession ?? null, "needs-you");
-        if (!result.ok && result.code !== "not_found") {
+        if (!result.ok) {
           try {
             const file = nodePath.join(repairsDir(deps().openrigHome), `${id}.json`);
             const kept = readRepair(deps(), id);
@@ -487,14 +490,17 @@ export function wireContextRepairAnswers(eventBus: Pick<EventBus, "subscribe">, 
         note = result.ok
           ? `Applied repair ${id}${answer?.relayedBy && answer.by ? ` for ${answer.by} (their answer relayed by ${answer.relayedBy})` : ""}: ${result.repair.summary} ${result.gone ? "Checked again: that gap is gone." : "Checked again: the gap is still there."} ${result.takesEffect} To undo it: rig context repair undo ${id}.`
           : `Repair ${id} wasn't applied: ${result.message}`;
+        outcomes.set(event.qitemId, { note, why: result.ok ? null : result.message });
       } catch (e) {
         note = `Repair ${id} wasn't applied: ${(e as Error).message}`;
+        outcomes.set(event.qitemId, { note, why: (e as Error).message });
       }
+      if (outcomes.size > 200) outcomes.delete(outcomes.keys().next().value!);
       try { queue.appendNotesIfLive(event.qitemId, OPENRIG_SENDER, [note]); } catch { /* the outcome is on the repair's record */ }
       console.info("[context-repair]", JSON.stringify({ qitemId: event.qitemId, repair: id, note: note.slice(0, 200) }));
       return;
     }
-    if (event.type === "queue.created" && event.destinationSession === OPENRIG_SENDER) {
+    if (event.type === "queue.created") {
       const qitemId = event.qitemId;
       // After the create's own write settles: closing it inside its announcement would nest a write in that one.
       void Promise.resolve().then(() => {
@@ -502,10 +508,18 @@ export function wireContextRepairAnswers(eventBus: Pick<EventBus, "subscribe">, 
         const card = answer?.replyTo ? queue.getById(answer.replyTo) : null;
         const id = repairIdOf(card?.tags);
         if (!answer || !card || !id || answer.state !== "pending") return;
+        const outcome = outcomes.get(answer.replyTo!) ?? null;
+        outcomes.delete(answer.replyTo!);
+        // A seat proposed it: the answer is that seat's to act on, so it stays open and gets the outcome as a note.
+        if (answer.destinationSession !== OPENRIG_SENDER) {
+          if (accepted(card) && outcome) queue.appendNotesIfLive(qitemId, OPENRIG_SENDER, [outcome.note]);
+          return;
+        }
         const repair = readRepair(deps(), id);
         const resolution = !accepted(card) ? `Not now: repair ${id} wasn't applied, and nothing changed.`
           : repair?.applied ? `Accepted: repair ${id} was applied${repair.applied.gone ? ", and the gap is gone" : ", though the check still finds the gap"}.`
-          // The why, from the repair's record: a card a relayed answer closed takes no more notes, so this answer carries it.
+          // The why: a card a relayed answer closed takes no more notes, so this answer carries it.
+          : outcome?.why ? `Accepted, but repair ${id} wasn't applied: ${outcome.why}`
           : repair?.refused?.message ? `Accepted, but repair ${id} wasn't applied: ${repair.refused.message}`
           : `Accepted, but repair ${id} wasn't applied: the card's history says why.`;
         queue.update({ qitemId, actorSession: OPENRIG_SENDER, state: "done", closureReason: "no-follow-on", resolution });
