@@ -9,7 +9,7 @@
 // UNMODIFIED in use-scope-markdown.test.tsx.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderHook, waitFor, cleanup } from "@testing-library/react";
+import { act, renderHook, waitFor, cleanup } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
 import { useScopeMarkdown } from "../src/hooks/useScopeMarkdown.js";
@@ -50,6 +50,21 @@ async function settle(scope: string | null) {
 }
 
 describe("useScopeMarkdown — discriminated state matrix (R1)", () => {
+  it.each([false, true])("keeps a disabled scope idle with cached roots and cached content=%s", async cachedContent => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["files", "roots"], { roots: [WS] });
+    if (cachedContent) client.setQueryData(["files", "read", WS.name, "missions/m/PROGRESS.md"], {
+      content: "previous local content", mtime: "2026-12-15T00:00:00Z",
+    });
+    fetchSpy.mockResolvedValue(new Response("missing", { status: 404 }));
+    const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children);
+    const { result } = renderHook(() => useScopeMarkdown(SCOPE, "PROGRESS.md", { enabled: false }), { wrapper });
+    await act(async () => {});
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(result.current.state).toBe("idle");
+    expect(result.current.content).toBeNull();
+    expect(result.current.resolved).toBeNull();
+  });
   it("read 404 → state 'absent' (genuine absence), unavailable=true", async () => {
     fetchSpy.mockImplementation(async (url: string) => {
       if (url.startsWith("/api/files/roots")) return rootsOk();
