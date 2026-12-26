@@ -698,3 +698,39 @@ test("a multi-question ask whose earlier part was answered in words (Core keeps 
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.decision.decision, "Change: Only weekdays; The team", "the earlier words aren't dropped from what was decided");
 });
+
+test("a stale pick from another tab for a question Core already holds never replaces what Core holds in the saved Decision", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  // Another tab answered "when" in words; this tab still carries its old pick "Now" for it and finishes "who". Studio didn't send "when".
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer",
+    ask: { intent: "decision", questions: qs, answers: { when: { kind: "typed-reply", text: "Change: Only weekdays", placement: "explicit" } } } };
+  const r = await recordFromAnswer(core.d, { it, choices: { when: "now", who: "team" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.decision.decision, "Change: Only weekdays; The team", "what Core holds for it, not the tab's old pick");
+  // A pick Core already holds, and a different stale pick for it: Core's wins too.
+  const picked = await recordFromAnswer(core.d, { it: { ...it, id: "q-picked", ask: { ...it.ask, answers: { when: "change" } } }, choices: { when: "now", who: "me" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(picked.decision.decision, "Change; Me");
+});
+
+test("a Decision too long for its line keeps every pick there, shortens only the words (marked), and keeps the person's full words", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  const long = `Change: ${"Only on weekdays, and never during the close. ".repeat(16).trim()}`;
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer",
+    ask: { intent: "decision", questions: qs, answers: { when: { kind: "typed-reply", text: long, placement: "explicit" } } } };
+  const r = await recordFromAnswer(core.d, { it, choices: { who: "team" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.ok(long.length + "; The team".length > 600, "the joined answer is over the line's 600");
+  assert.ok(r.decision.decision.length <= 600, r.decision.decision.length);
+  assert.ok(r.decision.decision.endsWith("…; The team"), "the later pick stays whole, and the shortened words say so");
+  assert.equal(r.decision.words, long, "the record keeps every word the person wrote");
+  // A typed answer alone, too long for the line, is kept whole in the words too.
+  const typed = "We ship on weekdays only. ".repeat(30).trim();
+  const t = await recordFromAnswer(core.d, { it: { ...it, id: "q-typed", ask: { intent: "decision", questions: [] } }, text: typed, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(t.ok, true, JSON.stringify(t));
+  assert.ok(t.decision.decision.length <= 600 && t.decision.decision.endsWith("…"));
+  assert.equal(t.decision.words, typed);
+});

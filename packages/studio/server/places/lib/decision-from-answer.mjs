@@ -8,22 +8,46 @@ import { oneLine, proposalOf, REACH, reachScope, areaKey } from "./decision-reco
 // ONE title rule for the card's "Saves as" and the record (a pure module, importable from both sides).
 import { savedTitle, subjectOf, decisionText } from "../../../web/places/needs/decision-title.mjs";
 
+const DECISION_LINE = 600;
+const cut = (/** @type {string} */ t, /** @type {number} */ n) => (t.length <= n ? t : `${t.slice(0, Math.max(0, n - 1)).replace(/\s+\S*$/, "") || t.slice(0, n - 1)}…`);
+
+/** The Decision line for these answers (picks and earlier words, or a typed answer alone), within DECISION_LINE: picks are never cut;
+ *  the words share what the picks leave. @param {Array<{ pick?: string, said?: string }>} parts @param {string} typed */
+function fitDecision(parts, typed) {
+  const full = decisionText(parts.map((x) => x.pick ?? x.said), typed);
+  if (full.length <= DECISION_LINE) return full;
+  if (!parts.length) return cut(full, DECISION_LINE);
+  const one = parts.map((x) => ({ ...x, said: x.said === undefined ? undefined : decisionText([x.said]) }));
+  const saidCount = one.filter((x) => x.said !== undefined).length;
+  const room = DECISION_LINE - one.reduce((n, x) => n + (x.pick?.length ?? 0), 0) - 2 * (one.length - 1);
+  const each = saidCount ? Math.floor(room / saidCount) : 0;
+  return cut(decisionText(one.map((x) => x.pick ?? cut(/** @type {string} */ (x.said), each))), DECISION_LINE);
+}
+
 /** The record for an answered item. `choices` {questionId: optionId} or `text` (a typed answer); `edit` the person's edits from the card
  *  ({ title?, kind?, reason? }). Returns writeRecord's answer, or { ok: false, why } without writing. */
 export async function recordFromAnswer(daemon, { it, choices, text, edit, person, name, actor, now = Date.now() }) {
   if (!it?.id || it.ask?.intent === "update") return { ok: false, why: "not a decision" };
   const qs = it.ask?.questions ?? [];
   // A multi-question ask answered over several requests records every answer, in question order: Core's recorded answers
-  // (the item's ask.answers, read before this one) plus this request's choices.
-  const picked = { ...(it.ask?.answers && typeof it.ask.answers === "object" ? it.ask.answers : {}), ...(choices && typeof choices === "object" ? choices : {}) };
+  // (the item's ask.answers, read before this one) plus this request's choices for the questions still open. A question Core already
+  // held an answer for wasn't sent again (needs.mjs), so a pick a tab still carries for it (another tab answered it since) never
+  // replaces what Core holds.
+  const picked = { ...(choices && typeof choices === "object" ? choices : {}), ...(it.ask?.answers && typeof it.ask.answers === "object" ? it.ask.answers : {}) };
   // A part answered in words (an earlier request's pick with words, kept by Core as a typed reply, "<label>: <words>") is recorded as
-  // those words, at its question's place; this request's own pick for a question wins.
-  const sentNow = choices && typeof choices === "object" ? choices : {};
-  const chosen = qs.map((q) => { const v = picked[q.id];
-    if (typeof v === "string") return q.options?.find((x) => x.id === v)?.label;
-    return !(q.id in sentNow) && v && typeof v === "object" && typeof v.text === "string" && v.text.trim() ? v.text.trim() : undefined; }).filter(Boolean);
-  const decision = decisionText(chosen, typeof text === "string" ? text : "");
+  // those words, at its question's place.
+  const parts = qs.map((q) => { const v = picked[q.id];
+    if (typeof v === "string") { const label = q.options?.find((x) => x.id === v)?.label; return label ? { pick: label } : null; }
+    return v && typeof v === "object" && typeof v.text === "string" && v.text.trim() ? { said: v.text.trim() } : null; })
+    .filter((x) => x !== null);
+  const chosen = parts.map((x) => x.pick ?? x.said);
+  const typed = typeof text === "string" ? text : "";
+  // The Decision line holds 600 characters. When the answer is longer, every pick stays whole and only the person's words are
+  // shortened, marked with "…"; the record's words keep all of them, so nothing they wrote is lost.
+  const decision = fitDecision(parts, typed);
   if (!decision) return { ok: false, why: "no answer to record" };
+  const said = [...parts.flatMap((x) => (x.said ? [x.said] : [])), ...(chosen.length && typed.trim() ? [typed.trim()] : [])];
+  const words = said.length ? said.join("\n") : decisionText(chosen, typed).length > DECISION_LINE ? typed.trim() : "";
   const prop = proposalOf(it.ask?.detail, it.body);
   // The card sends back the proposal as its title when the person didn't touch it, so an unchanged topic is completed too.
   const title = savedTitle({ proposal: prop, sent: edit?.title, decision, subject: subjectOf(it.title, it.ask?.questions?.[0]?.question) });
@@ -45,10 +69,10 @@ export async function recordFromAnswer(daemon, { it, choices, text, edit, person
   const scope = reachScope(area, kind === "standing" ? (REACH.includes(edit?.reach) ? edit.reach : "mission") : "slice");
   invalidateDecisions();   // the next read shows it (and again after the write)
   const written = await writeRecord(daemon, {
-    title, decision: decision.slice(0, 600), reason: oneLine(edit?.reason ?? "").slice(0, 600), kind,
+    title, decision, reason: oneLine(edit?.reason ?? "").slice(0, 600), kind,
     "decided-by": name, "decided-by-id": person.entityId, at: new Date(now).toISOString(), "asked-by": asker, source: it.id,
     project: scope.project, mission: scope.mission, slice: scope.slice, "asked-in": areaKey(area),
-    rig: asker ? asker.split("@")[1] : undefined, words: chosen.length ? (typeof text === "string" ? text : "") : "",
+    rig: asker ? asker.split("@")[1] : undefined, words,
   }, actor);
   invalidateDecisions();
   return written;

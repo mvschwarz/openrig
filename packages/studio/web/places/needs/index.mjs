@@ -496,6 +496,7 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
   : Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
 // "Answered · just now" (the card turns in place the moment the answer is in).
 const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${
+  n.wordsDropped ? html`<p class="warn" role="status" data-words-dropped>${ANSWER_WORDS.wordsDropped}</p><blockquote class="nd-unsent">${n.wordsDropped}</blockquote><button class="or-link" type="button" data-copy=${n.wordsDropped}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
   n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
@@ -506,7 +507,8 @@ const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-an
 /** An answer's own states on the card: pressed, and refused with no reason of the server's. */
 export const ANSWER_WORDS = Object.freeze({ sending: "Sending…",
   // A page loaded before this Studio was changed back to one that can't send words with a pick: nothing goes, and the words stay.
-  reloadForWords: "Your words can't go with a choice from this page any more. Reload the page, then answer again; your words are kept.", notSent: "Not sent. Try again.",
+  reloadForWords: "Your words can't go with a choice from this page any more. Reload the page, then answer again; your words are kept.",
+  wordsDropped: "Your choice was recorded, but your words didn't go with it. Copy them and send them as a reply.", notSent: "Not sent. Try again.",
   // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
   answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo",
   // Picks and the person's own words, on a card with several questions: the words answer one of them (Core holds a pick or words per
@@ -1623,14 +1625,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // given there, never as a failure; nothing was sent.
       const was = !landed && !res.ok && res.outcome === "changed" && res.already && typeof res.already.place === "string" ? res.already : null;
       const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === keyOf(i)), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null;
-      const notSent = !landed && !was && !res.ok && res.outcome === "changed" && res.item?.open === false;
+      // A refusal after part of the answer went (another tab answered the rest in between) that left the ask closed is kept the same way:
+      // the card leaves the list, so its unsent words stay here, with Copy.
+      // Picks with words that a server without words-with-picks took (a rollback after this page read the list): Core holds the bare
+      // option for the words' question, so the words went nowhere. The answer stands; the words stay on its receipt, with Copy.
+      const dropped = res.ok && typeof body.textFor === "string" && typeof body.text === "string" && body.text.trim()
+        && typeof res.item?.ask?.answers?.[body.textFor] === "string" ? body.text.trim() : "";
+      const notSent = !landed && !was && !res.ok && (res.outcome === "changed" || res.partlySent === true) && res.item?.open === false;
       // An answer in the person's own words may be one of Your replies now, confirmed on its first send or found landed on a retry: its
       // count is read again on the next sidebar draw (the sidebar reads it only while it has none).
       if (closed && typeof body.text === "string" && body.text.trim()) { primingReplies = null; repliesCount = null; }
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
-        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(dropped ? { wordsDropped: dropped } : {}), ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
           ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),
@@ -1725,7 +1733,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const pressAnswer = (/** @type {any} */ it, /** @type {string} */ q, /** @type {string} */ o, /** @type {() => void} */ before = () => {}) => {
       const k = keyOf(it), typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.value;
       if (typeof typed === "string") notes.set(`own:${k}`, typed);
-      if (deciding.has(k) || holds.has(k)) return;
+      // sendingNow outlives the page (deciding doesn't): an answer still on its way from before a navigation refuses a second one.
+      if (deciding.has(k) || holds.has(k) || sendingNow.has(k)) return;
       const own = String(notes.get(`own:${k}`) ?? "").trim(), shown = foldShown(k, own);
       // A server that doesn't say it sends words with a pick (an older one, after a rollback) would send the pick alone: nothing goes.
       if (own && d?.wordsWithPicks !== true) { notes.set(k, { outcome: "refused", why: ANSWER_WORDS.reloadForWords }); draw(); return; }

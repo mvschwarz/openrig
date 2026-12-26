@@ -210,6 +210,18 @@ test("an ask canceled after the page loaded: the card says so and keeps the pers
   }
 });
 
+test("part of an answer recorded, then another tab answered the rest and closed the ask: the card keeps the unsent part to copy", async () => {
+  const it = itemOf("ask-partly-closed", { ask: { intent: "decision", questions: [q1], answers: null } });
+  const closedElsewhere = { ...it, open: false, ask: { ...it.ask, answers: { q1: "no" } } };
+  for (const html of await answered("v-partly", [it], { ok: false, status: 409, outcome: "refused", partlySent: true,
+    why: "Part of your answer was recorded; Approve? has an answer already, so the rest wasn't sent. Your words are still here.", item: closedElsewhere }, [])) {
+    assert.match(html, /data-not-sent/, "kept as a receipt after the list drops the closed card");
+    assert.match(html, /Part of your answer was recorded/);
+    assert.match(html, /<blockquote class="nd-unsent">Yes\.<\/blockquote>/, "what wasn't sent, to copy");
+    assert.match(html, /data-copy="Yes\.">Copy your answer/);
+  }
+});
+
 // An answer whose reply was lost, then an automatic check that couldn't read its machine: the card leaves the list (the ask closed with
 // this answer there) and only Check is left. Check sends the same answer again, so it's found closed with this answer and shown Decided;
 // a plain re-read would only see the card gone.

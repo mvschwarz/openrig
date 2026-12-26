@@ -229,6 +229,44 @@ test("when the hold ends and the answer is on its way, the hold line says Sendin
   assert.doesNotMatch(e.innerHTML, /data-sending=/, "gone once the answer settles");
 });
 
+test("an answer still sending when the person leaves and comes back: a press on the new page starts nothing, and the card stays locked", async (t) => {
+  fake(t);
+  let land = (/** @type {any} */ _v) => {};
+  const id = "qitem-sending-back", s = studio("v-sending-back", [decision(id)], { post: () => new Promise((r) => { land = r; }) });
+  const e = await s.open({ open: id });
+  await click(e, { press: id, q: "q1", o: "yes" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1, "it went");
+  const back = await s.open({ open: id });   // a new page: its own deciding set; the send is still on its way
+  await click(back, { press: id, q: "q1", o: "no" }); pressA(back, id); await settle();
+  assert.doesNotMatch(back.innerHTML, /data-undo=/, "no second hold behind the first send");
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1, "never a second answer while the first is on its way");
+  assert.match(back.innerHTML, /data-press="qitem-sending-back"[^>]*disabled/, "still locked");
+  land({ ok: true, outcome: "recorded", item: { ...decision(id), open: false, ask: { ...decision(id).ask, recorded: { text: "Ship it", by: { kind: "you" } } } } }); await settle();
+});
+
+test("a pick with words that an older server took alone (a rollback after the page read): the answer stands, and the words stay on its receipt to copy", async (t) => {
+  fake(t);
+  const id = "qitem-words-dropped";
+  // The older server sends the pick by itself: Core holds the bare option for q1, and the item closes.
+  const pickOnly = { ok: true, outcome: "recorded", item: { ...decision(id), open: false, ask: { ...decision(id).ask, answers: { q1: "no" }, recorded: { text: "Not yet", by: { kind: "you" } } } } };
+  const s = studio("v-words-dropped", [decision(id)], { post: async () => pickOnly });
+  const e = await shutWithWords(s, id);
+  await click(e, { press: id, q: "q1", o: "no" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts[0].text, WORDS, "the page did send them");
+  assert.ok(e.innerHTML.includes(ANSWER_WORDS.wordsDropped), "said plainly");
+  assert.ok(e.innerHTML.includes(`<blockquote class="nd-unsent">${WORDS}</blockquote>`), "the words, kept");
+  // With the words recorded (a current server), no such line.
+  const kept = { ok: true, outcome: "recorded", item: { ...decision("qitem-words-kept"), open: false, ask: { ...decision("qitem-words-kept").ask, answers: { q1: { kind: "typed-reply", text: `Not yet: ${WORDS}` } } } } };
+  const s2 = studio("v-words-kept", [decision("qitem-words-kept")], { post: async () => kept });
+  const e2 = await shutWithWords(s2, "qitem-words-kept");
+  await click(e2, { press: "qitem-words-kept", q: "q1", o: "no" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.ok(!e2.innerHTML.includes(ANSWER_WORDS.wordsDropped));
+});
+
 test("a page whose server doesn't say it sends words with picks (an older one, after a rollback): a press with words sends nothing, and says why", async (t) => {
   fake(t);
   const id = "qitem-old-server", s = studio("v-old-server", [decision(id)], { read: { wordsWithPicks: undefined } });
