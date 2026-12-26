@@ -15,7 +15,7 @@
 // is a loud error, never silently projected.
 
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, dirname, isAbsolute } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { getOpenRigHome } from "../../openrig-compat.js";
@@ -357,6 +357,13 @@ export type ProjectResult =
   | { ok: true; body: string; entities: HumanFragment[] }
   | { ok: false; error: string };
 
+/** Why the person registry can't be read (an error from reading `path`): unknown, never nobody registered, with the fix. */
+export function cantReadRegistry(err: unknown, path: string | undefined = (err as NodeJS.ErrnoException).path): string {
+  const e = err as NodeJS.ErrnoException;
+  return `can't read the person registry${path ? ` at ${path}` : ""} (${e.code ?? e.message}), so whether anyone is registered `
+    + "isn't known: give the daemon's user access to it and the folders above it";
+}
+
 /** Generate the canonical registry projection from the fragments (the ONE generator
  *  used by both the write path and the drift/load check). Load-time validation is the
  *  SAME validateHumanFragment as add-time; the filename must equal <entityId>.yaml
@@ -364,6 +371,8 @@ export type ProjectResult =
 export function projectHumans(home: string = getOpenRigHome()): ProjectResult {
   const dir = humansDir(home);
   const entities: HumanFragment[] = [];
+  // A folder that's there but can't be listed throws, as any failed read of the registry does (a caller that writes,
+  // such as the queue, refuses then rather than record work it can't classify).
   if (existsSync(dir)) {
     const files = readdirSync(dir).filter((f) => f.endsWith(".yaml") && !f.startsWith(".")).sort();
     for (const f of files) {
@@ -379,6 +388,12 @@ export function projectHumans(home: string = getOpenRigHome()): ProjectResult {
         return { ok: false, error: `human fragment ${f} declares entityId "${v.fragment.entityId}" — the filename must be <entityId>.yaml` };
       }
       entities.push(v.fragment);
+    }
+  } else {
+    // existsSync also says false for a folder it can't reach (no search permission on one above it), so only a confirmed
+    // absence (ENOENT) is no fragments: a registry that can't be reached is unknown, and says why.
+    try { statSync(dir); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return { ok: false, error: cantReadRegistry(err, dir) };
     }
   }
   entities.sort((a, b) => (a.entityId < b.entityId ? -1 : a.entityId > b.entityId ? 1 : 0));
@@ -753,7 +768,8 @@ export function describeBindingUnsetNote(
  *  one human), extracted so set enforces it identically. */
 function handleConflict(fragment: HumanFragment, home: string): string | undefined {
   const existing = projectHumans(home);
-  if (!existing.ok) return `cannot validate handle uniqueness — existing registry is invalid: ${existing.error}`;
+  // The registry's own error says what's wrong: a fragment that's invalid, or a registry that can't be read.
+  if (!existing.ok) return `cannot validate handle uniqueness against the existing registry: ${existing.error}`;
   const claimed = new Map<string, string>();
   for (const e of existing.entities) {
     if (e.entityId === fragment.entityId) continue;
@@ -1087,7 +1103,8 @@ export function loadHumanRegistry(home: string = getOpenRigHome(), opts: { readO
   const path = projectionPath(home);
   if (!existsSync(path)) {
     // Nobody registered yet (no fragments, so nothing was ever projected) is not a broken registry: still refused,
-    // but the message says so and names the registration verb, not a projection repair.
+    // but the message says so and names the registration verb, not a projection repair. It's a confirmed absence:
+    // projectHumans has already refused a registry it can't reach, and the projection sits beside the fragments' folder.
     if (proj.entities.length === 0) {
       return { ok: false, error: NO_HUMAN_CONFIGURED, noHumans: true };
     }

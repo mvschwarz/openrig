@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { addHumanFragment, humansDir, projectionPath } from "../src/domain/gateway/human-registry.js";
 import {
-  participantsPath, participantsView, readParticipantsFile, removeParticipantEntry, resolveDefaultPerson, updateParticipantsFile,
+  participantsPath, participantsView, readParticipantsFile, readSharedChannelAddresses, removeParticipantEntry, resolveDefaultPerson,
+  updateParticipantsFile,
 } from "../src/domain/gateway/participants.js";
 import { projectHumans } from "../src/domain/gateway/human-registry.js";
 
@@ -163,5 +164,28 @@ describe("the participant side file", () => {
     if (!read.ok) throw new Error(read.error);
     expect(read.file.participants["acme-customers"]?.kind).toBe("shared-channel");
     expect(read.file.default).toBe("sarah");
+  });
+
+  // existsSync says false for a path it can't reach (its folder has no search permission), as for one that isn't there,
+  // and a file that's there but can't be read isn't one that doesn't parse. Either way the side file is unknown, never
+  // empty. Skipped for uid 0, which ignores file modes.
+  it.skipIf(process.getuid?.() === 0).each([
+    ["a folder above it can't be searched", () => join(home, "gateway"), 0o600],
+    ["it can't be read", () => participantsPath(home), 0o000],
+  ] as const)("a side file where %s is unknown, not empty: the error names the path, its code and the fix", (_, target, mode) => {
+    expect(updateParticipantsFile((file) => {
+      file.participants["ops-room"] = { kind: "shared-channel", displayName: "Ops Room",
+        channel: { connector: "slack", connectorRef: "primary", secretsRef: "vault://slack/bot", channelId: "COPSROOM" } };
+      return file;
+    }, home).ok).toBe(true);
+    const before = statSync(target()).mode & 0o777;
+    chmodSync(target(), mode);
+    const [read, channels] = (() => {
+      try { return [readParticipantsFile(home), readSharedChannelAddresses(home)] as const; } finally { chmodSync(target(), before); }
+    })();
+    expect(read).toEqual({ ok: false, error: `can't read the participants file at ${participantsPath(home)} (EACCES), so its shared channels and `
+      + "default person aren't known: give the daemon's user access to it and the folders above it" });
+    expect(channels, "unknown, not none").toBeNull();
+    expect(readSharedChannelAddresses(home)).toEqual([{ entityId: "ops-room", address: "ops-room@external", channelId: "COPSROOM", connectorRef: "primary" }]);
   });
 });

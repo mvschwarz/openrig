@@ -236,6 +236,8 @@ export async function seedBacklogAsHistory(opts: {
   /** The durable dispatch buffer, read only to say what the restart will replay: earlier posts that
    *  failed or never finished. An alert whose row has since closed is dropped; the rest post. */
   buffer?: Pick<import("../dispatch-buffer.js").DispatchBuffer, "pending">;
+  /** What delivers from here, in place of "only alerts created after this point" when that isn't the whole story. */
+  delivers?: string;
   log?: (msg: string) => void;
 }): Promise<{ seeded: number; onlineStatus: string }> {
   const alerts = await opts.queue.listHumanAlerts(opts.filter);
@@ -246,7 +248,7 @@ export async function seedBacklogAsHistory(opts: {
   const retainedNote = retained > 0
     ? ` ${retained} earlier undelivered post(s) wait in the replay buffer: an alert whose row has since closed is dropped; the rest post (open rows' alerts, decision-resolved notices, digests).`
     : "";
-  const onlineStatus = `slack outbound ENABLED at enable-time: ${seeded} pre-existing alert(s) seeded as history (not reposted); only alerts created after this point will deliver.${retainedNote}`;
+  const onlineStatus = `slack outbound ENABLED at enable-time: ${seeded} pre-existing alert(s) seeded as history (not reposted); ${opts.delivers ?? "only alerts created after this point will deliver."}${retainedNote}`;
   opts.log?.(onlineStatus);
   return { seeded, onlineStatus };
 }
