@@ -1,10 +1,11 @@
+import { hostname as osHostname } from "node:os";
 import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
 import { carryHeldBinding, networkClosedElsewhere } from "../domain/network/network-connector.js";
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
-import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest, answeredElsewhereNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -225,8 +226,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         // A request to this seat's own person, with its questions and the tags it carries to the hub (a Studio's Approve).
         // askPerson and questions always reach the request, so a bad value or questions without askPerson are refused there, never
         // dropped. Tags go to the hub only with askPerson: on any other request, body.tags are the caller's conversation tags (above).
-        // mirrorOf (a local ask copied to the network) isn't read here yet: a request that names one goes as a plain askPerson.
+        // mirrorOf: a local card copied to the network (network-mirror.ts); its words come from the card, and its answer is recorded there.
         ...(body.askPerson !== undefined ? { askPerson: body.askPerson } : {}),
+        ...(body.mirrorOf !== undefined ? { mirrorOf: body.mirrorOf } : {}),
         ...(body.humanQuestions !== undefined ? { humanQuestions: body.humanQuestions } : {}),
         ...(body.askPerson === true ? { tags: body.tags } : {}),
         caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
@@ -236,6 +238,16 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const local = deps.queueRepo.getById(result.localQitemId);
       return c.json({ ...result, sourceSession: local?.sourceSession ?? null,
         returnRoute: local?.returnRoute ?? null, returnRouteBasis: local?.returnRouteBasis ?? null }, 201);
+    } catch (error) { return refused(c, error); }
+  });
+
+  // A mirrored card answered or withdrawn here: its network copy closes from the card's own record. The body is empty; nothing
+  // the caller sends is read (no words or answerer from outside the card).
+  router.post("/bindings/:id/requests/:requestId/answered-elsewhere", async (c) => {
+    try {
+      const target = bound(c);
+      const machineName = (() => { try { return opts?.hostname?.() ?? osHostname(); } catch { return ""; } })();
+      return c.json(await answeredElsewhereNetworkRequest(requestDeps(c), target, c.req.param("requestId"), { machineName }));
     } catch (error) { return refused(c, error); }
   });
 

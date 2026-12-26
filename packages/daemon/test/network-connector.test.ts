@@ -2,6 +2,7 @@
 // a claim moves an item out of pending, and a close stores the resolution. Each test counts the local queue items that
 // carry a hub item: a lost answer, a restart, a rebinding or a revoke must never make a second one. No agent consumes
 // these items here, so the cells prove one local item per hub item, not one agent run.
+import { mirrorCopy } from "../src/domain/network/network-mirror.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
@@ -60,6 +61,8 @@ class FakeHub {
   askPersonOffered = false;
   /** Each person question's create input, as it was sent. */
   readonly personAsks: Array<{ qitemId: string; humanQuestions?: unknown; tags?: unknown }> = [];
+  /** Each close as answered elsewhere, as it was sent (the source's own question to a person). */
+  readonly elsewhere: Array<{ qitemId: string; resolution: string; answeredBy?: string | null; note?: string }> = [];
   readonly beforeBlocks = new Map<string, string>();
   /** The next claim or close of these ids takes effect, then its answer is lost. */
   readonly loseClaimAnswer = new Set<string>();
@@ -184,6 +187,13 @@ class FakeHub {
         const { notes: _notes, ...item } = get(id);
         const kept = this.files.get(id);
         return { ...item, ...(kept?.length ? { attachments: kept.map(({ data: _data, ...record }) => record) } : {}) };
+      },
+      answeredElsewhere: async (id, input) => {
+        const item = get(id);
+        if (["done", "canceled", "denied", "failed"].includes(item.state)) return { already: true };
+        this.elsewhere.push({ qitemId: id, ...input });
+        Object.assign(item, { state: "done", closureReason: "superseded", resolution: input.resolution });
+        return { already: false };
       },
       note: async (id, note) => {
         if (this.failNote.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
@@ -3173,7 +3183,7 @@ describe("network connector", () => {
       }
     });
 
-    it("the HTTP request route forwards askPerson with its questions and tags, and answers with the hub item; a mirrorOf beside it isn't refused", async () => {
+    it("the HTTP request route forwards askPerson with its questions and tags, and answers with the hub item; a mirrorOf with words of its own is refused", async () => {
       hub.askPersonOffered = true;
       const { binding } = await incoming();
       const app = new Hono();
@@ -3188,12 +3198,12 @@ describe("network connector", () => {
       const response = await res.json();
       expect(response).toMatchObject({ localQitemId: "route-approve", peer: "your person", state: "sent" });
       expect(hub.personAsks.at(-1)).toEqual({ qitemId: response.hubQitemId, humanQuestions, tags });
-      // A mirrorOf beside askPerson (a local ask to copy, which this Core doesn't read yet) is no refusal: it goes as a plain askPerson.
+      // A mirror's words come from its card (network-mirror.ts): a mirrorOf sent with words or questions of its own is refused, nothing recorded.
       const mirrored = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
         headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
         body: JSON.stringify({ askPerson: true, mirrorOf: "qitem-20261224000000-0123456789abcdef", humanQuestions, requestId: "route-mirror", body: "Approve Launch post?" }) });
-      expect(mirrored.status).toBe(201);
-      expect(await mirrored.json()).toMatchObject({ localQitemId: "route-mirror", peer: "your person", state: "sent" });
+      expect(mirrored.status).toBe(400);
+      expect(await mirrored.json()).toMatchObject({ error: "invalid_mirror" });
       // Without askPerson, questions with options are not a request's: refused in words with nothing recorded or sent, even to a real teammate.
       const creates = hub.creates;
       const plain = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
@@ -3210,6 +3220,99 @@ describe("network connector", () => {
       expect(await odd.json()).toMatchObject({ error: "invalid_request_route" });
       expect(repo.getById("route-odd")).toBeNull();
       expect(hub.creates).toBe(creates);
+    });
+
+    // A local card mirrored to the network (Studio's Needs you mirror): the copy is the card's own, its network answer is recorded on the
+    // card, and a card answered here closes the copy as answered elsewhere, all from the card's record.
+    describe("mirrored cards", () => {
+      const MAYA = "maya@external", CARD = "qitem-20261226050000-aaaaaaaaaaaaaaaa";
+      const questions = [{ id: "ship", question: "Ship the notes?", options: [{ id: "yes", label: "Ship them" }, { id: "no", label: "Not yet" }] }];
+      const setup = async () => {
+        hub.askPersonOffered = true;
+        humanEntities.push({ entityId: "maya", class: "human", displayName: "Maya", address: MAYA, connectorBindings: [], prefs: { deliveryClass: "A" } });
+        const { binding } = await incoming();
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect, hostname: () => "studio-box" }));
+        const post = (path: string, body: unknown) => app.request(`/api/network/bindings/${binding.id}${path}`, { method: "POST",
+          headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" }, body: JSON.stringify(body) });
+        const card = async (id: string, extra: Record<string, unknown> = {}) => repo.create({ qitemId: id, sourceSession: "advisor-lead@kernel", destinationSession: MAYA,
+          body: "Ship the release notes today?", summary: "Ship the notes?", humanIntent: "decision", tags: ["project:shop", "network-binding:x"], nudge: false, ...extra });
+        return { binding, post, card };
+      };
+
+      it("the ask is the card's own words, questions and work tags; a second request for the card is mirror_taken; refusals say why", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const sent = await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-1111111111111111", mirrorOf: CARD });
+        expect(sent.status).toBe(201);
+        const r = await sent.json();
+        expect(hub.personAsks.at(-1)).toEqual({ qitemId: r.hubQitemId, humanQuestions: questions, tags: ["project:shop"] });
+        expect(hub.items.get(r.hubQitemId)?.body).toContain("Ship the release notes today?");
+        const again = await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-1111111111111111", mirrorOf: CARD });
+        expect(again.status).toBe(201);   // the same request: already sent
+        const taken = await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-2222222222222222", mirrorOf: CARD });
+        expect(taken.status).toBe(409);
+        expect(await taken.json()).toMatchObject({ error: "mirror_taken", message: expect.stringContaining("by request qitem-20261226050100-1111111111111111") });
+        const code = async (body: unknown) => (await (await post("/requests", body)).json()).error;
+        expect(await code({ askPerson: true, requestId: "qitem-20261226050100-3333333333333333", mirrorOf: "qitem-20261226059999-ffffffffffffffff" })).toBe("mirror_not_found");
+        expect(await code({ requestId: "qitem-20261226050100-3333333333333333", mirrorOf: CARD })).toBe("invalid_mirror");
+        await repo.create({ qitemId: "qitem-20261226050000-bbbbbbbbbbbbbbbb", sourceSession: "advisor-lead@kernel", destinationSession: "reviewer@lab", body: "x", nudge: false });
+        expect(await code({ askPerson: true, requestId: "qitem-20261226050100-4444444444444444", mirrorOf: "qitem-20261226050000-bbbbbbbbbbbbbbbb" })).toBe("mirror_not_person_ask");
+        await card("qitem-20261226050000-cccccccccccccccc");
+        repo.update({ qitemId: "qitem-20261226050000-cccccccccccccccc", actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Done" });
+        expect(await code({ askPerson: true, requestId: "qitem-20261226050100-5555555555555555", mirrorOf: "qitem-20261226050000-cccccccccccccccc" })).toBe("mirror_closed");
+      });
+
+      it("a card for another person than this machine's own is mirror_not_your_person", async () => {
+        await setup();
+        humanEntities.push({ entityId: "robin", class: "human", displayName: "Robin", address: "robin@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
+        await repo.create({ qitemId: "qitem-20261226050000-dddddddddddddddd", sourceSession: "advisor-lead@kernel", destinationSession: "robin@external", body: "Robin's call", humanIntent: "decision", nudge: false });
+        const maya = humanEntities.find((e) => e.address === MAYA)!;
+        expect(() => mirrorCopy(repo, "qitem-20261226050000-dddddddddddddddd", () => ({ ok: true, entities: [maya] } as never))).toThrow(/not this machine's own person/);
+      });
+
+      it("a network answer is recorded on the card as the person's, channel network; the request closes and says so", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-1111111111111111", mirrorOf: CARD })).json();
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them", humanAnswers: { ship: "yes" } });
+        await pass(binding.id);
+        const answered = repo.getById(CARD)!;
+        expect(answered.relayedAnswers?.relays).toEqual([expect.objectContaining({ by: MAYA, channel: "network", questionId: "ship", optionId: "yes", text: "Ship them" })]);
+        expect(repo.getById("qitem-20261226050100-1111111111111111")!.state).toBe("done");
+        const note = repo.listTransitions("qitem-20261226050100-1111111111111111").at(-1)?.transitionNote ?? "";
+        expect(note).toContain(`Recorded on ${CARD}.`);
+      });
+
+      it("answered-elsewhere: still open is mirror_still_open; answered here closes the copy with the card's answer and who answered; a retry says already", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const R = "qitem-20261226050100-1111111111111111";
+        const r = await (await post("/requests", { askPerson: true, requestId: R, mirrorOf: CARD })).json();
+        const open = await post(`/requests/${R}/answered-elsewhere`, {});
+        expect(open.status).toBe(409);
+        expect(await open.json()).toMatchObject({ error: "mirror_still_open" });
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Yes, ship them today" });
+        const closed = await post(`/requests/${R}/answered-elsewhere`, {});
+        expect(closed.status).toBe(200);
+        expect(await closed.json()).toEqual({ ok: true, outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)).toMatchObject({ qitemId: r.hubQitemId, answeredBy: "Maya", resolution: "Answered on studio-box by Maya: Yes, ship them today" });
+        expect(hub.items.get(r.hubQitemId)).toMatchObject({ state: "done", closureReason: "superseded" });
+        expect(repo.getById(R)!.state).toBe("done");
+        expect(await (await post(`/requests/${R}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here", already: true });
+        expect((await (await post("/requests/route-nothing/answered-elsewhere", {})).json()).error).toBe("request_not_found");
+      });
+
+      it("answered-elsewhere: a card closed here without an answer withdraws the copy", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const R = "qitem-20261226050100-1111111111111111";
+        const r = await (await post("/requests", { askPerson: true, requestId: R, mirrorOf: CARD })).json();
+        repo.update({ qitemId: CARD, actorSession: "advisor-lead@kernel", state: "done", closureReason: "canceled" });
+        expect(await (await post(`/requests/${R}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "withdrawn-here" });
+        expect(hub.items.get(r.hubQitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+      });
     });
 
     it("pins the route by work id, mirrors its wait, and resumes the same work on the explicit answer", async () => {
