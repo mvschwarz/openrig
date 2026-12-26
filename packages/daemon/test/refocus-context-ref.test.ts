@@ -169,6 +169,9 @@ exit 0
   };
 }
 
+// What follows the header line and its blank line: the standing refocus text starts there, ahead of the trace (#5211).
+const afterHeader = (context = "") => context.slice(context.indexOf("\n\n") + 2);
+
 describe("openrig-core refocus hook — context library refs", () => {
   it("reads work, legacy CLI fallback, roots and content through an env-node rig with no Node on PATH", () => {
     const bundle = "# Minimal-PATH context\n";
@@ -180,7 +183,7 @@ describe("openrig-core refocus hook — context library refs", () => {
         OPENRIG_REFOCUS_WORK_NODE: undefined, OPENRIG_WORKSPACE_ROOT: undefined, OPENRIG_REFOCUS_WORK_PACKET: "1",
       } });
     expect(result.status).toBe(0);
-    expect(result.payload?.hookSpecificOutput.additionalContext.endsWith(bundle)).toBe(true);
+    expect(afterHeader(result.payload?.hookSpecificOutput.additionalContext).startsWith(`REFOCUS CONTENT SOURCE: OPENRIG_REFOCUS_CONTENT_REF=${REF}\n\n${bundle}`)).toBe(true);
     expect(result.rigVerbs().trim().split("\n")).toEqual([
       "queue whoami --json --work-candidates", "queue whoami --json", "config --json", `context get ${REF}`,
     ]);
@@ -196,7 +199,7 @@ describe("openrig-core refocus hook — context library refs", () => {
       `OPENRIG_REFOCUS_CONTENT_REF=${REF}`,
     );
     expect(result.payload?.hookSpecificOutput.additionalContext).not.toContain("FILE MUST NOT WIN");
-    expect(result.payload?.hookSpecificOutput.additionalContext.endsWith(bundle)).toBe(true);
+    expect(afterHeader(result.payload?.hookSpecificOutput.additionalContext).startsWith(`REFOCUS CONTENT SOURCE: OPENRIG_REFOCUS_CONTENT_REF=${REF}\n\n${bundle}`)).toBe(true);
     expect(JSON.parse(readFileSync(result.argvCapture, "utf8"))).toEqual([
       "context", "get", REF,
     ]);
@@ -217,16 +220,16 @@ describe("openrig-core refocus hook — context library refs", () => {
     const result = runHook({ fileContent: "configured file bytes\n" });
 
     expect(result.status).toBe(0);
-    expect(result.payload?.hookSpecificOutput.additionalContext.endsWith("configured file bytes")).toBe(true);
+    expect(afterHeader(result.payload?.hookSpecificOutput.additionalContext).startsWith("configured file bytes\n\n")).toBe(true);
   });
 
   it("keeps FILE above instance content and instance content above the shipped default", () => {
     const instance = runHook({ instanceContent: "INSTANCE CONTENT" });
-    expect(instance.payload?.hookSpecificOutput.additionalContext.endsWith("INSTANCE CONTENT")).toBe(true);
+    expect(afterHeader(instance.payload?.hookSpecificOutput.additionalContext).startsWith("INSTANCE CONTENT\n\n")).toBe(true);
     expect(instance.payload?.hookSpecificOutput.additionalContext).not.toContain("Discomfort on any of these");
 
     const file = runHook({ fileContent: "FILE CONTENT", instanceContent: "INSTANCE MUST NOT WIN" });
-    expect(file.payload?.hookSpecificOutput.additionalContext.endsWith("FILE CONTENT")).toBe(true);
+    expect(afterHeader(file.payload?.hookSpecificOutput.additionalContext).startsWith("FILE CONTENT\n\n")).toBe(true);
     expect(file.payload?.hookSpecificOutput.additionalContext).not.toContain("INSTANCE MUST NOT WIN");
   });
 

@@ -901,16 +901,18 @@ function runsForThisSeatsProject(env = process.env) {
     }
   }
 
-  // After a compaction, the work context goes at the front, so a ref failure or a shortened output keeps it.
+  // After a compaction, the work context goes at the front, so a ref failure or a shortened output keeps it. The standing
+  // instructions come next and the trace last: its work and held lists can run long, so when the output is shortened to
+  // the runtime's bound the cut falls in them, not in the instructions that steer the next action (#5211).
   const payload = (configured.failure
     ? [...workContext, ...body, "", trace]
     : [
         `REFOCUS (${why}). Use these checks to guide your next action without reciting the checklist. Report relevant findings, progress or blockers as usual.`,
         "",
         ...workContext,
-        trace,
-        "",
         ...body,
+        "",
+        trace,
       ]).join("\n");
   let additionalContext = payload;
   let contextOutput;
@@ -926,7 +928,7 @@ function runsForThisSeatsProject(env = process.env) {
       const prefix = new TextDecoder().decode(bytes.subarray(0, Math.max(0, limitTokens * 4 - Buffer.byteLength(location) - 256)), { stream: true });
       const prefixBytes = Buffer.byteLength(prefix);
       const omittedBytes = bytes.length - prefixBytes;
-      additionalContext = `${prefix}\n\n[REFOCUS SHORTENED: omitted ${omittedBytes} trailing UTF-8 bytes from the assembled trace, role and standing instructions. ${location}]`;
+      additionalContext = `${prefix}\n\n[REFOCUS SHORTENED: omitted ${omittedBytes} trailing UTF-8 bytes from the assembled standing instructions, trace and role. ${location}]`;
       contextOutput = { status: "shortened", limitTokens, originalBytes: bytes.length, outputBytes: Buffer.byteLength(additionalContext), prefixBytes, omittedBytes, fullPath };
     }
   } else if (harness === "claude") {
