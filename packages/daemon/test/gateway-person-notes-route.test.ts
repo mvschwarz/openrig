@@ -110,6 +110,13 @@ describe("/api/gateway/human/:id/notes", () => {
       await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "maya@external" }, body: JSON.stringify({ text: "- x\n" }) });
       expect((await (await withDb.request("/human/maya/signals")).json()).cards).toEqual([]);
       expect((await (await withDb.request(`/human/maya/signals?since=${encodeURIComponent(old)}`)).json()).cards).toHaveLength(2);
+      // A distill that keeps the notes as they are has still looked: the next signals start after that look.
+      const later = new Date(Date.now() + 1000).toISOString();
+      insert.run("q-later", later, later, "Later card");
+      expect((await (await withDb.request("/human/maya/signals")).json()).cards.map((c: { title: string }) => c.title)).toEqual(["Later card"]);
+      await new Promise((r) => setTimeout(r, 1100));
+      await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "operator-agent@kernel" }, body: JSON.stringify({ text: "- x\n", kind: "distill", reason: "nothing new" }) });
+      expect((await (await withDb.request("/human/maya/signals")).json()).cards).toEqual([]);
       expect((await withDb.request("/human/maya/signals?since=yesterday")).status).toBe(400);
       const none = await withDb.request("/human/nobody/signals");
       expect(none.status).toBe(404); expect((await none.json()).message).toMatch(/^"nobody" isn't a person here/);

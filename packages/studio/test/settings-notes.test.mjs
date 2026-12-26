@@ -1,5 +1,6 @@
-// Settings › What I bring you: a person's Needs you notes (what OpenRig learned to bring them), read for anyone here, edited and undone only
-// by the person themselves, through the host's notes calls (fixed paths, the person's own session). Names are invented.
+// Settings › What I bring you: a person's Needs you notes (what OpenRig learned to bring them), read and changed by anyone here, each change
+// recorded as the one who made it (the host's notes calls: fixed paths, that person's own session). The person is told of anyone else's
+// change and can undo it. Names are invented.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createSettings, NOTES_WORDS } from "../server/places/settings.mjs";
@@ -32,7 +33,7 @@ test("What I bring you: my notes, their last change and history, and everyone he
   assert.equal(r.body.person.id, "maya"); assert.equal(r.body.canEdit, true);
   assert.equal(r.body.notes.revision, "abc123"); assert.equal(r.body.notes.history.length, 1);
   const other = await run("GET", "/notes/rosa");
-  assert.equal(other.body.person.id, "rosa"); assert.equal(other.body.canEdit, false, "anyone's notes can be read; only their own edited");
+  assert.equal(other.body.person.id, "rosa"); assert.equal(other.body.canEdit, true, "anyone here can read and change anyone's notes, as themselves");
   assert.equal((await run("GET", "/notes/nobody")).code, 404);
   assert.equal((await run("GET", "/notes", { viewer: { owner: true } })).body.me, null, "nobody chosen: the list, and no notes of one's own");
 });
@@ -47,12 +48,16 @@ test("saving: the person's own edit, as them, from the revision they read; a sta
   assert.equal(tooLong.body.why, NOTES_WORDS.tooLong);
 });
 
-test("only the person edits or undoes their own notes; a visitor, another person, or a read-only Studio can't", async () => {
-  for (const [viewer, why] of [[{ entityId: "maya", actorEntityId: null, admittedEmail: "rosa@example.com" }, NOTES_WORDS.onlyThem("Maya")], [{ entityId: "maya", actorEntityId: "rosa" }, NOTES_WORDS.onlyThem("Maya")]]) {
-    const r = await run("POST", "/notes/save", { viewer, body: { person: "maya", text: "x", expect: "abc123" } });
-    assert.equal(r.code, 403); assert.equal(r.body.why, why); assert.equal(r.calls.filter((c) => c[0] === "PUT").length, 0);
-  }
-  assert.equal((await run("POST", "/notes/save", { body: { person: "rosa", text: "x", expect: "" } })).code, 403, "Maya can't edit Rosa's");
+test("anyone here acting as a person changes anyone's notes, recorded as themselves; a visitor, or a read-only Studio, can't", async () => {
+  // Rosa changes Maya's notes: sent as Rosa (Core records it as her edit and tells Maya, with Undo), never as Maya.
+  const rosa = await run("POST", "/notes/save", { viewer: { entityId: "maya", actorEntityId: "rosa" }, body: { person: "maya", text: "- Refunds go to Rosa.\n", expect: "abc123" } });
+  assert.equal(rosa.code, 200); assert.deepEqual(rosa.calls.find((c) => c[0] === "PUT"), ["PUT", "maya", { text: "- Refunds go to Rosa.\n", expect: "abc123" }, "rosa@external"]);
+  const undo = await run("POST", "/notes/undo", { viewer: { entityId: "maya", actorEntityId: "rosa" }, body: { person: "maya", of: "abc123" } });
+  assert.deepEqual(undo.calls.find((c) => c[0] === "UNDO"), ["UNDO", "maya", "abc123", "rosa@external"]);
+  // Someone this Studio can't name (a visitor) records nothing.
+  const visitor = await run("POST", "/notes/save", { viewer: { entityId: "maya", actorEntityId: null, admittedEmail: "rosa@example.com" }, body: { person: "maya", text: "x", expect: "abc123" } });
+  assert.equal(visitor.code, 403); assert.equal(visitor.body.why, NOTES_WORDS.noActor); assert.equal(visitor.calls.filter((c) => c[0] === "PUT").length, 0);
+  assert.equal((await run("GET", "/notes/rosa", { viewer: { entityId: "maya", actorEntityId: null } })).body.canEdit, false);
   assert.equal((await run("POST", "/notes/save", { writes: false, body: { person: "maya", text: "x", expect: "abc123" } })).code, 403);
   assert.equal((await run("POST", "/notes/save", { body: { person: "maya", text: 5, expect: "abc123" } })).code, 400);
 });
@@ -90,10 +95,16 @@ test("my notes: the text, the last change (who, why) with Undo, Edit, earlier ve
   assert.match(h, /<a class="lnk" href="\/settings\/notes\/rosa" data-bring-person="rosa">Rosa<\/a> <span class="muted">\(nothing yet\)<\/span>/);
 });
 
-test("someone else's notes read only: their name in the title, no Edit or Undo; empty notes say how they fill", () => {
+test("someone else's notes: their name in the title, who can change them, and Edit when I can; empty notes say how they fill", () => {
   const h = toHtml(bringTpl(page({ person: { id: "rosa", name: "Rosa" }, canEdit: false, notes: { text: "", revision: "", bytes: 0, last: null, history: [] } }), st())).replace(/&#39;/g, "'");
   assert.match(h, /What OpenRig brings Rosa/); assert.match(h, /Nothing yet for Rosa\./);
   assert.doesNotMatch(h, /data-bring-edit|data-bring-undo/);
+  assert.doesNotMatch(h, /Only Rosa can/);
+  assert.match(h, new RegExp(BRING_WORDS.readOnlyOf("Rosa").slice(0, 40).replace(/[.*+?^${}()|[\]\\"]/g, "\\$&")));
+  const can = toHtml(bringTpl(page({ person: { id: "rosa", name: "Rosa" }, canEdit: true, notes: { text: "- Bring Rosa refunds.\n", revision: "aaa111", bytes: 22,
+    last: { revision: "aaa111", at: "2026-12-26T01:00:00.000Z", by: "rosa@external", kind: "person", reason: "" }, history: [] } }), st())).replace(/&#39;/g, "'");
+  assert.match(can, /data-bring-edit/); assert.match(can, /Anyone here can change it/);
+  assert.match(can, /by rosa \(their own edit\)/, "Rosa's own edit, seen by Maya, is hers, not Maya's");
   assert.match(toHtml(bringTpl(page({ notes: { text: "", revision: "", bytes: 0, last: null, history: [] } }), st())).replace(/&#39;/g, "'"), new RegExp(BRING_WORDS.empty.slice(0, 40).replace(/[.*+?^${}()|[\]\\"]/g, ".")));
   assert.match(toHtml(bringTpl(page({ person: null, me: null, canEdit: false, notes: null }), st())).replace(/&#39;/g, "'"), /Choose who you are/);
 });
@@ -112,8 +123,10 @@ test("on this computer's own page the host acts as its configured person (actorS
   const saved = await run("POST", "/notes/save", { viewer: local("maya"), body: { person: "maya", text: "- Refunds over $1000.\n", expect: "abc123" } });
   assert.equal(saved.code, 200); assert.deepEqual(saved.calls.find((c) => c[0] === "PUT")?.[3], "maya@external");
   assert.equal((await run("POST", "/notes/undo", { viewer: local("maya"), body: { person: "maya", of: "abc123" } })).code, 200);
-  assert.equal((await run("GET", "/notes/rosa", { viewer: local("rosa") })).body.canEdit, false, "viewing as Rosa doesn't make the configured person Rosa");
-  assert.equal((await run("POST", "/notes/save", { viewer: local("rosa"), body: { person: "rosa", text: "x", expect: "" } })).code, 403);
+  // Viewing as Rosa, the change is still Maya's (the person this Studio acts as): recorded as hers, and Rosa is told.
+  assert.equal((await run("GET", "/notes/rosa", { viewer: local("rosa") })).body.canEdit, true);
+  const asMaya = await run("POST", "/notes/save", { viewer: local("rosa"), body: { person: "rosa", text: "x", expect: "" } });
+  assert.equal(asMaya.code, 200); assert.equal(asMaya.calls.find((c) => c[0] === "PUT")?.[3], "maya@external");
   assert.equal((await run("GET", "/notes", { viewer: local("maya", "human@host") })).body.canEdit, false, "Core's unattributed person is nobody's notes");
 });
 
@@ -135,4 +148,42 @@ test("my own notes I can't change here (viewing as someone this Studio doesn't a
   assert.match(h, new RegExp(BRING_WORDS.readOnly.slice(0, 40).replace(/[.*+?^${}()|[\]\\"]/g, "\\$&")));
   assert.doesNotMatch(h, /data-bring-edit|data-bring-undo/);
   assert.match(toHtml(bringTpl(page(), st())), /Change anything/, "when I can, the lede still says so");
+});
+
+test("an edit by someone else reads as an edit, with who made it", () => {
+  const h = toHtml(bringTpl(page({ notes: { ...mayaNotes, last: { ...mayaNotes.last, by: "rosa@external", kind: "edit", reason: "Refunds go to me now" } } }), st())).replace(/&#39;/g, "'");
+  assert.match(h, /by rosa \(an edit\)\. <q>Refunds go to me now<\/q>/);
+});
+
+test("a malformed address for someone's notes is nobody's notes, never a crash", async () => {
+  const r = await run("GET", "/notes/%E0");
+  assert.equal(r.code, 404); assert.equal(r.body.why, NOTES_WORDS.noPerson);
+});
+
+// The host's notes calls: fixed paths and bodies, sent as a person's own session, the one acting (anyone's notes), never an agent's.
+import http from "node:http";
+import { createHost } from "../server/host.mjs";
+test("the host sends a notes change as the person acting, for anyone's notes; never as an agent or to another path", async (t) => {
+  const sent = [], got = [];
+  const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Maya" }, person: "maya", people: {}, roots: {}, appsRoot: null, dataDir: null };
+  const handler = await createHost(cfg, {
+    fetchImpl: async (u, init) => {
+      const url = new URL(String(u));
+      if (url.pathname.startsWith("/api/gateway/human/")) { sent.push([init.method, url.pathname, init.headers["x-openrig-session"]]); return new Response(JSON.stringify({ ok: true })); }
+      return new Response(JSON.stringify({ humans: [{ entityId: "maya", displayName: "Maya" }] }));
+    },
+    accessGate: null,
+    places: { settings: async (_req, _res, args) => {
+      got.push((await args.daemon.notes.put("maya", { text: "x", expect: "" }, "rosa@external")).status);
+      got.push((await args.daemon.notes.undo("maya", "abc", "maya@external")).status);
+      got.push((await args.daemon.notes.put("maya", { text: "x", expect: "" }, "dev-build@greystone")).status);
+      got.push((await args.daemon.notes.put("../x", { text: "x", expect: "" }, "rosa@external")).status);
+      return args.json(200, { ok: true });
+    } },
+  });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close()); cfg.port = server.address().port;
+  await fetch(`http://127.0.0.1:${cfg.port}/api/places/settings/`);
+  assert.deepEqual(got, [200, 200, 403, 403]);
+  assert.deepEqual(sent, [["PUT", "/api/gateway/human/maya/notes", "rosa@external"], ["POST", "/api/gateway/human/maya/notes/undo", "maya@external"]]);
 });

@@ -30,8 +30,18 @@ function fakeRig(o: { people?: unknown[]; notes?: Record<string, unknown>; signa
 const maya = { id: "maya", kind: "person", displayName: "Maya", policy: [{ source: "maya", text: "Refunds come to me." }] };
 
 describe("needs-notes: who's due", () => {
-  it("counts each answered or closed card, each card left open a week, and each signal", () => {
-    expect(signalCount(read([card({ answer: { choices: ["Yes"] }, signals: [{ signal: "fewer" }] }), card({ open: true, stale: true }), card({ open: true })]))).toBe(3);
+  // One card is one signal, whatever the person did with it: "Already done" (an answer and a signal) or a Decline counts once.
+  it("counts each card the person did something with, or left open a week, once", () => {
+    expect(signalCount(read([card({ answer: { choices: ["Yes"] }, signals: [{ signal: "fewer" }] }), card({ open: true, stale: true }), card({ open: true })]))).toBe(2);
+    expect(signalCount(read([card({ answer: { words: "Already done." }, signals: [{ signal: "already-done" }] })]))).toBe(1);
+    expect(signalCount(read([card({ signals: [{ signal: "more" }] })]))).toBe(1);
+  });
+
+  // A distill that kept the notes as they were has still looked: the week counts from that look, so stable notes aren't due daily.
+  it("counts the week from the last look (observedAt) when it's later than the last change", () => {
+    const six = read(Array.from({ length: 6 }, () => card({ answer: { words: "ok" } })));
+    expect(isDue(six, { last: { at: "2026-12-10T00:00:00.000Z" }, observedAt: "2026-12-25T00:00:00.000Z" }, NOW)).toMatchObject({ due: false });
+    expect(isDue(six, { last: { at: "2026-12-10T00:00:00.000Z" }, observedAt: null }, NOW)).toMatchObject({ due: true });
   });
 
   it("is due at 10 new signals, or after a week with at least one; never with none", () => {
@@ -55,13 +65,13 @@ describe("needs-notes: gather", () => {
     const result = gather(fakeRig({ people: [maya, { id: "ops", kind: "shared-channel" }], notes, signals }), { now: NOW });
     expect(result.people.map((p: { person: string }) => p.person)).toEqual(["maya"]);
     const text = gatherText(result);
-    expect(text).toContain("# Maya (maya): due, 3 new signals over 16 days");
+    expect(text).toContain("# Maya (maya): due, 2 new signals over 16 days");
     expect(text).toContain("Their notes now (revision abc123, 34 bytes; last changed 2026-12-10T00:00:00.000Z by maya@external, person):");
     expect(text).toContain("They've edited their notes themselves: keep their own lines as they wrote them.");
     expect(text).toContain("- (maya) Refunds come to me.");
     expect(text).toContain(`- "README edit" (decision from dev-build@lab, project:shop): chose "Merge it"; after 40s; fewer like this: "README edits never need me"`);
     expect(text).toContain(`- "Old ask" (update from dev-build@lab): left open over a week`);
-    expect(text).toContain(`rig gateway human notes set maya --file <notes> --archive-file <archive> --expect "abc123" --reason "<one sentence>"`);
+    expect(text).toContain(`rig gateway human notes set maya --distill --file <notes> --archive-file <archive> --expect "abc123" --reason "<one sentence>"`);
   });
 
   it("says nobody is due when nobody is, and names why for each", () => {
@@ -72,6 +82,21 @@ describe("needs-notes: gather", () => {
   it("a person named that isn't registered, or an unreadable participants view, is an error", () => {
     expect(gather(fakeRig({ people: [maya] }), { person: "rosa" })).toEqual({ error: "rosa isn't a registered person" });
     expect(gather(() => { throw new Error("daemon down"); })).toMatchObject({ error: expect.stringContaining("daemon down") });
+  });
+
+  // Her own words win past the ten versions kept for Undo: gather prints her last own edit, whatever the history still holds.
+  it("prints the person's last own edit, for the distill to keep as they wrote it", () => {
+    const notes = { maya: { ok: true, text: "- Never bring me deploys.\n- line\n", revision: "r1", bytes: 30, last: { at: "2026-12-10T00:00:00.000Z", by: "operator-agent@kernel", kind: "distill" },
+      history: [], own: { at: "2026-11-01T00:00:00.000Z", text: "- Never bring me deploys.\n" } } };
+    const signals = { maya: read([card({ answer: { words: "ok" }, createdAt: "2026-12-11T00:00:00.000Z" })]) };
+    const text = gatherText(gather(fakeRig({ people: [maya], notes, signals }), { now: NOW }));
+    expect(text).toContain("Their own last edit (2026-11-01T00:00:00.000Z). Keep these lines as they wrote them:\n\n- Never bring me deploys.");
+  });
+
+  // A Decline or Already done is recorded as an answer too: its time to answer isn't how fast they wanted it.
+  it("a declined or already-done card says so, never how fast it was answered", () => {
+    expect(cardLine(card({ answer: { words: "Declined by Maya: not mine" }, answeredAfterSeconds: 4, signals: [{ signal: "declined", words: "not mine" }] })))
+      .toBe(`- "A card" (decision from dev-build@lab): said "Declined by Maya: not mine"; declined: "not mine"`);
   });
 
   it("a card line says what the person did in their terms", () => {
