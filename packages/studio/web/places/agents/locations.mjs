@@ -302,10 +302,16 @@ export function saysOf(/** @type {any[] | null | undefined} */ messages) {
 }
 /** Queue bookkeeping in an agent's words: a queue id is never what it's doing for the person. */
 const BOOKKEEPING = /\bqitem-[A-Za-z0-9-]{6,}/;
-/** A turn that's only queue bookkeeping: it names a queue id, and what's left once its sentences that name one are set aside is a word or
- *  two at most ("Done."). A turn that also tells the person something ("I closed qitem-…. Your site is ready; please approve the import.")
- *  isn't. @param {string} s */
-const bookkeepingOnly = (s) => BOOKKEEPING.test(s) && s.split(/(?<=[.!?;])\s+|\n+/).filter((x) => !BOOKKEEPING.test(x)).join(" ").trim().split(/\s+/).filter((w) => /[A-Za-z0-9]/.test(w)).length < 3;
+/** A sentence that's a row action: it names a queue id and opens with what was done to the row ("I closed that reminder row (qitem-…).",
+ *  "Recorded qitem-… as done."). One that only mentions an id ("Your deployment failed for qitem-….") isn't. */
+const ROW_ACTION = /^\s*(?:(?:I|I've|I have|I'll|I will|I just)\s+)?(?:closed|close|recorded|record|updated|update|marked|mark|resolved|resolve|parked|park|filed|file|acknowledged|acknowledge|noted|note|read|reopened|reopen|claimed|claim|picked up|handed off|moved|dismissed|cleared)\b/i;
+/** A bare acknowledgement after a row action ("Done.", "Noted.", "All set."). */
+const ACK = /^\s*(?:done|noted|thanks|thank you|ok(?:ay)?|all set|got it|that's done)[.!]?\s*$/i;
+/** A turn that's only queue bookkeeping: it names a queue id, and every sentence is a row action naming one or a bare acknowledgement.
+ *  News in any other sentence ("I closed qitem-…. Deployment failed.", "Your site is ready; please approve the import."), or a sentence that
+ *  only mentions an id, keeps the turn. @param {string} s */
+const bookkeepingOnly = (s) => BOOKKEEPING.test(s) && s.split(/(?<=[.!?;])\s+|\n+/).map((x) => x.trim()).filter(Boolean)
+  .every((x) => (BOOKKEEPING.test(x) && ROW_ACTION.test(x)) || ACK.test(x));
 /** The one line OpenRig's upkeep notices ask an agent to answer with ("Got it: <skill>.", the guidance adopter's closing), exactly. */
 export const GOT_IT = /^\s*Got it: [A-Za-z0-9][\w.-]{0,79}\.\s*$/;
 /** An agent introducing itself by its seat address ("I'm workshop-lead@hosted, the lead of …", its startup self-introduction): who it is,

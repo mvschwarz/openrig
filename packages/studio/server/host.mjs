@@ -2673,7 +2673,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // by every lagging view until it's 60 s old or a newer read completes, even while that newer read is pending:
     // never single-consumer. A removed binding's reads are never served (pruneLate marks or deletes them).
     const done = kept && !kept.invalidated ? (!kept.expired && usable(kept.result) ? kept : kept.prev) : null;
-    if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && now() - done.at < LATE_KEEP_MS)
+    // A view holding that read's marked cursor (markedCursor) already has it, too.
+    if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && markedCursor(done.cursor) !== had && now() - done.at < LATE_KEEP_MS)
       return { ...base, chat: { cursor: done.cursor, changed: true, messages: await servedMarked(`${key}\0${done.inc}`, done.cursor, chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     if (kept?.expired && kept.pending) return slow();   // The expired SDK call still owns the binding; a fresh prior snapshot above stays shared.
     // A generation-record read can take over a second, so the
