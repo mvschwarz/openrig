@@ -294,14 +294,14 @@ export function saysOf(/** @type {any[] | null | undefined} */ messages) {
 }
 /** Queue bookkeeping in an agent's words: a queue id is never what it's doing for the person. */
 const BOOKKEEPING = /\bqitem-[A-Za-z0-9-]{6,}/;
-/** A sentence that's recognisably a row action: it opens with what was done to a queue row ("I closed that reminder row (qitem-…).",
- *  "Sent qitem-… to the lead.", "Recorded qitem-… as done."). Anything else that names an id ("The payment for qitem-… is due today.") isn't. */
-const ROW_ACTION = /^\s*(?:(?:I|I've|I have|I'll|I will|I just)\s+)?(?:closed|close|recorded|record|updated|update|marked|mark|resolved|resolve|parked|park|filed|file|acknowledged|acknowledge|noted|note|read|reopened|reopen|claimed|claim|picked up|handed(?: off)?|moved|dismissed|cleared|sent|send|created|create|returned|return|assigned|assign|queued|queue)\b/i;
-/** News in a row-action sentence (with its queue ids set aside): the Conversation fold's NEWS words or a number, a failure word, a question,
- *  a link, or words to the person. */
-const ID_NEWS = /\?|\]\(|https?:\/\/|\b(?:you|your|please)\b/i;
-const QITEM_G = /\bqitem-[A-Za-z0-9-]{6,}/g;
-const rowActionOnly = (/** @type {string} */ x) => { const rest = x.replace(QITEM_G, " "); return BOOKKEEPING.test(x) && ROW_ACTION.test(x) && !ID_NEWS.test(rest) && !TOOL_NEWS.test(rest) && !NEWS.test(rest); };
+/** A sentence that's exactly a bare row action and nothing else: an optional "I"/"I've", what was done ("closed", "sent", "recorded"…), an
+ *  optional short object ("that reminder row"), the queue id, then at most "done", "as <state>", "to <recipient>" or "for <recipient>", and
+ *  a final mark. "I closed that reminder row (qitem-…).", "Sent qitem-… to the lead.", "Recorded qitem-… as done;" are bare; any other
+ *  words, a second clause, a question or a link ("I closed qitem-…, but the server crashed.", "Closed qitem-…: the site is live.") aren't. */
+const BARE_ROW_ACTION = new RegExp("^\\s*(?:(?:I|I've|I have|I'll|I will|I just)\\s+)?(?:closed|close|recorded|record|updated|update|marked|mark|resolved|resolve|parked|park|filed|file|acknowledged|acknowledge|noted|note|read|reopened|reopen|claimed|claim|picked up|handed(?: off)?|moved|dismissed|cleared|sent|send|created|create|returned|return|assigned|assign|queued|queue)"
+  + "\\s+(?:(?:that|the|this|its|my)\\s+(?:[A-Za-z-]+\\s+){0,2})?\\(?qitem-[A-Za-z0-9-]{6,}\\)?"
+  + "(?:\\s+(?:done|as\\s+[A-Za-z-]+|(?:to|for)\\s+(?:the\\s+)?[A-Za-z0-9@._-]+))?\\s*[.!;]?\\s*$", "i");
+const rowActionOnly = (/** @type {string} */ x) => BARE_ROW_ACTION.test(x);
 /** A bare acknowledgement after a row action ("Done.", "Noted.", "All set."). */
 const ACK = /^\s*(?:done|noted|thanks|thank you|ok(?:ay)?|all set|got it|that's done)[.!]?\s*$/i;
 /** A turn that's only queue bookkeeping: it names a queue id, and every sentence is recognisably a row action with nothing more in it, or a
