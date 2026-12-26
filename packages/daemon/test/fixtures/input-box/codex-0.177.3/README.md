@@ -8,8 +8,9 @@ repository) running in a psmux 3.4.0 pane of 120x40 with a pwsh shell, on a priv
   version (`>_ OpenAI Codex (v0.177.3)`, `Update available! 0.177.3 -> 0.179.0`), so each read `unrecognized` until
   0.177.3 was a recorded version.
 - `idle`: the empty box. Its hint row is the shortcuts row with the warning at the end.
-- `staged-short`, `staged-envelope`, `staged-wrapped`, `submit-staged`: `texts/<name>.txt` pasted with `load-buffer`
-  then `paste-buffer -d -r -p`, and never submitted. While the box holds text the hint row is the warning alone.
+- `staged-short`, `staged-envelope`, `staged-wrapped`, `submit-staged`: `texts/short.txt`, `envelope.txt`, `wrapped.txt`
+  and `submit.txt`, each pasted with `load-buffer` then `paste-buffer -d -r -p`, and never submitted. While the box
+  holds text the hint row is the warning alone.
   `staged-wrapped` takes three box rows.
 - `staged-large-collapsed`: `texts/large.txt` pasted the same way; Codex collapses it to `[Pasted Content 6770 chars]`.
 - `cleared-without-enter`: the box cleared with C-c, never submitted.
