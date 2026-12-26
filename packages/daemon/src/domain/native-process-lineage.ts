@@ -1344,10 +1344,26 @@ export async function verifyClaudePaneRuntime(input: Parameters<typeof observeCl
   return second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second : null;
 }
 
+/** The pane's two observations each found one Claude process, but not the same one: it was replaced while it was read.
+ *  Unlike an unreadable start time, this is evidence that a status line written before the read can't be the current
+ *  process's. */
+export class ClaudeProcessReplacedError extends Error {
+  constructor() {
+    super("the pane's Claude process was replaced between its two observations");
+    this.name = "ClaudeProcessReplacedError";
+  }
+}
+
 /** The `ps` start time (lstart, local time) of the one stable Claude foreground
- * process. This makes no claim about its conversation token. */
+ * process. This makes no claim about its conversation token. Null when it can't be read; rejects with
+ * ClaudeProcessReplacedError when the two observations found two different Claude processes. */
 export async function observeClaudePaneStartedAt(input: Parameters<typeof observeClaudePaneRuntime>[0]): Promise<string | null> {
-  return (await verifyClaudePaneRuntime(input))?.process.startedAt ?? null;
+  const first = await observeClaudePaneRuntime(input);
+  if (!first) return null;
+  const second = await observeClaudePaneRuntime(input);
+  if (!second) return null;
+  if (nativeProcessEvidence(first).fingerprint !== nativeProcessEvidence(second).fingerprint) throw new ClaudeProcessReplacedError();
+  return mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second.process.startedAt ?? null : null;
 }
 
 /** A launcher shim that spawns (rather than execs) Claude or Codex leaves several

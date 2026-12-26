@@ -33,7 +33,9 @@ function fixture(runtime = "claude-code", bulk = true) {
   const path = join(dir, `${id}.jsonl`);
   const claudeRecord = (timestamp: string | undefined = stamp, model = "response-model") => JSON.stringify({ timestamp, type: "assistant", message: { role: "assistant", model, content: "PRIVATE_MARKER_NOT_A_MODEL" } }) + "\n";
   const rpc = runtime === "pi" || runtime === "omp";
+  // OMP writes a title record before the session header; Pi starts with the header.
   const rpcRecord = (model: string) => [
+    ...(runtime === "omp" ? [{ type: "title", v: 1, title: "", updatedAt: new Date(boot).toISOString() }] : []),
     { type: "session", version: 3, id: "pi-session", timestamp: new Date(boot).toISOString(), cwd: dir },
     { type: "message", id: "own-message", timestamp: stamp, message: { role: "assistant", provider: "example", model, stopReason: "stop", content: [] } },
   ].map(r => JSON.stringify(r)).join("\n") + "\n";

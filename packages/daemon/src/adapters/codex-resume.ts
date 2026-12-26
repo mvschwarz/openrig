@@ -18,6 +18,7 @@ import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "..
 import { codexNetworkDefaultApplies, codexNetworkDefaultArg, readCodexGuidanceIfNeeded, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
 import type { CodexGuidanceObservation } from "../domain/codex-guidance-budget.js";
 import { codexResumeEnvelopeArgs } from "../domain/codex-rebuild-permissions.js";
+import { codexRetiredUntrusted, codexReviewerArg, codexUntrustedRetiredRefusal, type CodexLaunchApproval } from "../domain/codex-approvals.js";
 import {
   codexLaunchVersionFact,
   codexPrereleaseNote,
@@ -78,6 +79,13 @@ interface CodexResumeOptions {
   ) => Promise<{ arg: string; notes: string[] }>;
   /** Installed Codex version for the seat's own binary and launch environment (#5016). */
   codexVersion?: (seat?: { cwd: string; codexHome?: string; launchWrapper?: readonly string[] }) => Promise<string | CodexVersionProbeResult | undefined>;
+  /** The argument naming the person as the approvals reviewer, from the config files Codex loads for the seat
+   *  (`CodexRuntimeAdapter.approvalsReviewerArg`). Absent: the floor and on-request name the person without that read. */
+  approvalsReviewerArg?: (
+    codexHome: string | undefined,
+    seat: { cwd: string; profile?: string },
+    approval: CodexLaunchApproval | undefined,
+  ) => string;
 }
 
 export class CodexResumeAdapter {
@@ -199,6 +207,10 @@ export class CodexResumeAdapter {
       ? { value: rawVersion }
       : (rawVersion ?? {});
     const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersionResult.value);
+    // Codex 0.149.0 and later refuse untrusted in any form, so the resume says so instead of stopping at Codex's argument check.
+    if (permissions?.approval === "untrusted" && codexRetiredUntrusted(codexVersionResult.value)) {
+      return { ok: false, code: "resume_failed", message: codexUntrustedRetiredRefusal(codexVersionResult.value!.trim()) };
+    }
     const workspaceWriteMember = permissions && !("filesystem" in permissions) && permissions.sandbox === "workspace-write"
       ? permissions : undefined;
     // #5016, as the managed resume: on Codex >= 0.178.0 an envelope with no writable roots of its own (stored [] or left
@@ -212,8 +224,14 @@ export class CodexResumeAdapter {
       { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) },
       this.options.codexVersion ? codexVersionResult : undefined,
     ) ?? { arg: "", notes: [] };
+    // The floor and on-request name the person as the approvals reviewer, unless the seat's Codex config names one.
+    const approval: CodexLaunchApproval | undefined = permissions ? permissions.approval
+      : codexNetworkDefaultApplies(appliedLaunch) ? "floor" : undefined;
+    const reviewerArg = this.options.approvalsReviewerArg
+      ? this.options.approvalsReviewerArg(effectiveCodexHome, { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) }, approval)
+      : codexReviewerArg(approval, []);
     const postureArg = posture + operationalLaunchArg("codex", choice ? { nonInterruptive }
-      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture }) + conversationPlugin.arg;
+      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture }) + conversationPlugin.arg + reviewerArg;
     const readNetworkDefault = this.options.readNetworkDefault;
     const networkArg = choice ? "" : await codexNetworkDefaultArg(readNetworkDefault,
       appliedLaunch, cwd, tmuxSessionName, unverifiedGuidance ? undefined : codexGuidance, seatCodexHome);

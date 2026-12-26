@@ -42,6 +42,7 @@ import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
 import { roleMcpReader } from "../src/domain/role-mcp.js";
+import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
 // -- Mocks --
 
@@ -718,6 +719,51 @@ describe("StartupOrchestrator", () => {
     expect(served[0]).toMatchObject({ startupStatus: "attention_required", needsAttention: true,
       latestError: expect.stringMatching(/logs in/) });
     expect(compactNodeProjection(served)[0]).toMatchObject({ needsAttention: true, latestError: expect.stringMatching(/logs in/) });
+  });
+
+  // Claude's prompt for one new project MCP server (a folder with its own .mcp.json) waits on the person: startup stops at
+  // the first read and says which server, as the seat's attention and in `rig ps`, never a readiness timeout, and nothing is
+  // typed into the prompt. The pane's command is "claude", or the version-named file Claude's native installer runs.
+  it.each([
+    ["pane command claude, 2.1.316 screen", "claude", CLAUDE_MCP_SERVER_PROMPT],
+    ["pane command 2.1.316, 2.1.316 screen", "2.1.316", CLAUDE_MCP_SERVER_PROMPT],
+    ["pane command claude, numbered screen", "claude", CLAUDE_MCP_SERVER_PROMPT_NUMBERED],
+  ])("the prompt for one project MCP server needs the person, not a readiness timeout (%s)", async (_label, command, pane) => {
+    const seed = seedSession();
+    const t = mockTmux({ getPaneCommand: vi.fn(async () => command), capturePaneContent: vi.fn(async () => pane) });
+    const real = new ClaudeCodeAdapter({ tmux: t, sleep: async () => {} });
+    const adapter = mockAdapter({ checkReady: vi.fn(binding => real.checkReady(binding)) });
+    const result = await createOrchestrator({ tmux: t }).startNode(makeInput(seed, { adapter, readinessTimeoutMs: 1_000 }));
+
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+    expect(adapter.checkReady).toHaveBeenCalledTimes(1);
+    expect(t.sendText).not.toHaveBeenCalled();
+    expect(t.sendKeys).not.toHaveBeenCalled();
+    const inventory = getNodeInventory(db, seed.rigId)[0];
+    expect(inventory).toMatchObject({ startupStatus: "attention_required", lifecycleState: "attention_required" });
+    expect(inventory?.latestError).toContain(`Startup requires attention: ${MINE_PROMPT_REASON}`);
+    expect(inventory?.latestError).not.toContain("Readiness timeout");
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigRepo);
+      c.set("tmuxAdapter" as never, t);
+      await next();
+    });
+    app.route("/api/rigs/:rigId/nodes", nodesRoutes);
+    const served = await (await app.request(`/api/rigs/${seed.rigId}/nodes`)).json();
+    expect(served[0]).toMatchObject({ startupStatus: "attention_required", needsAttention: true, latestError: expect.stringContaining(MINE_PROMPT_REASON) });
+    expect(compactNodeProjection(served)[0]).toMatchObject({ needsAttention: true, latestError: expect.stringContaining(MINE_PROMPT_REASON) });
+  });
+
+  // The control: Claude's ordinary input box, with no MCP prompt, is ready as before.
+  it("a Claude at its ordinary input box is ready, as before", async () => {
+    const seed = seedSession();
+    const composer = `Claude Code v2.1.316\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)`;
+    const t = mockTmux({ getPaneCommand: vi.fn(async () => "claude"), capturePaneContent: vi.fn(async () => composer) });
+    const real = new ClaudeCodeAdapter({ tmux: t, sleep: async () => {} });
+    const adapter = mockAdapter({ checkReady: vi.fn(binding => real.checkReady(binding)) });
+    const result = await createOrchestrator({ tmux: t }).startNode(makeInput(seed, { adapter, readinessTimeoutMs: 1_000 }));
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
   });
 
   it("a Claude that never draws its TUI still ends in the generic readiness timeout", async () => {

@@ -12,14 +12,13 @@ export async function prepareDaemonAutoStart(
   const { OPENRIG_DIR, getDaemonStatus, resolveBindIntent } = await import("./daemon-lifecycle.js");
   const configStore = new ConfigStore();
   const config = configStore.resolve();
-  const hostResolution = configStore.resolveWithSource("daemon.host");
-  // The inherited routing host is not bind intent. Keep the existing up rule:
-  // only a file-selected host or OPENRIG_BIND_HOST selects an explicit bind.
+  // The inherited routing host is not bind intent. Read the file layer directly
+  // so OPENRIG_HOST cannot hide a declaration (#5009); only a file-selected host
+  // or OPENRIG_BIND_HOST selects an explicit bind.
   const host = resolveBindIntent({
     flagHost: undefined,
     envBindHost: process.env["OPENRIG_BIND_HOST"],
-    configSource: hostResolution.source,
-    configHost: config.daemon.host,
+    fileConfigHost: configStore.resolveFileValue("daemon.host") as string | undefined,
   }).host;
   const preflight = await new SystemPreflight({
     exec: preflightExec ?? (async (cmd: string) =>
@@ -27,7 +26,7 @@ export async function prepareDaemonAutoStart(
     configStore,
     getDaemonStatus: () => getDaemonStatus(deps),
     openrigHome: OPENRIG_DIR,
-  }).run();
+  }).run({ host });
   return {
     preflight,
     options: {
