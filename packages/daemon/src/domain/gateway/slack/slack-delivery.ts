@@ -599,7 +599,7 @@ const DETAIL_NOTE = "Supplemental detail follows in this thread.";
 /** #897 — what an ask's first attempt chose: the mention it rendered and, for a split, the length of
  *  each piece. It is kept with the attempt, so a retry posts the same parts under the same ids even
  *  if the mention has changed since. */
-interface DeliveryPlan { mention?: string; body?: number[]; detail?: number[] }
+interface DeliveryPlan { mention?: string; body?: number[]; detail?: number[]; labelsOnly?: true }
 
 const DELIVERY_PLAN = "::delivery-plan::";
 
@@ -660,7 +660,16 @@ function renderPart(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, part: Del
 /** #897 — a brief or supplemental detail too long for one message: the primary keeps the
  *  subject, the start of the brief, any options and the evidence; the rest follows as
  *  numbered replies in its thread, each sized to its own message limits. */
+/** The ask with its options' thens left out: what Slack shows when they don't fit (message.ts's labels-only render). */
+function withoutThens(q: DeliveryPart): DeliveryPart {
+  return q.humanQuestions?.some((x) => x.options.some((o) => o.then))
+    ? { ...q, humanQuestions: q.humanQuestions.map((x) => ({ ...x, options: x.options.map(({ then: _then, ...o }) => o) })) } : q;
+}
+
 function splitIntoParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decisionId: string, recorded?: DeliveryPlan): { parts: DeliveryPart[]; plan: DeliveryPlan } {
+  // An option's then gives way here too: a plan made without them is replayed without them, and a brief that needs more messages with
+  // them than one ask may post is planned again without them, refused only if even that can't fit.
+  if (recorded?.labelsOnly) return { ...splitIntoParts(opts, withoutThens(q), decisionId, { ...recorded, labelsOnly: undefined }), plan: recorded };
   const reply = (summary: string): DeliveryPart => ({ ...q, humanDetail: undefined, humanQuestions: undefined, summary, media: [], evidenceRef: null });
   const widest = `${MAX_HUMAN_MESSAGE_PARTS} of ${MAX_HUMAN_MESSAGE_PARTS}`;
   // A part's room is what its subject, options, evidence, sender and marker leave of both limits.
@@ -688,6 +697,10 @@ function splitIntoParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decis
   // parked-gate state must not ride it (the gate check would eat its body like the packet's).
   const detailFences = fences(detail);
   detail.forEach((piece, j) => parts.push({ ...reply(`Supplemental detail (${j + 1} of ${detail.length})`), body: piece, state: null, bodyOpenFence: detailFences[j] }));
+  if (parts.length > MAX_HUMAN_MESSAGE_PARTS && !recorded && withoutThens(q) !== q) {
+    const bare = splitIntoParts(opts, withoutThens(q), decisionId);
+    return { parts: bare.parts, plan: { ...bare.plan, labelsOnly: true } };
+  }
   if (parts.length > MAX_HUMAN_MESSAGE_PARTS) {
     throw new HumanMessageShapeError(`This brief needs ${parts.length} Slack messages (maximum ${MAX_HUMAN_MESSAGE_PARTS}). Shorten it, or put the long part in a file and link it.`);
   }
