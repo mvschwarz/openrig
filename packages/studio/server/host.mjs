@@ -1347,7 +1347,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     } catch { return { status: 0, body: null }; }   // sent and no answer: it may have been changed (the place reads it again)
   };
   // A person's Needs you notes (places/settings.mjs, What I bring you): Core's PUT /api/gateway/human/<id>/notes with exactly { text, expect },
-  // and POST .../notes/undo with exactly { of }, each as the person themselves (<id>@external), which the place has checked is who's acting.
+  // and POST .../notes/undo with exactly { of }, each as the person acting (<id>@external), which the place has checked.
   // No other path, body or session.
   const NOTES_PERSON = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
   const notesCall = async (/** @type {"PUT" | "POST"} */ method, /** @type {string} */ id, /** @type {any} */ body, /** @type {string} */ session) => {

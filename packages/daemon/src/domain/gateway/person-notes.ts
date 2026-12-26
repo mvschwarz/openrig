@@ -165,7 +165,7 @@ export function undoPersonNotes(personId: string, input: { of: string; by: strin
   // In the person's terms (the page quotes it): whose change it was, by name, never an internal kind or a raw time.
   const name = (input.nameOf ?? ((s: string) => s.split("@")[0] || s))(was.by);
   const what = was.kind === "person" ? `${name}'s own edit` : was.kind === "edit" ? `${name}'s edit` : was.kind === "distill" ? "an update from what they did" : "an undo";
-  return commit(personId, home, text, { by: oneLine(input.by) || "unknown", kind: "undo", reason: was.reason ? `Undid: ${was.reason}` : `Undid ${what}.` }, input.of, (rev, at) => [
+  return commit(personId, home, text, { by: oneLine(input.by) || "unknown", kind: "undo", reason: was.kind === "undo" ? "Undid an undo." : was.reason ? `Undid: ${was.reason}` : `Undid ${what}.` }, input.of, (rev, at) => [
     `## ${at} · Undone by ${oneLine(input.by) || "unknown"} · ${was.revision} → ${rev || "(empty)"}`,
     `Undid the ${was.kind} by ${was.by} at ${was.at}${was.reason ? `: ${was.reason}` : ""}`,
   ], null, (n) => {

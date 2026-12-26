@@ -292,7 +292,7 @@ export interface ParticipantView {
   groups: Array<{ id: string; name: string }>;
   default: boolean;
   policy: PolicyPart[];
-  /** What OpenRig learned to bring this person (their Needs you notes, gateway/notes/<id>.md), beside their own policy. A person
+  /** What OpenRig learned to bring this person (their Needs you notes, gateway/notes/<id>/notes.md), beside their own policy. A person
    *  without notes has none. Routing context agents read before raising a card; never a permission. */
   notes?: { text: string; revision: string; bytes: number; last: NotesChange | null; path: string };
   channel?: { connector: "slack"; channelId: string };

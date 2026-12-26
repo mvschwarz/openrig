@@ -410,7 +410,7 @@ Examples:
   const modeCall = (method: "get" | "put" | "post", entityId: string, suffix: string, body: Record<string, unknown> | undefined,
     json: boolean | undefined, render: (data: Record<string, any>) => void) =>
     daemonCall(method, `/api/gateway/human/${encodeURIComponent(entityId)}${suffix}`, body, json, render);
-  // A person's Needs you notes: what OpenRig learned to bring them (gateway/notes/<id>.md, beside their policy). Written through the
+  // A person's Needs you notes: what OpenRig learned to bring them (gateway/notes/<id>/notes.md, beside their policy). Written through the
   // daemon, which decides whose edit it is from who's acting and tells the person once about a change they didn't make.
   const notes = human.command("notes").description("A person's Needs you notes: what to bring them, how, and what not to, learned from what they did with past cards. Agents read them before raising a card");
   /** Whether the person heard of a change: the update's id, or, when it couldn't be filed, that they need telling another way. */

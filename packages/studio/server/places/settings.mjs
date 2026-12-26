@@ -75,12 +75,13 @@ export function settingsAnswer(r) {
   return { ok: true, observedAt: str(r.body.observedAt), sources, groups: [...groups].map(([id, entries]) => ({ id, entries })), exclusions };
 }
 
-// What I bring you: a person's Needs you notes (Core's gateway/notes/<id>.md), what OpenRig learned to bring them from what they did with
-// their cards. Anyone here reads anyone's (Core's participants view carries them); only the person edits or undoes their own, as themselves
-// (<id>@external), through the host's notes calls (daemon.notes: fixed paths and body keys). A change by an agent told them once in Needs you.
+// What I bring you: a person's Needs you notes (Core's gateway/notes/<id>/notes.md), what OpenRig learned to bring them from what they did
+// with their cards. Anyone here reads anyone's (Core's participants view carries them), and anyone acting as a person may change or undo
+// anyone's, as themselves (<actor>@external), through the host's notes calls (daemon.notes: fixed paths and body keys): Core records whose
+// change it was and tells the person, with Undo.
 //   GET /notes            mine (the chosen person's), and everyone whose notes can be read
 //   GET /notes/<id>       someone's
-//   POST /notes/save      { person, text, expect }  my own edit, from the revision I read
+//   POST /notes/save      { person, text, expect }  a change, from the revision I read
 //   POST /notes/undo      { person, of }            undo the current change
 export const NOTES_WORDS = Object.freeze({
   unread: "The notes couldn't be read just now.",
