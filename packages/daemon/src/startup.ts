@@ -6,7 +6,7 @@ import { seatSkillPathsForNode } from "./domain/seat-skill-storage.js";
 import { beginStartupPhase, recordStartupPhase } from "./domain/startup-phase-timing.js";
 import { RunnerChannel } from "./domain/runner-channel.js";
 import { ActivityGrantStore } from "./domain/activity-grants.js";
-import { runnerGrantIssuer } from "./domain/runner-grant-launch.js";
+import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
@@ -1660,7 +1660,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     seatPoolArm: (nodeId) => lateSeatPoolArm.fn?.(nodeId) ?? null,
     sessionRegistry, eventBus, nodeLauncher, startupOrchestrator,
     fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), exists: (p: string) => fs.existsSync(p) },
-    adapters: withCommunityHarnesses({ "claude-code": claudeAdapter, "codex": codexAdapter, "pi": piAdapter, "omp": ompAdapter, "omp-tui": ompTuiAdapter, "stub": stubAdapter, "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter() }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants }),
+    adapters: withCommunityHarnesses({ "claude-code": claudeAdapter, "codex": codexAdapter, "pi": piAdapter, "omp": ompAdapter, "omp-tui": ompTuiAdapter, "stub": stubAdapter, "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter() }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants,
+      revokeUnoptedContextGrants: (nodeId, reason) => new ActivityGrantStore(db).revokeContextScopeForNode(nodeId, reason) }),
     tmuxAdapter,
     agentImageLibrary,
     continuityPolicyMaterializer,
@@ -3405,6 +3406,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // none gets one, also an unarchived name whose job was never registered (a rig created without the hook, or an
       // ensure that only warned). A name with an active or stopped job is left untouched: the hook does not even call
       // the ensure, so a seat transition writes nothing.
+      // A late identity binds a kept context credential. The delivery has to be judged first: the launch shell's
+      // acknowledgement is the only positive evidence that the credential reached the runner, and one that never
+      // arrived cannot be bound to a seat that cannot report.
+      sessionRegistry.judgeContextGrantDelivery = (nodeId) =>
+        // Resolves either way: a judgment that fails is unreadable, same as an unresolvable session or an
+        // unreachable tmux - "unknown", not a silent void that would let reconciliation treat it as settled.
+        judgeContextGrantDelivery(db, tmuxAdapter, nodeId).then((result) => result, () => "unknown" as const);
       sessionRegistry.onSessionRunning = (nodeId) => {
         const rig = db.prepare("SELECT r.name AS name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
           .get(nodeId) as { name: string } | undefined;

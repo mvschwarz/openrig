@@ -173,7 +173,7 @@ export class ResumeMetadataRefresher {
       if (harness) {
         // #4551: a launcher that names its conversation only later wrote its record after the launch wait. Only this
         // session's own launch attempt is read, through the same checks, and only into an empty token.
-        if (!session.resumeToken) this.sessionRegistry.fillLateLaunchRecord(session.sessionId, harness);
+        if (!session.resumeToken) await this.sessionRegistry.fillLateLaunchRecord(session.sessionId, harness);
         continue;
       }
       if (session.runtime === "codex") {

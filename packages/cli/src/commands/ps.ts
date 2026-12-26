@@ -150,6 +150,7 @@ export interface NodeEntry {
   // older daemons may not emit it.
   contextUsage?: {
     source?: string | null;
+    reporter?: "harness" | null;
     availability: "known" | "unknown";
     usedPercentage: number | null;
     configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
@@ -1743,7 +1744,8 @@ async function handleNodes(
       }
     }
     if (n.contextUsage?.source === "runner_reported") {
-      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (runner-reported); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      const label = n.contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported";
+      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (${label}); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
     }
   }
   // Keep an actionable startup continuation outside the table's clipped cells.

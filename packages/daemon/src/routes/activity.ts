@@ -378,6 +378,9 @@ async function piUsageRequest(c: Context, what: string, needs: (db: SessionRegis
   const headerToken = c.req.header("x-openrig-activity-token") ?? null;
   const grantStore = new ActivityGrantStore(sessionRegistry.db);
   const grant = grantStore.authenticate(bearerToken) ?? grantStore.authenticate(headerToken);
+  if (grant?.scope === "context_report") {
+    return { error: c.json({ ok: false, code: "grant_scope_insufficient", error: `${what} require a runner credential.` }, 403) };
+  }
   if (!constantTimeEqual(bearerToken ?? "", expectedToken) && !constantTimeEqual(headerToken ?? "", expectedToken) && !grant?.runId) {
     return { error: c.json({ ok: false, code: "activity_hook_unauthorized", error: `${what} require the configured local hook token.` }, 401) };
   }
@@ -484,6 +487,9 @@ export function activityPrincipal(c: Context, store: AgentActivityStore, expecte
   if (grant.revokedAt && !permissionRoute) {
     return { refused: c.json({ ok: false, code: "activity_grant_revoked", error: "This activity grant was revoked; nothing was recorded." }, 401) };
   }
+  if (grant.scope === "context_report" && permissionRoute) {
+    return { refused: c.json({ ok: false, code: "grant_scope_insufficient", error: "This credential can only file context observations." }, 403) };
+  }
   return { grant };
 }
 
@@ -523,6 +529,17 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
     const bound = bindToGrant(c, store, grant, body);
     if ("refused" in bound) return bound.refused;
     body = bound.body;
+  }
+
+  if (grant?.scope === "context_report") {
+    const allowed = new Set(["runId", "sequence", "occurredAt", "observations", "runtime", "nodeId", "generation", "sessionName"]);
+    const observations = body.observations;
+    if (Object.keys(body).some(key => !allowed.has(key))
+      || !observations || typeof observations !== "object" || Array.isArray(observations)
+      || Object.keys(observations).some(key => key !== "context")) {
+      return c.json({ ok: false, code: "grant_scope_insufficient",
+        error: "This credential can only file a context observation." }, 403);
+    }
   }
 
   if (Object.hasOwn(body, "observations")) {
