@@ -57,7 +57,8 @@ export type ClosureValidation = ClosureValidationOk | ClosureValidationErr;
  * Validate a state transition's closure obligation.
  * - If state !== "done": no closure_reason required; pass through any provided values.
  * - If state === "done": closure_reason REQUIRED, must be in DONE_CLOSURE_REASONS.
- *   handed_off_to / escalation also require closure_target.
+ *   handed_off_to / escalation also require closure_target. superseded does not here; it requires
+ *   closure_target on state=canceled (see closureFieldsRefusal in queue-decisions).
  */
 export function validateClosure(req: ClosureRequest, completingRelay = false): ClosureValidation {
   if (req.state !== "done") {
