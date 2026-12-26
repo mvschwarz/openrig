@@ -297,7 +297,7 @@ export function gatewayRoutes(opts: {
   // A person's Needs you notes (person-notes.ts): what OpenRig learned to bring them. Read by anyone (routing, not a wall); written by
   // the person's own edit (Studio's What I bring you) or a distill (the Operator), and undone one change at a time. Whose edit it is
   // comes from who's acting, never from the body. A change by anyone but the person tells them once, as an update in Needs you.
-  const notesRoute = (verb: string, handler: (input: { entityId: string; actor: string; body: Record<string, unknown>; home: string }) =>
+  const notesRoute = (verb: string, handler: (input: { entityId: string; actor: string; body: Record<string, unknown>; home: string; nameOf: (session: string) => string }) =>
     ReturnType<typeof writePersonNotes> & { kind?: string }) =>
     async (c: import("hono").Context) => {
       const entityId = c.req.param("entityId") ?? "";
@@ -313,7 +313,12 @@ export function gatewayRoutes(opts: {
       const identity = requireSenderIdentity(c, { verb, bodyClaim: typeof body.actor === "string" ? body.actor : null });
       if (!identity.ok) return identity.response;
       const actor = identity.session;
-      const result = handler({ entityId, actor, body, home });
+      // Who someone is, in words: a person by their name, anyone else by their seat's name.
+      const nameOf = (session: string) => {
+        const id = /^(.+)@external$/.exec(session)?.[1];
+        return (id && registry.entities.find((e) => e.entityId === id)?.displayName) || session.split("@")[0] || session;
+      };
+      const result = handler({ entityId, actor, body, home, nameOf });
       if (!result.ok) {
         const status = result.code === "stale" || result.code === "nothing_to_undo" ? 409 : result.code === "too_long" ? 413 : result.code === "bad_id" ? 400 : 503;
         return c.json({ ok: false, error: result.code, message: result.error }, status);
@@ -324,10 +329,10 @@ export function gatewayRoutes(opts: {
       const person = `${entityId}@external`;
       if (result.changed && actor !== person) {
         const queue = c.get("queueRepo" as never) as Pick<QueueRepository, "create"> | undefined;
-        const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.replace(/\s+/g, " ").trim().slice(0, 300) : "What I bring you changed.";
+        const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.replace(/\s+/g, " ").trim().slice(0, 300) : `${nameOf(actor)} changed what I bring you.`;
         try {
           const row = await queue?.create({ sourceSession: actor, destinationSession: person, humanIntent: "update", summary: reason,
-            body: `${reason}\n\nUndo it here, or change it yourself in What I bring you.`,
+            body: `Changed by ${nameOf(actor)}. Undo it here, or change it yourself in What I bring you.`,
             tags: ["person-notes", `person-notes-revision:${result.revision}`] });
           told = row?.qitemId ?? false;
         } catch { told = false; }
@@ -343,8 +348,8 @@ export function gatewayRoutes(opts: {
       reason: typeof body.reason === "string" ? body.reason : "", expect: typeof body.expect === "string" ? body.expect : undefined,
       archive: typeof body.archive === "string" ? body.archive : undefined }, home), kind };
   }));
-  app.post("/human/:entityId/notes/undo", notesRoute("undoing a change to a person's notes", ({ entityId, actor, body, home }) =>
-    undoPersonNotes(entityId, { of: typeof body.of === "string" ? body.of : "", by: actor }, home)));
+  app.post("/human/:entityId/notes/undo", notesRoute("undoing a change to a person's notes", ({ entityId, actor, body, home, nameOf }) =>
+    undoPersonNotes(entityId, { of: typeof body.of === "string" ? body.of : "", by: actor, nameOf }, home)));
 
   // What a person did with their cards (person-signals.ts), for the distill of their notes: since `since`, else since the notes last
   // changed (what's new since the last distill), else the last 30 days. Titles and the person's own words, never a card's body.

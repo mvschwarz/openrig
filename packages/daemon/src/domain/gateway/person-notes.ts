@@ -152,7 +152,7 @@ export function writePersonNotes(personId: string, input: WritePersonNotesInput,
 
 /** Undo one change: only the current one (`of` is its id), back to the version before it, kept as a new version. Undoing the person's
  *  own edit takes it back as their last own words too: the latest own edit still in the history, else none. */
-export function undoPersonNotes(personId: string, input: { of: string; by: string }, home: string = getOpenRigHome()): WritePersonNotesResult {
+export function undoPersonNotes(personId: string, input: { of: string; by: string; nameOf?: (session: string) => string }, home: string = getOpenRigHome()): WritePersonNotesResult {
   if (badId(personId)) return { ok: false, code: "bad_id", error: `"${personId}" isn't a person id` };
   const now = readPersonNotes(personId, home);
   if (!now.ok) return now;
@@ -162,7 +162,10 @@ export function undoPersonNotes(personId: string, input: { of: string; by: strin
   // The version before this change; with none (the first notes), undoing it clears them.
   const text = before ? before.text : "";
   const was = now.last;
-  return commit(personId, home, text, { by: oneLine(input.by) || "unknown", kind: "undo", reason: `Undid: ${was.reason || `the ${was.kind} at ${was.at}`}` }, input.of, (rev, at) => [
+  // In the person's terms (the page quotes it): whose change it was, by name, never an internal kind or a raw time.
+  const name = (input.nameOf ?? ((s: string) => s.split("@")[0] || s))(was.by);
+  const what = was.kind === "person" ? `${name}'s own edit` : was.kind === "edit" ? `${name}'s edit` : was.kind === "distill" ? "an update from what they did" : "an undo";
+  return commit(personId, home, text, { by: oneLine(input.by) || "unknown", kind: "undo", reason: was.reason ? `Undid: ${was.reason}` : `Undid ${what}.` }, input.of, (rev, at) => [
     `## ${at} · Undone by ${oneLine(input.by) || "unknown"} · ${was.revision} → ${rev || "(empty)"}`,
     `Undid the ${was.kind} by ${was.by} at ${was.at}${was.reason ? `: ${was.reason}` : ""}`,
   ], null, (n) => {

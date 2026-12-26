@@ -351,7 +351,7 @@ export const notesChangeRow = (i, notes, ctx) => {
   return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said ? html`${said.ok ? NOTES_CHANGE_WORDS.undone : said.why} ` : html`<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
 };
 export const canTeach = (/** @type {any} */ i, /** @type {any} */ data, /** @type {boolean} */ canAct) =>
-  !!canAct && data?.canWrite !== false && !i?.link && !i?.machine && i?.assignee?.kind === "you";
+  !!canAct && data?.canWrite !== false && !i?.link && !i?.machine && i?.assignee?.kind === "you" && !i?.notesChange;
 /** The pair, or what came of a press: the noted line, or why it wasn't recorded. @param {any} i @param {Map<string, any>} notes */
 export const teachRow = (i, notes) => {
   const k = keyOf(i), said = notes.get(`teach:${k}`);

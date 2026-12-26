@@ -30,8 +30,10 @@ export const BRING_WORDS = Object.freeze({
 
 const when = (/** @type {unknown} */ at) => { const t = typeof at === "string" ? Date.parse(at) : NaN; return Number.isFinite(t) ? new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "at some point"; };
 // Who made a change: "you" (the one reading), a seat's name, or (a write with no sender, from outside any seat) someone outside a seat.
-const whoWords = (/** @type {any} */ change, /** @type {string | null} */ viewerId) => !change?.by ? "someone" : change.by === `${viewerId}@external` ? "you"
-  : !/^[A-Za-z0-9][\w.-]*@/.test(String(change.by)) ? "someone outside a seat" : String(change.by).split("@")[0];
+const whoWords = (/** @type {any} */ change, /** @type {string | null} */ viewerId, /** @type {any[]} */ people = []) => !change?.by ? "someone" : change.by === `${viewerId}@external` ? "you"
+  : !/^[A-Za-z0-9][\w.-]*@/.test(String(change.by)) ? "someone outside a seat"
+  // A person by their name (the page has everyone here); a seat by its name.
+  : people.find((p) => `${p?.id}@external` === change.by)?.name ?? String(change.by).split("@")[0];
 
 /** What the page says after a change: its usual words, unless the person it was for couldn't be told of it (Core's told: false). */
 export const doneWords = (/** @type {any} */ r, /** @type {string} */ name, /** @type {string} */ done) => r?.told === false ? BRING_WORDS.notTold(name) : done;
@@ -49,14 +51,14 @@ export function bringTpl(d, st) {
     ${!p ? html`<p class="sub">${BRING_WORDS.noPerson}</p>` : html`
     <p class="sub" style="max-width:68ch">${mine ? (d.canEdit ? BRING_WORDS.lede : BRING_WORDS.ledeMineReadOnly) : BRING_WORDS.ledeOf(p.name)}</p>
     ${!d.canEdit ? html`<p class="sub" style="max-width:68ch" data-bring-readonly>${mine ? BRING_WORDS.readOnly : BRING_WORDS.readOnlyOf(p.name)}</p>` : nothing}
-    ${n?.last ? html`<p class="sub" data-bring-last>${BRING_WORDS.last(when(n.last.at), whoWords(n.last, d.me?.id ?? null), kind(n.last))}${n.last.reason ? html` <q>${n.last.reason}</q>` : nothing}${
+    ${n?.last ? html`<p class="sub" data-bring-last>${BRING_WORDS.last(when(n.last.at), whoWords(n.last, d.me?.id ?? null, d.people), kind(n.last))}${n.last.reason ? html` <q>${n.last.reason}</q>` : nothing}${
       d.canEdit && !st.editing ? html` <button class="btn ghost sm" type="button" data-bring-undo=${n.revision} ?disabled=${st.busy}>${BRING_WORDS.undo}</button>` : nothing}</p>` : nothing}
     ${st.said ? html`<p class="sub" role=${st.said.bad ? "alert" : "status"} data-bring-said>${st.said.text}</p>` : nothing}
     ${st.editing ? html`<div class="card" style="padding:var(--or-space-3)"><textarea data-bring-text rows="14" maxlength="6144" style="width:100%;font:inherit" .value=${st.draft ?? n?.text ?? ""}></textarea>
       <div class="row" style="margin-top:var(--or-space-2)"><button class="btn pri sm" type="button" data-bring-save ?disabled=${st.busy}>${st.busy ? BRING_WORDS.saving : BRING_WORDS.save}</button><button class="btn ghost sm" type="button" data-bring-cancel ?disabled=${st.busy}>${BRING_WORDS.cancel}</button></div></div>`
     : html`<div class="card" style="padding:var(--or-space-3);white-space:pre-wrap" data-bring-notes>${n?.text ? n.text : html`<span class="sub">${mine ? BRING_WORDS.empty : BRING_WORDS.emptyOf(p.name)}</span>`}</div>
       ${d.canEdit ? html`<div class="row" style="margin-top:var(--or-space-2)"><button class="btn sec sm" type="button" data-bring-edit>${BRING_WORDS.edit}</button></div>` : nothing}`}
-    ${history.length ? html`<section class="v2-section" style="margin-top:var(--or-space-4)" data-bring-history><h2 class="v2-sech">${BRING_WORDS.earlier}</h2><ul class="sub">${history.map((/** @type {any} */ h) => html`<li data-bring-version=${h.revision}>${when(h.at)}, ${whoWords(h, d.me?.id ?? null)}${kind(h) ? ` (${kind(h)})` : ""}${h.reason ? html`: <q>${h.reason}</q>` : nothing}
+    ${history.length ? html`<section class="v2-section" style="margin-top:var(--or-space-4)" data-bring-history><h2 class="v2-sech">${BRING_WORDS.earlier}</h2><ul class="sub">${history.map((/** @type {any} */ h) => html`<li data-bring-version=${h.revision}>${when(h.at)}, ${whoWords(h, d.me?.id ?? null, d.people)}${kind(h) ? ` (${kind(h)})` : ""}${h.reason ? html`: <q>${h.reason}</q>` : nothing}
       <button class="lnk" type="button" data-bring-show=${h.revision}>${st.open.has(h.revision) ? BRING_WORDS.hide : BRING_WORDS.show}</button>${st.open.has(h.revision) ? html`<div class="card" style="padding:var(--or-space-2);white-space:pre-wrap">${h.text || "—"}</div>` : nothing}</li>`)}</ul></section>` : nothing}`}
     ${others.length ? html`<section class="v2-section" style="margin-top:var(--or-space-4)" data-bring-others><h2 class="v2-sech">${BRING_WORDS.others}</h2><ul class="sub">${others.map((/** @type {any} */ x) => html`<li><a class="lnk" href=${st.href(x.id)} data-bring-person=${x.id}>${x.name}</a>${x.hasNotes ? nothing : html` <span class="muted">(nothing yet)</span>`}</li>`)}</ul></section>` : nothing}
   </div>`;
