@@ -1694,7 +1694,7 @@ export class TmuxAdapter {
     }
   }
 
-  protected async guardedInput(target: string, write: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
+  protected async guardedInput(target: string, write: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "close" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
     const guard = this.deliveryGuard;
     if (!guard) return write(target, () => {});
     try {
@@ -1736,7 +1736,9 @@ export class TmuxAdapter {
         if (!pane || (delivery ? !panes.some(candidate => candidate.id === pane) : panes.length !== 1 || panes[0]!.id !== pane)) {
           throw new Error("Managed pane identity unavailable or changed; no input written. If the seat's pane was never recorded, rig reconcile-session <seat> --repair-missing-pane --no-launch fills it (with typing protection off).");
         }
-        if (inputKind === "control" && guard.needsInputCheck(identity)) await guard.beforeInput(identity);
+        if ((inputKind === "control" || inputKind === "close") && guard.needsInputCheck(identity)) {
+          await guard.beforeInput(identity, false, undefined, undefined, inputKind === "close");
+        }
         if (inputKind === "respawn" && guard.needsInputCheck(identity)) {
           if (!guard.ownsLifecycle(bound.nodeId) || !await this.isPaneDead(pane)) {
             throw new DeliveryGuardError("draft_aware_lifecycle", "Only a dead pane in its lifecycle operation may be respawned under draft-aware protection.");
@@ -2863,7 +2865,7 @@ export class TmuxAdapter {
         };
         if (this.freshProbes.get(name) === pane && !this.deliveryGuard!.maybeTarget(name) && !this.deliveryGuard!.maybeTarget(pane)) return kill();
         return this.deliveryGuard!.input(this.freshManaged.get(name)?.nodeId ?? name, kill);
-      }, true);
+      }, true, "close");
       // #2940: a failure always says how far the stop got, so "no effect" can be proven without a checked stop.
       return beforeEffect || !result.ok ? { ...result, stopPhase } : result;
     }
