@@ -32,6 +32,7 @@ import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mj
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
+import { readNetworkRequests } from "./places/lib/network-requests.mjs";   // its requests with other agents and people, beside them
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
@@ -2961,6 +2962,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!net) return json(res, 200, { available: false, messages: [], why: "unavailable" });
         try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
         catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
+      }
+      // Its requests with other agents and people, beside its messages (places/lib/network-requests.mjs): the same guard, read-only, names and
+      // text only, never an error. A request this Studio's own seat sent comes marked fromHere: the Conversation has it as its own row.
+      const wkm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/work$/);
+      if (wkm && req.method === "GET") {
+        if (!net) return json(res, 200, { available: false, requests: [], why: "unavailable" });
+        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkRequests({ net, get: (q) => daemon(q) }, wkm[1])); }
+        catch { return json(res, 200, { available: false, requests: [], why: "unavailable" }); }
       }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
         if (!net || typeof net.sent !== "function") return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });

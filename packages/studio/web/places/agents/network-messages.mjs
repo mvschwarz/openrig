@@ -4,6 +4,7 @@
 // (GET /api/studio/network/<id>/messages, server/places/lib/network-messages.mjs); this draws them and places them by time.
 import { html, nothing } from "../../shell/tpl.mjs";
 import { nameWithAddress } from "./address-view.mjs";   // a side: its name, its address in the tooltip
+import { workKey } from "./network-requests.mjs";   // an agent's request's thread key
 
 export const DM_WORDS = Object.freeze({
   /** The kind of exchange, in each message's line. */
@@ -65,16 +66,20 @@ export function dmsLine(dms) {
 export const dmKey = (m) => `dm:${m.id}`;
 
 /**
- * The thread's entries, oldest first: each request (at its sent time, as before) and each message (at its own time), so a message sits
- * between the requests around it. A message is { dm } with its key; a request keeps its own shape and index.
- * @param {any[]} requests @param {any[]} messages
+ * The thread's entries, oldest first: each request this Studio sent (at its sent time, as before), each message (at its own time), and
+ * each of the agent's requests with other agents and people (network-requests.mjs, at its own time), so each sits between the entries
+ * around it. A message is { dm } with its key, an agent's request { work } with its own; a request this Studio sent keeps its own shape and
+ * index. An agent's request this Studio's own seat sent (fromHere) isn't an entry: it's in the thread already, as this Studio's own row.
+ * @param {any[]} requests @param {any[]} messages @param {any[]} [work]
  * @returns {{ q: any, i: number }[]}
  */
-export function threadEntries(requests, messages) {
+export function threadEntries(requests, messages, work = []) {
   const reqs = (requests ?? []).map((q, i) => ({ q, i, at: Date.parse(q?.at) || 0 }));
   const dms = (Array.isArray(messages) ? messages : []).filter((m) => m && typeof m.id === "string" && m.id)
     .map((m, k) => ({ q: { id: dmKey(m), at: m.at, dm: m }, i: reqs.length + k, at: Date.parse(m.at) || 0 }));
-  return [...reqs, ...dms].sort((x, y) => (x.at - y.at) || x.i - y.i).map(({ q, i }) => ({ q, i }));
+  const asks = (Array.isArray(work) ? work : []).filter((w) => w && typeof w.id === "string" && w.id && w.fromHere !== true)
+    .map((w, k) => ({ q: { id: workKey(w), at: w.at, work: w }, i: reqs.length + dms.length + k, at: Date.parse(w.at) || 0 }));
+  return [...reqs, ...dms, ...asks].sort((x, y) => (x.at - y.at) || x.i - y.i).map(({ q, i }) => ({ q, i }));
 }
 
 /** One message in the thread: '<sender> to <recipient> · message · <time>', then its text as written (never Markdown, never a link). Each

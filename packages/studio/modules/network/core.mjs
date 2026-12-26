@@ -265,7 +265,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
     }
     while (knownNames.size > KNOWN_MAX) knownNames.delete(knownNames.keys().next().value);
     names = listed; namesAt = t;
-    roster = { at: t, bindingId: b.binding.id, hubSeat: b.binding.hubSeat, network: { ...b.network, name: text(team.rig?.displayName, 120) || null }, team, seats, listed, connections, byConnection };
+    // boundConnection: the connection the hub issued this Studio's binding, so its own seat is known wherever the hub lists it now.
+    roster = { at: t, bindingId: b.binding.id, hubSeat: b.binding.hubSeat, boundConnection: memberConnection(b.binding.connectionId) || null,
+      network: { ...b.network, name: text(team.rig?.displayName, 120) || null }, team, seats, listed, connections, byConnection };
     return roster;
   }
 
@@ -414,14 +416,18 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const c = memberConnection(connection), id = c && roster ? roster.byConnection?.get(c) : null, session = id ? roster.seats.get(id) : null;
       return session && session !== roster.hubSeat && !ownSeat(ownSeats(), ownConnections(), session, c) ? session : null;
     },
-    // The connection of the agent an opaque id names, from the hub's current team read: { connection, network } or { why }. An agent this
-    // machine never exchanged with has one too. Never this Studio's own seats, never a guess from a name. Its network comes from the same
-    // read, so the two never come from different rosters (a binding that changed between two reads).
+    // The connection of the agent an opaque id names, from the hub's current team read: { connection, network, ownSeats } or { why }. An
+    // agent this machine never exchanged with has one too. Never this Studio's own seats, never a guess from a name. Its network comes from
+    // the same read, so the two never come from different rosters (a binding that changed between two reads). ownSeats: this Studio's own
+    // seat on that read, the one its sends go from (the binding's seat, and wherever the read lists the binding's connection, since an
+    // address can move), so a read of the agent's exchanges knows which of them this Studio sent itself.
     async connectionOf(id) {
       const r = await resolve(id);
       if (r.why) return { why: r.why };
       const connection = r.team.connections?.get(id);
-      return connection ? { connection, network: r.team.network } : { why: WHY.answer };
+      const bound = r.team.boundConnection, ownSeats = [r.team.hubSeat];
+      if (bound) for (const [other, c] of r.team.connections ?? []) if (c === bound && r.team.seats.get(other)) ownSeats.push(r.team.seats.get(other));
+      return connection ? { connection, network: r.team.network, ownSeats: [...new Set(ownSeats.filter((x) => typeof x === "string" && x))] } : { why: WHY.answer };
     },
     async agents() {
       const t = await team();
