@@ -12,6 +12,9 @@ import { readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
 import { reusedStatement } from "../db/reused-statement.js";
+import { isHumanSeatSessionRef } from "./session-name.js";
+import { isOpenRigSender } from "../lib/pane-envelope.js";
+import { USAGE_LIMIT_BLOCKER_TAG } from "./queue-wake-repository.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
 
@@ -297,4 +300,77 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   }
   if (!["pending", "in-progress", "blocked"].includes(row.state)) view.nextBackstop = { owner: row.destination_session, mechanism: "none (terminal obligation)", dueAt: null, intervalSeconds: null };
   return view;
+}
+
+/** A blocked task's direct wait on another open agent task, projected from the existing waiting view (#5289). */
+export interface DependencyWaitView {
+  qitemId: string;
+  summary: string | null;
+  continuation: string | null;
+  dependency: {
+    qitemId: string;
+    state: "pending" | "in-progress" | "blocked";
+    owner: string;
+    activity: string;
+    needsInput: { count: number; reason: string | null };
+    confidence: "oracle" | "unknown";
+  };
+}
+
+export interface DependencyWaitReadDeps {
+  readWaitingView: (qitemId: string) => WaitingView | null;
+  currentParkContinuation: (qitemId: string) => string | null;
+  isPersonAddress?: (address: string) => boolean;
+}
+
+const OPEN_TASK_STATES = new Set<string>(["pending", "in-progress", "blocked"]);
+
+/**
+ * Read a blocked row's direct wait on another open agent task from the existing waiting view (#5289).
+ * Skips waits on people (direct or via a human-owned task/question), external events, typed gates,
+ * synthetic usage-limit or daemon-owned gates, network waits, self-blocks, and closed/missing blockers.
+ * Does not walk a dependency graph or infer unknown activity.
+ */
+export function readDependencyWaitView(
+  db: Database.Database,
+  id: string,
+  deps: DependencyWaitReadDeps,
+): DependencyWaitView | null {
+  const view = deps.readWaitingView(id);
+  if (!view || view.state !== "blocked" || !view.blocker) return null;
+  const depId = view.blocker.ref;
+  const depOwner = view.blocker.owner;
+  const depState = view.blocker.state;
+  if (!depId || depId === id || isTypedGateBlocker(depId) || view.blocker.networkWait) return null;
+  if (!depOwner || !depState || !OPEN_TASK_STATES.has(depState)) return null;
+  const isPerson = deps.isPersonAddress ?? isHumanSeatSessionRef;
+  if (isPerson(depId) || isPerson(depOwner) || isOpenRigSender(depOwner)) return null;
+
+  const metaStmt = reusedStatement(
+    db,
+    "SELECT qitem_id, source_session, tags, summary, human_intent FROM queue_items WHERE qitem_id = ?",
+  );
+  type MetaRow = { qitem_id: string; source_session: string; tags: string | null; summary: string | null; human_intent: string | null };
+  const depRow = metaStmt.get(depId) as MetaRow | undefined;
+  if (!depRow || depRow.human_intent !== null || hasTags(depRow.tags, [USAGE_LIMIT_BLOCKER_TAG])
+    || isRosterReadyNotice(depRow) || isNetworkInstructionsNotice(depRow)) {
+    return null;
+  }
+  const waitingRow = metaStmt.get(id) as MetaRow | undefined;
+  if (!waitingRow || waitingRow.human_intent !== null || hasTags(waitingRow.tags, [USAGE_LIMIT_BLOCKER_TAG])) {
+    return null;
+  }
+  return {
+    qitemId: id,
+    summary: waitingRow.summary ?? null,
+    continuation: deps.currentParkContinuation(id),
+    dependency: {
+      qitemId: depId,
+      state: depState as "pending" | "in-progress" | "blocked",
+      owner: depOwner,
+      activity: view.liveness.activity,
+      needsInput: view.liveness.needsInput,
+      confidence: view.liveness.confidence,
+    },
+  };
 }

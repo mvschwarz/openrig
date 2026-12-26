@@ -203,7 +203,7 @@ import { DeclaredWatchdogs } from "./domain/declared-watchdogs.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import { SeatLifecycleService } from "./domain/seat-lifecycle-service.js";
 import { convergeOp } from "./domain/topology-converge.js";
-import { diagnoseRigParked } from "./domain/parked-query.js";
+import { diagnoseRigParked, diagnoseSeatParked } from "./domain/parked-query.js";
 import { SpecReviewService } from "./domain/spec-review-service.js";
 import { SpecLibraryService } from "./domain/spec-library-service.js";
 // Phase 3a slice 3.3 — plugin discovery service.
@@ -3095,7 +3095,17 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // destination-scoped obligations + wake status; the same derivation
         // `rig parked` serves) consumed by one rig-level supervisor job.
         // Attempt notes preserve prompt-refusal recovery; neither notes nor history suppress current reminders.
-        makeParkedOwnerConsumerPolicy({
+        (() => {
+          const parkedOwnerDeps = {
+            getSeatState: (seatNodeId: string) => nodeExecutorConfirmedStopped(db, seatNodeId) ? null : seatActivityService.getSeatState(seatNodeId),
+            listOpenObligations: (destinationSession: string, limit: number) => ({
+              rows: queueRepoInstance.listOpenObligations(destinationSession, limit),
+              limit,
+            }),
+            getParkWake: (qitemId: string) => queueRepoInstance.getParkWakeStatus(qitemId),
+            servedByOwnReminder: (qitemId: string) => queueRepoInstance.parkWakeServedByOwnReminder(qitemId),
+          };
+          return makeParkedOwnerConsumerPolicy({
           diagnoseRig: (rigName) => {
             const seats = db
               .prepare(
@@ -3107,25 +3117,17 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
                   WHERE s.status = 'running' AND s.session_name IS NOT NULL AND r.name = ?`,
               )
               .all(rigName) as Array<{ node_id: string; session_name: string }>;
-            const parkedDeps = {
-              getSeatState: (seatNodeId: string) => nodeExecutorConfirmedStopped(db, seatNodeId) ? null : seatActivityService.getSeatState(seatNodeId),
-              listOpenObligations: (destinationSession: string, limit: number) => ({
-                rows: queueRepoInstance.listOpenObligations(destinationSession, limit),
-                limit,
-              }),
-              getParkWake: (qitemId: string) => queueRepoInstance.getParkWakeStatus(qitemId),
-              servedByOwnReminder: (qitemId: string) => queueRepoInstance.parkWakeServedByOwnReminder(qitemId),
-            };
             return diagnoseRigParked(
-              parkedDeps,
+              parkedOwnerDeps,
               seats.map((s) => ({ seatNodeId: s.node_id, sessionName: s.session_name })),
             ) as never;
           },
+          diagnoseSeat: (seat) => diagnoseSeatParked(parkedOwnerDeps, seat) as never,
           history: {
             listForJob: (jobId, limit) => watchdogHistoryLogInstance.listForJob(jobId, limit),
             countForJob: (jobId) => watchdogHistoryLogInstance.countForJob(jobId),
-            latestAcceptedSendTo: (jobId, targetSession, occupantGeneration) =>
-              watchdogHistoryLogInstance.latestAcceptedSendTo(jobId, targetSession, occupantGeneration),
+            latestAcceptedSendTo: (jobId, targetSession, occupantGeneration, opts) =>
+              watchdogHistoryLogInstance.latestAcceptedSendTo(jobId, targetSession, occupantGeneration, opts),
             refusedAttemptSince: (jobId, targetSession, afterHistoryId, occupantGeneration) =>
               watchdogHistoryLogInstance.refusedAttemptSince(jobId, targetSession, afterHistoryId, occupantGeneration),
           },
@@ -3164,6 +3166,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               queueRepoInstance.recordNudgeAttempt(qitemId, result),
             listOpenIds: (destinationSession: string) =>
               queueRepoInstance.listOpenObligations(destinationSession, 500).map((r) => r.qitemId),
+            readDependencyWait: (qitemId: string) =>
+              queueRepoInstance.dependencyWaitView(qitemId),
           },
           isTerminalSeat: (sessionName) => isBoundTerminalSeat(db, sessionName),
           isQueueOnlySeat: isQueueOnlyGuardSeat,
@@ -3180,7 +3184,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           // A seat signed out of its provider gets no reminder until it signs in.
           seatSignedOut: (sessionName) => seatSignedOut(agentActivityStore, sessionName),
           escalateUnclaimed: (input) => escalateUnclaimedReminder(db, queueRepoInstance, input),
-        }),
+        });
+        })(),
         // OPR.0.5.6.1 AM-F1 — the delivery engine's two timing legs on THIS
         // substrate. The gateway dispatch binds late (the subsystem is built
         // after this engine): the ref below is populated at gateway activation.
