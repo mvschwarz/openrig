@@ -667,9 +667,22 @@ function withoutThens(q: DeliveryPart): DeliveryPart {
 }
 
 function splitIntoParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decisionId: string, recorded?: DeliveryPlan): { parts: DeliveryPart[]; plan: DeliveryPlan } {
-  // An option's then gives way here too: a plan made without them is replayed without them, and a brief that needs more messages with
-  // them than one ask may post is planned again without them, refused only if even that can't fit.
-  if (recorded?.labelsOnly) return { ...splitIntoParts(opts, withoutThens(q), decisionId, { ...recorded, labelsOnly: undefined }), plan: recorded };
+  // An option's then gives way here too: a plan made without them is replayed without them, and a brief that can't be split with
+  // them (more messages than one ask may post, or no room left for its body) is planned again without them, refused only if even
+  // that can't fit.
+  if (recorded?.labelsOnly) return { ...planParts(opts, withoutThens(q), decisionId, { ...recorded, labelsOnly: undefined }), plan: recorded };
+  const bare = withoutThens(q);
+  if (recorded || bare === q) return planParts(opts, q, decisionId, recorded);
+  try {
+    return planParts(opts, q, decisionId);
+  } catch (err) {
+    if (!(err instanceof HumanMessageShapeError)) throw err;
+  }
+  const labelsOnly = planParts(opts, bare, decisionId);
+  return { parts: labelsOnly.parts, plan: { ...labelsOnly.plan, labelsOnly: true } };
+}
+
+function planParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decisionId: string, recorded?: DeliveryPlan): { parts: DeliveryPart[]; plan: DeliveryPlan } {
   const reply = (summary: string): DeliveryPart => ({ ...q, humanDetail: undefined, humanQuestions: undefined, summary, media: [], evidenceRef: null });
   const widest = `${MAX_HUMAN_MESSAGE_PARTS} of ${MAX_HUMAN_MESSAGE_PARTS}`;
   // A part's room is what its subject, options, evidence, sender and marker leave of both limits.
@@ -697,10 +710,6 @@ function splitIntoParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decis
   // parked-gate state must not ride it (the gate check would eat its body like the packet's).
   const detailFences = fences(detail);
   detail.forEach((piece, j) => parts.push({ ...reply(`Supplemental detail (${j + 1} of ${detail.length})`), body: piece, state: null, bodyOpenFence: detailFences[j] }));
-  if (parts.length > MAX_HUMAN_MESSAGE_PARTS && !recorded && withoutThens(q) !== q) {
-    const bare = splitIntoParts(opts, withoutThens(q), decisionId);
-    return { parts: bare.parts, plan: { ...bare.plan, labelsOnly: true } };
-  }
   if (parts.length > MAX_HUMAN_MESSAGE_PARTS) {
     throw new HumanMessageShapeError(`This brief needs ${parts.length} Slack messages (maximum ${MAX_HUMAN_MESSAGE_PARTS}). Shorten it, or put the long part in a file and link it.`);
   }
