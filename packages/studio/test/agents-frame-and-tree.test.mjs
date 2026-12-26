@@ -714,6 +714,21 @@ test("a network-only machine's page reads no resources", async () => {
   forgetMachines();
 });
 
+// The network-only machines come with the list: they need no read, so a paired machine whose read never answers doesn't hold them back.
+test("a network-only machine shows while a paired machine's read is still out", async () => {
+  forgetMachines();
+  const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+    : p === "/api/places/machines/" ? { machines: [{ id: "slow-box", name: "Slow box" }], unrouted: [{ id: "h1", machineId: "h1", name: "Hosted machine 1", kind: "hosted" }] }
+    : p === "/api/places/machines/slow-box/agents" ? new Promise(() => {})
+    : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+  const el = fakeEl({}), ac = new AbortController();
+  const p = agentsMain(el, { in: "loc:m:directory:h1", view: "cards", size: "" }, ctx, ac.signal);
+  for (let i = 0; i < 100 && !/data-network-only/.test(el.innerHTML); i++) await new Promise((r) => setTimeout(r, 5));
+  ac.abort(); await p.catch(() => {});
+  assert.match(el.innerHTML, /data-network-only/, "its page is drawn without waiting for Slow box");
+  forgetMachines();
+});
+
 test("multi-machine regressions: an added machine's page adds no location; another machine's unread rigs are named; a failed machine list is said", async () => {
   const { buildModel } = await import("../web/places/agents/locations.mjs");
   const m = buildModel({ hereName: "desk", agents: [], others: [{ machine: { id: "m2", name: "box two" }, agents: [], unreadRigs: ["research", "ops"] }] });
