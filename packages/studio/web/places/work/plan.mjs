@@ -563,7 +563,9 @@ export function spacePage(d, ctx, { table, items = [], kind = "space" } = {}) {
 /** Where a slice is, in one word: proven when every promised item has its proof; otherwise from its open work (stuck, in review, being
  *  built) or Planned; a slice Studio reads by its own R-numbered plan keeps that stage's words. */
 export function whereWords(s) {
-  if (s.past) return /** @type {Record<string, string>} */ ({ planned: "Planned", building: "Building", review: "In review", qa: "In QA", proven: "Proven" })[s.past] ?? "Planned";   // Live's replay (live-work.mjs missionAt)
+  // Live's replay (live-work.mjs missionAt): where the log puts the slice then. A slice the log has nothing for yet ("unknown") is Not known,
+  // never Planned.
+  if (s.past) return /** @type {Record<string, string>} */ ({ planned: "Planned", building: "Building", review: "In review", qa: "In QA", proven: "Proven" })[s.past] ?? "Not known";
   const sc = s.scope, r = s.run;
   if (sc && sc.total && sc.paired === sc.total) return "Proven";
   // Core has no proof contract for it (0 of 0, a legacy slice) and Studio's own plan-and-proof read has every requirement proven: Proven, not

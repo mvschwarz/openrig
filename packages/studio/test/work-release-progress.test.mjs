@@ -47,6 +47,15 @@ test('a past moment (a replay) counts the slices where they were then, never tod
   assert.deepEqual({done:p.done,total:p.total,known:p.known},{done:1,total:4,known:true});
   assert.equal(missionProgress(rel([slice('a','done')],today)).done,4,'the present keeps Core\'s execution view');});
 
+test('a replay counts each slice by where the log puts it then; a slice the log has nothing for yet makes the count Not known, never Planned',()=>{
+  const at=(key,past)=>({...slice(key,'build'),past,stage:null});
+  const placed=missionProgress({...rel([at('a','proven'),at('b','qa'),at('c','building'),at('d','planned')]),past:true});
+  assert.deepEqual({done:placed.done,total:placed.total,known:placed.known},{done:1,total:4,known:true});
+  assert.equal(placed.line,'1 Proven · 1 In QA · 1 Building · 1 Planned');
+  const notYet=missionProgress({...rel([at('a','proven'),at('b','building'),at('c','unknown')]),past:true});
+  assert.equal(notYet.known,false);assert.equal(notYet.done,null);
+  assert.ok(progressHtml({...rel([at('a','proven'),at('b','unknown')]),past:true}).includes('Not known yet (2 slices)'));});
+
 test('a slice whose plan can\'t be read makes the count Not known; a slice with no plan yet still counts',()=>{
   const unread=missionProgress(rel([slice('a','done'),{key:'b',title:'b',column:0,deps:[],specWhy:'EACCES'}]));
   assert.equal(unread.known,false);assert.equal(unread.done,null);
