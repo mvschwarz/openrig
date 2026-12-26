@@ -470,6 +470,47 @@ describe("long human asks (#897)", () => {
     expect(all).toContain("[redacted-secret]");
   });
 
+  it("a brief that fits in 20 messages labels-only but needs 21 with its thens is delivered labels-only, and a retry replays that plan", async () => {
+    const questions = ["q1", "q2"].map((id) => ({ id, question: `${id}?`,
+      options: ["a", "b", "c", "d"].map((o) => ({ id: o, label: `${id}${o}`, then: `${id}${o} `.padEnd(160, "t") })) }));
+    const bare = questions.map((q) => ({ ...q, options: q.options.map(({ then: _then, ...o }) => o) }));
+    const brief = (words: number) => `${"word ".repeat(words)}end.`;
+    let n = 0;
+    const postsFor = async (words: number, qs: unknown) => {
+      const posts: Post[] = [];
+      const deliver = subsystemSlackDeliver({ ...stores(`probe-${n++}`), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(posts) });
+      // The delivery's own decision id: its reconcile marker is part of the message text.
+      const out = await deliver(decision("bare-plan", { body: brief(words), humanQuestions: qs }));
+      return out.ok ? posts.length : Infinity;
+    };
+    // The longest brief that labels-only fits in 20 messages.
+    let lo = 1000, hi = (SLACK_SECTION_CAP * MAX_HUMAN_MESSAGE_PARTS) / 5;
+    while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (await postsFor(mid, bare) <= MAX_HUMAN_MESSAGE_PARTS) lo = mid; else hi = mid - 1; }
+    expect(await postsFor(lo, bare)).toBe(MAX_HUMAN_MESSAGE_PARTS);
+
+    expect(await postsFor(lo, questions)).toBe(MAX_HUMAN_MESSAGE_PARTS);
+    // Interrupted after two posts, then retried: the retry replays the labels-only plan, so the parts join up exactly.
+    const posts: Post[] = [];
+    let calls = 0;
+    const fetchImpl: FetchImpl = async (url, init) => {
+      if (!url.endsWith("chat.postMessage")) return reply({ ok: true, messages: posts });
+      calls++;
+      if (calls === 3) throw new Error("synthetic 429");
+      const msg = { ...JSON.parse(String(init?.body)), ts: `${calls}.1` };
+      posts.push(msg);
+      return reply({ ok: true, ts: msg.ts });
+    };
+    const opts = { ...stores("bare-plan"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl };
+    const ask = decision("bare-plan", { body: brief(lo), humanQuestions: questions });
+    expect((await subsystemSlackDeliver(opts)(ask)).ok).toBe(false);
+    expect(await subsystemSlackDeliver(opts)(ask)).toEqual({ ok: true });
+    expect(posts).toHaveLength(MAX_HUMAN_MESSAGE_PARTS);
+    const bodies = posts.map((p) => unescape(p.blocks[2]!.text!.text));
+    expect([bodies[0]!.slice(0, -NOTE.length), ...bodies.slice(1)].join("")).toBe(brief(lo));
+    expect(posts[0]!.blocks.filter((b) => b.type === "actions")).toHaveLength(2);
+    expect(posts.map((p) => p.text).join("\n")).not.toContain("tttt");
+  });
+
   it("still refuses what can't fit, with no post and a visible reason", async () => {
     const fetchImpl = vi.fn();
     const failed = vi.fn();
