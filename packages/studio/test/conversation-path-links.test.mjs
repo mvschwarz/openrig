@@ -87,3 +87,14 @@ test("a link someone wrote, with the path as its words, keeps its words, even wh
   const gone = await markdown("See /home/ana/gone.html or [/home/ana/gone.html](/home/ana/gone.html)", { ctx, pathLinks: true });
   assert.equal((gone.match(/not available/g) ?? []).length, 1, gone);
 });
+
+// The resolver cache can be shared by several messages (one render's Map). A path checked as a folder (bare in one message, with no
+// extension) and the same path checked as a file (a link someone wrote in another) are two checks, never one answer for both.
+test("a cache shared by two messages checks a folder and a file of the same path separately", async () => {
+  const asked = [];
+  const c = { href: ctx.href, api: async (url) => { const q = new URL(url, "http://x").searchParams; asked.push(`${q.get("target")}|${q.get("entry")}`); return { ok: false }; } };
+  const cache = new Map();
+  await markdown("The site is in /home/ana/seed-swap now.", { ctx: c, pathLinks: true, cache });
+  await markdown("See [the site](/home/ana/seed-swap).", { ctx: c, pathLinks: true, cache });
+  assert.deepEqual(asked, ["/home/ana/seed-swap|1", "/home/ana/seed-swap|null"], "one folder check, one file check");
+});

@@ -39,3 +39,12 @@ test("the page's Now: reads the same way (saysOf), and a read that's only upkeep
   const src = fs.readFileSync(new URL("../web/places/agents/agent-page.mjs", import.meta.url), "utf8");
   assert.ok(src.includes("if (x.chat?.changed && Array.isArray(x.chat.messages)) { const s = saysOf(x.chat.messages).says; if (s) said = s; }"));
 });
+
+// A turn that names a queue id but also tells the person something is their news, not bookkeeping: it stays on the card. Only a turn
+// that's queue bookkeeping and nothing more ("I closed that reminder row (qitem-…). Done.") is passed over.
+test("a turn that closes a row and also says something to the person stays on the card; bookkeeping alone doesn't", () => {
+  const work = said("The label page is built: four cards on one Letter page.");
+  const mixed = "I closed qitem-parked-unclaimed-0000abcd. Your pottery site is ready; please approve the import.";
+  assert.equal(saysOf([work, said(mixed)]).says, sayOf(mixed), "the mixed turn is the line");
+  assert.equal(saysOf([work, said("I closed that reminder row (qitem-parked-unclaimed-0000abcd). Done.")]).says, "The label page is built: four cards on one Letter page.");
+});
