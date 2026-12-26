@@ -72,7 +72,7 @@ test("sessions: Core's readable passes through as true, false or null; absent st
 // earlier one is, through box-chat's remote read. An older Core says so (supported: false) and the page keeps its gap line; no current
 // session is said as none; only a listed machine and seat, as above.
 test("a paired agent's conversation now: the current session's record through box-chat's remote read; older and none said", async (t) => {
-  let mode = "current";
+  let mode = "current", agentReads = 0;
   const verbs = [];
   const chat = { handle: async (req, verb) => { verbs.push(verb); return verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
     : verb === "remote/peer/work-builder@peerwork/sessions" ? (mode === "older" ? [200, { supported: false }]
@@ -81,7 +81,7 @@ test("a paired agent's conversation now: the current session's record through bo
       : [200, { windowed: true, messages: [{ from: "user", text: "What's next?", at: "2026-12-04T23:01:00.000Z" }, { from: "agent", text: "The test run.", at: "2026-12-04T23:01:05.000Z" }] }])
     : [200, { messages: [] }]; } };
   const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }),
-    agents: async (_get, id) => (id === "peer" ? { status: 200, body: { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } } : { status: 404, body: {} }) };
+    agents: async (_get, id) => (agentReads++, id === "peer" ? { status: 200, body: { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } } : { status: 404, body: {} }) };
   const cfg = { origins: [], dataDir: null, ...CFG };
   const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) }); const srv = http.createServer(h);
   await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close()); cfg.port = srv.address().port;
@@ -110,6 +110,11 @@ test("a paired agent's conversation now: the current session's record through bo
   try { await press(); assert.equal(lists(), n1, "a press past the keep: no session list first"); } finally { Date.now = realNow; }
   Date.now = () => realNow() + PAIRED_SESSIONS_MS + 1 + PAIRED_SESSIONS_STALE_MS + 1;   // the list was kept at the step above's clock
   try { await press(); assert.equal(lists(), n1 + 1, "past the stale limit, even a press reads it again"); } finally { Date.now = realNow; }
+  // A press reuses that an ordinary read just found the seat on that machine: no machine or agent list read first (seconds a press over a
+  // slow link); an ordinary read checks it again every time.
+  await cur(); const a0 = agentReads;
+  await press(); assert.equal(agentReads, a0, "a press: no agent list read");
+  await cur(); assert.equal(agentReads, a0 + 1, "an ordinary read: the agent list again");
   // A press too slow for the link keeps box-chat's own words and code (Studio's page shows them with Try again), never the generic why.
   mode = "slow";
   assert.deepEqual(await press(), { ok: false, why: "Couldn't read further back on this machine: the link was too slow for that read.", error: "read_too_slow", current: true }, "a too-slow press: its own words");

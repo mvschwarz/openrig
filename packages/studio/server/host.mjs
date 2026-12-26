@@ -774,8 +774,9 @@ export const PAIRED_SESSIONS_MS = 30_000;
  *  changes it, and the record's generation check refuses a read of the old one), and a fresh list on that machine costs seconds a press. */
 export const PAIRED_SESSIONS_STALE_MS = 10 * 60_000;
 const pairedSessions = new Map();
+const pairedSeen = new Map();   // machine|seat -> { at, mach }: an ordinary read found the seat on that machine (a press reuses it)
 /** Tests: forget the kept paired session lists. */
-export const forgetPairedSessions = () => pairedSessions.clear();
+export const forgetPairedSessions = () => { pairedSessions.clear(); pairedSeen.clear(); };
 const json = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", ...SEC }); res.end(JSON.stringify(obj)); };
 const page = (res, code, text) => { res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...SEC }); res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenRig Studio</title><p style="font:16px system-ui;padding:24px">${String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]))}</p>`); };
 const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -3223,14 +3224,23 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // the steps can say which one waits. Names and milliseconds only; nothing about the agent or its words.
         const marks = [], t0 = performance.now(); let tl = t0;
         const mark = (/** @type {string} */ n) => { const t = performance.now(); marks.push(`${n};dur=${(t - tl).toFixed(1)}`); tl = t; res.setHeader("Server-Timing", [...marks, `total;dur=${(t - t0).toFixed(1)}`].join(", ")); };
-        const mp = await placeFor("machines"), get = (x) => daemon(x);
-        const list = typeof mp?.machines === "function" ? await mp.machines(get).catch(() => null) : null;
-        mark("machines");
-        const mach = (list?.machines ?? []).find((x) => x.id === mid);
-        if (!mach) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
-        const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
-        mark("agents");
-        if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return json(res, 404, { ok: false, why: "That agent isn't on that machine now." });
+        // A press (a page back, a search, a page forward) spends its time on the record: that the seat is on that machine, checked by an
+        // ordinary read within PAIRED_SESSIONS_STALE_MS, stands for it (a seat gone since is refused by its record read anyway).
+        const pressing = ["before", "find", "forward"].some((k) => url.searchParams.has(k)), seenKey = `${mid}|${seat}`, seen = pairedSeen.get(seenKey);
+        let mach;
+        if (pressing && seen && Date.now() - seen.at < PAIRED_SESSIONS_STALE_MS) { mach = seen.mach; mark("machines"); mark("agents"); }
+        else {
+          const mp = await placeFor("machines"), get = (x) => daemon(x);
+          const list = typeof mp?.machines === "function" ? await mp.machines(get).catch(() => null) : null;
+          mark("machines");
+          mach = (list?.machines ?? []).find((x) => x.id === mid);
+          if (!mach) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
+          const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
+          mark("agents");
+          if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) { pairedSeen.delete(seenKey); return json(res, 404, { ok: false, why: "That agent isn't on that machine now." }); }
+          if (pairedSeen.size > 500) pairedSeen.clear();
+          pairedSeen.set(seenKey, { at: Date.now(), mach });
+        }
         // The seat's session list on that machine, kept PAIRED_SESSIONS_MS (a slow read, needed on every Conversation poll for
         // the current session's id, which changes only when the seat restarts). Only a full answer is kept; /sessions and /current share it.
         const sessionsOf = async (/** @type {boolean} */ stale = false) => {
