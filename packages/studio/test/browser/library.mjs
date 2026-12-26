@@ -74,6 +74,7 @@ window.harness.run = async () => {
   const menu = $("#" + nr.getAttribute("aria-controls"));
   check("Not right? opens: aria-expanded, its four choices", nr.getAttribute("aria-expanded") === "true" && menu && $$("[role=menuitem]", menu).map(text).join(",") === "Already done,Not mine,Wrong project,Edit", menu?.outerHTML);
   check("focus moves into the choices", document.activeElement?.closest(".lib-menu") === menu, document.activeElement?.outerHTML);
+  check("the focused choice shows the kit's ring", getComputedStyle(document.activeElement).outlineStyle === "solid", getComputedStyle(document.activeElement).outline);
   document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await wait(60);
   nr = $(".lib-row[data-section=open] .lib-nr");
