@@ -527,8 +527,14 @@ function nativeModuleFailure(recentLines: string[]): string | null {
       "Fix: switch back to the Node version used when @openrig/cli was installed, or reinstall @openrig/cli under the current node, then retry `rig daemon start`.",
     ].join(" ");
   }
-  // The error's own line names the binary and why it couldn't load ("file too short", "invalid ELF header").
-  const detail = recentLines.find((line) => /\.node\b/.test(line)) ?? recentLines.find((line) => dlopen.test(line)) ?? last;
+  // The error's own line says why the binary couldn't load: it names the binary ("…/linux-x64.node: file too short",
+  // "invalid ELF header") or a library the binary needs ("libfoo.so.1: cannot open shared object file"). Stack frames
+  // ("at Module._extensions..node (…)") name the loader, not the reason, so they're skipped; the newest line is this start's.
+  const reasons = recentLines.filter((line) => !/^at\s/.test(line)).reverse();
+  const detail = reasons.find((line) => /\bError:/.test(line))
+    ?? reasons.find((line) => /\.node\b/.test(line))
+    ?? recentLines.find((line) => dlopen.test(line))
+    ?? last;
   return [
     `Daemon failed to start under Node ${process.version} (${process.execPath}).`,
     `${moduleName} could not load its native binary (damaged, or built for another system).`,
