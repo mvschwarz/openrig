@@ -5,7 +5,7 @@ import net from "node:net";
 import { execSync } from "node:child_process";
 import { readTerminalsEvidence, resolveDaemonPath } from "../daemon-lifecycle.js";
 import { daemonExposure, daemonListenerLines, interfacesWhenLocal, readDaemonListenerEvidence } from "../daemon-listener-diagnostics.js";
-import { networkInterfaces, tmpdir, type NetworkInterfaceInfo } from "node:os";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { DaemonClient, ForeignLocalDaemonError, formatDaemonHostForUrl } from "../client.js";
 import { ConfigStore } from "../config-store.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
@@ -982,7 +982,7 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
       let configProblem: string | null = null;
       try { deps.configStore.resolve(); } catch (error) {
         configProblem = error instanceof Error ? error.message : String(error);
-        const defaults = new ConfigStore(path.join(tmpdir(), "openrig-doctor-defaults", "config.json"));
+        const defaults = new ConfigStore(undefined, { readFile: false });
         deps = { ...deps, configStore: defaults };
       }
       const configCheck: DoctorCheck[] = configProblem

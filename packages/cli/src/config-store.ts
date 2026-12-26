@@ -1572,14 +1572,17 @@ export interface ContextPressurePolicyState {
 
 export class ConfigStore {
   readonly configPath: string;
+  private readonly readsFile: boolean;
 
-  constructor(configPath?: string) {
+  /** `readFile: false` gives a store that reads no file: the environment and the built-in defaults only. */
+  constructor(configPath?: string, options: { readFile?: boolean } = {}) {
     // GHOST-STAGE (d): the config default WRITE target must be the CANONICAL path the daemon READS
     // (getOpenRigHome/config.json), NOT the existence-based getCompatibleOpenRigPath which prefers a
     // legacy ~/.rigged/config.json when canonical is absent. That divergence let `rig config set`
     // report success while writing a stale operator SIDECAR the daemon never reads (accept-and-drop
     // family). Reads align to canonical too — the daemon already ignores ~/.rigged.
     this.configPath = configPath ?? getDefaultOpenRigPath("config.json");
+    this.readsFile = options.readFile ?? true;
   }
 
   // GHOST-STAGE (d): verify-readback + fail-loud. After a write, RE-READ the file we wrote
@@ -2097,7 +2100,7 @@ export class ConfigStore {
 
   private readConfigFile(): Record<string, unknown> {
     let parsed: Record<string, unknown> = {};
-    if (existsSync(this.configPath)) {
+    if (this.readsFile && existsSync(this.configPath)) {
       let raw: string;
       try {
         raw = readFileSync(this.configPath, "utf-8");
