@@ -507,19 +507,33 @@ function recentDaemonLogLines(logContent: string | null): string[] {
   return (logContent ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-20);
 }
 
-/** A native module built for another Node version, the commonest reason a daemon won't start after a Node upgrade:
- *  the cause and its fix, or null when the recent log doesn't show it. */
-function nativeModuleMismatch(recentLines: string[]): string | null {
-  const mismatch = /ERR_DLOPEN_FAILED|NODE_MODULE_VERSION|compiled against a different Node\.js version/i;
+/** A daemon whose native module couldn't load, the commonest reason a daemon won't start after a Node upgrade or a broken
+ *  install: the cause and its fix, or null when the recent log doesn't show one. Only the log's own ABI words (a module
+ *  compiled for another NODE_MODULE_VERSION) say it was built for another Node; ERR_DLOPEN_FAILED alone is any failure to
+ *  load the binary, such as a damaged file or one built for another system. */
+function nativeModuleFailure(recentLines: string[]): string | null {
+  const otherNode = /NODE_MODULE_VERSION|compiled against a different Node\.js version/i;
+  const dlopen = /ERR_DLOPEN_FAILED/i;
   const recentBlock = recentLines.join("\n");
-  if (!mismatch.test(recentBlock)) return null;
+  const builtForOtherNode = otherNode.test(recentBlock);
+  if (!builtForOtherNode && !dlopen.test(recentBlock)) return null;
   const moduleName = /better[-_]?sqlite3/i.test(recentBlock) ? "better-sqlite3" : "the daemon's native module";
-  const detail = recentLines.find((line) => mismatch.test(line)) ?? recentLines[recentLines.length - 1]!;
+  const last = recentLines[recentLines.length - 1]!;
+  if (builtForOtherNode) {
+    return [
+      `Daemon failed to start under Node ${process.version} (${process.execPath}).`,
+      `${moduleName} could not load because its native binary does not match the active Node runtime.`,
+      `Recent daemon log: ${recentLines.find((line) => otherNode.test(line)) ?? last}`,
+      "Fix: switch back to the Node version used when @openrig/cli was installed, or reinstall @openrig/cli under the current node, then retry `rig daemon start`.",
+    ].join(" ");
+  }
+  // The error's own line names the binary and why it couldn't load ("file too short", "invalid ELF header").
+  const detail = recentLines.find((line) => /\.node\b/.test(line)) ?? recentLines.find((line) => dlopen.test(line)) ?? last;
   return [
     `Daemon failed to start under Node ${process.version} (${process.execPath}).`,
-    `${moduleName} could not load because its native binary does not match the active Node runtime.`,
+    `${moduleName} could not load its native binary (damaged, or built for another system).`,
     `Recent daemon log: ${detail}`,
-    "Fix: switch back to the Node version used when @openrig/cli was installed, or reinstall @openrig/cli under the current node, then retry `rig daemon start`.",
+    "Fix: reinstall @openrig/cli with the tool you installed it with, under the current node, then retry `rig daemon start`.",
   ].join(" ");
 }
 
@@ -528,7 +542,7 @@ function summarizeDaemonStartFailure(healthzUrl: string, logContent: string | nu
   const recentLines = recentDaemonLogLines(logContent);
   if (recentLines.length === 0) return generic;
 
-  const native = nativeModuleMismatch(recentLines);
+  const native = nativeModuleFailure(recentLines);
   if (native) return native;
 
   const detail = [...recentLines].reverse().find((line) => /error|ERR_|failed|exception|cannot|disk full/i.test(line))
@@ -1100,8 +1114,8 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     const dbConflict = startupLog.match(/^(?:Error: )?(OPENRIG_DB_CONFLICT:[^\r\n]*)/m)?.[1];
     // The daemon's own listen-failure line already carries the port guidance for EADDRINUSE.
     const listenFailed = startupLog.match(/^(OPENRIG_LISTEN_FAILED [^\r\n]*)/m)?.[1];
-    // The timeout path's reading of the log names a native-module mismatch and its fix; say it here too.
-    const native = nativeModuleMismatch(recentDaemonLogLines(startupLog));
+    // The timeout path's reading of the log names a native module that couldn't load, and its fix; say it here too.
+    const native = nativeModuleFailure(recentDaemonLogLines(startupLog));
     const guidance = dbConflict ? ` ${dbConflict}` : listenFailed ? ` ${listenFailed}` : /\bEADDRINUSE\b/.test(startupLog)
       ? ` ${occupiedPortGuidance(port)}`
       : native ? ` ${native}`
