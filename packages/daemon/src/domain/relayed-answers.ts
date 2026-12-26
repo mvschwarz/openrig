@@ -2,7 +2,7 @@ import { formatHumanAnswers, type HumanAnswers, type HumanQuestion, type TypedHu
 
 /** Core's own record of an answer that came back over the network (a mirrored card's copy answered there): the hub item, and
  *  the name the hub gives who answered (null when they chose none). Only Core's network reconcile sets it, always with the
- *  channel "network"; the relayed-answer route takes neither, so no relayer can claim an answer came from the network. */
+ *  channel "network"; the relayed-answer route never passes one, so no relayer can set it. The channel word isn't reserved. */
 export interface NetworkRelay {
   readonly hubQitemId: string;
   readonly answeredByName: string | null;

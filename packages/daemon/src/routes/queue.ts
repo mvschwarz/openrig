@@ -3202,10 +3202,6 @@ export function queueRoutes(opts: {
         || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(answeredAt) || !Number.isFinite(Date.parse(answeredAt))))) {
       return c.json({ error: "invalid_relayed_answer", message: "Pass attributedTo, verbatim text and channel; name questionId/optionId as applicable, and supply answeredAt as an ISO timestamp only if known." }, 400);
     }
-    // An answer given on the network is recorded by OpenRig itself when the network says so; no relayer records one.
-    if (channel.trim().toLowerCase() === "network") {
-      return c.json({ error: "invalid_relayed_answer", message: "The channel \"network\" is OpenRig's own record of an answer given on the network. Relay what the person said under the channel they said it on." }, 400);
-    }
     const identity = requireSenderIdentity(c, { verb: "relay an answer", bodyClaim: typeof actor === "string" ? actor : null });
     if (!identity.ok) return identity.response;
     { const held = switchCustody(c, identity.session); if (held) return held; }

@@ -99,19 +99,20 @@ const answered = (card: QueueItem): boolean =>
  *  hub gives who answered). It's credited to the person who answered when the hub's id for them is a person registered here;
  *  anyone else (a teammate not registered here, or no id given) is recorded as the seat that recorded it, with that name beside
  *  it, never as the card's own person. All of the card's questions in one transaction, or none.
- *  -> "recorded" | "already" (the card was answered or closed here first: it stays as it is) | the reason it couldn't be recorded
- *  (the card stays open, and its history says so). */
+ *  -> "recorded" | "already" (the card was closed here first: it stays as it is) | the reason it couldn't be recorded (the card
+ *  stays open, and its history says so), including a card already partly answered here. */
 export function mirrorAnswerOnCard(db: Database.Database, queueRepo: QueueRepository, mirrorOf: string, answer: NetworkAnswer, recordedBy: string,
   registry: () => LoadResult = () => queueRepo.humanRegistry()): "recorded" | "already" | string {
   const card = queueRepo.getById(mirrorOf);
   if (!card) return `${mirrorOf} is no longer on this machine.`;
-  if (FINAL.has(card.state) || answered(card)) return "already";
+  if (FINAL.has(card.state)) return "already";
   const name = typeof answer.answeredBy === "string" && answer.answeredBy.trim() ? answer.answeredBy.trim().slice(0, 200) : null;
   const network = { hubQitemId: answer.hubQitemId, answeredByName: name };
   const unrecorded = (reason: string): string => {
     noteCard(queueRepo, card, recordedBy, `Answered on the network${name ? ` by ${name}` : ""} (hub item ${answer.hubQitemId}), but not recorded here: ${reason}`);
     return reason;
   };
+  if (answered(card)) return unrecorded(`${card.qitemId} already has part of its answer here, so the network's answer isn't recorded over it; answer what's left here.`);
   if (card.state === HANDED_ON) return unrecorded(`${card.qitemId} was handed on${card.handedOffTo ? ` to ${card.handedOffTo}` : ""}; answer it there.`);
   const person = registeredPerson(queueRepo, registry, answer.answeredByPersonId) ?? recordedBy;
   const answeredAt = typeof answer.answeredAt === "string" && Number.isFinite(Date.parse(answer.answeredAt)) ? new Date(answer.answeredAt).toISOString() : undefined;
@@ -141,7 +142,7 @@ export function mirrorAnswerOnCard(db: Database.Database, queueRepo: QueueReposi
   } catch (error) {
     // Answered here meanwhile is the card's own answer, kept; any other refusal leaves the card open with its reason.
     const now = queueRepo.getById(card.qitemId);
-    if (now && (FINAL.has(now.state) || answered(now))) return "already";
+    if (now && FINAL.has(now.state)) return "already";
     return unrecorded(error instanceof Error ? error.message : String(error));
   }
 }

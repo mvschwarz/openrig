@@ -4065,11 +4065,9 @@ export class QueueRepository {
         const relay = input.relay;
         const questionId = named?.id ?? null;
         const prior = journal.relays.find(answer => answer.questionId === questionId);
-        // The channel "network" is Core's own network reconcile's, always with its network record (and that record with no
-        // other channel): no relayer can say an answer came from the network.
-        const networkChannel = relay.channel.trim().toLowerCase() === "network";
-        if (networkChannel !== (relay.network !== undefined)) {
-          refuse("The channel \"network\" is OpenRig's own record of an answer given on the network; relay what the person said under the channel they said it on.");
+        // Core's network record goes only with the channel "network"; a relayer's channel is its own label.
+        if (relay.network !== undefined && relay.channel.trim().toLowerCase() !== "network") {
+          refuse("OpenRig's network record of an answer goes only with the channel \"network\".");
         }
         // A network answer from someone who isn't a person registered here is recorded as the seat that recorded it, with the
         // network's name for who answered beside it: never credited to the asked person.

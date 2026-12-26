@@ -3429,6 +3429,25 @@ describe("network connector", () => {
         expect(note).toContain("handed on");
       });
 
+      it("a card partly answered here (one of two questions) doesn't drop a full network answer silently: nothing is recorded over it, and the card and request say so", async () => {
+        const { binding, post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        // One question answered here first (a relay from another channel); the card stays open for the other.
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        expect(repo.getById(CARD)!.state).toBe("pending");
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them; Today", humanAnswers: { ship: "yes", when: "today" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)!.state).toBe("pending");
+        expect(repo.getById(CARD)!.relayedAnswers?.relays).toHaveLength(1);
+        const note = repo.listTransitions(R1).at(-1)?.transitionNote ?? "";
+        expect(note).not.toContain("answered here first");
+        expect(note).toContain("already has part of its answer here");
+        expect(repo.listTransitions(CARD).some((t) => (t.transitionNote ?? "").includes("already has part of its answer here"))).toBe(true);
+      });
+
       it("the same request retried after its card closed returns what was sent, not mirror_closed", async () => {
         const { post, card } = await setup();
         await card(CARD);

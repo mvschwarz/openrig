@@ -465,21 +465,23 @@ it("returns a changed direct answer to the asker after a reopen, without duplica
   expect(after2.map(r => r.qitem_id)).toEqual(rows.map(r => r.qitem_id));
 });
 
-it("the channel \"network\" is OpenRig's own record: the route refuses it, and the repository takes it only with its network record", async () => {
+it("the word \"network\" is a relayer's channel like any other; only Core's network record says an answer came from the network", async () => {
   const f = await fixture();
-  for (const channel of ["network", " Network "]) {
-    const refused = await f.relay({ channel });
-    expect(refused.status).toBe(400);
-    expect(await refused.json()).toMatchObject({ error: "invalid_relayed_answer", message: expect.stringContaining("OpenRig's own record") });
-  }
-  // A network record under another channel, or the channel without one, is refused at the repository too.
+  // A relayer's own label: recorded as any relay on the route, with no network record and no network line.
+  expect((await f.relay({ channel: "network" })).status).toBe(200);
+  const [plain] = f.history();
+  expect(plain).toMatchObject({ kind: "relayed-answer", by: person, channel: "network" });
+  expect(plain).not.toHaveProperty("network");
+  expect(f.repo.getById(f.ask.qitemId)?.body ?? "").not.toContain("answered on the network");
+});
+
+it("Core's network record goes only with the channel \"network\", and only with it may the recording seat stand in for the answerer", async () => {
+  const f = await fixture();
   expect(() => f.repo.writeRelayedAnswer({ qitemId: f.ask.qitemId, actorSession: relaySeat,
-    relay: { attributedTo: person, channel: "network", text: "Yes" } })).toThrow(/OpenRig's own record/);
-  expect(() => f.repo.writeRelayedAnswer({ qitemId: f.ask.qitemId, actorSession: relaySeat,
-    relay: { attributedTo: person, channel: "voice call", text: "Yes", network: { hubQitemId: "qitem-hub-1", answeredByName: "Reader" } } })).toThrow(/OpenRig's own record/);
+    relay: { attributedTo: person, channel: "voice call", text: "Yes", network: { hubQitemId: "qitem-hub-1", answeredByName: "Reader" } } })).toThrow(/network record of an answer goes only with the channel/);
   // The seat itself stands in only with the network record: a plain relay can't credit the seat that records it.
   expect(() => f.repo.writeRelayedAnswer({ qitemId: f.ask.qitemId, actorSession: relaySeat,
-    relay: { attributedTo: relaySeat, channel: "voice call", text: "Yes" } })).toThrow(/attribute the answer to a person's address/);
+    relay: { attributedTo: relaySeat, channel: "network", text: "Yes" } })).toThrow(/attribute the answer to a person's address/);
   expect(f.repo.getById(f.ask.qitemId)?.state).toBe("pending");
   // Core's own: credited to the recording seat (the answerer isn't a person here), with the network's name beside it.
   f.repo.writeRelayedAnswer({ qitemId: f.ask.qitemId, actorSession: relaySeat,
