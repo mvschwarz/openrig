@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createHost, forgetPairedSessions, PAIRED_SESSIONS_MS } from "../server/host.mjs";
+import { createHost, forgetPairedSessions, PAIRED_SESSIONS_MS, PAIRED_SESSIONS_STALE_MS } from "../server/host.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {} };
 const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", logicalId: "lead.orch", available: true, conversation: "conv-1", state: "running" }];
@@ -77,7 +77,7 @@ test("a paired agent's conversation now: the current session's record through bo
   const chat = { handle: async (req, verb) => { verbs.push(verb); return verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
     : verb === "remote/peer/work-builder@peerwork/sessions" ? (mode === "older" ? [200, { supported: false }]
       : [200, { supported: true, host: "peer", sessions: [...(mode === "none" ? [] : [{ id: "01PNEW", current: true, startedAt: "2026-12-04T23:00:00.000Z", continuity: "fresh", recap: "consumed" }]), { id: "01POLD", current: false, startedAt: "2026-12-04T20:00:00.000Z", endedAt: "2026-12-04T23:00:00.000Z", readable: true }] }])
-    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (mode === "refused" ? [200, { supported: false }] : mode === "401" ? [502, { supported: true, result: "unavailable", reason: "This agent's earlier session couldn't be read. Existing work is kept." }]
+    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (mode === "slow" ? [503, { supported: true, result: "unavailable", error: "read_too_slow", reason: "Couldn't read further back on this machine: the link was too slow for that read." }] : mode === "refused" ? [200, { supported: false }] : mode === "401" ? [502, { supported: true, result: "unavailable", reason: "This agent's earlier session couldn't be read. Existing work is kept." }]
       : [200, { windowed: true, messages: [{ from: "user", text: "What's next?", at: "2026-12-04T23:01:00.000Z" }, { from: "agent", text: "The test run.", at: "2026-12-04T23:01:05.000Z" }] }])
     : [200, { messages: [] }]; } };
   const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }),
@@ -103,6 +103,17 @@ test("a paired agent's conversation now: the current session's record through bo
   const n0 = lists(); await cur(); assert.equal(lists(), n0, "within the keep: no second session list");
   const realNow = Date.now; Date.now = () => realNow() + PAIRED_SESSIONS_MS + 1;
   try { await cur(); assert.equal(lists(), n0 + 1, "past it: read again"); } finally { Date.now = realNow; }
+  // A press (a page back) spends its time on the record: past the keep it reuses the list, up to PAIRED_SESSIONS_STALE_MS.
+  const press = () => get(`/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current?before=1000`);
+  const n1 = lists();
+  Date.now = () => realNow() + PAIRED_SESSIONS_MS * 3;
+  try { await press(); assert.equal(lists(), n1, "a press past the keep: no session list first"); } finally { Date.now = realNow; }
+  Date.now = () => realNow() + PAIRED_SESSIONS_MS + 1 + PAIRED_SESSIONS_STALE_MS + 1;   // the list was kept at the step above's clock
+  try { await press(); assert.equal(lists(), n1 + 1, "past the stale limit, even a press reads it again"); } finally { Date.now = realNow; }
+  // A press too slow for the link keeps box-chat's own words and code (Studio's page shows them with Try again), never the generic why.
+  mode = "slow";
+  assert.deepEqual(await press(), { ok: false, why: "Couldn't read further back on this machine: the link was too slow for that read.", error: "read_too_slow", current: true }, "a too-slow press: its own words");
+  mode = "current";
   forgetPairedSessions(); mode = "older";
   assert.deepEqual(await cur(), { ok: true, supported: false }, "an older Core on either machine: said, so the page keeps its line");
   forgetPairedSessions(); mode = "none";

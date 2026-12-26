@@ -770,6 +770,9 @@ const isPageLoad = (req) => req.method === "GET" && (req.headers?.["sec-fetch-mo
   || (!req.headers?.["sec-fetch-mode"] && /\btext\/html\b/.test(String(req.headers?.accept ?? "")) && !String(req.url ?? "").startsWith("/api/")));
 /** A paired seat's session list, kept (machine|seat -> { at, ss }); see /current. */
 export const PAIRED_SESSIONS_MS = 30_000;
+/** A page back, a search or a page forward reuses a kept session list up to this old: it needs only the current session's id (a restart
+ *  changes it, and the record's generation check refuses a read of the old one), and a fresh list on that machine costs seconds a press. */
+export const PAIRED_SESSIONS_STALE_MS = 10 * 60_000;
 const pairedSessions = new Map();
 /** Tests: forget the kept paired session lists. */
 export const forgetPairedSessions = () => pairedSessions.clear();
@@ -3230,9 +3233,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return json(res, 404, { ok: false, why: "That agent isn't on that machine now." });
         // The seat's session list on that machine, kept PAIRED_SESSIONS_MS (a slow read, needed on every Conversation poll for
         // the current session's id, which changes only when the seat restarts). Only a full answer is kept; /sessions and /current share it.
-        const sessionsOf = async () => {
+        const sessionsOf = async (/** @type {boolean} */ stale = false) => {
           const key = `${mach.id}|${seat}`, hit = pairedSessions.get(key);
-          if (hit && Date.now() - hit.at < PAIRED_SESSIONS_MS) return hit.ss;
+          if (hit && Date.now() - hit.at < (stale ? PAIRED_SESSIONS_STALE_MS : PAIRED_SESSIONS_MS)) return hit.ss;
           const ss = sessionsAnswer(...await call(viewer, `remote/${mach.id}/${seat}/sessions`));
           if (ss.ok !== false && ss.supported === true) { if (pairedSessions.size > 500) pairedSessions.clear(); pairedSessions.set(key, { at: Date.now(), ss }); }
           return ss;
@@ -3245,7 +3248,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const back = look || fwd || pageBack(url.searchParams);
         if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
         if (ph[3] === "current") {
-          const ss = await sessionsOf();
+          // A press (page back, search, page forward) spends its time on the record, never on a fresh session list first.
+          const ss = await sessionsOf(!!(look || fwd || url.searchParams.has("before")));
           mark("sessions");
           if (ss.ok === false || ss.supported !== true) return json(res, 200, ss);
           const cid = ss.current?.id;
@@ -3257,7 +3261,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (look || fwd) return json(res, 200, { ...shape(code, c), current: true });
           const ea = earlierAnswer(code, c);
           // Its own words: box-chat's reason names an earlier session (a paired Core refusing the read: 401).
-          if (ea.ok === false && ea.why) ea.why = "This agent's conversation couldn't be read.";
+          // Except a read too slow for the link: box-chat's own words say that, and what fixes it.
+          if (ea.ok === false && ea.why && ea.error !== "older_core_too_slow" && ea.error !== "read_too_slow") ea.why = "This agent's conversation couldn't be read.";
           return json(res, 200, { ...ea, current: true });
         }
         const sid = url.searchParams.get("session") ?? "";
