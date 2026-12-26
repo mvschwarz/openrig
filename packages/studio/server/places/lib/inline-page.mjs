@@ -319,9 +319,10 @@ export async function inlinePage(html, read) {
       // Only a classic script that runs where it stands: a deferred, async or module script runs at another time once inlined, an
       // integrity-pinned or crossorigin one would skip its check, and an event handler (onload) would never fire, so each stays external.
       // So does one whose text has "<!--", "<script" or "</script": inline, that text changes where the browser ends the script, and escaping
-      // it would change a raw template's value (String.raw`</script>`).
+      // it would change a raw template's value (String.raw`</script>`). An import map or speculation rules given by src stay external too:
+      // the browser ignores them there, and inline they would take effect.
       const type = (attrOf(t.attrs, "type")?.value ?? "").trim().toLowerCase();
-      if (!t.attrs.some((a) => a.name.startsWith("on") || ["defer", "async", "integrity", "crossorigin"].includes(a.name)) && type !== "module") {
+      if (!t.attrs.some((a) => a.name.startsWith("on") || ["defer", "async", "integrity", "crossorigin"].includes(a.name)) && !["module", "importmap", "speculationrules"].includes(type)) {
         const p = inlineRef(attrOf(t.attrs, "src")?.value ?? ""); const b = p && inlineType(p) === "text/javascript" ? await get(p) : null;
         const js = b ? assetText(b, attrOf(t.attrs, "charset")?.value ?? "") : null;
         if (b && js !== null && !/<!--|<\/?script/i.test(js) && js.length <= INLINE_OUTPUT_MAX - added) { out = `${rewrite(tagText, t.at, t.attrs, new Map(), new Set(["src"]))}${js}</script>`; n = 1; }

@@ -3815,10 +3815,15 @@ export function studioHostTakesSocket(appsRoot, { read = (f) => fs.readFileSync(
 /** A response's body as bytes, at most `max` of them (null past that, or on a failed read): from its stream when it has one, so it serves
  *  socketFetch's answer (text, json and body, no arrayBuffer) and a native Response alike, never more than `max` in memory. With `until` (a
  *  time in ms), a body still coming then is given up (its stream cancelled) and null: a body that stalls after its headers can't hold the
- *  caller past it. @param {any} res @param {number} max @param {number} [until] @returns {Promise<Uint8Array | null>} */
-export async function readBounded(res, max, until = Infinity) {
-  let timer = null;
-  const late = Number.isFinite(until) ? new Promise((r) => { timer = setTimeout(() => r(LATE), Math.max(0, until - Date.now())); }) : null;
+ *  caller past it. With `signal`, the same happens when it aborts (the viewer left). @param {any} res @param {number} max
+ *  @param {number} [until] @param {AbortSignal} [signal] @returns {Promise<Uint8Array | null>} */
+export async function readBounded(res, max, until = Infinity, signal = undefined) {
+  let timer = null, onAbort = null;
+  if (signal?.aborted) { try { await res?.body?.cancel?.(); } catch { /* drained */ } return null; }
+  const ends = [];
+  if (Number.isFinite(until)) ends.push(new Promise((r) => { timer = setTimeout(() => r(LATE), Math.max(0, until - Date.now())); }));
+  if (signal) ends.push(new Promise((r) => { onAbort = () => r(LATE); signal.addEventListener("abort", onAbort, { once: true }); }));
+  const late = ends.length ? Promise.race(ends) : null;
   const inTime = (/** @type {Promise<any>} */ p) => (late ? Promise.race([p, late]) : p);
   try {
     const reader = res?.body?.getReader?.();
@@ -3835,7 +3840,7 @@ export async function readBounded(res, max, until = Infinity) {
     const got = await inTime(typeof res?.arrayBuffer === "function" ? res.arrayBuffer().then((x) => new Uint8Array(x)) : typeof res?.text === "function" ? res.text().then((x) => new TextEncoder().encode(x)) : Promise.resolve(null));
     const b = got === LATE ? null : got;
     return b && b.byteLength <= max ? b : null;
-  } catch { return null; } finally { if (timer) clearTimeout(timer); }
+  } catch { return null; } finally { if (timer) clearTimeout(timer); if (onAbort) signal?.removeEventListener("abort", onAbort); }
 }
 const LATE = Symbol("late");
 /** fetch over a unix socket (enough for the Files bridge: status, headers, json(), and body as a web stream). The URL's host is ignored. */
@@ -4076,9 +4081,9 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
           // An answer that names a charset other than UTF-8 is read that way by the browser: it stays a reference (CodeRabbit on #5536).
           const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(a?.headers.get("content-type") ?? "")?.[1];
           if (!a?.ok || !Number.isFinite(len) || len > cap || (charset && !/^utf-?8$/i.test(charset))) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
-          return readBounded(a, cap, until);
+          return readBounded(a, cap, until, left.signal);
         };
-        const bytes = gone ? null : await readBounded(r, INLINE_PAGE_MAX, until);
+        const bytes = gone ? null : await readBounded(r, INLINE_PAGE_MAX, until, left.signal);
         if (gone) { try { await r.body?.cancel(); } catch { /* drained */ } return res.end(); }
         // The page's body is read now: a read that failed can't fall back to streaming it, so it says Files didn't answer.
         if (!bytes) { res.writeHead(503, SEC); return res.end(); }
