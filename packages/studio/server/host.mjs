@@ -2712,6 +2712,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     });
   };
   const agentWrite = async (req, res, url) => {
+    // The caller waits at most 15 s (the daemon's forward): a write still waiting its board's turn when the caller has gone, or past this
+    // Studio's own budget (inside those 15 s, so the caller hears a definite answer), is never written.
+    const t0 = Date.now(); let left = false;
+    res.on("close", () => { if (!res.writableEnded) left = true; });
     const key = req.headers["x-openrig-daemon-key"];
     if (!sameSecret(key, cfg.daemonKey)) return json(res, 403, { ok: false, why: "Only this machine's OpenRig can carry an agent's request to its apps." });
     const bad = requestGuard(req, cfg);
@@ -2791,8 +2795,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return { status: r.status, type: r.headers.get("content-type") ?? "application/json", text };
     };
     // A marks write reads, merges and writes back in its board's turn; anything else goes straight through.
-    const out = merge ? await inBoardTurn(turn, async () => { const m = await merge(); return m.fail ? m : forward(m.body); }) : await forward(body);
+    const budget = cfg.agentWriteBudgetMs ?? AGENT_WRITE_BUDGET_MS;
+    const stale = () => (left ? { fail: [499, "The request was given up before its turn, so nothing was written."] }
+      : Date.now() - t0 > budget ? { fail: [504, "This write waited too long behind others on its board, so nothing was written. Send it again."] } : null);
+    const out = merge ? await inBoardTurn(turn, async () => { const s0 = stale(); if (s0) return s0; const m = await merge(); if (m.fail) return m; return stale() ?? forward(m.body); }) : await forward(body);
     if (out.fail) return json(res, out.fail[0], { ok: false, why: out.fail[1] });
+    // The runtime keeps one focus record, whichever app wrote it last: a read for this app answers with it only when it's this app's
+    // surface's, never another app's view or selection as this one's.
+    if (verb === "focus" && req.method === "GET" && out.status === 200) {
+      let j = null; try { j = JSON.parse(out.text); } catch { j = null; }
+      const owner = j?.focus && typeof j.focus === "object" ? j.focus.surface : undefined;
+      if (typeof owner === "string" && owner && owner !== surface) return json(res, 200, { ok: true, focus: null, why: `${app} hasn't said what it's showing yet; the focus this machine holds is another app's.` });
+    }
     res.writeHead(out.status, { "content-type": out.type, "cache-control": "no-store", ...SEC });
     return res.end(out.text);
   };
@@ -3749,6 +3763,8 @@ export function passHeaders(r, keys) {
 
 /** An agent's app request (agentWrite): /api/studio/agent-write/<app>/<drive|focus|annotations>, and where each goes in the apps runtime. */
 export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations)$/;
+/** How long an agent's write may wait for its board's turn and read before it's written: inside the daemon's 15 s forward. */
+export const AGENT_WRITE_BUDGET_MS = 12_000;
 export const AGENT_VERB_PATH = Object.freeze({ drive: "/api/drive", focus: "/api/focus", annotations: "/api/annotations" });
 /** The same secret, compared in constant time; an empty one is never a match. */
 export function sameSecret(given, want) {

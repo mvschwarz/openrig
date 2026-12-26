@@ -11,7 +11,7 @@ const { createHost } = hostModule;
 const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
-async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [], liveBoard = false, writeMs = 0 } = {}) {
+async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [], liveBoard = false, writeMs = 0, budgetMs, focus = null } = {}) {
   const seen = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
@@ -24,6 +24,8 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
       if (liveBoard && req.method === "POST" && req.url.startsWith("/api/annotations")) {
         const next = JSON.parse(body).records; setTimeout(() => { board = next; res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); }, writeMs); return;
       }
+      // focus: the runtime's one focus record, whichever app last wrote it.
+      if (focus && req.method === "GET" && req.url.startsWith("/api/focus")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, focus })); return; }
       // The runtime's read of a board: the marks it holds for a scope (board).
       if (req.method === "GET" && req.url.startsWith("/api/annotations")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, scope: new URL(req.url, "http://x").searchParams.get("scope"), records: board })); return; }
       res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, gen: 1 }));
@@ -39,7 +41,7 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
   };
   const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Harbor", lead: null, owner: { name: "Owner" }, writes: true, appsRoot: null,
     roots: {}, origins: [], dataDir: null, studioDir: null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, daemonKey,
-    apps };
+    apps, ...(budgetMs !== undefined ? { agentWriteBudgetMs: budgetMs } : {}) };
   const h = await createHost(cfg, { fetchImpl }); const s = http.createServer(h);
   await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
   const send = async (path, { method = "POST", body, key = KEY, seat = SEAT, origin } = {}) => {
@@ -225,4 +227,39 @@ test("annotations: a page's save is merged in the board's turn, so an agent's ma
   const [p, b] = await Promise.all([page([{ id: "p1", source: "person", note: "p1" }], [{ id: "p1", source: "person", note: "p1" }, { id: "p2", source: "person", note: "p2" }]), agent("dev-qa@team", "b1")]);
   assert.deepEqual([p, b.status], [200, 200]);
   assert.deepEqual(h.board().map((r) => r.id).sort(), ["a1", "b1", "p1", "p2"]);
+});
+
+// A write waiting its board's turn is the caller's only while the caller waits: one whose caller has gone (the daemon gave up) is never
+// written, and one that would start after this Studio's budget (inside the daemon's own 15 s) is refused with nothing written.
+test("annotations: a queued write is never written once its caller has gone, or past this Studio's budget", async (t) => {
+  const h = await host(t, { live: [SEAT, "dev-qa@team"], liveBoard: true, writeMs: 400, budgetMs: 250 });
+  const path = "/api/studio/agent-write/quickstart/annotations";
+  const first = h.send(path, { seat: SEAT, body: { scope: "quickstart", records: [{ id: "a1", source: "agent" }] } });
+  await new Promise((r) => setTimeout(r, 30));
+  // Queued behind the first write; its caller gives up while it waits.
+  const ac = new AbortController();
+  const gone = fetch(`http://127.0.0.1:${h.cfg.port}${path}`, { method: "POST", signal: ac.signal,
+    headers: { "content-type": "application/json", "x-openrig-daemon-key": KEY, "x-openrig-session": "dev-qa@team" },
+    body: JSON.stringify({ scope: "quickstart", records: [{ id: "b1", source: "agent" }] }) }).catch(() => "aborted");
+  // Also queued: one whose turn comes after the budget has run out.
+  const late = h.send(path, { seat: "dev-qa@team", body: { scope: "quickstart", records: [{ id: "c1", source: "agent" }] } });
+  await new Promise((r) => setTimeout(r, 30)); ac.abort();
+  assert.equal((await first).status, 200);
+  assert.equal(await gone, "aborted");
+  const l = await late;
+  assert.equal(l.status, 504, JSON.stringify(l.body)); assert.match(String(l.body?.why), /nothing was written/);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(h.board().map((r) => r.id), ["a1"], "neither the abandoned write nor the late one was written");
+});
+
+// The runtime keeps one focus record, whichever app wrote it last: an agent asking about one app never gets another app's view or
+// selection as that app's. A record from the app's own surface is passed on as it came.
+test("focus: an agent's read for one app never answers with another app's focus record", async (t) => {
+  const other = await host(t, { focus: { surface: "notes", selection: ["row-9"], view: { page: "x" }, note: null, at: "2026-12-26T03:00:00Z", by: null } });
+  const r = await other.send("/api/studio/agent-write/quickstart/focus", { method: "GET" });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.focus, null, JSON.stringify(r.body)); assert.match(String(r.body.why), /hasn't said what it's showing/);
+  const own = await host(t, { focus: { surface: "quickstart", selection: ["row-3"], view: { page: "team" }, note: null, at: "2026-12-26T03:00:00Z", by: null } });
+  const o = await own.send("/api/studio/agent-write/quickstart/focus", { method: "GET" });
+  assert.deepEqual(o.body.focus.selection, ["row-3"], "its own record passes as it came");
 });
