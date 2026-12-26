@@ -335,6 +335,22 @@ export const needsNames = (page) => namesFor(page.flatMap((/** @type {any} */ i)
 /** A party's words on this page: its own plain words, or read apart from a namesake on the page. @param {any} w @param {any} named @param {string} plain */
 const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : plain; };
 const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed) => WITHDRAW.tell(nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from)));
+/** Under a card of the person's own: "Fewer like this · More like this", which teaches their notes (what agents bring them; Settings › What I
+ *  bring you). Words: program-ux. */
+export const TEACH_WORDS = {
+  fewer: "Fewer like this", more: "More like this",
+  noted: (/** @type {string} */ signal) => signal === "more" ? "Noted: you'll be brought more like this." : "Noted: you'll be brought fewer like this.",
+  title: "Teaches what OpenRig brings you (Settings › What I bring you)",
+};
+/** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request. */
+export const canTeach = (/** @type {any} */ i, /** @type {any} */ data, /** @type {boolean} */ canAct) =>
+  !!canAct && data?.canWrite !== false && !i?.link && !i?.machine && i?.assignee?.kind === "you";
+/** The pair, or what came of a press: the noted line, or why it wasn't recorded. @param {any} i @param {Map<string, any>} notes */
+export const teachRow = (i, notes) => {
+  const k = keyOf(i), said = notes.get(`teach:${k}`);
+  return html`<p class="muted nd-teach" data-teach=${k} title=${TEACH_WORDS.title}>${said ? (said.ok ? TEACH_WORDS.noted(said.signal) : said.why)
+    : html`<button class="lnk" type="button" data-signal="fewer" data-id=${k}>${TEACH_WORDS.fewer}</button> · <button class="lnk" type="button" data-signal="more" data-id=${k}>${TEACH_WORDS.more}</button>`}</p>`;
+};
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 
 // Every queue card takes a reply, and the person sees whether it landed.
@@ -856,6 +872,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
     !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    canTeach(i, data, data.canWrite !== false) ? teachRow(i, notes) : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
     senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
   return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
@@ -1765,6 +1782,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
+      // Fewer or More like this: one signal for the person's notes. The card stays as it is; the pair becomes the line saying it was noted.
+      if (ds.signal) { const it = find(ds.id); t.disabled = true; const res = await writeApi("/api/places/needs/feedback", { method: "POST", body: { id: it?.id ?? ds.id, signal: ds.signal, viewKey: viewOf(it) } }); notes.set(`teach:${ds.id}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't recorded." } : { ok: true, signal: ds.signal }); draw(); return; }
       if (ds.layer) { t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res); return; }
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;
