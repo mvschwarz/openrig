@@ -811,3 +811,51 @@ it("a disconnect whose notice close and the write that records it both fail stil
   expect((await disconnect()).status).toBe(200);
   expect(queueRepo.getById(notice)).toMatchObject({ state: "done", closureReason: "canceled" });
 });
+
+// What `rig network status` prints for a network's label or handle is its plain line (displayLine). A name copied from there
+// names exactly the enrollment it was printed for, or is refused as ambiguous: never another enrollment whose stored name is
+// that spelling.
+const BEL = String.fromCharCode(7);
+it("a handle copied from status names the enrollment it was printed for, or is refused as ambiguous, never another one", async () => {
+  NETWORKS.netspaced = { handle: "lab  net", label: "Spaced" }; // printed "lab net"
+  NETWORKS.netplain = { handle: "lab net", label: "Plain" };
+  account.codes.set("s.1", "netspaced").set("p.1", "netplain");
+  try {
+    await enroll("s.1");
+    await enroll("p.1");
+    // "lab net" is how both print: unenroll ends neither, and asks which.
+    const copied = await unenroll("lab net");
+    expect(copied).toMatchObject({ status: 409, data: { error: "network_selection_needed" } });
+    expect((await status()).installations.map((i) => i.network?.id).sort()).toEqual(["netplain", "netspaced"]);
+  } finally { delete NETWORKS.netspaced; delete NETWORKS.netplain; }
+});
+
+it("a label or handle with a control character is named by how status prints it", async () => {
+  NETWORKS.netbell = { handle: `lab${BEL}bell`, label: `Ops\tTeam` }; // printed "lab bell" and "Ops Team"
+  account.codes.set("e.1", "netbell");
+  try {
+    await enroll("a.1");
+    await enroll("e.1");
+    seat("impl"); seat("qa");
+    expect(await connect("dev-impl@lab", "lab bell")).toMatchObject({ status: 201, data: { network: { network: { id: "netbell" } } } });
+    expect(await connect("dev-qa@lab", "Ops Team")).toMatchObject({ status: 201, data: { network: { network: { id: "netbell" } } } });
+  } finally { delete NETWORKS.netbell; }
+});
+
+// An account answer that names another network id without names: the names kept from the earlier network aren't this one's.
+it("names kept from an earlier answer go when a later answer names another network without names", async () => {
+  NETWORKS.netrenamed = { handle: undefined, label: undefined } as never;
+  try {
+    await enroll("a.1");
+    seat("a"); seat("b");
+    expect(await connect("dev-a@lab")).toMatchObject({ status: 201, data: { network: { network: { id: "netalpha", label: "Alpha" } } } });
+    [...account.installs.values()].find((i) => i.network === "netalpha")!.network = "netrenamed";
+    const later = await connect("dev-b@lab");
+    expect(later.status).toBe(201);
+    expect((await status()).installations[0]!.network).toEqual({ id: "netrenamed", handle: null, label: null });
+    const off = await post(`/bindings/${later.data.id}/disconnect`, {});
+    expect(off.status).toBe(200);
+    expect(JSON.stringify(off.data)).not.toContain("Alpha");
+    expect(JSON.stringify(off.data)).not.toContain("hhalpha");
+  } finally { delete NETWORKS.netrenamed; }
+});
