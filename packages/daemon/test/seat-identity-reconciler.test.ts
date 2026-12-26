@@ -275,9 +275,9 @@ describe("A3 Claude shell sampling", () => {
       ...(runtime === "codex" ? {} : { argv: ["codex", "resume", "other-token"] }) }]);
     await f.rec.reconcileAll();
     expect(f.verdict()).toMatchObject({ verdict: "mismatch", reason: "process_identity_mismatch" });
-    // The two shared snapshots, plus the idle-shell proof's first sample for a shell where the agent should be (it stops
-    // there: the shell doesn't own the foreground, so it isn't idle).
-    expect(f.listProcesses).toHaveBeenCalledTimes(3);
+    // The two shared snapshots only: the idle-shell proof for a shell where the agent should be takes its first sample from
+    // this pass's own listing, and stops there (the shell doesn't own the foreground, so it isn't idle).
+    expect(f.listProcesses).toHaveBeenCalledTimes(2);
   });
 
   it.each(["first", "second"])("R1 leaves a shell idle in only the %s sample unconfirmed", async idleAt => {
@@ -329,8 +329,8 @@ describe("A3 Claude shell sampling", () => {
     });
     await f.rec.reconcileAll();
     expect(f.verdict()?.verdict).toBe(mode === "steady" ? "verified" : mode === "pid" || mode === "start" ? "mismatch" : "unconfirmed");
-    // A mismatch with a shell in the foreground adds the idle-shell proof's first sample (not idle, so it stops there).
-    expect(f.listProcesses).toHaveBeenCalledTimes(mode === "pid" || mode === "start" ? 3 : 2);
+    // A mismatch with a shell in the foreground runs the idle-shell proof's first sample on this pass's own listing: no extra read.
+    expect(f.listProcesses).toHaveBeenCalledTimes(2);
   });
 
   it.each(["argv-recovers", "argv-unavailable", "boundaries-change"] as const)("keeps Claude's two-sample identity honest when %s", async mode => {

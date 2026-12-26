@@ -483,7 +483,11 @@ export class SeatIdentityReconciler {
     if (generation !== this.generation) return;
     const nativeProofs = new Map<string, TimedNativeProof | null>();
     const contradictedNative = new Set<string>();
+    // The pass's latest process listing per native seat: the exited proof below takes its first sample from it.
+    const passRows = new Map<string, NativeProcessRow[]>();
     nativeSeats.forEach((seat, index) => {
+      const rows = second[index]?.rows ?? first[index]?.rows;
+      if (rows) passRows.set(seat.node_id, rows);
       const earlier = first[index]?.proof;
       const later = second[index]?.proof;
       nativeProofs.set(seat.node_id, earlier && later && mergeNativeProcessEvidence(nativeProcessEvidence(earlier), nativeProcessEvidence(later)) ? later : null);
@@ -500,6 +504,9 @@ export class SeatIdentityReconciler {
       panes = await readPanes();
       if (generation !== this.generation) return;
     }
+    // One process listing for the whole pass, for exited proofs whose seat has no listing from its native proof.
+    let passListing: ReturnType<NativeProcessLister> | undefined;
+    const readPassListing = () => passListing ??= this.listProcesses();
     let runnerProcesses: Promise<RunnerProcessCensus> | undefined;
     const readRunnerProcesses = () => runnerProcesses ??= Promise.resolve().then(() => this.readRunnerCensus());
     for (const seat of seats) {
@@ -513,7 +520,15 @@ export class SeatIdentityReconciler {
         if (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && seat.tmux_pane
           && !communityHarnessOf(seat.community_harness, seat.runtime)
           && isShellForeground(verdict.evidence.observedCommand?.trim().toLowerCase() ?? "")
-          && await verifyPaneEmptyShell({ target: seat.tmux_pane, tmux: this.tmux, listProcesses: this.listProcesses }).catch(() => false)) {
+          && await verifyPaneEmptyShell({ target: seat.tmux_pane, tmux: this.tmux, listProcesses: this.listProcesses,
+            // Its first sample is this pass's own batch (the pane pid and process listing it already read), so a shell
+            // that isn't idle and empty costs no read; only one that is gets the second, fresh sample.
+            ...(() => {
+              // On a process_identity_mismatch the verdict's own pane read gave both: the pane pid it observed.
+              const observed = verdict.evidence.observedPanePid ?? verdict.evidence.observedPid;
+              const pid = typeof observed === "number" ? observed : panes?.get(seat.tmux_pane)?.pid ?? null;
+              return pid !== null ? { first: { pid, rows: passRows.get(seat.node_id) ?? readPassListing } } : {};
+            })() }).catch(() => false)) {
           if (generation !== this.generation) return;
           verdict = { ...verdict, reason: "agent_exited_to_shell" };
         }
