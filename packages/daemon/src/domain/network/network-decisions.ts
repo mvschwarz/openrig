@@ -45,21 +45,36 @@ export function networkDecisionId(id: string, networkId: string): string {
   return `${id}-n${createHash("sha256").update(networkId).digest("hex").slice(0, 8)}`;
 }
 
+// The mark that ends shortened words (the same as elsewhere a text is cut for its room), counted inside the fit.
+const SHORTENED = " \u2026";
+
 /** The record's body, within what the stream keeps whole (STREAM_BODY_CAP_BYTES): a longer body is cut, no longer JSON, and the stream
- *  keeps the first item with an id, so it would never be written again. Only the person's words are shortened, by whole characters;
- *  everything a reader needs (schema, id, title, decision, at, scope) stays. Null when even that doesn't fit. */
-function bodyWithin(rec: Record<string, unknown>): string | null {
-  let body = JSON.stringify(rec);
-  if (Buffer.byteLength(body) <= STREAM_BODY_CAP_BYTES) return body;
+ *  keeps the first item with an id, so it would never be written again. Only the person's words are shortened, by whole characters, and
+ *  they then end with a visible mark, so no reader shows them as whole; everything a reader needs (schema, id, title, decision, at, scope)
+ *  stays. Null when even that doesn't fit. */
+function bodyWithin(rec: Record<string, unknown>): { body: string; shortened: boolean } | null {
+  const body = JSON.stringify(rec);
+  if (Buffer.byteLength(body) <= STREAM_BODY_CAP_BYTES) return { body, shortened: false };
   const words = Array.from(typeof rec.words === "string" ? rec.words : "");
-  let lo = 0, hi = words.length;
-  // The most whole characters of the words that fit.
+  if (!words.length) return null;
+  const withWords = (n: number) => JSON.stringify({ ...rec, words: words.slice(0, n).join("") + SHORTENED });
+  let lo = 0, hi = words.length - 1;
+  // The most whole characters of the words that fit with the mark.
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (Buffer.byteLength(JSON.stringify({ ...rec, words: words.slice(0, mid).join("") })) <= STREAM_BODY_CAP_BYTES) lo = mid; else hi = mid - 1;
+    if (Buffer.byteLength(withWords(mid)) <= STREAM_BODY_CAP_BYTES) lo = mid; else hi = mid - 1;
   }
-  body = JSON.stringify({ ...rec, words: words.length ? words.slice(0, lo).join("") : rec.words });
-  return Buffer.byteLength(body) <= STREAM_BODY_CAP_BYTES ? body : null;
+  const cut = withWords(lo);
+  return Buffer.byteLength(cut) <= STREAM_BODY_CAP_BYTES ? { body: cut, shortened: true } : null;
+}
+
+/** Whether a kept item's body is this network's own copy of this decision (an earlier OpenRig's, or one a person archived): that
+ *  decision already read, never a reason to copy it again under the network's id. */
+function ownCopy(kept: unknown, decisionId: string, networkId: string): boolean {
+  if (typeof kept !== "string") return false;
+  let j: { id?: unknown; scope?: { network?: unknown }; source?: { network?: unknown; decision?: unknown } } | null;
+  try { j = JSON.parse(kept); } catch { return false; }
+  return !!j && (j.scope?.network === networkId || j.source?.network === networkId) && (j.id === decisionId || j.source?.decision === decisionId);
 }
 
 /** Copy the network's decisions recorded since the last read into the stream. -> how many it read (written or already there). */
@@ -89,15 +104,19 @@ export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick
         log?.(`network decision ${decision.id} names another network (${String(scoped)}), not ${networkId}, so it wasn't copied`);
         continue;
       }
-      const body = bodyWithin(networkRecord(decision, networkId));
-      if (body === null) { log?.(`network decision ${decision.id} from ${networkId} wasn't copied: it's longer than the stream keeps whole`); continue; }
+      const fit = bodyWithin(networkRecord(decision, networkId));
+      if (fit === null) { log?.(`network decision ${decision.id} from ${networkId} wasn't copied: it's longer than the stream keeps whole`); continue; }
+      if (fit.shortened) log?.(`network decision ${decision.id} from ${networkId}: the person's words were shortened to fit the stream`);
       // The stream keeps the first item with an id. A decision id is unique within its network only, so another network's decision (or a
-      // local record) may hold it already: this one is then kept under its network's own id, where it's found again on every pass.
-      if (emit(decision.id, body) !== body) {
+      // local record) may hold it already: this one is then kept under its network's own id, where it's found again on every pass. This
+      // network's own copy under the id (an earlier OpenRig's, or archived) is the decision already read.
+      const kept = emit(decision.id, fit.body);
+      if (kept !== fit.body && !ownCopy(kept, decision.id, networkId)) {
         const own = networkDecisionId(decision.id, networkId);
         const rec = networkRecord(decision, networkId);
-        const ownBody = bodyWithin({ ...rec, id: own, source: { ...(rec.source as object), decision: decision.id } });
-        if (ownBody === null || emit(own, ownBody) !== ownBody) {
+        const ownFit = bodyWithin({ ...rec, id: own, source: { ...(rec.source as object), decision: decision.id } });
+        const keptOwn = ownFit === null ? null : emit(own, ownFit.body);
+        if (ownFit === null || (keptOwn !== ownFit.body && !ownCopy(keptOwn, decision.id, networkId))) {
           log?.(`network decision ${decision.id} from ${networkId} wasn't copied: the stream already has different items with its id and its network's id`);
           continue;
         }
