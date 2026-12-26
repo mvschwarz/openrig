@@ -21,9 +21,10 @@ import { extname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
 import { assembleBundle, assemblePlainFiles } from "../domain/context-packs/bundle-assembler.js";
-import { ContextPackError, type ContextPackAtom, type ContextPackEntry } from "../domain/context-packs/context-pack-types.js";
+import { ContextPackError, isContextProfileRuntime, type ContextPackAtom, type ContextPackEntry } from "../domain/context-packs/context-pack-types.js";
 import { parseManifest } from "../domain/context-packs/manifest-parser.js";
-import { composeNamedProfile, composeProfile, ProfileComposeError, type ComposeInput, type ComposeRuntime, type ComposeSituation } from "../domain/context-packs/profile-composer.js";
+import { composeNamedProfile, composeProfile, ProfileComposeError, type ComposeInput, type ComposeSituation } from "../domain/context-packs/profile-composer.js";
+import { BUILT_IN_RUNTIMES, loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import { isSeatRecapAddress, makeProfileReadFile, sourceKindForAddress, SourceResolutionError, type ProfileSourceRoots, type SourceReadRecord } from "../domain/context-packs/profile-source-resolver.js";
 import { AddressResolutionError, parseAddress, resolveAddress } from "../domain/markdown-address.js";
 import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-store.js";
@@ -378,9 +379,10 @@ export function contextPacksRoutes(): Hono {
     if (situation !== "fresh" && situation !== "handover" && situation !== "post-compaction") {
       return c.json({ error: "invalid_situation", message: `situation must be fresh | handover | post-compaction (got: ${situation ?? "(missing)"})` }, 400);
     }
-    const runtime = c.req.query("runtime");
-    if (runtime !== "claude" && runtime !== "codex") {
-      return c.json({ error: "invalid_runtime", message: `runtime must be claude | codex (got: ${runtime ?? "(missing)"})` }, 400);
+    const requestedRuntime = c.req.query("runtime");
+    const runtime = requestedRuntime === "claude-code" ? "claude" : requestedRuntime;
+    if ((runtime !== "any" && !isContextProfileRuntime(runtime)) || (runtime !== "claude" && !BUILT_IN_RUNTIMES.has(runtime) && !loadCommunityHarnessPreset(runtime).ok)) {
+      return c.json({ error: "invalid_runtime", message: `Unknown context profile runtime '${requestedRuntime ?? "(missing)"}'; use a built-in runtime or a registered community harness.` }, 400);
     }
     const budgetRaw = c.req.query("budget");
     let budgetTokens: number | undefined;
@@ -431,6 +433,10 @@ export function contextPacksRoutes(): Hono {
     const contextAtoms: Partial<Record<"project" | "mission" | "seat" | "slice", ContextPackAtom[]>> = {};
     const workMeta = new Map<string, { altitude: "project" | "mission" | "seat" | "slice"; source: "default" | "manifest" }>();
     const warnings: string[] = [];
+    if (runtime === "any")
+      warnings.push('Community harness "any" collides with the runtime-independent context selector "any"; composing only runtime-independent atoms. Rename the preset to select runtime-specific content.');
+    if (runtime === "claude" && loadCommunityHarnessPreset(runtime).ok)
+      warnings.push('Community harness "claude" collides with the reserved context profile alias "claude"; composing built-in Claude content. Rename the preset to select it as a community runtime.');
     const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
     const rig = c.req.query("rig");
     const seat = c.req.query("seat");
@@ -648,7 +654,7 @@ export function contextPacksRoutes(): Hono {
       const composeInput: ComposeInput = {
         atoms,
         situation: situation as ComposeSituation,
-        runtime: runtime as ComposeRuntime,
+        runtime,
         ...(budgetTokens !== undefined ? { budgetTokens } : {}),
         readFile: makeProfileReadFile({
           packDir: entry.sourcePath,

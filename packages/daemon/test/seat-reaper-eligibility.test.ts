@@ -1,3 +1,4 @@
+import { rmSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { fixture } from "./seat-reaper-fixture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
@@ -81,4 +82,42 @@ it("resets on a missed sampling window", async () => {
   await f.tick(3);
   // Then missing observation time is not idle proof.
   expect(f.stops).toEqual([]);
+});
+
+it("leaves a built-in Pi seat with no stored resume token ineligible, so its passes don't fail and reaping stays on (#5224)", async () => {
+  // Given a Pi seat whose conversation Pi hasn't written: no token stored, and nothing for the reap's capture to name.
+  const f = fixture();
+  f.db.exec("UPDATE sessions SET resume_token=NULL, resume_type=NULL");
+  f.deps.capture = async () => ({ outcome: "skipped", reason: "missing_sidecar" });
+  const [seat] = getNodeInventory(f.db, "r");
+  if (!seat) throw new Error("fixture missing seat");
+  expect(reapEligibility(f.db, seat, f.state)).toMatchObject({ eligible: false });
+  // When it stays idle well past the threshold, over many passes.
+  await f.mature(); await f.mature();
+  // Then it isn't stopped, and no failed pass ends the reaper for every rig.
+  expect(f.stops).toEqual([]);
+  expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton=1").get()).toEqual({ terminal_reason: null });
+  expect(f.events().filter(e => e.phase === "terminal")).toEqual([]);
+  // Once Pi writes its conversation and the token is stored, the seat is eligible again.
+  f.db.prepare("UPDATE sessions SET resume_token=?, resume_type='pi_session_file'").run(f.sessionFile);
+  expect(reapEligibility(f.db, seat, f.state)).toMatchObject({ eligible: true });
+});
+
+it("leaves a built-in Pi seat whose stored token's session file is gone ineligible, so its passes don't fail and reaping stays on (#5224)", async () => {
+  // Given a Pi seat with a stored token whose file was removed: the reap's capture reads only a file on disk.
+  const f = fixture();
+  rmSync(f.sessionFile);
+  f.deps.capture = async () => ({ outcome: "skipped", reason: "missing_sidecar" });
+  const [seat] = getNodeInventory(f.db, "r");
+  if (!seat) throw new Error("fixture missing seat");
+  expect(reapEligibility(f.db, seat, f.state)).toMatchObject({ eligible: false });
+  // When it stays idle well past the threshold, over many passes.
+  await f.mature(); await f.mature();
+  // Then it isn't stopped, and no failed pass ends the reaper for every rig.
+  expect(f.stops).toEqual([]);
+  expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton=1").get()).toEqual({ terminal_reason: null });
+  expect(f.events().filter(e => e.phase === "terminal")).toEqual([]);
+  // Once the file is back, the seat is eligible again.
+  writeFileSync(f.sessionFile, "");
+  expect(reapEligibility(f.db, seat, f.state)).toMatchObject({ eligible: true });
 });

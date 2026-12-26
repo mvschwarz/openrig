@@ -166,6 +166,9 @@ export interface RunnerObservation {
   observations: RunnerObservations;
 }
 
+/** Live: where a request was filed before a later filing (rig queue tag), on queue.updated; all three null when it was unfiled. */
+export interface FiledFrom { project: string | null; mission: string | null; slice: string | null }
+
 export type RigEvent =
   | { type: "scope.sources_changed"; scope: string }
   | { type: "proof.judged" | "proof.sources_changed"; scope: string; revision: string }
@@ -288,7 +291,8 @@ export type RigEvent =
   // OPR.0.4.1.10 — audit record for a --dangerously-interact send that drove a target's interactive
   // prompt / permission block. overrideReason = caller's --reason; detectedReason/evidenceSource =
   // what the classifier saw (kept distinct so permission_prompt vs selection_prompt vs unknown stays visible).
-  | { type: "transport.prompt_override"; rigId: string; nodeId: string; sessionName: string; actorSession: string | null; detectedState: string; detectedReason: string; evidenceSource: string; overrideReason: string | null; input?: { classification: string; visibleRows: number; suggestionRows: number; choice: "inspect" | "type_without_checking"; outcome: "stopped" | "proceed"; clearAttempted: false } }
+  // noReasonGiven: the override went ahead without a reason (away from a recognized prompt).
+  | { type: "transport.prompt_override"; rigId: string; nodeId: string; sessionName: string; actorSession: string | null; detectedState: string; detectedReason: string; evidenceSource: string; overrideReason: string | null; noReasonGiven?: true; input?: { classification: string; visibleRows: number; suggestionRows: number; choice: "inspect" | "type_without_checking"; outcome: "stopped" | "proceed"; clearAttempted: false } }
   // OPR.0.4.6.PI1 FR-5 — "rpc" provenance is ADDITIVE: Pi session identity comes
   // from the pi-runner's RPC get_state / typed events, never pane scraping.
   | { type: "agent.runner_turn"; nodeId: string; runId: string; sequence: number; nativeTurnId: string;
@@ -414,7 +418,7 @@ export type RigEvent =
   // OPR.0.4.4.19 FR-1: every queue.* payload carries the qitem's summary
   // (null for legacy/omitted — always present, never absent, so consumers
   // can title feed cards without a second fetch).
-  | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null }
+  | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null; project: string | null; mission: string | null; slice: string | null; missions: string[]; gates: string[] }
   // #3728: a queue write or send the daemon refused or could not settle, so it stays diagnosable when the caller loses
   // stderr. Three outcomes stay apart: these refusals (nothing stored), a send kept as a failed message in the sender's
   // outbox (queue outbox list, not an event), and a forwarded write whose result is unknown. Never carries the body.
@@ -433,11 +437,15 @@ export type RigEvent =
   // closure transitions, etc.). Lets the view-event-bridge wake SSE
   // consumers on /api/views/:name/sse when ANY queue state mutation
   // changes a view result-set, not just create/handoff/claim/unclaim.
-  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null }
+  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[] }
   // A person's clicked answer recorded on an ask with questions: `answered` of `questions` now have an answer, and
   // `complete` says whether that's all of them. A partial set is a change to the ask, not its answer: the ask stays open
   // until the set is complete and returned.
   | { type: "queue.answer_recorded"; qitemId: string; actorSession: string; questionId: string; answered: number; questions: number; complete: boolean; summary: string | null }
+  // Historical persisted stop rows remain readable internally, but are excluded from the global event stream.
+  | { type: "queue.answer_conversation_stopped"; conversationKey: string; summary: null }
+  // Receipt, stop and erasure wakeups: publishTransient only, after the owning transaction commits.
+  | { type: "queue.answer_conversation_changed"; conversationKey: string; summary: null }
   // Coordination primitive (PL-004 Phase B) — project (classifier) / view.
   // project.classified: emitted when a stream item is successfully projected.
   // classifier.lease_*: lifecycle of the daemon-enforced single-writer lease.
@@ -653,7 +661,9 @@ export interface RestoreResult {
 export interface RestoreKeptDownNode {
   nodeId: string;
   logicalId: string;
-  reason: "drained pool agent, not started" | "stopped before its first start, not started";
+  reason: "drained pool agent, not started" | "stopped before its first start, not started" | "unclaimed, not started" | "deliberately stopped, not started";
+  /** Explicit per-seat start for a current occupant a person deliberately stopped. */
+  restoreCommand?: string;
 }
 
 export type RestoreRigResult = "fully_restored" | "partially_restored" | "failed" | "not_attempted";
@@ -758,7 +768,7 @@ export type RestoreOutcome =
   | { ok: false; code: "rig_not_stopped"; message: string }
   | { ok: false; code: "restore_error"; message: string }
   | { ok: false; code: "restore_in_progress"; message: string }
-  | { ok: false; code: "service_boot_failed"; message: string }
+  | { ok: false; code: "service_boot_failed"; message: string; result: RestoreResult }
   | { ok: false; code: "pre_restore_validation_failed"; message: string; result: RestoreResult };
 
 // -- Node inventory projection (NS-T02) --
@@ -1063,6 +1073,10 @@ export interface NodeInventoryEntry {
   arbitratedNeedsInput?: boolean | null;
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
+  /** A Claude seat's live occupant's newest finished turn (a Stop hook) that no later sign-in or billing failure followed:
+   *  evidence its sign-in works, kept while the seat idles. Null when there's none or it can't be read; absent for other
+   *  runtimes and on inventory that wasn't enriched. */
+  finishedTurnAt?: string | null;
   contextUsage?: ContextUsage;
   statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */

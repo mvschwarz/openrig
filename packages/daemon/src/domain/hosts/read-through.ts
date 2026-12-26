@@ -109,6 +109,8 @@ export const READ_THROUGH_ALLOWLIST = [
   // its host through the mission-control forward.
   "/api/queue/list",
   "/api/queue/commit-transitions",
+  // A paired machine's medians and team activity (Live's "what's usual"), read the way its queue list is.
+  "/api/queue/usual",
   "/api/queue/:qitemId",
   // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
   // already makes). Only the tail: the grep sibling stays local.

@@ -558,7 +558,7 @@ export class MissionControlWriteContract {
     if (source.state !== "blocked" || (!humanPark && !isTypedGateBlocker(source.blockedOn))) {
       throw new MissionControlWriteContractError(
         "qitem_not_leg1_parked",
-        `verb=resolve requires state=blocked on a human seat or a well-formed external:, fold: or auth: gate; ` +
+        `verb=resolve requires state=blocked on a human seat or a well-formed external:, fold:, auth: or host: gate; ` +
           `qitem ${input.qitemId} is state=${source.state}, blocked_on=${source.blockedOn ?? "null"}. ` +
           `Re-resolving an already-resolved item is a no-op error, not a double transition.`,
         { qitemId: input.qitemId, state: source.state, blockedOn: source.blockedOn },
