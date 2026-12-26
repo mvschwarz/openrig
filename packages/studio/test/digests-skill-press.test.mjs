@@ -554,3 +554,16 @@ test("one journal per workstream in the front page's notes: today's, never the d
   assert.ok(filePage(lone, J(DAY, `${DAY}T15:01:00Z`, "Core: all clear, corrected"), "journal", press).file);
   assert.deepEqual(draftFrontPage(lone, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:00:00Z`) }, press).journals.map((j) => [j.id, j.date]), [["core", DAY]]);
 });
+
+test("a journal corrected just after the page's time still has its desk: the newest version written within the band, never none", { skip }, () => {
+  const dir = tmp(), today = "2030-01-15", J = (at, title) => page({ kind: "journal", date: today, author: "core-lead@demo", workstream: "core", title, summary: title, at });
+  // core.html at 06:01 in Los Angeles, its correction core.r2.html at 07:00:30, just after the page's 07:00 (15:00Z): the page drafted at 07:00
+  // read only the newest version, found it outside its band, and left core out altogether.
+  assert.ok(filePage(dir, J(`${today}T14:01:00Z`, "Core: one warning"), "journal", press).file);
+  assert.match(filePage(dir, J(`${today}T15:00:30Z`, "Core: one warning, corrected"), "journal", press).file, /core\.r2\.html$/);
+  const fp = draftFrontPage(dir, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:00:00Z`) }, press);
+  assert.deepEqual(fp.journals.map((j) => [j.id, j.title]), [["core", "Core: one warning"]], "the version within the band");
+  // Drafted after the correction, the correction is the one.
+  const later = draftFrontPage(dir, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:05:00Z`) }, press);
+  assert.deepEqual(later.journals.map((j) => [j.id, j.title]), [["core", "Core: one warning, corrected"]]);
+});

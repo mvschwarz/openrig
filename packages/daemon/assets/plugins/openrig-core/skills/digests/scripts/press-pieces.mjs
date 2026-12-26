@@ -303,8 +303,12 @@ export function filePage(pressDir, text, want, press) {
   return got.file && cards ? { ...got, cards } : got;
 }
 
-/** The newest readable version of each piece in a day folder's sub-folder, parsed by Studio's rules; unreadable ones with their reasons. */
-export function readDay(pressDir, date, sub, press) {
+/**
+ * The newest readable version of each piece in a day folder's sub-folder, parsed by Studio's rules; unreadable ones with their reasons.
+ * `until` (ms): only versions written by then count, so a window's reader gets the newest version inside it. A correction filed just after
+ * the window would otherwise stand in for the version it corrects and then fall outside, and the piece would be missing altogether.
+ */
+export function readDay(pressDir, date, sub, press, { until = undefined } = {}) {
   const dir = path.join(pressDir, date, sub), best = new Map(), broken = [];
   for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
     if (name.startsWith(".")) continue;
@@ -313,6 +317,7 @@ export function readDay(pressDir, date, sub, press) {
     if (!st.isFile()) continue;
     const got = press.parsePiece(path.join(date, sub, name), fs.readFileSync(file, "utf8"), { size: st.size, mtimeMs: st.mtimeMs });
     if (!got.ok) { broken.push({ file: path.join(date, sub, name), reasons: got.reasons }); continue; }
+    if (until !== undefined) { const t = Date.parse(got.piece.at ?? ""); if (Number.isFinite(t) && t > until) continue; }
     const key = got.piece.slug ?? got.piece.kind;
     if (!best.has(key) || best.get(key).rev < got.piece.rev) best.set(key, got.piece);
   }
@@ -326,7 +331,7 @@ export function readDay(pressDir, date, sub, press) {
 export function postsInWindow(pressDir, { since, until, timeZone }, press) {
   const pieces = [], broken = [];
   for (const d of daysOf(since, until, timeZone)) {
-    const r = readDay(pressDir, d, "posts", press);
+    const r = readDay(pressDir, d, "posts", press, { until });   // the newest version inside the window, never one written after it
     broken.push(...r.broken);
     for (const x of r.pieces) { const t = Date.parse(x.at ?? ""); if (Number.isFinite(t) && t > since && t <= until) pieces.push(x); }
   }
@@ -527,7 +532,8 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const b = band(date, timeZone, until), from = Date.parse(b.from), to = Date.parse(b.to);
   const prev = new Date(Date.parse(`${date}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
   const inBand = (x) => { const t = Date.parse(x.at ?? ""); return Number.isFinite(t) && t > from && t <= to; };   // (from, to]: a piece at the cutoff is on one page
-  const read = (d, sub) => readDay(pressDir, d, sub, press);
+  // Each piece's newest version written within the band (a correction filed after the page's time never hides the version it corrects).
+  const read = (d, sub) => readDay(pressDir, d, sub, press, { until: to });
   const jd = [read(prev, "journals"), read(date, "journals")], pd = [read(prev, "posts"), read(date, "posts")];
   const inBandJournals = jd.flatMap((r) => r.pieces).filter(inBand), posts = pd.flatMap((r) => r.pieces).filter(inBand);
   // One journal per workstream: the newest day's (this morning's over the day before's), then the newest written that day. The day
@@ -544,7 +550,11 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const needs = [...new Set([...open.map((n) => n.ref), ...[...journals, ...posts].flatMap((x) => x.needs ?? [])])];
   // A front page's drewOn names its own day's pieces only (press.mjs); the day before's are linked in the words, not listed there.
   const today = (x) => x.date === date;
-  const late = [...jd, ...pd].flatMap((r) => r.pieces).filter((x) => !inBand(x) && Date.parse(x.at ?? "") > to).length;
+  // What was written after the cutoff counts from every version, newest first (the band's reads stop at the cutoff): a correction filed
+  // after it is one of these, for tomorrow's page.
+  const all = (d, sub) => readDay(pressDir, d, sub, press);
+  const late = [all(prev, "journals"), all(date, "journals"), all(prev, "posts"), all(date, "posts")].flatMap((r) => r.pieces)
+    .filter((x) => Date.parse(x.at ?? "") > to).length;
   // The three answers that come before any writing:
   // - today's page already written: a re-fired reminder, a restart or a second lead never publishes twice; a correction keeps .rN;
   // - a quiet day (no pieces in the band, nothing new waiting): the short quiet-day page, never no page and never an empty one;
