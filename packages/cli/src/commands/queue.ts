@@ -3593,14 +3593,15 @@ Examples:
   // #3269 — queue delivery pulled over SSH (docs/reference/queue-pull.md).
   cmd
     .command("pull")
-    .description("Collect the queue rows that registered SSH senders staged for this host, accept them here, and acknowledge them")
-    .option("--host <id>", "Pull only this entry (repeatable); default: every ssh entry with queue_pull: true", (v: string, prev: string[] = []) => [...prev, v])
+    .description("Collect the queue rows that registered senders staged for this host (over an ssh entry, or an http entry with its bearer), accept them here, and acknowledge them")
+    .option("--host <id>", "Pull only this entry (repeatable); default: every ssh or http entry with queue_pull: true", (v: string, prev: string[] = []) => [...prev, v])
     .option("--json", "JSON output for agents")
     .addHelpText("after", [
       "",
-      "This host opens every connection, over each entry's own SSH access; a sender never reaches back. Entries are pulled",
-      "at the same time, so an unreachable or older sender is reported and the others go on. An item is acknowledged only",
-      "after its row is committed here; a lost acknowledgement is acknowledged again on the next pull, with no second row.",
+      "This host opens every connection, over each entry's own SSH access or its http bearer; a sender never reaches",
+      "back. Entries are pulled at the same time, so an unreachable or older sender is reported and the others go on. An",
+      "item is acknowledged only after its row is committed here; a lost acknowledgement is acknowledged again on the next",
+      "pull, with no second row.",
       "There is no periodic pull yet: run this from your own scheduler (cron, launchd, a systemd timer).",
       "Exit 1 when any entry or item needs attention.",
     ].join("\n"))
