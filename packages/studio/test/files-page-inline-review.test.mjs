@@ -204,7 +204,8 @@ test("the read budget is checked before each read, and the reader is told what m
 test("a stylesheet's nonce goes onto its <style>; a CSS-escaped scheme is never rebased; a script with </script stays external", async () => {
   const r = reader({ "s.css": "a{}", "css/site.css": "a{b:url(\\68ttps://cdn.example/a.png)}", "raw.js": "x = String.raw`</script>`" });
   assert.equal((await inlinePage(`<link rel="stylesheet" nonce="YWJj" href="s.css">`, r)).html, `<style nonce="YWJj">a{}</style>`);
-  assert.equal((await inlinePage(`<link rel="stylesheet" href="css/site.css">`, r)).html, `<style>a{b:url(\\68ttps://cdn.example/a.png)}</style>`);
+  // A relocated stylesheet with a CSS escape in a reference stays a link: rebasing can't keep what the escape means.
+  assert.equal((await inlinePage(`<link rel="stylesheet" href="css/site.css">`, r)).html, `<link rel="stylesheet" href="css/site.css">`);
   const raw = `<script src="raw.js"></script>`;
   assert.equal((await inlinePage(raw, r)).html, raw);
 });
@@ -251,4 +252,78 @@ test("a viewer who leaves stops the assembly: no file read starts after their co
   await new Promise((r) => setTimeout(r, 1200));   // let anything still running finish
   assert.ok(left > 0 && started.length > 0, "it was assembling when the viewer left");
   assert.equal(started.filter((at) => at > left + 5).length, 0, `reads started after the viewer left: ${started.filter((at) => at > left + 5).length} of ${started.length}`);
+});
+
+const servePage = async (t, files, { delay = {}, headers = {} } = {}) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-r6-"));
+  for (const [f, b] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true }); fs.writeFileSync(path.join(root, f), b); }
+  const started = [];
+  const fetchImpl = async (u, init = {}) => {
+    const p = new URL(u).searchParams.get("path"), b = fs.readFileSync(p), name = path.relative(root, p);
+    started.push([name, Date.now()]);
+    if (delay[name]) await new Promise((r) => setTimeout(r, delay[name]));
+    const type = p.endsWith(".html") ? "text/html" : p.endsWith(".css") ? "text/css" : "application/octet-stream";
+    const h = { "content-type": type, "content-length": String(b.length), ...(p.endsWith(".html") ? headers : {}) };
+    // A body that stalls after its headers: it never ends, unless the reader gives up.
+    if (delay[`${name}:body`]) return new Response(new ReadableStream({ start(c) { c.enqueue(b.subarray(0, 1)); } }), { status: 200, headers: h });
+    return new Response(b, { status: 200, headers: h });
+  };
+  const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl, { timeoutMs: 300 });
+  const http = (await import("node:http")).default;
+  const srv = http.createServer((req, res) => bridge(req, res, new URL(req.url, "http://x")));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  return { started, url: (f) => `http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/${f}` };
+};
+
+test("a page under its own Content Security Policy is left as it is: a meta policy, or a policy the file server sent", async (t) => {
+  const r = reader({ "a.js": "go()", "s.css": "a{}", "a.png": "A" });
+  for (const meta of [`<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`, `<meta http-equiv=content-security-policy content="default-src 'self'">`]) {
+    const page = `${meta}<script src="a.js"></script><link rel="stylesheet" href="s.css"><img src="a.png">`;
+    assert.deepEqual(await inlinePage(page, r), { html: page, inlined: 0 });
+  }
+  const page = `<script src="a.js"></script>`;
+  const s = await servePage(t, { "p.html": page, "q.html": page, "a.js": "go()" }, { headers: { "content-security-policy": "sandbox allow-scripts; script-src 'unsafe-inline'" } });
+  assert.equal(await (await fetch(s.url("p.html"))).text(), page, "a header policy beyond the sandbox: as it came");
+  const plain = await servePage(t, { "p.html": page, "a.js": "go()" }, { headers: { "content-security-policy": "sandbox allow-scripts" } });
+  assert.equal(await (await fetch(plain.url("p.html"))).text(), `<script>go()</script>`, "the sandbox alone: inlined as before");
+});
+
+test("a rewritten page keeps its UTF-8 byte-order mark", async (t) => {
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const s = await servePage(t, { "p.html": Buffer.concat([bom, Buffer.from(`<p>café</p><link rel="stylesheet" href="s.css">`)]), "s.css": "a{}" });
+  const got = Buffer.from(await (await fetch(s.url("p.html"))).arrayBuffer());
+  assert.ok(got.equals(Buffer.concat([bom, Buffer.from("<p>café</p><style>a{}</style>")])), got.toString("hex").slice(0, 40));
+});
+
+test("a stylesheet whose nonce has a character reference this file doesn't decode stays a link", async () => {
+  const tag = `<link rel="stylesheet" nonce="YW&plus;j" href="s.css">`;
+  assert.equal((await inlinePage(tag, reader({ "s.css": "a{}" }))).html, tag);
+});
+
+test("a relocated stylesheet with an @import, an image-set or an escaped url( stays a link: its targets would move", async () => {
+  for (const css of [`@import "theme.css";a{}`, `@import url(theme.css);a{}`, `a{b:image-set("a.png" 1x)}`, `a{b:\\75rl(img.png)}`, `a{b:url(im\\67.png)}`, `@\\69mport "t.css";`]) {
+    const tag = `<link rel="stylesheet" href="css/site.css">`;
+    assert.equal((await inlinePage(tag, reader({ "css/site.css": css, "css/img.png": "A", "css/a.png": "A" }))).html, tag, css);
+  }
+  // Beside the page, nothing moves: the same CSS inlines.
+  assert.equal((await inlinePage(`<link rel="stylesheet" href="s.css">`, reader({ "s.css": `@import "theme.css";a{}` }))).html, `<style>@import "theme.css";a{}</style>`);
+});
+
+test("a viewer who left before the page's own answer came starts no file read", async (t) => {
+  const links = Array.from({ length: 5 }, (_, i) => `<link rel="stylesheet" href="s${i}.css">`).join("");
+  const files = { "p.html": links }; for (let i = 0; i < 5; i++) files[`s${i}.css`] = `a${i}{}`;
+  const s = await servePage(t, files, { delay: { "p.html": 200 } });
+  const ac = new AbortController(); setTimeout(() => ac.abort(), 60);
+  await fetch(s.url("p.html"), { signal: ac.signal }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(s.started.map(([n]) => n), ["p.html"]);
+});
+
+test("a body that stalls is given up at the page's deadline: a stylesheet stays a link, a page answers 503", async (t) => {
+  const s = await servePage(t, { "p.html": `<link rel="stylesheet" href="s.css">`, "s.css": "a{}" }, { delay: { "s.css:body": 1 } });
+  const t0 = Date.now(); const res = await fetch(s.url("p.html"), { signal: AbortSignal.timeout(3000) });
+  assert.equal(await res.text(), `<link rel="stylesheet" href="s.css">`); assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
+  const q = await servePage(t, { "p.html": `<p>x</p>` }, { delay: { "p.html:body": 1 } });
+  const res2 = await fetch(q.url("p.html"), { signal: AbortSignal.timeout(3000) });
+  assert.equal(res2.status, 503);
 });
