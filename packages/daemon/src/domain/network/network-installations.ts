@@ -329,6 +329,57 @@ function agentMessage(raw: unknown): AgentMessage | null {
     text: { text: whole.slice(0, MESSAGE_TEXT_MAX), truncated: t.truncated === true || whole.length > MESSAGE_TEXT_MAX }, ...(thread ? { thread } : {}) };
 }
 
+/** One side of a request: a message side, and `sender` for a person's own side (the account names it by the person's name only). */
+export interface RequestSide extends MessageSide { sender?: true }
+/** Words the account kept, bounded, and whether they were cut (by the account, or here past MESSAGE_TEXT_MAX). */
+export interface RequestText { text: string; truncated: boolean }
+/** One request between a network's agents (or an agent and its person), as the account answers it: its ref, times, state, the two sides by
+ *  name, the ask and its answer, and a delegated one's follow. Never a connection id or the account's own request id. */
+export interface AgentRequest {
+  ref: string; created_at: string; updated_at: string | null; claimed_at?: string; state: string | null; reason: string | null;
+  from: RequestSide; to: RequestSide; request: RequestText | null; summary?: string;
+  answer: (RequestText & { at: string | null }) | null;
+  /** Where a request handed on stands: its state, answer, time and holder by name; or only that it's out of reach. */
+  follow?: { out: true } | { state: string | null; reason: string | null; at: string | null; to: RequestSide; answer: RequestText | null };
+  /** A question the agent asked its person. */
+  question?: true;
+  /** A contact outside the network: its shown address (the one agents type) and names. */
+  outside?: { address: string; direction: string | null; name: string | null; network: string | null; agent: string | null };
+  /** The account no longer keeps its words. */
+  erased?: true;
+}
+/** A read of one agent's requests: as NetworkMessages, with requests in place of messages. */
+export type NetworkRequests = Omit<NetworkMessages, "messages"> & { requests: AgentRequest[] };
+
+const requestSide = (raw: unknown): RequestSide => ({ ...messageSide(raw), ...((raw as { sender?: unknown } | null)?.sender === true ? { sender: true as const } : {}) });
+const requestText = (raw: unknown): RequestText | null => {
+  if (!raw || typeof raw !== "object") return null;
+  const t = raw as { text?: unknown; truncated?: unknown };
+  const whole = typeof t.text === "string" ? t.text : "";
+  return { text: whole.slice(0, MESSAGE_TEXT_MAX), truncated: t.truncated === true || whole.length > MESSAGE_TEXT_MAX };
+};
+const isoOrNull = (value: unknown): string | null => { const v = short(value, 40); return v && Number.isFinite(Date.parse(v)) ? v : null; };
+/** One request from the account's answer, only the fields its contract has, bounded; null for one without a ref or creation time (left out,
+ *  and its page marked partial: never given a ref or time of its own). */
+function agentRequest(raw: unknown): AgentRequest | null {
+  const q = (raw ?? {}) as Record<string, unknown>;
+  const ref = short(q.ref, 120), created = isoOrNull(q.created_at);
+  if (!ref || !created) return null;
+  const claimed = isoOrNull(q.claimed_at), summary = short(q.summary, 400);
+  const answer = requestText(q.answer);
+  const f = q.follow && typeof q.follow === "object" ? q.follow as Record<string, unknown> : null;
+  const o = q.outside && typeof q.outside === "object" ? q.outside as Record<string, unknown> : null;
+  return { ref, created_at: created, updated_at: isoOrNull(q.updated_at), ...(claimed ? { claimed_at: claimed } : {}),
+    state: short(q.state, 40), reason: short(q.reason, 80), from: requestSide(q.from), to: requestSide(q.to),
+    request: requestText(q.request), ...(summary ? { summary } : {}),
+    answer: answer ? { ...answer, at: isoOrNull((q.answer as { at?: unknown }).at) } : null,
+    ...(f ? { follow: f.out === true ? { out: true as const }
+      : { state: short(f.state, 40), reason: short(f.reason, 80), at: isoOrNull(f.at), to: requestSide(f.to), answer: requestText(f.answer) } } : {}),
+    ...(q.question === true ? { question: true as const } : {}),
+    ...(o && short(o.address, 200) ? { outside: { address: short(o.address, 200)!, direction: short(o.direction, 40), name: short(o.name, 200), network: short(o.network, 200), agent: short(o.agent, 200) } } : {}),
+    ...(q.erased === true ? { erased: true as const } : {}) };
+}
+
 /** One change at a time to an installation's participant list, across the stores each request makes. */
 const listTurns = new Map<string, Promise<void>>();
 
@@ -868,44 +919,64 @@ export class NetworkInstallationStore {
    *  refuses the key answers `available: false` with why, never an error: there are just no messages to show. A page with
    *  messages it can't read keeps the readable ones and says it's partial. */
   async readMessages(ref: unknown, query: { connection?: unknown; before?: unknown; limit?: unknown }): Promise<NetworkMessages> {
+    const page = await this.readAgentPage(ref, query, { path: "/api/connector/messages", list: "messages", noun: "messages", project: agentMessage });
+    const { items, ...rest } = page;
+    return { ...rest, messages: items };
+  }
+
+  /** One network agent's requests with anyone (asked of it, asked by it, and its questions to its person), newest first
+   *  (GET /api/connector/requests), with this installation's key: read for Studio's view of that agent, as readMessages reads its
+   *  messages, with the same naming, enrollment, bounds, reasons and partial pages. Read-only: never claims, answers or makes a request. */
+  async readRequests(ref: unknown, query: { connection?: unknown; before?: unknown; limit?: unknown }): Promise<NetworkRequests> {
+    const page = await this.readAgentPage(ref, query, { path: "/api/connector/requests", list: "requests", noun: "requests", project: agentRequest });
+    const { items, ...rest } = page;
+    return { ...rest, requests: items };
+  }
+
+  /** One page of an agent's exchanges from the account (readMessages, readRequests): the agent by its connection id, the enrollment by `ref`
+   *  (or the one there is), this installation's key, a page's own short deadline, and the account's answer read into `available` and a
+   *  reason. `list` is the answer's array, each entry read by `project` (null: unreadable, left out, the page partial). */
+  private async readAgentPage<T>(ref: unknown, query: { connection?: unknown; before?: unknown; limit?: unknown },
+    kind: { path: string; list: string; noun: string; project: (raw: unknown) => T | null }): Promise<Omit<NetworkMessages, "messages"> & { items: T[] }> {
     const connection = typeof query.connection === "string" ? query.connection : "";
     if (!CONNECTION_ID.test(connection)) throw new NetworkBindingError("invalid_connection", "Name the agent by its connection id (it starts with con).");
     const before = typeof query.before === "string" ? query.before : "";
-    if (before && !MESSAGES_CURSOR.test(before)) throw new NetworkBindingError("invalid_cursor", "That isn't a cursor an earlier page of messages gave.");
+    if (before && !MESSAGES_CURSOR.test(before)) throw new NetworkBindingError("invalid_cursor", `That isn't a cursor an earlier page of ${kind.noun} gave.`);
     const limit = query.limit === undefined || query.limit === null || query.limit === "" ? 20 : Number(query.limit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new NetworkBindingError("invalid_limit", "Ask for 1 to 50 messages.");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new NetworkBindingError("invalid_limit", `Ask for 1 to 50 ${kind.noun}.`);
     const all = this.list();
-    if (all.length === 0) throw new NetworkBindingError("not_enrolled", "This daemon isn't enrolled in an account, so it has no network messages to read.", 404);
+    if (all.length === 0) throw new NetworkBindingError("not_enrolled", `This daemon isn't enrolled in an account, so it has no network ${kind.noun} to read.`, 404);
     const how = "?network=<network>";
     const named = typeof ref === "string" && !!ref.trim();
     const installation = named ? this.select(ref, all, how)
       : all.length === 1 ? all[0]! : this.selectionNeeded(all, how, `This OpenRig is enrolled in ${all.length} networks.`);
-    const none = (reason: string): NetworkMessages => ({ enrollment: installation.id, network: installation.network, available: false, reason, messages: [], next: null });
+    const none = (reason: string) => ({ enrollment: installation.id, network: installation.network, available: false, reason, items: [] as T[], next: null });
     const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
       (file) => `The installation key for ${installation.id} isn't at ${file}.`);
     const params = new URLSearchParams({ instance: this.instance(), connection, limit: String(limit), ...(before ? { before } : {}) });
     // A page waits on this read: its own short bound, never the 30 s a connect may spend.
     const until = Date.now() + Math.min(this.opts.timeoutMs ?? MESSAGES_DEADLINE_MS, MESSAGES_DEADLINE_MS);
     let answer;
-    try { answer = await this.call(installation.site, "GET", `/api/connector/messages?${params}`, key, undefined, until); }
+    try { answer = await this.call(installation.site, "GET", `${kind.path}?${params}`, key, undefined, until); }
     catch (error) { if (error instanceof NetworkBindingError) return none("unavailable"); throw error; }
     const code = errorCode(answer.body);
     if (answer.status === 200) {
-      const body = (answer.body ?? {}) as { messages?: unknown; next?: unknown };
-      if (!Array.isArray(body.messages)) return none("unexpected");
-      // The readable messages are kept; a page missing any (one without an id or time, or the ones past the limit asked for) is partial,
-      // never read as the whole history, even with no next (an empty or last page would read as complete).
-      const read = body.messages.slice(0, limit).map(agentMessage);
-      const messages = read.filter((m): m is AgentMessage => m !== null);
-      const partial = messages.length < read.length ? "unreadable" as const : body.messages.length > limit ? "over_limit" as const : null;
+      const body = (answer.body ?? {}) as Record<string, unknown>;
+      const listed = body[kind.list];
+      if (!Array.isArray(listed)) return none("unexpected");
+      // The readable entries are kept; a page missing any (one the account sent without what names it, or the ones past the limit asked for)
+      // is partial, never read as the whole history, even with no next (an empty or last page would read as complete).
+      const read = listed.slice(0, limit).map(kind.project);
+      const items = read.filter((m): m is T => m !== null);
+      const partial = items.length < read.length ? "unreadable" as const : listed.length > limit ? "over_limit" as const : null;
       // No next (null or absent): no older page. A next outside the bound: can't tell, never read as no older page.
       const next = typeof body.next === "string" && MESSAGES_CURSOR.test(body.next) ? body.next : null;
       const unreadable = next === null && body.next !== null && body.next !== undefined;
       return { enrollment: installation.id, network: installation.network, available: true, reason: null,
-        messages, next, ...(unreadable ? { nextUnreadable: true as const } : {}), ...(partial ? { partial } : {}) };
+        items, next, ...(unreadable ? { nextUnreadable: true as const } : {}), ...(partial ? { partial } : {}) };
     }
     // The account knows no such agent on the network named: read, and there are none. Unnamed, the agent may be on another network than
-    // this enrollment's, so whether it has messages can't be told: never read as none.
+    // this enrollment's, so whether it has any can't be told: never read as none.
     if (answer.status === 404 && code === "no_such_agent") return named ? { ...none("no_such_agent"), available: true } : none("no_such_agent_unnamed");
     if (answer.status === 404) return none("not_offered");
     if (answer.status === 401) return none("not_enrolled");
