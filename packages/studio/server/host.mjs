@@ -773,6 +773,15 @@ export const PAIRED_SESSIONS_MS = 30_000;
 /** A page back, a search or a page forward reuses a kept session list up to this old: it needs only the current session's id (a restart
  *  changes it, and the record's generation check refuses a read of the old one), and a fresh list on that machine costs seconds a press. */
 export const PAIRED_SESSIONS_STALE_MS = 10 * 60_000;
+/** One deadline for a paired agent's whole answer: a press (page back, search, page forward), inside a paired machine's read-through
+ *  deadline; a first read, inside the page's own 15 s. */
+export const PAIRED_PRESS_MS = 9_500, PAIRED_OPEN_MS = 13_000;
+/** The words when that deadline runs out or a list can't be read: the link is too slow, never that the agent isn't there. */
+export const PAIRED_SLOW = Object.freeze({
+  press: "Couldn't read further back on this machine: the link was too slow for that read.",
+  open: "The link to that machine is too slow to read this conversation just now. Trying again…",
+  sessions: "That machine is too slow to answer just now. Trying again…",
+});
 const pairedSessions = new Map();
 const pairedSeen = new Map();   // machine|seat -> { at, mach }: an ordinary read found the seat on that machine (a press reuses it)
 /** Tests: forget the kept paired session lists. */
@@ -1959,13 +1968,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   }
   /** The runtimes whose conversation box-chat reads from Core's record. */
   const CHAT_RUNTIMES = new Set(["claude-code", "codex"]);
-  const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup, before, after, generation, find, findUntil, tools, forward, forwardUntil } = {}) => {
+  const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup, before, after, generation, find, findUntil, tools, forward, forwardUntil, pressMs } = {}) => {
     if (!chat) return [503, { reason: "Conversations aren't set up on this machine." }];
     return chat.handle({ method, headers, viewer, socket: {} }, verb, body, { ...(rosterLookup ? { rosterLookup } : {}),
       ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}), ...(generation !== undefined ? { generation } : {}),
       // A search (find, findUntil, tools) and a page forward (forward, forwardUntil): searchAsk / forwardAsk checked them.
       ...(find !== undefined ? { find } : {}), ...(findUntil !== undefined ? { findUntil } : {}), ...(tools === true ? { tools } : {}),
-      ...(forward !== undefined ? { forward } : {}), ...(forwardUntil !== undefined ? { forwardUntil } : {}) });
+      ...(forward !== undefined ? { forward } : {}), ...(forwardUntil !== undefined ? { forwardUntil } : {}),
+      // The time this answer has left (a paired agent's one deadline): box-chat never takes longer.
+      ...(Number.isSafeInteger(pressMs) && pressMs > 0 ? { pressMs } : {}) });
   };
   const roster = async (viewer, rosterLookup) => {
     const [code, r] = await call(viewer, "roster", { rosterLookup });
@@ -3227,17 +3238,27 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A press (a page back, a search, a page forward) spends its time on the record: that the seat is on that machine, checked by an
         // ordinary read within PAIRED_SESSIONS_STALE_MS, stands for it (a seat gone since is refused by its record read anyway).
         const pressing = ["before", "find", "forward"].some((k) => url.searchParams.has(k)), seenKey = `${mid}|${seat}`, seen = pairedSeen.get(seenKey);
+        // One deadline for the whole answer (machines, agents, sessions and the record): a press's PAIRED_PRESS_MS, a first read's
+        // PAIRED_OPEN_MS (inside the page's own 15 s). A step that runs past it, or a list that can't be read, answers that the link is too
+        // slow, never that the agent isn't there: only a list read in full without the seat says that.
+        const budgetEnd = Date.now() + (pressing ? cfg.pairedPressMs ?? PAIRED_PRESS_MS : cfg.pairedOpenMs ?? PAIRED_OPEN_MS), LATE = Symbol("late");
+        const within = (/** @type {Promise<any>} */ step) => { const ms = budgetEnd - Date.now();
+          return ms <= 0 ? Promise.resolve(LATE) : Promise.race([step, new Promise((r) => { const t = setTimeout(() => r(LATE), ms); t.unref?.(); })]); };
+        const tooSlow = () => json(res, 200, ph[3] === "sessions" ? { ok: false, why: PAIRED_SLOW.sessions }
+          : { ok: false, why: pressing ? PAIRED_SLOW.press : PAIRED_SLOW.open, error: pressing ? "read_too_slow" : "conversation_too_slow", ...(ph[3] === "current" ? { current: true } : {}) });
         let mach;
         if (pressing && seen && Date.now() - seen.at < PAIRED_SESSIONS_STALE_MS) { mach = seen.mach; mark("machines"); mark("agents"); }
         else {
           const mp = await placeFor("machines"), get = (x) => daemon(x);
-          const list = typeof mp?.machines === "function" ? await mp.machines(get).catch(() => null) : null;
+          const list = typeof mp?.machines === "function" ? await within(mp.machines(get).catch(() => null)) : null;
           mark("machines");
-          mach = (list?.machines ?? []).find((x) => x.id === mid);
+          if (list === LATE || !Array.isArray(list?.machines)) return tooSlow();
+          mach = list.machines.find((x) => x.id === mid);
           if (!mach) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
-          const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
+          const ag = typeof mp?.agents === "function" ? await within(mp.agents(get, mach.id).catch(() => null)) : null;
           mark("agents");
-          if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) { pairedSeen.delete(seenKey); return json(res, 404, { ok: false, why: "That agent isn't on that machine now." }); }
+          if (ag === LATE || ag?.status !== 200 || !Array.isArray(ag?.body?.agents)) return tooSlow();
+          if (!ag.body.agents.some((x) => x?.seat === seat)) { pairedSeen.delete(seenKey); return json(res, 404, { ok: false, why: "That agent isn't on that machine now." }); }
           if (pairedSeen.size > 500) pairedSeen.clear();
           pairedSeen.set(seenKey, { at: Date.now(), mach });
         }
@@ -3250,7 +3271,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (ss.ok !== false && ss.supported === true) { if (pairedSessions.size > 500) pairedSessions.clear(); pairedSessions.set(key, { at: Date.now(), ss }); }
           return ss;
         };
-        if (ph[3] === "sessions") return json(res, 200, await sessionsOf());
+        if (ph[3] === "sessions") { const ss = await within(sessionsOf()); return ss === LATE ? tooSlow() : json(res, 200, ss); }
         // A search, or a page forward from a hit: the same record reads with the provider's find / forward.
         const look = searchAsk(url.searchParams), fwd = look === undefined ? forwardAsk(url.searchParams) : undefined;
         if (look === null || fwd === null) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
@@ -3259,14 +3280,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
         if (ph[3] === "current") {
           // A press (page back, search, page forward) spends its time on the record, never on a fresh session list first.
-          const ss = await sessionsOf(!!(look || fwd || url.searchParams.has("before")));
+          const ss = await within(sessionsOf(!!(look || fwd || url.searchParams.has("before"))));
           mark("sessions");
+          if (ss === LATE) return tooSlow();
           if (ss.ok === false || ss.supported !== true) return json(res, 200, ss);
           const cid = ss.current?.id;
           if (typeof cid !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(cid)) return json(res, 200, { ok: true, supported: true, none: true,
             // Core marks a session current only while the seat runs: a stopped seat has none, and its last conversation is the newest earlier one.
             ...(Array.isArray(ss.earlier) && ss.earlier.length ? { earlier: true } : {}) });
-          const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`, back);
+          // The record gets what's left of the deadline (box-chat's own press deadline is never longer).
+          const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`, { ...back, pressMs: Math.max(1, budgetEnd - Date.now()) });
           mark("record");
           if (look || fwd) return json(res, 200, { ...shape(code, c), current: true });
           const ea = earlierAnswer(code, c);
@@ -3277,7 +3300,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         }
         const sid = url.searchParams.get("session") ?? "";
         if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-        const [ecode, ec] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`, back);
+        const [ecode, ec] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`, { ...back, pressMs: Math.max(1, budgetEnd - Date.now()) });
         return json(res, 200, look || fwd ? shape(ecode, ec) : earlierAnswer(ecode, ec));
       }
       // A paired machine's agent's Terminal (Core's relay): the same answer as a local agent's, with that machine's socket. It

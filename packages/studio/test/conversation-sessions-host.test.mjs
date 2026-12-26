@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createHost, forgetPairedSessions, PAIRED_SESSIONS_MS, PAIRED_SESSIONS_STALE_MS } from "../server/host.mjs";
+import { createHost, forgetPairedSessions, PAIRED_SESSIONS_MS, PAIRED_SESSIONS_STALE_MS, PAIRED_SLOW } from "../server/host.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {} };
 const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", logicalId: "lead.orch", available: true, conversation: "conv-1", state: "running" }];
@@ -137,4 +137,51 @@ test("a paired agent's conversation now: the current session's record through bo
   assert.equal((await cur("work-builder@peerwork", "box9")).ok, false, "a machine home doesn't list");
   assert.equal((await cur("qa@peerwork")).ok, false, "a seat that machine doesn't list");
   assert.equal(verbs.slice(before).some((v) => v.startsWith("remote/")), false, "neither is ever read");
+});
+
+test("a paired agent: a list that fails or is slow says the link is too slow, never that the agent isn't there, and the whole answer keeps one deadline", async (t) => {
+  forgetPairedSessions();
+  let agentsMode = "ok", sessionsMode = "ok", agentReads = 0, pressMs = null;
+  const never = () => new Promise(() => {});
+  const chat = { handle: async (_req, verb, _body, options = {}) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
+    : verb === "remote/peer/work-builder@peerwork/sessions" ? (sessionsMode === "hang" ? never() : [200, { supported: true, host: "peer", sessions: [{ id: "01PNEW", current: true, startedAt: "2026-12-04T23:00:00.000Z" }] }])
+    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (pressMs = options.pressMs ?? null, [200, { windowed: true, messages: [{ from: "user", text: "Hi", at: "2026-12-04T23:01:00.000Z" }] }])
+    : [200, { messages: [] }] };
+  const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }),
+    agents: async () => { agentReads++;
+      if (agentsMode === "fail") throw new Error("unreachable");
+      if (agentsMode === "status") return { status: 503, body: { why: "That machine couldn't be read." } };
+      if (agentsMode === "hang") return never();
+      return { status: 200, body: { machine: { id: "peer" }, agents: agentsMode === "absent" ? [{ seat: "someone@peerwork" }] : [{ seat: "work-builder@peerwork" }] } }; } };
+  const cfg = { origins: [], dataDir: null, ...CFG, pairedPressMs: 300, pairedOpenMs: 400 };
+  const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) }); const srv = http.createServer(h);
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close()); cfg.port = srv.address().port;
+  const get = async (pth) => (await fetch(`http://127.0.0.1:${cfg.port}${pth}`)).json();
+  const base = `/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current`;
+  const slowOpen = { ok: false, why: PAIRED_SLOW.open, error: "conversation_too_slow", current: true };
+  for (const mode of ["fail", "status"]) {
+    forgetPairedSessions(); agentsMode = mode;
+    assert.deepEqual(await get(base), slowOpen, `a list that ${mode === "fail" ? "fails" : "answers an error"}: the link is too slow, never "isn't on that machine"`);
+  }
+  forgetPairedSessions(); agentsMode = "hang";
+  let t0 = Date.now();
+  assert.deepEqual(await get(base), slowOpen, "a list that never answers: the same, at the deadline");
+  assert.ok(Date.now() - t0 < 1500, `within the deadline (${Date.now() - t0} ms)`);
+  forgetPairedSessions(); agentsMode = "absent";
+  assert.deepEqual(await get(base), { ok: false, why: "That agent isn't on that machine now." }, "only a list read in full without the seat says it isn't there");
+  // A read that works: the record gets what's left of the deadline.
+  forgetPairedSessions(); agentsMode = "ok"; pressMs = null;
+  assert.equal((await get(base)).ok, true);
+  assert.ok(pressMs !== null && pressMs > 0 && pressMs <= 400, `the record's time is what's left (${pressMs})`);
+  // A failed list doesn't forget that the seat was found: a press still reuses it, and reads no list.
+  agentsMode = "fail"; await get(base); const a0 = agentReads;
+  assert.equal((await get(`${base}?before=1000`)).ok, true, "a press after a failed ordinary read still reaches the record");
+  assert.equal(agentReads, a0, "and reads no list");
+  // A press whose session list never answers: the press's own words, at its deadline.
+  forgetPairedSessions(); agentsMode = "ok"; await get(base); forgetPairedSessions();
+  agentsMode = "ok"; sessionsMode = "hang";
+  // (forgetting clears the seat check too: the press reads the list, then waits on sessions)
+  t0 = Date.now();
+  assert.deepEqual(await get(`${base}?before=1000`), { ok: false, why: PAIRED_SLOW.press, error: "read_too_slow", current: true }, "a press whose sessions never answer: too slow");
+  assert.ok(Date.now() - t0 < 1500, `within the press deadline (${Date.now() - t0} ms)`);
 });
