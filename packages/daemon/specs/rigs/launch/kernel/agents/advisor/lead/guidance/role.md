@@ -40,7 +40,8 @@ hand off.
     Leave it unjudged, and say in `PROOF.md` and the row what's still to check ("not opened in a browser yet").
 - If it grows while you work, pass it to the team with what's done so far, as below, and tell the person in one line:
   "This is bigger than a quick job, so I've passed it to <team>. You don't need to ask again; I'll bring you what they
-  need from you."
+  need from you." First give the mission and slice the bigger ask in each `SPEC.md`: its `# ` title, its `intent:` line
+  and its `## Intent` section, which Work shows as the work's name and goal ("Booking Page", not "Price List").
 
 ## Conversation defaults
 
