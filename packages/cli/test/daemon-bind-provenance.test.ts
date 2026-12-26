@@ -1,4 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConfigStore } from "../src/config-store.js";
 import { buildDaemonEnv, resolveBindIntent, verifyRequiredListeners } from "../src/daemon-lifecycle.js";
 
 // OPR.0.5.5.20 — injected routing environment must never silently become daemon bind
@@ -37,26 +41,109 @@ describe("S20 — buildDaemonEnv: routing env never crosses into the daemon", ()
 });
 
 describe("S20 — resolveBindIntent (route A): the config resolver's env source never creates intent", () => {
-  const cfg = { configHost: "127.0.0.1" };
-
   it("daemon.host resolved from ENV (the ENV_MAP ← OPENRIG_HOST overload) is NOT intent", () => {
-    const r = resolveBindIntent({ flagHost: undefined, envBindHost: undefined, configSource: "env", ...cfg });
+    const r = resolveBindIntent({ flagHost: undefined, envBindHost: undefined, fileConfigHost: undefined });
     expect(r.explicit).toBe(false);
     expect(r.host).toBeUndefined();
   });
 
   it("the --host flag, a FILE-sourced daemon.host, and OPENRIG_BIND_HOST each create intent", () => {
-    expect(resolveBindIntent({ flagHost: "100.1.1.1", envBindHost: undefined, configSource: "default", ...cfg }))
+    expect(resolveBindIntent({ flagHost: "100.1.1.1", envBindHost: undefined, fileConfigHost: undefined }))
       .toEqual({ explicit: true, host: "100.1.1.1" });
-    expect(resolveBindIntent({ flagHost: undefined, envBindHost: undefined, configSource: "file", ...cfg }))
+    expect(resolveBindIntent({ flagHost: undefined, envBindHost: undefined, fileConfigHost: "127.0.0.1" }))
       .toEqual({ explicit: true, host: "127.0.0.1" });
-    expect(resolveBindIntent({ flagHost: undefined, envBindHost: "100.2.2.2", configSource: "default", ...cfg }))
+    expect(resolveBindIntent({ flagHost: undefined, envBindHost: "100.2.2.2", fileConfigHost: undefined }))
       .toEqual({ explicit: true, host: "100.2.2.2" });
   });
 
   it("no dedicated surface at all → no intent (the daemon's default multi-bind governs)", () => {
-    expect(resolveBindIntent({ flagHost: undefined, envBindHost: undefined, configSource: "default", ...cfg }))
+    expect(resolveBindIntent({ flagHost: undefined, envBindHost: undefined, fileConfigHost: undefined }))
       .toEqual({ explicit: false, host: undefined });
+  });
+
+  it("the --host flag takes precedence over OPENRIG_BIND_HOST, which takes precedence over the file", () => {
+    expect(resolveBindIntent({ flagHost: "100.1.1.1", envBindHost: "100.2.2.2", fileConfigHost: "127.0.0.1" }))
+      .toEqual({ explicit: true, host: "100.1.1.1" });
+    expect(resolveBindIntent({ flagHost: undefined, envBindHost: "100.2.2.2", fileConfigHost: "127.0.0.1" }))
+      .toEqual({ explicit: true, host: "100.2.2.2" });
+  });
+
+  it.each(["", " \t\n "])("an empty file host (%j) creates no intent", (fileConfigHost) => {
+    expect(resolveBindIntent({ flagHost: undefined, envBindHost: undefined, fileConfigHost }))
+      .toEqual({ explicit: false, host: undefined });
+  });
+
+  it("a non-string file host creates no intent and does not throw", () => {
+    const fileConfigHost = 123 as unknown as string;
+    expect(resolveBindIntent({ flagHost: undefined, envBindHost: undefined, fileConfigHost }))
+      .toEqual({ explicit: false, host: undefined });
+  });
+});
+
+describe("#5009 — file bind intent survives the injected routing environment", () => {
+  let tmpDir: string;
+  let configPath: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "daemon-bind-provenance-"));
+    configPath = join(tmpDir, "config.json");
+    vi.stubEnv("OPENRIG_HOST", "127.0.0.1");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["a file-declared loopback host", "127.0.0.1"],
+    ["no file declaration", undefined],
+    ["a file host different from the routing host", "100.88.0.20"],
+  ])("honors %s with OPENRIG_HOST set", (_label, fileHost) => {
+    writeFileSync(configPath, JSON.stringify(fileHost === undefined ? {} : { daemon: { host: fileHost } }));
+    const store = new ConfigStore(configPath);
+    // #5009: the winning layer cannot tell whether a masked file declaration exists.
+    expect(store.resolveWithSource("daemon.host")).toMatchObject({ value: "127.0.0.1", source: "env" });
+    const fileConfigHost = store.resolveFileValue("daemon.host") as string | undefined;
+    expect(fileConfigHost).toBe(fileHost);
+    expect(resolveBindIntent({ flagHost: undefined, envBindHost: undefined, fileConfigHost }))
+      .toEqual({ explicit: fileHost !== undefined, host: fileHost });
+  });
+
+  it("reads typed file values without substituting environment values or defaults", () => {
+    writeFileSync(configPath, JSON.stringify({ daemon: { port: 0 }, transcripts: { enabled: false } }));
+    vi.stubEnv("OPENRIG_PORT", "7555");
+    vi.stubEnv("OPENRIG_TRANSCRIPTS_ENABLED", "true");
+    const store = new ConfigStore(configPath);
+    expect(store.resolveFileValue("daemon.port")).toBe(0);
+    expect(store.resolveFileValue("transcripts.enabled")).toBe(false);
+    expect(store.resolveFileValue("daemon.host")).toBeUndefined();
+    expect(() => store.resolveFileValue("no.such.key")).toThrow(/Unknown config key/);
+  });
+
+  it("rejects invalid file values even when a valid environment override masks them", () => {
+    writeFileSync(configPath, JSON.stringify({ daemon: { port: -1 } }));
+    vi.stubEnv("OPENRIG_PORT", "7555");
+    const store = new ConfigStore(configPath);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      expect(store.resolveWithSource("daemon.port")).toMatchObject({ value: 7555, source: "env" });
+      expect(store.resolveFileValue("daemon.port")).toBeUndefined();
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining("file value for daemon.port rejected"));
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("treats persisted legacy workspace defaults as absent file overrides", () => {
+    const workspaceRoot = join(tmpDir, "workspace");
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", workspaceRoot);
+    writeFileSync(configPath, JSON.stringify({
+      workspace: { root: workspaceRoot, slicesRoot: join(workspaceRoot, "slices"), steeringPath: join(workspaceRoot, "steering", "STEERING.md") },
+    }));
+    const store = new ConfigStore(configPath);
+    expect(store.resolveFileValue("workspace.slices_root")).toBeUndefined();
+    expect(store.resolveFileValue("workspace.steering_path")).toBeUndefined();
   });
 });
 
@@ -151,7 +238,6 @@ describe("S20 — the restored listener gate: adoption fails loudly on a dropped
 // A transient probe exception on a newly started daemon must never SIGTERM it;
 // only positive bad-bind evidence (refused connection / explicit unhealthy) kills.
 import { startDaemon, type LifecycleDeps } from "../src/daemon-lifecycle.js";
-import { vi } from "vitest";
 import { EventEmitter } from "node:events";
 
 function gateDeps(tailBehavior: (attempt: number) => "ok" | "throw-timeout" | "throw-refused") {

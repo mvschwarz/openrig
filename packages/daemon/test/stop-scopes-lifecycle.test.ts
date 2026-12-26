@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { TmuxAdapter, type TmuxResult } from "../src/adapters/tmux.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
@@ -18,6 +18,11 @@ import { downRoutes } from "../src/routes/down.js";
 const UNIT = "openrig-seat-a_scope-fixture-1234abcd.scope";
 const closes: Array<() => void> = [];
 const nativePlatform = process.platform;
+beforeAll(() => {
+  // Load the host's SQLite addon before the Linux scope simulation; otherwise
+  // macOS tries to dlopen a Linux prebuild on the first fixture database.
+  createAllMigrationsTestDb().close();
+});
 beforeEach(() => {
   Object.defineProperty(process, "platform", { value: "linux" });
   vi.stubEnv("XDG_RUNTIME_DIR", "/fixture/runtime");
@@ -29,12 +34,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function fixture(runtime = "stub", ready = true) {
+function fixture(runtime = "stub", ready = true, keepAlive = false) {
   const db = createAllMigrationsTestDb();
   closes.push(() => db.close());
   const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
   const rig = rigRepo.createRig("scope-fixture");
-  const node = rigRepo.addNode(rig.id, "a", { runtime });
+  const node = rigRepo.addNode(rig.id, "a", { runtime, keepAlive });
   const sibling = rigRepo.addNode(rig.id, "b", { runtime: "stub" });
   const session = sessionRegistry.registerSession(node.id, "a@scope-fixture");
   sessionRegistry.updateStatus(session.id, "running");
@@ -74,6 +79,29 @@ function http(f: ReturnType<typeof fixture>) {
 }
 
 describe("opt-in scope cleanup at stop boundaries", () => {
+  for (const checked of [false, true]) it.each([false, true])(
+    `does not clean another seat's reused session name (keepAlive=%s, checked=${checked})`, async keepAlive => {
+      const f = fixture("stub", true, keepAlive);
+      f.sessionRegistry.markIntentionallyStopped(f.session.id);
+      f.sessionRegistry.clearBinding(f.node.id);
+      const holder = f.sessionRegistry.registerSession(f.sibling.id, "b@scope-fixture");
+      f.db.prepare("UPDATE sessions SET session_name = ? WHERE id = ?").run(f.session.sessionName, holder.id);
+      f.sessionRegistry.updateStatus(holder.id, "running");
+      f.sessionRegistry.updateBinding(f.sibling.id, { attachmentType: "tmux", tmuxSession: f.session.sessionName, tmuxPane: "%1" });
+      const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
+      guard.recoverActivation(); f.adapter.deliveryGuard = guard;
+      const precondition = f.seat.stopPrecondition("a");
+      if (!("expected" in precondition)) throw new Error(JSON.stringify(precondition));
+      const result = await f.seat.stopSeat({ seatRef: "a", reason: "stop the old occupant", stopScopes: true,
+        ...(checked ? { expected: precondition.expected } : {}) });
+      expect(result).toMatchObject(keepAlive
+        ? { ok: true, alreadyDown: true, scopeStop: { state: "not_scoped" } }
+        : { ok: false, code: "session_not_live" });
+      expect(f.effects).toEqual([]);
+      expect(f.kill).not.toHaveBeenCalled();
+      expect(f.sessionRegistry.getBindingForNode(f.sibling.id)).toMatchObject({ tmuxSession: f.session.sessionName });
+      expect(f.db.prepare("SELECT status FROM sessions WHERE id = ?").get(holder.id)).toEqual({ status: "running" });
+    });
   it.each([false, true])("does not mutate an absent non-keep-alive seat on repeat stop (checked=%s)", async checked => {
     const f = fixture();
     f.sessionRegistry.updateStartupStatus(f.session.id, "ready");

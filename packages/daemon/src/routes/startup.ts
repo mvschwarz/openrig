@@ -23,6 +23,7 @@ import type { Node, RigWithRelations, Snapshot, SnapshotData } from "../domain/t
 import { defaultProbeRuntimes, prepareNewKernelCwd } from "../domain/kernel-boot.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows } from "../domain/restore-plan-preview.js";
+import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
 import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { assessCurrentStateRehydrateEligibility } from "../domain/rehydrate-eligibility.js";
 import { currentRestoreSnapshot } from "../domain/current-restore-snapshot.js";
@@ -299,7 +300,7 @@ startupRoutes.post("/kernel", (c) => exclusive(c, "kernel", async () => {
   if (existing.length > 1) return c.json({ ok: false, message: "More than one kernel exists; select an exact rig before continuing." }, 409);
   if (existing.length === 1) return c.json({ ok: true, rigId: existing[0]!.id, reused: true });
   const auth = await defaultProbeRuntimes();
-  if ((body.runtime === "codex" ? auth.codex : auth.claudeCode) !== "ok") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected runtime is unavailable or unauthenticated. Repair that prerequisite and retry; fresh history will not fix it." }, 409);
+  if ((body.runtime === "codex" ? auth.codex : auth.claudeCode) === "unavailable") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected runtime is unavailable or unauthenticated. Repair that prerequisite and retry; fresh history will not fix it." }, 409);
   const root = kernelRoot();
   const source = readFileSync(root + (body.runtime === "codex" ? "rig-codex-only.yaml" : "rig-claude-only.yaml"), "utf8");
   const result = await dep<PodRigInstantiator>(c, "podInstantiator").materialize(source, root, {
@@ -314,7 +315,8 @@ startupRoutes.get("/:rigId", async (c) => {
   const rig = repo(c).getRig(c.req.param("rigId"));
   if (!rig) return c.json({ ok: false, message: "Rig is no longer available." }, 404);
   const snapshot = currentSnapshot(c, rig);
-  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo(c).db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo(c).db, rig.rig.id), undefined, undefined, readRestorePoolState(repo(c).db, rig.nodes), seatsStoppedBeforeStart(repo(c).db, rig.nodes.map((node) => node.id)));
+  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo(c).db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo(c).db, rig.rig.id), undefined, undefined, readRestorePoolState(repo(c).db, rig.nodes), seatsStoppedBeforeStart(repo(c).db, rig.nodes.map((node) => node.id)),
+    piWrittenConversationForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters")));
   const observations = new Array<Awaited<ReturnType<typeof observeSeat>>>(rig.nodes.length);
   let next = 0;
   const workers = Array.from({ length: Math.min(STARTUP_OBSERVE_CONCURRENCY, rig.nodes.length) }, async () => {
@@ -329,7 +331,7 @@ startupRoutes.get("/:rigId", async (c) => {
   for (const [i, node] of rig.nodes.entries()) {
     const forecast = plan.nodes.find((entry) => entry.logicalId === node.logicalId)!;
     const hasHistory = history.some((session) => session.nodeId === node.id);
-    const available = node.runtime === "codex" ? auth.codex === "ok" : node.runtime === "claude-code" ? auth.claudeCode === "ok" : true;
+    const available = node.runtime === "codex" ? auth.codex !== "unavailable" : node.runtime === "claude-code" ? auth.claudeCode !== "unavailable" : true;
     const observed = observations[i]!;
     seats.push({ ...forecast, hasHistory, nodeId: node.id, runtime: node.runtime, model: node.model,
       revision: startupRevision(repo(c).db, node), observed,
@@ -466,7 +468,8 @@ async function reviewSelectedHistory(c: Context, retained = false) {
   if (!state) return c.json({ ok: false, code: "selection_changed", message: recordChanged(facts.rig.rig.name) }, 409);
   const forecast = buildRestorePlanPreview({ ...facts.rig, nodes: [facts.node] }, facts.snapshot,
     collectPreviewSessionRows(repo(c).db, { ...facts.rig, nodes: [facts.node] }, facts.snapshot), undefined, Date.now(), {},
-    { nodeId, historySessionId: refs.historySessionId }).nodes[0]!;
+    { nodeId, historySessionId: refs.historySessionId }, undefined, undefined, undefined,
+    piWrittenConversationForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters"))).nodes[0]!;
   const observed = await observeSeat(c, facts.rig, facts.node);
   // Only positive evidence of another conversation refuses; an unknown one is reported beside the saved forecast.
   const current = retained ? await currentConversation(c, facts.rig.rig.name, facts.node, refs, facts.snapshot, observed) : undefined;
@@ -614,7 +617,7 @@ async function applySelectedHistory(c: Context, original = false) {
     // the selected seat home at the existing native adapter; no daemon login is represented as its account proof.
     if (!original) {
       const prerequisites = await defaultProbeRuntimes();
-      if ((facts.node.runtime === "codex" ? prerequisites.codex : prerequisites.claudeCode) !== "ok") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected provider is unavailable or unauthenticated. No resume was started." }, 409);
+      if ((facts.node.runtime === "codex" ? prerequisites.codex : prerequisites.claudeCode) === "unavailable") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected provider is unavailable or unauthenticated. No resume was started." }, 409);
     }
     const beforeEffect = () => {
       const again = listSharedHistories(sharedHistoryDeps(c), rigId, nodeId, refs);
@@ -764,7 +767,7 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
       message: observed.detail, sessionName: observed.sessionName }, observed.state === "running" ? 200 : 409);
     if (node.runtime === "codex" || node.runtime === "claude-code") {
       const auth = await defaultProbeRuntimes();
-      if ((node.runtime === "codex" ? auth.codex : auth.claudeCode) !== "ok") return c.json({ ok: false, code: "provider_prerequisite", freshAllowed: false,
+      if ((node.runtime === "codex" ? auth.codex : auth.claudeCode) === "unavailable") return c.json({ ok: false, code: "provider_prerequisite", freshAllowed: false,
         message: `${node.runtime} is unavailable or unauthenticated. Repair it and retry. Starting a fresh conversation cannot repair authentication.` }, 409);
     }
     if (body.revision !== startupRevision(repo(c).db, node)) return c.json({ ok: false, code: "selection_changed",
@@ -802,7 +805,8 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
       if (!eligibility.ok) return c.json({ ok: false, code: "startup_source_unavailable", message: eligibility.blockers.join("; ") }, 409);
       snapshot = dep<SnapshotCapture>(c, "snapshotCapture").captureSnapshot(rig.rig.id, "auto-rehydrate");
     }
-    const forecast = buildRestorePlanPreview(selectedRig, snapshot, collectPreviewSessionRows(repo(c).db, selectedRig, snapshot)).nodes[0]!;
+    const forecast = buildRestorePlanPreview(selectedRig, snapshot, collectPreviewSessionRows(repo(c).db, selectedRig, snapshot), undefined, Date.now(),
+      {}, undefined, undefined, undefined, undefined, piWrittenConversationForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters"))).nodes[0]!;
     if (history.length > 0 && forecast.intendedAction !== "resume-original") return c.json({ ok: false, code: "resume_unavailable", freshAllowed: forecast.freshRequired,
       message: forecast.reason ?? "The prior conversation cannot be resumed under this seat's configured policy. A fresh conversation needs a separate decision." }, 409);
     const result = await dep<RestoreOrchestrator>(c, "restoreOrchestrator").launchSingleNode(rig.rig.id, node.logicalId, {

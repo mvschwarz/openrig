@@ -1,13 +1,14 @@
 import { Command } from "commander";
 import { SEAT_SCOPE_STOP_TIMEOUT_MS } from "@openrig/daemon/seat-scope-stop";
 import { resolveEffectiveHost } from "../host-selection.js";
-import { DaemonClient } from "../client.js";
+import { DaemonClient, DaemonResponseError } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { resolveRigHandle } from "../rig-handle.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { resolveIdentitySource } from "./whoami.js";
+import { ROUTING_REPORT_MAX_BYTES, ROUTING_REPORT_TIMEOUT_MS, RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
 
 interface DownOptions {
   delete?: boolean;
@@ -21,6 +22,10 @@ interface DownOptions {
 
 interface DownDeps extends StatusDeps {
   promptYesNo?: (question: string) => Promise<boolean>;
+  /** How long the routing report may take before the stop goes on without it (tests). */
+  routingReportTimeoutMs?: number;
+  /** false: don't ask for the routing report at all (tests: the baseline a failed report must match byte for byte). */
+  routingReport?: false;
 }
 
 function requireScopeStopReport<T extends Partial<TeardownResult>>(result: T): T {
@@ -182,9 +187,14 @@ guidance blocks, and in a Claude seat's folder the status line, activity hooks a
 It keeps and lists an edited skills-line block, edited team skill files, and settings or a collector
 that don't match what OpenRig wrote or that another seat shares by a link. Any other guidance block
 goes even if someone edited it. rig up <rig> --existing puts the guidance back.
+Before stopping, rig down also shows (on stderr, never in --json) what still depends on the rig's seats: open rows
+routed or addressed to them, the receiving agent, rows handed on in the last hour, and escalations that go to them
+or have no single owner, each with a possible action. It only reports, and only a complete report is shown: when the
+report fails, times out or is partial, nothing extra is printed, and the stop, its output and its exit code are the
+same as without it. rig doctor shows the same for every stopped seat, partial reports included.
 When your resolved seat belongs to this rig, confirm before stopping it. Without a terminal,
 the command warns and exits without stopping; re-run with --yes to confirm explicitly.`);
-  const getDepsF = () => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
+  const getDepsF = (): DownDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   cmd
     .argument("<rig>", "Rig name or id to tear down")
@@ -216,6 +226,17 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
             const inventory = await runRemoteHttpOp(opts.host!, "GET", `/api/rigs/${encodeURIComponent(rigIdResult.rigId)}/nodes`, undefined, deps, { timeoutMs: 2_000 });
             return inventory.ok ? inventory.data : undefined;
           });
+          if (deps.routingReport !== false) await showRoutingBeforeDown(rigIdResult.rigId, async () => {
+            const query = new URLSearchParams({ rigId: rigIdResult.rigId, ...(opts.delete ? { delete: "1" } : {}) });
+            const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?${query}`, undefined, deps,
+              { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true, suppressOriginWarning: true, maxResponseBytes: ROUTING_REPORT_MAX_BYTES });
+            // A JSON 404 reads "HTTP 404"; an older daemon's plain-text 404 reads "... unreadable response (HTTP 404).".
+            if (!report.ok) {
+              const why = report.error ?? "the remote host gave no reason";
+              throw /\bHTTP 404\b/.test(why) ? new RoutingReportNotOffered() : new Error(why);
+            }
+            return report.data;
+          }, deps.routingReportTimeoutMs);
         }
         const warning = await confirmOwnRig(rigIdResult.rigId, opts, deps, async path => {
           const identity = await runRemoteHttpOp(opts.host!, "GET", path, undefined, deps, { timeoutMs: 2_000 });
@@ -293,6 +314,14 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           const inventory = await client.get<unknown>(`/api/rigs/${encodeURIComponent(rigId)}/nodes`, { timeoutMs: 2_000 });
           return inventory.status === 200 ? inventory.data : undefined;
         });
+        if (deps.routingReport !== false) await showRoutingBeforeDown(rigId, async () => {
+          const query = new URLSearchParams({ rigId, ...(opts.delete ? { delete: "1" } : {}) });
+          const report = await client.get<unknown>(`/api/routing-dependencies?${query}`,
+            { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true, suppressOriginWarning: true, maxResponseBytes: ROUTING_REPORT_MAX_BYTES })
+            .catch((error: unknown) => { throw error instanceof DaemonResponseError && error.status === 404 ? new RoutingReportNotOffered() : error; });
+          if (report.status !== 200) throw report.status === 404 ? new RoutingReportNotOffered() : new Error(`HTTP ${report.status}`);
+          return report.data;
+        }, deps.routingReportTimeoutMs);
       }
 
       const warning = await confirmOwnRig(rigId, opts, deps, async path => {

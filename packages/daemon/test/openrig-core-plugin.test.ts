@@ -38,6 +38,8 @@ const EXPECTED_SKILLS = [
   "applying-a-permission-policy",
   "claude-compaction-restore",
   "delegating-work",
+  // The person's decisions for a seat's work, read before acting or asking, and cited when used.
+  "decisions",
   // The Press writer: one copy, the one Studio's host registers duties with.
   "digests",
   "forming-an-openrig-mental-model",

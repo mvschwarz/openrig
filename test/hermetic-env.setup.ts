@@ -30,7 +30,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { realRuntimesRequested, writeRuntimeStubs } from "./stub-runtimes.js";
-import { installTmuxFixtureSweep, sweepStaleTmuxServers } from "./tmux-fixture-sweep.js";
+import {
+  OWNER_PID_FILE, installTmuxFixtureSweep, killTmuxServersUnder, sweepStaleTmpdirTmuxServers, sweepStaleTmuxServers,
+} from "./tmux-fixture-sweep.js";
 
 export function fixtureUserHomeEnv(userHome: string, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   return { HOME: userHome, ...(platform === "win32" ? { USERPROFILE: userHome } : {}) };
@@ -93,6 +95,8 @@ const keepTmpdir = process.env["OPENRIG_TEST_KEEP_TMPDIR"] === "1";
 const givenTmp = fs.realpathSync(os.tmpdir());
 const tmpBase = keepTmpdir ? os.tmpdir()
   : process.platform === "darwin" && givenTmp.startsWith("/private/var/folders/") ? fs.realpathSync("/tmp") : givenTmp;
+// `tmux -S` servers left inside a killed worker's TMPDIR (its cleanup below never ran) are reaped here.
+sweepStaleTmpdirTmuxServers(tmpBase);
 const existingHome = process.env["OPENRIG_HOME"];
 let createdHome: string | undefined;
 let createdTmp: string | undefined;
@@ -110,6 +114,7 @@ const fixtureHome =
         // test.env OPENRIG_TEST_KEEP_TMPDIR=1 in its vitest config and keeps the TMPDIR it was given.
         if (!keepTmpdir) {
           createdTmp = fs.mkdtempSync(path.join(tmpBase, "o-"));
+          fs.writeFileSync(path.join(createdTmp, OWNER_PID_FILE), String(process.pid));
           process.env["TMPDIR"] = createdTmp;
         }
         return h;
@@ -141,7 +146,12 @@ if (createdHome) {
   const remove = () => {
     if (!fs.existsSync(path.join(home, ".openrig-fixture"))) return;
     // A failed removal (busy, permissions) must not turn a signal or a clean exit into a crash.
-    for (const dir of [home, `${home}-user-home`, ...(tmp ? disposable(tmp) : [])]) {
+    const tmpEntries = tmp ? disposable(tmp) : [];
+    // A tmux server whose `-S` socket is in there would outlive the removal, unreachable: stop it first.
+    for (const dir of tmpEntries) {
+      try { killTmuxServersUnder(dir); } catch { /* leave it: the worker is ending */ }
+    }
+    for (const dir of [home, `${home}-user-home`, ...tmpEntries]) {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* leave it: the worker is ending */ }
     }
   };

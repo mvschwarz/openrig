@@ -2201,7 +2201,7 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
         ? w.launches[0]!.command
         : w.calls.find((call) => call.startsWith("respawn "))!.slice("respawn ".length);
       expect(launchedCommand).toContain(expectedPrefix);
-      expect(launchedCommand).toContain("--no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' -c 'model_reasoning_effort=\"high\"' resume");
+      expect(launchedCommand).toContain("--no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -m 'gpt-5.5' -c 'model_reasoning_effort=\"high\"' resume");
       expect(launchedCommand).toContain(`'${TOKEN}' -C '/work' --add-dir '/shared/one'`);
       // The running Codex kept its login shell, so the relaunch does too.
       expect(launchedCommand).not.toContain("allow_login_shell");
@@ -2253,7 +2253,7 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
     expect(w.builds).toEqual([{ running: { networkOverride: false, daemonOptOut: false, nonLoginShell: false, addDirs: [] } }]);
     expect("launchWrapper" in w.builds[0]!).toBe(false);
     expect("launchShell" in w.builds[0]!).toBe(false);
-    expect(w.launches[0]!.command).toContain(`'${path.join(w.wrapperBinDir!, "codex")}' -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' resume '${TOKEN}'`);
+    expect(w.launches[0]!.command).toContain(`'${path.join(w.wrapperBinDir!, "codex")}' -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -m 'gpt-5.5' resume '${TOKEN}'`);
     expect(w.launches[0]!.command).not.toContain("mtn");
   });
 
@@ -2753,5 +2753,51 @@ describe("the conversation plugin override on an in-place restart", () => {
     const plan = await world({ codexConfigHome: home(NAMED), codexVersion: "0.150.1", runningArgs: `${BASE} resume ${TOKEN}` })
       .service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(plan).toMatchObject({ ok: true, warnings: [expect.stringContaining("Codex 0.150.1 can't leave your conversation plugin openrig@openrig-app out of this seat")] });
+  });
+});
+
+// A floor seat started before OpenRig named the person as its Codex approvals reviewer gains that flag on its first
+// in-place restart: it's OpenRig's own launch flag, not drift. Another reviewer on the running Codex still refuses.
+describe("the approvals reviewer on an in-place restart", () => {
+  const roots: string[] = [];
+  afterEach(() => { for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true }); });
+  const REVIEWER = 'approvals_reviewer="user"';
+  const BASE = "-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false";
+  function home(config = ""): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "inplace-reviewer-")); roots.push(root);
+    const dir = path.join(root, "codex");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "activity-relay.cjs"), "");
+    fs.writeFileSync(path.join(dir, "config.toml"), config);
+    return dir;
+  }
+
+  it("restarts a floor seat started without it, and the relaunch names the person", async () => {
+    const w = world({ codexConfigHome: home(), runningArgs: `${BASE} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).toContain(`-c '${REVIEWER}'`);
+  });
+
+  it("a reviewer already passed is no change; another reviewer on the running Codex still refuses", async () => {
+    expect(await world({ codexConfigHome: home(), runningArgs: `${BASE} -c ${REVIEWER} resume ${TOKEN}` }).service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: true });
+    expect(await world({ codexConfigHome: home(), runningArgs: `${BASE} -c approvals_reviewer="auto_review" resume ${TOKEN}` })
+      .service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config approvals_reviewer"] } });
+  });
+
+  it("a seat whose Codex config names a reviewer restarts without the flag", async () => {
+    const w = world({ codexConfigHome: home('approvals_reviewer = "auto_review"\n'), runningArgs: `${BASE} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).not.toContain("approvals_reviewer");
+  });
+
+  it("a seat running with the person as reviewer whose Codex config now names one is refused, not relaunched under the config's", async () => {
+    const w = world({ codexConfigHome: home('approvals_reviewer = "auto_review"\n'), runningArgs: `${BASE} -c ${REVIEWER} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config approvals_reviewer"] } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: false, code: "settings_drift" });
+    expect(w.launches).toEqual([]);
   });
 });

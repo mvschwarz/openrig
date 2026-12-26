@@ -148,6 +148,7 @@ describe("Chatroom CLI", () => {
         if (url.includes("/chat/watch")) {
           res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive" });
           res.write(`data: ${JSON.stringify({ id: "msg-1", sender: "alice", kind: "message", body: "streamed", createdAt: "2026-03-31T10:00:00Z" })}\n\n`);
+          res.write('data: {"sender":"bob","kind":"message","body":"second"}\r\r');
           setTimeout(() => res.end(), 50);
           return;
         }
@@ -215,6 +216,7 @@ describe("Chatroom CLI", () => {
       await makeCmd().parseAsync(["node", "rig", "chatroom", "watch", "my-rig"]);
     });
     expect(logs.join("\n")).toContain("[alice] streamed");
+    expect(logs).toContain("[bob] second");
   });
 
   it("chatroom send with ambiguous rig name shows error with guidance", async () => {
