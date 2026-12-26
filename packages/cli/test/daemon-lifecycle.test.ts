@@ -606,6 +606,72 @@ describe("Daemon Lifecycle", () => {
     expect(deps.kill).not.toHaveBeenCalled();
   });
 
+  it("start: a child that exits because its native module doesn't match this Node says so, with the fix", async () => {
+    vi.useFakeTimers();
+    let log = "Earlier daemon log\n";
+    const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null as number | null, signalCode: null, unref: vi.fn() });
+    const deps = mockDeps({
+      fetch: vi.fn().mockRejectedValue(new Error("refused")),
+      readFile: vi.fn((p: string) => p === LOG_FILE ? log : null),
+      spawn: vi.fn(() => {
+        setTimeout(() => {
+          log += [
+            "Error: The module '/opt/openrig/node_modules/better-sqlite3/build/Release/better_sqlite3.node'",
+            "was compiled against a different Node.js version using",
+            "NODE_MODULE_VERSION 127. This version of Node.js requires",
+            "NODE_MODULE_VERSION 141.",
+            "code: 'ERR_DLOPEN_FAILED'",
+          ].join("\n") + "\n";
+          child.exitCode = 1;
+          child.emit("exit", 1, null);
+        }, 1);
+        return child as unknown as ChildProcess;
+      }),
+    });
+    const pending = startDaemon({ port: 7433 }, deps).catch((error) => error as Error);
+    await vi.runAllTimersAsync();
+    const error = await pending;
+
+    expect(error.message).toMatch(/exited before startup completed \(code 1/);
+    expect(error.message).toContain("better-sqlite3 could not load because its native binary does not match the active Node runtime");
+    expect(error.message).toContain("Fix: switch back to the Node version used when @openrig/cli was installed");
+    expect(error.message).not.toContain("See ");
+    expect(deps.writeFile).not.toHaveBeenCalledWith(STATE_FILE, expect.anything());
+  });
+
+  it("start: a child whose native binary is damaged says it couldn't load, without claiming a Node mismatch", async () => {
+    vi.useFakeTimers();
+    let log = "Earlier daemon log\n";
+    const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null as number | null, signalCode: null, unref: vi.fn() });
+    const deps = mockDeps({
+      fetch: vi.fn().mockRejectedValue(new Error("refused")),
+      readFile: vi.fn((p: string) => p === LOG_FILE ? log : null),
+      spawn: vi.fn(() => {
+        setTimeout(() => {
+          // ERR_DLOPEN_FAILED with no ABI words: a binary that isn't a loadable library, not one built for another Node.
+          log += [
+            "Error: /opt/openrig/node_modules/better-sqlite3/prebuilds/linux-x64.node: file too short",
+            "at Module._extensions..node (node:internal/modules/cjs/loader:1921:18)",
+            "code: 'ERR_DLOPEN_FAILED'",
+          ].join("\n") + "\n";
+          child.exitCode = 1;
+          child.emit("exit", 1, null);
+        }, 1);
+        return child as unknown as ChildProcess;
+      }),
+    });
+    const pending = startDaemon({ port: 7433 }, deps).catch((error) => error as Error);
+    await vi.runAllTimersAsync();
+    const error = await pending;
+
+    expect(error.message).toMatch(/exited before startup completed \(code 1/);
+    expect(error.message).toContain("better-sqlite3 could not load its native binary (damaged, or built for another system).");
+    expect(error.message).toContain("Recent daemon log: Error: /opt/openrig/node_modules/better-sqlite3/prebuilds/linux-x64.node: file too short");
+    expect(error.message).toContain("Fix: reinstall @openrig/cli with the tool you installed it with");
+    expect(error.message).not.toContain("does not match the active Node runtime");
+    expect(error.message).not.toContain("switch back to the Node version");
+  });
+
   it("start: a child that exits with the daemon's listen-failure line reports that line", async () => {
     vi.useFakeTimers();
     let log = "Earlier daemon log\n";
@@ -1481,6 +1547,54 @@ describe("Daemon Lifecycle", () => {
     expect(error.message).toMatch(/better-sqlite3|native module|node/i);
     expect(error.message).toContain(process.version);
     expect(error.message).toContain(process.execPath);
+    vi.useRealTimers();
+  });
+
+  it("start: a damaged native binary reads as one that couldn't load when healthz never comes up, not as a Node mismatch", async () => {
+    vi.useFakeTimers();
+    const deps = mockDeps({
+      isProcessAlive: vi.fn(() => false), // Crash diagnostics require observed process absence.
+      fetch: vi.fn(async () => { throw new Error("connection refused"); }),
+      readFile: vi.fn((p: string) => p === LOG_FILE
+        ? ["Error: /tmp/better_sqlite3.node: invalid ELF header", "code: 'ERR_DLOPEN_FAILED'"].join("\n")
+        : null),
+    });
+
+    const startPromise = startDaemon({ port: 7433 }, deps).catch((error) => error as Error);
+    await vi.runAllTimersAsync();
+    const error = await startPromise;
+
+    expect(error.message).toContain("better-sqlite3 could not load its native binary (damaged, or built for another system).");
+    expect(error.message).toContain("Recent daemon log: Error: /tmp/better_sqlite3.node: invalid ELF header");
+    expect(error.message).not.toContain("does not match the active Node runtime");
+    vi.useRealTimers();
+  });
+
+  it("start: a native binary that needs a missing shared library reports the load error, not the loader's stack frame", async () => {
+    vi.useFakeTimers();
+    const deps = mockDeps({
+      isProcessAlive: vi.fn(() => false), // Crash diagnostics require observed process absence.
+      fetch: vi.fn(async () => { throw new Error("connection refused"); }),
+      readFile: vi.fn((p: string) => p === LOG_FILE
+        ? [
+          // An earlier start's failure, still in the log's recent lines.
+          "Error: listen EADDRINUSE: address already in use 127.0.0.1:7433",
+          // The error line names the missing library, not the .node file; the first frame does name a .node loader.
+          "Error: libstdc++.so.6: cannot open shared object file: No such file or directory",
+          "at Module._extensions..node (node:internal/modules/cjs/loader:1921:18)",
+          "at new Database (/opt/openrig/node_modules/better-sqlite3/lib/database.js:65:23)",
+          "code: 'ERR_DLOPEN_FAILED'",
+        ].join("\n")
+        : null),
+    });
+
+    const startPromise = startDaemon({ port: 7433 }, deps).catch((error) => error as Error);
+    await vi.runAllTimersAsync();
+    const error = await startPromise;
+
+    expect(error.message).toContain("better-sqlite3 could not load its native binary (damaged, or built for another system).");
+    expect(error.message).toContain("Recent daemon log: Error: libstdc++.so.6: cannot open shared object file: No such file or directory");
+    expect(error.message).not.toContain("Module._extensions");
     vi.useRealTimers();
   });
 
