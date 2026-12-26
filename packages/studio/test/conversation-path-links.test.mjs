@@ -98,3 +98,24 @@ test("a cache shared by two messages checks a folder and a file of the same path
   await markdown("See [the site](/home/ana/seed-swap).", { ctx: c, pathLinks: true, cache });
   assert.deepEqual(asked, ["/home/ana/seed-swap|1", "/home/ana/seed-swap|null"], "one folder check, one file check");
 });
+
+// Marked reads a ~~~ fence and a 4-space-indented block as code too: a path there is the agent's code, never made a link (it would print
+// as link syntax), while the same path in prose still links.
+test("a path in a ~~~ code block or an indented code block stays as written; in prose it still links", async () => {
+  for (const src of ["Run this:\n\n~~~\ncat /home/ana/seed-swap/index.html\n~~~", "Run this:\n\n    cat /home/ana/seed-swap/index.html\n", "Run this:\n\n\tcat /home/ana/seed-swap/index.html\n"]) {
+    const out = await markdown(src, { ctx, pathLinks: true });
+    assert.doesNotMatch(out, /lnkin|\]\(&lt;|\]\(</, JSON.stringify(src));
+    assert.match(out, /<code>[^]*cat \/home\/ana\/seed-swap\/index\.html/, JSON.stringify(src));
+  }
+  const prose = await markdown("Your page:\n\n~~~\nnpm start\n~~~\n\nis /home/ana/seed-swap/index.html now.", { ctx, pathLinks: true });
+  assert.match(prose, />index\.html in Seed swap<\/a>/);
+});
+
+// A folder whose name has a dot (site.v2) looks like a file by its name: a bare path is asked as an entry, so the server says which it is.
+test("a bare folder path with a dot in its name links to the folder in Files", async () => {
+  const c = { href: ctx.href, api: async (url) => { const q = new URL(url, "http://x").searchParams;
+    return q.get("target") === "/home/ana/work/site.v2" && q.get("entry") === "1" ? { ok: true, file: { root: "work", path: "site.v2", kind: "folder" } } : { ok: false }; } };
+  const out = await markdown("The new site is in /home/ana/work/site.v2 now.", { ctx: c, pathLinks: true });
+  assert.match(out, /<a class="lnkin" href="\/files\/work\/site\.v2">/, out);
+  assert.doesNotMatch(out, /\/home\/ana/, "no server path left");
+});

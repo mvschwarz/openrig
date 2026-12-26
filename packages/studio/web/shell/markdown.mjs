@@ -68,12 +68,19 @@ export function pathLabel(p) {
 // The links withPaths makes carry this title (a private-use character, never shown: the renderer doesn't print titles), so the renderer tells
 // them from a link someone wrote, even one whose words and target are the same path.
 export const BARE_TITLE = "\uE000";
-export const withPaths = (text, found, keep = () => false) => String(text ?? "").split(/(```[\s\S]*?```|`[^`\n]*`)/).map((part, i) => i % 2 ? part
-  : part.replace(/(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/gm, (all, pre, p) => {
-    if (pre === "(" || keep(p)) return all;
-    found?.add(p);
-    return `${pre}[${p}](<${p}> "${BARE_TITLE}")`;
-  })).join("");
+// Code is a ``` or ~~~ fence, inline backticks, or an indented block (4 spaces or a tab, after a blank line or another such line).
+export const withPaths = (text, found, keep = () => false) => String(text ?? "").split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)/).map((part, i) => {
+  if (i % 2) return part;
+  let prev = "", code = false;
+  return part.split("\n").map((line) => {
+    code = /^(?: {4}|\t)/.test(line) && (code || !prev.trim()); prev = line;
+    return code ? line : line.replace(/(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/g, (all, pre, p) => {
+      if (pre === "(" || keep(p)) return all;
+      found?.add(p);
+      return `${pre}[${p}](<${p}> "${BARE_TITLE}")`;
+    });
+  }).join("\n");
+}).join("");
 // breaks: a single line break shows as a break. Messages use it: people and agents write short lines on purpose (lists, steps, addresses),
 // and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
 /**
@@ -97,6 +104,8 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
   // A bare path with no file extension names a folder, as an agent writes a project ("/home/<you>/work/pottery-site", no trailing slash):
   // asked and linked as a folder, or Files can't find it and it stays the server path.
   const isFolder = (/** @type {string} */ href) => folderRef(href) || (bare.has(String(href)) && !/\.[A-Za-z0-9]{1,8}$/.test(String(href).replace(/\/+$/, "")));
+  // Asked as an entry: a folder by its shape, and every bare path, since a folder's name can have a dot (site.v2) and the server says which.
+  const asEntry = (/** @type {string} */ href) => folderRef(href) || bare.has(String(href));
   const meta = fm.meta !== null && fm.meta.trim() ? `<pre class="md-meta" aria-label="File details">${esc(fm.meta)}</pre>` : "";
   const tokens = parser.lexer(fm.body);
   const hrefs = new Set(); parser.walkTokens(tokens, (t) => { if (t.type === "link" || t.type === "image") hrefs.add(String(t.href ?? "")); });
@@ -125,7 +134,7 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
       if (!localFiles) { links.set(href, { text: true, target: href }); continue; }
       // The entry mode (a folder, by its shape or as a bare path in this message) changes the check, so it's part of the key: a cache shared by
       // several messages never answers a folder check with a file check.
-      const key = JSON.stringify([file?.root, file?.path, href, file ? null : seat, isFolder(href)]);
+      const key = JSON.stringify([file?.root, file?.path, href, file ? null : seat, asEntry(href)]);
       if (!cache.has(key) && cache.size >= 128) { links.set(href, { unchecked: true }); continue; }
       if (!cache.has(key)) cache.set(key, (async () => {
         // A check that doesn't answer within resolveMs leaves the link as plain text (SLOW). One hung check used to hold the whole render,
@@ -134,7 +143,7 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
         const { signal: within, late, done } = limited(signal, resolveMs);
         try {
           // seat: a conversation's own agent, whose working folder a bare name like "index.html" is read from (host.mjs seatFolder).
-          const ask = (/** @type {boolean} */ bySeat) => Promise.race([ctx.api(`/api/studio/files/resolve${qs({ target: href, root: file?.root ?? "", path: file?.path ?? "", entry: isFolder(href) ? "1" : "", ...(!file && seat && bySeat ? { seat } : {}) })}`, { signal: within }), late]);
+          const ask = (/** @type {boolean} */ bySeat) => Promise.race([ctx.api(`/api/studio/files/resolve${qs({ target: href, root: file?.root ?? "", path: file?.path ?? "", entry: asEntry(href) ? "1" : "", ...(!file && seat && bySeat ? { seat } : {}) })}`, { signal: within }), late]);
           const fileOf = (/** @type {any} */ r) => (r && r.ok !== false && r.file && typeof r.file.root === "string" && typeof r.file.path === "string" ? r.file : null);
           const r = await ask(true);
           if (r === SLOW || done()) return SLOW;
@@ -166,9 +175,10 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
     if (!resolved?.file) return quiet || made ? label : unavailable(label);
     // A bare path that names the person's file reads by its name, never the server path ("Pottery site").
     // Only the link made from the bare path, whose words are the path itself: a link written with its own words to the same place keeps them.
-    if (made && (label === String(href) || label === esc(String(href)))) label = esc(pathLabel(String(href)));
     // A folder opens in Files; a file opens its preview. What the server found decides; a guess from the name only when it didn't say.
     const folder = resolved.kind === "folder" || resolved.kind === "file" ? resolved.kind === "folder" : isFolder(href);
+    // Named as what it is: a folder with a dot (site.v2) by its folder name, never "site.v2 in work".
+    if (made && (label === String(href) || label === esc(String(href)))) label = esc(pathLabel(folder && !String(href).endsWith("/") ? `${href}/` : String(href)));
     let dest = folder ? ctx.href({ file: resolved.file }) : toFile(resolved.file);
     const anchor = fragmentOf(String(href));
     if (anchor) { const u = new URL(dest, "https://studio.invalid"); u.searchParams.set("anchor", anchor); dest = u.pathname + u.search; }
