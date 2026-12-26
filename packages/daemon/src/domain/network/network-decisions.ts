@@ -3,9 +3,10 @@
 // digests and Studio's Decisions read decisions: a stream item tagged `decision` whose id is the decision's own id, so a copy is written
 // once however many passes or seats read it. The record keeps its network (scope.network, source.network), so a machine on two networks
 // never mixes them.
-import type { StreamEmitInput } from "../stream-store.js";
+import { createHash } from "node:crypto";
+import { STREAM_BODY_CAP_BYTES, type StreamEmitInput } from "../stream-store.js";
 import type { NetworkBinding } from "./network-bindings.js";
-import type { HubDecision, HubSession } from "./hub-client.js";
+import { hubDecision, type HubDecision, type HubSession } from "./hub-client.js";
 
 /** The stream as this needs it: the idempotent emit (the same streamItemId answers the row already there). */
 export interface DecisionStream { emit(input: StreamEmitInput): unknown }
@@ -38,6 +39,29 @@ export function networkRecord(d: HubDecision, networkId: string): Record<string,
   };
 }
 
+/** The id a network's decision is kept under when another item already holds its own id: a decision id is unique within its network
+ *  only, so another network's decision (or a local record) can have it. -> <id>-n<8 hex of the network id>, still a decision id. */
+export function networkDecisionId(id: string, networkId: string): string {
+  return `${id}-n${createHash("sha256").update(networkId).digest("hex").slice(0, 8)}`;
+}
+
+/** The record's body, within what the stream keeps whole (STREAM_BODY_CAP_BYTES): a longer body is cut, no longer JSON, and the stream
+ *  keeps the first item with an id, so it would never be written again. Only the person's words are shortened, by whole characters;
+ *  everything a reader needs (schema, id, title, decision, at, scope) stays. Null when even that doesn't fit. */
+function bodyWithin(rec: Record<string, unknown>): string | null {
+  let body = JSON.stringify(rec);
+  if (Buffer.byteLength(body) <= STREAM_BODY_CAP_BYTES) return body;
+  const words = Array.from(typeof rec.words === "string" ? rec.words : "");
+  let lo = 0, hi = words.length;
+  // The most whole characters of the words that fit.
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (Buffer.byteLength(JSON.stringify({ ...rec, words: words.slice(0, mid).join("") })) <= STREAM_BODY_CAP_BYTES) lo = mid; else hi = mid - 1;
+  }
+  body = JSON.stringify({ ...rec, words: words.length ? words.slice(0, lo).join("") : rec.words });
+  return Buffer.byteLength(body) <= STREAM_BODY_CAP_BYTES ? body : null;
+}
+
 /** Copy the network's decisions recorded since the last read into the stream. -> how many it read (written or already there). */
 export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick<NetworkBinding, "networkId" | "localSession">,
   hub: Pick<HubSession, "decisions">, live: () => boolean = () => true, log?: (line: string) => void): Promise<number> {
@@ -45,41 +69,51 @@ export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick
   if (!networkId || !hub.decisions) return 0;
   let byNetwork = cursors.get(stream);
   if (!byNetwork) cursors.set(stream, byNetwork = new Map());
-  let read = 0;
+  const read = new Set<string>();
+  const emit = (id: string, body: string) => (stream.emit({
+    streamItemId: id, sourceSession: binding.localSession, body, format: "json", hintType: "decision", hintTags: ["decision", `network:${networkId}`],
+  }) as { body?: unknown } | null)?.body;
   for (let since = byNetwork.get(networkId) ?? "", pages = 0; live(); pages++) {
     if (pages === MAX_PAGES) { log?.(`network decisions from ${networkId}: ${MAX_PAGES} pages read this pass; the rest come next pass`); break; }
-    const page: HubDecision[] = await hub.decisions(since || undefined);
-    for (const decision of page) {
+    const page: unknown[] = await hub.decisions(since || undefined);
+    // The binding may have ended, moved or changed its credential while the page was read: nothing from it is written, and the cursor
+    // stays, as the connector's work intake does after its own remote read.
+    if (!live()) break;
+    for (const entry of page) {
+      // Only what reads as a decision by Studio's record check; the rest is left out (the page still counts for paging, below).
+      const decision = hubDecision(entry);
+      if (!decision) continue;
       // A record that names another network isn't this one's to keep (a hub answers only its own; this holds that).
       const scoped = (decision.scope as { network?: unknown } | undefined)?.network;
       if (scoped !== undefined && scoped !== networkId) {
         log?.(`network decision ${decision.id} names another network (${String(scoped)}), not ${networkId}, so it wasn't copied`);
         continue;
       }
-      const body = JSON.stringify(networkRecord(decision, networkId));
-      const kept = stream.emit({
-        streamItemId: decision.id,
-        sourceSession: binding.localSession,
-        body,
-        format: "json",
-        hintType: "decision",
-        hintTags: ["decision", `network:${networkId}`],
-      });
-      // The stream keeps the first item with an id. A decision id is unique within its network, so another network's decision from the
-      // same minute with the same title could have it already: said, never silently taken as this one.
-      const keptBody = (kept as { body?: unknown } | null)?.body;
-      if (typeof keptBody === "string" && keptBody !== body) {
-        log?.(`network decision ${decision.id} from ${networkId} wasn't copied: the stream already has a different item with that id`);
+      const body = bodyWithin(networkRecord(decision, networkId));
+      if (body === null) { log?.(`network decision ${decision.id} from ${networkId} wasn't copied: it's longer than the stream keeps whole`); continue; }
+      // The stream keeps the first item with an id. A decision id is unique within its network only, so another network's decision (or a
+      // local record) may hold it already: this one is then kept under its network's own id, where it's found again on every pass.
+      if (emit(decision.id, body) !== body) {
+        const own = networkDecisionId(decision.id, networkId);
+        const rec = networkRecord(decision, networkId);
+        const ownBody = bodyWithin({ ...rec, id: own, source: { ...(rec.source as object), decision: decision.id } });
+        if (ownBody === null || emit(own, ownBody) !== ownBody) {
+          log?.(`network decision ${decision.id} from ${networkId} wasn't copied: the stream already has different items with its id and its network's id`);
+          continue;
+        }
       }
-      read++;
+      read.add(decision.id);
     }
-    // The cursor moves only to a later ISO time. A full page that doesn't move it (a hub that ignores since, or answers from the start)
-    // would read the same page forever: stop, and say so once.
-    const last = page.length ? page[page.length - 1]!.at : "";
-    const moved = ISO.test(last) && last > since;
-    if (moved) byNetwork.set(networkId, since = last);
+    // The cursor follows what the hub sent, taken or not, and moves only to a later ISO time. On a full page it stops short of the last
+    // time, at the latest earlier one, so a decision sharing the last time on the next page is read too (each copy is idempotent).
+    const times = page.map((e) => (e as { at?: unknown } | null)?.at).filter((t): t is string => typeof t === "string" && ISO.test(t));
+    const last = times.at(-1) ?? "";
+    const before = page.length >= PAGE ? times.filter((t) => t < last).at(-1) : undefined;
+    const next = before && before > since ? before : last;
+    const moved = ISO.test(next) && next > since;
+    if (moved) byNetwork.set(networkId, since = next);
     if (page.length < PAGE) break;
     if (!moved) { log?.(`network decisions from ${networkId}: the hub's page didn't move past ${since || "the start"}, so reading stopped this pass`); break; }
   }
-  return read;
+  return read.size;
 }
