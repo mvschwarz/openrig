@@ -585,7 +585,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     beforeRecord?: () => void }): Promise<NetworkRequestResult> {
   const now = deps.now ?? (() => new Date());
   // A mirror of a local card: no words, questions, tags or recipient of its own; the copy is the card's (refused with its reason
-  // when the card isn't an open ask to this machine's own person).
+  // when the card isn't an open ordinary ask to a person; the copy names whom the card asks).
   let mirrorOf: string | null = null;
   if (input.mirrorOf !== undefined && input.mirrorOf !== null) {
     if (input.askPerson !== true) throw new NetworkBindingError("invalid_mirror", "mirrorOf goes with askPerson: a mirrored card is a question to your person.", 400);

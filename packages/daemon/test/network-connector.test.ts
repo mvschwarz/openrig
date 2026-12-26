@@ -3264,12 +3264,16 @@ describe("network connector", () => {
         expect(await code({ askPerson: true, requestId: "qitem-20261226050100-5555555555555555", mirrorOf: "qitem-20261226050000-cccccccccccccccc" })).toBe("mirror_closed");
       });
 
-      it("a card for another person than this machine's own is mirror_not_your_person", async () => {
+      it("the copy names the card's own person: their registered name and address, or the address alone when names can't be read", async () => {
         await setup();
-        humanEntities.push({ entityId: "robin", class: "human", displayName: "Robin", address: "robin@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
-        await repo.create({ qitemId: "qitem-20261226050000-dddddddddddddddd", sourceSession: "advisor-lead@kernel", destinationSession: "robin@external", body: "Robin's call", humanIntent: "decision", nudge: false });
-        const maya = humanEntities.find((e) => e.address === MAYA)!;
-        expect(() => mirrorCopy(repo, "qitem-20261226050000-dddddddddddddddd", () => ({ ok: true, entities: [maya] } as never))).toThrow(/not this machine's own person/);
+        await repo.create({ qitemId: CARD, sourceSession: "advisor-lead@kernel", destinationSession: MAYA, body: "Ship the release notes today?", humanIntent: "decision", nudge: false });
+        const named = mirrorCopy(repo, CARD);
+        expect(named.body.startsWith("Asked of Maya (maya@external) in this computer's Needs you.\n\n")).toBe(true);
+        expect(named.body).toContain("Ship the release notes today?");
+        // The name lookup unavailable: the card's destination, and only what's known.
+        const bare = mirrorCopy(repo, CARD, () => { throw new Error("participants file unreadable"); });
+        expect(bare.body.startsWith("Asked of maya@external in this computer's Needs you.\n\n")).toBe(true);
+        expect(bare.body).not.toContain("Maya (");
       });
 
       it("a network answer is recorded on the card as the person's, channel network with Core's network record; the request closes and says so", async () => {
@@ -3359,14 +3363,34 @@ describe("network connector", () => {
         expect(relay?.by).toBe(relay?.recordedBy);
       });
 
-      it("several people and no default: OpenRig can't tell its own person, so no card is mirrored (mirror_not_your_person)", async () => {
-        const { post } = await setup();
+      it("several people and no default: a card for another known person is still put on the network, naming that person, and its answer is credited to who answered", async () => {
+        const { binding, post } = await setup();
         humanEntities.push(ROBIN);
-        await repo.create({ qitemId: CARD, sourceSession: "advisor-lead@kernel", destinationSession: "robin@external", body: "Robin's call", humanIntent: "decision", nudge: false });
-        const refused = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
-        expect(refused.status).toBe(409);
-        expect(await refused.json()).toMatchObject({ error: "mirror_not_your_person", message: expect.stringContaining("can't tell who this machine's own person is") });
-        expect(hub.personAsks).toHaveLength(0);
+        await repo.create({ qitemId: CARD, sourceSession: "advisor-lead@kernel", destinationSession: "robin@external", body: "Robin's call", humanIntent: "decision",
+          humanQuestions: questions, nudge: false });
+        const sent = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(sent.status).toBe(201);
+        const r = await sent.json();
+        const copy = hub.items.get(r.hubQitemId)?.body ?? "";
+        expect(copy).toContain("Asked of Robin (robin@external) in this computer's Needs you.");
+        expect(copy).toContain("Robin's call");
+        // The network's own person answers: credited to them, never to the card's person.
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them", humanAnswers: { ship: "yes" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays).toEqual([expect.objectContaining({ by: MAYA, network: { hubQitemId: r.hubQitemId, answeredByName: "Maya" } })]);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays[0]?.by).not.toBe("robin@external");
+      });
+
+      it("the normal case: a card for the machine's one person names them in the copy, and their network answer is theirs", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        expect(hub.items.get(r.hubQitemId)?.body ?? "").toContain("Asked of Maya (maya@external) in this computer's Needs you.");
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Not yet", humanAnswers: { ship: "no" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays).toEqual([expect.objectContaining({ by: MAYA, optionId: "no" })]);
       });
 
       it("a runner's permission request, an update or a delegated kind isn't mirrored (the relay path's own rule): mirror_not_person_ask", async () => {
