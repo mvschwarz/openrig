@@ -1,5 +1,5 @@
 import { modelObservation, formatModelObservation, type ModelObservation } from "../lib/model-observation.js";
-import { exitedRecoveryText } from "../lib/exited-recovery.js";
+import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
 import { turnResultLine } from "../lib/turn-results.js";
 import type { RecentTurnResults } from "@openrig/daemon/health-detectors";
 import { formatCheckIn } from "../lib/check-in.js";
@@ -107,7 +107,7 @@ export interface NodeEntry {
   /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
    *  the seat's agent. Absent otherwise. */
   agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
-    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string };
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string; adopted?: true };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversationUnverified?: { since: string; detail: string };
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
@@ -717,12 +717,13 @@ function agentNotVerified(node: NodeEntry): boolean {
 }
 
 function agentLivenessLine(seat: string, node: NodeEntry, remoteHost?: string): string {
-  const { command, observedAt, state } = node.agentLiveness!;
-  if (state === "exited") {
-    // rig ps doesn't read a seat's origin, so it names where an adopted seat's own steps are.
+  const liveness = node.agentLiveness!;
+  const { command, observedAt } = liveness;
+  if (liveness.state === "exited") {
+    // An adopted seat (origin=claimed) refuses rig seat stop, so it gets rig unclaim, as rig seat status gives it.
     return `Liveness (${seat}): recorded running, agent exited: the pane holds an idle ${command} with nothing running in it (identity `
-      + `check at ${observedAt}). ${exitedRecoveryText({ seat, rig: node.rigName, logicalId: node.logicalId, host: remoteHost })} `
-      + `An adopted seat refuses rig seat stop: rig seat status ${seat} names its steps instead.`;
+      + `check at ${observedAt}). ${liveness.adopted ? adoptedExitedText(seat)
+        : exitedRecoveryText({ seat, rig: node.rigName, logicalId: node.logicalId, host: remoteHost })}`;
   }
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
     + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `

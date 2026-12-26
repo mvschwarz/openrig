@@ -514,6 +514,9 @@ describe("agent liveness beside the lifecycle", () => {
       expect(withActivity!.agentActivity).toMatchObject({ state: "unknown", reason: "agent_exited_to_shell" });
       const status = new SeatStatusService({ rigRepo: new RigRepository(db) }).getStatusByNodeId("n1");
       expect(status.ok && status.status.agent_liveness).toEqual(entry.agentLiveness);
+      // An adopted seat (origin=claimed) says so, so rig ps can give it rig unclaim rather than steps rig seat stop refuses.
+      db.prepare("UPDATE sessions SET origin = 'claimed'").run();
+      expect(read(db).agentLiveness).toEqual({ state: "exited", reason: "agent_exited_to_shell", command: "bash", observedAt: "2026-07-02T12:00:00.000Z", adopted: true });
     } finally {
       db.close();
     }

@@ -1159,9 +1159,10 @@ export interface NodeInventoryEntry {
    *  own policy. It isn't proof the agent stopped: it can run behind a wrapper. Absent otherwise, which claims nothing. Read
    *  from the stored verdict; nothing new is probed. */
   /** not_verified: a shell in the foreground, one sample. exited: that shell also passed the two-sample idle-shell proof
-   *  (agent_exited_to_shell), so the agent exited into it. */
+   *  (agent_exited_to_shell), so the agent exited into it; adopted when the seat's session was adopted (origin=claimed),
+   *  which rig seat stop refuses. */
   agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
-    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string };
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string; adopted?: true };
   /** #4443: a running Codex seat whose startup reads ready from its pane while the conversation it was asked to resume
    *  isn't proven. The current session's harness launch recorded that it couldn't prove the requested conversation
    *  (a later ready event without proof doesn't end that), and no proof of that conversation ordered after it followed:

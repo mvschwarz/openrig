@@ -123,6 +123,8 @@ interface InventoryRow {
   intentionally_stopped: number | null;
   stop_attempt: string | null;
   startup_status: string | null;
+  /** The session's origin: launched by OpenRig, or adopted (claimed). */
+  session_origin?: string | null;
   resume_type: string | null;
   resume_token: string | null;
   resume_provenance?: string | null;
@@ -423,14 +425,16 @@ function deriveNodeKind(runtime: string | null): "agent" | "infrastructure" {
  *  marks the session running on its default shell before the agent starts there. */
 function deriveAgentLiveness(
   runtime: string | null, sessionStatus: string | null, startupStatus: NodeInventoryEntry["startupStatus"],
-  verdict: SeatIdentityVerdict | null,
+  verdict: SeatIdentityVerdict | null, adopted = false,
 ): NodeInventoryEntry["agentLiveness"] {
   const command = verdict?.evidence.observedCommand?.trim().toLowerCase();
   if (!runtime || sessionStatus !== "running" || startupStatus === "pending" || deriveNodeKind(runtime) !== "agent"
     || !verdict || verdict.verdict === "verified" || !command || !isShellForeground(command)) return undefined;
   // The identity poll's two-sample idle-shell proof: the agent exited into its shell.
   if (verdict.reason === "agent_exited_to_shell") {
-    return { state: "exited", reason: "agent_exited_to_shell", command: command.replace(/^-/, ""), observedAt: verdict.observedAt };
+    // An adopted seat says so: rig seat stop refuses it, so its steps are rig unclaim's.
+    return { state: "exited", reason: "agent_exited_to_shell", command: command.replace(/^-/, ""), observedAt: verdict.observedAt,
+      ...(adopted ? { adopted: true as const } : {}) };
   }
   return { state: "not_verified", reason: "shell_foreground", command: command.replace(/^-/, ""), observedAt: verdict.observedAt };
 }
@@ -1117,6 +1121,7 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.intentionally_stopped,
       ${sessionStopAttemptSelect} as stop_attempt,
       s.startup_status,
+      s.origin as session_origin,
       s.resume_type,
       s.resume_token,
       s.resume_provenance,
@@ -1296,7 +1301,7 @@ function buildInventoryItem(
     currentSeatSession: sessionStatus !== "running"
       ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig, freshOccupantRelationsByRig) : undefined,
   });
-  const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
+  const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict, row.session_origin === "claimed");
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,

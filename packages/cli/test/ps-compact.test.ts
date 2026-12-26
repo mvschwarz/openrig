@@ -910,8 +910,31 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
         })).logs.join("\n");
         expect(out).toContain(`Liveness (ops-codex@openrig-build): recorded running, agent exited: the pane holds an idle zsh `
           + `with nothing running in it (identity check at ${at}). `
-          + "To bring it back on its conversation: run rig snapshot openrig-build now, while this seat is still recorded running, and use the id it prints: that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). Just before the stop, check that rig seat status ops-codex@openrig-build still says its agent exited; if an agent is running there again, don't stop it. Then rig seat stop ops-codex@openrig-build --reason \"<why>\", and rig launch openrig-build ops.codex --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows (a seat set to relaunch_fresh starts a new one). An adopted seat refuses rig seat stop: rig seat status ops-codex@openrig-build names its steps instead.");
+          + "To bring it back on its conversation: run rig snapshot openrig-build now, while this seat is still recorded running, and use the id it prints: that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). Just before the stop, check that rig seat status ops-codex@openrig-build still says its agent exited; if an agent is running there again, don't stop it. Then rig seat stop ops-codex@openrig-build --reason \"<why>\", and rig launch openrig-build ops.codex --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows (a seat set to relaunch_fresh starts a new one).");
         expect(out).not.toContain("rig seat restart");
+        expect(out).not.toContain("An adopted seat");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 1);
+    }
+  });
+
+  // An adopted seat (origin=claimed): rig seat stop refuses it, so rig ps gives it rig unclaim, as rig seat status does.
+  it("gives an adopted seat whose agent exited rig unclaim, not the stop and launch steps", async () => {
+    const at = "2026-11-27T12:15:30.000Z";
+    const codex = { ...makeFatNode("rig-a", "openrig-build", "ops.codex"), runtime: "codex", storedSessionStatus: "running",
+      agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: at, adopted: true } };
+    RIG_A_NODES.push(codex as unknown as (typeof RIG_A_NODES)[number]);
+    try {
+      for (const view of [[], ["--full"]]) {
+        const out = (await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        })).logs.join("\n");
+        expect(out).toContain(`Liveness (ops-codex@openrig-build): recorded running, agent exited: the pane holds an idle zsh `
+          + `with nothing running in it (identity check at ${at}). `
+          + "It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim ops-codex@openrig-build (it releases the session from OpenRig and leaves its process running), then end that process and its tmux session.");
+        expect(out).not.toContain("rig seat stop ops-codex@openrig-build");
+        expect(out).not.toContain("rig snapshot openrig-build");
       }
     } finally {
       RIG_A_NODES.splice(RIG_A_NODES.length - 1);
