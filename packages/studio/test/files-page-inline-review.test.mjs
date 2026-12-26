@@ -254,7 +254,7 @@ test("a viewer who leaves stops the assembly: no file read starts after their co
   assert.equal(started.filter((at) => at > left + 5).length, 0, `reads started after the viewer left: ${started.filter((at) => at > left + 5).length} of ${started.length}`);
 });
 
-const servePage = async (t, files, { delay = {}, headers = {}, timeoutMs = 300 } = {}) => {
+const servePage = async (t, files, { delay = {}, headers = {}, timeoutMs = 300, assetType = "" } = {}) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-r6-"));
   for (const [f, b] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true }); fs.writeFileSync(path.join(root, f), b); }
   const started = [], aborted = [];
@@ -264,7 +264,7 @@ const servePage = async (t, files, { delay = {}, headers = {}, timeoutMs = 300 }
     // A header wait that ends early when the asker's signal aborts, as fetch's does.
     if (delay[name]) await new Promise((r, j) => { const tm = setTimeout(r, delay[name]);
       init.signal?.addEventListener("abort", () => { clearTimeout(tm); aborted.push(name); j(new Error("aborted")); }, { once: true }); });
-    const type = p.endsWith(".html") ? "text/html" : p.endsWith(".css") ? "text/css" : "application/octet-stream";
+    const type = p.endsWith(".html") ? "text/html" : assetType || (p.endsWith(".css") ? "text/css" : "application/octet-stream");
     const h = { "content-type": type, "content-length": String(b.length), ...(p.endsWith(".html") ? headers : {}) };
     // A body that stalls after its headers: it never ends, unless the reader gives up.
     if (delay[`${name}:body`]) return new Response(new ReadableStream({ start(c) { c.enqueue(b.subarray(0, 1)); } }), { status: 200, headers: h });
@@ -347,4 +347,24 @@ test("a file's header wait is bounded by what's left of the page's deadline, and
   await fetch(v.url("p.html"), { signal: ac.signal }).catch(() => {});
   await new Promise((r) => setTimeout(r, 200));
   assert.deepEqual(v.aborted, ["s0.css"], "the viewer left: the wait for the file was ended");
+});
+
+test("a stylesheet or script whose own encoding isn't UTF-8 (or can't be told) stays a link; a UTF-8 BOM is taken off as the browser does", async () => {
+  const latin = Buffer.from([0x61, 0x7b, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x3a, 0x22, 0xe9, 0x22, 0x7d]);   // a{content:"é"} in Latin-1
+  const r = reader({ "l.css": latin, "c.css": `@charset "iso-8859-1";a{}`, "u.css": `@charset "UTF-8";a{}`, "w.js": "go()",
+    "b.css": Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("a{}")]), "b.js": Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("go()")]),
+    "x.js": Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("go()", "utf16le")]) });
+  for (const tag of [`<link rel="stylesheet" href="l.css">`, `<link rel="stylesheet" href="c.css">`, `<script charset="windows-1252" src="w.js"></script>`, `<script src="x.js"></script>`])
+    assert.equal((await inlinePage(tag, r)).html, tag, tag);
+  assert.equal((await inlinePage(`<link rel="stylesheet" href="u.css">`, r)).html, `<style>@charset "UTF-8";a{}</style>`, "declared UTF-8: inlined");
+  assert.equal((await inlinePage(`<script charset="utf-8" src="w.js"></script>`, r)).html, `<script charset="utf-8">go()</script>`);
+  assert.equal((await inlinePage(`<link rel="stylesheet" href="b.css">`, r)).html, `<style>a{}</style>`, "the BOM is not a character of the CSS");
+  assert.equal((await inlinePage(`<script src="b.js"></script>`, r)).html, `<script>go()</script>`);
+});
+
+test("the bridge leaves a file whose answer names another charset as a reference", async (t) => {
+  const s = await servePage(t, { "p.html": `<link rel="stylesheet" href="s.css">`, "s.css": "a{}" }, { headers: {} });
+  assert.equal(await (await fetch(s.url("p.html"))).text(), `<style>a{}</style>`, "no charset named: inlined");
+  const q = await servePage(t, { "p.html": `<link rel="stylesheet" href="s.css">`, "s.css": "a{}" }, { assetType: "text/css; charset=iso-8859-1" });
+  assert.equal(await (await fetch(q.url("p.html"))).text(), `<link rel="stylesheet" href="s.css">`);
 });
