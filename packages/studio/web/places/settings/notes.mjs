@@ -9,6 +9,9 @@ import { waiting } from "../../kit/waiting.mjs";
 export const BRING_WORDS = Object.freeze({
   title: "What I bring you", titleOf: (/** @type {string} */ name) => `What OpenRig brings ${name}`, side: "What I bring you", you: "You",
   lede: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything, and what you write here yourself always wins. Change anything; every change can be undone.",
+  // Their own notes, viewed as them on a Studio that acts as someone else: readable, not changeable.
+  ledeMineReadOnly: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything.",
+  readOnly: "You can read your notes here but not change them: this Studio doesn't know it's you, only who you're viewing as.",
   ledeOf: (/** @type {string} */ name) => `What OpenRig learned from what ${name} did with their cards. Agents read this before asking ${name} anything. Only ${name} can change it.`,
   reading: "Reading the notes…",
   empty: "Nothing yet. OpenRig learns from what you do with your cards: answering, setting aside, declining, or \"Fewer like this\" and \"More like this\". It writes down what it learns here, and tells you each time.",
@@ -37,7 +40,8 @@ export function bringTpl(d, st) {
   return html`<div class="v2-page" data-bring>
     <div class="v2-head"><h1 class="v2-title">${!p || mine ? BRING_WORDS.title : BRING_WORDS.titleOf(p.name)}</h1></div>
     ${!p ? html`<p class="sub">${BRING_WORDS.noPerson}</p>` : html`
-    <p class="sub" style="max-width:68ch">${mine ? BRING_WORDS.lede : BRING_WORDS.ledeOf(p.name)}</p>
+    <p class="sub" style="max-width:68ch">${mine ? (d.canEdit ? BRING_WORDS.lede : BRING_WORDS.ledeMineReadOnly) : BRING_WORDS.ledeOf(p.name)}</p>
+    ${mine && !d.canEdit ? html`<p class="sub" style="max-width:68ch" data-bring-readonly>${BRING_WORDS.readOnly}</p>` : nothing}
     ${n?.last ? html`<p class="sub" data-bring-last>${BRING_WORDS.last(when(n.last.at), whoWords(n.last, p.id), kind(n.last))}${n.last.reason ? html` <q>${n.last.reason}</q>` : nothing}${
       d.canEdit && !st.editing ? html` <button class="btn ghost sm" type="button" data-bring-undo=${n.revision} ?disabled=${st.busy}>${BRING_WORDS.undo}</button>` : nothing}</p>` : nothing}
     ${st.said ? html`<p class="sub" role=${st.said.bad ? "alert" : "status"} data-bring-said>${st.said.text}</p>` : nothing}

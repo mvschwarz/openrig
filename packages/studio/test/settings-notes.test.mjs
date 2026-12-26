@@ -128,3 +128,11 @@ test("a change from outside any seat (a CLI with no sender) reads as someone out
   assert.match(h, /by someone outside a seat \(an update from what you did\)/);
   assert.doesNotMatch(h, /unknown sender/);
 });
+
+test("my own notes I can't change here (viewing as someone this Studio doesn't act as): no promise to change anything, and why, with no Edit or Undo", () => {
+  const h = toHtml(bringTpl(page({ canEdit: false }), st())).replace(/&#39;/g, "'");
+  assert.doesNotMatch(h, /Change anything/);
+  assert.match(h, new RegExp(BRING_WORDS.readOnly.slice(0, 40).replace(/[.*+?^${}()|[\]\\"]/g, "\\$&")));
+  assert.doesNotMatch(h, /data-bring-edit|data-bring-undo/);
+  assert.match(toHtml(bringTpl(page(), st())), /Change anything/, "when I can, the lede still says so");
+});
