@@ -124,7 +124,7 @@ const STAMP_FIELDS: Record<ApprovalScope, { by: string; at: string; priors: stri
  * lexically. Two spellings of the same directory — a worktree reached through
  * a link and the directory itself — canonicalize to one string.
  */
-function canonicalDirectory(dir: string): string {
+export function canonicalDirectory(dir: string): string {
   try {
     return fs.realpathSync(dir);
   } catch {
