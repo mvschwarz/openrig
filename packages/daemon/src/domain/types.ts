@@ -1996,6 +1996,18 @@ export type ContextUnknownReason =
   | "ownership_unknown"
   | "no_data";
 
+/** The seat's newest sample, as the daemon refused it: why, when it was taken, and the writer it named, beside the seat's
+ *  current occupant generation. A collector stamps the generation from its own environment, so `stale_generation` means
+ *  either an earlier occupant's collector is still writing, or the current one was given a stale value (one it inherited, or
+ *  a Claude settings `env` entry). */
+export interface ContextSampleRejection {
+  reason: ContextUnknownReason;
+  sampledAt: string | null;
+  sampleSessionName: string | null;
+  sampleGeneration: string | null;
+  currentGeneration: string | null;
+}
+
 /** Display-only configured budget. This is not an observed native compaction trigger. */
 export interface ConfiguredContextBudget {
   tokens: number;
@@ -2047,4 +2059,7 @@ export interface ContextUsage {
   clientCostEstimateUsd?: number | null;
   /** Claude only: the occupant generation the status-line collector recorded with this sample; null when none. */
   occupantGeneration?: string | null;
+  /** Set when the daemon refused the seat's newest sample: this reading is then the last one it accepted (or unknown),
+   *  and automatic compaction can't use it. Absent once a poll refuses nothing (an accepted sample, or none to read). */
+  rejectedSample?: ContextSampleRejection;
 }

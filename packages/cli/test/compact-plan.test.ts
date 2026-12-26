@@ -40,6 +40,9 @@ interface TestNode {
     totalInputTokens?: number | null;
     configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
     sessionId?: string | null;
+    reason?: string | null;
+    rejectedSample?: { reason: string; sampledAt: string | null; sampleSessionName: string | null;
+      sampleGeneration: string | null; currentGeneration: string | null } | null;
   };
 }
 
@@ -570,6 +573,60 @@ describe("rig compact-plan", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("says why the daemon refused a seat's context sample, in the plan entry, its notification and the room", async () => {
+    const rejectedSample = { reason: "stale_generation", sampledAt: freshSample(), sampleSessionName: "refused@test-rig",
+      sampleGeneration: "f636d95a-0000-4000-8000-000000000001", currentGeneration: "4a2ec2c0-0000-4000-8000-000000000002" };
+    const unknownUsage = { usedPercentage: null, remainingPercentage: null, contextWindowSize: null, source: null,
+      availability: "unknown", sampledAt: null, fresh: false };
+    const { deps } = makeDeps({ nodesByRig: { "rig-0": [
+      // No accepted reading: the daemon's reason and the refused writer.
+      node({ logicalId: "refused.only", canonicalSessionName: "refused@test-rig",
+        contextUsage: { ...unknownUsage, reason: "stale_generation", rejectedSample } }),
+      // An accepted reading the daemon keeps while it refuses newer samples.
+      node({ logicalId: "kept.reading", canonicalSessionName: "kept@test-rig", contextUsage: {
+        usedPercentage: 85, remainingPercentage: 15, contextWindowSize: 1_000_000, source: "claude_statusline_json",
+        availability: "known", sampledAt: freshSample(), fresh: true, compactionUsedPercentage: 69, totalInputTokens: 276_000,
+        rejectedSample: { ...rejectedSample, sampleSessionName: "kept@test-rig" } } }),
+      // Unknown for a reason the daemon names, with nothing refused.
+      node({ logicalId: "no.sidecar", canonicalSessionName: "no-sidecar@test-rig",
+        contextUsage: { ...unknownUsage, reason: "missing_sidecar" } }),
+      // A known reading with nothing refused carries no reason.
+      node({ logicalId: "accepted.reading", canonicalSessionName: "accepted@test-rig" }),
+    ] } });
+
+    await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+    const json = JSON.parse(logs.join(""));
+    type Entry = { logicalId: string; contextReason: string | null; contextProblem: string | null; reasons: string[];
+      missingEvidence: string[]; notificationPacket: { text: string } };
+    const entry = (logicalId: string): Entry => [...json.candidates, ...json.blocked, ...json.skipped]
+      .find((e: Entry) => e.logicalId === logicalId);
+    const refused = entry("refused.only");
+    expect(refused).toMatchObject({ status: "blocked", reasons: ["context_unknown"], contextReason: "stale_generation" });
+    expect(refused.contextProblem).toContain("stamped with occupant generation f636d95a, but the seat's current occupant is 4a2ec2c0");
+    // Both causes, never settings alone: an earlier occupant still writing, or a stale value given to the current collector.
+    expect(refused.contextProblem).toContain("Either an earlier occupant's Claude is still writing this seat's samples");
+    expect(refused.contextProblem).toContain("which a running Claude keeps until it is relaunched");
+    expect(refused.notificationPacket.text).toContain(`Context: ${refused.contextProblem}`);
+    const kept = entry("kept.reading");
+    expect(kept).toMatchObject({ status: "candidate_with_caveats", usedPercentage: 85, contextReason: "stale_generation" });
+    expect(kept.reasons).toContain("context_sample_rejected");
+    expect(kept.missingEvidence).toContain("accepted_context_sample");
+    expect(kept.notificationPacket.text).toContain("Context: the daemon refused the seat's newest context sample");
+    expect(entry("no.sidecar")).toMatchObject({ contextReason: "missing_sidecar",
+      contextProblem: "the daemon has no usable reading (missing_sidecar)." });
+    expect(entry("accepted.reading")).toMatchObject({ contextReason: null, contextProblem: null });
+    expect(entry("accepted.reading").reasons).not.toContain("context_sample_rejected");
+
+    const room = (session: string) => json.thresholdRoom.find((r: { session: string }) => r.session === session);
+    expect(room("refused@test-rig").unknownReason).toBe(`there's no usable context sample: ${refused.contextProblem}`);
+    expect(room("kept@test-rig")).toMatchObject({ room: "unknown", estimatedMarginTokens: null,
+      unknownReason: `automatic compaction can't use the last accepted sample: ${kept.contextProblem}` });
+
+    logs = [];
+    await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+    expect(logs.join("\n")).toContain(`Context: ${refused.contextProblem}`);
   });
 
   describe("the room the automatic compaction threshold leaves before Claude's own compaction", () => {
