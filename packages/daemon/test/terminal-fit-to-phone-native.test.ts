@@ -176,6 +176,27 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       expect(await record("fit-manual")).toBe("");
     } finally { await b.dispose(); }
   });
+  it("a window a Herdr tile pinned (manual, with the tile's size record) takes a fit, and the give-back puts the tile's pin and size back", async () => {
+    // Whoever is typing sets the size, Herdr tiles included: a tile's own pin is no longer a wall to a fit.
+    await nativeSession("fit-tile");
+    await tmux("set-option", "-w", "-t", "=fit-tile:", "@openrig-pin-width", "150");
+    await tmux("set-option", "-w", "-t", "=fit-tile:", "@openrig-pin-height", "45");
+    await tmux("set-option", "-w", "-t", "=fit-tile:", "window-size", "manual");
+    await tmux("resize-window", "-t", "=fit-tile:", "-x", "150", "-y", "45");
+    const b = broker("fit-tile"), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
+      expect(await size("fit-tile")).toBe("46x30");
+      expect(phone.last()).toEqual({ holder: "an iPhone", you: true });
+      expect(await b.releaseFit(phone.sub, "released")).toBe(true);
+      expect(await size("fit-tile")).toBe("150x45");
+      expect(await ownSizing("=fit-tile:")).toBe("manual");
+      expect(await tmux("show-options", "-q", "-w", "-v", "-t", "=fit-tile:", "@openrig-pin-width")).toBe("150");
+      expect(await record("fit-tile")).toBe("");
+    } finally { await b.dispose(); }
+  });
+
   it("a page whose lease lapsed can't give back the fit another viewer took since; only \"Give the size back\" releases someone else's", async () => {
     // The case: A fits, locks the phone (the lease lapses), B fits, A comes back and leaves Type. A's leave must not undo B's width.
     await tmux("new-session", "-d", "-s", "fit-lapsed", "-x", "120", "-y", "40");

@@ -102,7 +102,7 @@ export type PinRelease = "given-back" | "kept-by-another-holder" | "not-listed" 
  *  it had none) and drop the record. A recorded `manual` is unset too, so a pin never leaves a window fixed. A window
  *  that no longer lists this holder (the record was cleared, or the tmux server restarted and `@N` is another window)
  *  is left alone. */
-export function releasePin(tmux: PinTmux, window: string, holder: string, beforeGiveBack?: () => Promise<void>): Promise<PinRelease> {
+export function releasePin(tmux: PinTmux, window: string, holder: string, beforeGiveBack?: () => Promise<void>, o: { keepManual?: boolean } = {}): Promise<PinRelease> {
   return withWindowPin(window, async () => {
     try {
       const record = parsePinRecord((await tmux.readWindow?.(window, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption ?? "");
@@ -113,7 +113,8 @@ export function releasePin(tmux: PinTmux, window: string, holder: string, before
         return "kept-by-another-holder";
       }
       await beforeGiveBack?.().catch(() => {});
-      const own = record.prior === "manual" ? null : record.prior;
+      // keepManual: the pin was taken over a Herdr tile's own pin (TerminalSessionBroker fitTo), whose manual is that tile's, kept.
+      const own = record.prior === "manual" && !o.keepManual ? null : record.prior;
       const restored = await tmux.restoreWindowOption?.(window, "window-size", own).catch(() => null);
       // Kept when the give-back failed: this holder is then no longer live, so the next one gives it back instead.
       if (!restored?.ok) return "failed";

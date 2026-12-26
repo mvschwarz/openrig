@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/tmux.js";
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
+import { SEAT_PIN_WIDTH_OPTION, SEAT_PIN_HEIGHT_OPTION } from "../domain/terminal/tile-attach.js";
 
 // OPR.0.4.0.38 - real-terminal session broker.
 //
@@ -259,7 +260,7 @@ export class TerminalSessionBroker {
   // release, timer or renewal from an earlier holder never undoes a newer holder's width.
   // before: the pane's size when this pin began, put back at the give-back (as a readable capture does), since tmux doesn't
   // resize a window with no client attached when its window-size comes back.
-  private fit: { sub: TerminalSubscriber; label: string; gen: number; holder: string; window: string; before: { width: number; height: number } | null; timer: ReturnType<typeof setTimeout> | null; lastInputAt: number } | null = null;
+  private fit: { sub: TerminalSubscriber; label: string; gen: number; holder: string; window: string; before: { width: number; height: number } | null; tilePinned: boolean; timer: ReturnType<typeof setTimeout> | null; lastInputAt: number } | null = null;
   private fitGen = 0;
   private readonly fitLeaseMs: number;
   private readonly fitIdleMs: number;
@@ -831,11 +832,18 @@ export class TerminalSessionBroker {
       if (gen !== this.fitGen || this.torndown || !this.subscribers.has(sub)) return false;   // a newer request, or gone
       let holder = this.fit?.window === window ? this.fit.holder : null;
       let before = this.fit?.window === window ? this.fit.before : null;
+      // A window a Herdr tile pinned (manual, with the tile's size record): the fit takes it, and the give-back puts the tile's pin and
+      // its recorded size back, so the tile's own sizing carries on after (whoever is typing sets the size, tiles included).
+      let tilePinned = this.fit?.window === window ? this.fit.tilePinned : false;
       if (!holder) {
         const sizing = await readPinSizing(this.tmux, window);
         if (!sizing) return false;
-        if (sizing.live === "manual" && !(await this.tmux.readWindow?.(window, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption.trim()) return false;
-        if (sizing.live !== "manual") {
+        if (sizing.live === "manual" && !(await this.tmux.readWindow?.(window, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption.trim()) {
+          // No OpenRig pin record: a person's own fixed window (left alone), or a Herdr tile's pin (its size record, taken).
+          const tile = await this.tilePin(window);
+          if (!tile) return false;
+          before = tile; tilePinned = true;
+        } else if (sizing.live !== "manual") {
           const pane = await this.tmux.getPaneCursorPosition(this.sessionName).catch(() => null);
           before = pane ? { width: pane.width, height: pane.height } : null;
         } else if (sizing.holders.length === 0) {
@@ -853,7 +861,7 @@ export class TerminalSessionBroker {
       if (gen !== this.fitGen) return false;
       await this.tmux.resizeWindow(window, cols, rows).catch(() => {});
       if (this.fit?.timer) clearTimeout(this.fit.timer);
-      this.fit = { sub, label: shown, gen, holder, window, before, timer: null, lastInputAt: Date.now() };
+      this.fit = { sub, label: shown, gen, holder, window, before, tilePinned, timer: null, lastInputAt: Date.now() };
       this.armFit(gen);
       return true;
     });
@@ -907,7 +915,7 @@ export class TerminalSessionBroker {
       return true;
     });
     if (!done) return false;
-    const result = await releasePin(this.tmux, f.window, f.holder, this.sizeBack(f)).catch(() => "failed" as const);
+    const result = await releasePin(this.tmux, f.window, f.holder, this.sizeBack(f), { keepManual: f.tilePinned }).catch(() => "failed" as const);
     // This broker's own fixed geometry still holds the window: put its size back (no other fit has started meanwhile).
     if (result === "kept-by-another-holder" && this.pinnedWindow === f.window && !this.fit) {
       await withWindowPin(f.window, async () => { if (!this.fit) await this.tmux.resizeWindow(f.window, this.cols, this.rows).catch(() => {}); });
@@ -923,12 +931,19 @@ export class TerminalSessionBroker {
     if (!f) return;
     if (f.timer) clearTimeout(f.timer);
     this.fit = null;
-    const result = await releasePin(this.tmux, f.window, f.holder, this.sizeBack(f)).catch(() => "failed" as const);
+    const result = await releasePin(this.tmux, f.window, f.holder, this.sizeBack(f), { keepManual: f.tilePinned }).catch(() => "failed" as const);
     if (result === "failed") this.onCleanup?.(`window:${f.window}`, new Error(`terminal ${this.sessionName}: a fit's size could not be given back`));
   }
 
   /** As the last holder, before the window gets its own sizing back: the pane's size from before the fit. A window with
    *  clients then follows them again; one with none (an agent nobody has attached to) would otherwise keep the phone's width. */
+  /** A Herdr tile's pin on `window` (tile-attach.ts: window-size manual with the seat's width and height recorded), or null. */
+  private async tilePin(window: string): Promise<{ width: number; height: number } | null> {
+    const read = async (option: string) => Number((await this.tmux.readWindow?.(window, option).catch(() => null))?.userOption.trim());
+    const width = await read(SEAT_PIN_WIDTH_OPTION), height = await read(SEAT_PIN_HEIGHT_OPTION);
+    return Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0 ? { width, height } : null;
+  }
+
   private sizeBack(f: { window: string; before: { width: number; height: number } | null }): (() => Promise<void>) | undefined {
     const before = f.before;
     return async () => {
