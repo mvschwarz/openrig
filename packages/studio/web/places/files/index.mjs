@@ -54,6 +54,8 @@ export const FWORDS = Object.freeze({
   // Opening it to edit: only a whole text file with its version known can be saved without overwriting a change made since.
   cantEdit: "This file can't be edited here: open it again, or change it on its own machine.",
   mixedEnds: (/** @type {string} */ m) => `This file mixes line endings, so a change here would rewrite them all. Change it on ${m} itself.`,
+  loneCr: (/** @type {string} */ m) => `This file has a line break this page can't keep (a lone carriage return), so a change here would rewrite it. Change it on ${m} itself.`,
+  theirsCut: (/** @type {string} */ m) => `It's changed on ${m}, and it's now too large to show here whole, so it can't be saved over from here. Your words are still in the box. Download has what's there now.`,
   theirs: (/** @type {string} */ m) => `What's on ${m} now. Your words are still in the box.`,
   saveOver: "Save mine over it",
   noMachineFolders: (/** @type {string} */ m) => `${m} shares no folders.`,
@@ -376,8 +378,10 @@ async function mainOf(el, route, ctx, signal, show, again) {
     const r = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted) return;
     if (!r || r.ok === false || typeof r.text !== "string" || r.truncated || !Number.isFinite(r.mtime)) { ed.note = (r?.ok === false && r.why) || FWORDS.cantEdit; redrawHead(); return; }
     // The file's own line endings are kept: a text box turns every CRLF into LF, so its text goes back with the file's CRLF. A file that
-    // mixes them isn't changed here (any save would rewrite them all). A byte-order mark stays as it is.
+    // mixes them isn't changed here (any save would rewrite them all), nor one with a lone CR (an old Mac file, a log's progress line), which
+    // the box would turn into a line break. A byte-order mark stays as it is.
     const crlf = r.text.includes("\r\n");
+    if (/\r(?!\n)/.test(r.text)) { ed.note = FWORDS.loneCr(there); redrawHead(); return; }
     if (crlf && /(^|[^\r])\n/.test(r.text)) { ed.note = FWORDS.mixedEnds(there); redrawHead(); return; }
     const ends = (/** @type {string} */ t) => (crlf ? t.replace(/\r?\n/g, "\r\n") : t);
     ed.editing = true; ed.note = ""; redrawHead();
@@ -401,6 +405,9 @@ async function mainOf(el, route, ctx, signal, show, again) {
       if (a?.status === 409 && a.code !== "maybe_saved") {
         const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted) return;
         const slot = fv()?.querySelector("[data-file-conflict]");
+        // What's there now came cut short (it grew past the read limit): never offered to be saved over, since that would replace a part
+        // the person never saw. Said; their words stay in the box.
+        if (slot && now && now.ok !== false && now.truncated) { draw(slot, html`<p class="sub" data-file-theirs-cut>${FWORDS.theirsCut(there)}</p>`); return; }
         if (slot && now && now.ok !== false && typeof now.text === "string" && Number.isFinite(now.mtime) && now.mtime !== base) {
           const theirsAt = /** @type {number} */ (now.mtime);
           draw(slot, html`<p class="sub">${FWORDS.theirs(there)}</p><pre class="term" data-file-theirs style="white-space:pre-wrap;box-shadow:none;max-height:40vh;overflow:auto">${now.text}</pre>

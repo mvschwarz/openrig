@@ -174,7 +174,7 @@ window.harness.run = async () => {
     if (u === "/api/places/machines/") return wire(200, { machines: [{ id: "lab", name: "Lab box", reach: "ok" }] });
     if (u === "/api/places/machinefiles/lab/roots") return wire(200, { roots: [{ id: "m:lab:notes", name: "notes", ...(A.rootsWrites === undefined ? {} : { writes: A.rootsWrites }) }] });
     if (u.startsWith("/api/places/machinefiles/lab/tree")) return wire(404, { ok: false, why: "Not here." });
-    if (u.startsWith("/api/places/machinefiles/lab/read")) return wire(200, { text: A.text, truncated: false, mtime: A.mtime });
+    if (u.startsWith("/api/places/machinefiles/lab/read")) return wire(200, { text: A.text, truncated: !!A.cut, mtime: A.mtime });
     if (u === "/api/studio/files/write" && init?.method === "POST") {
       const b = JSON.parse(init.body); A.posts.push(b);
       if (A.mode === "maybe") return wire(503, { ok: false, code: "maybe_saved", why: "It may have been saved. Open the file again to check before saving again." });
@@ -220,6 +220,20 @@ window.harness.run = async () => {
   A.text = "a\r\nb\nc\n";
   pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => /mixes line endings/.test(pv.textContent));
   check("a file with mixed line endings: no box, and why", !pv.querySelector("textarea[data-file-text]") && /mixes line endings/.test(pv.textContent), pv.textContent.slice(0, 200));
+  // A file with a lone carriage return (an old Mac file, a log's progress line): not offered either, since a box would turn it into a
+  // line break nobody typed.
+  A.text = "a\rb\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => /can't keep/.test(pv.textContent));
+  check("a file with a lone carriage return: no box, and why", !pv.querySelector("textarea[data-file-text]") && /can't keep/.test(pv.textContent), pv.textContent.slice(0, 200));
+  A.text = "first line\n";
+  // A conflict whose file has grown there past the read limit: what's there now can't all be shown, so it isn't offered to be saved over
+  // (that would replace a part the person never saw). Said, the person's words kept.
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.text = "grown on the lab box\n"; A.mtime += 5; A.cut = true;
+  type(pv, "mine\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => /too large to show here whole/.test(pv.textContent), 1500); A.cut = false;
+  check("a conflict with the file grown past the read limit: no Save mine over it, said, the person's words kept", !pv.querySelector("[data-file-over]") && !pv.querySelector("[data-file-theirs]")
+    && /too large to show here whole/.test(pv.textContent) && pv.querySelector("textarea[data-file-text]")?.value === "mine\n", pv.textContent.slice(0, 300));
   A.text = "first line\n";
   // A save that may have gone through: said, and Save stays off (a second press would read the person's own words as someone else's).
   pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
