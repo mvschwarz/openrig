@@ -29,7 +29,7 @@ function box(t) {
       destinationSession: "owner@external", sourceSession: "operator-agent@kernel", tags: [], tsCreated: "2026-12-23T21:54:00.000Z", tsUpdated: "2026-12-23T21:56:32.000Z" },
   };
   let open = [CARD];
-  const reads = /** @type {string[]} */ ([]);
+  const reads = /** @type {string[]} */ ([]), failing = new Set();
   const d = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d");
     if (u.pathname === "/api/team-operations/capabilities") return { status: 200, body: { capabilities: { "needs-me.read": "supported" } } };
@@ -44,6 +44,7 @@ function box(t) {
       return { status: 200, body: o.map(({ answers, ...r }) => r) };
     }
     const m = u.pathname.match(/^\/api\/queue\/([^/]+)$/);
+    if (m && failing.has(decodeURIComponent(m[1]))) return { status: 503, body: null };
     if (m) { if (m[1].startsWith("qitem-")) reads.push(m[1]); const r = rows[decodeURIComponent(m[1])]; return r ? { status: 200, body: r } : { status: 404, body: null }; }
     return { status: 404, body: null };
   };
@@ -55,7 +56,7 @@ function box(t) {
   const call = async (/** @type {string} */ p) => { const r = /** @type {any} */ ({}); await needs({ method: "GET", url: `http://x/api/places/needs/${p}` }, {}, { path: p.split("?")[0],
     viewer: { owner: true, entityId: "owner" }, daemon: d, cfg, json: (/** @type {any} */ _r, /** @type {number} */ c, /** @type {any} */ b) => { r.code = c; r.body = b; return true; },
     readBody: async () => "{}" }); return r.body; };
-  return { cfg, rows, reads, pass, call, at: (/** @type {number} */ x) => { now = x; }, close: () => { open = []; } };
+  return { cfg, rows, reads, failing, pass, call, at: (/** @type {number} */ x) => { now = x; }, close: () => { open = []; } };
 }
 
 test("a seat-way copy answered on the network, its card closed here first with no answer: in History with that answer, and the count agrees", async (t) => {
@@ -121,5 +122,42 @@ test("History's list and its sidebar report the same count, mirror on or off", a
     Object.assign(b.rows[CARD], { state: "done", closureReason: "no-follow-on", resolution: "Closed by its agent.", tsUpdated: "2026-12-23T22:10:00.000Z" }); b.close();
     const side = (await b.call("items?layer=decided&count=1")).count, list = (await b.call("items?layer=decided")).count;
     assert.equal(list, side, `mirror ${on ? "on" : "off"}: the list's count is the sidebar's`);
+  }
+});
+
+// A copy that can't be read (a 503) is an answer not known yet: History says it couldn't read everything (Check again), never "nothing".
+test("a network copy that can't be read counts as unread in History, never as no answer", async (t) => {
+  const b = box(t);
+  await b.pass(); b.at(T0 + MIRROR_SETTLE_MS); await b.pass();
+  Object.assign(b.rows[CARD], { state: "done", closureReason: "no-follow-on", resolution: null, humanAnswers: null, tsUpdated: "2026-12-23T23:42:54.000Z" }); b.close();
+  const { seatCopyOf } = await import("../server/places/needs-notify.mjs");
+  b.failing.add(seatCopyOf(b.cfg, CARD));
+  const list = await b.call("items?layer=decided");
+  assert.ok(list.recordedUnread >= 1, "said as unread");
+});
+
+// A decision read in this pass counts even when its verdict can't be kept (its detail read failed, the listed row's choices stand).
+test("the mirror-on count counts a decision whose detail read failed", async (t) => {
+  const b = box(t);
+  Object.assign(b.rows[CARD], { state: "done", closureReason: "no-follow-on", resolution: "green", humanAnswers: { colour: "green" }, tsUpdated: "2026-12-23T23:42:54.000Z" }); b.close();
+  b.failing.add(CARD);
+  const side = await b.call("items?layer=decided&count=1"), list = await b.call("items?layer=decided");
+  assert.equal(side.count, list.items.length, "the count is what the list shows");
+  assert.equal(side.count, 1);
+});
+
+// The host hands the Needs place the mirror switch, so History's count follows it on a real Studio (not only when a test passes it in).
+test("createHost passes needsMirror to the Needs place, and leaves it out when it's off", async (t) => {
+  const http = (await import("node:http")).default;
+  const { createHost } = await import("../server/host.mjs");
+  for (const on of [true, false]) {
+    let got = /** @type {any} */ (null);
+    const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Sam" }, people: {}, roots: {}, appsRoot: null, ...(on ? { needsMirror: true } : {}) };
+    const h = await createHost(cfg, { fetchImpl: async () => new Response("{}", { status: 404 }), accessGate: null,
+      places: { needs: async (/** @type {any} */ _q, /** @type {any} */ _s, /** @type {any} */ args) => { got = args.cfg; return args.json(200, { ok: true }); } } });
+    const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", () => r(null))); t.after(() => { s.close(); h.close?.(); });
+    cfg.port = /** @type {any} */ (s.address()).port;
+    await (await fetch(`http://127.0.0.1:${cfg.port}/api/places/needs/items?layer=decided&count=1`)).json();
+    assert.equal(got?.needsMirror, on ? true : undefined, on ? "on: passed" : "off: left out");
   }
 });

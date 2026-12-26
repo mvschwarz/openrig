@@ -25,6 +25,14 @@ export const NOTIFY_ON = true;
 export const NOTIFY_EVERY_MS = 120_000, NOTIFY_FIRST_MS = 30_000, SETTLE_MS = 5 * 60_000, RETRY_MS = 60 * 60_000, MAX_ATTEMPTS = 3;
 /** A queue row that is no longer open (a card answered or closed here). */
 const CLOSED_STATES = new Set(["done", "failed", "canceled", "cancelled"]);
+/** Whether Core's relayed-answer route can take an answer for this card (queue-repository.ts writeRelayedAnswer): an open, unparked,
+ *  ordinary ask from an agent to this machine's person; never a conversation's question, a permission request, host pairing, a prompt
+ *  alert, an update or a delegated decision. A card this rule leaves out stays here: its answer couldn't come back.
+ *  @param {any} row @param {string} person */
+export const relayable = (row, person) => !!row && row.state === "pending" && !row.blockedOn && row.destinationSession === `${person}@external`
+  && typeof row.sourceSession === "string" && !row.sourceSession.endsWith("@external") && row.sourceSession !== "host-pair@kernel"
+  && row.humanIntent !== "update" && !row.delegatedDecision
+  && !(Array.isArray(row.tags) && row.tags.some((t) => t === "runner-permission" || t === "wake-prompt-refusal"));
 const CARDS_MAX = 500, CHECKS_MAX = 20;   // Core reads per pass for mails not yet settled
 export const LOST_MS = 10 * 60_000;   // a request Core still hasn't written after this never will
 const ID = /^qitem-[A-Za-z0-9-]{8,80}$/, PERSON = /^([A-Za-z0-9][\w.-]{0,120})@external$/;
@@ -325,6 +333,8 @@ export const answerOfRow = (/** @type {any} */ row) => {
   return words === "Closed without a stated result." ? "" : words;
 };
 /** Every request the mirror has recorded, so the box's Work knows its network copies (mirrored.mjs). @param {any} store */
+/** The mirror's recorded copies, noted for the box's Work at start whatever the notify loop does. @param {any} cfg */
+export const loadMirrored = (cfg) => { if (!cfg?.dataDir) return; try { noteMirroredFrom(storeFor(cfg)); } catch { /* no records yet */ } };
 export const noteMirroredFrom = (store) => { const r = store?.read?.("mirror"); if (r?.ok) for (const c of Object.values(r.data.cards ?? {})) for (const req of [c?.sent?.req, ...(c?.reqs ?? [])]) noteMirrored(req); };
 /** The request a box card was copied to the network by, the "seat" way (an older Core: a plain request to the owner's person seat), from
  *  this Studio's own mirror record; null for a card copied any other way, or never. History reads that request's answer (answerOfRow) when the
@@ -407,6 +417,13 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     const relay = relayOf(words, questionsOf(card.body));
     const w = await post(`/api/queue/${encodeURIComponent(id)}/relayed-answer`, { attributedTo: `${person}@external`, channel: "network-request", ...relay,
       ...(typeof row.tsUpdated === "string" && Number.isFinite(Date.parse(row.tsUpdated)) ? { answeredAt: row.tsUpdated } : {}), actor }).catch(() => null);
+    // The question moved on (handed to another seat) before the answer came back: Core keeps it in the moved card's history only, with no
+    // reply to the asker. That isn't a delivered answer: said once, and the answer stays in the network's Work.
+    if ((w?.status === 200 || w?.status === 201) && w.body?.historyOnly === true) {
+      cards[id] = { ...c, done: { at: iso, historyOnly: true } };
+      once("history-only", "studio-ui: an answer given on the network was kept only in its question's history: the question had moved to another seat (the answer is in the network's Work)");
+      continue;
+    }
     if (w?.status === 200 || w?.status === 201) { cards[id] = { ...c, done: { at: iso, relayed: true } }; relayed.push(id); continue; }
     // Refused because the card was answered here meanwhile (Core never replaces a committed answer): settled by what the card holds, never
     // tried again. The same answer is a retry that already landed; a different one stands, and the network's words stay with its copy.
@@ -436,6 +453,14 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     for (const id of due.slice(0, 10)) {
       const card = await get(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), row = card?.status === 200 ? card.body : null;
       if (!row) continue;
+      // Answered or closed since the list was read: nothing to file.
+      if (CLOSED_STATES.has(row.state)) continue;
+      // Only a card whose network answer Core can take back (relayable); any other stays here, said once.
+      if (!relayable(row, person)) {
+        cards[id] = { ...cards[id], done: { at: iso, kept: "not relayable" } };
+        once("not-relayable", "studio-ui: a question stays in this computer's Needs you only: its answer couldn't come back from the network (it isn't an ordinary question from an agent to this machine's person)");
+        continue;
+      }
       const qs = questionsOf(row), o = open.get(id), attempt = (cards[id].failed ?? 0) + 1, req = mirrorIdOf(id, attempt);
       // Recorded BEFORE Core is asked: a crash between the two leaves it "sent"; the check above finds Core's row, or past LOST_MS none.
       const record = async (/** @type {any} */ sent) => {
@@ -484,8 +509,14 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
   for (const l of log) console.error(l);
   return { person, mirrored, relayed };
 }
-const trimMirror = (/** @type {Record<string, any>} */ cards, /** @type {Set<string>} */ open = new Set()) => Object.fromEntries(Object.entries(cards)
-  .sort((x, y) => Number(open.has(y[0])) - Number(open.has(x[0])) || String(y[1]?.seen ?? "").localeCompare(String(x[1]?.seen ?? ""))).slice(0, CARDS_MAX));
+// Copies still out (sent, not settled) are always kept: they're the only link between a network copy and its card. The cap bounds the rest.
+export const _trimMirror = (/** @type {Record<string, any>} */ c, /** @type {Set<string>} */ o) => trimMirror(c, o);
+const trimMirror = (/** @type {Record<string, any>} */ cards, /** @type {Set<string>} */ open = new Set()) => {
+  const out = Object.entries(cards).filter(([, c]) => c?.sent && !c.done);
+  const rest = Object.entries(cards).filter(([, c]) => !(c?.sent && !c.done))
+    .sort((x, y) => Number(open.has(y[0])) - Number(open.has(x[0])) || String(y[1]?.seen ?? "").localeCompare(String(x[1]?.seen ?? "")));
+  return Object.fromEntries([...out, ...rest.slice(0, Math.max(0, CARDS_MAX - out.length))]);
+};
 
 /** The other people Core lists (its people: `rig gateway human add`), each { id, name }, never this machine's own person. A failed read is
  *  none: nobody else is mailed, nothing is guessed. @param {(p: string) => Promise<any>} get @param {string} person */

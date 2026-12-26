@@ -526,7 +526,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
      *  (whose role "yours", or a person seat whose whose is the owner's). None, or more than one, is null: never guessed. persons: how many
      *  person seats the network lists (anyone of them can answer in the network's Needs you). */
     async ownerPersonSeat() {
-      const t = await team();
+      // A fresh read, never a kept or overdue roster: who's on the network decides whether an answer can be credited.
+      const t = await team(true);
       // Not on the network yet (no binding, or joined and still waiting for its ids): notYet, as askPerson says it.
       if (t.why || !t.team) return { seat: null, why: t.why ?? WHY.none, ...(t.none || t.waiting ? { notYet: true } : {}) };
       const persons = membersOf(t.team).filter((m) => PERSON_SEAT.test(m.session));

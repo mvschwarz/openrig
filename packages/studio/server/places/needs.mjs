@@ -72,6 +72,8 @@ async function ownDecided(c, daemon, cfg, rows, countOnly) {
         const req = copies.get(row.qitemId);
         let copy = null; if (req) { try { copy = await daemon(`/api/queue/${encodeURIComponent(req)}`); } catch { copy = null; } }
         const shown = copy?.status === 200 && copy.body?.qitemId === req ? copy.body : null;
+        // A copy that couldn't be read is an answer not known yet, said as unread (History offers Check again), never "nothing decided".
+        if (req && !shown) recordedUnread++;
         const words = shown ? answerOfRow(shown) : "";
         if (words) it = { ...it, ask: { ...it.ask, recorded: { text: words, at: typeof shown.tsUpdated === "string" ? shown.tsUpdated : null, by: null, provenance: null, reply: null, via: "network" } } };
         // Its copy still open (or unread): the answer can land there without this card changing, so its verdict isn't kept.
@@ -83,7 +85,8 @@ async function ownDecided(c, daemon, cfg, rows, countOnly) {
     }
   }));
   // Rows read in this pass, and (for the count) the rest from what's known.
-  const count = countOnly ? toRead.filter((r) => decidedKnown.get(keyOf(r)) === true).length + selected.filter((r) => !toRead.includes(r) && decidedKnown.get(keyOf(r)) === true).length : items.length;
+  // A decision read in this pass counts whether or not its verdict could be kept (a failed detail read keeps the listed row's choices).
+  const count = countOnly ? items.length + selected.filter((r) => !toRead.includes(r) && decidedKnown.get(keyOf(r)) === true).length : items.length;
   // The read keeps Core's order (newest first), as the list showed it.
   const order = new Map(selected.map((r, i) => [r.qitemId, i]));
   items.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));

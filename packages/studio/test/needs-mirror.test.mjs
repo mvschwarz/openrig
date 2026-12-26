@@ -33,7 +33,8 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
     if (u.pathname === "/api/attention" && !u.searchParams.get("view")) return { status: 200, body: { items: [], perspective: { actingAs: { person: "owner@external" } } } };
     if (u.pathname === "/api/attention") return { status: 200, body: { items: state.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "advisor-lead@kernel", summary: id === A ? "Which opening day?" : id === B ? "Publish the menu?" : "Day and publish?" })) } };
     const id = decodeURIComponent(u.pathname.split("/").pop() ?? "");
-    if (u.pathname.startsWith("/api/queue/") && state.rows[id]) return { status: 200, body: { qitemId: id, ...state.rows[id] } };
+    // A card's own row: an open ask from the Advisor to this machine's person unless the test says otherwise (Core's relay takes only those).
+    if (u.pathname.startsWith("/api/queue/") && state.rows[id]) return { status: 200, body: { qitemId: id, ...(state.items.includes(id) ? { state: "pending", destinationSession: "owner@external", sourceSession: "advisor-lead@kernel" } : {}), ...state.rows[id] } };
     return { status: 404, body: null };
   };
   // Core's relayed-answer: no X-OpenRig-Session and no actor is its 400 (requireSenderIdentity).
@@ -361,4 +362,65 @@ test("a card answered through the mirror reads 'answered on the network by <name
   assert.match(recordedAnswerAttribution(m), /^on the network by Rosa Owner$/);
   const s = toItem(row(relay("slack")), { who: WHO });
   assert.notEqual(s.ask.recorded.via, "network"); assert.doesNotMatch(recordedAnswerAttribution(s), /network/);
+});
+
+// ---- Review fold: fresh roster, eligibility, closed cards, kept copies, history-only relays, ids at start ----
+import { relayable, loadMirrored, _trimMirror } from "../server/places/needs-notify.mjs";
+import { isMirrored } from "../server/places/lib/mirrored.mjs";
+
+test("the person count reads a fresh roster each time: a second person who joins a moment later counts at once", async () => {
+  const NET = "netexample0000000000000000c3", HUB = "lead-agent@my-rig@host-abcd1234", BINDING = "netb-0000example0000000c";
+  const entry = (session, whose) => ({ logicalId: "x.y", session, pod: "x", role: null, runtime: "openrig", kind: "agent", sessionStatus: "remote", activity: "unknown", reportsTo: [], delegatesTo: [],
+    label: "Person", roster: `network-${NET}`, capabilities: [], useWhen: "", caveat: null, participant: { app: "openrig", kind: "agent" }, whose, presence: { lastCallAt: null } });
+  let persons = [entry(SEAT, { role: "yours" })], reads = 0;
+  const get = async (p) => p === "/api/network/bindings" ? { status: 200, body: { bindings: [{ id: BINDING, nodeId: "n1", localSession: BOUND, hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: "active" }], installations: [] } }
+    : /\/peers$/.test(p) ? (reads++, { status: 200, body: { bindingId: BINDING, hubSeat: HUB, team: { rig: { id: "01T", name: NET, displayName: "Example team" }, lead: null, hostedMembers: persons, seats: [entry(HUB, { role: "yours" })] } } }) : { status: 404, body: null };
+  const n = createCoreNetwork({}, { get, post: async () => ({ status: 500 }), lead: BOUND, ownSeats: () => [HUB], secret: Buffer.alloc(32, 7), log: () => {} });
+  assert.equal((await n.ownerPersonSeat()).persons, 1);
+  persons = [...persons, entry("person-fedcba9876543210@n-example01", { role: "member", id: "x1" })];
+  assert.equal((await n.ownerPersonSeat()).persons, 2, "never a kept roster");
+  assert.equal(reads, 2);
+});
+
+test("only an ordinary open ask from an agent to this machine's person is copied; a card closed since the list was read isn't", async (t) => {
+  const ask = { state: "pending", destinationSession: "owner@external", sourceSession: "advisor-lead@kernel", tags: [] };
+  assert.equal(relayable(ask, "owner"), true);
+  for (const [why, row] of [["a conversation's question", { ...ask, destinationSession: "advisor-lead@kernel" }], ["another person's", { ...ask, destinationSession: "sam@external" }],
+    ["from a person", { ...ask, sourceSession: "sam@external" }], ["host pairing", { ...ask, sourceSession: "host-pair@kernel" }], ["a permission request", { ...ask, tags: ["runner-permission"] }],
+    ["a prompt alert", { ...ask, tags: ["wake-prompt-refusal"] }], ["an update", { ...ask, humanIntent: "update" }], ["parked", { ...ask, blockedOn: "x@y" }], ["closed", { ...ask, state: "done" }]])
+    assert.equal(relayable(row, "owner"), false, why);
+  const lines = [], was = console.error; console.error = (...a) => { lines.push(a.join(" ")); }; t.after(() => { console.error = was; });
+  const w = world(t, { items: [A, B] }); w.state.rows[A] = { ...w.state.rows[A], tags: ["runner-permission"] }; w.state.rows[B] = { ...w.state.rows[B], state: "done" };
+  await settled(w);
+  assert.deepEqual(w.state.asks, [], "neither is copied");
+  assert.equal(lines.filter((l) => /its answer couldn't come back from the network/.test(l)).length, 1, "the permission request is said once");
+});
+
+test("trimming the mirror's record never drops a copy still out; the cap bounds the rest", () => {
+  const cards = {};
+  for (let i = 0; i < 600; i++) cards[`qitem-done-${i}`] = { seen: `2026-12-23T00:${String(i % 60).padStart(2, "0")}:00Z`, done: { at: "x" } };
+  cards["qitem-out-old"] = { seen: "2026-01-01T00:00:00Z", sent: { req: "qitem-20261223040300-0123456789abcdef", at: "x" } };
+  const kept = _trimMirror(cards, new Set());
+  assert.ok(kept["qitem-out-old"], "the oldest copy still out is kept");
+  assert.equal(Object.keys(kept).length, 500);
+});
+
+test("a relay Core keeps in a moved question's history only isn't a delivered answer: said once, settled, never called relayed", async (t) => {
+  const lines = [], was = console.error; console.error = (...a) => { lines.push(a.join(" ")); }; t.after(() => { console.error = was; });
+  const w = world(t); await settled(w);
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.state.relay = { status: 200, body: { historyOnly: true } };
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000);
+  assert.deepEqual((await w.pass()).relayed, [], "not relayed");
+  assert.ok(lines.some((l) => /kept only in its question's history/.test(l)));
+  w.at(T0 + MIRROR_SETTLE_MS + 240_000); await w.pass(); assert.equal(w.state.posts.length, 1, "settled: not posted again");
+});
+
+test("the mirror's recorded copies are known to the box's Work at start, whatever the notify loop does", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-mirror-ids-")); t.after(() => { _closeStores(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const cfg = { dataDir: dir }, req = "qitem-20261223040300-00000000000000aa";
+  await storeFor(cfg).update("mirror", (d) => ({ data: { ...d, cards: { [A]: { seen: "x", sent: { req, at: "x" } } } }, result: null }));
+  assert.equal(isMirrored(req), false);
+  loadMirrored(cfg);
+  assert.equal(isMirrored(req), true);
 });
