@@ -184,6 +184,14 @@ if (globalThis.window?.addEventListener) {
   globalThis.window.addEventListener("focus", () => rereadAll(false));
   globalThis.document?.addEventListener?.("visibilitychange", () => { if (globalThis.document.visibilityState === "visible") rereadAll(false); });
 }
+/** A machine's fresh read, or the last good one kept: a refresh that failed (a why and no agents) over agents read before keeps those
+ *  agents and services, with when they were read (lastSeen, so the page says "Showing what it had at"); a good read, empty or not, stands.
+ *  @param {any} prev @param {any} o @param {string | undefined} goodAt */
+export function keepGood(prev, o, goodAt) {
+  if (!o?.why || o.unrouted || (Array.isArray(o.agents) && o.agents.length) || !Array.isArray(prev?.agents) || !prev.agents.length || prev.pending) return o;
+  const at = typeof prev.lastSeen === "string" ? prev.lastSeen : goodAt;
+  return at ? { ...o, agents: prev.agents, ...(Array.isArray(prev.services) ? { services: prev.services } : {}), lastSeen: at } : o;
+}
 /** What has answered so far (null: not yet), the latest-read words, and the reads in flight. @param {any} ctx */
 function dataOf(ctx) {
   let d = shared.get(ctx.api);
@@ -209,17 +217,26 @@ function dataOf(ctx) {
   // machine shows without a reload. The reads are the kept ones (machines.mjs KEEP_MS), so this asks each machine at most once per KEEP_MS.
   // Each machine is replaced as its read lands; a list that failed keeps the machines shown (never blanks them), and nothing that didn't change
   // redraws.
+  // A refresh that fails for one machine keeps its last good agents (keepGood), said as of when they were read: goodAt is when each machine
+  // last read well here.
   let othersFlight = /** @type {Promise<void> | null} */ (null);
+  /** @type {Map<string, string>} */ const goodAt = new Map();
+  const noteGood = (/** @type {any} */ o) => { if (o?.machine?.id && !o.why && !o.pending && !o.unrouted) goodAt.set(o.machine.id, new Date(Date.now()).toISOString()); };
+  const prevOf = (/** @type {string} */ id) => (Array.isArray(d.others) ? d.others.find((/** @type {any} */ x) => x?.machine?.id === id) : undefined);
   const othersAgain = () => {
     if (othersFlight || !Array.isArray(d.others)) return;
-    const put = (/** @type {any} */ o) => {
-      if (!Array.isArray(d.others) || !o?.machine?.id) return;
-      const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === o.machine.id);
-      if (i < 0 || JSON.stringify(d.others[i]) === JSON.stringify(o)) return;
+    const put = (/** @type {any} */ fresh) => {
+      if (!Array.isArray(d.others) || !fresh?.machine?.id) return;
+      const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === fresh.machine.id);
+      if (i < 0) return;
+      const o = keepGood(d.others[i], fresh, goodAt.get(fresh.machine.id)); noteGood(fresh);
+      if (JSON.stringify(d.others[i]) === JSON.stringify(o)) return;
       const next = [...d.others]; next[i] = o; d.others = next; bumpAll();
     };
-    othersFlight = otherMachinesAgents(ctx, undefined, put).then((o) => {
-      if (!Array.isArray(o) || (/** @type {any} */ (o).listWhy && Array.isArray(d.others) && d.others.length)) return;
+    othersFlight = otherMachinesAgents(ctx, undefined, put).then((got) => {
+      if (!Array.isArray(got) || (/** @type {any} */ (got).listWhy && Array.isArray(d.others) && d.others.length)) return;
+      const o = Object.assign(got.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), /** @type {any} */ (got).listWhy ? { listWhy: /** @type {any} */ (got).listWhy } : {});
+      for (const x of got) noteGood(x);
       if (JSON.stringify(o) !== JSON.stringify(d.others)) { d.others = o; bumpAll(); }
     }, () => {}).finally(() => { othersFlight = null; });
   };
@@ -231,6 +248,7 @@ function dataOf(ctx) {
   otherMachinesAgents(ctx, undefined, (o) => {
     if (!Array.isArray(d.others) || !o?.machine?.id) return;
     const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === o.machine.id);
+    noteGood(o);
     if (i >= 0 && (d.others[i]?.pending || seeded.has(o.machine.id))) { seeded.delete(o.machine.id); const next = [...d.others]; next[i] = o; d.others = next; bumpAll(); }
   }, (ms, _why, unrouted = []) => {
     if (d.others !== null || !Array.isArray(ms) || (!ms.length && !unrouted.length)) return;
@@ -240,7 +258,7 @@ function dataOf(ctx) {
       if (was) { seeded.add(m.id); return was; }
       return { machine: { id: m.id, name: m.name }, agents: [], pending: true };
     }).concat(unrouted); bumpAll();
-  }).then((o) => { d.others = o; bumpAll(); }, () => { d.others = []; bumpAll(); });
+  }).then((o) => { for (const x of o) noteGood(x); d.others = o; bumpAll(); }, () => { d.others = []; bumpAll(); });
   if (!noNetwork(ctx)) Promise.resolve(networkList(ctx)).then((v) => { d.net = v; bumpAll(); }, () => { d.net = { ok: false }; bumpAll(); });
   Promise.resolve(ctx.api("/api/places/needs/items")).then((v) => { d.needs = v; bumpAll(); }, () => {});
   // No "<N> waiting for it" on Studio's chat-agent cards in v1: Studio can count only its own requests, and a number
