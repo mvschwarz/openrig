@@ -312,3 +312,22 @@ test("a Standing decision linked to a row outside its area isn't that work's own
   assert.deepEqual(untagged.own.map((d) => d.id), [ELSE.id]);
   assert.deepEqual(inside.own.map((d) => d.id), [ELSE.id]);
 });
+
+// A one-time network decision cited on a row (rig stream act <id> --work <row>) is that row's own only when the row is the network's:
+// cited on another network's row, or one from no network, it isn't listed as decided for that work. The rig check holds here too.
+test("a cited one-time network decision is listed only for that network's rows; a network decision naming a rig needs that rig", () => {
+  const ONE = rec({ id: "decision-20261225-1003-refund-once", title: "Refund once", decision: "Refund order 1182", kind: "one-time", reason: null, words: null,
+    scope: { network: "net_harbor" }, source: { network: "net_harbor", via: "chat", app: null } });
+  const work = [
+    { row: "qitem-net", chain: ["qitem-net"], scope: { network: "net_harbor", rig: "bakery" } },
+    { row: "qitem-other", chain: ["qitem-other"], scope: { network: "net_other", rig: "bakery" } },
+    { row: "qitem-own", chain: ["qitem-own"], scope: { project: "importer", rig: "bakery" } }];
+  const cites = new Map([[ONE.id, new Set(["qitem-net", "qitem-other", "qitem-own"])]]);
+  const out = forWork([{ ...ONE, status: "active" }], work, cites);
+  assert.deepEqual(out.map((w) => w.own.map((d) => d.id)), [[ONE.id], [], []]);
+  // A local one-time decision cited anywhere is unchanged.
+  const LOCAL = rec({ id: "decision-20261225-1004-local", kind: "one-time" });
+  assert.deepEqual(forWork([{ ...LOCAL, status: "active" }], work, new Map([[LOCAL.id, new Set(["qitem-own"])]])).map((w) => w.own.length), [0, 0, 1]);
+  assert.equal(covers({ network: "net_harbor", project: "importer", rig: "greystone" }, { network: "net_harbor", project: "importer", rig: "bakery" }), false);
+  assert.equal(covers({ network: "net_harbor", project: "importer", rig: "greystone" }, { network: "net_harbor", project: "importer", rig: "greystone" }), true);
+});

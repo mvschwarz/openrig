@@ -815,3 +815,16 @@ test("a network's decision: an agent with that network's work uses it, the detai
   const now = recOfId(core, ch.body.decision.id);
   assert.deepEqual([now.kind, now.scope, now.replaces], ["standing", { network: "net_harbor" }, id]);
 });
+
+// A Standing network decision that also names a work node, given a new reach within it, keeps its network: it stays that network's work's
+// decision, never one for every network's (and no network's) work in that project.
+test("changing where a network's decision applies keeps its network", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = "decision-20261225-1005-refund-window";
+  await core.d.post("/api/stream/emit", { streamItemId: id, sourceSession: "maya@external", format: "json", hintType: "decision", hintTags: ["decision", "network:net_harbor"],
+    body: JSON.stringify({ schema: "openrig.decision/v1", id, title: "Refund window", decision: "Keep it at 30 days", reason: "", kind: "standing",
+      decidedBy: { name: "Rosa", entityId: "con_rosa" }, at: "2026-12-25T10:05:00.000Z", scope: { network: "net_harbor", project: "importer", mission: "m1" }, words: "" }) });
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", reach: "project" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  assert.deepEqual(recOfId(core, ch.body.decision.id).scope, { project: "importer", network: "net_harbor" });
+});

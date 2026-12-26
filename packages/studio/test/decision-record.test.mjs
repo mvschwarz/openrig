@@ -152,3 +152,18 @@ test("a reach within the ask's area; asked-in round-trips; a mission with no pro
   assert.equal(kernel.ok, true); assert.deepEqual(toApi(kernel.rec).askedIn, { mission: "m", slice: "s" });
   assert.equal(validate({ ...rec, "asked-in": "/" }).ok, false); assert.equal(validate({ ...rec, "asked-in": "//s" }).ok, false);
 });
+
+// A network and a rig together: both hold, as a network and a project do (a combined scope can be written by any local writer).
+// A network's id is the binding's (one word of up to 200 characters, any punctuation), kept exactly as the connector copies it.
+test("a network's decision that also names a rig covers only that rig's work from the network; any binding id is a network", () => {
+  assert.equal(covers({ network: "net_harbor", project: "importer", rig: "greystone" }, { network: "net_harbor", project: "importer", rig: "bakery" }), false);
+  assert.equal(covers({ network: "net_harbor", project: "importer", rig: "greystone" }, { network: "net_harbor", project: "importer", rig: "greystone" }), true);
+  assert.equal(covers({ network: "net_harbor", rig: "greystone" }, { network: "net_harbor", rig: "bakery" }), false);
+  // Without a network, unchanged: a work node decides, and a rig is the fallback area.
+  assert.equal(covers({ project: "importer", rig: "greystone" }, { project: "importer", rig: "bakery" }), true);
+  for (const id of ["net:harbor", "net/harbor+1", "n".repeat(200)]) {
+    const v = validate({ ...base(), network: id });
+    assert.equal(v.ok, true, `${id}: ${v.why}`); assert.equal(toApi(v.rec).scope.network, id);
+  }
+  for (const id of ["two words", "n".repeat(201)]) assert.equal(validate({ ...base(), network: id }).ok, false);
+});
