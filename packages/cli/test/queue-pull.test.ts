@@ -1175,7 +1175,10 @@ describe("rig queue pull: paging past what this host doesn't accept", () => {
 
     expect(pages).toBe(PULL_MAX_PAGES);
     expect(e).toMatchObject({ outcome: "pulled", listed: PULL_MAX_PAGES, accepted: PULL_MAX_PAGES, acked });
-    expect(e.error).toContain(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, and the next pull ${resume}`);
+    expect(e.cursorNote).toContain(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, and the next pull ${resume}`);
+    // A sender with no host id keeps its items unacknowledged: that note still needs attention and stays in `error`.
+    if (senderHostId === null) expect(e.error).toContain("each item listed was delivered here as its own row and not acknowledged");
+    else expect(e.error).toBeUndefined();
     expect(w.cursors.get("vm-a", "laptop-host")).toEqual(senderHostId === null
       ? undefined : { after: `qitem-page-${PULL_MAX_PAGES}`, senderHostId });
   });
@@ -1210,7 +1213,9 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     expect(first.lists).toHaveLength(PULL_MAX_PAGES);
     expect(first.lists[0]).toEqual({ for: "laptop-host", limit, after: undefined });
     expect(first.e).toMatchObject({ outcome: "pulled", listed: cap, accepted: 0, acked: 0 });
-    expect(first.e.error).toContain("the next pull continues from there");
+    // Every item was refused, so the entry needs attention; the page-limit note is reported apart from that.
+    expect(first.e.error).toBe("some items were not accepted or not acknowledged; they stay staged on the sender");
+    expect(first.e.cursorNote).toContain("the next pull continues from there");
     expect(w.local.rows).toEqual([]);
     expect(w.cursors.get("vm-a", "laptop-host")).toEqual({ after: refused[cap - 1], senderHostId: "host-a" });
 
@@ -1285,7 +1290,8 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
 
     expect(lists.map((l) => l.after)).toEqual(["qitem-gone", undefined]);
     expect(e).toMatchObject({ outcome: "pulled", senderHostId: "host-a", listed: 2, accepted: 2, acked: 2 });
-    expect(e.error).toBe("the sender doesn't know qitem-gone, where the last pull stopped; listed from the first page");
+    expect(e.cursorNote).toBe("the sender doesn't know qitem-gone, where the last pull stopped; listed from the first page");
+    expect(e.error).toBeUndefined();
     expect(w.cursors.saved.has("vm-a")).toBe(false);
   });
 
@@ -1368,7 +1374,8 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
 
     expect(lists.map((l) => l.after)).toEqual([undefined]);
     expect(e).toMatchObject({ outcome: "pulled", accepted: 2, acked: 2 });
-    expect(e.error).toBe("couldn't read where the last pull stopped (EACCES); listed from the first page; " +
+    expect(e.error).toBeUndefined();
+    expect(e.cursorNote).toBe("couldn't read where the last pull stopped (EACCES); listed from the first page; " +
       "couldn't save where this pull stopped (EROFS); the next pull may start from an earlier page");
     expect(vmA.awaiting()).toEqual([]);
 
@@ -1379,7 +1386,8 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     const again = await pull(w, vmA);
     expect(again.lists.map((l) => l.after)).toEqual(["qitem-a1"]);
     expect(again.e).toMatchObject({ outcome: "pulled", accepted: 1, acked: 1 });
-    expect(again.e.error).toBe("couldn't save where this pull stopped (EROFS); the next pull may start from an earlier page");
+    expect(again.e.error).toBeUndefined();
+    expect(again.e.cursorNote).toBe("couldn't save where this pull stopped (EROFS); the next pull may start from an earlier page");
   });
 });
 

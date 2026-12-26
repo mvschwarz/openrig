@@ -204,6 +204,9 @@ export interface PullEntryReport {
   /** This home's daemon accepted items without confirming the home the start check found (an older OpenRig): delivery
    *  went on as before, with the start check only. */
   homeCheckFinding?: string;
+  /** Where the last pull stopped couldn't be read or saved, the sender didn't know it or was another sender, or the pull
+   *  hit its page limit: the pull went on and delivered, so this alone doesn't need attention and isn't in `error`. */
+  cursorNote?: string;
   listed: number;
   accepted: number;
   alreadyAccepted: number;
@@ -289,6 +292,9 @@ async function pullEntry(deps: QueuePullDeps, entry: PullSourceEntry, selfId: st
     return { ...report, outcome: "failed", error: "this host's id is unknown, so the sender can't tell which rows are for it; set queue_pull_as on the entry" };
   }
   const notes: string[] = [];
+  // Notes about the cursor and the page limit are reported in `cursorNote`, apart from the notes that need attention.
+  const cursorNotes = new Set<string>();
+  const cursorNote = (text: string): void => { notes.push(text); cursorNotes.add(text); };
   const receiver = report.receiver;
   // Where the last pull stopped. A store that can't be read means the first page.
   let saved: PullCursor | undefined;
@@ -297,7 +303,7 @@ async function pullEntry(deps: QueuePullDeps, entry: PullSourceEntry, selfId: st
     saved = deps.cursorStore.get(entry.id, receiver);
   } catch (err) {
     storeUnread = true;
-    notes.push(`couldn't read where the last pull stopped (${(err as Error).message}); listed from the first page`);
+    cursorNote(`couldn't read where the last pull stopped (${(err as Error).message}); listed from the first page`);
   }
   let cursor = saved?.after;
   // Until a first page answers, preserve a saved cursor after a transport failure.
@@ -310,7 +316,7 @@ async function pullEntry(deps: QueuePullDeps, entry: PullSourceEntry, selfId: st
     try {
       deps.cursorStore.set(entry.id, receiver, next);
     } catch (err) {
-      notes.push(`couldn't save where this pull stopped (${(err as Error).message}); the next pull may start from an earlier page`);
+      cursorNote(`couldn't save where this pull stopped (${(err as Error).message}); the next pull may start from an earlier page`);
     }
   };
   const fail = (outcome: PullEntryOutcome, error: string): PullEntryReport => {
@@ -330,7 +336,7 @@ async function pullEntry(deps: QueuePullDeps, entry: PullSourceEntry, selfId: st
     }
     if (page === 1 && cursor !== undefined && remoteErrorCode(listing) === "pull_cursor_unknown") {
       // The sender no longer knows where the last pull stopped (it was reset, say): this pull lists from the first page.
-      notes.push(`the sender doesn't know ${cursor}, where the last pull stopped; listed from the first page`);
+      cursorNote(`the sender doesn't know ${cursor}, where the last pull stopped; listed from the first page`);
       cursor = undefined;
       page -= 1;
       continue;
@@ -359,7 +365,7 @@ async function pullEntry(deps: QueuePullDeps, entry: PullSourceEntry, selfId: st
     if (page === 1) {
       if (cursor !== undefined && pageSender !== saved?.senderHostId) {
         // A listing has no delivery side effects. Discard the stale page before accepting or acknowledging anything.
-        notes.push("the saved cursor belongs to a different sender; listed from the first page");
+        cursorNote("the saved cursor belongs to a different sender; listed from the first page");
         cursor = undefined;
         page -= 1;
         continue;
@@ -393,7 +399,7 @@ async function pullEntry(deps: QueuePullDeps, entry: PullSourceEntry, selfId: st
     resumeAfter = next;
     if (page >= PULL_MAX_PAGES) {
       const limitNote = `stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender`;
-      notes.push(resumeSender === null
+      cursorNote(resumeSender === null
         ? `${limitNote}, and the next pull starts from the first page. If those rows stay staged, later pulls cannot reach the rest until the sender reports its id`
         : `${limitNote}, and the next pull continues from there`);
       break;
@@ -405,7 +411,9 @@ async function pullEntry(deps: QueuePullDeps, entry: PullSourceEntry, selfId: st
   if (unsettled) notes.unshift("some items were not accepted or not acknowledged; they stay staged on the sender");
   // Delivered, but a person should check them: the pull needs attention.
   if (report.items.some((i) => i.possibleDuplicateOf)) notes.push("some items arrived as their own rows beside a possible duplicate; check them");
-  if (notes.length > 0) report.error = notes.join("; ");
+  const attention = notes.filter((n) => !cursorNotes.has(n));
+  if (attention.length > 0) report.error = attention.join("; ");
+  if (cursorNotes.size > 0) report.cursorNote = notes.filter((n) => cursorNotes.has(n)).join("; ");
   return report;
 }
 
@@ -548,6 +556,7 @@ export function formatQueuePullReport(report: QueuePullReport): string {
     lines.push(e.error ? `${head} (${e.error})` : head);
     if (e.configFinding) lines.push(`  configuration: ${e.configFinding}`);
     if (e.homeCheckFinding) lines.push(`  home check: ${e.homeCheckFinding}`);
+    if (e.cursorNote) lines.push(`  cursor: ${e.cursorNote}`);
     for (const i of e.items) {
       if (i.outcome === "accepted" || i.outcome === "already-accepted") {
         const unacked = e.senderHostId === null ? ", not acknowledged (the sender's identity is unknown)" : ", not acknowledged yet";
