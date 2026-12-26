@@ -697,6 +697,23 @@ test("the open Agents page reads the other machines again on its tick, so an age
   } finally { Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
 });
 
+// A network-only machine's page shows no resource tiles, so nothing reads them: its id routes nowhere.
+test("a network-only machine's page reads no resources", async () => {
+  forgetMachines();
+  const asked = /** @type {string[]} */ ([]);
+  const ctx = ctxOf({ api: async (p) => { asked.push(p); return p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+    : p === "/api/places/machines/" ? { machines: [], unrouted: [{ id: "h1", machineId: "h1", name: "Hosted machine 1", kind: "hosted" }] }
+    : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {}; } });
+  const el = fakeEl({}), ac = new AbortController();
+  const p = agentsMain(el, { in: "loc:m:directory:h1", view: "cards", size: "" }, ctx, ac.signal);
+  for (let i = 0; i < 100 && !/data-network-only/.test(el.innerHTML); i++) await new Promise((r) => setTimeout(r, 5));
+  await new Promise((r) => setTimeout(r, 20));
+  ac.abort(); await p.catch(() => {});
+  assert.match(el.innerHTML, /data-network-only/, "its page is drawn");
+  assert.deepEqual(asked.filter((x) => x.startsWith("/api/places/resources/")), [], "no resource read for it");
+  forgetMachines();
+});
+
 test("multi-machine regressions: an added machine's page adds no location; another machine's unread rigs are named; a failed machine list is said", async () => {
   const { buildModel } = await import("../web/places/agents/locations.mjs");
   const m = buildModel({ hereName: "desk", agents: [], others: [{ machine: { id: "m2", name: "box two" }, agents: [], unreadRigs: ["research", "ops"] }] });
