@@ -400,7 +400,19 @@ export const hhmm = (iso) => { const d = new Date(iso); return Number.isNaN(d.ge
  *  why, unrouted) gets the list first, with the network-only machines (nothing to read for them). The machine carries its page (its own Studio) when home's host entry names one. Reads are the kept ones (KEEP_MS).
  *  @returns {Promise<any[] & { listWhy?: string }>} */
 export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => void) | undefined} */ onMachine = undefined, /** @type {((ms: any[], why: string, unrouted: any[]) => void) | undefined} */ onList = undefined) {
-  const list = await readKept(ctx, "/api/places/machines/", signal);
+  // With a signal, each read ends when it aborts (a refresh bounds its reads, so one machine that never answers can't hold it): an aborted
+  // machine read comes back as can't reach, never as a good read with no agents.
+  const read = (/** @type {string} */ path) => {
+    const f = readKept(ctx, path, signal);
+    if (!signal) return f;
+    if (signal.aborted) return Promise.resolve(null);
+    return new Promise((res, rej) => {
+      const off = () => res(null);
+      signal.addEventListener("abort", off, { once: true });
+      f.then((v) => { signal.removeEventListener("abort", off); res(v); }, (e) => { signal.removeEventListener("abort", off); rej(e); });
+    });
+  };
+  const list = await read("/api/places/machines/");
   // A list that failed (no answer, ok:false, no array, or the server's own 'why') is said with the local rows, never dropped.
   const failed = !list || list.ok === false || !Array.isArray(list.machines) || (typeof list.why === "string" && list.why !== "");
   const ms = !failed ? list.machines : Array.isArray(list?.machines) ? list.machines : [];
@@ -416,7 +428,7 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
   }
   onList?.(ms, listWhy, unrouted);
   const out = await Promise.all(ms.map(async (m) => {
-    const r = await readKept(ctx, `/api/places/machines/${encodeURIComponent(m.id)}/agents`, signal);
+    const r = await read(`/api/places/machines/${encodeURIComponent(m.id)}/agents`), cut = r === null && !!signal?.aborted;
     const agents = r && r.ok !== false && Array.isArray(r.agents) ? r.agents : [];
     const rigs = Array.isArray(r?.unreadRigs) ? r.unreadRigs.filter((x) => typeof x === "string" && x).slice(0, 20) : [];
     // Its services (terminal and infrastructure seats): the tree shows them, never counted or listed as agents.
@@ -427,7 +439,7 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     // Its own host id (Core's machineId) rides along too: the network names its seats by it (<seat>@<host id>), so the same seat isn't
     // listed twice, once from this read and once from the network's.
     const own = typeof m.machineId === "string" && /^[\w.-]{1,80}$/.test(m.machineId) ? { machineId: m.machineId } : {};
-    const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link, ...own }, agents, ...(r?.why || r?.ok === false ? { why: r?.why || MWORDS.cant(m.name) } : {}),
+    const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link, ...own }, agents, ...(r?.why || r?.ok === false || cut ? { why: r?.why || MWORDS.cant(m.name) } : {}),
       ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}) };
     if (!signal?.aborted) onMachine?.(o);
     return o;

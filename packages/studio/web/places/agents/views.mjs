@@ -184,6 +184,8 @@ if (globalThis.window?.addEventListener) {
   globalThis.window.addEventListener("focus", () => rereadAll(false));
   globalThis.document?.addEventListener?.("visibilitychange", () => { if (globalThis.document.visibilityState === "visible") rereadAll(false); });
 }
+/** How long a refresh of the other machines waits on any one read (the server bounds each by Core's own wait, well under this). */
+export const OTHERS_READ_MS = 45_000;
 /** A machine's fresh read, or the last good one kept: a refresh that failed (a why and no agents) over agents read before keeps those
  *  agents and services, with when they were read (lastSeen, so the page says "Showing what it had at"); a good read, empty or not, stands.
  *  @param {any} prev @param {any} o @param {string | undefined} goodAt */
@@ -233,7 +235,9 @@ function dataOf(ctx) {
       if (JSON.stringify(d.others[i]) === JSON.stringify(o)) return;
       const next = Object.assign([...d.others], d.others.listWhy ? { listWhy: d.others.listWhy } : {}); next[i] = o; d.others = next; bumpAll();
     };
-    othersFlight = otherMachinesAgents(ctx, undefined, put).then((got) => {
+    // Bounded: a read Studio never answers ends after OTHERS_READ_MS (its machine keeps its last good agents), so the next tick reads again.
+    const bound = new AbortController(), timer = setTimeout(() => bound.abort(), OTHERS_READ_MS);
+    othersFlight = otherMachinesAgents(ctx, bound.signal, put).then((got) => {
       if (!Array.isArray(got) || !Array.isArray(d.others)) return;
       // The list's failure (listWhy) is compared on its own: JSON leaves an array's own properties out, so "[]" failing and "[]" read
       // would look alike. A failed list keeps the machines shown and says so; a list read again clears it.
@@ -242,7 +246,7 @@ function dataOf(ctx) {
       const o = Object.assign(got.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), why ? { listWhy: why } : {});
       for (const x of got) noteGood(x);
       if (why !== was || JSON.stringify(o) !== JSON.stringify(d.others)) { d.others = o; bumpAll(); }
-    }, () => {}).finally(() => { othersFlight = null; });
+    }, () => {}).finally(() => { clearTimeout(timer); othersFlight = null; });
   };
   // Each machine as its own read lands (one frozen machine held the whole page in Loading): the list first, each machine
   // "still reading" until it answers, then its agents. The final answer replaces them all.

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 import { buildModel, networkLocationOf, parseScope, rowsIn, LWORDS, inFilter, stateCounts, needsLook, quietOffline, LOST_RECENT_MS, asksFrom, pairedName } from "../web/places/agents/locations.mjs";
-import { treeTpl, tableTpl, cardsTpl, graphTpl, locationTpl, agentsMain, _othersListWhy, agentsLink, reachWords, reachHref, openComputer, VWORDS, scheduleLine, zoneWords, drillTop, drillTpl } from "../web/places/agents/views.mjs";
+import { treeTpl, tableTpl, cardsTpl, graphTpl, locationTpl, agentsMain, _othersListWhy, _forgetLast, agentsLink, reachWords, reachHref, openComputer, VWORDS, scheduleLine, zoneWords, drillTop, drillTpl } from "../web/places/agents/views.mjs";
 import { forgetMachines } from "../web/places/agents/machines.mjs";
 import { reachState, NOT_REACHABLE, BLOCKED, OPEN_TO_CHECK } from "../web/shell/reach.mjs";
 import agentsPlace from "../web/places/agents/index.mjs";
@@ -732,7 +732,7 @@ test("a network-only machine shows while a paired machine's read is still out", 
 // A refresh that fails (Studio didn't answer for that machine) keeps the machine's last good agents, said as of when, never blanks them;
 // a good read with no agents still clears them.
 test("a failed refresh of another machine keeps its last good agents; a good empty read clears them", async () => {
-  forgetMachines();
+  forgetMachines(); _forgetLast();
   let clock = 0, mode = "good", failedReads = 0;
   const ac = new AbortController();
   const realNow = Date.now, realSet = globalThis.setTimeout;
@@ -764,7 +764,7 @@ test("a failed refresh of another machine keeps its last good agents; a good emp
 // and goes once the list reads again, even when it then lists no machines.
 test("a machine list that fails, then reads again, says so and then stops saying so, whatever the machines", async () => {
   for (const [before, after, want] of [["failing", "none", [true, false]], ["one", "failing", [false, true]]]) {
-    forgetMachines();
+    forgetMachines(); _forgetLast();
     let clock = 0, mode = before, listReads = 0;
     const ac = new AbortController(), realNow = Date.now, realSet = globalThis.setTimeout;
     Date.now = () => realNow() + clock;
@@ -792,8 +792,8 @@ test("a machine list that fails, then reads again, says so and then stops saying
 // One machine whose read never answers doesn't hold the others' refresh: the reads of a refresh are bounded (OTHERS_READ_MS), so the next
 // tick reads the rest again.
 test("a machine whose read never answers doesn't stop the other machines from refreshing", async () => {
-  forgetMachines();
-  let clock = 0, started = false;
+  forgetMachines(); _forgetLast();
+  let clock = 0, started = false, boxReads = 0;
   const ac = new AbortController(), realNow = Date.now, realSet = globalThis.setTimeout;
   Date.now = () => realNow() + clock;
   globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : ms === 45_000 ? realSet(() => { clock += 46_000; fn(...a); }, 30) : realSet(fn, ms, ...a);
@@ -801,13 +801,13 @@ test("a machine whose read never answers doesn't stop the other machines from re
     const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
     const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
       : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }, { id: "stuck", name: "Stuck box" }] }
-      : p === "/api/places/machines/box-1/agents" ? { agents: [box("box-lead"), ...(started ? [box("box-newcomer")] : [])] }
+      : p === "/api/places/machines/box-1/agents" ? (boxReads++, { agents: [box("box-lead"), ...(started ? [box("box-newcomer")] : [])] })
       : p === "/api/places/machines/stuck/agents" ? new Promise(() => {})
       : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
     const el = fakeEl({});
     const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
-    for (let i = 0; i < 100 && !/box-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
-    assert.match(el.innerHTML, /box-lead/);
+    for (let i = 0; i < 100 && !(boxReads && /box-lead/.test(el.innerHTML)); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /box-lead/); assert.equal(boxReads, 1, "drawn from its first read");
     started = true;
     for (let i = 0; i < 400 && !/box-newcomer/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
     ac.abort(); await p.catch(() => {});
