@@ -110,8 +110,9 @@ export interface RemoteRawOptions extends RemoteJsonDeps {
    *  a byte range). Absent: none, as before. */
   headers?: Record<string, string>;
   /** Opt-in: "stream" returns the answer's bytes untouched as they arrive (`bodyStream`), never decoded or gathered first, for
-   *  a file's raw bytes. `timeoutMs` then covers the far answer's headers; after them, the stream fails if no bytes arrive for
-   *  `timeoutMs` at a time (a stalled answer), and cancelling it aborts the far request. */
+   *  a file's raw bytes. `timeoutMs` then covers the far answer's headers; after them, the stream fails if a read waits more than
+   *  `timeoutMs` for the far side's next bytes (a stalled answer; a reader that pauses is never cut), and cancelling it aborts the
+   *  far request. */
   as?: "text" | "stream";
 }
 
@@ -319,8 +320,9 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
     return kept;
   };
   if (opts.as === "stream") {
-    // The headers came within the deadline. From here the deadline is a stall guard: re-armed on every chunk, it aborts the far
-    // request when nothing arrives for timeoutMs, which fails the stream. A reader that cancels aborts the far request too.
+    // The headers came within the deadline. From here the deadline is a stall guard: it runs while a read waits on the far side
+    // (and from the start until the first read, so a stream nobody reads is let go), and aborts the far request when that wait passes
+    // timeoutMs, which fails the stream. It never runs while the reader isn't asking. A reader that cancels aborts the far request too.
     clearTimeout(timer);
     const contentType = res.headers.get("content-type") ?? "application/json";
     const headers = headersOf();
@@ -334,10 +336,12 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
     const bodyStream = new ReadableStream<Uint8Array>({
       start: () => { arm(); },
       pull: async (out) => {
+        // The guard runs while a read waits on the far side (and from the start until the first read), never while the reader isn't asking.
+        arm();
         try {
           const { done, value } = await reader.read();
-          if (done) { clearTimeout(stall); out.close(); return; }
-          arm();
+          clearTimeout(stall);
+          if (done) { out.close(); return; }
           out.enqueue(value);
         } catch (err) {
           clearTimeout(stall);

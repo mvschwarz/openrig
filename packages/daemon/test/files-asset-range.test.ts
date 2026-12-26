@@ -7,7 +7,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, realpathSync, readdirSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { filesRoutes } from "../src/routes/files.js";
@@ -71,6 +71,24 @@ describe("GET /api/files/asset — Range + render opt-in", () => {
     const wholeParts = await pieces(whole);
     expect(wholeParts.length).toBeGreaterThan(1);
     expect(Buffer.concat(wholeParts).equals(big)).toBe(true);
+  });
+
+  // A HEAD gets the GET's headers with no body: the file is never left open by a body nobody reads (Linux: the process's open files).
+  it("a HEAD leaves the file closed, for a range and for the whole file", async () => {
+    // Large enough that a read stream would stop at its buffer and wait for a reader, holding the file open.
+    writeFileSync(join(root, "media", "long.mp4"), Buffer.alloc(1024 * 1024, 3));
+    const real = realpathSync(join(root, "media", "long.mp4"));
+    const openOnFile = () => readdirSync("/proc/self/fd").filter((fd) => { try { return readlinkSync(`/proc/self/fd/${fd}`) === real; } catch { return false; } }).length;
+    for (let i = 0; i < 10; i++) {
+      const ranged = await app.request(url("media/long.mp4"), { method: "HEAD", headers: { Range: "bytes=0-524287" } });
+      expect(ranged.status).toBe(206);
+      expect(ranged.headers.get("Content-Length")).toBe("524288");
+      const whole = await app.request(url("media/long.mp4"), { method: "HEAD" });
+      expect(whole.status).toBe(200);
+      expect(whole.headers.get("Content-Length")).toBe(String(1024 * 1024));
+    }
+    await new Promise((r) => setTimeout(r, 200));
+    expect(openOnFile()).toBe(0);
   });
 
   it("serves interior and open-ended ranges with the correct byte slice", async () => {

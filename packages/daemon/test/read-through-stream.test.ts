@@ -67,6 +67,19 @@ describe("remoteRawRequest streams a file's bytes", () => {
     expect(far.seen[0]!.range).toBe("bytes=0-");
   });
 
+  it("a reader that stops taking bytes for longer than the stall span isn't cut: the guard covers the far side, not the reader", async () => {
+    const far = farServer({ chunks: 4, size: 16_384, gapMs: 30 });
+    await listening(far.server);
+    const res = await remoteRawRequest({ id: "far", transport: "http", url: far.url() }, "/api/files/asset", { timeoutMs: 150, env: {}, as: "stream" });
+    if (!res.ok || !("bodyStream" in res)) throw new Error("no stream");
+    const reader = res.bodyStream.getReader();
+    let got = (await reader.read()).value!.byteLength;
+    // A paused video, or a player that has buffered ahead: nothing is asked for three times the stall span.
+    await new Promise((r) => setTimeout(r, 500));
+    for (;;) { const { done, value } = await reader.read(); if (done) break; got += value.byteLength; }
+    expect(got).toBe(4 * 16_384);
+  });
+
   it("a far answer that stops sending fails the stream after the stall span, and the far request is closed", async () => {
     // It promises 4 KiB, sends 1 KiB, then nothing more.
     const far = farServer({ chunks: 1, size: 1024, gapMs: 10, hold: true, headers: { "Content-Length": "4096" } });

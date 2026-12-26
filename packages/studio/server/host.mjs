@@ -4096,6 +4096,8 @@ export async function pipeBody(res, body) {
   const rd = body.getReader();
   let left = false;
   const leave = () => { left = true; rd.cancel().catch(() => {}); };
+  // A browser that left before this began (an abandoned seek while Core's answer began): its close has already fired.
+  if (res.destroyed) { leave(); return; }
   res.once("close", leave);
   try {
     for (;;) {
@@ -4103,8 +4105,8 @@ export async function pipeBody(res, body) {
       if (done) break;
       // The browser's side is full: read nothing more from Core until it drains (or the browser goes away), so a slow reader
       // never makes this process hold a whole file.
-      if (res.write(value) === false && !left) await new Promise((resolve) => { const go = () => { res.off("drain", go); res.off("close", go); resolve(undefined); }; res.once("drain", go); res.once("close", go); });
-      if (left) return;
+      if (res.write(value) === false && !left && !res.destroyed) await new Promise((resolve) => { const go = () => { res.off("drain", go); res.off("close", go); resolve(undefined); }; res.once("drain", go); res.once("close", go); });
+      if (left || res.destroyed) { leave(); return; }
     }
     res.end();
   } catch { res.destroy(); } finally { res.off("close", leave); }

@@ -40,3 +40,14 @@ test("pipeBody writes no more while the browser's side is full, and goes on when
   assert.equal(res.written, 3);
   assert.equal(res.ended, true);
 });
+
+test("pipeBody settles at once and cancels Core's answer when the browser left before piping began (an abandoned seek)", async () => {
+  let cancelled = false, reads = 0;
+  const body = new ReadableStream({ pull(c) { reads++; c.enqueue(new Uint8Array(8)); }, cancel() { cancelled = true; } }, { highWaterMark: 0 });
+  // The browser's request was dropped while Studio waited for Core's answer to begin: its close has already fired.
+  const res = Object.assign(new EventEmitter(), { destroyed: true, write() { return false; }, end() {}, destroy() {} });
+  const settled = await Promise.race([pipeBody(res, body).then(() => "settled"), new Promise((r) => setTimeout(() => r("still waiting"), 500))]);
+  assert.equal(settled, "settled");
+  assert.equal(cancelled, true, "Core's answer is cancelled, so its far request is aborted");
+  assert.ok(reads <= 1);
+});

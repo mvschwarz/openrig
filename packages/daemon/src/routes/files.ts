@@ -293,7 +293,8 @@ export function filesRoutes(): Hono {
         }
         const boundedEnd = Math.min(end, size - 1);
         const length = boundedEnd - start + 1;
-        return new Response(fileStream(resolved, start, boundedEnd), {
+        // A HEAD gets these headers with no body, so no file is opened for a body nobody reads.
+        return new Response(c.req.method === "HEAD" ? null : fileStream(resolved, start, boundedEnd), {
           status: 206,
           headers: {
             "Content-Type": contentType,
@@ -305,7 +306,7 @@ export function filesRoutes(): Hono {
         });
       }
 
-      return new Response(size > 0 ? fileStream(resolved, 0, size - 1) : new Uint8Array(0), {
+      return new Response(c.req.method === "HEAD" ? null : size > 0 ? fileStream(resolved, 0, size - 1) : new Uint8Array(0), {
         status: 200,
         headers: {
           "Content-Type": contentType,
