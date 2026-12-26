@@ -21,7 +21,7 @@ import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { Reconciler } from "../src/domain/reconciler.js";
-import { bootKernelIfNeeded, classifyManagedKernel } from "../src/domain/kernel-boot.js";
+import { bootKernelIfNeeded, classifyManagedKernel, type KernelBootDeps } from "../src/domain/kernel-boot.js";
 import { restoreExistingRigUnattended } from "../src/domain/existing-rig-restore.js";
 import type { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import type { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
@@ -87,14 +87,15 @@ function host(claimed = false) {
     for (const r of rigRepo.listRigs()) for (const id of (await reconciler.reconcile(r.id)).detachedSessionIds) detached.add(id);
     return detached;
   };
-  const daemonStart = async (restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>, readProcesses?: () => Promise<ProcessTableRow[]>) => {
+  const daemonStart = async (restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>, readProcesses?: () => Promise<ProcessTableRow[]>,
+    probeRuntimes: KernelBootDeps["probeRuntimes"] = async () => ({ claudeCode: "ok", codex: "ok" })) => {
     const detachedAtStart = await reconcile(readProcesses);
     return bootKernelIfNeeded({
       detachedAtStart,
       rigRepo, sessionRegistry, eventBus,
       bootstrapOrchestrator: bootstrap as unknown as BootstrapOrchestrator,
       specsDir, cwdOverride: specsDir,
-      probeRuntimes: async () => ({ claudeCode: "ok", codex: "ok" }),
+      probeRuntimes,
       log: () => {},
       degradedTimeoutMs: 0,
       ...(restoreLostKernel ? { restoreLostKernel } : {}),
@@ -650,5 +651,64 @@ describe("kernel status names an existing-kernel restore", () => {
     const live = await running.daemonStart(vi.fn(async () => ({ errors: [] })));
     expect(await status(live)).not.toHaveProperty("existing_restore");
     live.stop();
+  });
+});
+
+// #5275: a restored kernel's Claude seats resume in new terminals. The restore runs the first boot's Claude sign-in check, so a
+// sign-in it can't confirm (a daemon Claude Code started can't see a token login) is reported as the first boot reports it.
+describe("#5275: a kernel restored after a reboot gets the first boot's Claude sign-in check", () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+
+  it("reports the sign-in as unconfirmed, with the check's reason, and restores the kernel", async () => {
+    const h = host();
+    h.reboot();
+    let finish!: (result: { errors: string[] }) => void;
+    const restore = vi.fn(() => new Promise<{ errors: string[] }>((resolve) => { finish = resolve; }));
+    const tracker = await h.daemonStart(restore, undefined, async () => ({ claudeCode: "unconfirmed", codex: "unavailable", claudeCodeNote: note }));
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "booting", existingRestore: "in_progress", signInUnconfirmed: note });
+    finish({ errors: [] });
+    await flush();
+    expect(tracker.getStatus()).toMatchObject({ existingRestore: "finished", signInUnconfirmed: note });
+    tracker.stop();
+  });
+
+  it("a confirmed sign-in reports nothing, and a check that fails still restores, with the sign-in unconfirmed", async () => {
+    const confirmed = host();
+    confirmed.reboot();
+    const ok = await confirmed.daemonStart(vi.fn(async () => ({ errors: [] })));
+    expect(ok.getStatus()).not.toHaveProperty("signInUnconfirmed");
+    ok.stop();
+
+    const failing = host();
+    failing.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    const tracker = await failing.daemonStart(restore, undefined, async () => { throw new Error("probe failed"); });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(tracker.getStatus().signInUnconfirmed).toBe("Claude's sign-in wasn't confirmed.");
+    tracker.stop();
+  });
+
+  it("a kernel with no Claude seat isn't checked", async () => {
+    const h = host();
+    h.db.prepare("UPDATE nodes SET runtime = 'codex' WHERE rig_id = ?").run(h.rig.id);
+    h.reboot();
+    const probe = vi.fn(async () => ({ claudeCode: "unconfirmed" as const, codex: "ok" as const, claudeCodeNote: note }));
+    const tracker = await h.daemonStart(vi.fn(async () => ({ errors: [] })), undefined, probe);
+    expect(probe).not.toHaveBeenCalled();
+    expect(tracker.getStatus()).not.toHaveProperty("signInUnconfirmed");
+    tracker.stop();
+  });
+
+  it("the kernel status carries it as sign_in_unconfirmed", async () => {
+    const h = host();
+    h.reboot();
+    const tracker = await h.daemonStart(vi.fn(() => new Promise<{ errors: string[] }>(() => {})), undefined,
+      async () => ({ claudeCode: "unconfirmed", codex: "unavailable", claudeCodeNote: note }));
+    const app = new Hono();
+    app.use("*", async (c, next) => { c.set("kernelBootTracker" as never, tracker as never); await next(); });
+    app.route("/api/kernel", kernelStatusRoutes);
+    expect(await (await app.request("/api/kernel/status")).json()).toMatchObject({ existing_restore: "in_progress", sign_in_unconfirmed: note });
+    tracker.stop();
   });
 });

@@ -71,6 +71,15 @@ describe("#1933: an external: hold with no wake is an event-only HELD", () => {
     expect(named).not.toContain("qitem-held");
   });
 
+  it("host: hold with no wake is healthy eventOnly", () => {
+    // A wait on another host's item: this daemon checks that item on the stuck-sweep tick and resumes the row when it
+    // closes, so it reads as an event-only hold, not a stranded one.
+    const d = diagnoseSeatParked(deps([held("host:far/qitem-20261214000000-feedface")]), SEAT);
+    expect(d.obligations.held).toEqual([expect.objectContaining({ qitemId: "qitem-held", healthy: true, eventOnly: true, wake: null })]);
+    expect(d.parked).toBe(false);
+    expect(reminded(d)).toEqual([]);
+  });
+
   it("an external: hold the owner gave a wake keeps that wake's reading: fired and unconsumed is still unhealthy", () => {
     const wake = { kind: "watchdog", ref: "job-1", live: false, phase: "fired", deliveryStatus: "ok", unconsumed: true };
     const d = diagnoseSeatParked(deps([held("external:ci")], { "qitem-held": wake }), SEAT);
@@ -86,6 +95,7 @@ describe("#1933: an external: hold with no wake is an event-only HELD", () => {
     ["a queue id", "qitem-20261122000000-deadbeef"],
     ["an external: prefix with nothing after it", "external:"],
     ["an external: prefix with only spaces after it", "external:   "],
+    ["a host: prefix that names no item", "host:far"],
     ["no blocker the reader could give", undefined],
     ["a null blocker", null],
   ])("a hold on %s with no wake reads as before: unhealthy, and the idle owner is parked", (_label, blockedOn) => {

@@ -24,6 +24,8 @@ import { shellQuote, shellWord } from "../cross-host-executor.js";
 import { classifyNodeVersion } from "../node-support.js";
 import { checkProviderReadiness } from "../provider-auth.js";
 import { getOpenRigHome, readOpenRigUrl } from "../openrig-compat.js";
+import { ROUTING_REPORT_MAX_BYTES, readRoutingReport, routingReportLines, RoutingReportNotOffered, type RoutingFinding } from "../routing-report.js";
+import { readBoundedJson } from "../bounded-body.js";
 
 interface DoctorCheck {
   name: string;
@@ -31,6 +33,8 @@ interface DoctorCheck {
   message: string;
   reason?: string;
   fix?: string;
+  /** routing_dependencies only: the report's lines, each with its own possible action. */
+  findings?: RoutingFinding[];
 }
 
 export interface DoctorDeps {
@@ -787,7 +791,7 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
     if (!started.ok) {
       return { name, status: "warn",
         message: `A login shell (${shell} -l) finds rig at ${atLogin}, but it doesn't start with that shell's PATH (${started.detail}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, can't start it, so the team's questions won't come into those conversations by themselves.`,
-        fix: `rig runs on node, so the login PATH needs node too: put node's folder (this shell's node is in ${nodeDir}) on PATH ${loginPathLine(shell, nodeDir)}, then restart the app. ${verify(running() !== null)}` };
+        fix: `rig runs on node, so the login PATH needs node too: put node's folder (this shell's node is in ${nodeDir}) on PATH ${loginPathLine(shell, nodeDir)}, then restart the app (Claude Desktop: quit it and open it again, since it reads PATH only when it starts). ${verify(running() !== null)}` };
     }
     let theirs: string | null = null;
     try { theirs = openrigCliPackage(path.dirname(lookup.realpath(atLogin)), deps.readFile); } catch { /* can't tell */ }
@@ -795,7 +799,7 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
       const ran = running();
       return { name, status: "warn",
         message: `A login shell (${shell} -l) finds a different rig, ${atLogin} (from ${theirs}), from the one running now (${own}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, run that one.`,
-        fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>")}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with; then restart the app. ${verify(ran !== null)}` };
+        fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>")}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with; then restart the app (Claude Desktop: quit it and open it again, since it reads PATH only when it starts). ${verify(ran !== null)}` };
     }
     return { name, status: "pass",
       message: `A login shell (${shell} -l) finds rig at ${atLogin}, and it starts with that shell's PATH, so apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, can start it too. This checks the lookup, not an app itself.` };
@@ -806,7 +810,7 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
   const dir = ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>";
   return { name, status: "warn",
     message: `${here ? `rig runs in this shell (${here}), but a login shell (${shell} -l) doesn't find it` : `Neither this shell's PATH nor a login shell's (${shell} -l) has rig`}, and OpenRig's home records no rig. Apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, won't find it, so the team's questions won't come into those conversations by themselves.`,
-    fix: `Start OpenRig's daemon with this rig (${ran ? "rig" : "<the full path of the rig you just ran>"} daemon start; if one is already running, stop it first with daemon stop, and the team's agents keep running): it records its rig in OpenRig's home, and the plugin runs that one. Or put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with. Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect): Claude Code doesn't retry one that failed to start for about 15 minutes, even after a restart. ${verify(ran !== null)}` };
+    fix: `Start OpenRig's daemon with this rig (${ran ? "rig" : "<the full path of the rig you just ran>"} daemon start; if one is already running, stop it first with daemon stop, and the team's agents keep running): it records its rig in OpenRig's home, and the plugin runs that one. Or put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with. Claude Desktop also starts the openrig plugin's server and hooks with a bare node, so its login PATH needs node's folder too${nodeDir !== dir ? ` (${nodeDir})` : ""}, whichever way rig is found. Claude Desktop reads PATH only when it starts: once PATH is set, quit it and open it again. Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect): Claude Code doesn't retry one that failed to start for about 15 minutes, even after a restart. ${verify(ran !== null)}` };
 }
 
 /** The standalone doctor's command runner. A command with `timeoutMs` is bounded (the tmux capture probe passes one); others
@@ -827,6 +831,57 @@ function readTmuxMouseMode(deps: DoctorDeps): "on" | "off" | null {
 
 class AmbiguousLiveRigError extends Error {
   constructor(readonly ids: string[]) { super("Multiple live rigs share the spec name"); }
+}
+
+/**
+ * #5017 — what still depends on a stopped seat here: open rows routed or addressed to it, the receiving agent, rows
+ * handed on within the hand-on window, and escalations that go to it or have no single owner. Report-only: it reads the
+ * daemon's routing report and changes nothing. It never fails doctor; a report that can't be read skips.
+ */
+export async function buildRoutingDependenciesCheck(deps: DoctorDeps): Promise<DoctorCheck> {
+  const name = "routing_dependencies";
+  const config = deps.configStore.resolve();
+  const base = `http://${formatDaemonHostForUrl(config.daemon.host ?? "127.0.0.1")}:${config.daemon.port ?? DEFAULT_PORT}`;
+  const timeoutMs = deps.ownerReportTimeoutMs ?? DOCTOR_HTTP_TIMEOUT_MS;
+  const result = await readRoutingReport(async () => {
+    let body: unknown;
+    let answer: { ok: boolean; status?: number } = { ok: false };
+    await fetchWithTimeout((deps.fetch ?? globalThis.fetch) as typeof fetch, `${base}/api/routing-dependencies`, {}, {
+      timeoutMs,
+      timeoutMessage: "the routing report didn't arrive in time",
+      consumeResponse: async res => {
+        answer = res;
+        // Capped while it arrives, before parsing: a report is never read whole past ROUTING_REPORT_MAX_BYTES.
+        if (res.ok) body = await readBoundedJson(res, ROUTING_REPORT_MAX_BYTES);
+        else await res.body?.cancel();
+      },
+    });
+    if (answer.status === 404) throw new RoutingReportNotOffered();
+    if (!answer.ok) throw new Error(answer.status ? `HTTP ${answer.status}` : "the daemon didn't answer");
+    return body;
+  }, timeoutMs + 500, { scope: "host" });
+  if (!result.ok) {
+    return { name, status: "skipped", message: result.notOffered
+      ? "The daemon doesn't offer the routing report (it's older than this check)."
+      : `The daemon's routing report couldn't be read (${result.why}): no daemon is running, or it didn't answer.` };
+  }
+  const { findings, unavailable } = result.report;
+  const dependencies = findings.filter(f => f.kind === "dependency").length;
+  const incomplete = unavailable.length ? ` Not checked: ${unavailable.join(", ")}.` : "";
+  return {
+    name,
+    status: dependencies || unavailable.length ? "warn" : "pass",
+    message: (dependencies
+      ? `${dependencies} routing ${dependencies === 1 ? "dependency" : "dependencies"} on stopped seats, or escalations with no single owner (report only; nothing was changed).`
+      : unavailable.length
+        ? "No routing dependencies were found in the sections that could be read; the sections named below were not checked."
+        : "Nothing here depends on a stopped seat, and every seat's escalation has an owner or is top-level.") + incomplete,
+    ...(dependencies ? {
+      reason: "Rows, the receiving agent and escalations that name a stopped seat wait for it. Intentionally stopped seats are reported too when something still depends on them.",
+      fix: "Each line below names a possible action; which one fits is your call.",
+    } : {}),
+    ...(findings.length ? { findings } : {}),
+  };
 }
 
 /** Raw topology reads retain their existing headers; the owner policy is shared with the client. */
@@ -871,7 +926,7 @@ export async function readLiveSpecNodes(base: string, rigName: string, ownerClie
 export function doctorCommand(depsOverride?: DoctorDeps): Command {
   const cmd = new Command("doctor")
     .description("Check installation, provider authentication, writable paths, port/daemon and conditional cmux control")
-    .addHelpText("after", "\nWith --spec, compares declared and live topology. This is not an end-to-end readiness check.\nReports authentication for the providers selected at setup, or the available runtimes when no choice is recorded, including configured Codex credential variables. No agent task or provider request is tested.\nAlso checks the lookup that apps started outside a terminal, such as a desktop app, use to find rig (rig_login_shell): OPENRIG_RIG_BIN if this shell sets it, else a login shell's PATH. It checks that lookup, not the app or its environment; a warning gives the line for your shell profile and never fails doctor.\nInspect your team with rig ps --nodes --rig <rig> and rig capture <seat> --lines 30.");
+    .addHelpText("after", "\nWith --spec, compares declared and live topology. This is not an end-to-end readiness check.\nReports authentication for the providers selected at setup, or the available runtimes when no choice is recorded, including configured Codex credential variables. No agent task or provider request is tested.\nAlso checks the lookup that apps started outside a terminal, such as a desktop app, use to find rig (rig_login_shell): OPENRIG_RIG_BIN if this shell sets it, else a login shell's PATH. It checks that lookup, not the app or its environment; a warning gives the line for your shell profile and never fails doctor.\nrouting_dependencies reports what still depends on a stopped seat (open rows, the receiving agent, recent handoffs, escalations) and seats whose escalation has no single owner, each with a possible action. It changes nothing and never fails doctor.\nInspect your team with rig ps --nodes --rig <rig> and rig capture <seat> --lines 30.");
 
   cmd
     .option("--json", "JSON output for agents")
@@ -928,8 +983,10 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         exec: (c: string) => execSync(c, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 30_000 }),
       }, deps.configStore.resolve().provider?.selected);
       const { checks, asyncChecks } = runDoctorChecks(deps, providerChecks);
+      // `rig doctor` only, after the other checks; setup's verification reuses runDoctorChecks and is unchanged.
+      const routing = buildRoutingDependenciesCheck(deps);
       const resolvedAsync = await Promise.all(asyncChecks);
-      const allChecks = [...checks, ...resolvedAsync];
+      const allChecks = [...checks, ...resolvedAsync, await routing];
       const healthy = allChecks.every((c) => c.status !== "fail");
 
       if (opts.json) {
@@ -943,6 +1000,7 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         console.log(`  [${icon}] ${check.name}: ${check.message}`);
         if (check.reason) console.log(`       Why: ${check.reason}`);
         if (check.fix) console.log(`       Fix: ${check.fix}`);
+        if (check.findings) for (const line of routingReportLines({ scope: "host", findings: check.findings, unavailable: [] }, "       ")) console.log(line);
       }
 
       console.log("");

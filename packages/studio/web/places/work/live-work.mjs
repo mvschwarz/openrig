@@ -12,7 +12,15 @@ import { paceOf, lastNight, tabTime, markPlayed, startOf } from "./live-replay.m
 import { sliceStep, sliceClosed, slicePaused, sliceUnread } from "./plan.mjs";
 import { styles } from "./view.mjs";
 import { SLICE_PEEK, AGENT_PEEK, showMoment, shortName, sliceRef, namesOf } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice, an agent
-import { sentence, feedNames } from "./live.mjs";
+import { sentence, feedNames, liveWho } from "./live.mjs";
+// Who is looking, as the host's open read last said: one browser's viewer, the same for every level it draws; unknown
+// (nobody is "you") until a read says.
+let lastWho = liveWho(null);
+/** An open read's viewer: a read that failed is a view whose viewer isn't known, never the last one's (a Viewing as switch then a failed
+ *  read must not keep the first person's "you"). @param {any} open */
+export const heard = (open) => { lastWho = open && Array.isArray(open.events) ? liveWho(open.viewer, open.people) : liveWho(null); };
+/** Who is looking now, as the last open read said. */
+export const viewerNow = () => lastWho;
 import { readStuck, followStuck, stuckNowOf } from "./live-stuck.mjs";
 import { coverage } from "./live-cover.mjs";   // whether the page shows the whole log up to now (Live or Behind live)   // Core's stuck judgement (Work's own rule), the one Live says
 
@@ -446,7 +454,7 @@ export function feedTpl({ rows, latest, live, ctx, project = "", cap = Infinity,
   const go = (/** @type {any} */ x) => (x.one ? ctx.href({ work: { ...(r ?? {}) }, peek: { kind: AGENT_PEEK, ref: x.l.r.to } }) : ctx.href({ work: { ...(r ?? {}) }, peek: { kind: SLICE_PEEK, ref: sliceRef(x.m.id, x.s.key, x.m.project || project) } }));
   const name = (/** @type {any} */ x) => (x.one ? String(x.l.r.title ?? "").trim() || LW_WORDS.untitled : x.s.title);
   const stepOf = (/** @type {any} */ x) => (x.one ? (x.l.r.mission ? LW_WORDS.notInSlice : "") : LW_WORDS.steps[stepIndex(x.s.step)][1]);
-  const nm = feedNames(shown.map((x) => (live || x.one ? lastOf(x) : null)).filter(Boolean).map((l) => [l.s, l.r]));   // two agents with one short name read apart
+  const nm = feedNames(shown.map((x) => (live || x.one ? lastOf(x) : null)).filter(Boolean).map((l) => [l.s, l.r]), lastWho);   // two agents with one short name read apart
   const what = (/** @type {any} */ x) => { const l = live || x.one ? lastOf(x) : null; const said = l ? sentence(l.s, l.r, !!x.one, nm) : null;
     return said ? html`<span class=${`lw-say ${said.cls}`}>${said.text}</span>` : !live && x.rec?.intent ? html`<span class="sub">${x.rec.intent}</span>` : nothing; };   // Live: a pinned stuck slice says only where it is and how long
   const ago = (/** @type {any} */ x) => { const l = lastOf(x), at = l?.t ?? Date.parse(x.rec?.run?.last?.at ?? ""); if (!Number.isFinite(at)) return html`<span class="muted">—</span>`;
@@ -518,6 +526,7 @@ export async function followLog(ctx, signal, { win = globalThis, now = () => Dat
   signal.addEventListener("abort", () => off?.(), { once: true });
   // Read fresh, never the page cache's last answer: an earlier empty snapshot shown while this read fails would say nothing is open.
   const open = await ctx.api("/api/live/open", { fresh: true }).catch(() => null); if (signal.aborted) return null;
+  heard(open);
   // The snapshot's state goes to the page before any step is published (onSteps), so no render ever reads a failed or partial snapshot as
   // the whole of what's open.
   const openFailed = !open || open.ok === false || !Array.isArray(open.events);
@@ -642,6 +651,7 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     // Calm: still. The open requests once, for the pieces and the line that opens Live.
     // Fresh, never the page cache's last answer (an earlier empty snapshot isn't what's open now): until the host answers, nothing is said.
     const open = await ctx.api("/api/live/open", { fresh: true }).catch(() => null); if (signal.aborted) return;
+    heard(open);
     steps = (open?.events ?? []).map((/** @type {any} */ e) => stepOf(e, { isPerson })).filter(Boolean);
     requests = requestsAt(steps, Infinity);
     stuckNow = await readStuck(ctx); if (signal.aborted) return;

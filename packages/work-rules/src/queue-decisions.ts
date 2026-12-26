@@ -3,7 +3,7 @@
 // default is Core's, so a difference is named in one place instead of drifting.
 
 import { unansweredQuestions, type HumanQuestion } from "./human-questions.js";
-import { isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
+import { hostBlockerFormHint, isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
 import { isBlockerLive, REOPEN_GUARDED_STATES, type QueueState } from "./queue-states.js";
 
 /** The fields of a queue item the rules read. Each store maps its own record to this. */
@@ -175,7 +175,7 @@ export function decideBlocker(on: string, parkedId: string, lookup: (id: string)
       message: `blocked_on '${on}' is a bare '${typedPrefix}' prefix with no gate body. A typed gate blocker must name its gate (e.g. fold:one-home+attestation).` } };
   }
   return { kind: "admit", advisory: { code: "blocker_no_local_item",
-    message: `No queue item named ${on} was found on this daemon, so no local task will resume ${parkedId} automatically when that wait ends; the park keeps ${on} as a gate name. If ${on} is a task on another machine, park on external:<host>/<id> with --wake-after <duration> or --wake-watchdog <job-id>: the wake is a reminder to check the remote task, not an automatic watch of it.` } };
+    message: `No queue item named ${on} was found on this daemon, so no local task will resume ${parkedId} automatically when that wait ends; the park keeps ${on} as a gate name. If ${on} is a task on another machine, park on external:<host>/<id> with --wake-after <duration> or --wake-watchdog <job-id>: the wake is a reminder to check the remote task, not an automatic watch of it.${hostBlockerFormHint(on)}` } };
 }
 
 // ---- A blocker that closes --------------------------------------------------------------------------------------

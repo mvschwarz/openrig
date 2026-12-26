@@ -46,7 +46,9 @@ The engine creates the instance root, rig directory, and each declared pod
 directory when it materializes topology, even when no authored chain default
 exists. Pod context remains optional: use that altitude only for knowledge
 shared within one context domain. Cross-pod guidance still belongs at the rig
-altitude.
+altitude. A seat's folder sits beside its pod's, not inside it, so a walk up from
+a seat reads the rig and instance files but not the pod's; `rig context trace
+--pod <pod>` includes the pod altitude.
 
 Established chain names on the topology tree:
 
@@ -63,9 +65,10 @@ Established chain names on the topology tree:
 
 Rooted at the workspace keys (`workspace.root`, `workspace.slices_root`).
 Chain names there: `SPEC.md` (intent in frontmatter composes up the chain;
-specification is a leaf property), `PROOF.md`, `PROGRESS.md`. The walkers also
-read `NOTES.md` (or `MISSION_NOTES.md`), and fall back to `README.md` for a node
-without a `SPEC.md`.
+specification is a leaf property) and `PROGRESS.md`. The walkers also read
+`NOTES.md` (or `MISSION_NOTES.md`), and fall back to `README.md` for a node
+without a `SPEC.md`. A slice's `PROOF.md` sits beside it as its proof; no walker
+reads it.
 
 **Project-tree context cannot ship.** It describes what *you* are building —
 mission intent, slice specifications, proof contracts. No vendor can author it
