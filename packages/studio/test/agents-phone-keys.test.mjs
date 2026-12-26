@@ -158,6 +158,16 @@ test("in Watch the terminal never leaves the page; a closed tab leaves nothing p
   assert.equal(k.attrs.has("data-kbfit"), false);
 });
 
+test("a phone on its side with the keyboard up: the bar and the footer step aside, so the terminal keeps the room (it had one row or none)", () => {
+  const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  // A landscape phone leaves ~175-190 px above the keyboard: frame padding, the bar (36), the footer (32-44), the keys (34) and the composer
+  // (40) left the terminal 28 px on an iPhone 16 and 1 px on an SE, walked in Chrome with a phone keyboard's height.
+  const short = css.match(/@media \(max-height: (\d+)px\)\{ \.v2a-term\[data-kbfit\] :is\(\.v2a-termbar,\.in\)\{display:none\} \}/);
+  assert.ok(short, "while the keyboard is up on a short screen, the bar and the footer are hidden");
+  assert.ok(Number(short[1]) >= 430 && Number(short[1]) < 568, "every phone on its side, never one upright (an SE stands 568-667 tall)");
+  assert.doesNotMatch(short[0], /v2a-keys|v2a-compose|#tv/, "the terminal, the keys and the composer stay");
+});
+
 // ---- the connection's one door -----------------------------------------------------------------------------------------------------------
 function fakeTerm() {
   let handler = null;

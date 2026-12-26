@@ -1123,3 +1123,6 @@ openrig-shell[narrow] .v2a-chint{display:none}
 .v2a-term[data-kbfit] .v2a-termbar{margin-bottom:4px}
 .v2a-term[data-kbfit] .in{padding-top:4px}
 .v2a-term[data-kbfit] .v2a-keys{display:flex;position:static;padding:6px 0 0;background:none;box-shadow:none}
+/* A phone on its side leaves ~175-190 px above the keyboard: the bar and the footer took it all and the terminal got one row or none, menu
+   and all. There, while the keyboard is up, they step aside (they're back when it goes down); the terminal, the keys and the composer stay. */
+@media (max-height: 500px){ .v2a-term[data-kbfit] :is(.v2a-termbar,.in){display:none} }
