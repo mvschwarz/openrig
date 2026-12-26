@@ -282,6 +282,8 @@ export function modelOf(ctx, d) {
 /** @type {{ roster: any, others: any, net: any }} */
 const last = { roster: null, others: null, net: null };
 /** Tests: forget the last answers, as a reload does. */
+/** Tests: the machine list's failure as the page holds it now ("" when none). @param {any} ctx */
+export const _othersListWhy = (ctx) => String(shared.get(ctx.api)?.others?.listWhy ?? "");
 export const _forgetLast = () => { last.roster = last.others = last.net = null; };
 
 // ---- the sidebar: the kit's tree ---------------------------------------------------------------------------------------------------------

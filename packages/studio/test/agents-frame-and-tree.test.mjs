@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 import { buildModel, networkLocationOf, parseScope, rowsIn, LWORDS, inFilter, stateCounts, needsLook, quietOffline, LOST_RECENT_MS, asksFrom, pairedName } from "../web/places/agents/locations.mjs";
-import { treeTpl, tableTpl, cardsTpl, graphTpl, locationTpl, agentsMain, agentsLink, reachWords, reachHref, openComputer, VWORDS, scheduleLine, zoneWords, drillTop, drillTpl } from "../web/places/agents/views.mjs";
+import { treeTpl, tableTpl, cardsTpl, graphTpl, locationTpl, agentsMain, _othersListWhy, agentsLink, reachWords, reachHref, openComputer, VWORDS, scheduleLine, zoneWords, drillTop, drillTpl } from "../web/places/agents/views.mjs";
 import { forgetMachines } from "../web/places/agents/machines.mjs";
 import { reachState, NOT_REACHABLE, BLOCKED, OPEN_TO_CHECK } from "../web/shell/reach.mjs";
 import agentsPlace from "../web/places/agents/index.mjs";
@@ -758,6 +758,35 @@ test("a failed refresh of another machine keeps its last good agents; a good emp
     ac.abort(); await p.catch(() => {});
     assert.doesNotMatch(el.innerHTML, /box-lead/, "a good read with no agents clears them");
   } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+});
+
+// The machine list's failure is held apart from the machines (the tree says it): it's there when the list fails (the machines shown stay),
+// and goes once the list reads again, even when it then lists no machines.
+test("a machine list that fails, then reads again, says so and then stops saying so, whatever the machines", async () => {
+  for (const [before, after, want] of [["failing", "none", [true, false]], ["one", "failing", [false, true]]]) {
+    forgetMachines();
+    let clock = 0, mode = before, listReads = 0;
+    const ac = new AbortController(), realNow = Date.now, realSet = globalThis.setTimeout;
+    Date.now = () => realNow() + clock;
+    globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+    const WHY = "The machine list is out right now.";
+    try {
+      const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+        : p === "/api/places/machines/" ? (listReads++, mode === "failing" ? { ok: false, why: WHY } : mode === "none" ? { machines: [] } : { machines: [{ id: "box-1", name: "Rosa's box" }] })
+        : p === "/api/places/machines/box-1/agents" ? { agents: [{ id: "box-lead@box", seat: "box-lead@box", name: "box-lead", rig: "box", pod: "box", app: "claude-code", state: "running" }] }
+        : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+      const el = fakeEl({});
+      const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+      const says = () => _othersListWhy(ctx) === WHY;
+      for (let i = 0; i < 100 && says() !== want[0]; i++) await new Promise((r) => realSet(r, 5));
+      assert.equal(says(), want[0], `${before}: said ${want[0]}`);
+      const at = listReads; mode = after;
+      for (let i = 0; i < 400 && (listReads < at + 2 || says() !== want[1]); i++) await new Promise((r) => realSet(r, 5));
+      assert.equal(says(), want[1], `${before} then ${after}: said ${want[1]}`);
+      if (after === "failing") assert.match(el.innerHTML, /box-lead/, "the machines shown stay");
+      ac.abort(); await p.catch(() => {});
+    } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+  }
 });
 
 test("multi-machine regressions: an added machine's page adds no location; another machine's unread rigs are named; a failed machine list is said", async () => {
