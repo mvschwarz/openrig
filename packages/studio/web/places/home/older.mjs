@@ -31,7 +31,11 @@ function mention(label, n, mentions, ctx) {
   if (m.kind === "url") return r?.href ? html`<a class="lnkin" href=${r.href} target="_blank" rel="noopener">${label}</a> <span class="sub" style="display:inline">${r.host ?? ""}</span>` : html`${label} <span class="gone">(not available)</span>`;
   if (m.kind === "decision") return r?.id && !r.unavailable ? html`<a class="lnkin" href=${ctx.href({ work: { decision: r.id } })}>${label}</a>${r.replaced ? html` <span class="gone">(replaced)</span>` : nothing}` : html`${label} <span class="gone">(not available)</span>`;
   if (m.kind === "change") { const code = html`<code class="sub" style="display:inline">${[r?.repo, String(r?.revision ?? "").slice(0, 8)].filter(Boolean).join(" ")}</code>`;
-    return r?.href ? html`<a class="lnkin" href=${r.href} target="_blank" rel="noopener">${label}</a> ${code}` : html`${label} ${code}`; }
+    // The change opens in Studio (Work › Change, read from a checkout here): in the drawer beside this page when the shell has one, else
+    // its own page. A modified click (a new tab) keeps the page link. The forge's own page stays beside it.
+    const open = (/** @type {MouseEvent} */ e) => { if (ctx.peek && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); ctx.peek({ kind: "change", ref: m.target }); } };
+    return html`<a class="lnkin" href=${ctx.href({ work: { change: m.target } })} @click=${open}>${label}</a> ${code}${
+      r?.href ? html` <a class="lnkin sub" style="display:inline" href=${r.href} target="_blank" rel="noopener">${/gitlab\.com/.test(r.href) ? "On GitLab" : "On GitHub"}</a>` : nothing}`; }
   if (r?.unchecked) return html`${label} <span class="gone">(not linked)</span>`;
   if (!r?.file) return html`${label} <span class="gone">(not available)</span>`;
   return html`<a class="lnkin" href=${ctx.href({ file: r.file })}>${label}</a>`;

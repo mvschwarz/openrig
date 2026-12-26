@@ -28,6 +28,7 @@ import { addressAfter, nameWithAddress } from "../agents/address-view.mjs";   //
 import { markdown } from "../../shell/markdown.mjs";
 import { servicesOverview, servicePage, areaPage, missionsOverview, serviceRows, servicesTable, flagDot } from "./services.mjs";
 import { decisionsMain, decisionPeek } from "./decisions.mjs";   // Work › Decisions; a decision in the one drawer
+import { changeMain, changePeek } from "./change.mjs";   // Work › Change: a code result's change, read from a checkout here; and in the drawer
 import { libraryHome, libraryMission, libraryThread, sessionPeek, followLibrary } from "./library.mjs";   // a person's library: cited lines, Not right?, a session
 import { teachMissions, teachMissionsOpen, TEACH_MISSIONS } from "./teaching.mjs";
 export { TEACH_MISSIONS, teachMissionsOpen } from "./teaching.mjs";
@@ -40,7 +41,7 @@ import { fleetWorkSection, fleetReadable } from "./fleet.mjs";   // the fleet's 
 import { machinesReading } from "./filling.mjs";   // which paired machines the sidebar is still reading (the MISSIONS head's spinner says them)
 
 // "services" and "missions" are the two overviews (their value is always "all").
-const KINDS = ["workspace", "missions", "services", "view", "stream", "project", "mission", "slice", "agent", "item", "decision"];
+const KINDS = ["workspace", "missions", "services", "view", "stream", "project", "mission", "slice", "agent", "item", "decision", "change"];
 const OVERVIEWS = ["workspace", "missions", "services"];
 const kindOf = (r) => [...KINDS].reverse().find((k) => r[k] !== undefined);
 // The empty In flight view's words.
@@ -859,10 +860,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
   // The one drawer: a decision opens beside any page with ctx.peek({ kind: "decision", ref: <id> }) (Files has 'file'); a library line's
   // Code session with { kind: "session", ref: "<session file>#<byte offset>" }.
   // Live's readings (live-sidebar.mjs): a slice's (who asked whom) and an agent's (now, waiting, when it worked, earlier), linking each other.
-  peekKinds: ["decision", "session", ...SIDEBAR_KINDS],
+  peekKinds: ["decision", "session", "change", ...SIDEBAR_KINDS],
   peek(el, target, ctx, signal) {
     return SIDEBAR_KINDS.includes(target?.kind) ? sidebarPeek(el, target, ctx, signal) : target?.kind === "session" ? sessionPeek(el, target, ctx, signal)
-      : decisionPeek(el, target, ctx, signal);
+      : target?.kind === "change" ? changePeek(el, target, ctx, signal) : decisionPeek(el, target, ctx, signal);
   },
   parse(segments, params = {}) {
     if (!segments.length) return { view: "in-flight", ...(!params.peek ? { opening: true } : {}) };
@@ -871,7 +872,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (!KINDS.includes(k) || !v.length) return null;
     return { ...((k === "mission" || k === "slice") && params.project ? { project: params.project } : {}),
       ...(k === "slice" && params.mission ? { mission: params.mission } : {}), ...(k === "slice" && params.folder === "1" ? { folder: true } : {}),
-      ...(["90", "all"].includes(params.window) ? { window: params.window } : {}), ...(k === "project" || k === "mission" ? liveParams(params) : {}), [k]: v.join("/") };   // a wider window, on demand
+      ...(["90", "all"].includes(params.window) ? { window: params.window } : {}), ...(k === "project" || k === "mission" ? liveParams(params) : {}),
+      ...(k === "change" && /^[A-Za-z0-9][\w.-]{0,80}$/.test(params.machine ?? "") ? { machine: params.machine } : {}), [k]: v.join("/") };   // a wider window, on demand
   },
   href(r = {}) {
     const k = kindOf(r); if (!k) return "";
@@ -881,6 +883,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (k === "slice" && r.mission) q.set("mission", r.mission);
     if (k === "slice" && r.folder === true) q.set("folder", "1");
     if (["90", "all"].includes(r.window)) q.set("window", r.window);
+    if (k === "change" && r.machine) q.set("machine", r.machine);
     if (k === "project" || k === "mission") setLiveParams(r, q);
     return `/${k}/${encodeURIComponent(r[k])}${q.size ? "?" + q : ""}`;
   },
@@ -1051,6 +1054,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (withFleet && rootOf(el).fresh) draw(el, html`<div class="wl">${trusted(waiting("Reading the work on your machines…"))}</div>`);
     if (r.item) return itemPage(el, r.item, ctx, signal);
     if (r.decision) return decisionsMain(el, r.decision, ctx, signal);   // one decision, beside the list
+    if (r.change) return changeMain(el, r.change, ctx, signal, r.machine ?? null);
     if (OVERVIEWS.includes(k)) return overviewMain(el, k, ctx, signal, r);
     // A mission opens on its map and a slice on its plan → work → proof, read from their own files; when those can't be
     // read, the page says why and the items table below still shows the work.

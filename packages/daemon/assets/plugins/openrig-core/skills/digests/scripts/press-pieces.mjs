@@ -96,9 +96,10 @@ export function slugOf(name) {
 }
 
 /**
- * Where a record's link goes in a page a person reads (press.mjs's link shapes): an https address as it is, a change on a hosted repo as
- * its compare view, a Needs you ref as /needs?ref=<ref>, a Studio path as it is. Anything else (a local repo, a decision id) has no
- * address a reader can open, so it stays words. Returns the href or null.
+ * Where a record's link goes in a page a person reads (press.mjs's link shapes): an https address as it is, a change (a code result's
+ * <repo>@<base>..<revision>, hosted or local) as its page in Studio, /work/change/<target>, which reads it from the checkout here and
+ * offers the forge's own page beside it, a Needs you ref as /needs?ref=<ref>, a Studio path as it is. Anything else (a decision id) has
+ * no address a reader can open, so it stays words. Returns the href or null.
  */
 // Characters that would end or break a Markdown link's (href) are percent-encoded.
 const safe = (u) => u.replace(/[\s()<>]/g, (c) => ({ " ": "%20", "(": "%28", ")": "%29", "<": "%3C", ">": "%3E" })[c] ?? encodeURIComponent(c));
@@ -108,8 +109,10 @@ export function hrefOf(link, press = null) {
   if (t.startsWith("/") && !t.startsWith("//")) return safe(t);
   // A Needs you ref by Studio's own rule (press.NEED_REF, never a copy here).
   if (press?.NEED_REF?.test(t)) return `/needs?ref=${t}`;
-  const m = /^([\w.-]+\.[a-z]{2,})\/([\w.-]+)\/([\w.-]+)@([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})$/i.exec(t);
-  if (m) return `https://${m[1]}/${m[2]}/${m[3]}/compare/${m[4]}...${m[5]}`;
+  // A repo on another forge host keeps its own compare page (Studio links only GitHub's and GitLab's from the Change page).
+  const other = /^([\w.-]+\.[a-z]{2,})\/([\w.-]+)\/([\w.-]+)@([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})$/i.exec(t);
+  if (other && !/^(?:github|gitlab)\.com$/i.test(other[1])) return `https://${other[1]}/${other[2]}/${other[3]}/compare/${other[4]}...${other[5]}`;
+  if (/^[A-Za-z0-9][\w.-]{0,80}(?:\/[A-Za-z0-9][\w.-]{0,80}){0,2}@(?:[0-9a-f]{7,64}\.\.)?[0-9a-f]{7,64}$/.test(t)) return `/work/change/${t}`;
   return null;
 }
 

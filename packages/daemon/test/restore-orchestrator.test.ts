@@ -875,6 +875,41 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("worker-conversation");
     });
 
+    // rig launch <rig> --seats a,b names its seats as the one-seat launch does: each resumes what a one-seat launch of it would,
+    // its current conversation, not the older one the automatic snapshot recorded.
+    it("a --seats launch resumes each named seat's current conversation, as the one-seat launch does", async () => {
+      const { original, lead, fresh } = freshOccupantWithoutId();
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      const newer = sessionRegistry.registerSession(lead.id, "r99-newer");
+      sessionRegistry.updateResumeToken(newer.id, "claude_id", "a-newer-row");
+      sessionRegistry.updateStatus(newer.id, "exited");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "a-newer-row") })
+        .launchNodeSubset(original.rigId, ["lead"], { namedSeats: true });
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["a-newer-row"]));
+    });
+
+    // The case behind the one-seat-per-command advice: the snapshot's occupant has its own conversation id, and the seat has run
+    // a newer conversation since. A --seats launch resumes the newer one, as the one-seat launch does, never the older one.
+    it("a --seats launch over a snapshot older than the seat's current conversation resumes the current one", async () => {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+      ], edges: [], resumeType: "claude_id", resumeToken: "older-conversation" });
+      const lead = original.data.nodes.find(node => node.logicalId === "lead")!;
+      db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(lead.id);
+      const current = sessionRegistry.registerSession(lead.id, "r99-current");
+      sessionRegistry.updateResumeToken(current.id, "claude_id", "current-conversation");
+      sessionRegistry.updateStatus(current.id, "exited");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "current-conversation") })
+        .launchNodeSubset(original.rigId, ["lead"], { namedSeats: true });
+      expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("older-conversation");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["current-conversation"]));
+    });
+
     it("never replaces an id the snapshot saved, even after the session's record changes", async () => {
       const { original, fresh } = freshOccupantWithoutId();
       sessionRegistry.updateResumeToken(fresh.id, "claude_id", "saved-in-the-snapshot");
