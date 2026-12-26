@@ -883,11 +883,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Search in the current conversation, and a page forward from a place (a hit opened in place, then Show later messages below it).
     search: /** @type {null | ((ask: any, o: any) => Promise<any>)} */ ((ask, o) => ctx.api(`${base}/conversation?${searchQuery(ask)}`, o)),
     later: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${forwardQuery(page)}`, o)),
+    firstPage: /** @type {number | undefined} */ (undefined),   // how many exchanges the first page fills to (FIRST_PAGE_EXCHANGES); 0: never
     latest: /** @type {null | ((cursor: string, o: any) => Promise<any>)} */ ((cursor, o) => ctx.api(`/api/studio/agents/latest?ids=${encA(a.id)}&c=${encA(cursor)}`, o)),
     pathLinks: true, localFiles: true, appLinks: true, maxText: /** @type {number | undefined} */ (undefined), oneDelivery: true,
-    plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined),
-    firstPage: /** @type {number | undefined} */ (undefined),   // how many exchanges the first page fills to (FIRST_PAGE_EXCHANGES); 0: never
-    ...(opts.api ?? {}) };
+    plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
   render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
     // The chat box: one rounded box, its bar inside: the request option where there is one, how to send, then Send.
     v2 ? html`<div class="v2a-cbar">${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
