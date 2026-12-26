@@ -8,10 +8,11 @@
 
 export const FIT_WORDS = Object.freeze({
   fit: "Fit to my phone",
-  fitTitle: "Makes the agent's terminal this screen's width for everyone watching, while you type here.",
-  fitted: "Fitted to this screen. Others see it this size while you type.",
+  fitTitle: "Makes the agent's terminal this screen's width for everyone watching, until you leave Type here.",
+  fitted: "Fitted to this screen. Others see it this size until you leave Type.",
   undo: "Give the size back",
-  heldBy: (/** @type {string} */ who) => `Sized for ${who} while they type.`,
+  // Not "while they type": an explicit Fit holds before any typing, until its screen leaves Type, gives the size back or goes idle.
+  heldBy: (/** @type {string} */ who) => `Sized for ${who}.`,
   unavailable: "This terminal's size is fixed on its machine, so it can't be fitted.",
   badSize: "This screen's size is outside what a terminal can be fitted to.",
   label: (/** @type {string} */ ua) => (/iPhone/.test(ua) ? "an iPhone" : /iPad/.test(ua) ? "an iPad" : /Android/.test(ua) ? "an Android phone" : "a phone"),

@@ -781,6 +781,10 @@ openrig-shell[narrow] .v2-table .v2-state{white-space:normal}
 .v2a-livestart{flex:none;font-family:var(--or-sans);letter-spacing:0;text-transform:none}
 .v2a-term .in .v2a-watching{color:var(--or-muted);font-family:var(--or-sans)}
 .v2a-term .in .v2a-typing{color:var(--or-signal);font-family:var(--or-sans)}
+/* Who holds the size, in the page's own type, not the terminal's; on a phone it wraps under "You're typing…" rather than squeezing it. */
+.v2a-term .in{flex-wrap:wrap;row-gap:2px}
+.v2a-term .in .v2a-fit{color:var(--or-muted);font-family:var(--or-sans)}
+.v2a-term .v2a-compose textarea{font-family:var(--or-sans)}
 /* Work: the summary and In flight | Needs you | Done on one row; the notice; the table. */
 .v2a-workhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}
 .v2a-sum{margin:0;color:var(--or-muted)}
@@ -843,6 +847,10 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
 .agentview.v2a[data-short] .v2a-term{margin:8px 16px;padding:8px 12px;min-height:0}
 .agentview.v2a[data-short] .v2a-termbar{margin-bottom:4px}
 .agentview.v2a[data-short] .v2a-term .in{padding-top:4px}
+/* Short (a phone on its side, a low window): "You're typing…" goes (Type says it), so who holds the size and the composer keep one row each. */
+.agentview.v2a[data-short] .v2a-term .in .v2a-typing{display:none}
+/* A phone on its side: Pop out, Herdr and Pin step aside too (a sign-in line stays), so the terminal gets the rows. */
+@media (pointer: coarse){ .agentview.v2a[data-short] :is(.v2a-acts,.v2a-pin){display:none} }
 /* The account menu: who, the links, Viewing as, Your mode, Sign out. */
 .st-acct .or-menu-panel{width:300px;max-width:calc(100vw - 24px);background:var(--or-popover);box-shadow:0 0 0 1px var(--or-selected-ring),0 14px 40px var(--or-scrim)}
 .st-mhead{display:flex;align-items:center;gap:8px;padding:8px 8px 12px}

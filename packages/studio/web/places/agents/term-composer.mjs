@@ -6,7 +6,8 @@
 import { atPermission, trueState } from "./agent-page.mjs";
 
 export const COMPOSER_WORDS = Object.freeze({
-  placeholder: "Write to the agent's prompt, or paste a picture",
+  // Short enough for a phone's composer (~150 px beside Picture and Send); Picture says the rest.
+  placeholder: "Write to the agent's prompt",
   send: "Send", picture: "Picture", label: "Write to the terminal",
   sendingPicture: "Sending the picture…",
   pictureBusy: "The picture is still on its way. Send once its path is at the prompt.",

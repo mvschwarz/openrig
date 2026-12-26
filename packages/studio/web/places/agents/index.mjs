@@ -465,7 +465,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
 export const SHORT_PX = 520;
 function markShort(view, signal) {
   if (!view || typeof ResizeObserver !== "function") return;
-  const ro = new ResizeObserver(() => view.toggleAttribute("data-short", view.clientHeight > 0 && view.clientHeight < SHORT_PX));
+  // A phone on its side is short too, though its page is as tall as its content: there the screen's own height says it.
+  const phoneShort = () => globalThis.matchMedia?.(`(pointer: coarse) and (max-height: ${SHORT_PX}px)`)?.matches === true;
+  const ro = new ResizeObserver(() => view.toggleAttribute("data-short", (view.clientHeight > 0 && view.clientHeight < SHORT_PX) || phoneShort()));
   ro.observe(view); signal.addEventListener("abort", () => ro.disconnect(), { once: true });
 }
 /** What it knows (web/places/agents/knows.mjs). */

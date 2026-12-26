@@ -84,7 +84,7 @@ test("Core's held-input frame reaches onRefused; a fit or geometry frame doesn't
 test("the words name the phone and say the size is shared", () => {
   assert.equal(FIT_WORDS.label("Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X)"), "an iPhone");
   assert.match(FIT_WORDS.fitTitle, /for everyone watching/);
-  assert.equal(FIT_WORDS.heldBy("an iPhone"), "Sized for an iPhone while they type.");
+  assert.equal(FIT_WORDS.heldBy("an iPhone"), "Sized for an iPhone.");
 });
 
 test("unstick: a key goes only once the terminal has attached (its first screen frame), then the socket closes; never sent late", async () => {
