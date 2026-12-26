@@ -606,6 +606,11 @@ export class RigTeardownOrchestrator {
         const outcome = await exitPaneRuntime(tmux, { pane: binding.tmuxPane, inputTarget: tmux.deliveryGuard ? session.nodeId : binding.tmuxPane,
           runtime: session.runtime, pin: pinTerminal(tmux, terminal) }, timing, this.deps.listProcesses);
         if (!outcome) return null;
+        // Its agent was asked to exit, or found gone: the pane now shows the shell it left, which the guard lets the close
+        // below go past (noteAgentExit). An agent not reached (not identified, not signalled) leaves the close as it was.
+        if (outcome.state === "exited" || outcome.state === "no_runtime" || outcome.state === "unverified" || outcome.state === "still_running") {
+          tmux.deliveryGuard?.noteAgentExit(session.nodeId, binding.tmuxPane);
+        }
         const at = { session: session.sessionName };
         if (outcome.state === "exited") return { ...at, path: outcome.path, detail: outcome.detail };
         if (outcome.state === "no_runtime") return { ...at, path: "graceful", detail: outcome.detail };

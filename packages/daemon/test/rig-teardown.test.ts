@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from "vitest";
 import type Database from "better-sqlite3";
 import { noServerTerminal } from "./helpers/no-server-terminal.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -35,6 +35,8 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import { Pane, bash, claude, claudePane, codexPane, timing as exitTiming } from "./fixtures/runtime-exit-pane.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { listNativeProcesses, type NativeProcessLister } from "../src/domain/native-process-lineage.js";
+import { inspectComposerInput } from "../src/domain/session-transport.js";
 
 
 function mockTmux(killResult?: { ok: boolean; code?: string; message?: string }): TmuxAdapter {
@@ -2167,6 +2169,200 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       // The new terminal and its agent are still there; the stop left it running too (it doesn't carry the seat's marker).
       expect(await h.tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_dead} #{pane_current_command}")).toBe("0 claude");
       expect(result.sessionsKilled).toBe(0);
+    } finally { await h.close(); }
+  });
+});
+
+// rig down under typing protection, on a real tmux server with the real adapter, delivery guard, teardown and process
+// table. The seat's agent is this Node, renamed claude or codex, running the editable input fixture under the pane's
+// shell. It leaves as its runtime does (Claude Code on TERM, its last frame left above the cursor; Codex on a submitted
+// /exit, clearing its screen), and the shell then shows its prompt, which doesn't read as an input box.
+describe.skipIf(process.platform === "win32")("rig down under typing protection", () => {
+  const NAME = "worker@my-team";
+  const exec = promisify(execFile);
+  const composer = new URL("./fixtures/draft-composer.mjs", import.meta.url).href;
+  const unstyled = (screen: string) => screen.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  let bin = "";
+
+  beforeAll(() => {
+    bin = fs.mkdtempSync(path.join(os.tmpdir(), "qo-bin-"));
+    for (const name of ["claude", "codex"]) {
+      fs.copyFileSync(fs.realpathSync(process.execPath), path.join(bin, name));
+      fs.chmodSync(path.join(bin, name), 0o755);
+    }
+    // The fixture's own arguments follow its URL. Claude Code leaves on TERM; Codex on a submitted /exit.
+    fs.writeFileSync(path.join(bin, "agent.mjs"), [
+      "const fixture = process.argv.splice(2, 1)[0];",
+      "const runtime = process.argv[2];",
+      "const leave = () => { process.stdout.write(runtime === 'codex' ? '\\x1b[?2004l\\x1b[2J\\x1b[H' : '\\x1b[?2004l\\x1b[999;1H'); process.exit(0); };",
+      "process.on('SIGTERM', leave);",
+      "let typed = '';",
+      "process.stdin.on('data', (data) => { for (const char of data.toString('utf8')) {",
+      "  if (char !== '\\r') typed += char; else if (typed === '/exit') leave(); else typed = ''; } });",
+      "await import(fixture);",
+    ].join("\n"));
+  });
+  afterAll(() => { if (bin) fs.rmSync(bin, { recursive: true, force: true }); });
+
+  /** `none`: a Claude Code seat whose agent had already left, so only its shell runs. */
+  async function harness(runtime: "claude-code" | "codex" | "none", level: string,
+    opts: { listProcesses?: NativeProcessLister; timeoutMs?: number; onShell?: (command: string) => void } = {}) {
+    // Short socket path for macOS sockaddr_un, no inherited server, no config.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "qo-"));
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, TMUX_TMPDIR: home, SHELL: "/bin/sh" };
+    const server = ["-L", "qo", "-f", "/dev/null"];
+    const tmux = async (...args: string[]) => (await exec("tmux", [...server, ...args], { env, timeout: 5000 })).stdout.trim();
+    const signalled: string[] = [];
+    // Each screen the guard read; the last one before the close is the one the close was checked on.
+    const screens: string[] = [];
+    const adapter = new TmuxAdapter(async (command) => {
+      signalled.push(command);
+      opts.onShell?.(command);
+      return (await exec("/bin/sh", ["-c", command], { timeout: 5000 })).stdout;
+    }, undefined, async (argv) => {
+      const out = (await exec(argv[0]!, argv.slice(1), { env, timeout: 5000 })).stdout;
+      if (argv.includes("capture-pane")) screens.push(unstyled(out));
+      return out;
+    }, server);
+    const db = createAllMigrationsTestDb();
+    const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
+    const guard = new SeatDeliveryGuard(db, (target) => resolveGuardTarget(db, target));
+    guard.recoverActivation();
+    adapter.deliveryGuard = guard;
+    const rig = rigRepo.createRig("my-team");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: runtime === "none" ? "claude-code" : runtime, cwd: home });
+    const stateFile = path.join(home, "input.json");
+    // The agent runs under the pane's shell, which stays at its prompt once the agent has gone.
+    const agent = runtime === "none" ? "" : [path.join(bin, runtime === "codex" ? "codex" : "claude"), path.join(bin, "agent.mjs"), composer,
+      runtime === "codex" ? "codex" : "claude", stateFile].map(shellQuote).join(" ") + "; ";
+    await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, `${agent}exec /bin/sh -i`);
+    const pane = (await tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_id}")).split("\n")[0]!;
+    const session = sessionRegistry.registerSession(node.id, NAME);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: NAME, tmuxPane: pane });
+    if (runtime === "none") {
+      await vi.waitFor(async () => expect(unstyled(await tmux("capture-pane", "-p", "-t", pane))).toMatch(/\$\s*$/), { timeout: 5000, interval: 25 });
+    } else {
+      await vi.waitFor(async () => expect(inspectComposerInput(await adapter.captureComposerSnapshot(pane)).state).toBe("empty"), { timeout: 5000, interval: 25 });
+    }
+    await guard.set(node.id, { mode: level }, "person@test", "a person types in this seat");
+    screens.length = 0;
+    const state = () => JSON.parse(fs.readFileSync(stateFile, "utf8")) as { input: string; submissions: string[] };
+    const teardown = () => new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: adapter,
+      snapshotCapture: mockSnapshotCapture(db), ...(opts.listProcesses ? { listProcesses: opts.listProcesses } : {}),
+      runtimeExitTiming: { pollMs: 20, timeoutMs: opts.timeoutMs ?? 3000, sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) },
+    }).teardown(rig.id, { snapshot: false });
+    const alive = () => tmux("has-session", "-t", `=${NAME}`).then(() => true, () => false);
+    // The agent is still under the pane's shell (tmux names the shell as the pane's command while `sh -c` waits on it).
+    const running = async () => {
+      const panePid = Number(await tmux("display-message", "-p", "-t", pane, "#{pane_pid}"));
+      return (await listNativeProcesses()).some((row) => row.ppid === panePid && row.executableName === "claude");
+    };
+    const lastRow = () => screens.at(-1)?.trimEnd().split("\n").at(-1);
+    const close = async () => { await tmux("kill-server").catch(() => {}); db.close(); fs.rmSync(home, { recursive: true, force: true }); };
+    return { tmux, pane, signalled, screens, state, teardown, alive, running, lastRow, close };
+  }
+
+  describe("at queue-only (a seat a person types in), the close that follows OpenRig's own exit request goes ahead", () => {
+    it("a Claude Code seat is asked to exit, its shell prompt shows, and its terminal closes", async () => {
+      const h = await harness("claude-code", "queue-only");
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in /) }]);
+        // The close was checked on the shell prompt the agent left.
+        expect(h.lastRow()).toMatch(/^\$\s*$/);
+        expect(h.signalled).toEqual([expect.stringMatching(/^kill -TERM \d+$/)]);
+        expect(result.sessionsKilled).toBe(1);
+        expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("a Codex seat exits through /exit, its shell prompt shows, and its terminal closes", async () => {
+      const h = await harness("codex", "queue-only");
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: expect.stringMatching(/^Codex exited through \/exit in /) }]);
+        expect(h.lastRow()).toMatch(/^\$\s*$/);
+        expect(h.signalled).toEqual([]);
+        expect(result.sessionsKilled).toBe(1);
+        expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("a seat whose agent had already left (only its shell runs) closes too", async () => {
+      const h = await harness("none", "queue-only");
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: "No Claude Code was running in the pane, only its shell." }]);
+        expect(h.lastRow()).toMatch(/^\$\s*$/);
+        expect(h.signalled).toEqual([]);
+        expect(result.sessionsKilled).toBe(1);
+        expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("an agent whose end can't be checked goes ahead to the close, reported unverified", async () => {
+      let termSent = false;
+      const h = await harness("claude-code", "queue-only", {
+        // The process table can't be read once TERM has gone, so the agent's exit can't be seen.
+        listProcesses: async () => { if (termSent) throw new Error("ps: no output"); return listNativeProcesses(); },
+        onShell: (command) => { if (command.startsWith("kill -TERM")) termSent = true; }, timeoutMs: 200,
+      });
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "unverified",
+          detail: expect.stringMatching(/^Claude Code was sent TERM, but its exit couldn't be checked: the process table couldn't be read, and KILL wasn't sent/) }]);
+        expect(result.sessionsKilled).toBe(1);
+        expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("a person's draft in the input box: the agent isn't asked to exit, and the close is refused, saying what to do", async () => {
+      const h = await harness("claude-code", "queue-only");
+      try {
+        await h.tmux("send-keys", "-t", h.pane, "-l", "half a thought");
+        await vi.waitFor(() => expect(h.state().input).toBe("half a thought"), { timeout: 5000, interval: 25 });
+        const result = await h.teardown();
+        expect(result.errors).toEqual([`Kill failed for session '${NAME}': The seat's input box holds text that hasn't been sent, `
+          + "so OpenRig didn't close its terminal. Send or clear that text, then run the command again."]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "unverified",
+          detail: "Claude Code wasn't signalled: The seat has an unsubmitted input. Automatic delivery is held." }]);
+        expect(h.signalled).toEqual([]);
+        expect(result.sessionsKilled).toBe(0);
+        expect(await h.alive()).toBe(true);
+        expect(await h.running()).toBe(true);
+        expect(h.state().input).toBe("half a thought");
+      } finally { await h.close(); }
+    });
+  });
+
+  // The other levels keep what they did: draft-aware, and the levels stored as hold, refuse the down before anything is
+  // sent or closed; sends-only checks no input, so the agent is asked to exit and its terminal closes.
+  it.each([
+    ["draft-aware", "draft_aware_lifecycle"], ["openrig-urgent", "typing_guard_enabled"], ["urgent-only", "typing_guard_enabled"],
+  ])("at %s, rig down is refused before anything is sent or closed (%s)", async (level, code) => {
+    const h = await harness("claude-code", level);
+    try {
+      await expect(h.teardown()).rejects.toMatchObject({ code });
+      expect(h.signalled).toEqual([]);
+      expect(await h.alive()).toBe(true);
+      expect(await h.running()).toBe(true);
+    } finally { await h.close(); }
+  });
+
+  it("at sends-only, the agent is asked to exit and its terminal closes, with no input read", async () => {
+    const h = await harness("claude-code", "sends-only");
+    try {
+      const result = await h.teardown();
+      expect(result.errors).toEqual([]);
+      expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in /) }]);
+      expect(h.screens).toEqual([]);
+      expect(result.sessionsKilled).toBe(1);
+      expect(await h.alive()).toBe(false);
     } finally { await h.close(); }
   });
 });

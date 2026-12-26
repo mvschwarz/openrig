@@ -22,6 +22,10 @@ level only changes how OpenRig's notices reach the seat, so managed compaction a
 seat still compacts when its context runs out. Each write they make is checked as at `draft-aware`, so it never types
 over a person's draft or an input it can't read (it waits for a later attempt), but an active seat isn't refused the
 way `draft-aware` refuses lifecycle work. Binding reconciliation stays refused, as at every level but `off`.
+`rig down` asks each seat's agent to exit before it closes the seat's terminal. Once the agent has been asked, or was
+already gone, the close goes ahead past the shell prompt the agent leaves, which doesn't read as an input box; text in
+the input box still stops it. When OpenRig couldn't ask the agent (its input box held text or couldn't be read), the
+close is checked as before.
 
 At `queue-only` a watchdog reminder never types. One about the seat's parked rows (a park timer, a wait, a
 `--wake-watchdog` attachment) is noted on each row of the seat whose current park that job wakes, with the reminder's

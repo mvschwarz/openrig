@@ -31,7 +31,12 @@ interface Lease {
   /** A lifecycle lease at queue-only: each write is checked as draft-aware, without draft-aware's lifecycle refusal. */
   queueOnlyLifecycle?: boolean;
   deliverNowOrNotAtAll?: boolean;
+  /** The pane whose agent OpenRig's own exit step asked to exit, or found gone, under this lifecycle lease (noteAgentExit). */
+  agentExitPane?: string;
 }
+
+/** A close refused because the seat's input box reads as holding text. */
+const CLOSE_DRAFT_MESSAGE = "The seat's input box holds text that hasn't been sent, so OpenRig didn't close its terminal. Send or clear that text, then run the command again.";
 
 export class DeliveryGuardError extends Error {
   constructor(readonly code: string, message: string, readonly inputReadFailure?: InputReadDiagnostic) { super(message); }
@@ -516,6 +521,15 @@ export class SeatDeliveryGuard {
     lease.freshLifecyclePane = pane;
   }
 
+  /** #3901: `rig down`'s exit step asked the agent in `pane` to exit, or found it gone, under the seat's writing lifecycle
+   *  lease. The pane then shows the shell that agent left, which the input reader can't read, so the pane's close under
+   *  this lease stops only on text read in its input (beforeInput). Outside that lease nothing is recorded, and the close
+   *  is checked as before. */
+  noteAgentExit(nodeId: string, pane: string): void {
+    const lease = this.scope.getStore()?.get(nodeId);
+    if (lease?.active && lease.lifecycle) lease.agentExitPane = pane;
+  }
+
   private ownsFreshInput(lease: Lease): boolean {
     return !!lease.lifecycle && !!lease.freshLifecyclePane
       && (lease.target.pane === null || lease.target.pane === lease.freshLifecyclePane);
@@ -551,9 +565,10 @@ export class SeatDeliveryGuard {
 
   /** Called at the paste/key boundary after file and buffer preparation. A paste this guard left unsubmitted (#2429) can
    * be submitted ahead of a delivery: its own check passes `"recognize"` to find it, and then the adapter, before the
-   * paste, passes the delivery's other checks and the Enter, which run in that order. */
+   * paste, passes the delivery's other checks and the Enter, which run in that order. `close`: the check is for closing
+   * the seat's terminal (killSession). */
   async beforeInput(name: string, submit = false, pasteText?: string,
-    leftover?: "recognize" | { checks: () => Promise<void>; enter: () => Promise<boolean> }): Promise<void> {
+    leftover?: "recognize" | { checks: () => Promise<void>; enter: () => Promise<boolean> }, close = false): Promise<void> {
     if (!this.needsInputCheck(name)) return;
     const target = this.target(name);
     const lease = this.scope.getStore()!.get(target.nodeId)!;
@@ -565,6 +580,12 @@ export class SeatDeliveryGuard {
     };
     const unknown = (reading: ComposerInput | null) => new DeliveryGuardError("draft_input_unknown", "The current input cannot be read. Automatic delivery is held.", inputReadDiagnostic("draft-aware", reading));
     let input = await read();
+    // The close after OpenRig's own exit step for this pane's agent (noteAgentExit): the pane shows the shell that agent
+    // left, which doesn't read as an input, so only text read there (a draft, if the agent is still there) stops it.
+    if (close && lease.agentExitPane === lease.target.pane) {
+      if (input?.state === "text") throw new DeliveryGuardError("draft_input_busy", CLOSE_DRAFT_MESSAGE);
+      return;
+    }
     // A pane left in a tmux mode (copy mode, after a person scrolled back) shows no input to read, and that's no sign of a
     // draft. deliver() leaves every mode before it types (#331); leave it here first, the same way, so the input is read
     // as it is (#4272). Before a paste, not while a writable client is active: the person may still be scrolling, and the
@@ -633,7 +654,7 @@ export class SeatDeliveryGuard {
         || !!collapsed || !!lease.staged.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === lease.staged.collapsedPaste);
       if (!owned) throw new DeliveryGuardError("draft_input_changed", "The input no longer contains only this delivery's staged text. Enter was not sent.");
     } else if (input.state !== "empty") {
-      throw new DeliveryGuardError("draft_input_busy", "The seat has an unsubmitted input. Automatic delivery is held.");
+      throw new DeliveryGuardError("draft_input_busy", close ? CLOSE_DRAFT_MESSAGE : "The seat has an unsubmitted input. Automatic delivery is held.");
     } else {
       // Right before the paste (the adapter's check passes the text): the read above is a snapshot, and a draft typed
       // after it would get the paste appended and then lose the Enter, with the paste left in the person's input (#3076).
