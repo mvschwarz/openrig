@@ -30,5 +30,7 @@ test("the conversation draws through lit-html: no innerHTML writes and no hand e
   const conv = src.slice(src.indexOf("export async function conversation("), src.indexOf("// xterm.js (vendored"));
   assert.doesNotMatch(conv, /\.innerHTML\s*=/);
   assert.doesNotMatch(conv, /\besc\(/);
-  assert.match(conv, /repeat\(flow, \(e\) => e\.key, /);   // keyed rows (v2: the entries with day lines and asks, threadFlow) (a run of OpenRig notices is one entry)
+  // Keyed rows, one render per block (each loaded page and the newest window: the entries with day lines and asks, threadFlow; a run of
+  // OpenRig notices is one entry).
+  assert.match(conv, /const drawBlock = \(\/\*\* @type \{HTMLElement\} \*\/ el, \/\*\* @type \{any\[\]\} \*\/ items\) => render\(html`\$\{repeat\(items, \(e\) => e\.key, entry\)\}`, el\);/);
 });

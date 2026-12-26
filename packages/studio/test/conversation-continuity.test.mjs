@@ -56,7 +56,7 @@ test("the earlier session is its own list above the thread, read once per open; 
   assert.doesNotMatch(fn, /s\.current\.continuity === "resumed"/, "earlier sessions show whenever Core lists them; a resume only adds no line");
   assert.match(fn, /if \(!s \|\| s\.ok === false\) \{ render\(html`<p class="sub" role="status" data-earlier-cant>\$\{SESSION_WORDS\.cant\(a\.name\)\}/, "a failed sessions read is said, with Try again");
   assert.match(fn, /api\.earlier\(prev\.id, \{ signal \}\)/, "by the id Core listed for this agent");
-  assert.match(src, /earlier: \([^)]*\) => ctx\.api\(`\$\{base\}\/earlier\?session=\$\{encA\(id\)\}`, o\)/, "a local agent's: Studio's own earlier route");
+  assert.match(src, /earlier: \([^)]*\) => ctx\.api\(`\$\{base\}\/earlier\?session=\$\{encA\(id\)\}\$\{pageQuery\(page\) \? `&\$\{pageQuery\(page\)\}` : ""\}`, o\)/, "a local agent's: Studio's own earlier route (and a page back's query)");
   assert.match(fn, /got\.map\(row\)/);
   assert.doesNotMatch(fn, /state\.echoes|echoCount|shown/, "never touches the send matching");
 });
@@ -87,10 +87,11 @@ test("Restart in About: Core's forecast first; 'Keep it running' then 'Start a n
 test("earlier replies render, an unreadable earlier session always offers Try again, the can't-resume confirm is titled as a Restart", () => {
   const fn = src.slice(src.indexOf("const earlierEl = "), src.indexOf("const draw = async ({ local = false } = {}) => {"));
   // The bubble body is the markdown cache; draw() fills it only for the current thread, so earlier agent replies could draw empty.
-  assert.match(fn, /for \(const m of r\.messages\) \{\s*if \(m\.from === "other" \|\| md\.has\(`\$\{m\.from\}\|\$\{m\.text\}`\)\) continue;\s*md\.set\(`\$\{m\.from\}\|\$\{m\.text\}`, await markdown\(m\.text,/, "earlier messages get their markdown before they paint");
-  assert.ok(fn.indexOf("md.set(") < fn.indexOf("got = r.messages;"), "filled before got is set (and so before the paint)");
+  assert.match(fn, /const renderAll = async \(\/\*\* @type \{any\[\]\} \*\/ list\) => \{\s*for \(const m of list\) \{\s*if \(m\.from === "other"\) continue;\s*mdKeep\.add\(`\$\{m\.from\}\|\$\{m\.text\}`\);[^\n]*\s*if \(md\.has\(`\$\{m\.from\}\|\$\{m\.text\}`\)\) continue;\s*md\.set\(`\$\{m\.from\}\|\$\{m\.text\}`, await markdown\(m\.text,/, "earlier messages get their markdown before they paint");
+  assert.ok(fn.indexOf("await renderAll(r.messages)") < fn.indexOf("got = r.messages;"), "filled before got is set (and so before the paint)");
+  assert.ok(fn.indexOf("if (p.ok) await renderAll(p.messages ?? []);") < fn.indexOf("got = [...(p.messages ?? []),"), "an older page's too");
   // A record moved aside then put back: Core said gone/readable:false, then readable; the page had no way to read again until a reload.
-  assert.match(fn, /else \{ err = SESSION_WORDS\.cant\(a\.name\); retry = r\?\.supported !== false; \}/, "gone or unreadable still offers Try again");
+  assert.match(fn, /else \[err, retry\] = earlierSaid\(r, a\.name\);/, "gone or unreadable still offers Try again (earlierSaid)");
   // Show always asks, rather than trusting the list read at open: readable only feeds a note (gone / can't tell), never a branch.
   assert.doesNotMatch(fn, /if \(prev\.readable|prev\.readable [!=]== (false|null) \)? ?\{|prev\.readable === false \|\|/, "nothing branches on readable");
   assert.match(fn, /const note = prev\.readable === false \? SESSION_WORDS\.gone\(a\.name\) : "";/, "readable only words the note: gone, never can't tell");

@@ -195,6 +195,13 @@ export const sentBy = (m, /** @type {string | null} */ typedAs = null) => {
  *  protected one, the verified sender). Answers come back in the local page's shapes, so it draws the same bubbles, Not sent with Retry and
  *  Not confirmed yet. Paths in its messages are that machine's, never links here. @param {any} ctx
  *  @param {{ machine: string, seat: string, agent: string, machineName?: string }} who */
+/** A windowed answer's olderFrom and generation, when it has them. @param {any} c */
+const windowOf = (c) => ({ ...(Number.isSafeInteger(c?.olderFrom) && c.olderFrom >= 0 ? { olderFrom: c.olderFrom } : {}),
+  ...(typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation) ? { generation: c.generation } : {}) });
+/** The query a page back adds, on both earlier routes and /current: before, after and generation (server/host.mjs pageBack). index.mjs uses
+ *  it too. @param {any} page */
+export const pageQuery = (page) => (page && Number.isSafeInteger(page.before) ? `before=${page.before}${Number.isSafeInteger(page.after) ? `&after=${page.after}` : ""}${
+  typeof page.generation === "string" ? `&generation=${encodeURIComponent(page.generation)}` : ""}` : "");
 export function pairedConversationApi(ctx, who, { onSession = /** @type {null | (() => void)} */ (null) } = {}) {
   const enc = encodeURIComponent, base = `/api/studio/machines/${enc(who.machine)}/agents/${enc(who.seat)}`;
   const talk = `/api/places/machinetalk/${enc(who.machine)}/${enc(who.seat)}/talk`;
@@ -210,7 +217,16 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       if (session !== null && session !== now) onSession?.();
       session = now;
       const messages = Array.isArray(c.messages) ? c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)) : [];
-      return { canSend: canSend === true, messages };
+      // Its read is the current session's newest window: olderFrom says where it goes further back (the page's Show earlier messages).
+      return { canSend: canSend === true, messages, ...windowOf(c) };
+    },
+    // A page back through the current session: the window ending at page.before (index.mjs olderPage). A seat that stopped since has no
+    // current session to page through: said as the record that changed.
+    older: async (/** @type {any} */ page, /** @type {any} */ o) => {
+      const c = await Promise.resolve(ctx.api(`${base}/current?${pageQuery(page)}`, o)).catch(() => null);
+      if (!c || c.ok === false) return { ok: false, ...(typeof c?.error === "string" ? { error: c.error } : {}) };
+      if (c.none === true || !Array.isArray(c.messages)) return { ok: false, error: "record_changed" };
+      return { ok: true, messages: c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)), ...windowOf(c) };
     },
     send: async (/** @type {{ text: string }} */ { text }) => {
       const r = await Promise.resolve(ctx.api(talk, { method: "POST", body: { text } })).catch(() => null);
@@ -221,7 +237,7 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       return { ok: false, why: talkWords(r, { agent: who.agent, machine: who.machineName ?? who.machine }).words };
     },
     sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o),
-    earlier: (/** @type {string} */ id, /** @type {any} */ o) => ctx.api(`${base}/earlier?session=${enc(id)}`, o),
+    earlier: (/** @type {string} */ id, /** @type {any} */ o, /** @type {any} */ page) => ctx.api(`${base}/earlier?session=${enc(id)}${pageQuery(page) ? `&${pageQuery(page)}` : ""}`, o),
     // machinetalk adds its own lines to what's sent, so the box takes no more than that send can carry.
     // No delivery id crosses machines yet, so a repeat can't be told apart: the page says so before a second send.
     // Its messages' paths, files and app links are that machine's: never looked up or linked here.

@@ -1,0 +1,92 @@
+// Show earlier messages: a long record pages back a window at a time, the reader keeps their place, a failure says so with Try again,
+// the newest window moving on is filled in whole (up to GAP_PAGES pages) or the paging starts again, an earlier session pages back the same
+// way, and a provider with no olderFrom offers no paging. Also the two refusal lines and the too-long notice. A record here is one line per
+// message, 100 bytes each: message i is the line at 100 * i. The answers are invented, as a paging conversation provider gives them.
+import { conversation, _forgetConversations } from "/web/places/agents/index.mjs";
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (f) => { for (let n = 0; n < 300; n++) { if (f()) return; await wait(20); } throw Error("browser condition timed out"); };
+const m = (i) => ({ id: "qa-" + i, from: i % 2 ? "agent" : "me", text: `History message ${i}: — 🐢 ${"words ".repeat(30)}`, at: "2026-12-19T10:00:00.000Z" });
+const GEN = "0123456789abcdef";
+let start = 100, end = 120, fail = false, single = false, reads = 0, olderCalls = 0, mode = "paging", ctrl;
+const ctx = { workspace: "qa-history", lead: null, href: () => "#", store: { get: (_k, d) => d, set: () => {} }, api: async () => ({ ok: false }) };
+/** The window ending at before (stopped at after): ten messages, or one with `single`. */
+const window_ = (p, per) => {
+  const hi = p.before / 100, lo = Math.max((p.after ?? 0) / 100, hi - per);
+  return { ok: true, messages: Array.from({ length: hi - lo }, (_, i) => m(lo + i)), ...(lo > (p.after ?? 0) / 100 ? { olderFrom: lo * 100 } : {}), generation: GEN };
+};
+const api = {
+  latest: null, plainMs: 100,
+  read: async () => { reads++; return { ok: true, canSend: true, messages: Array.from({ length: end - start }, (_, i) => m(start + i)), ...(mode === "old" ? {} : { olderFrom: start * 100, generation: GEN }) }; },
+  sessions: async () => (mode === "refusal" || mode === "earlier" ? { ok: true, supported: true, current: { continuity: "resumed" }, earlier: [{ id: "01OLD" }] } : { ok: true, supported: false }),
+  // An earlier session of 30 messages: its newest window holds 20-29, and it pages back ten at a time.
+  earlier: async (_id, _o, page) => (mode === "refusal" ? { ok: false, error: "unsupported_runtime" } : page ? window_(page, 10)
+    : { ok: true, messages: Array.from({ length: 10 }, (_, i) => m(20 + i)), olderFrom: 2000, generation: GEN }),
+  older: async (p) => { olderCalls++; if (fail) { fail = false; return { ok: false }; } return window_(p, single ? 1 : 10); },
+};
+const rows = () => [...document.querySelectorAll("#cv .msg:not([data-working])")];
+const numbers = () => rows().map((x) => Number(/History message (\d+):/.exec(x.textContent)?.[1])).filter(Number.isFinite);
+async function open(terminal = true) {
+  ctrl?.abort(); _forgetConversations(); document.querySelector("#host").replaceChildren(); ctrl = new AbortController();
+  await conversation(document.querySelector("#host"), { id: "qa-agent", name: "QA agent", capabilities: { terminal } }, {}, ctx, ctrl.signal, { canSend: true, api });
+}
+
+window.harness = { run: async () => {
+  const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail) });
+  await open();
+  check("the newest window renders", numbers().length === 20);
+  check("Show earlier messages is offered above it", document.querySelector("[data-older-show]")?.textContent === "Show earlier messages", document.querySelector("[data-older-show]")?.textContent);
+
+  const cv = document.querySelector("#cv"); cv.scrollTop = 80;
+  const anchor = rows()[2], top = anchor.getBoundingClientRect().top;
+  document.querySelector("[data-older-show]").click(); await until(() => numbers().length === 30);
+  check("a page back keeps the message the reader was on where it was", Math.abs(anchor.getBoundingClientRect().top - top) <= 2, `${top}->${anchor.getBoundingClientRect().top}`);
+
+  fail = true; document.querySelector("[data-older-show]").click(); await until(() => document.querySelector("[data-older-cant]"));
+  const cant = document.querySelector("[data-older-cant]");
+  check("a passing failure says so, with Try again", cant.textContent.includes("Couldn't read the earlier messages just now.") && cant.querySelector("button")?.textContent === "Try again", cant.textContent);
+  cant.querySelector("button").click(); await until(() => numbers().length === 40);
+  check("Try again reads the page, with no duplicates", new Set(numbers()).size === 40);
+
+  const first = rows()[0]; start = 95; const was = reads; await until(() => reads > was); await wait(100);
+  check("a widening newest window keeps the earlier history already loaded", numbers()[0] === 80 && numbers().length === 40 && rows()[0] === first, numbers().join(","));
+
+  // A busy record can move on by many pages between reads: up to GAP_PAGES fill in whole; a longer gap starts the paging again.
+  single = true; start = 150; end = 220; let calls = olderCalls; await until(() => reads > was + 1); await wait(1000);
+  let ns = numbers();
+  check("a gap of up to 64 pages fills with no hole", ns.length === 140 && ns.every((v, i) => v === 80 + i), `${ns.length} rows; ${olderCalls - calls} gap reads; ${ns.slice(0, 5)} ... ${ns.slice(-5)}`);
+  start = 230; end = 300; calls = olderCalls; const r2 = reads; await until(() => reads > r2); await wait(1000);
+  ns = numbers();
+  check("a longer gap starts the paging again: no hole and no partial rows", ns.length === 70 && ns.every((v, i) => v === 230 + i) && olderCalls - calls === 64 && !!document.querySelector("[data-older-show]"),
+    `${ns.length} rows; ${olderCalls - calls} gap reads; ${ns.slice(0, 5)} ... ${ns.slice(-5)}`);
+  single = false;
+
+  // An older provider: its read has no olderFrom, so there is nothing to page and no button.
+  mode = "old"; start = 100; end = 120; await open(); await wait(100);
+  check("with no olderFrom (an older provider) there is no Show earlier messages", numbers().length === 20 && !document.querySelector("[data-older-show]") && !document.querySelector("[data-older]"));
+
+  // An earlier session pages back the same way, inside its fold, and keeps its place.
+  mode = "earlier"; await open(); await until(() => document.querySelector("[data-earlier-toggle]"));
+  document.querySelector("[data-earlier-toggle]").click(); await until(() => document.querySelector("[data-earlier-msgs] [data-older-show]"));
+  const fold = () => [...document.querySelectorAll("[data-earlier-msgs] .msg")].map((x) => Number(/History message (\d+):/.exec(x.textContent)?.[1]));
+  check("an earlier session shows its newest window with Show earlier messages above", fold().join() === "20,21,22,23,24,25,26,27,28,29", fold().join());
+  document.querySelector("[data-earlier-msgs] [data-older-show]").click(); await until(() => fold().length === 20);
+  document.querySelector("[data-earlier-msgs] [data-older-show]").click(); await until(() => fold().length === 30);
+  check("its pages go above, in order, to the record's start (then no button)", fold().every((v, i) => v === i) && !document.querySelector("[data-earlier-msgs] [data-older-show]"), fold().join());
+
+  mode = "refusal"; await open(); await until(() => document.querySelector("[data-earlier-toggle]"));
+  document.querySelector("[data-earlier-toggle]").click(); await until(() => document.querySelector("[data-earlier-cant]"));
+  const no = document.querySelector("[data-earlier-cant]");
+  check("a session with no record kept says so for good, with no Try again", no.textContent.includes("QA agent's earlier session can't be opened here: no record of it was kept.") && !no.querySelector("button"), no.textContent);
+
+  for (const terminal of [true, false]) {
+    mode = "marker"; const read = api.read;
+    api.read = async () => ({ ok: true, canSend: true, messages: [m(1), { id: "skip", from: "me", text: "", skipped: "too_long", bytes: 2000000 }, m(2)] });
+    await open(terminal);
+    const notice = document.querySelector("[data-skipped-message]");
+    check(`the too-long notice ${terminal ? "with" : "without"} a terminal`, notice?.textContent.trim() === "One message here is too long to show in Studio." + (terminal ? " Open this agent's terminal to read it." : ""), notice?.textContent);
+    api.read = read;
+  }
+  ctrl.abort();
+  return out;
+} };

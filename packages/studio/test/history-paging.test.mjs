@@ -1,0 +1,289 @@
+// A long conversation record pages back a window at a time: the conversation provider (box-chat) answers olderFrom (where the record
+// goes further back) and a generation token; Studio's conversation and earlier routes, and a paired agent's /current, take
+// ?before=<olderFrom>&after=<line>&generation=<token> and pass them on; the page puts each older window above, under "Show earlier
+// messages". A definite refusal (Core kept no record of the session) reaches the page as Core's code, so it says so once, with no Try
+// again. The provider here is invented: these are the answers a paging box-chat gives, and an older one (no olderFrom) pages nothing.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import { createHost, forgetPairedSessions } from "../server/host.mjs";
+import { SESSION_WORDS, EARLIER_FOR_GOOD, OLDER_READS, earlierSaid, olderPage, olderWords, skippedMessageWords, gapPages, GAP_PAGES } from "../web/places/agents/index.mjs";
+import { pageQuery, pairedConversationApi } from "../web/places/agents/machine-seat.mjs";
+
+const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {} };
+const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", logicalId: "lead.orch", available: true, conversation: "conv-1", state: "running" }];
+const SEAT = encodeURIComponent("work-builder@peerwork");
+
+/** A host over a fake box-chat: answer(verb, options) for each earlier read; every call is recorded. */
+async function serve(t, answer) {
+  const calls = [];
+  const chat = { handle: async (req, verb, body, options) => { calls.push({ verb, options, headers: req.headers });
+    if (verb === "roster") return [200, { groups: [{ agents: AGENTS }] }];
+    if (verb === "remote/peer/work-builder@peerwork/sessions") return [200, { supported: true, host: "peer", sessions: [{ id: "01PCUR", current: true, startedAt: "2026-12-19T10:00:00.000Z" }, { id: "01POLD", current: false }] }];
+    return answer(verb, options) ?? [200, { messages: [] }]; } };
+  const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }),
+    agents: async (_get, id) => (id === "peer" ? { status: 200, body: { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } } : { status: 404, body: {} }) };
+  const cfg = { origins: [], dataDir: null, ...CFG };
+  const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) });
+  const srv = http.createServer(h); await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close()); cfg.port = srv.address().port;
+  const origin = `http://127.0.0.1:${srv.address().port}`;
+  await (await fetch(`${origin}/api/studio/agents`)).json();
+  const get = async (/** @type {string} */ p) => { const r = await fetch(origin + p); return { status: r.status, body: await r.json() }; };
+  return { calls, get };
+}
+
+test("an oversized message retains its position and size through Studio; its notice names only an available terminal", async (t) => {
+  const { get } = await serve(t, (verb) => (/\/earlier\//.test(verb) ? [200, { messages: [
+    { from: "user", text: "before" }, { id: "long-1", from: "user", text: "", skipped: "too_long", bytes: 1572870 }, { from: "agent", text: "after" },
+  ] }] : null));
+  for (const path of [`/api/studio/agents/${encodeURIComponent("lead@team")}/earlier?session=01OLD`, `/api/studio/machines/peer/agents/${SEAT}/current`]) {
+    const { body } = await get(path);
+    assert.equal(body.messages.length, 3);
+    assert.deepEqual(body.messages[1], { id: "long-1", from: "me", text: "", skipped: "too_long", bytes: 1572870, at: "" });
+  }
+  assert.equal(skippedMessageWords(true), "One message here is too long to show in Studio. Open this agent's terminal to read it.");
+  assert.equal(skippedMessageWords(false), "One message here is too long to show in Studio.");
+});
+
+test("gapPages: a gap fills only when its pages reach the line the page already has; anything else is not used", async () => {
+  // Pages of 10 bytes from before 200 down to after 100: the last page answers no olderFrom (it reached after).
+  const asked = [];
+  const read = async (page) => { asked.push(page.before); const b = page.before; return b - 10 <= page.after ? { ok: true, messages: [`m${b}`] } : { ok: true, messages: [`m${b}`], olderFrom: b - 10 }; };
+  const whole = await gapPages(read, { before: 200, after: 100, generation: "0123456789abcdef" });
+  assert.equal(whole.ok, true);
+  assert.deepEqual(whole.messages, ["m110", "m120", "m130", "m140", "m150", "m160", "m170", "m180", "m190", "m200"], "oldest first, each once");
+  // Longer than GAP_PAGES: not ok, no partial rows, and it stops at the bound.
+  asked.length = 0;
+  const long = await gapPages(read, { before: 100000, after: 0 });
+  assert.deepEqual([long.ok, long.messages, asked.length], [false, [], GAP_PAGES]);
+  // A failed page, or one that doesn't move toward after: not ok, nothing kept.
+  let n = 0;
+  assert.deepEqual(await gapPages(async (p) => (n++ ? { ok: false } : { ok: true, messages: ["a"], olderFrom: p.before - 10 }), { before: 200, after: 100 }), { ok: false, messages: [] });
+  assert.deepEqual(await gapPages(async (p) => ({ ok: true, messages: ["a"], olderFrom: p.before }), { before: 200, after: 100 }), { ok: false, messages: [] });
+  assert.deepEqual(await gapPages(async () => ({ ok: true, messages: ["a"], olderFrom: 100 }), { before: 200, after: 100 }), { ok: false, messages: [] });
+  assert.deepEqual(await gapPages(async () => { throw new Error("down"); }, { before: 200, after: 100 }), { ok: false, messages: [] });
+});
+
+test("the earlier routes take before, after and generation to box-chat, and carry olderFrom and generation back", async (t) => {
+  forgetPairedSessions?.();
+  const msg = (text) => ({ from: "agent", text, at: "2026-12-19T09:00:00.000Z" });
+  const { calls, get } = await serve(t, (verb, o) => (/\/earlier\//.test(verb)
+    ? [200, { session: "x", windowed: true, generation: "0123456789abcdef", ...(o?.before === undefined ? { olderFrom: 5000 } : o.before > 1000 ? { olderFrom: 1000 } : {}), messages: [msg(`${verb} ${o?.before ?? "newest"}`)] }] : null));
+  const earlier = (q) => get(`/api/studio/agents/${encodeURIComponent("lead@team")}/earlier?session=01OLD${q}`);
+  // The newest window: olderFrom and the generation come back.
+  let r = await earlier("");
+  assert.deepEqual([r.body.ok, r.body.olderFrom, r.body.generation, r.body.messages.length], [true, 5000, "0123456789abcdef", 1]);
+  assert.equal("before" in (calls.at(-1).options ?? {}), false, "no before: box-chat reads the newest window");
+  // A page back.
+  r = await earlier("&before=5000&generation=0123456789abcdef");
+  assert.deepEqual(calls.at(-1).options, { before: 5000, generation: "0123456789abcdef" });
+  assert.equal(r.body.olderFrom, 1000);
+  r = await earlier("&before=1000&after=10&generation=0123456789abcdef");
+  assert.deepEqual(calls.at(-1).options, { before: 1000, after: 10, generation: "0123456789abcdef" });
+  assert.equal("olderFrom" in r.body, false, "the record's start: nothing further back");
+  // Anything that isn't a plain offset or token never reaches box-chat.
+  const earlierCalls = () => calls.filter((c) => /\/earlier\//.test(c.verb)).length, before = earlierCalls();
+  for (const q of ["&before=-1", "&before=1.5", "&before=abc", "&before=99999999999999999", "&after=3", "&before=5&after=6", "&before=5&generation=XYZ", "&generation=0123456789abcdef"]) {
+    const bad = await earlier(q);
+    assert.deepEqual([bad.status, bad.body.ok], [400, false], q);
+  }
+  assert.equal(earlierCalls(), before, "nothing malformed was passed on");
+  // A paired agent's earlier session and its current one: the same.
+  r = await get(`/api/studio/machines/peer/agents/${SEAT}/earlier?session=01POLD&before=5000&generation=0123456789abcdef`);
+  assert.deepEqual([calls.at(-1).verb, calls.at(-1).options], ["remote/peer/work-builder@peerwork/earlier/01POLD", { before: 5000, generation: "0123456789abcdef" }]);
+  assert.equal(r.body.olderFrom, 1000);
+  r = await get(`/api/studio/machines/peer/agents/${SEAT}/current`);
+  assert.deepEqual([r.body.current, r.body.olderFrom, r.body.generation], [true, 5000, "0123456789abcdef"], "the current conversation says where it goes further back");
+  r = await get(`/api/studio/machines/peer/agents/${SEAT}/current?before=5000&after=10&generation=0123456789abcdef`);
+  assert.deepEqual([calls.at(-1).verb, calls.at(-1).options], ["remote/peer/work-builder@peerwork/earlier/01PCUR", { before: 5000, after: 10, generation: "0123456789abcdef" }], "the current session's id, paged back");
+  assert.equal((await get(`/api/studio/machines/peer/agents/${SEAT}/current?before=x`)).status, 400);
+  // Only a well-formed olderFrom and token pass on.
+  const odd = await serve(t, (verb) => (/\/earlier\//.test(verb) ? [200, { olderFrom: -4, generation: "not a token", messages: [] }] : null));
+  const o = await odd.get(`/api/studio/agents/${encodeURIComponent("lead@team")}/earlier?session=01OLD`);
+  assert.deepEqual(["olderFrom" in o.body, "generation" in o.body], [false, false]);
+});
+
+test("a session Core kept no record of: box-chat's code reaches the page, which says so once, with no Try again", async (t) => {
+  // What box-chat answers now for Core's 409 unsupported_runtime (its code kept), and what it answered before (the code dropped).
+  let answer = [404, { result: "unavailable", reason: "No record of that earlier session was kept.", error: "unsupported_runtime" }];
+  const { get } = await serve(t, (verb) => (/\/earlier\//.test(verb) ? answer : null));
+  const local = async () => (await get(`/api/studio/agents/${encodeURIComponent("lead@team")}/earlier?session=01OLD`)).body;
+  const paired = async () => (await get(`/api/studio/machines/peer/agents/${SEAT}/earlier?session=01POLD`)).body;
+  for (const read of [local, paired]) {
+    const r = await read();
+    assert.deepEqual([r.ok, r.error], [false, "unsupported_runtime"]);
+    assert.deepEqual(earlierSaid(r, "lead"), ["lead's earlier session can't be opened here: no record of it was kept.", false], "no Try again");
+  }
+  // Another definite refusal: can't be opened, no Try again.
+  answer = [404, { result: "unavailable", reason: "That earlier session isn't this agent's.", error: "session_not_for_node" }];
+  assert.deepEqual(earlierSaid(await local(), "lead"), ["lead's earlier session can't be opened here.", false]);
+  // The old answer, with Core's code dropped, read as passing: "just now" and a Try again that could never work.
+  answer = [404, { result: "unavailable", reason: "That earlier session isn't this agent's." }];
+  assert.deepEqual(earlierSaid(await local(), "lead"), ["Couldn't read lead's earlier session just now.", true]);
+});
+
+test("olderPage: the window ending at before goes above; empty windows are read past, a few per press; a failure keeps Core's code", async () => {
+  // A record of five windows: [0] is the oldest. Window 2 holds no messages (one long tool output).
+  const windows = [{ messages: ["a", "b"] }, { messages: ["c"], olderFrom: 100 }, { messages: [], olderFrom: 200 }, { messages: ["d", "e"], olderFrom: 300 }, { messages: ["f"], olderFrom: 400 }];
+  const at = { 100: 0, 200: 1, 300: 2, 400: 3 };
+  const asked = [];
+  const read = async (page) => { asked.push(page); const w = windows[at[page.before]]; return { ok: true, messages: w.messages.map((text) => ({ from: "agent", text })), ...(w.olderFrom !== undefined ? { olderFrom: w.olderFrom } : {}) }; };
+  let all = ["f"], from = 400;
+  while (from !== undefined) {
+    const p = await olderPage(read, { before: from, generation: "0123456789abcdef" });
+    assert.equal(p.ok, true);
+    all = [...p.messages.map((m) => m.text), ...all]; from = p.olderFrom;
+  }
+  assert.deepEqual(all, ["a", "b", "c", "d", "e", "f"], "every message once, in order");
+  assert.deepEqual(asked.map((x) => x.before), [400, 300, 200, 100], "the empty window was read past in the same press");
+  assert.ok(asked.every((x) => x.generation === "0123456789abcdef"), "each read names the generation it started on");
+  // A run of empty windows longer than OLDER_READS: the press stops with the place to go on from.
+  let n = 0;
+  const empty = await olderPage(async (page) => { n++; return { ok: true, messages: [], olderFrom: page.before - 1 }; }, { before: 1000 });
+  assert.deepEqual([n, empty.ok, empty.messages, empty.olderFrom], [OLDER_READS, true, [], 1000 - OLDER_READS]);
+  // A failure: Core's code, or none.
+  assert.deepEqual(await olderPage(async () => ({ ok: false, error: "record_changed" }), { before: 5 }), { ok: false, error: "record_changed" });
+  assert.deepEqual(await olderPage(async () => { throw new Error("down"); }, { before: 5 }), { ok: false });
+});
+
+test("a page back that fails: 'just now' with Try again, or for good with no Try again", () => {
+  assert.deepEqual(olderWords({ ok: false }), ["Couldn't read the earlier messages just now.", true]);
+  assert.deepEqual(olderWords({ ok: false, error: "record_unreadable" }), ["Couldn't read the earlier messages just now.", true]);
+  for (const error of ["record_changed", "invalid_before", "record_truncated", "unsupported_runtime", "record_gone"]) assert.deepEqual(olderWords({ ok: false, error }), ["These earlier messages can't be opened here.", false], error);
+  assert.ok(EARLIER_FOR_GOOD.has("record_changed") && EARLIER_FOR_GOOD.has("invalid_before"), "box-chat's own two");
+  assert.equal(SESSION_WORDS.older, "Show earlier messages");
+  assert.equal(SESSION_WORDS.olderReading, "Reading earlier messages…");
+  assert.equal(SESSION_WORDS.later, "Show later messages");
+  assert.equal(SESSION_WORDS.laterReading, "Reading later messages…");
+  assert.equal(SESSION_WORDS.laterCant, "Couldn't read the later messages just now.");
+  assert.equal(pageQuery({ before: 42 }), "before=42");
+  assert.equal(pageQuery({ before: 42, after: 7, generation: "0123456789abcdef" }), "before=42&after=7&generation=0123456789abcdef");
+  assert.equal(pageQuery(null), ""); assert.equal(pageQuery({ before: "42" }), "");
+});
+
+test("a paired agent's Conversation: its read says where it goes further back, and older reads the window ending there", async () => {
+  const calls = [];
+  const ctx = { api: async (u) => { calls.push(u);
+    if (/only=typing/.test(u)) return { ok: true, typing: "on" };
+    if (/\/current$/.test(u)) return { ok: true, current: true, olderFrom: 9000, generation: "0123456789abcdef", messages: [{ from: "agent", text: "newest" }] };
+    if (/\/current\?before=9000/.test(u)) return { ok: true, current: true, olderFrom: 4000, generation: "0123456789abcdef", messages: [{ from: "agent", text: "older" }] };
+    if (/\/current\?before=4000/.test(u)) return { ok: true, none: true };
+    if (/\/current\?before=1/.test(u)) return { ok: false, why: "x", error: "record_unreadable" };
+    return null; } };
+  const api = pairedConversationApi(ctx, { machine: "peer", seat: "work-builder@peerwork", agent: "work-builder", machineName: "Peer box" });
+  assert.deepEqual(await api.read({}), { canSend: true, messages: [{ from: "agent", text: "newest" }], olderFrom: 9000, generation: "0123456789abcdef" });
+  assert.deepEqual(await api.older({ before: 9000, generation: "0123456789abcdef" }, {}), { ok: true, messages: [{ from: "agent", text: "older" }], olderFrom: 4000, generation: "0123456789abcdef" });
+  assert.ok(calls.includes(`/api/studio/machines/peer/agents/${SEAT}/current?before=9000&generation=0123456789abcdef`));
+  assert.deepEqual(await api.older({ before: 4000 }, {}), { ok: false, error: "record_changed" }, "the seat stopped since: no current session to page through");
+  assert.deepEqual(await api.older({ before: 1 }, {}), { ok: false, error: "record_unreadable" });
+  assert.equal(typeof api.earlier, "function");
+  await api.earlier("01POLD", {}, { before: 77, generation: "0123456789abcdef" });
+  assert.equal(calls.at(-1), `/api/studio/machines/peer/agents/${SEAT}/earlier?session=01POLD&before=77&generation=0123456789abcdef`);
+});
+
+test("the page: Show earlier messages above the earlier session and the paired thread; the reader's place kept; send matching untouched", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const fold = src.slice(src.indexOf("const earlierEl = "), src.indexOf("const draw = async ({ local = false } = {}) => {"));
+  // The earlier session: its first answer's olderFrom and generation; each press reads the window ending there and goes above.
+  assert.match(fold, /got = r\.messages; olderFrom = Number\.isSafeInteger\(r\.olderFrom\) \? r\.olderFrom : undefined; gen = typeof r\.generation === "string" \? r\.generation : "";/);
+  assert.match(fold, /olderPage\(\(page\) => api\.earlier\(prev\.id, \{ signal \}, page\), \{ before: olderFrom, \.\.\.\(gen \? \{ generation: gen \} : \{\}\) \}\)/);
+  assert.match(fold, /const box = earlierEl\.querySelector\("\[data-earlier-msgs\]"\), fromEnd = box \? box\.scrollHeight - box\.scrollTop : 0;\s*got = \[\.\.\.\(p\.messages \?\? \[\]\), \.\.\.\(got \?\? \[\]\)\]; olderFrom = p\.olderFrom; paint\(\);\s*if \(box\) box\.scrollTop = box\.scrollHeight - fromEnd;/, "prepended, the reader stays put");
+  assert.match(fold, /<div class="v2a-earlier-msgs" data-earlier-msgs>\$\{olderBar\(\)\}\$\{got\.map\(row\)\}<\/div>/, "the button sits above its messages");
+  assert.match(fold, /if \(!p\.ok\) \{ \[olderErr, olderRetry\] = olderWords\(p\); paint\(\); return; \}/);
+  // The paired thread: its read's olderFrom keeps the pages above in step; they draw above the window; Send matching keeps to the window.
+  const draw = src.slice(src.indexOf("const draw = async ({ local = false } = {}) => {"), src.indexOf("const send = async (text, fromBox, again = null) => {"));
+  assert.match(draw, /if \(!local && paging\) olderSync\(r\);/);
+  assert.match(draw, /const loaded = older\.pages\.length \? older\.pages\.flatMap\(\(p\) => p\.messages\) : \[\];\s*const view = loaded\.length \? \[\.\.\.loaded, \.\.\.messages\] : messages;/);
+  assert.match(draw, /shown = messages;/, "send matching sees only the newest window");
+  assert.match(draw, /const keys = messageKeys\(view\);/);
+  // Each loaded page draws into its own block, the newest window into one more; a block renders only when its signature changes.
+  assert.match(draw, /if \(sig !== k\.sig\) \{ drawBlock\(k\.el, parts\[i\]\); k\.sig = sig; \}/);
+  assert.match(draw, /if \(nsig !== newestSig\) \{ drawBlock\(f\.newest, parts\[ends\.length\]\); newestSig = nsig; \}/);
+  assert.match(draw, /render\(olderBar\(\), f\.earlier\); render\(hello, f\.hello\); render\(laterBar\(\), f\.later\);/);
+  // The reader's place: the row at the top goes back where it was after a draw that changed what's above it.
+  assert.match(draw, /const anchor = atEnd \? null : visibleAnchor\(\);/);
+  assert.match(draw, /else if \(anchor\?\.el\.isConnected\) scroll\.scrollTop \+= anchor\.el\.getBoundingClientRect\(\)\.top - scroll\.getBoundingClientRect\(\)\.top - anchor\.at;/);
+  const more = src.slice(src.indexOf("const olderMore = async () => {"), src.indexOf("const laterMore = async () => {"));
+  assert.match(more, /const p = [^\n]*\(w \? await gapPages\(readOlder, next\.page\) : await olderPage\(readOlder, next\.page\)\);/, "a page let go above is read again with its own window; else a new page back");
+  assert.match(more, /if \(epoch !== older\.epoch \|\| \(w \? older\.above\.at\(-1\) !== w : older\.from !== before\)\) \{ draw\(\{ local: true \}\); return; \}/, "a press that no longer fits is dropped");
+  assert.match(more, /keepCapped\(capPages\(\[page, \.\.\.older\.pages\], \{ end: "bottom", reader: 0 \}\)\);/, "past the cap, the bottom pages go");
+  const later = src.slice(src.indexOf("const laterMore = async () => {"), src.indexOf("const olderBar = () =>"));
+  assert.match(later, /const p = await gapPages\(readOlder, next\.page\);/);
+  assert.match(later, /if \(!p\.ok\) \{ older\.laterErr = SESSION_WORDS\.laterCant; draw\(\{ local: true \}\); return; \}/);
+  assert.match(later, /keepCapped\(capPages\(\[\.\.\.older\.pages, mint\(w\.from, w\.to, p\.messages\)\], \{ end: "top", reader: older\.pages\.length \}\)\);/, "past the cap, the top pages go");
+  // What the newest window leaves behind as it moves on is read again, stopped at frontier, and joins the pages above (or the windows let
+  // go below them): no hole.
+  const sync = src.slice(src.indexOf("const olderSync = (r) => {"), src.indexOf("const olderMore = async () => {"));
+  assert.match(sync, /const gap = await gapPages\(\(page\) => api\.older\?\.\(page, \{ signal \}\), \{ before: target, after: stop, \.\.\.\(gen \? \{ generation: gen \} : \{\}\) \}\);/, "the gap is read whole by gapPages, or not used");
+  assert.match(sync, /if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);\s*else \{\s*Object\.assign\(older, addGap\(older, gap\.pages \?\? \[\], mint, older\.reading\)\); older\.frontier = target; older\.v\+\+;/);
+  assert.match(sync, /if \(step\.kind === "reset"\) \{ olderReset\(from, gen, r\.messages \?\? \[\]\); return; \}/, "a new record starts again (syncStep; widening-window retention is exercised in the browser)");
+  // This machine's agents page back through Studio's own conversation route; only the full Conversation does (a wall's tile doesn't).
+  assert.match(src, /older: \/\*\* @type \{null \| \(\(page: any, o: any\) => Promise<any>\)\} \*\/ \(\(page, o\) => ctx\.api\(`\$\{base\}\/conversation\?\$\{pageQuery\(page\)\}`, o\)\),/);
+  assert.match(src, /const paging = v2 && typeof api\.older === "function";/);
+});
+
+test("this machine's agent's current conversation: its read says where it goes further back, and ?before pages it through box-chat", async (t) => {
+  const msg = (text) => ({ from: "agent", text, at: "2026-12-19T09:00:00.000Z" });
+  const { calls, get } = await serve(t, (verb, o) => {
+    if (verb !== "agent-aaa") return null;
+    if (o?.before === 3) return [409, { result: "unavailable", reason: "The original conversation changed or couldn't be confirmed. Existing work is kept.", error: "record_changed" }];
+    return [200, { messages: [msg(o?.before === undefined ? "newest" : `before ${o.before}`)], generation: "0123456789abcdef", ...(o?.before === undefined ? { olderFrom: 9000 } : o.before > 4000 ? { olderFrom: 4000 } : {}) }];
+  });
+  const conv = (q = "") => get(`/api/studio/agents/${encodeURIComponent("lead@team")}/conversation${q}`);
+  let r = await conv();
+  assert.deepEqual([r.body.canSend, r.body.olderFrom, r.body.generation, r.body.messages.map((m) => m.text)], [true, 9000, "0123456789abcdef", ["newest"]]);
+  const reads = () => calls.filter((c) => c.verb === "agent-aaa");
+  assert.equal("before" in reads().at(-1).options, false, "the thread's own read: the newest window");
+  assert.equal(reads().at(-1).headers["x-openrig-conversation"], "conv-1", "the selected conversation, as before");
+  r = await conv("?before=9000&generation=0123456789abcdef");
+  assert.deepEqual([reads().at(-1).options.before, reads().at(-1).options.generation, reads().at(-1).headers["x-openrig-conversation"]], [9000, "0123456789abcdef", "conv-1"]);
+  assert.deepEqual(r.body, { ok: true, olderFrom: 4000, generation: "0123456789abcdef", messages: [{ from: "agent", text: "before 9000", at: "2026-12-19T09:00:00.000Z" }] });
+  r = await conv("?before=4000&after=10&generation=0123456789abcdef");
+  assert.deepEqual([reads().at(-1).options.after, "olderFrom" in r.body], [10, false], "after passes; the record's start has no olderFrom");
+  // A page back that's refused: 200 with Core's or box-chat's code, so the page can say it for good.
+  r = await conv("?before=3");
+  assert.deepEqual([r.status, r.body.ok, r.body.error], [200, false, "record_changed"]);
+  const n = reads().length;
+  for (const q of ["?before=-1", "?after=4", "?before=5&after=9", "?generation=0123456789abcdef", "?before=5&generation=nope"]) assert.equal((await conv(q)).status, 400, q);
+  assert.equal(reads().length, n, "nothing malformed reached box-chat");
+});
+
+test("ordinary native message ids survive every history route, even when the words repeat", async (t) => {
+  forgetPairedSessions?.();
+  const messages = [{ id: "native-at-100", from: "user", text: "same words" }, { id: "native-at-200", from: "agent", text: "same words" }];
+  const { get } = await serve(t, () => [200, { messages, olderFrom: 100, generation: "0123456789abcdef" }]);
+  for (const route of [
+    `/api/studio/agents/${encodeURIComponent("lead@team")}/conversation`,
+    `/api/studio/agents/${encodeURIComponent("lead@team")}/earlier?session=01OLD`,
+    `/api/studio/machines/peer/agents/${SEAT}/current`,
+    `/api/studio/machines/peer/agents/${SEAT}/earlier?session=01POLD`,
+  ]) {
+    const r = await get(route);
+    assert.equal(r.status, 200, route);
+    assert.deepEqual(r.body.messages.map((m) => m.id), ["native-at-100", "native-at-200"], route);
+    assert.deepEqual(r.body.messages.map((m) => m.text), ["same words", "same words"]);
+  }
+});
+
+test("an older conversation provider (no olderFrom, no generation, its old refusals): nothing to page, and today's words", async (t) => {
+  forgetPairedSessions?.();
+  // What a provider without paging answers: the newest window alone; it ignores before/after/generation, and its refusals carry no code.
+  let refusal = false;
+  const { get } = await serve(t, (verb) => (refusal && /\/earlier\//.test(verb) ? [404, { result: "unavailable", reason: "That earlier session isn't this agent's." }]
+    : [200, { windowed: true, messages: [{ id: "n1", from: "agent", text: "newest" }] }]));
+  for (const route of [
+    `/api/studio/agents/${encodeURIComponent("lead@team")}/conversation`,
+    `/api/studio/agents/${encodeURIComponent("lead@team")}/earlier?session=01OLD`,
+    `/api/studio/machines/peer/agents/${SEAT}/current`,
+    `/api/studio/machines/peer/agents/${SEAT}/earlier?session=01POLD`,
+  ]) {
+    const r = await get(route);
+    assert.equal(r.status, 200, route);
+    assert.deepEqual(["olderFrom" in r.body, "generation" in r.body], [false, false], `${route}: no olderFrom, so the page offers no Show earlier messages`);
+  }
+  refusal = true;
+  const r = (await get(`/api/studio/agents/${encodeURIComponent("lead@team")}/earlier?session=01OLD`)).body;
+  assert.equal("error" in r, false);
+  assert.deepEqual(earlierSaid(r, "lead"), ["Couldn't read lead's earlier session just now.", true], "the words it said before paging");
+});

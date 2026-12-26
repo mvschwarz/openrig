@@ -1937,8 +1937,25 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const earlierAnswer = (code, c) => (code === 200 && c?.gone ? { ok: false, gone: true } : code === 200 && c?.supported === false ? { ok: false, supported: false }
     // Core's own code (its read and its host read-through keep it: session_not_for_node, record_gone, record_unreadable, ...), so the
     // page can tell a definite refusal from one worth a Try again. Only a short known-shaped word, never free text.
-    : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...(typeof c?.error === "string" && /^[a-z_]{1,40}$/.test(c.error) ? { error: c.error } : {}) }
-    : { ok: true, windowed: c.windowed === true, messages: chatMessages(c.messages) });
+    : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...codeOf(c) }
+    : { ok: true, windowed: c.windowed === true, ...windowFacts(c), messages: chatMessages(c.messages) });
+  /** olderFrom: where a record read goes further back (a page back reads the window ending there, with the answer's generation token).
+   *  Only a whole offset and a 16-hex token pass. An older conversation provider sends neither, and the page then offers no page back. @param {any} c */
+  const windowFacts = (c) => ({ ...(Number.isSafeInteger(c?.olderFrom) && c.olderFrom >= 0 ? { olderFrom: c.olderFrom } : {}),
+    ...(typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation) ? { generation: c.generation } : {}) });
+  /** Core's or the conversation provider's code on a refusal: a short known-shaped word only. @param {any} c */
+  const codeOf = (c) => (typeof c?.error === "string" && /^[a-z_]{1,40}$/.test(c.error) ? { error: c.error } : {});
+  /** A page back through a record: ?before=<record offset from an answer's olderFrom>, optionally &after=<a line start the page already
+   *  has, where the page stops> and &generation=<the answer's token>. -> the options the conversation provider takes ({} when there's no
+   *  before), or null when any isn't well formed. @param {URLSearchParams} q */
+  const pageBack = (q) => {
+    const b = q.get("before"), af = q.get("after"), g = q.get("generation");
+    const offset = (/** @type {string} */ x) => /^\d{1,16}$/.test(x) && Number.isSafeInteger(Number(x));
+    if (b === null) return af === null && g === null ? {} : null;
+    if (!offset(b) || (af !== null && !(offset(af) && Number(af) <= Number(b))) || (g !== null && !/^[0-9a-f]{16}$/.test(g))) return null;
+    return { before: Number(b), ...(af !== null ? { after: Number(af) } : {}), ...(g !== null ? { generation: g } : {}) };
+  };
+  const PLACE_UNREADABLE = "That place in the conversation isn't one this Studio can read.";
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
     return typeof mp?.terminalSeat === "function" ? mp.terminalSeat(daemon, id, seat) : { ok: false, status: 404 };
@@ -1998,9 +2015,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   }
   /** The runtimes whose conversation box-chat reads from Core's record. */
   const CHAT_RUNTIMES = new Set(["claude-code", "codex"]);
-  const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup } = {}) => {
+  const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup, before, after, generation } = {}) => {
     if (!chat) return [503, { reason: "Conversations aren't set up on this machine." }];
-    return chat.handle({ method, headers, viewer, socket: {} }, verb, body, rosterLookup ? { rosterLookup } : {});
+    return chat.handle({ method, headers, viewer, socket: {} }, verb, body, { ...(rosterLookup ? { rosterLookup } : {}),
+      ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}), ...(generation !== undefined ? { generation } : {}) });
   };
   const roster = async (viewer, rosterLookup) => {
     const [code, r] = await call(viewer, "roster", { rosterLookup });
@@ -2382,29 +2400,38 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
     // Unwrap a paste wrapper, then sort harness and OpenRig plumbing from the person's words (plumbingOf).
     .flatMap((x) => {
+      if (x?.skipped === "too_long") return [x];
       if (x?.from !== "user") return [x];
       const text = unwrapPasted(x.text), p = plumbingOf(text);
       return !p ? [{ ...x, text }] : p.drop ? [] : p.person !== undefined ? (p.person ? [{ ...x, text: p.person }] : []) : [{ ...x, text, notice: p.notice }];
     }).map((x) => {
-    if (x.notice?.event) return { from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, event: true, original: x.text, at: x.at ?? "" };
-    if (x.notice) return { from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, original: x.text, at: x.at ?? "" };
+    // History overlap is matched by the native record's opaque id, not its words or its position in a read window.
+    const id = typeof x?.id === "string" && x.id ? { id: x.id } : {};
+    // A message too long for the provider to pass on keeps its place and size: the page says so in one line.
+    if (x?.skipped === "too_long") return { ...id, from: x.from === "user" ? "me" : x.from === "agent" ? "agent" : "other", text: "", skipped: "too_long",
+      ...(Number.isSafeInteger(x.bytes) && x.bytes > 0 ? { bytes: x.bytes } : {}),
+      ...(Number.isSafeInteger(x.bytesAtLeast) && x.bytesAtLeast > 0 ? { bytesAtLeast: x.bytesAtLeast } : {}), at: x.at ?? "" };
+    if (x.notice?.event) return { ...id, from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, event: true, original: x.text, at: x.at ?? "" };
+    if (x.notice) return { ...id, from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, original: x.text, at: x.at ?? "" };
     // Only the explicit reference line on the person's own input links an item. Never infer an agent reply's item by proximity.
     const ref = x.from === "user" && /^About (?:([^\r\n()]{1,20}) )?\((qitem-[A-Za-z0-9-]{8,80})\)(?:: ([^\r\n]*))?\r?\n\r?\n/.exec(x.text);
-    if (ref) return { from: "me", text: x.text.slice(ref[0].length), at: x.at ?? "", about: { item: ref[2], ref: ref[1] ?? "", title: ref[3] ?? "" }, ...sentBy(x.by, labels) };
+    if (ref) return { ...id, from: "me", text: x.text.slice(ref[0].length), at: x.at ?? "", about: { item: ref[2], ref: ref[1] ?? "", title: ref[3] ?? "" }, ...sentBy(x.by, labels) };
     // A proposed Work slice or release, by its folder's absolute path (the line send writes below); linked to Files inside a root.
     const sl = x.from === "user" && /^About proposed (slice|release) \((\/[^\r\n()]{1,600})\)(?:: ([^\r\n]*))?\r?\n\r?\n/.exec(x.text);
-    if (sl) return { from: "me", text: x.text.slice(sl[0].length), at: x.at ?? "", about: { kind: sl[1], file: fileOfAbs(sl[2]), title: sl[3] ?? "" }, ...sentBy(x.by, labels) };
-    return { from: x.from === "user" ? "me" : "agent", text: x.text, at: x.at ?? "", ...(x.from === "user" ? { _by: x.by } : {}) };
+    if (sl) return { ...id, from: "me", text: x.text.slice(sl[0].length), at: x.at ?? "", about: { kind: sl[1], file: fileOfAbs(sl[2]), title: sl[3] ?? "" }, ...sentBy(x.by, labels) };
+    return { ...id, from: x.from === "user" ? "me" : "agent", text: x.text, at: x.at ?? "", ...(x.from === "user" ? { _by: x.by } : {}) };
   }).flatMap((m, i, all) => {
-    if (m.from !== "me" || m.about) return [m];
+    if (m.skipped || m.from !== "me" || m.about) return [m];
     const { _by, ...plain } = m;
     const blocks = deliveredBlocks(m.text, { person: typeof cfg.customer === "string" && cfg.customer ? cfg.customer : null });
     // A marked send is the person's own typed text: it's never an OpenRig delivery, so it isn't split.
     // sent: box-chat marked it as a person's own Studio send, whether or not this viewer has a name for the sender (the page never folds it
     // into a seat's startup).
     if (_by && !blocks) return [{ ...plain, sent: true, ...sentBy(_by, labels) }];
-    return blocks ? blocks.map((b) => (b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
-      : { from: "other", ...personSender(b, labels), handoff: b.handoff, original: b.original, at: m.at })) : [plain];
+    // A split delivery's blocks keep the native id, each as <id>:<k>, so overlap matching still finds them.
+    return blocks ? blocks.map((b, k) => ({ ...(typeof m.id === "string" ? { id: `${m.id}:${k}` } : {}),
+      ...(b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
+      : { from: "other", ...personSender(b, labels), handoff: b.handoff, original: b.original, at: m.at }) })) : [plain];
   });
   // A person's answer handed to the lead would read "Handoff from <customer id> ·
   // <customer id>@external answered: …". A person (an @external address) is named the way answeredTitle names them: "You" for this
@@ -2436,14 +2463,38 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const latestAttempt = new Map(); let attemptOrder = 0;
   const within = (p, ms) => { let t; return Promise.race([p, new Promise((_, no) => { t = setTimeout(() => no(new Error("slow")), Math.max(0, Math.ceil(ms))); })]).finally(() => clearTimeout(t)); };
   const left = (deadline) => Math.max(0, deadline - performance.now());
+  // A record grows for writes no Conversation shows (Claude Code's file snapshots alone were 85% of one long record's recent bytes), and
+  // every growth re-read the conversation. So the cursor stays the same while the record only gains such lines: when it grew by at most
+  // QUIET_MAX, only the new bytes are read (with Core's omit and an end bound, so few cross), and if every whole new line is one of
+  // QUIET_TYPES the tile is unchanged. Anything else (a message, an attachment, a cut last line, a failed read) moves the cursor as before.
+  const QUIET_TYPES = new Set(["file-history-snapshot", "api-request", "api-request-blob", "data-flow-records", "openrig.omitted"]);
+  const QUIET_OMIT = "file-history-snapshot,api-request,api-request-blob,data-flow-records", QUIET_MAX = 8 * 1024 * 1024, QUIET_KEPT = 500;
+  const quietState = new Map();   // seat -> { gen, total, cursor }
+  const daemonGet = async (seat, query, deadline) => {
+    const r = await fetchImpl(`${cfg.daemon}/api/sessions/${encodeURIComponent(seat)}/generation-record${query}`, { headers: { accept: "application/json", ...((cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {}) }, signal: AbortSignal.timeout(Math.max(1, Math.ceil(left(deadline)))) });
+    return r.status === 200 ? r.json().catch(() => null) : null;
+  };
+  /** Only lines no Conversation reads were added: every whole line of the suffix is of QUIET_TYPES (an omitted one is its marker), and it
+   *  ends at a line's end. @param {unknown} suffix */
+  const onlyQuiet = (suffix) => {
+    if (typeof suffix !== "string" || !suffix.endsWith("\n")) return false;
+    return suffix.slice(0, -1).split("\n").every((l) => { try { return QUIET_TYPES.has(JSON.parse(l)?.type); } catch { return false; } });
+  };
   const recordCursor = async (seat, deadline) => {
     try {
       if (!left(deadline)) return null;
-      const b = await within((async () => {
-        const r = await fetchImpl(`${cfg.daemon}/api/sessions/${encodeURIComponent(seat)}/generation-record`, { headers: { accept: "application/json", ...((cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {}) }, signal: AbortSignal.timeout(Math.max(1, Math.ceil(left(deadline)))) });
-        return r.status === 200 ? r.json().catch(() => null) : null;
-      })(), left(deadline));
-      return typeof b?.generationId === "string" && b.generationId && Number.isSafeInteger(b.totalBytes) && b.totalBytes >= 0 ? createHash("sha256").update(JSON.stringify([b.generationId, b.totalBytes])).digest("hex") : null;
+      const b = await within(daemonGet(seat, "", deadline), left(deadline));
+      if (!(typeof b?.generationId === "string" && b.generationId && Number.isSafeInteger(b.totalBytes) && b.totalBytes >= 0)) return null;
+      const was = quietState.get(seat), total = b.totalBytes;
+      if (was && was.gen === b.generationId && was.total === total) return was.cursor;
+      let cursor = createHash("sha256").update(JSON.stringify([b.generationId, total])).digest("hex");
+      if (was && was.gen === b.generationId && total > was.total && total - was.total <= QUIET_MAX && left(deadline)) {
+        const d = await within(daemonGet(seat, `?sinceBytes=${was.total}&untilBytes=${total}&omit=${QUIET_OMIT}`, deadline), left(deadline)).catch(() => null);
+        if (d?.generationId === b.generationId && d.truncated !== true && onlyQuiet(d.suffix)) cursor = was.cursor;
+      }
+      quietState.delete(seat); quietState.set(seat, { gen: b.generationId, total, cursor });
+      if (quietState.size > QUIET_KEPT) quietState.delete(quietState.keys().next().value);
+      return cursor;
     } catch { return null; }
   };
   // A valid Claude read took 1,836 ms against the 1,500 ms batch budget and was thrown
@@ -3354,6 +3405,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return ss;
         };
         if (ph[3] === "sessions") return json(res, 200, await sessionsOf());
+        const back = pageBack(url.searchParams);
+        if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
         if (ph[3] === "current") {
           const ss = await sessionsOf();
           mark("sessions");
@@ -3362,7 +3415,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (typeof cid !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(cid)) return json(res, 200, { ok: true, supported: true, none: true,
             // Core marks a session current only while the seat runs: a stopped seat has none, and its last conversation is the newest earlier one.
             ...(Array.isArray(ss.earlier) && ss.earlier.length ? { earlier: true } : {}) });
-          const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`);
+          const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`, back);
           mark("record");
           const ea = earlierAnswer(code, c);
           // Its own words: box-chat's reason names an earlier session (a paired Core refusing the read: 401).
@@ -3371,7 +3424,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         }
         const sid = url.searchParams.get("session") ?? "";
         if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-        return json(res, 200, earlierAnswer(...await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`)));
+        return json(res, 200, earlierAnswer(...await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`, back)));
       }
       // A paired machine's agent's Terminal (Core's relay): the same answer as a local agent's, with that machine's socket. It
       // carries no screen text and no size: the screen comes only through the socket, and no pane size is read for a seat on another machine.
@@ -3452,8 +3505,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // the owner's own Studio sends read "You".
           viewer.email = null;
           viewer.localPrimary = true;
-          let [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a) });
-          const b = await fresher(code); if (b) { a = b; [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a) }); }
+          // A page back through the current conversation (?before, ?after, ?generation): the window ending at before, as the earlier routes.
+          const back = pageBack(url.searchParams);
+          if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+          let [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a), ...back });
+          const b = await fresher(code); if (b) { a = b; [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a), ...back }); }
+          // A page back's answer is the earlier routes' shape: its refusal keeps the code (the page tells a change from a passing failure),
+          // and it carries no Send facts (the thread's own read does).
+          if (back.before !== undefined) return json(res, 200, code !== 200 ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
+            : { ok: true, ...windowFacts(c), messages: chatMessages(c.messages, await labelsFor(await viewerKey(req))) });
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
           // agent's Terminal.
           if (code !== 200) return json(res, code, { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...(c?.terminal === true ? { terminal: true } : {}) });
@@ -3462,7 +3522,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const key = await viewerKey(req), va = typeof c?.viewer?.address === "string" ? c.viewer.address : "";
           const trusted = !!va && !!c.viewer.human?.address && c.viewer.human.address === va;
           if (key) { if (trusted) sendsAs.set(key, va); else sendsAs.delete(key); }
-          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: chatMessages(c.messages, await labelsFor(key)) });
+          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), ...windowFacts(c), messages: chatMessages(c.messages, await labelsFor(key)) });
         }
         // Conversation continuity (Core's reads through box-chat): the boundary facts for this agent's Conversation, and
         // one earlier session's messages, read on request and kept apart from the current thread (the page's send matching never sees them).
@@ -3472,7 +3532,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (what === "earlier") {
           const sid = url.searchParams.get("session") ?? "";
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-          return json(res, 200, earlierAnswer(...await call(viewer, `${a.key}/earlier/${sid}`, named(a))));
+          const back = pageBack(url.searchParams);
+          if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+          return json(res, 200, earlierAnswer(...await call(viewer, `${a.key}/earlier/${sid}`, { ...named(a), ...back })));
         }
         if (what === "send" && req.method === "POST") {
           // Attribution: this computer's owner on its own page (the configured customer caller); the browser's person pick is a view.
