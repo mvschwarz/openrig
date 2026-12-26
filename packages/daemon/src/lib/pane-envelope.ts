@@ -73,9 +73,18 @@ export interface EnvelopeMeta {
   /** Twin of send.ts's field: a plain-shell send (no sender) names this machine's default person (`<id>@external`) as its
    *  default return route in the reply line. Never the sender: From keeps the unknown marker. Ignored with a sender. */
   defaultReturnRoute?: string;
+  /** Twin of send.ts's field: a plain-shell send with no default return route, and why (the receiving daemon's own
+   *  reason, or why its lookup failed). The reply line says so and how one is chosen. Ignored with a sender or a route. */
+  noReturnRoute?: string;
 }
 
 export type PersonDiscovery = { defaultAddress: string } | "none-registered";
+
+/** Twin of send.ts's noReturnRouteLine (byte-identity contract): a plain-shell send with no default return route. */
+export function noReturnRouteLine(reason: string): string {
+  return `↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: ${reason.replace(/\s+/g, " ").trim().replace(/\.$/, "")}. `
+    + "rig gateway human list --json lists who's registered; rig gateway human add registers a person, and rig gateway default <id> chooses the default.";
+}
 
 /** The no-session reply line. A person-looking sender may be nobody registered, so it first points to the registry,
  *  names the default person only when there is one, and never suggests inventing a person for this address. */
@@ -179,6 +188,8 @@ export function wrapPaneEnvelope(
       ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
     : senderLabel === SENDER_FALLBACK && meta?.defaultReturnRoute
       ? `↩ Sent from a plain shell, so there's no sender to reply to. Its default return route is ${meta.defaultReturnRoute}, this machine's default person. To ask them, which grants no approval: rig queue create --destination ${meta.defaultReturnRoute} --human-intent decision --summary "<one line>" --body "..." --verify (it shows in their Needs you, and their answer comes back to you).`
+    : senderLabel === SENDER_FALLBACK && meta?.noReturnRoute
+      ? noReturnRouteLine(meta.noReturnRoute)
     : personAddress === UNATTRIBUTED_PERSON
       ? `↩ ${senderLabel} names no person: a reply there asks no one. It waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To ask the person back, use their registered address (rig gateway human list lists who's registered).`
     : isHumanSeatSessionRef(personAddress)

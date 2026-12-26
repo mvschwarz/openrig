@@ -144,7 +144,7 @@ describe("an unsigned send to one team seat says it created no task or return ro
     const body = (await (await post({ sessions: team, result: sent, extra: { defaultReturnRoute: "ada@external" } })).json()) as Record<string, unknown>;
     const warning = String(body.warning);
     expect(warning).toContain("dev-impl@my-team has no way of knowing who sent it");
-    expect(warning).toContain("Its default return route is ada@external, this machine's default person");
+    expect(warning).toContain("Its default return route is ada@external, the receiving daemon's default person");
     expect(warning).toContain("dev-impl@my-team's questions go to ada@external's Needs you");
     expect(warning).toContain("approves nothing");
     expect(warning).not.toContain("can't send its questions back");

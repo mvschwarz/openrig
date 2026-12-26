@@ -90,6 +90,11 @@ describe("Send CLI", () => {
   // S3 (OPR.0.5.4.6): every /send body in order, so the no-double-delivery
   // proof can count plain-text sends vs submit-path requests.
   let sendBodies: Array<Record<string, unknown>> = [];
+  // The receiving daemon's participants projection (GET /api/gateway/participants), which a plain-shell send reads for its
+  // default return route. Default: nobody registered. participantsGets counts the reads.
+  const NOBODY = { status: 200, body: { ok: true, participants: [], default: { id: null, reason: "no person is registered" } } };
+  let participantsReply: { status: number; body: unknown } = NOBODY;
+  let participantsGets = 0;
 
   beforeAll(async () => {
     server = http.createServer((req, res) => {
@@ -97,6 +102,12 @@ describe("Send CLI", () => {
       let body = "";
       req.on("data", (chunk: Buffer) => { body += chunk; });
       req.on("end", () => {
+        if (req.method === "GET" && url.startsWith("/api/gateway/participants")) {
+          participantsGets++;
+          res.writeHead(participantsReply.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(participantsReply.body));
+          return;
+        }
         if (req.method === "POST" && url === "/api/transport/broadcast") {
           const parsed = JSON.parse(body);
           lastBroadcastBody = parsed;
@@ -1066,70 +1077,100 @@ describe("Send CLI", () => {
     expect((lastSendBody as Record<string, unknown>).actorSession).toBeNull();
   });
 
-  // A plain-shell send names this machine's default person as its default return route: in the envelope's reply line and in
-  // the request, never as the sender (From stays the unknown marker, actorSession stays null). A seat's send, --raw, and a
-  // machine with no default person carry none; the last says why, for the receipt.
+  // A plain-shell send names the receiving daemon's default person as its default return route: in the envelope's reply line
+  // and in the request, never as the sender (From stays the unknown marker, actorSession stays null). The person comes from
+  // that daemon's participants list, never from this shell's own OpenRig home (OPENRIG_URL can name another home's daemon).
+  // A seat's send, --raw and a relayed send don't look one up. With none, the send still delivers, and both the reply line
+  // and the request say why.
   describe("a plain-shell send's default return route", () => {
-    const person = "entityId: ada\nclass: human\ndisplayName: Ada\naddress: ada@external\nprefs:\n  deliveryClass: B\n";
-    function home(people: Record<string, string>): string {
+    const person = (id: string) => `entityId: ${id}\nclass: human\ndisplayName: ${id}\naddress: ${id}@external\nprefs:\n  deliveryClass: B\n`;
+    const dirs: string[] = [];
+    // This shell's own OpenRig home: a person the receiving daemon doesn't have, so reading it would be visible.
+    function home(people: string[]): void {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "send-default-route-"));
       fs.mkdirSync(path.join(dir, "gateway", "humans"), { recursive: true });
-      for (const [id, yaml] of Object.entries(people)) fs.writeFileSync(path.join(dir, "gateway", "humans", `${id}.yaml`), yaml);
+      for (const id of people) fs.writeFileSync(path.join(dir, "gateway", "humans", `${id}.yaml`), person(id));
       vi.stubEnv("OPENRIG_HOME", dir);
-      return dir;
+      dirs.push(dir);
     }
+    const daemonHas = (people: string[], def: { id: string | null; reason?: string; source?: string }) => {
+      participantsReply = { status: 200, body: { ok: true, default: def,
+        participants: people.map((id) => ({ id, address: `${id}@external`, kind: "person", default: id === def.id })) } };
+    };
     const send = async (...args: string[]) => {
       const out = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", "Build the login page", ...args]); });
-      return { ...out, body: lastSendBody as Record<string, unknown> };
+      return { ...out, body: lastSendBody as Record<string, unknown>, text: String((lastSendBody as Record<string, unknown>).text) };
     };
+    const tail = "rig gateway human list --json lists who's registered; rig gateway human add registers a person, and rig gateway default <id> chooses the default.";
+    beforeEach(() => { participantsReply = NOBODY; participantsGets = 0; home(["ada"]); });
+    afterEach(() => { participantsReply = NOBODY; for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 
-    it("names the default person in the reply line and the request, and keeps the sender unknown", async () => {
+    it("names the receiving daemon's default person, not one from this shell's own home, and keeps the sender unknown", async () => {
       vi.stubEnv("OPENRIG_SESSION_NAME", "");
-      const dir = home({ ada: person });
-      try {
-        const { exitCode, body } = await send();
-        expect(exitCode).toBeFalsy();
-        expect(body.actorSession).toBeNull();
-        expect(body.defaultReturnRoute).toBe("ada@external");
-        expect(body.noDefaultReturnRoute).toBeUndefined();
-        const text = String(body.text);
-        expect(text.split("\n")[0]).toBe("From: <unknown sender>");
-        expect(text.split("\n").at(-1)).toContain("Its default return route is ada@external, this machine's default person.");
-        expect(text).toContain("rig queue create --destination ada@external --human-intent decision");
-        expect(text).not.toContain('rig send <unknown sender>');
-      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+      daemonHas(["bob", "cy"], { id: "bob", source: "chosen" });
+      const { exitCode, body, text } = await send();
+      expect(exitCode).toBeFalsy();
+      expect(participantsGets).toBe(1);
+      expect(body.actorSession).toBeNull();
+      expect(body.defaultReturnRoute).toBe("bob@external");
+      expect(body.noDefaultReturnRoute).toBeUndefined();
+      expect(text.split("\n")[0]).toBe("From: <unknown sender>");
+      expect(text.split("\n").at(-1)).toContain("Its default return route is bob@external, this machine's default person.");
+      expect(text).toContain("rig queue create --destination bob@external --human-intent decision");
+      expect(text).not.toContain("ada@external");
+      expect(text).not.toContain("rig send <unknown sender>");
     });
 
-    it("carries none from a seat, or with --raw", async () => {
-      const dir = home({ ada: person });
-      try {
-        const seat = await send();
-        expect(seat.body.defaultReturnRoute).toBeUndefined();
-        expect(seat.body.noDefaultReturnRoute).toBeUndefined();
-        expect(String(seat.body.text)).not.toContain("ada@external");
-        vi.stubEnv("OPENRIG_SESSION_NAME", "");
-        const raw = await send("--raw");
-        expect(raw.body.defaultReturnRoute).toBeUndefined();
-        expect(raw.body.text).toBe("Build the login page");
-        // Relayed from another host over SSH: this machine's person isn't who sent it.
-        vi.stubEnv(SEND_FROM_ANOTHER_HOST_ENV, "1");
-        const relayed = await send();
-        expect(relayed.body.defaultReturnRoute).toBeUndefined();
-        expect(relayed.body.noDefaultReturnRoute).toBeUndefined();
-        expect(String(relayed.body.text)).not.toContain("ada@external");
-      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    it("looks none up from a seat, with --raw, or for a send relayed from another host", async () => {
+      daemonHas(["bob"], { id: "bob", source: "only-person" });
+      const seat = await send();
+      expect(seat.body.defaultReturnRoute).toBeUndefined();
+      expect(seat.body.noDefaultReturnRoute).toBeUndefined();
+      expect(seat.text).not.toContain("bob@external");
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      const raw = await send("--raw");
+      expect(raw.body.defaultReturnRoute).toBeUndefined();
+      expect(raw.body.text).toBe("Build the login page");
+      // Relayed from another host over SSH: the receiving machine's person isn't who sent it.
+      vi.stubEnv(SEND_FROM_ANOTHER_HOST_ENV, "1");
+      const relayed = await send();
+      expect(relayed.body.defaultReturnRoute).toBeUndefined();
+      expect(relayed.body.noDefaultReturnRoute).toBeUndefined();
+      expect(relayed.text).not.toContain("bob@external");
+      expect(participantsGets).toBe(0);
     });
 
-    it("still delivers with no default person, and says why there's no route", async () => {
+    it("still delivers when the receiving daemon has nobody registered, and the reply line says why and how to choose one", async () => {
       vi.stubEnv("OPENRIG_SESSION_NAME", "");
-      const dir = home({});
-      try {
-        const { exitCode, body } = await send();
-        expect(exitCode).toBeFalsy();
-        expect(body.defaultReturnRoute).toBeUndefined();
-        expect(body.noDefaultReturnRoute).toBe("no person is registered");
-        expect(String(body.text).split("\n").at(-1)).toBe('↩ Reply: rig send <unknown sender> "..."');
-      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+      const { exitCode, body, text } = await send();
+      expect(exitCode).toBeFalsy();
+      expect(body.defaultReturnRoute).toBeUndefined();
+      expect(body.noDefaultReturnRoute).toBe("no person is registered");
+      expect(text.split("\n").at(-1)).toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: no person is registered. ${tail}`);
+      expect(text).not.toContain("ada@external");
+    });
+
+    it("with several people and no default, says that, never that nobody is registered", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      const reason = "several people are registered and none is the default; choose one with `rig gateway default <id>`";
+      daemonHas(["bob", "cy"], { id: null, reason });
+      const { exitCode, body, text } = await send();
+      expect(exitCode).toBeFalsy();
+      expect(body.noDefaultReturnRoute).toBe(reason);
+      expect(text.split("\n").at(-1)).toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: ${reason}. ${tail}`);
+      expect(text).not.toContain("no person is registered");
+    });
+
+    it("attaches no route when the receiving daemon's lookup fails, says why, and still delivers", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      participantsReply = { status: 503, body: { error: "human_registry_unavailable", message: "the people folder can't be read" } };
+      const { exitCode, body, text } = await send();
+      expect(exitCode).toBeFalsy();
+      expect(body.defaultReturnRoute).toBeUndefined();
+      expect(body.noDefaultReturnRoute).toBe("the receiving daemon's person lookup failed (the people folder can't be read)");
+      expect(text.split("\n").at(-1)).toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: the receiving daemon's person lookup failed (the people folder can't be read). ${tail}`);
+      expect(text).not.toContain("ada@external");
+      expect(text).not.toContain("no person is registered");
     });
   });
 

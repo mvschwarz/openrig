@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { wrapSendBody, type PersonDiscovery } from "../src/commands/send.js";
+import { wrapSendBody, noReturnRouteLine, type PersonDiscovery } from "../src/commands/send.js";
 import { resolveQueueHostDestination } from "../src/commands/queue.js";
 
 describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)", () => {
@@ -222,6 +222,22 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
       expect(wrapSendBody(sender, "b@r", "hi", { defaultReturnRoute: "ada@external" })).toBe(wrapSendBody(sender, "b@r", "hi"));
     }
     expect(wrapSendBody(undefined, "b@r", "hi", {})).toBe(wrapSendBody(undefined, "b@r", "hi"));
+  });
+
+  // A plain-shell send with no default return route (nobody registered, several and no default, or a failed lookup): the reply
+  // line says why and how one is chosen, instead of a rig send to the unknown marker. MIRRORED in both twins (byte-identity contract).
+  it("a plain-shell send with no default return route says why in the reply line, and how one is chosen", () => {
+    const tail = "rig gateway human list --json lists who's registered; rig gateway human add registers a person, and rig gateway default <id> chooses the default.";
+    for (const reason of ["no person is registered", "several people are registered and none is the default; choose one with `rig gateway default <id>`",
+      "the receiving daemon's person lookup failed (HTTP 503)"]) {
+      expect(wrapSendBody(undefined, "dev-impl@my-team", "Build the login page", { noReturnRoute: reason }).split("\n").at(-1))
+        .toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: ${reason}. ${tail}`);
+    }
+    // Line breaks and a final period in the reason fold into the one line.
+    expect(noReturnRouteLine("the lookup failed\n(timeout).")).toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: the lookup failed (timeout). ${tail}`);
+    // A named sender keeps its own line, and a route wins over a reason.
+    for (const sender of ["planner@my-team", "alex@external"]) expect(wrapSendBody(sender, "b@r", "hi", { noReturnRoute: "x" })).toBe(wrapSendBody(sender, "b@r", "hi"));
+    expect(wrapSendBody(undefined, "b@r", "hi", { defaultReturnRoute: "ada@external", noReturnRoute: "x" })).toBe(wrapSendBody(undefined, "b@r", "hi", { defaultReturnRoute: "ada@external" }));
   });
 
   // #3268: MIRROR of packages/daemon/test/pane-envelope.test.ts against wrapPaneEnvelope (byte-identity contract).
