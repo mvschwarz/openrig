@@ -24,6 +24,10 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { CANONICAL_MODEL_PINS, isUnmappedClaudeSelector } from "../spec-validation-advisory.js";
 
+/** The delivery ids this monitor sends its alerts under. A restart re-sends an alert from its stored text, so the send-log
+ *  retention keeps the text of these (queue-retention.ts). */
+export const MODEL_DIVERGENCE_DELIVERY_PREFIX = "guard-model-";
+
 export interface PinnedSeat {
   nodeId: string;
   sessionName: string;
@@ -289,7 +293,7 @@ export class ModelDivergenceMonitor {
 
   private async deliver(channel: ChannelOutcome["channel"], target: string, message: string, occurrenceId: string): Promise<ChannelOutcome> {
     try {
-      const res = await this.deps.sendToSession(target, message, `guard-model-${occurrenceId}-${target}`);
+      const res = await this.deps.sendToSession(target, message, `${MODEL_DIVERGENCE_DELIVERY_PREFIX}${occurrenceId}-${target}`);
       if (res.outcome === "retained") return { channel, target, status: "retained", detail: "Typing guard: retained, not delivered." };
       return res.ok
         ? { channel, target, status: "delivered" }

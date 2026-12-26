@@ -101,6 +101,36 @@ describe("the send log's text retention", () => {
     for (const id of untouched) expect(row(id), id).toEqual(before[id]);
   });
 
+  // A model-divergence alert's delivery is re-sent from its stored text after a restart (startup.ts sendToSession reads
+  // `previous.body` for a guarded delivery id), so that text is kept, as a wake intent's is: never re-sent blank.
+  it("keeps a model-divergence alert's text, which a restart re-sends from the stored row", async () => {
+    sent("guard-model-occ1-orch@team", 200, "delivered", { guardDelivery: { ids: ["guard-model-occ1-orch@team"], expectedIdentity: { generation: "g1" } } });
+    sent("ordinary-old", 200, "delivered");
+    const summary = await runQueueRetentionSweep(db, { nowIso: NOW });
+    expect(summary.sendLogScrubbed).toBe(1);
+    expect(row("guard-model-occ1-orch@team")).toMatchObject({ body: "text of guard-model-occ1-orch@team", text_scrubbed_at: null });
+    expect(row("ordinary-old").body).toBe("");
+  });
+
+  // A held message's retry that the guard refused before writing anything (a changed occupant, or the retry not admitted)
+  // is finalized failed, then returned to its held list (QueueRepository's held-retry pass, retainUnwritten). Its text is
+  // kept, so a later retry never types a blank message. Other failures lose their text as before.
+  it("keeps the text of a held retry refused before writing, which goes back on hold; other failures' text goes", async () => {
+    const refused = (reason: string) => ({ ids: ["x"], result: { ok: false, sent: false, inputPhase: "not_reached", reason } });
+    sent("held-retry-not-admitted", 200, "failed", { guardDelivery: refused("held_retry_not_admitted") });
+    sent("held-retry-occupant-changed", 200, "failed", { guardDelivery: refused("guard_target_changed") });
+    sent("failed-written", 200, "failed", { guardDelivery: { ids: ["x"], result: { ok: false, sent: true, inputPhase: "written", reason: "guard_target_changed" } } });
+    sent("failed-other", 200, "failed", { guardDelivery: refused("tmux_error") });
+    await runQueueRetentionSweep(db, { nowIso: NOW });
+    for (const id of ["held-retry-not-admitted", "held-retry-occupant-changed"]) {
+      expect(row(id), id).toMatchObject({ body: `text of ${id}`, text_scrubbed_at: null });
+      expect(outbox.retainUnwritten(id)).toBe(true);
+      expect(row(id), id).toMatchObject({ delivery_state: "retained", body: `text of ${id}` });
+    }
+    expect(row("failed-written").body).toBe("");
+    expect(row("failed-other").body).toBe("");
+  });
+
   it("a typed checked send's receipt doesn't make it a native request: its text goes", async () => {
     sent("checked", 91, "delivered", { guardDelivery: { ids: ["checked"], inputRoute: "typed", expectedIdentity: { nodeId: "n", sessionName: "worker@team", runtime: "codex", nativeId: "c" } } });
     await runQueueRetentionSweep(db, { nowIso: NOW });
