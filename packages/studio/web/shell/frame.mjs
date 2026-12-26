@@ -18,6 +18,7 @@ export const WORDS = Object.freeze({
   // openrig.ai out of reach: the networks as last known, and when.
   deskKept: (at) => (at ? `Couldn't reach openrig.ai. Showing your networks as of ${at}.` : "Couldn't reach openrig.ai."),
   atDesk: "At my desk", away: "Away", soon: "Coming soon", backToDefault: "Back to this browser's default", browserDefault: "this browser's default",
+  iconBadge: "Count on app icon",   // the account menu's opt-in for the app-icon badge; the tab title needs no switch
 });
 
 /** The header's label beside the O mark: "Studio · <machine>" on a machine's Studio, plain "Studio" when its name isn't known yet (openrig.ai,
@@ -183,7 +184,7 @@ export function peopleHtml({ people = [], state = "", cur = "", source = "", ids
  * All networks, each opening openrig.ai in this same tab; Viewing as (only with more than one person); Your mode (At my desk, Away coming
  * soon). The button is the kit's .or-avatar; the menu is the kit's <or-menu> over a plain <details>, as the network side's.
  */
-export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false }) {
+export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, iconBadge = null }) {
   // Who: an e-mail when the host names one, else the owner's name (this Studio has no sign-in).
   const who = String(email || name || "").trim(), first = (who[0] || "?").toUpperCase();
   const item = (href, words, extra = "") => (href ? `<a role="menuitem" href="${esc(href)}">${esc(words)}${extra}</a>` : "");
@@ -197,6 +198,7 @@ export function accountHtml({ email = "", name = "", links = { account: "", help
     + links1 + (links1 ? sep : "")
     + (choosable ? `<span class="st-mlab">${WORDS.viewingAs}</span><div class="st-mpeople" data-viewing-list>${viewing}</div>` : "")
     + (mode ? `<span class="st-mlab">${WORDS.mode}</span><div class="st-mmode"><div class="or-tabs segmented" role="group" aria-label="${WORDS.mode}" data-mode><button type="button" aria-pressed="true">${WORDS.atDesk}</button><button type="button" aria-pressed="false" disabled>${WORDS.away} <small>· ${WORDS.soon}</small></button></div></div>` : "")
+    + (iconBadge?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-icon-badge aria-label="${esc(WORDS.iconBadge)}"${iconBadge.on ? " checked" : ""}><span>${WORDS.iconBadge}</span></label>${iconBadge.why ? `<p class="st-mnote" data-icon-badge-note>${esc(iconBadge.why)}</p>` : ""}` : "")
     + (links.help ? `<a role="menuitem" class="ors-narrow-only" href="${esc(links.help)}">${WORDS.help}</a>` : "")
     + `</div></details></or-menu><span class="sub st-msg" id="youmsg" role="status"></span></span>`;
 }

@@ -731,7 +731,7 @@ export async function handle(req, res, args) {
     const team = await servedWaiting(c, daemon, cfg, { note: !warm }).then(stamp("waiting"));
     // A read that FAILED (with no earlier good one) is 'unread' on the badge: "?", never no badge, which reads as nothing waiting. An older
     // OpenRig is no count at all (no badge), as before.
-    if (!team.known) return sub === "badge" ? json(res, 200, { count: null, ...(team.failed === true ? { unread: true } : {}) }) : json(res, 200, { known: false, why: team.why, canWrite: false });
+    if (!team.known) return sub === "badge" ? json(res, 200, { count: null, ...(team.failed === true ? { unread: true } : {}) }) : json(res, 200, { known: false, why: team.why, canWrite: false, ...(team.failed === true ? { failed: true } : {}) });
     const w = { ...team, items: viewOfTeam(c, team.items) };
     await rememberConversations(c, w.conversations);   // the badge's read too: a question seen only as the badge still reaches History
     // A terminal prompt whose agent's own ask is already here keeps that card as its answer route, never a second card
@@ -844,7 +844,7 @@ export async function handle(req, res, args) {
       // to there, never cut at a page's worth.
       const done = await daemon(`/api/queue/list?${new URLSearchParams({ destinationSession: personAddress(c.person), state: "done", sort: "updated", limit: String(HISTORY_MAX), ...since })}`);
       const rows = done.status === 200 && Array.isArray(done.body) ? done.body : null;
-      if (!rows) return json(res, 200, { known: false, viewKey: c.person?.entityId ?? null, layer, items: [], why: "What you decided couldn’t be read.", canWrite: false });
+      if (!rows) return json(res, 200, { known: false, viewKey: c.person?.entityId ?? null, layer, items: [], why: "What you decided couldn’t be read.", canWrite: false, failed: true });
       // History's count (the sidebar): from this one list read, never hydrated, so it's one read even where every read crosses a relay.
       // A full list is a floor ("200+"). The rows are read in full only when History itself is opened.
       // Closed updates aren't History's (they're FYI's), so they aren't counted.

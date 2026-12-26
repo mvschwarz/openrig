@@ -33,8 +33,11 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
     flying.set(path, p);
     return p;
   }
-  /** One render's reader: remembers which urls this render has read, so a second read of one goes to the host. */
-  function reader() {
+  /** One render's reader: remembers which urls this render has read, so a second read of one goes to the host.
+   *  opts.fresh makes every read of this reader bypass hits - for a publisher that must never answer from a hit; the
+   *  answer still lands in the cache through keep(), so the shared readers see it instead of replaying an older one. */
+  function reader(opts = {}) {
+    const alwaysFresh = opts.fresh === true;
     const seen = new Set();
     const read = async (path, init = {}) => {
       if (!isGet(init)) {
@@ -44,7 +47,7 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
         return r;
       }
       const hit = good.get(path);
-      if (hit && !seen.has(path) && !init.fresh) {
+      if (hit && !seen.has(path) && !alwaysFresh && !init.fresh) {
         seen.add(path);
         if (now() - hit.at >= minAgeMs) behind(path);
         return JSON.parse(hit.text);

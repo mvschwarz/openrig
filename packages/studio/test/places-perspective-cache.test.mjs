@@ -15,14 +15,14 @@ const needsRoute = { layer: "current", stream: "all", open: "" };
 
 test("Needs you renders the new context's answer immediately after a perspective change", async () => {
   const a = slot(), b = slot();
-  await needs.main(a, needsRoute, { api: async () => ({ known: false, why: "Maya's view" }) }, signal);
-  await needs.main(b, needsRoute, { api: async () => ({ known: false, why: "Sam's view" }) }, signal);
+  await needs.main(a, needsRoute, { api: async () => ({ known: false, why: "Maya's view" }), badge() {} }, signal);
+  await needs.main(b, needsRoute, { api: async () => ({ known: false, why: "Sam's view" }), badge() {} }, signal);
   assert.match(a.innerHTML, /Maya/); assert.match(b.innerHTML, /Sam/); assert.doesNotMatch(b.innerHTML, /Maya/);
 });
 
 test("Needs you's sidebar and main still share one read within the same render", async () => {
   let calls = 0;
-  const ctx = { api: async () => { calls++; return { known: false, why: "Not available" }; } };
+  const ctx = { api: async () => { calls++; return { known: false, why: "Not available" }; }, badge() {} };
   await Promise.all([needs.main(slot(), needsRoute, ctx, signal), needs.sidebar(slot(), needsRoute, ctx, signal)]);
   assert.equal(calls, 1);
 });
