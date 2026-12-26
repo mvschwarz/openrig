@@ -86,6 +86,16 @@ describe("rig gateway human notes", () => {
     expect(requests[0]?.body).toEqual({ text: "- x\n", kind: "distill", expect: "", actor: "operator-agent@kernel" });
   });
 
+  it("a change whose update couldn't be filed says the person wasn't told, for set and undo", async () => {
+    const file = join(home, "notes.md"); writeFileSync(file, "- x\n");
+    reply = { status: 200, body: { ok: true, entityId: "maya", changed: true, revision: "def456", previous: "abc123", kind: "distill", told: false } };
+    await run("notes", "set", "maya", "--distill", "--file", file, "--actor", "operator-agent@kernel");
+    await run("notes", "undo", "maya", "--of", "def456", "--actor", "operator-agent@kernel");
+    expect(logs).toEqual([
+      "maya notes: changed (revision def456, was abc123); maya wasn't told: the update to them couldn't be filed, so tell them another way",
+      "maya notes: undone (revision def456, was abc123); maya wasn't told: the update to them couldn't be filed, so tell them another way"]);
+  });
+
   it("undo names the change it undoes; a refusal says why and fails", async () => {
     reply = { status: 409, body: { ok: false, error: "stale", message: "that change isn't the current one any more; read the notes again" } };
     await run("notes", "undo", "maya", "--of", "abc123", "--actor", "maya@external");

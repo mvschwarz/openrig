@@ -67,8 +67,7 @@ describe("needs-notes: gather", () => {
     const text = gatherText(result);
     expect(text).toContain("# Maya (maya): due, 2 new signals over 16 days");
     expect(text).toContain("Their notes now (revision abc123, 34 bytes; last changed 2026-12-10T00:00:00.000Z by maya@external, person):");
-    expect(text).toContain("They've edited their notes themselves: keep their own lines as they wrote them.");
-    expect(text).toContain("- (maya) Refunds come to me.");
+    expect(text).toContain("Lines they wrote themselves (keep each exactly as it is, its evidence too):\n- (maya) Refunds come to me.");
     expect(text).toContain(`- "README edit" (decision from dev-build@lab, project:shop): chose "Merge it"; after 40s; fewer like this: "README edits never need me"`);
     expect(text).toContain(`- "Old ask" (update from dev-build@lab): left open over a week`);
     expect(text).toContain(`rig gateway human notes set maya --distill --file <notes> --archive-file <archive> --expect "abc123" --reason "<one sentence>"`);
@@ -84,13 +83,26 @@ describe("needs-notes: gather", () => {
     expect(gather(() => { throw new Error("daemon down"); })).toMatchObject({ error: expect.stringContaining("daemon down") });
   });
 
-  // Her own words win past the ten versions kept for Undo: gather prints her last own edit, whatever the history still holds.
-  it("prints the person's last own edit, for the distill to keep as they wrote it", () => {
+  // Exactly her lines: the ones a version she saved added, still in the notes now; never a distill's line she only kept.
+  it("names the lines the person wrote, not the distill's lines around them", () => {
+    const v = (kind: string, text: string, at: string) => ({ revision: at, at, by: kind === "person" ? "maya@external" : "operator-agent@kernel", kind, reason: "", text });
+    const notes = { maya: { ok: true, text: "- A\n- Mine, at once\n- B\n- C\n", revision: "r4", bytes: 40,
+      last: { revision: "r4", at: "2026-12-10T00:00:00.000Z", by: "operator-agent@kernel", kind: "distill", reason: "" },
+      history: [v("distill", "- A\n", "2026-12-01T00:00:00.000Z"), v("person", "- A\n- Mine, at once\n", "2026-12-02T00:00:00.000Z"), v("distill", "- A\n- Mine, at once\n- B\n", "2026-12-03T00:00:00.000Z")],
+      own: { revision: "2026-12-02T00:00:00.000Z", at: "2026-12-02T00:00:00.000Z", text: "- A\n- Mine, at once\n" } } };
+    const signals = { maya: read([card({ answer: { words: "ok" }, createdAt: "2026-12-11T00:00:00.000Z" })]) };
+    const text = gatherText(gather(fakeRig({ people: [maya], notes, signals }), { now: NOW }));
+    expect(text).toContain("Lines they wrote themselves (keep each exactly as it is, its evidence too):\n- Mine, at once\n\n");
+    expect(text).not.toMatch(/themselves[^\n]*\n- A\n/);
+  });
+
+  // Her own words win past the ten versions kept for Undo: Core keeps her last own edit, and its lines still in the notes count as hers.
+  it("past the versions kept, the lines of the person's last own edit still in the notes are hers", () => {
     const notes = { maya: { ok: true, text: "- Never bring me deploys.\n- line\n", revision: "r1", bytes: 30, last: { at: "2026-12-10T00:00:00.000Z", by: "operator-agent@kernel", kind: "distill" },
       history: [], own: { at: "2026-11-01T00:00:00.000Z", text: "- Never bring me deploys.\n" } } };
     const signals = { maya: read([card({ answer: { words: "ok" }, createdAt: "2026-12-11T00:00:00.000Z" })]) };
     const text = gatherText(gather(fakeRig({ people: [maya], notes, signals }), { now: NOW }));
-    expect(text).toContain("Their own last edit (2026-11-01T00:00:00.000Z). Keep these lines as they wrote them:\n\n- Never bring me deploys.");
+    expect(text).toContain("Lines they wrote themselves (keep each exactly as it is, its evidence too):\n- Never bring me deploys.\n\n");
   });
 
   // A Decline or Already done is recorded as an answer too: its time to answer isn't how fast they wanted it.

@@ -42,6 +42,34 @@ describe("/api/gateway/human/:id/notes", () => {
     expect((await nobody.json()).message).toBe(`"nobody" isn't a person here. See who is with: rig gateway human list`);
   });
 
+  // Delivered and reported: the change stands, and the one making it hears the person wasn't told, never a plain success.
+  it("a change whose update can't be filed stands, and says the person wasn't told (told: false)", async () => {
+    const broken = new Hono();
+    broken.use("*", async (c, next) => { c.set("queueRepo" as never, { create: async () => { throw new Error("queue closed"); } } as never); await next(); });
+    broken.route("/", gatewayRoutes({ home }));
+    const put = (session: string, body: unknown, path = "/human/maya/notes", method = "PUT") =>
+      broken.request(path, { method, headers: { "content-type": "application/json", "x-openrig-session": session }, body: JSON.stringify(body) });
+    const r = await put("operator-agent@kernel", { text: "- x\n", kind: "distill", expect: "" });
+    expect(r.status).toBe(200);
+    const body = await r.json();
+    expect(body).toMatchObject({ ok: true, changed: true, told: false });
+    expect((await (await broken.request("/human/maya/notes")).json()).text).toBe("- x\n");
+    const undo = await put("operator-agent@kernel", { of: body.revision }, "/human/maya/notes/undo", "POST");
+    expect(await undo.json()).toMatchObject({ ok: true, changed: true, told: false });
+    // The person's own edit needs no update: nobody to tell, so null, not false.
+    expect(await (await put("maya@external", { text: "- mine\n" })).json()).toMatchObject({ ok: true, told: null });
+  });
+
+  // An Undo from an older update after the person's own edit was undone in Settings: refused, never bringing her edit back.
+  it("an older update's Undo, after the person undid their own later edit, is refused and changes nothing", async () => {
+    const u1 = await (await as("operator-agent@kernel", { text: "- B\n", kind: "distill", expect: "" })).json();
+    const mine = await (await as("maya@external", { text: "- C\n", expect: u1.revision })).json();
+    expect((await as("maya@external", { of: mine.revision }, "POST", "/human/maya/notes/undo")).status).toBe(200);
+    const again = await as("maya@external", { of: u1.revision }, "POST", "/human/maya/notes/undo");
+    expect(again.status).toBe(409);
+    expect((await (await app.request("/human/maya/notes")).json()).text).toBe("- B\n");
+  });
+
   it("a distill writes the notes and tells the person once, as an update in Needs you that names the change", async () => {
     const r = await as("operator-agent@kernel", { text: "- Group routine build updates into one.\n", kind: "distill", reason: "I'll group routine build updates: you acknowledged 5 of 5 without replying." });
     expect(r.status).toBe(200);
