@@ -18,3 +18,6 @@ repository) running in a psmux 3.4.0 pane of 120x40 with a pwsh shell, on a priv
 - Each frame is kept as `.raw` (`capture-pane -p`) and `.J` (`-p -J`).
 - An OpenRig seat's staged frame on the same Codex drew no hint row under the status line; the tests cover that by
   editing `staged-short`.
+- `sent-envelope-before`, `sent-envelope-0.5s` (`-p -J` only): `texts/sent-envelope.txt`, an OpenRig message, before it and
+  0.5 s after Enter. Codex draws a sent message as Markdown: the envelope's `---` rows turn its header and a one-paragraph
+  body into headings (`› ## From: …`).
