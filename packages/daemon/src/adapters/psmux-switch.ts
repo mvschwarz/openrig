@@ -214,8 +214,6 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
   try {
     // Each rename, and a read after each wait, with room to undo a rename that lands during one.
     for (let pass = 0; pass < 2 * (moves.length + 1); ++pass) {
-      // The order read before a wait proves nothing after it.
-      final = false;
       io.check(parking);
       const slots = await Promise.all(names.map(read));
       const state = slots.map(s => s?.role ?? "-").join("");
