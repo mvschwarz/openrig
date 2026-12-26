@@ -101,10 +101,10 @@ describe("founder live-QA correction — mission dashboard", () => {
       const width = cols - explorerWidth(cols) - 2;
       const lines = executionContentLines(snap.execution, snap.scopes, [], null, width) as SemanticLine[];
       const body = lines.map((line) => line.text).join("\n");
-      const mission = lines.findIndex((line) => line.text.includes("release-0.5.9") && /OUTCOMES (OPEN|COMPLETE)/.test(line.text));
+      const mission = lines.findIndex((line) => line.text.includes("release-0.5.9") && /· (IN PROGRESS|DONE) ·/.test(line.text));
       const now = lines.findIndex((line) => /\bNOW\b/.test(line.text));
       const next = lines.findIndex((line) => /\bNEXT\b/.test(line.text));
-      const progress = lines.findIndex((line) => /\bPROGRESS\b/.test(line.text));
+      const progress = lines.findIndex((line) => /^\s+PROGRESS\b/.test(line.text)); // the fact line, not the mission's "IN PROGRESS"
       const attention = lines.findIndex((line) => line.text.includes("NEEDS HUMAN"));
       const wave = lines.findIndex((line) => line.text.includes("WAVE production-system"));
       expect(mission, `${cols}: identity/state`).toBe(0);

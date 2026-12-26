@@ -145,7 +145,7 @@ describe("#2761 execution view on the default flow", () => {
       { word: "active", bucket: "active" },
     ]);
     const body = text(executionContentLines(execution, scopes, [], null, 200));
-    expect(body).toContain("NEXT      ND.2 · dependency eligibility unknown");
+    expect(body).toMatch(/^ {2}NEXT {6}ND\.2$/m);
     expect(body).not.toContain("ready to start");
     const page = text(executionContentLines(execution, scopes, [], "slice:ND.1", 200));
     expect(page).toContain("next:         no next transition derived");

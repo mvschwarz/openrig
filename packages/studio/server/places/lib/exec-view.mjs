@@ -87,23 +87,28 @@ export function reduceExecution(/** @type {any} */ row) {
   // Closed slices (closed in place, or declared done) fold out of the waves, one click away.
   const shut = slices.filter((s) => s.state === "closed" || s.state === "declared done");
   for (const s of slices) { if (shut.includes(s)) continue; let w = waves.find((x) => x.wave === s.wave); if (!w) { w = { wave: s.wave, reviewModel: s.reviewModel, slices: [] }; waves.push(w); } w.slices.push(s); }
+  // A mission with no slices isn't done: nothing has been planned yet (the TUI's allComplete).
+  const allDone = slices.length > 0 && complete.length === slices.length;
   return {
-    open: complete.length < slices.length, total: slices.length, complete: complete.length,
+    open: !allDone, total: slices.length, complete: complete.length,
     working: slices.filter((s) => s.state === "working").length, waiting: slices.filter((s) => s.problem).length,
-    proofUnknown: slices.filter((s) => !s.outcomeKnown).length,
     now: active.map((s) => ({ id: s.id, dir: s.dir, owners: s.owners, state: s.state, problem: s.problem })),
-    next: next ? { id: next.id, dir: next.dir, words: next.next ?? "dependency eligibility unknown" } : null,
-    // With nothing next, the TUI's own words for why (execution-model.ts).
-    nextWhy: next ? null : complete.length === slices.length ? "outcomes complete; release decision separate"
-      : slices.every((s) => DONE.has(s.state) || s.work.length) ? "await current work; outcomes remain open" : "next eligibility unknown",
+    // The next slice, with its reason only when Core recorded one (ready, or after what it depends on); otherwise just its name.
+    next: next ? { id: next.id, dir: next.dir, words: next.next ?? null } : null,
+    // With nothing next, why, in the TUI's words (execution-model.ts).
+    nextWhy: next ? null : allDone ? "Every slice is done."
+      : slices.length && slices.every((s) => DONE.has(s.state) || s.work.length) ? "Waiting on the work in progress." : "Nothing lined up next yet.",
     waves, closed: shut.map((s) => ({ id: s.id, dir: s.dir, state: s.state })), records: str(row.q4_records?.basis), derivedAt: str(row.derived_at),
   };
 }
 
-/** Core's execution view for one mission, reduced (reduceExecution). null when Core can't give it. */
-export async function readExecution(daemon, { project, mission }) {
+/** Core's execution view for one mission, reduced (reduceExecution): { view } when Core answered (view null when it has nothing recorded for
+ *  the mission yet), { view: null, failed: true } when it didn't (no answer, a refusal, or an answer without its rows). */
+export async function readExecutionResult(daemon, { project, mission }) {
   const q = new URLSearchParams(Object.entries({ mission, project }).filter(([, v]) => v)).toString();
   const r = await Promise.resolve(daemon(`/api/views/execution?${q}`)).catch(() => null);
-  const row = r?.status === 200 && Array.isArray(r.body?.rows) ? r.body.rows[0] : null;
-  return row ? reduceExecution(row) : null;
+  if (r?.status !== 200 || !Array.isArray(r.body?.rows)) return { view: null, failed: true };
+  return { view: r.body.rows[0] ? reduceExecution(r.body.rows[0]) : null };
 }
+/** Core's execution view for one mission, reduced (reduceExecution). null when Core can't give it, or has none. */
+export async function readExecution(daemon, where) { return (await readExecutionResult(daemon, where)).view; }
