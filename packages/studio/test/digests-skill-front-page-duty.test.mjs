@@ -247,6 +247,29 @@ test("a post reminder from install time (14:00) moves to 05:00 on its next post;
   assert.deepEqual(updates, [["p1", 15 * 3600]]); assert.deepEqual(got, ["p1"]);
 });
 
+test("a post drafted just before the new 05:00 after a zone change keeps a daily reminder, measured from each job's base", () => {
+  const post = (o) => job({ jobId: "p1", lastEvaluationAt: "2026-12-07T11:00:00Z", lastFireAt: "2026-12-07T11:00:00Z",
+    registeredAt: "2026-12-06T22:00:00Z", specYaml: "message: \"node /s/digests.mjs draft post --pod team\"", ...o });
+  const jobs = [post({}), post({ jobId: "registered", lastEvaluationAt: null, lastFireAt: null, registeredAt: "2026-12-07T11:00:00Z" }),
+    post({ jobId: "aligned", lastEvaluationAt: "2026-12-06T13:00:00Z", lastFireAt: "2026-12-06T13:00:00Z" }),
+    post({ jobId: "near", intervalSeconds: 26 * 3600 - 59 })];
+  const updates = [];
+  // The owner moved from Central to Pacific: 05:00 CST was 11:00Z; the draft runs at 04:30 PST, before the new 05:00 (13:00Z).
+  // Today's post is already drafted. Tomorrow's 05:00 is 26 h from the old firing, so the reminder must not repeat every 2 h.
+  const got = settlePost({ run: runWith(jobs), update: (id, secs) => updates.push([id, secs]), pod: "team", lead: "lead@team", tz: LA, now: Date.parse("2026-12-07T12:30:00Z") });
+  assert.deepEqual(updates, [["p1", 26 * 3600], ["registered", 26 * 3600]]); assert.deepEqual(got, ["p1", "registered"]);
+});
+
+test("a post first delivered late in the evening keeps tomorrow's 05:00, not the day after", () => {
+  const jobs = [job({ lastEvaluationAt: "2026-12-08T04:00:00Z", lastFireAt: "2026-12-08T04:00:00Z",
+    specYaml: "message: \"node /s/digests.mjs draft post --pod team\"" })];
+  const updates = [];
+  // The 05:00 PST reminder was first delivered at 20:00 PST (04:00Z); its draft runs at 20:05.
+  // Tomorrow's 05:00 is 9 h from that firing and must not be skipped.
+  const got = settlePost({ run: runWith(jobs), update: (id, secs) => updates.push([id, secs]), pod: "team", lead: "lead@team", tz: LA, now: Date.parse("2026-12-08T04:05:00Z") });
+  assert.deepEqual(updates, [["j1", 9 * 3600]]); assert.deepEqual(got, ["j1"]);
+});
+
 // A workstream's journal at 06:00 owner time: after the 05:00 posts, before the 07:00 front page.
 test("a journal reminder is first due at the next 06:00 and is kept there after each firing; other workstreams' and leads' stay", () => {
   assert.deepEqual(JOURNAL_AT, { hh: 6, mm: 0 });
@@ -260,6 +283,33 @@ test("a journal reminder is first due at the next 06:00 and is kept there after 
   const got = settleJournal({ run: runWith(jobs), update: (id, secs) => updates.push([id, secs]), workstream: "payments", lead: "pay-lead@yard", tz: LA, now: Date.parse("2026-12-17T14:01:00Z") });
   assert.deepEqual(updates, [["j1", 86400]]); assert.deepEqual(got, ["j1"]);
   assert.match(reminder({ kind: "journal", name: "payments", lead: "pay-lead@yard", me: "openrig-studio", specDir: "/s", interval: 3600, config: "/c.json" }).args.join(" "), /--interval-seconds 3600/);
+});
+
+test("a journal drafted just before the new 06:00 after a zone change keeps a daily reminder, measured from each job's base", () => {
+  const j = (o) => job({ targetSession: "pay-lead@yard", lastEvaluationAt: "2026-12-17T12:00:00Z", lastFireAt: "2026-12-17T12:00:00Z",
+    registeredAt: "2026-12-16T21:00:00Z", specYaml: "message: \"node /s/digests.mjs draft journal payments --config /c.json\"", ...o });
+  const jobs = [j({}), j({ jobId: "registered", lastEvaluationAt: null, lastFireAt: null, registeredAt: "2026-12-17T12:00:00Z" }),
+    j({ jobId: "aligned", lastEvaluationAt: "2026-12-16T14:00:00Z", lastFireAt: "2026-12-16T14:00:00Z" }),
+    j({ jobId: "near", intervalSeconds: 26 * 3600 - 59 })];
+  const updates = [];
+  // 06:00 CST was 12:00Z; after moving to Pacific the draft runs at 05:30 PST, before the new 06:00 (14:00Z).
+  // Tomorrow's 06:00 is 26 h from that firing, rather than a 2 h interval that repeats through the day.
+  const got = settleJournal({ run: runWith(jobs), update: (id, secs) => updates.push([id, secs]), workstream: "payments", lead: "pay-lead@yard", tz: LA, now: Date.parse("2026-12-17T13:30:00Z") });
+  assert.deepEqual(updates, [["j1", 26 * 3600], ["registered", 26 * 3600]]); assert.deepEqual(got, ["j1", "registered"]);
+});
+
+test("post and journal reminders skip to the following local day across daylight-saving changes", () => {
+  for (const [settle, scope, command, lastEvaluationAt, now, hours] of [
+    [settlePost, { pod: "team" }, "post --pod team", "2026-03-07T11:00:00Z", "2026-03-07T12:30:00Z", 25],
+    [settlePost, { pod: "team" }, "post --pod team", "2026-10-31T10:00:00Z", "2026-10-31T11:30:00Z", 27],
+    [settleJournal, { workstream: "payments" }, "journal payments", "2026-03-07T12:00:00Z", "2026-03-07T13:30:00Z", 25],
+    [settleJournal, { workstream: "payments" }, "journal payments", "2026-10-31T11:00:00Z", "2026-10-31T12:30:00Z", 27],
+  ]) {
+    const updates = [];
+    const got = settle({ run: runWith([job({ lastEvaluationAt, specYaml: `message: \"node /s/digests.mjs draft ${command}\"` })]),
+      update: (id, secs) => updates.push([id, secs]), ...scope, lead: "lead@team", tz: LA, now: Date.parse(now) });
+    assert.deepEqual(updates, [["j1", hours * 3600]], `${command} from ${lastEvaluationAt}`); assert.deepEqual(got, ["j1"]);
+  }
 });
 
 test("the daily post's window: posts other agents wrote in the day are in it (to link), the team's own previous post bounds it", { skip }, () => {

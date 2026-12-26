@@ -827,19 +827,29 @@ export function settleFrontPage({ run, update, lead, tz = Intl.DateTimeFormat().
 /** Seconds to the next journal time (06:00) in the owner's zone: a journal reminder's first due (Studio's Press duties look for this
  *  skill's journalDue). */
 export const journalDue = (/** @type {string} */ tz, now = Date.now()) => secondsToLocal(tz, now, JOURNAL_AT.hh, JOURNAL_AT.mm);
+/** The next daily time, measured from this job's base. */
+function dailyDue(tz, now, base, { hh, mm }) {
+  let due = now + secondsToLocal(tz, now, hh, mm) * 1000;
+  // After a zone change, today's draft may run just before the new time: a same-day due would then repeat through the day,
+  // so it goes to the following local day. A late-evening settle keeps tomorrow's time, however soon it is.
+  if (dayIn(tz, new Date(due)) === dayIn(tz, new Date(base))) due += secondsToLocal(tz, due, hh, mm) * 1000;
+  return due;
+}
 /**
  * Keep this workstream's journal reminder for this lead at the next journal time (06:00) in the owner's zone, measured as rig watchdog update measures
- * (from its last evaluation, else its registration), as settlePost does for a post. update(jobId, intervalSeconds) runs rig.
+ * (from its last evaluation, else its registration), as settlePost does for a post. If that falls on the same local day as the base, use the following
+ * local day's journal time instead, so a zone change doesn't leave a reminder repeating through the day. update(jobId, intervalSeconds) runs rig.
  */
 export function settleJournal({ run, update, workstream, lead, tz, now = Date.now() }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
   const re = journalSpec(workstream);
-  const due = now + journalDue(tz, now) * 1000, changed = [];
+  const changed = [];
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.state !== "active" || j?.targetSession !== lead || !re.test(String(j.specYaml ?? ""))) continue;
     const base = Date.parse(j.lastEvaluationAt ?? j.registeredAt ?? "");
     if (!Number.isFinite(base)) continue;
+    const due = dailyDue(tz, now, base, JOURNAL_AT);
     const interval = Math.max(60, Math.round((due - base) / 1000));
     if (Math.abs(interval - Number(j.intervalSeconds)) < 60) continue;
     update(j.jobId, interval); changed.push(j.jobId);
@@ -850,17 +860,19 @@ export function settleJournal({ run, update, workstream, lead, tz, now = Date.no
 /**
  * Keep this pod's daily post reminder at the next post time (05:00) in the owner's zone: the interval measured from the job's last evaluation
  * (else its registration), as rig watchdog update measures, so a reminder registered at another time (14:00, say) moves there on its next post.
+ * If that falls on the same local day as the base, use the following local day's post time instead, so a zone change doesn't leave a reminder repeating through the day.
  * Only this pod's post reminders for this lead; a change under a minute is none. update(jobId, intervalSeconds) runs rig.
  */
 export function settlePost({ run, update, pod, lead, tz, now = Date.now(), rig = null, host = null }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
   const re = { test: (/** @type {string} */ spec) => { const t = teamOfSpec(spec); return !!t && t.kind === "post" && sameTeam(t, { pod, rig, host }); } };
-  const due = now + secondsToLocal(tz, now, POST_AT.hh, POST_AT.mm) * 1000, changed = [];
+  const changed = [];
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.state !== "active" || j?.targetSession !== lead || !re.test(String(j.specYaml ?? ""))) continue;
     const base = Date.parse(j.lastEvaluationAt ?? j.registeredAt ?? "");
     if (!Number.isFinite(base)) continue;
+    const due = dailyDue(tz, now, base, POST_AT);
     const interval = Math.max(60, Math.round((due - base) / 1000));
     if (Math.abs(interval - Number(j.intervalSeconds)) < 60) continue;
     update(j.jobId, interval); changed.push(j.jobId);
