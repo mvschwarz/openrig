@@ -140,7 +140,7 @@ describe("live seat runtime switch", () => {
   /** The fake's commands as native Windows' adapter, which exchanges psmux sessions by name with `arrangeSwitch`. */
   const nativeTmux = (arrangeSwitch: (pair: { staging: string }, direction: string) => Promise<unknown>, guard?: object) => {
     const native = Object.assign(Object.create(PsmuxAdapter.prototype) as PsmuxAdapter, fakeTmux,
-      { arrangeSwitch: vi.fn(arrangeSwitch), releaseSwitchHolds: vi.fn(async () => ({ ok: true as const })) });
+      { arrangeSwitch: vi.fn(arrangeSwitch), awaitSwitchRenames: vi.fn(async () => {}), releaseSwitchHolds: vi.fn(async () => ({ ok: true as const })) });
     Object.defineProperties(native, { isNativeWindows: { value: true }, deliveryGuard: { value: guard } });
     return native;
   };
@@ -2473,6 +2473,19 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true, outcome: expect.stringMatching(/the codex occupant holds the seat/) });
       expect(native.releaseSwitchHolds).toHaveBeenCalledWith("openrig-switch-sw1");
       expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
+    });
+
+    it("on native Windows, recovery reads the sessions only after a late rename had its time to land", async () => {
+      record("confirmed");
+      panes.clear();
+      panes.set(SEAT, "%0");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: predecessorGeneration });
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      // The exchange's first rename, answered before psmux made it, parks the predecessor during the wait.
+      vi.mocked(native.awaitSwitchRenames).mockImplementation(async () => { panes.delete(SEAT); panes.set("openrig-switch-sw1-hold", "%0"); });
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: false, code: "runtime_switch_pending" });
+      expect(native.releaseSwitchHolds).not.toHaveBeenCalled();
+      expect(openSwitch()).toMatchObject({ phase: "confirmed" });
     });
 
     it("on native Windows, another occupant at the seat isn't named as the predecessor, whatever its pane number", async () => {

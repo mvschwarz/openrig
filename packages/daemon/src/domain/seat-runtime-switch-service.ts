@@ -1126,7 +1126,9 @@ export class SeatRuntimeSwitchService {
         // Before commit, with neither temporary session left (a restart took them, say), there is no rename to undo.
         // psmux numbers each server's panes from %1, so pane checks can't tell sessions apart here: the seat's occupant
         // generation decides. With no session there, or another occupant's, the switch settles and its holds go; with
-        // the successor's, or one that can't be read, it stays for recovery.
+        // the successor's, or one that can't be read, it stays for recovery. A rename psmux answered before making it
+        // may still land: the sessions are read after its wait, while the holds remain.
+        await native.awaitSwitchRenames(row.staging_session);
         const state = (name: string) => tmux.probeSession(name).then((probe) => probe.state, () => "unknown");
         const [seat, ...left] = await Promise.all([row.canonical_session, row.staging_session, parkingName(row.staging_session)].map(state));
         const generation = seat === "present"

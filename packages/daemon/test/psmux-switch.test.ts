@@ -3,7 +3,7 @@ import { readdir, rmdir, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { arrangeSessions, dropLeakedHolds, releaseHolds, type NativeSwitch } from "../src/adapters/psmux-switch.js";
+import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, releaseHolds, type NativeSwitch } from "../src/adapters/psmux-switch.js";
 
 // The switch deletes psmux's server claims with node's unlink and its folders with rmdir; some tests have something
 // hold one open.
@@ -239,19 +239,41 @@ describe("Windows session exchange", () => {
       writeFileSync(join(servers, pid, mine), pid + ":" + born);
     }
     writeFileSync(join(servers, "102", theirs), "102:" + born);
-    const settle = vi.fn(async () => {});
-    await releaseHolds(registry, staging, "home-a", settle);
-    expect(settle).toHaveBeenCalledTimes(1);
+    await releaseHolds(registry, staging, "home-a");
     expect(markers()).toEqual({ "102": { [theirs]: "102:" + born } });
   });
-  it("waits only when it holds a server, and fails when the servers can't be listed", async () => {
+  it("releases every hold it can, counting one already gone as released", async () => {
+    const { markers, registry } = fixture();
+    const servers = join(registry, "servers"), mine = staging + ".home-a";
+    for (const pid of ["101", "102"]) {
+      rmSync(join(servers, pid));
+      mkdirSync(join(servers, pid));
+    }
+    // 101 can't be read, so it may hold this pair; it holds only another home's file.
+    writeFileSync(join(servers, "101", "other.home-c"), "101:" + born);
+    writeFileSync(join(servers, "102", mine), "102:" + born);
+    const real = vi.mocked(stat).getMockImplementation()!;
+    vi.mocked(stat).mockImplementation((path, options) => String(path).startsWith(join(servers, "101"))
+      ? Promise.reject(Object.assign(new Error("EIO: i/o error"), { code: "EIO" })) : real(path, options));
+    try { await releaseHolds(registry, staging, "home-a"); } finally { vi.mocked(stat).mockImplementation(real); }
+    expect(markers()).toEqual({ "101": { "other.home-c": "101:" + born } });
+  });
+  it("waits for a late rename while the pair holds a server or can't tell, and releases nothing it can't list", async () => {
     const { registry } = fixture();
     const settle = vi.fn(async () => {});
-    await releaseHolds(registry, staging, "home-a", settle);
+    await awaitPendingRenames(registry, staging, "home-a", settle);
     expect(settle).not.toHaveBeenCalled();
+    const folder = join(registry, "servers", "101");
+    rmSync(folder);
+    mkdirSync(folder);
+    writeFileSync(join(folder, staging + ".home-a"), "101:" + born);
+    await awaitPendingRenames(registry, staging, "home-a", settle);
+    expect(settle).toHaveBeenCalledTimes(1);
     rmSync(join(registry, "servers"), { recursive: true });
     writeFileSync(join(registry, "servers"), "");
-    await expect(releaseHolds(registry, staging, "home-a", settle)).rejects.toThrow("servers");
+    await awaitPendingRenames(registry, staging, "home-a", settle);
+    expect(settle).toHaveBeenCalledTimes(2);
+    await expect(releaseHolds(registry, staging, "home-a")).rejects.toThrow("servers");
   });
   it("refuses before renaming when psmux's data folder isn't known", async () => {
     const { io, flags } = fixture();

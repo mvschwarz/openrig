@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { arrangeSessions, dropLeakedHolds, NativeSwitchError, releaseHolds, type NativeSwitch } from "./psmux-switch.js";
+import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, NativeSwitchError, releaseHolds, type NativeSwitch } from "./psmux-switch.js";
 import { mkdir as fsMkdir } from "node:fs/promises";
 import { basename as pathBaseName, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path";
 import { promisify } from "node:util";
@@ -90,13 +90,20 @@ export class PsmuxAdapter extends TmuxAdapter {
     if (registry) await dropLeakedHolds(registry, isProcessAlive, switchHome());
   }
 
+  /** Before a recovery reads the sessions of the switch whose staging session is `staging`: waits while its holds
+   * say a rename may still land. */
+  async awaitSwitchRenames(staging: string): Promise<void> {
+    const registry = psmuxDataDir(process.env);
+    // Without a known data folder the exchange refuses before it holds anything or renames.
+    if (registry) await awaitPendingRenames(registry, staging, switchHome(), settleRenames);
+  }
+
   /** Releases the psmux holds of the switch whose staging session is `staging`, which its recovery settled without
    * the exchange. */
   async releaseSwitchHolds(staging: string) {
     try {
       const registry = psmuxDataDir(process.env);
-      // Without a known data folder the exchange refuses before it holds anything.
-      if (registry) await releaseHolds(registry, staging, switchHome(), settleRenames);
+      if (registry) await releaseHolds(registry, staging, switchHome());
       return { ok: true as const };
     } catch (error) {
       return { ok: false as const, message: (error as Error).message };

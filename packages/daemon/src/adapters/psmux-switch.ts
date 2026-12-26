@@ -116,14 +116,27 @@ async function heldBy(servers: string, owner: string) {
   return pids.filter((_, i) => held[i]);
 }
 
+/** Waits for a rename psmux answered before making it while the exchange whose staging session is `staging` holds a
+ * server, or may: a recovery reads the sessions only after it. */
+export async function awaitPendingRenames(registry: string, staging: string, home: string, settle: () => Promise<void>) {
+  const held = await heldBy(join(registry, "servers"), staging + "." + home);
+  if (!held || held.length) await settle();
+}
+
 /** Releases every hold of the exchange whose staging session is `staging`, once its recovery settled the pair without
- * it, after a wait if it holds any. Fails when the servers can't be listed or a hold can't be removed. */
-export async function releaseHolds(registry: string, staging: string, home: string, settle: () => Promise<void>) {
+ * it. A hold already gone counts as released. Fails when the servers can't be listed or another hold can't be removed,
+ * after trying each. */
+export async function releaseHolds(registry: string, staging: string, home: string) {
   const servers = join(registry, "servers"), owner = staging + "." + home;
   const held = await heldBy(servers, owner);
   if (!held) throw new Error("psmux's servers folder couldn't be read.");
-  if (held.length) await settle();
-  for (const pid of held) await unhold(servers, pid, owner);
+  const failed: string[] = [];
+  for (const pid of held) {
+    await unhold(servers, pid, owner).catch((error: unknown) => {
+      if (!["ENOENT", "ENOTDIR"].includes(code(error) ?? "")) failed.push(`${pid}: ${(error as Error).message}`);
+    });
+  }
+  if (failed.length) throw new Error("Holds couldn't be removed from " + failed.join("; "));
 }
 
 /** Daemon start, before any switch recovery: drops each owner file whose server ended, and each of this OpenRig home's
