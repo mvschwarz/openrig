@@ -34,7 +34,7 @@ describe("DaemonClient at a port fetch refuses", () => {
   it.each([9, 1])("port %i: not delivered, and the message names the port and what to do", async (port) => {
     const err = await failure(`http://127.0.0.1:${port}`);
     expect(requestMayHaveArrived(err)).toBe(false);
-    expect(err.message).toContain(`port ${port} is one Node refuses to connect to`);
+    expect(err.message).toContain(`port ${port} is one Node's fetch refuses to connect to`);
     expect(err.message).toContain("OPENRIG_URL");
     const e = rendered(err);
     expect(e.code).toBe("daemon_unreachable");

@@ -787,7 +787,7 @@ export class DaemonClient {
       if (!init.signal?.aborted && isFetchBadPort(err)) {
         const port = new URL(url).port;
         throw new DaemonConnectionError(
-          `Cannot connect to the OpenRig daemon at ${this.baseUrl}: port ${port} is one Node refuses to connect to; pick another port in OPENRIG_URL`,
+          `Cannot connect to the OpenRig daemon at ${this.baseUrl}: port ${port} is one Node's fetch refuses to connect to; pick another port in OPENRIG_URL or daemon.port`,
           FETCH_BAD_PORT,
         );
       }
