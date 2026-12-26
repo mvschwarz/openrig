@@ -402,6 +402,8 @@ interface PodInstantiatorDeps {
   claudeActivityAssets?: { relayPath?: string; manifestPath?: string };
   adapters: Record<string, RuntimeAdapter>;
   tmuxAdapter?: TmuxAdapter;
+  /** The process census the stopped-generation check reads before it starts an empty tmux server (tests inject one). */
+  readProcessCensus?: () => Promise<import("./process-table.js").ProcessTableCensus | null>;
   /** PL-016 Item 4: optional agent-image library so AgentSpec
    *  session_source: mode: agent_image entries can resolve to the
    *  image's resume token. Optional — when absent, agent_image session
@@ -1696,7 +1698,7 @@ export class PodRigInstantiator {
     const tmuxProbe = this.deps.tmuxAdapter?.probeSession?.bind(this.deps.tmuxAdapter);
     const priorGenerations = tmuxProbe ? this.deps.rigRepo.findUnarchivedRigsByName(rigSpec.name).map((rig) => rig.id) : [];
     if (priorGenerations.length > 0) {
-      const stopped = await confirmStoppedGenerations(this.db, priorGenerations, tmuxProbe!);
+      const stopped = await confirmStoppedGenerations(this.db, priorGenerations, tmuxProbe!, this.deps.tmuxAdapter?.startServer?.bind(this.deps.tmuxAdapter), this.deps.readProcessCensus);
       if (!stopped.ok) {
         return {
           ok: false,

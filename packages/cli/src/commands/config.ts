@@ -174,6 +174,15 @@ Keys:
   retention.closed_metadata_days  delete closed queue rows N days after they closed, keeping only their ids so a retry
                          can't recreate them. 0 keeps them (default). Both read at the next sweep; "rig queue erase
                          --routine --apply" runs them now
+  retention.send_log_text_days  remove a completed sent message's text N days after it was sent; who sent it, to whom,
+                         when and the outcome stay. 90 by default; 0 keeps the text. Nothing is removed in the first
+                         14 days after an install gets this setting. Held, pending and in-flight messages, queue
+                         notifications and native-route requests keep their text. To keep messages first, on each
+                         machine (each keeps its own send log): "rig queue outbox-list <seat> --limit -1 --json >
+                         <file>.json", or once for each rig "rig queue outbox-list --rig <rig> --limit -1 --json >
+                         <file>.json" for its sent and received; then check the file's count and that the bodies
+                         aren't empty. An older rig refuses this key; upgrade steps are in
+                         docs/reference/queue-erasure.md. Read at the next sweep
   retention.erasure_ledger  an absolute file where queue erasure appends each erased id and its action, one JSON
                          line each, before it commits them; keep it outside backups and replay it with "rig queue
                          erase --ids <file> --apply" after a restore. Empty keeps no ledger (default)

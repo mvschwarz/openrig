@@ -163,6 +163,20 @@ export const WORKFLOW_EXCEPTION_ROUTING_KEYS = [
   "classes",
 ] as const;
 
+/** The fields an acceptance contract needs, wherever it was authored.
+ *  `path` is the address of the mapping inside `sourcePath`. */
+export function assertAcceptanceFields(acceptance: Record<string, unknown>, path: string, sourcePath: string): void {
+  if (typeof acceptance.candidate !== "string" || acceptance.candidate.length === 0) {
+    throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: ${path}.candidate is required.`, { sourcePath, field: `${path}.candidate` });
+  }
+  if (!Array.isArray(acceptance.verdicts) || acceptance.verdicts.length === 0 || acceptance.verdicts.some((value) => typeof value !== "string" || value.length === 0)) {
+    throw new WorkflowSpecError("spec_field_invalid", `workflow spec at ${sourcePath}: ${path}.verdicts must be a non-empty list of verdict strings.`, { sourcePath, field: `${path}.verdicts` });
+  }
+  if (typeof acceptance.evidence_ref !== "string" || acceptance.evidence_ref.length === 0) {
+    throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: ${path}.evidence_ref is required.`, { sourcePath, field: `${path}.evidence_ref` });
+  }
+}
+
 /** FR-7: reject unknown keys loud (what/why/fix) instead of the
  *  pre-0.4.6 silent drop. Applied only to object-shaped nodes; shape
  *  errors on non-objects stay the concern of the existing checks. */
@@ -554,16 +568,7 @@ export function parseWorkflowSpec(rawYaml: string, sourcePath: string): Workflow
           );
         }
         rejectUnknownKeys(s.acceptance, WORKFLOW_ACCEPTANCE_KEYS, `workflow.steps[${idx}].acceptance`, sourcePath);
-        const acceptance = s.acceptance as Record<string, unknown>;
-        if (typeof acceptance.candidate !== "string" || acceptance.candidate.length === 0) {
-          throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: workflow.steps[${idx}].acceptance.candidate is required.`, { sourcePath, field: `workflow.steps[${idx}].acceptance.candidate` });
-        }
-        if (!Array.isArray(acceptance.verdicts) || acceptance.verdicts.length === 0 || acceptance.verdicts.some((value) => typeof value !== "string" || value.length === 0)) {
-          throw new WorkflowSpecError("spec_field_invalid", `workflow spec at ${sourcePath}: workflow.steps[${idx}].acceptance.verdicts must be a non-empty list of verdict strings.`, { sourcePath, field: `workflow.steps[${idx}].acceptance.verdicts` });
-        }
-        if (typeof acceptance.evidence_ref !== "string" || acceptance.evidence_ref.length === 0) {
-          throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: workflow.steps[${idx}].acceptance.evidence_ref is required.`, { sourcePath, field: `workflow.steps[${idx}].acceptance.evidence_ref` });
-        }
+        assertAcceptanceFields(s.acceptance as Record<string, unknown>, `workflow.steps[${idx}].acceptance`, sourcePath);
       }
     }
   });

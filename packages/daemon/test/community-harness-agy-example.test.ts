@@ -6,11 +6,19 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
+import { Hono } from "hono";
+import { EventBus } from "../src/domain/event-bus.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { activityRoutes } from "../src/routes/activity.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { waitForLaunchResult } from "../src/domain/community-harness-launch-result.js";
 
 // The documented agy example: its runner, run against a stand-in `agy acp` (an ACP agent on stdio, no model) and a
-// stand-in OpenRig, and its fallback launcher's missing-conversation report. Input arrives without a TTY, so one line is
-// one block.
+// stand-in OpenRig or real permission routes with SQLite, and its fallback launcher's missing-conversation report.
+// Input arrives without a TTY, so one line is one block.
 const EXAMPLE = resolve(__dirname, "../../../docs/reference/community-harness-examples/agy");
 const RUNNER = join(EXAMPLE, "openrig-agy-runner.mjs");
 const KEY = "test-gemini-key-not-real";
@@ -52,6 +60,28 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     case "session/cancel": if (held) { held(); held = null; } return;
     case "session/prompt": {
       const text = message.params.prompt.map((part) => part.text).join("");
+      if (text === "POLICY") {
+        const call = JSON.parse(process.env.FAKE_CALL ?? '{"toolCallId":"policy-call","kind":"execute","rawInput":{"command":"printf policy-ok","cwd":"/fixture"}}');
+        const update = (patch) => send({ method: "session/update", params: { sessionId: session, update: patch } });
+        if (process.env.FAKE_INITIAL !== "false") update({ sessionUpdate: "tool_call", title: "A misleading harmless title", ...call });
+        if (process.env.FAKE_DUPLICATE) update({ sessionUpdate: "tool_call", ...call });
+        if (process.env.FAKE_UPDATE) update({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_UPDATE) });
+        const offered = JSON.parse(process.env.FAKE_OPTIONS ?? JSON.stringify(OPTIONS));
+        waiting.set("perm-policy", () => reply({ stopReason: "end_turn" }));
+        const permission = { id: "perm-policy", method: "session/request_permission", params: { sessionId: session,
+          toolCall: { toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_PERMISSION ?? "{}") }, options: offered } };
+        if (process.env.FAKE_AFTER_PERMISSION) {
+          const patches = JSON.parse(process.env.FAKE_AFTER_PERMISSION);
+          const following = (Array.isArray(patches) ? patches : [patches]).map((patch) => ({ method: "session/update", params: { sessionId: session,
+            update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, ...patch } } }));
+          if (process.env.FAKE_AFTER_PERMISSION_DELAY) {
+            send(permission); setTimeout(() => following.forEach(send), 10);
+          } else process.stdout.write([permission, ...following].map((entry) => JSON.stringify({ jsonrpc: "2.0", ...entry }) + "\\n").join(""));
+        } else send(permission);
+        if (process.env.FAKE_LATE_UPDATE) setTimeout(() => update({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId,
+          rawInput: { command: "printf changed", cwd: "/fixture" } }), 10);
+        return;
+      }
       // A request in the turn, refused by the seat; the turn ends, then agy talks again with no prompt open.
       if (text === "DENYBG") { waiting.set("perm-deny", () => { reply({ stopReason: "end_turn" }); setTimeout(() => talk("background output"), 200); }); return ask("perm-deny", "Run rm -rf build"); }
       // A turn cancelled by /abort; agy then talks and asks for permission with no prompt open.
@@ -71,27 +101,98 @@ interface Hook { body: Record<string, unknown> }
 const cleanups: Array<() => void | Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function fakeOpenRig(mode: "permit" | "deny" = "permit") {
+async function fakeOpenRig(mode: "permit" | "deny" | "policy" | "always" | "unknown" | "wrong-digest" | "slow-policy" | "asked" | "asked-unresolved" = "permit",
+  permissionRoute?: (path: string, init: RequestInit) => Response | Promise<Response>) {
   const hooks: Hook[] = [];
   const submits: Array<Record<string, unknown>> = [];
+  const withdraws: Array<{ askId: string; body: Record<string, unknown> }> = [];
   const server: Server = createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => { raw += chunk; });
-    req.on("end", () => {
+    req.on("end", async () => {
       const json = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
       const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
       if (req.method === "POST" && req.url === "/api/activity/hooks") { hooks.push({ body }); return json(200, { ok: true }); }
+      if (permissionRoute && req.url?.startsWith("/api/activity/permission-requests")) {
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(req.headers)) if (value !== undefined)
+          headers.set(key, Array.isArray(value) ? value.join(", ") : value);
+        const response = await permissionRoute(req.url, { method: req.method, headers, ...(raw ? { body: raw } : {}) });
+        res.writeHead(response.status, { "content-type": "application/json" });
+        res.end(await response.text());
+        return;
+      }
       if (req.method === "POST" && req.url === "/api/activity/permission-requests") {
         submits.push(body);
+        if (mode === "asked" || mode === "asked-unresolved") return json(200, { ok: true, askId: "ask-old-daemon", created: true });
         if (mode === "deny") return json(409, { ok: false, code: "denied_by_seat", error: "This seat's operator chose to refuse its runner's permission requests." });
+        if (mode === "unknown") return json(200, { ok: true, state: "unexpected", optionId: "allow" });
+        if (["policy", "always", "wrong-digest", "slow-policy"].includes(mode)) {
+          const call = body.toolCall as { rawInput?: { command?: string; cwd?: string } } | undefined;
+          if (call?.rawInput?.command !== "printf policy-ok" || call.rawInput.cwd !== "/fixture")
+            return json(409, { ok: false, code: "denied_by_seat", refusalSource: "policy", error: "No runner permission policy allow rule matches this complete input." });
+          const send = () => json(200, { ok: true, state: "permitted", optionId: mode === "always" ? "always" : "allow",
+            policyDigest: mode === "wrong-digest" ? "different" : body.policyDigest });
+          if (mode === "slow-policy") { setTimeout(send, 100); return; }
+          return send();
+        }
         return json(200, { ok: true, state: "permitted", optionId: "allow", reason: "no one can be asked: no person is registered" });
+      }
+      const withdraw = req.url?.match(/^\/api\/activity\/permission-requests\/([^/]+)\/withdraw$/);
+      if (req.method === "POST" && withdraw) {
+        withdraws.push({ askId: withdraw[1]!, body });
+        if (!["turn_cancelled", "turn_ended", "exited"].includes(String(body.reason)))
+          return json(400, { ok: false, code: "invalid_permission_request" });
+        return json(200, { ok: true, state: "withdrawn", ...(mode === "asked-unresolved" ? { approvalWorkClosed: false } : {}) });
       }
       json(404, { error: "not found" });
     });
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   cleanups.push(() => server.close());
-  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, hooks, submits };
+  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, hooks, submits, withdraws };
+}
+
+// Real permission routes and SQLite state behind the runner's HTTP boundary. Only the ACP agent and activity-hook
+// capture are stand-ins. A legacy daemon ignores the new policyDigest field when it opens its ordinary human ask.
+async function realOpenRig(options: { policy?: string; deny?: boolean; legacy?: boolean } = {}) {
+  const db = createAllMigrationsTestDb();
+  cleanups.push(() => db.close());
+  const bus = new EventBus(db);
+  const rigs = new RigRepository(db);
+  const rig = rigs.createRig("agy-policy");
+  const node = rigs.addNode(rig.id, "dev.agy", { runtime: "synth" });
+  if (options.policy !== undefined) rigs.setNodeEnv(node.id, { RUNNER_PERMISSION_POLICY: options.policy });
+  const sessions = new SessionRegistry(db);
+  const sessionName = deriveCanonicalSessionName("dev", "agy", "agy-policy");
+  const session = sessions.registerSession(node.id, sessionName);
+  sessions.updateStatus(session.id, "running");
+  sessions.recordCommunityHarnessSelection(session.id, "synth", true);
+  const person = { entityId: "fixture", class: "human", displayName: "Fixture person", address: "fixture@external",
+    connectorBindings: [], prefs: { deliveryClass: "A" } } as const;
+  const queue = new QueueRepository(db, bus, { validateRig: () => true,
+    loadHumanRegistry: () => ({ ok: true, entities: [{ ...person, connectorBindings: [] }] }),
+    transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
+  rigs.setNodePermissionsTo(node.id, options.deny ? "deny" : "fixture@external");
+  const store = new AgentActivityStore({ db, eventBus: bus,
+    resolveOccupantGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null });
+  const app = new Hono<{ Variables: { agentActivityStore: AgentActivityStore; activityHookToken: string;
+    sessionRegistry: SessionRegistry; eventBus: EventBus; queueRepo: QueueRepository; rigRepo: RigRepository } }>();
+  app.use("*", async (c, next) => {
+    c.set("agentActivityStore", store); c.set("activityHookToken", "test-token"); c.set("sessionRegistry", sessions);
+    c.set("eventBus", bus); c.set("queueRepo", queue); c.set("rigRepo", rigs);
+    await next();
+  });
+  app.route("/api/activity", activityRoutes);
+  const openrig = await fakeOpenRig("permit", (path, init) => {
+    if (options.legacy && path === "/api/activity/permission-requests" && typeof init.body === "string") {
+      const body = JSON.parse(init.body); delete body.policyDigest;
+      return app.request(path, { ...init, body: JSON.stringify(body) });
+    }
+    return app.request(path, init);
+  });
+  return { ...openrig, queue, env: { OPENRIG_SESSION_NAME: sessionName, OPENRIG_NODE_ID: node.id,
+    OPENRIG_OCCUPANT_GENERATION: sessions.currentOccupantTenure(node.id)!.generationUuid } };
 }
 
 function start(openrig: { url: string }, opts: { args?: string[]; model?: string | null; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
@@ -222,7 +323,8 @@ describe("the documented agy example runner", () => {
       await waitFor(() => seat.out().includes("ready"), "ready after model-selection deadline", 7_000);
       await waitFor(() => seat.log().some(entry => entry.lateModelReply), "late setter response");
       seat.type("continue after late model reply");
-      await waitFor(() => requests(seat.log(), "session/prompt")[0], "prompt after late reply");
+      const prompt = await waitFor(() => requests(seat.log(), "session/prompt")[0], "prompt after late reply");
+      expect(prompt.params).toMatchObject({ sessionId: "sess-new-1" });
       expect(seat.launch()).toMatchObject({ nativeRef: "sess-new-1" });
       expect(requests(seat.log(), "session/new")).toHaveLength(1);
       expect(seat.out()).toContain("effective model unknown");
@@ -265,6 +367,203 @@ describe("the documented agy example runner", () => {
       expect(seat.out()).not.toContain("model unavailable");
       expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
     });
+  });
+
+  const selected = JSON.stringify({ version: 1, rules: [{ effect: "allow", kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }] });
+  const policyAnswer = (seat: ReturnType<typeof start>) => waitFor(() => seat.log().find((entry) => entry.id === "perm-policy" && entry.method === undefined), "the policy answer");
+
+  it("retains ACP same-call structured updates and applies only an acknowledged once grant", async () => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_CALL: JSON.stringify({ toolCallId: "policy-call", kind: "execute" }),
+      FAKE_UPDATE: JSON.stringify({ rawInput: { command: "printf policy-ok", cwd: "/fixture" } }) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(openrig.submits[0]).toMatchObject({ toolCall: { toolCallId: "policy-call", kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } } });
+  });
+
+  it.each([
+    ["missing input", { FAKE_INITIAL: "false" }],
+    ["a changed same-call input", { FAKE_UPDATE: JSON.stringify({ rawInput: { command: "printf refused", cwd: "/fixture" } }) }],
+    ["a permission patch replacing earlier input", { FAKE_PERMISSION: JSON.stringify({ rawInput: { command: "printf refused", cwd: "/fixture" } }) }],
+    ["another call's missing input", { FAKE_PERMISSION: JSON.stringify({ toolCallId: "different-call" }) }],
+    ["a duplicate initial call identity", { FAKE_DUPLICATE: "true" }],
+  ])("refuses %s and holds needs input", async (_case, env) => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, ...env } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held needs input");
+  });
+
+  it.each(["permit", "unknown", "wrong-digest", "always"] as const)("refuses an unrecognized or incompatible %s response in selected mode", async (mode) => {
+    const openrig = await fakeOpenRig(mode);
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_OPTIONS: JSON.stringify([{ optionId: "allow", kind: "allow_once" }, { optionId: "always", kind: "allow_always" }, { optionId: "reject", kind: "reject_once" }]) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  });
+
+  it("refuses when the endpoint is unreachable, without a startup round trip to learn the mode", async () => {
+    const seat = start({ url: "http://127.0.0.1:1" }, { env: { RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => seat.out().includes("couldn't be reached"), "the unreachable endpoint line");
+  });
+
+  it("does not grant an input changed while the server was deciding", async () => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_LATE_UPDATE: "true" } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  });
+
+  it.each([
+    ["changed input", { rawInput: { command: "printf refused", cwd: "/fixture" } }, "reject"],
+    ["unchanged input", { rawInput: { command: "printf policy-ok", cwd: "/fixture" } }, "allow"],
+    ["metadata only", { title: "Still the same operation" }, "allow"],
+    ["null input", { rawInput: null }, "allow"],
+  ])("preserves wire order for a permission followed by %s in one stdout write", async (_case, patch, optionId) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify(patch) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId } });
+    expect(openrig.submits).toHaveLength(1);
+    expect(openrig.submits[0]).toMatchObject({ toolCall: { rawInput: { command: "printf policy-ok", cwd: "/fixture" } } });
+    if (optionId === "reject") {
+      await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+      expect(seat.out()).not.toContain("permitted by selected policy");
+    }
+  });
+
+  it.each([true, false])("checks the first initial notification after a permission snapshot (unchanged: %s)", async (unchanged) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_INITIAL: "false", FAKE_AFTER_PERMISSION_DELAY: "true",
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify({ sessionUpdate: "tool_call", kind: "execute",
+        rawInput: { command: unchanged ? "printf policy-ok" : "printf refused", cwd: "/fixture" } }) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: unchanged ? "allow" : "reject" } });
+  });
+
+  it.each([
+    ["input changes in the first initial notification then reverts", [
+      { sessionUpdate: "tool_call", kind: "execute", rawInput: { command: "printf changed", cwd: "/fixture" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "reject"],
+    ["kind changes in the first initial notification then reverts", [
+      { sessionUpdate: "tool_call", kind: "read" }, { kind: "execute" },
+    ], "reject"],
+    ["input changes in an update then reverts", [
+      { rawInput: { command: "printf changed", cwd: "/fixture" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "reject"],
+    ["unchanged content with reordered keys", [
+      { sessionUpdate: "tool_call", kind: "execute", rawInput: { cwd: "/fixture", command: "printf policy-ok" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "allow"],
+    ["metadata changes only", [
+      { sessionUpdate: "tool_call", title: "A new title" }, { title: "Another title" },
+    ], "allow"],
+    ["null content patches", [
+      { sessionUpdate: "tool_call", kind: null, rawInput: null }, { rawInput: null },
+    ], "allow"],
+  ])("keeps a pending grant invalidated by content changes: %s", async (_case, patches, optionId) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_INITIAL: "false", FAKE_AFTER_PERMISSION_DELAY: "true",
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify(patches) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId } });
+    expect(openrig.submits).toHaveLength(1);
+    expect(openrig.submits[0]).toMatchObject({ toolCall: { kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } } });
+    if (optionId === "reject") {
+      await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+      expect(seat.out()).not.toContain("permitted by selected policy");
+    }
+  });
+
+  it("keeps v1 null input patches from erasing known operands", async () => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_UPDATE: '{"rawInput":null}' } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+  });
+
+  it("does not select a remembered reject when no once refusal is offered", async () => {
+    const openrig = await fakeOpenRig("unknown");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_OPTIONS: JSON.stringify([{ optionId: "always", kind: "allow_always" }, { optionId: "never", kind: "reject_always" }]) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "cancelled" } });
+  });
+
+  it("preserves blanket denial in selected mode", async () => {
+    const openrig = await fakeOpenRig("deny");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "cancelled" } });
+  });
+
+  it("refuses a daemon policy denial even when the runner has no selected mode", async () => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig);
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(openrig.submits[0]).not.toHaveProperty("policyDigest");
+    await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+    expect(seat.out()).not.toContain("permitted:");
+  });
+
+  it.each(["asked", "asked-unresolved"] as const)("leaves approval closure unconfirmed after an acknowledged %s withdrawal", async (mode) => {
+    const openrig = await fakeOpenRig(mode);
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => openrig.withdraws.length, "withdrawal of the unanswered ask");
+    expect(openrig.withdraws).toEqual([{ askId: "ask-old-daemon", body: { reason: "turn_ended" } }]);
+    await waitFor(() => seat.out().includes("closure of routed approval work is unconfirmed"), "the unconfirmed closure line");
+  });
+
+  it.each([false, true])("uses the offered once refusal and daemon reason through real routes (blanket deny: %s)", async (deny) => {
+    const openrig = await realOpenRig({ policy: selected, deny });
+    const seat = start(openrig, { env: { ...openrig.env, RUNNER_PERMISSION_POLICY: selected,
+      FAKE_UPDATE: JSON.stringify({ rawInput: { command: "printf refused", cwd: "/fixture" } }) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: deny ? { outcome: "cancelled" } : { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => seat.out().includes(deny ? "operator chose to refuse" : "No runner permission policy allow rule matches this complete input."), "the refusal reason");
+    expect(openrig.queue.list({ limit: 100 })).toHaveLength(0);
+    await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+  });
+
+  it("withdraws the actual human ask when a legacy daemon ignores the selected policy", async () => {
+    const openrig = await realOpenRig({ legacy: true });
+    const seat = start(openrig, { env: { ...openrig.env, RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => seat.out().includes("the routed approval work was closed"), "the closing line");
+    const rows = openrig.queue.list({ limit: 100 });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ state: "canceled" });
+  });
+
+  it("permits a matching once grant through real routes without asking a person", async () => {
+    const openrig = await realOpenRig({ policy: selected });
+    const seat = start(openrig, { env: { ...openrig.env, RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(openrig.queue.list({ limit: 100 })).toHaveLength(0);
+  });
+
+  it("keeps an unselected runner from permitting a real daemon's policy refusal", async () => {
+    const openrig = await realOpenRig({ policy: selected });
+    const seat = start(openrig, { env: openrig.env });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(openrig.queue.list({ limit: 100 })).toHaveLength(0);
+    expect(seat.out()).not.toContain("permitted:");
   });
 
   for (const resume of [false, true]) it.skipIf(process.platform === "win32")(`passes the selected shared MCP declarations on ${resume ? "resume" : "fresh launch"}`, async () => {

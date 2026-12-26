@@ -9,7 +9,8 @@
 // launch record once the conversation is open, turns each submitted block into one prompt, reports turn boundaries as
 // activity hooks with a working beat through a long, quiet turn, cancels on /abort or Ctrl-C, and sends permission
 // requests to OpenRig: a person answers, or OpenRig permits when no one can be asked, and so does the runner when OpenRig
-// can't answer (refusing and holding needs input only when the seat opted in to refusal). Copy it and maintain it as your
+// can't answer, unless RUNNER_PERMISSION_POLICY selects the fail-closed path documented in contract section 7.
+// Refusals hold needs input. Copy it and maintain it as your
 // own.
 
 import { execFileSync, spawn } from "node:child_process";
@@ -18,6 +19,8 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 const RUNNER = "openrig-agy-runner 1";
 const NAME = process.env.OPENRIG_RUNTIME || "agy"; // the preset's name: OpenRig passes it, and checks the record against it
@@ -124,9 +127,13 @@ class AgentPeer {
       if (message.id === undefined) { this.#notifications.get(message.method)?.(message.params ?? {}); return; }
       const handler = this.#requests.get(message.method);
       if (!handler) { this.#write({ id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } }); return; }
-      Promise.resolve().then(() => handler(message.params ?? {}, message.id)).then(
-        (result) => this.#write({ id: message.id, result }),
-        (error) => this.#write({ id: message.id, error: { code: error.code ?? -32603, message: error.message } }));
+      const failed = (error) => this.#write({ id: message.id, error: { code: error.code ?? -32603, message: error.message } });
+      // Apply the request's input patch before reading the next line. Its returned snapshot stays separate from later
+      // notifications, which must be able to invalidate a pending permission decision.
+      try {
+        Promise.resolve(handler(message.params ?? {}, message.id)).then(
+          (result) => this.#write({ id: message.id, result }), failed);
+      } catch (error) { failed(error); }
     });
   }
 
@@ -378,6 +385,9 @@ const firstLine = (text) => {
 async function main() {
   const helperDeadline = performance.now() + HELPER_BUDGET_MS;
   const env = process.env;
+  // Selected before any network access. Older daemons cannot acknowledge this digest, so cannot grant in this mode.
+  const policyActive = env.RUNNER_PERMISSION_POLICY !== undefined;
+  const policyDigest = policyActive ? createHash("sha256").update(env.RUNNER_PERMISSION_POLICY).digest("hex") : undefined;
   const cwd = process.cwd();
   let firstInput = null;
   if (env.OPENRIG_FIRST_INPUT) {
@@ -392,6 +402,7 @@ async function main() {
     runtime: NAME, generation: env.OPENRIG_OCCUPANT_GENERATION });
   const agentEnv = { ...env, HOME: home };
   delete agentEnv.OPENRIG_ACTIVITY_HOOK_TOKEN; // agy's shell tool inherits this environment
+  delete agentEnv.RUNNER_PERMISSION_POLICY;
   // API-key auth (docs: modelProvider "gemini" in agy's settings.json plus GEMINI_API_KEY in the environment): the key file
   // named by --key-file is read here and handed to agy's environment only; it is never printed, logged or put in argv.
   const keyFile = argValue("--key-file");
@@ -418,6 +429,24 @@ async function main() {
   child.stdin.on("error", () => {});
   const peer = new AgentPeer(child, (line) => { if (!mcpSelected) say(`[agy] ${line}`); });
   const state = { implicit: false, sessionId: null, turn: 0, running: false, cancelRequestedAt: null, holding: false, refused: false, queue: [], asks: new Set(), lastActive: 0, asking: 0, waiting: 0, resolvedAsk: null };
+  const toolCalls = new Map();
+  // ACP v1 patches replace each provided field; omitted/null rawInput leaves the previous value unchanged.
+  // Never join calls by title, session, or a guessed id, and never borrow input from a previous turn.
+  const rememberCall = (patch, initial = false) => {
+    if (!patch || typeof patch.toolCallId !== "string" || !patch.toolCallId) return {};
+    const old = toolCalls.get(patch.toolCallId);
+    const next = { ...old, toolCallId: patch.toolCallId };
+    if (initial) {
+      if (old?.initialSeen) next.ambiguous = true;
+      next.initialSeen = true;
+    }
+    for (const field of ["title", "kind", "rawInput"]) if (patch[field] !== undefined && patch[field] !== null) next[field] = patch[field];
+    // A pending grant stays invalid after any content change, even when a later patch restores its snapshot.
+    next.contentRevision = (old?.contentRevision ?? 0)
+      + (next.kind !== old?.kind || !isDeepStrictEqual(next.rawInput, old?.rawInput) ? 1 : 0);
+    toolCalls.set(patch.toolCallId, next);
+    return next;
+  };
   const inflight = new Set();
   const track = (promise) => { inflight.add(promise); promise.finally(() => inflight.delete(promise)); return promise; };
   let agentExited = false;
@@ -490,6 +519,7 @@ async function main() {
   const beginImplicit = () => {
     if (state.running || agentExited) return;
     state.running = true; state.implicit = true; state.turn += 1;
+    toolCalls.clear();
     state.waiting = 0; state.resolvedAsk = null; state.lastActive = 0;
     say("\n[openrig-agy] agy continued on its own (a background task finished?); treating it as a turn");
     if (!state.holding) activity.post("UserPromptSubmit", "agent_initiated", { turnId: String(state.turn) });
@@ -500,6 +530,8 @@ async function main() {
     if (params.sessionId !== state.sessionId || !params.update) return;
     if (!state.running) beginImplicit(); else if (state.implicit) armImplicitEnd();
     const update = params.update;
+    if (policyActive && ["tool_call", "tool_call_update"].includes(update.sessionUpdate))
+      rememberCall(update, update.sessionUpdate === "tool_call");
     const reporting = working();
     if (update.sessionUpdate === "agent_message_chunk") {
       if (update.content?.type === "text") process.stdout.write(update.content.text);
@@ -520,14 +552,24 @@ async function main() {
 
   // The answered path: OpenRig opens one ask to the default person (or the seat's override, `rig seat
   // set-permissions-to`), and the runner reads the answer back for this same live request. With no one to ask, OpenRig
-  // permits at once, and so does the runner when OpenRig can't answer. Only the seat's opt-in (`--deny`) refuses; a
+  // permits at once, and so does the unselected runner when OpenRig can't answer. A saved policy or `--deny` refuses; a
   // request OpenRig says isn't the current occupant's, or that a person said no to with no reject option, is cancelled.
   const askOwner = async (requestId, toolCall, options) => {
     const turn = state.turn;
+    const { contentRevision, ...permissionCall } = toolCall; // local history is not part of the daemon request
     const live = () => state.running && state.turn === turn && !state.cancelRequestedAt && !agentExited;
+    const policyRefusal = (why) => {
+      refuse(why);
+      const rejects = options.filter((option) => option?.kind === "reject_once" && typeof option.optionId === "string");
+      return rejects.length === 1 && options.filter((option) => option?.optionId === rejects[0].optionId).length === 1
+        ? { outcome: { outcome: "selected", optionId: rejects[0].optionId } } : CANCELLED;
+    };
+    if (policyActive && (!toolCall.toolCallId || toolCall.ambiguous || options.some((option) => !option || typeof option.optionId !== "string" || typeof option.kind !== "string")))
+      return policyRefusal("the permission request is missing or has ambiguous structured details");
     const submitted = await callOpenRig("POST", "/api/activity/permission-requests", {
       sessionName: env.OPENRIG_SESSION_NAME, nodeId: env.OPENRIG_NODE_ID, generation: env.OPENRIG_OCCUPANT_GENERATION,
-      nativeRef: state.sessionId, turnId: String(turn), requestId: String(requestId), toolCall,
+      nativeRef: state.sessionId, turnId: String(turn), requestId: String(requestId), toolCall: permissionCall,
+      ...(policyActive ? { policyDigest } : {}),
       options: options.map((option) => ({ optionId: option.optionId, name: option.name ?? option.optionId, kind: option.kind })),
       occurredAt: new Date().toISOString(),
     }, 10_000);
@@ -535,6 +577,34 @@ async function main() {
     if (!live()) {
       if (askId) withdraw(askId, state.cancelRequestedAt ? "turn_cancelled" : agentExited ? "exited" : "turn_ended");
       return CANCELLED;
+    }
+    if (policyActive) {
+      if (askId) {
+        const withdrawn = await withdraw(askId, "turn_ended");
+        if (!live()) return CANCELLED;
+        return policyRefusal(withdrawn.body?.ok && withdrawn.body.state === "withdrawn"
+          ? withdrawn.body.approvalWorkClosed === true
+            ? "OpenRig opened a human ask instead of returning a policy grant; the routed approval work was closed"
+            : "OpenRig opened a human ask instead of returning a policy grant; withdrawal acknowledged, but closure of routed approval work is unconfirmed"
+          : "OpenRig opened a human ask instead of returning a policy grant; its withdrawal couldn't be confirmed");
+      }
+      if (submitted.body?.code === "denied_by_seat") {
+        if (submitted.body.refusalSource === "policy") return policyRefusal(
+          typeof submitted.body.error === "string" ? submitted.body.error : "the saved runner permission policy refused the request");
+        return refuse("the seat's operator chose to refuse its permission requests");
+      }
+      if (NOT_LIVE.includes(submitted.body?.code)) return CANCELLED;
+      const current = toolCalls.get(toolCall.toolCallId);
+      if (!current || current.ambiguous || current.contentRevision !== contentRevision
+        || current.kind !== toolCall.kind || !isDeepStrictEqual(current.rawInput, toolCall.rawInput))
+        return policyRefusal("the tool input changed while its permission decision was pending");
+      const offered = options.filter((option) => option.optionId === submitted.body?.optionId);
+      if (submitted.status === 200 && submitted.body?.ok === true && submitted.body.state === "permitted"
+        && submitted.body.policyDigest === policyDigest && offered.length === 1 && offered[0].kind === "allow_once") {
+        say(`[permission] permitted by selected policy (${offered[0].optionId})`);
+        return { outcome: { outcome: "selected", optionId: offered[0].optionId } };
+      }
+      return policyRefusal(submitted.status === 0 ? "OpenRig couldn't be reached" : "OpenRig did not return a recognized policy grant");
     }
     const offered = (optionId) => options.some((option) => option.optionId === optionId);
     // No one can be asked: OpenRig's default is permit, with the agent's own allow option.
@@ -559,7 +629,8 @@ async function main() {
       submit(`The person who answered your permission request (${toolCall.title}) also wrote:\n\n${said}`);
     };
     if (!askId) {
-      if (submitted.body?.code === "denied_by_seat") return refuse("the seat's operator chose to refuse its permission requests");
+      if (submitted.body?.code === "denied_by_seat") return refuse(submitted.body.refusalSource === "policy"
+        ? "the saved runner permission policy refused the request" : "the seat's operator chose to refuse its permission requests");
       if (NOT_LIVE.includes(submitted.body?.code)) {
         say(`[permission] cancelled: OpenRig says this isn't the seat's current request (${submitted.body.code})`);
         return CANCELLED;
@@ -625,10 +696,11 @@ async function main() {
 
   peer.onRequest("session/request_permission", (params, requestId) => {
     if (params.sessionId !== state.sessionId) throw Object.assign(new Error(`no turn of conversation ${params.sessionId} runs here`), { code: -32602 });
-    const toolCall = { title: String(params.toolCall?.title ?? "a tool call"), kind: String(params.toolCall?.kind ?? "other") };
-    const options = Array.isArray(params.options) ? params.options : [];
-    say(`\n[permission] agy asks: ${toolCall.title} (${toolCall.kind}); options ${options.map((option) => option.optionId).join(", ")}`);
     if (!state.running && !state.cancelRequestedAt) beginImplicit();
+    const toolCall = policyActive ? rememberCall(params.toolCall)
+      : { title: String(params.toolCall?.title ?? "a tool call"), kind: String(params.toolCall?.kind ?? "other") };
+    const options = Array.isArray(params.options) ? params.options : [];
+    say(`\n[permission] agy asks: ${toolCall.title} (${toolCall.kind}); options ${options.map((option) => option?.optionId).join(", ")}`);
     if (!state.running || state.cancelRequestedAt) return CANCELLED;
     state.asking += 1; // no beat while a permission request is open: it may be waiting on a person
     return askOwner(requestId, toolCall, options).finally(() => { state.asking -= 1; if (state.implicit) armImplicitEnd(); setImmediate(settle); });
@@ -656,6 +728,7 @@ async function main() {
   const runTurn = async (text) => {
     state.running = true;
     state.turn += 1;
+    toolCalls.clear();
     state.holding = false;
     state.refused = false;
     state.waiting = 0;

@@ -111,7 +111,7 @@ const quote = (arg) => `'${arg.replace(/'/g, `'"'"'`)}'`;
 const prefix = wrapper.length && !breaks.has("ignore-wrapper") ? wrapper.map(quote).join(" ") + " " : "";
 const childEnv = { ...env };
 if (!breaks.has("leak-wrapper")) delete childEnv.OPENRIG_LAUNCH_WRAPPER;
-const agent = spawn("/bin/sh", ["-c", `exec ${prefix}${agentCommand} acp`], { stdio: ["pipe", "pipe", "ignore"], env: childEnv });
+const agent = spawn("/bin/sh", ["-c", `exec ${prefix}${agentCommand} acp`], { stdio: ["pipe", "pipe", "ignore"], env: childEnv, detached: argv.includes("--detach-agent") });
 agent.stdin.on("error", () => { /* the agent has gone; its exit is reported below */ });
 let nextId = 1;
 const pending = new Map();

@@ -581,6 +581,64 @@ describe("accept checks what crossed from another host", () => {
   });
 });
 
+describe("a pulled create keeps the sender's fallback route, as a pushed one does", () => {
+  it("with no route named, a fallback to the sender's own address gives the row that address, attributed to the entry", async () => {
+    const json = await (await accept("dell", "qitem-fallback", { ...BASE, qitemId: "qitem-fallback", returnRouteFallback: "self" })).json() as { localQitemId: string };
+    expect(laptop.repo.getById(json.localQitemId)).toMatchObject({ returnRoute: "orch@rig-a@dell", returnRouteBasis: "caller" });
+  });
+
+  it("a named route still wins over the fallback, and without the fallback the row has no route, as before", async () => {
+    const named = await (await accept("dell", "qitem-fallback-named", { ...BASE, qitemId: "qitem-fallback-named",
+      returnRoute: "lead@rig-a@host-sender", returnRouteBasis: "named", returnRouteFallback: "self" })).json() as { localQitemId: string };
+    expect(laptop.repo.getById(named.localQitemId)!.returnRoute).toBe("lead@rig-a@dell");
+    const none = await (await accept("dell", "qitem-no-fallback", { ...BASE, qitemId: "qitem-no-fallback" })).json() as { localQitemId: string };
+    expect(laptop.repo.getById(none.localQitemId)!.returnRoute ?? null).toBeNull();
+  });
+
+  it("a sender whose origin was unknown gets no fallback: its name may be another seat's here", async () => {
+    const payload: StagedPullPayload = { create: { ...BASE, sourceSession: "orch@rig-a", qitemId: "qitem-fallback-unknown", returnRouteFallback: "self" }, carriedProvenance: "origin-unknown:v1" };
+    const res = await as("host-laptop", () => laptop.app.request("/api/queue/pull/accept", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entry: "dell", senderHostId: "host-sender", item: { qitemId: "qitem-fallback-unknown", digest: pullPayloadDigest(payload), payload } }),
+    }, LOCAL));
+    const json = await res.json() as { localQitemId: string };
+    expect(laptop.repo.getById(json.localQitemId)!.returnRoute ?? null).toBeNull();
+  });
+});
+
+// The create route's fallback (`returnRouteFallback: "self"`, a front door's seat) is for a create this machine's own client
+// sent. A pushed or forwarded create's bare sender would name a seat of this machine with the same name, possibly another
+// team's, so it's created unrouted, as before the fallback.
+describe("the create route's self fallback is only for a proven local create", () => {
+  const create = (extra: Record<string, unknown>, headers: Record<string, string>, env: unknown) => as("host-laptop", () =>
+    laptop.app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ sourceSession: "claude-app@team", destinationSession: "dev@rig-b", body: "Report back", nudge: false,
+        returnRouteFallback: "self", ...extra }) }, env));
+  const routeOf = async (res: Response) => { const json = await res.json() as { qitemId?: string; returnRoute?: string | null };
+    return laptop.repo.getById(json.qitemId!)?.returnRoute ?? null; };
+  it("a local client naming its seat: the fallback is its own seat", async () => {
+    expect(await routeOf(await create({}, { "X-OpenRig-Session": "claude-app@team" }, LOCAL))).toBe("claude-app@team");
+  });
+  it("a forwarded create (the cross-host tag) with a bare sender: unrouted", async () => {
+    expect(await routeOf(await create({ tags: ["cross-host"] }, { "X-OpenRig-Session": "claude-app@team" }, LOCAL))).toBeNull();
+  });
+  it("a pushed create from another machine with a bare sender: unrouted", async () => {
+    expect(await routeOf(await create({}, { "X-OpenRig-Session": "claude-app@team" }, { incoming: { socket: { remoteAddress: "203.0.113.7" } } }))).toBeNull();
+  });
+  // A pushed create whose sender names its own host (another host than this one) can't name a seat here: its fallback goes back to
+  // that host, as the same item's pulled copy does.
+  it("a pushed create whose sender names another host keeps that host's seat as its route, as its pulled copy does", async () => {
+    expect(await routeOf(await create({ sourceSession: "claude-app@team@host-sender" },
+      { "X-OpenRig-Session": "claude-app@team@host-sender", "X-OpenRig-Relay": "host-sender" },
+      { incoming: { socket: { remoteAddress: "203.0.113.7" } } }))).toBe("claude-app@team@host-sender");
+  });
+  it("a sender naming another host whose origin is unknown gets no fallback", async () => {
+    expect(await routeOf(await create({ sourceSession: "claude-app@team@host-sender" },
+      { "X-OpenRig-Session": "claude-app@team@host-sender", "X-OpenRig-Relay": "host-sender", "X-OpenRig-Origin-Unknown": "true" },
+      { incoming: { socket: { remoteAddress: "203.0.113.7" } } }))).toBeNull();
+  });
+});
+
 describe("the accept route's configuration finding says what happened to the item", () => {
   const fromX = (body: string) => {
     const payload = payloadFor({ ...BASE, body, qitemId: "qitem-cf" });

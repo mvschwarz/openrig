@@ -171,14 +171,15 @@ describe("a stop recorded before a seat's first start", () => {
     // No snapshot yet (a failed first rig up, or before the first periodic one): the refusal names the step that works.
     const refused = await post(`/api/rigs/${rigId()}/nodes/dev.b/launch`, {});
     expect(refused.status).toBe(404);
-    // The commands name the rig by its id, never ambiguous, since two rigs may share a name; the prose keeps the name.
+    // Commands keep the resolved rig and node IDs, even when the caller used a logical name;
+    // the prose keeps the names. A recreated logical seat must not inherit this retry.
     expect(refused.body).toMatchObject({ ok: false, code: "no_usable_snapshot",
-      message: `Rig team has no usable snapshot, so dev.b can't be launched from one yet. Take one with: rig snapshot ${rigId()}, then run rig launch ${rigId()} dev.b again.` });
+      message: `Rig team has no usable snapshot, so dev.b can't be launched from one yet. Take one with: rig snapshot ${rigId()}, then run rig launch ${rigId()} ${b.id} again.` });
     expect(launches).toEqual([]);
 
     // The snapshot `rig snapshot <rig id>` takes, then the same launch starts the seat.
     expect((await post(`/api/rigs/${rigId()}/snapshots`, {})).status).toBeLessThan(300);
-    const started = await post(`/api/rigs/${rigId()}/nodes/dev.b/launch`, {});
+    const started = await post(`/api/rigs/${rigId()}/nodes/${b.id}/launch`, {});
     expect(started.status, JSON.stringify(started.body)).toBe(201);
     expect(launches).toEqual([b.id]);
     expect(stopBeforeStart(db, b.id)).toBeNull();

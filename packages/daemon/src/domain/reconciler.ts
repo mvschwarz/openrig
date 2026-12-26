@@ -124,7 +124,10 @@ export class Reconciler {
     // A seat joined with `rig attach` as an external CLI runs in someone else's program: OpenRig neither launches nor stops
     // it (seatProcessOwner), and tmux never held it, so a tmux probe says nothing about it. Its sessions are left as they are.
     const external = this.externalCliNodes(rigId);
-    const sessions = this.sessionRegistry.getSessionsForRig(rigId)
+    // Only these seats' sessions are read when the reconcile is narrowed: the keep_alive supervisor narrows it to one
+    // seat on every tick, and reading the whole rig's history for each of its seats grows with seats times history.
+    const sessions = (only && typeof this.sessionRegistry.getSessionsForNodes === "function"
+      ? this.sessionRegistry.getSessionsForNodes(rigId, [...only]) : this.sessionRegistry.getSessionsForRig(rigId))
       .filter((session) => (!only || only.has(session.nodeId)) && !external.has(session.nodeId));
 
     let checked = 0;

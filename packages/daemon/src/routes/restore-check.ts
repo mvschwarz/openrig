@@ -14,6 +14,7 @@ import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
 import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
+import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
 import { readTopologyRoster } from "../domain/snapshot-capture.js";
 
 function getDeps(c: { get(key: never): unknown }): {
@@ -157,9 +158,13 @@ function getStartupContext(db: Database.Database, nodeId: string): StartupContex
 export function createRestoreCheckService(
   rigRepo: RigRepository,
   snapshotRepo: SnapshotRepository,
+  /** The daemon's runtime adapters: the Pi one reads a seat's runner sidecar (#5224). */
+  runtimeAdapters?: Record<string, unknown>,
 ): RestoreCheckService {
+  const written = piWrittenConversationForecast(rigRepo.db, runtimeAdapters);
   const serviceDeps: RestoreCheckDeps = {
     stateDir: OPENRIG_HOME,
+    getRecordedSpecSource: (rigId: string) => rigRepo.getRigSpecBootstrapSource(rigId),
     substrateRoot: dirname(resolveLegacyTopologyRigsRoot()),
     probeQueueStore: () => {
       try {
@@ -221,7 +226,7 @@ export function createRestoreCheckService(
             if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
           } catch { notRestoredNodeIds = undefined; }
           return {
-            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
+            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig, written),
             poolState,
             stoppedBeforeStart,
             reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
@@ -242,6 +247,11 @@ export function createRestoreCheckService(
       try { return existsSync(path); } catch { return false; }
     },
     readFile: (path: string) => readFileSync(path, "utf-8"),
+    writtenPiConversation: (node) => {
+      if (!node.nodeId) return false;
+      const latest = rigRepo.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(node.nodeId) as { id: string } | undefined;
+      return !!latest && written({ id: latest.id, resumeToken: node.resumeToken ?? null }, node.runtime);
+    },
   };
   return new RestoreCheckService(serviceDeps);
 }
@@ -257,7 +267,7 @@ restoreCheckRoutes.get("/", (c) => {
   const includeReady = c.req.query("ready") === "1";
 
   try {
-    const service = createRestoreCheckService(deps.rigRepo, deps.snapshotRepo);
+    const service = createRestoreCheckService(deps.rigRepo, deps.snapshotRepo, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined);
     const result = service.check({ rig: rigFilter, noQueue, noHooks, compact, includeReady });
 
     if (compact) {
