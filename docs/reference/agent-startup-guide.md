@@ -311,8 +311,8 @@ handover or `rig seat launch <seat> --fresh --stop --reason <why>` ends it if it
 
 **Adopting the successor of a failed handover.** When a handover fails after its successor was launched in the
 respawned pane (the readiness window closed, the context packet didn't land, or the final binding step refused for a
-reason that can change), it records the attempt for a Claude Code successor whose launch named its session id, and its
-guidance leads with `rig seat handover <seat> --recover --reason <why>` and says not to retry the handover, which
+reason that can change), it records the attempt for a Claude Code successor whose launch named its session id, or for
+a Codex successor, and its guidance leads with `rig seat handover <seat> --recover --reason <why>` and says not to retry the handover, which
 would end that successor. The recovery adopts the successor that is running there and keeps its conversation. It
 first proves, reading only, that the attempt still replaces the seat's current occupant and that the pane is the seat
 session's only pane, with exactly one foreground Claude that names the session id OpenRig generated for that launch,
@@ -332,8 +332,18 @@ the handover with the occupant generation the attempt reserved, so the successor
 then on. It types nothing into the pane, and a packet the failed handover didn't deliver is not delivered: the result
 says so, and a rebuild whose priming never arrived is recorded as fresh. Anything it can't prove, such as another
 conversation, two Claudes or a changed pane, refuses with `successor_identity_unproven` and changes nothing; an
-attempt that another occupant has replaced since is closed as `handover_attempt_superseded`. It adopts Claude Code
-successors only (`recover_runtime_unsupported` otherwise).
+attempt that another occupant has replaced since is closed as `handover_attempt_superseded`.
+
+A Codex launch names no conversation, so a Codex successor is proven differently. Its process must carry, in its own
+environment, the occupant generation the handover reserved for it and the seat's node id, in the seat session's only
+pane, the same process in two samples. A Codex started by hand in that pane's shell would carry it too, and the result
+says so. Its conversation is the one the launch captured, else the one Codex's records show for that process once it
+is the seat's occupant. When neither can be read, the result says so, and the successor's identity hooks record it at
+its next turn. A Codex seat whose failed handover left no record (OpenRig recorded none for a Codex successor before)
+is recovered the same way, from the pane's process alone. Its generation must be one that was never registered for the
+seat, its launch must name no conversation, and the step it failed at, why, how the previous agent ended and whether
+its packet arrived stay unknown in the result. The seat's continuity is left unknown too. It adopts Claude Code and
+Codex successors (`recover_runtime_unsupported` otherwise).
 
 **Claude submission check.** For each startup message to a Claude seat, OpenRig makes a bounded check that the prompt
 was submitted. When the capture can't tell, it records the submission as unverified and carries on. When it sees the

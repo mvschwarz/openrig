@@ -22,10 +22,16 @@ export interface SeatHandoverAttempt {
   reason: string;
   operator: string | null;
   resumeType: string | null;
+  /** The successor's conversation as its launch captured it; null for a Codex launch that captured none (its thread is read
+   *  only after the fact, and a successor stopped at its hook review may not have written one yet). */
   resumeToken: string | null;
-  /** What became of the context packet the failed handover was delivering. */
-  contextDelivery: "delivered" | "unconfirmed" | "not_sent";
-  departingProcess: "ended-graceful" | "ended-forced";
+  /** What became of the context packet the failed handover was delivering. Unknown only for an attempt built from the
+   *  pane's live process (`evidence`), which is never stored. */
+  contextDelivery: "delivered" | "unconfirmed" | "not_sent" | "unknown";
+  departingProcess: "ended-graceful" | "ended-forced" | "unknown";
+  /** Set on an attempt a recovery built from the pane's live process because the failed handover left no record (a Codex
+   *  successor before Codex attempts were recorded). Never stored: its failure facts are unknown, not empty. */
+  evidence?: "live_process";
   launchAdditionNotes: string[];
   startedWithoutRequired: string[];
   appliedLaunch: AppliedLaunchObservation | null;
@@ -81,7 +87,8 @@ function fromRow(row: AttemptRow): SeatHandoverAttempt {
 
 /** Records a failed attempt as the seat's open one; an earlier open attempt of the seat is abandoned in the same
  *  transaction (its pane now holds this later launch). Returns the new attempt's id. */
-export function recordFailedHandoverAttempt(db: Database.Database, attempt: Omit<SeatHandoverAttempt, "id" | "createdAt">): string {
+export function recordFailedHandoverAttempt(db: Database.Database, attempt: Omit<SeatHandoverAttempt, "id" | "createdAt" | "evidence" | "contextDelivery" | "departingProcess">
+  & { contextDelivery: "delivered" | "unconfirmed" | "not_sent"; departingProcess: "ended-graceful" | "ended-forced" }): string {
   const id = randomUUID();
   db.transaction(() => {
     abandonOpenHandoverAttempt(db, attempt.nodeId, "a later handover of this seat failed too");
