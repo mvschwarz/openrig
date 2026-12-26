@@ -79,9 +79,9 @@ separate thing, for **Herdr in the browser** above.)
 2. Add the app's id, `herdr`, `observatory` or `rig-architect`, to both its `apps` and `profileKeep` lists.
 3. Restart OpenRig: `rig daemon stop && rig daemon start`. Until then the app is listed but its page doesn't open.
 
-The app is then in Studio's rail under Machine. To remove one, take its id out of both lists and restart the same way. An
-upgrade leaves `studio.json` as it is, so an app you removed stays removed. `rig ui install-app` is for apps you build: it
-refuses the apps Studio ships.
+The app is then in Studio's rail under Machine. To remove one, take its id out of both lists and restart the same way.
+Restarting keeps `studio.json` as it is, so an app you removed stays removed; in testing it also stayed removed after an
+upgrade. `rig ui install-app` is for apps you build: it refuses the apps Studio ships.
 
 ## Saving files in folders Studio serves
 

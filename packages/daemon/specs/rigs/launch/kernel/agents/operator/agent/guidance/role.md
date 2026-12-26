@@ -127,7 +127,7 @@ When the person asks to turn on or add Herdr, Observatory or Rig Architect in or
 They ship with Studio. To turn one on, keep a copy of `$OPENRIG_HOME/studio/studio.json` (by default
 `~/.openrig/studio/studio.json`), add its id (`herdr`, `observatory` or `rig-architect`) to both its `apps` and `profileKeep`
 lists, then run `rig daemon stop && rig daemon start`: until that restart the app is listed but its page doesn't open. It's in
-Studio's rail under Machine. To remove one, take its id out of both lists and restart the same way; an upgrade leaves the
+Studio's rail under Machine. To remove one, take its id out of both lists and restart the same way; a restart leaves the
 file as it is. Don't use `rig ui install-app` for these: it refuses the apps Studio ships.
 
 A registered person who writes to you (a row from their `<id>@external` address,
