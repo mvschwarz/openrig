@@ -348,7 +348,7 @@ export const NOTES_CHANGE_WORDS = { undo: "Undo it", see: "See what I bring you"
 /** The update's Undo and its link, or what came of the Undo. @param {any} i @param {Map<string, any>} notes @param {any} ctx */
 export const notesChangeRow = (i, notes, ctx) => {
   const k = keyOf(i), said = notes.get(`notes-undo:${k}`), href = ctx?.href ? ctx.href({ settings: { notes: true } }) : "/settings/notes";
-  return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said ? html`${said.ok ? NOTES_CHANGE_WORDS.undone : said.why} ` : html`<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="lnk" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
+  return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said ? html`${said.ok ? NOTES_CHANGE_WORDS.undone : said.why} ` : html`<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
 };
 export const canTeach = (/** @type {any} */ i, /** @type {any} */ data, /** @type {boolean} */ canAct) =>
   !!canAct && data?.canWrite !== false && !i?.link && !i?.machine && i?.assignee?.kind === "you";
@@ -356,7 +356,7 @@ export const canTeach = (/** @type {any} */ i, /** @type {any} */ data, /** @typ
 export const teachRow = (i, notes) => {
   const k = keyOf(i), said = notes.get(`teach:${k}`);
   return html`<p class="muted nd-teach" data-teach=${k} title=${TEACH_WORDS.title}>${said ? (said.ok ? TEACH_WORDS.noted(said.signal) : said.why)
-    : html`<button class="lnk" type="button" data-signal="fewer" data-id=${k}>${TEACH_WORDS.fewer}</button> · <button class="lnk" type="button" data-signal="more" data-id=${k}>${TEACH_WORDS.more}</button>`}</p>`;
+    : html`<button class="or-link" type="button" data-signal="fewer" data-id=${k}>${TEACH_WORDS.fewer}</button> · <button class="or-link" type="button" data-signal="more" data-id=${k}>${TEACH_WORDS.more}</button>`}</p>`;
 };
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 

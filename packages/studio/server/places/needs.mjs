@@ -1668,9 +1668,10 @@ async function ackUpdate(c, id, layer, { json, res }) {
  *  declined, already-done, with their words). Only the person's own act, in their own view, on a card on this machine (the notes and their
  *  signals are this machine's): anyone else acting there, or another machine's card, teaches nothing. Best effort: a signal that doesn't
  *  reach Core never undoes the act it came with. @returns {Promise<boolean>} */
-async function recordSignal(c, daemon, { id, machine = null, signal, words = null }) {
+async function recordSignal(c, daemon, { id, to, machine = null, signal, words = null }) {
   const vp = viewOf(c), own = vp ? personAddress(vp) : null;
-  if (!own || machine || c.actedBy || c.actor !== own || typeof daemon.post !== "function") return false;
+  // Only the person, on a card addressed to them: someone acting on another person's card teaches nobody's notes.
+  if (!own || machine || c.actedBy || c.actor !== own || to !== own || typeof daemon.post !== "function") return false;
   const said = typeof words === "string" && words.trim() ? words.trim().slice(0, 600) : null;
   try {
     const r = await daemon.post("/api/mission-control/action", { verb: "feedback", qitemId: id, actorSession: own, signal, ...(said ? { annotation: said } : {}) });
@@ -1691,7 +1692,7 @@ async function giveFeedback(c, body, { daemon, json, res }) {
   const now = await current(c, daemon, id, null);
   if (!now.row) return json(res, now.gone ? 404 : 503, { ok: false, why: now.gone ? "This item isn't there any more." : "This item couldn't be read, so nothing was recorded." });
   if (now.row.destinationSession !== own) return json(res, 409, { ok: false, outcome: "changed", why: FEEDBACK_WORDS.notTheirCard });
-  if (!(await recordSignal(c, daemon, { id, signal, words }))) return json(res, 502, { ok: false, why: FEEDBACK_WORDS.notRecorded });
+  if (!(await recordSignal(c, daemon, { id, to: now.row.destinationSession, signal, words }))) return json(res, 502, { ok: false, why: FEEDBACK_WORDS.notRecorded });
   return json(res, 200, { ok: true, id, signal });
 }
 
@@ -1786,7 +1787,7 @@ async function setLayer(c, body, { daemon, json, res }) {
   });
   if (!r.ok) return json(res, 503, { ok: false, why: r.why });
   // Later and a Decline teach the person's notes (Bring back takes nothing back: it's no signal).
-  if (layer !== "current") await recordSignal(c, daemon, { id, machine: mm.machine, signal: layer === "later" ? "later" : "declined", words: layer === "withdrawn" ? reason : null });
+  if (layer !== "current") await recordSignal(c, daemon, { id, to: now.row?.destinationSession, machine: mm.machine, signal: layer === "later" ? "later" : "declined", words: layer === "withdrawn" ? reason : null });
   return json(res, 200, { ok: true, id, record: r.result, ...(tell ? { tell } : {}) });
 }
 
