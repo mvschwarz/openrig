@@ -33,6 +33,7 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 | `door` | Required. The absolute path of the door module. It must be a regular file the daemon's user can read (links are resolved); anything else keeps Studio off. Its owner and modes only warn, once, and Studio runs: a module another user (not root) owns, one every user can write, or one in a folder every user can write (not a sticky one). Keep it owned by root or the daemon's user and not writable by others. |
 | `port` | Optional. A stable loopback port for the UI, from 1024 to 65535: the endpoint your tunnel or proxy points at. Without it OpenRig chooses a port, saves it and keeps it while it's free, but moves it if it's taken; a declared port never moves, and if it's taken Studio stays off and says so. Studio still listens on 127.0.0.1 only. |
 | `origins` | Optional. The https addresses people open Studio at, each exactly `https://host` or `https://host:port`. Studio accepts them as Host and Origin. |
+| `previews` | Optional. The UI's preview slots, a list of 1 to 8: each a port from 1024 to 65535, or { port, origin } with the https origin a preview on that slot is reached at (your door's own name for it, through your tunnel). They're the loopback listeners Studio opens your team's running dev servers on, one per open preview, each on its own origin. Without it they're the UI port +41 to +44. |
 | `account`, `machinePage`, `network` | Optional. Passed into the UI's config as the UI reads them. |
 
 Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
@@ -109,11 +110,12 @@ The principal is the contract's, `{ email?, workspace?, access?, exp?, session?,
   the principal's `email` recorded beside it as who acted. A person your door has just registered acts as themselves
   within a few seconds.
 - **`exp`** (seconds since the epoch) closes the principal's open live connections when it passes, with close code
-  `4001` and the reason `sign-in expired`.
+  `4001` and the reason `sign-in expired` (except a preview's, below).
 - **`sessions`** `{ register(session, onClose) -> unregister }` lets your door end a live connection when a sign-in
   ends: call `onClose({ code, reason })`. The connection gets a close frame with that code (`4000`-`4999`; any other
   is sent as `4000`) and reason (printable ASCII, at most 120 characters; none, or one that can't be read, is sent as
-  `session ended`). Every later request is asked again, so a door that starts refusing refuses the next one too.
+  `session ended`). Every later request is asked again, so a door that starts refusing refuses the next one too. A
+  preview's slot is the exception (below).
 - **How a connection closes:** from the moment it is closed (at `exp`, or your `onClose`), nothing more the browser
   sends reaches the app or agent behind it; the UI host still reads the browser's bytes so it can take its close and
   hang-up, and drops them. The UI host passes a socket's bytes through as they come, so it sends the close frame between
@@ -141,6 +143,19 @@ The UI host forwards the apps' requests and sockets to the SDK on loopback. Thos
 loopback `Host` and the browser's `Origin`, `Cookie`, `Authorization` and `x-openrig-signin` (a signed pass a sign-in proxy in front of
 the machine adds), so decide by the credentials, not the
 `Host`. A `Set-Cookie` from the SDK's answer isn't passed on; set cookies from the UI host's call.
+
+### Previews behind a door
+
+Apps lists your team's running dev servers under Previews and opens each on its own origin, a preview slot. The list and
+the way into a preview go through your door like every other request. The slot listeners don't: a slot lets a browser in
+only with a two-minute ticket that Studio gives an admitted person when they open the preview, which the slot swaps for
+its own cookie. That cookie ends at the principal's `exp`, and lasts at most 12 hours (12 hours when there's no `exp`).
+A sign-out, or your `onClose`, before then doesn't end it, and a preview's open live connections aren't closed at `exp`:
+ending a preview at a sign-out would need a list of ended sign-ins that the slots check, which isn't built. Slots listen on
+127.0.0.1 only. A preview opens at the slot's own https origin when the environment file
+gives one (your door's name for it, which your tunnel brings to the slot's port), else at the slot's loopback address or
+the owner's Tailscale Serve address for its port. From one of your `origins` with none of those, Apps says that previews
+open only on the computer that runs them.
 
 ### No shell Terminal behind a door
 

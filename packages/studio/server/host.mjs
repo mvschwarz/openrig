@@ -48,6 +48,8 @@ import { closeWithFrame, sessionEnd, EXPIRED } from "./places/lib/ws-close.mjs";
 import { studioServer } from "./http-server.mjs";
 import { kernelMember } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
+import { previewService } from "./preview-service.mjs";
+import { slotsOf } from "./preview-gateway.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // What this host is, for agents on the box (a read-only, decisive signal: GET /api/studio/info from the box's own shell).
@@ -307,6 +309,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The SDK runtime serving the registered apps' pages and their providers (an SDK studio on loopback), proxied behind this origin.
     sdkRuntime: typeof c.sdkRuntime === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(c.sdkRuntime) ? c.sdkRuntime : null,
     apps: Array.isArray(c.apps) ? c.apps.filter((a) => a && /^[a-z0-9][a-z0-9-]{0,63}$/.test(String(a.id ?? "")) && typeof a.name === "string") : [],
+    // Previews (preview-service.mjs): Core's slot list ({ slots: [{ port, origin, origins }] }); a desk Studio without one gets four.
+    previews: c.previews && typeof c.previews === "object" && !Array.isArray(c.previews) ? c.previews : null,
     // Core's report of what Tailscale Funnel puts on the public internet (written only when something is funneled): the daemon's
     // Tailscale version and each funnel's public origin, its local target and its handler (funnelOf).
     funnel: funnelOf(c.funnel),
@@ -945,9 +949,10 @@ const SEC = {
   "x-content-type-options": "nosniff", "referrer-policy": "same-origin",
 };
 /** The app page's headers: SEC, with frame-src also admitting the project app's own origin (one https origin from project.json,
- *  checked by projectAppOrigin) so Apps can frame it. Nothing else widens. */
+ *  checked by projectAppOrigin) so Apps can frame it, and each preview slot's origins. Nothing else widens. */
 export function pageSec(cfg, readFile) {
-  const o = [projectAppOrigin(cfg, readFile)].filter(Boolean);
+  // ...and each preview slot's exact origin (preview-gateway.mjs slotsOf: exact scheme, host and port, never a pattern).
+  const o = [projectAppOrigin(cfg, readFile), ...slotsOf({ previews: cfg.previews }, { port: cfg.port, frontDoor: cfg.frontDoor }).flatMap((s) => s.origins ?? [s.origin])].filter(Boolean);
   return o.length ? { ...SEC, "content-security-policy": SEC["content-security-policy"].replace("frame-src 'self'", `frame-src 'self' ${o.join(" ")}`) } : SEC;
 }
 const rosterReadWhy = (r, seat) => r?.why || r?.unread?.find((g) => g.rig === String(seat).split("@")[1])?.why || null;
@@ -1287,7 +1292,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
 const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
-export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null } = {}) {
+export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null, previews: previewsOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
@@ -1308,6 +1313,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   if (theDoor) console.log(`studio-ui: door: ${theDoor.describe}`);
   const doorMs = Number.isFinite(cfg.doorTimeoutMs) && cfg.doorTimeoutMs > 0 ? cfg.doorTimeoutMs : DOOR_TIMEOUT_MS;
   const archive = createArchive(cfg);
+  const previews = previewsOpt ?? previewService(cfg);   // the team's running dev servers, each on its own origin (listening starts with the server)
   // A Work slice's folder for "Ask about": {root id, relative path} -> its absolute path inside that root (null if it isn't one), and back.
   // No "(", ")" or line breaks, so the reference line reads back exactly.
   const roots = cfg.roots ?? {};
@@ -1962,7 +1968,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const PICK = "studio_person", pickRe = /(?:^|;\s*)studio_person=([^;]{1,200})/;
   const pickOf = (req) => { const m = pickRe.exec(String(req.headers.cookie ?? "")); try { return m ? decodeURIComponent(m[1]) : null; } catch { return null; } };
   // A Studio with no sign-in: the funnels Core reports reaching its own listeners (this port; port+1, which Core still reserves though
-  // Files no longer listens there) or the Studio SDK's supervisor on Core's SDK port (cfg.sdkRuntime: with no sign-in
+  // Files no longer listens there; each preview slot) or the Studio SDK's supervisor on Core's SDK port (cfg.sdkRuntime: with no sign-in
   // it admits a loopback Host as the owner, so a TCP forward there reaches the same work), where the marker can't guard. The SDK refuses
   // on its own side too; counting it here closes this page with the same band, so the person sees why. Core restarts Studio when its
   // funnels change, so it's worked out once, at the first request (the port is known by then).
@@ -1970,7 +1976,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const sdkPort = (() => { try { const u = new URL(String(cfg.sdkRuntime ?? "")); return u.port ? Number(u.port) : null; } catch { return null; } })();
   const exposed = () => {
     if (exposure) return exposure;
-    exposure = funnelExposure(cfg.funnel, [cfg.port, cfg.port + 1, ...(Number.isInteger(sdkPort) ? [sdkPort] : [])]);
+    exposure = funnelExposure(cfg.funnel, [cfg.port, cfg.port + 1, ...((previews?.slots ?? []).map((x) => Number(x?.port))), ...(Number.isInteger(sdkPort) ? [sdkPort] : [])]);
     if (exposure.length) console.error(`studio-ui: shared on the internet through Tailscale Funnel without a sign-in (${exposure.map((x) => x.origin || "an unreadable funnel").join(", ")}): closed until that's fixed`);
     return exposure;
   };
@@ -3247,6 +3253,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return r.ok ? json(res, 200, r) : json(res, r.code === "none" ? 404 : r.code === "too_large" ? 413 : 503, { ok: false, code: r.code,
           why: r.code === "none" ? "This app has no About page here." : r.code === "too_large" ? "This app's About page is too large to show here." : "Its About page couldn't be read just now." });
       }
+      // The team's previews (preview-service.mjs): past the door like every route here, so only an admitted person lists them or gets a
+      // ticket into one (the slot listeners themselves are guarded by that ticket; see handler.previewGuard).
+      if (p.startsWith("/api/studio/previews")) { const r = await previews.route(req, url); if (r) return json(res, r.status, r.body); }
       if (p === "/api/studio/apps" && req.method === "GET") {
         // Registered apps keep same-origin frames. Only the project preview may frame its exact own https URL.
         const reg = registeredApps(cfg);
@@ -3807,7 +3816,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   let stopNotify = () => {};
   const needsNotify = { start: () => { if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
     stopNotify = startNotify({ cfg, get: (p) => daemon(p), net, prompts: () => promptsOf((p) => daemon(p)) }); }, stop: () => stopNotify() };
-  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); if (theDoor) Promise.resolve().then(() => theDoor.close()).catch(() => {}); };
+  // The preview slots' own listeners. Note: they are NOT behind the door. A door admits requests to Studio's own origins; a slot is a
+  // separate origin that serves the team's own app. What guards a slot instead: it serves nothing without
+  // its own HttpOnly cookie, which it gives only for a 2-minute HMAC ticket bound to that slot and preview, and a ticket comes only from
+  // /api/studio/previews/<id>/open, which IS behind the door. A slot also listens on 127.0.0.1 only. On top of that, the same Funnel
+  // marker refusal as Studio's, and while Studio is shared through Funnel where the marker can't guard (exposed), nothing at all.
+  handler.previewGuard = (req) => (req.headers?.[FUNNEL_MARKER] !== undefined ? PUBLIC_WORDS.api : exposed().length ? EXPOSED_WORDS.api : null);
+  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.previews = previews; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); previews.close(); if (theDoor) Promise.resolve().then(() => theDoor.close()).catch(() => {}); };
   return handler;
 }
 
@@ -4456,6 +4471,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     const agents = attachHost(studioServer(), Object.assign(asAgent(handler), { upgrade: asAgent(handler.upgrade), door: async () => true }));
     agents.listen(cfg.agentPort, "127.0.0.1", () => console.log(`studio-ui: agent listener on http://127.0.0.1:${cfg.agentPort}/`));
   }
+  // Preview slots: each its own loopback listener and origin (preview-gateway.mjs); none unless configured or a desk.
+  if (handler.previews.slots.length) { handler.previews.listen(handler.previewGuard); console.log(`studio-ui: previews on ${handler.previews.origins().join(" ")}`); }
   // Outlive the edge's idle keep-alive (cloudflared keeps origin connections ~90 s), so it never reuses a socket Node just closed
   // (Node's 5 s default): that race gave rare one-off 502s. headersTimeout must exceed keepAliveTimeout.
   server.keepAliveTimeout = 95_000; server.headersTimeout = 96_000;

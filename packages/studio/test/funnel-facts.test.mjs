@@ -1,6 +1,6 @@
 // A Studio with no sign-in that Core reports shared through Tailscale Funnel where Tailscale's marker can't be relied on (a TCP forward,
 // a Tailscale older than 1.72 or unknown, an entry Core couldn't read) serves nothing to anyone, reads included (Work, conversations,
-// the Press, files), only its explanation page, /healthz and an info read carrying the exposure. An HTTP proxy on 1.72+ is left to the marker; a funnel to someone else's listener is ignored.
+// the Press, files), only its explanation page, /healthz and an info read carrying the exposure; its preview slots serve nothing. An HTTP proxy on 1.72+ is left to the marker; a funnel to someone else's listener is ignored.
 // Core writes uiConfig.funnel only when something is funneled, and restarts Studio when it changes.
 // What these tests can't prove: what Tailscale actually forwards. They test Studio against the shape Core reports.
 import test from "node:test";
@@ -9,6 +9,7 @@ import http from "node:http";
 import net from "node:net";
 import { createHost, attachHost, funnelOf, funnelExposure, tailscaleAtLeast, surelyElsewhere, FUNNEL_MAX, EXPOSED_WORDS, FUNNEL_MARKER } from "../server/host.mjs";
 import { mergeExposed } from "../web/shell/frame.mjs";
+import { previewGateway } from "../server/preview-gateway.mjs";
 
 // Core's own example (a TCP forward to the UI, an HTTP proxy to a preview slot).
 const SAMPLE = { tailscaleVersion: "1.76.1", ports: [{ origin: "https://box.example.ts.net:10000", target: "127.0.0.1:9440", handler: "tcp" },
@@ -107,6 +108,30 @@ test("not exposed: an HTTP proxy on 1.72+ (the marker guards it), a funnel to an
   // The marker still refuses on the local Studio, exposed or not.
   const s = await studio(t, { funnel: (port) => ({ tailscaleVersion: "1.76.1", ports: [{ origin: "https://box.ts.net", target: `127.0.0.1:${port}`, handler: "http" }] }) });
   assert.equal((await fetch(`${s.origin}/api/studio/info`, { headers: { [FUNNEL_MARKER]: "?1" } })).status, 403);
+});
+
+test("the preview slots take the same rule: the marker refused, and while exposed nothing at all, reads included; not exposed, the app answers", async (t) => {
+  const app = http.createServer((req, res) => { res.writeHead(200, { "content-type": "text/plain" }); res.end(`app ${req.method}`); });
+  await new Promise((r) => app.listen(0, "127.0.0.1", r)); t.after(() => app.close());
+  const port = await free();
+  const gw = previewGateway({ slots: [{ port, origins: [`http://127.0.0.1:${port}`] }], key: Buffer.alloc(32, 1), reg: { get: () => null }, live: () => [] });
+  // The host's own guard (createHost's previewGuard), exposed and not.
+  const exposedHost = await studio(t, { funnel: (p) => ({ tailscaleVersion: "1.76.1", ports: [{ origin: "https://box.ts.net", target: `127.0.0.1:${p}`, handler: "tcp" }] }) });
+  const quietHost = await studio(t, {});
+  let exposedNow = true;
+  const guard = (req) => (exposedNow ? exposedHost.h : quietHost.h).previewGuard(req);
+  const servers = gw.listen(guard); t.after(() => servers.forEach((s) => s.close()));
+  await new Promise((r) => setTimeout(r, 50));
+  const post = await fetch(`http://127.0.0.1:${port}/x`, { method: "POST", body: "a" });
+  assert.equal(post.status, 403); assert.equal(await post.text(), EXPOSED_WORDS.api);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/x`, { headers: { [FUNNEL_MARKER]: "?1" } })).status, 403);
+  const up = await raw(port, `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`);
+  assert.match(up, /^HTTP\/1\.1 403/);
+  const read = await fetch(`http://127.0.0.1:${port}/x`);
+  assert.equal(read.status, 403); assert.equal(await read.text(), EXPOSED_WORDS.api, "exposed: a read of the person's preview is refused too");
+  exposedNow = false;
+  const after = await fetch(`http://127.0.0.1:${port}/x`), body = await after.text();
+  assert.ok(body !== EXPOSED_WORDS.api, "not exposed: a read is the gateway's own business (no slot assigned here: its own answer, never the guard's)");
 });
 
 test("a target counts unless its host is surely another computer: Core keeps the host as written ([::ffff:7f00:1], localhost., 0.0.0.0 all reach Studio)", () => {

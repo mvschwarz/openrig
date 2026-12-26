@@ -16,6 +16,7 @@ export const LATEST_READ = 12;
 /** What a link to one of OpenRig's own checks says. */
 export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's work, so it isn't shown as an item.";
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
+import { previewToken } from "../../web/places/apps/preview-id.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
@@ -609,6 +610,11 @@ function questionAndAnswer(it) {
 export const evidenceTargetForResult = (text) => {
   const app = /^App:\s*([a-z0-9][a-z0-9-]{0,63})\s*$/i.exec(text);
   if (app) return { kind: "app", label: text, ref: app[1] };
+  // A running preview of the team's work (preview-service.mjs): a result that STARTS "Preview: <project>/<branch>" opens it in Apps; the
+  // rest of the result stays its text (agents write the line inline). No registry check: the preview's own page says what's
+  // true when it opens (running, stopped, removed or not known here), so the link is never withheld.
+  const pv = previewToken(text);
+  if (pv) return { kind: "preview", label: `Preview: ${pv.id}`, ref: pv.id, ...(pv.rest.trim() ? { rest: pv.rest.trim() } : {}) };
   if (/^Branch:/i.test(text)) return { kind: "text", label: text, ref: null };
   const e = evidenceTarget(text);
   return e.kind === "path" && !/\.(?:[a-z0-9]{1,12})(?:#.*)?$/i.test(e.ref) && !/^\[/.test(text) ? { kind: "text", label: text, ref: null } : e;
