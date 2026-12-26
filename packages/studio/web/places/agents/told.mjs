@@ -38,6 +38,8 @@ export const TWORDS = Object.freeze({
   notesWhy: "Notes look wrong from this machine but may be right where they're meant (another machine's path).",
   fix: "The fix", propose: "Put it in Needs you", proposing: "Putting it in Needs you…",
   waiting: "Waiting for you in Needs you →", waitingAlready: "Already waiting for you in Needs you →",
+  // The open card asks someone else (Core says whom): never "for you".
+  waitingFor: (/** @type {string} */ name) => `Already waiting for ${name} in Needs you →`,
   // The agent's own instructions file is read by its runtime directly; a block's source reaches it only when a launch or restore rewrites the block, not an in-place restart.
   takesEffect: (/** @type {string} */ name, /** @type {boolean} */ ownFile = false) => (ownFile
     ? `Accepting it changes the file. ${name} reads it for certain at its next start; until then its running session may still have the old line.`
@@ -87,7 +89,7 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
   if (r?.ok !== true) { render(html`<div class="v2a-pane"><p class="v2a-muted">${r?.why ?? TWORDS.unreadable}</p></div>`, root); return; }
   const groups = toldGroups(r);
   /** @type {{ tab: string, sel: Record<string, number>, open: boolean, chk: any, checking: boolean, chkWhy: string, showNotes: boolean,
-   *  proposed: Record<string, { busy?: boolean, qitemId?: string, existing?: boolean, why?: string }> }} */
+   *  proposed: Record<string, { busy?: boolean, qitemId?: string, existing?: boolean, waitingFor?: string, why?: string }> }} */
   const st = { tab: groups[0]?.key ?? "guidance", sel: {}, open: false, chk: null, checking: false, chkWhy: "", showNotes: false, proposed: {} };
   const textHtml = new Map();   // order -> rendered text
   const filesHref = (/** @type {any} */ ref) => (ref?.root ? ctx.href({ file: { root: ref.root, path: ref.path ?? "" } }) : "");
@@ -97,7 +99,9 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
   /** A piece's text as Markdown, rendered when it opens. @param {Piece | undefined} p */
   async function renderText(p) {
     if (!p || p.text === null || textHtml.has(p.order)) return;
-    textHtml.set(p.order, await markdown(p.text, { ctx, signal, quiet: true }).catch(() => `<pre>${esc(p.text ?? "")}</pre>`));
+    textHtml.set(p.order, await markdown(p.text, { ctx, signal, quiet: true,
+      // Relative links resolve beside the piece's own file; a piece with no file in Studio's roots leaves them as its words.
+      ...(p.filesRef?.root ? { file: { root: p.filesRef.root, path: p.filesRef.path ?? "" } } : { localFiles: false }) }).catch(() => `<pre>${esc(p.text ?? "")}</pre>`));
     if (!signal.aborted) draw();
   }
   async function runCheck() {
@@ -112,7 +116,7 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
     st.proposed[repair] = { busy: true }; draw();
     const p = await Promise.resolve(ctx.api(`${base}/propose`, { method: "POST", body: { repair }, signal })).catch(() => null);
     if (signal.aborted) return;
-    st.proposed[repair] = p?.ok === true ? { qitemId: p.qitemId, existing: p.existing === true } : { why: p?.why ?? TWORDS.checkFailed };
+    st.proposed[repair] = p?.ok === true ? { qitemId: p.qitemId, existing: p.existing === true, ...(typeof p.waitingFor === "string" && p.waitingFor ? { waitingFor: p.waitingFor } : {}) } : { why: p?.why ?? TWORDS.checkFailed };
     draw();
   }
 
@@ -124,7 +128,7 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
         f.at ? html`${f.piece ? " · " : ""}${href ? html`<a class="v2a-go" href=${href}>${f.at.file.split("/").at(-1)}</a>` : f.at.file.split("/").at(-1)}, ${TWORDS.lines(f.at.line, f.at.line)}` : nothing}</p>
       ${rep ? html`<div class="v2a-trepair"><p class="v2a-kicker">${TWORDS.fix}</p><p>${rep.summary}</p><pre class="v2a-tdiff" data-diff>${diffLines(rep.diff).map((line) => html`<span class=${line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : ""}>${line}\n</span>`)}</pre>
         <p class="v2a-hint">${TWORDS.takesEffect(a.name, rep.effectAt ? rep.effectAt === "next-start" : rep.file === r.guidanceFile)}</p>
-        ${done?.qitemId ? html`<a class="v2a-go" data-in-needs href=${ctx.href({ needs: { open: done.qitemId } })}>${done.existing ? TWORDS.waitingAlready : TWORDS.waiting}</a>`
+        ${done?.qitemId ? html`<a class="v2a-go" data-in-needs href=${ctx.href({ needs: { open: done.qitemId } })}>${done.waitingFor ? TWORDS.waitingFor(done.waitingFor) : done.existing ? TWORDS.waitingAlready : TWORDS.waiting}</a>`
           : html`<button type="button" class="or-btn primary" data-propose=${rep.id} ?disabled=${!!done?.busy} @click=${() => propose(rep.id)}>${done?.busy ? TWORDS.proposing : TWORDS.propose}</button>${done?.why ? html` <span class="v2a-muted" role="status">${done.why}</span>` : nothing}`}</div>`
         : f.decide ? html`<p><span class="v2a-kicker">${TWORDS.decide}</span> ${f.decide}</p>` : nothing}
       ${!rep && Array.isArray(f.candidates) && f.candidates.length ? html`<p class="v2a-hint">${TWORDS.candidates}: ${f.candidates.slice(0, 5).join(", ")}</p>` : nothing}

@@ -1315,9 +1315,11 @@ export async function repairReceipt(daemon, row, machine) {
     if (!rep) return null;
     const seat = typeof rep.session === "string" ? rep.session : null;
     const base = { id, seat, file: typeof rep.file === "string" ? rep.file.split("/").at(-1) : null, line: rep.line ?? null, after: typeof rep.after === "string" ? rep.after.trim() : null };
-    if (rep.applied && Date.now() - Date.parse(rep.applied.at ?? "") < 60_000) return { ...base, outcome: rep.applied.gone ? "fixed" : "changed" };
-    // A refusal from an earlier card for the same repair isn't this answer's: only a fresh one counts.
-    if (rep.refused?.message && Date.now() - Date.parse(rep.refused.at ?? "") < 60_000) return { ...base, outcome: "refused", why: rep.refused.message, ...(typeof rep.refused.code === "string" ? { code: rep.refused.code } : {}) };
+    // A refusal from an earlier card for the same repair isn't this answer's: only a fresh one counts. With both fresh, the newer is this answer's.
+    const appliedAt = rep.applied ? Date.parse(rep.applied.at ?? "") : NaN, refusedAt = rep.refused?.message ? Date.parse(rep.refused.at ?? "") : NaN;
+    const freshApplied = Date.now() - appliedAt < 60_000, freshRefused = Date.now() - refusedAt < 60_000;
+    if (freshApplied && !(freshRefused && refusedAt > appliedAt)) return { ...base, outcome: rep.applied.gone ? "fixed" : "changed" };
+    if (freshRefused) return { ...base, outcome: "refused", why: rep.refused.message, ...(typeof rep.refused.code === "string" ? { code: rep.refused.code } : {}) };
     if (i < 2) await new Promise((ok) => setTimeout(ok, 150));
   }
   return null;

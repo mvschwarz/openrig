@@ -483,6 +483,8 @@ export const REPAIR_WORDS = Object.freeze({
   /** Core's reason, by its code where there are plainer words for it; the file by its name only. */
   refused: (/** @type {any} */ r) => r.code === "changed" || r.code === "line_moved"
     ? `${r.file ?? "The file"} was edited after the check, so it was left alone. Check again.`
+    // A record that couldn't be kept: Core's own words say whether the file changed, so nothing is added to them.
+    : r.code === "not_recorded" ? String(r.why ?? "").replace(/(?:\/[^\s/]+)+\/([^\s/]+)/g, "$1")
     : `${String(r.why ?? "").replace(/,? so this repair wasn't applied/, "").replace(/(?:\/[^\s/]+)+\/([^\s/]+)/g, "$1").replace(/\.$/, "")}. Nothing changed.`,
   see: (/** @type {string} */ name) => `See what ${name} is told →` });
 /** @param {any} r @param {any} ctx */

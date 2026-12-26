@@ -26,7 +26,7 @@ const checked = { rig: { id: 'r1', name: 'acme' }, counts: { gaps: 1, notes: 1 }
     { id: 'g1', severity: 'gap', kind: 'path', message: 'dev1-impl is told to read /x/playbook.md, which isn\'t on this machine.', piece: { order: 2, title: 'dev1-impl', source: 's' }, ref: '/x/playbook.md', at: { file: GUIDE, line: 22 }, repair },
   ] }] };
 
-async function host(t, { people = [{ entityId: 'pat', displayName: 'Pat' }] } = {}) {
+async function host(t, { people = [{ entityId: 'pat', displayName: 'Pat' }], propose = { ok: true, qitemId: 'qitem-card-1', existing: false }, cookie = '' } = {}) {
   const { createHost } = await import('../server/host.mjs');
   const { _resetAgents } = await import('../server/places/lib/context.mjs');
   _resetAgents();
@@ -38,7 +38,7 @@ async function host(t, { people = [{ entityId: 'pat', displayName: 'Pat' }] } = 
     if (init.method === 'POST') sent.push({ path: u.pathname, body: JSON.parse(init.body), session: init.headers?.['x-openrig-session'] });
     if (u.pathname === '/api/context/seat') return new Response(JSON.stringify(u.searchParams.get('seat') === 'dev1-impl@acme' ? told : { error: 'seat_not_found' }), { status: u.searchParams.get('seat') === 'dev1-impl@acme' ? 200 : 404 });
     if (u.pathname === '/api/context/check') return new Response(JSON.stringify(checked));
-    if (u.pathname === `/api/context/repairs/${repair.id}/propose`) return new Response(JSON.stringify({ ok: true, qitemId: 'qitem-card-1', existing: false }), { status: 201 });
+    if (u.pathname === `/api/context/repairs/${repair.id}/propose`) return new Response(JSON.stringify(propose), { status: propose.existing ? 200 : 201 });
     if (u.pathname === '/api/gateway/connections') return new Response(JSON.stringify({ humans: people }));
     return new Response('[]');
   };
@@ -49,7 +49,7 @@ async function host(t, { people = [{ entityId: 'pat', displayName: 'Pat' }] } = 
   const base = `http://127.0.0.1:${s.address().port}`;
   const at = (what) => `${base}/api/studio/agents/${encodeURIComponent('dev1-impl@acme')}/${what}`;
   // A write from this machine's own page: its origin, JSON.
-  const post = (what, body) => fetch(at(what), { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', origin: base } }).then((r) => r.json());
+  const post = (what, body) => fetch(at(what), { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', origin: base, ...(cookie ? { cookie } : {}) } }).then((r) => r.json());
   return { at, post, sent };
 }
 
@@ -80,6 +80,31 @@ test('through the host: with no one to wait for, propose says how to choose who 
   const p = await post('propose', { repair: repair.id });
   assert.equal(p.ok, false); assert.match(p.why, /Choose who you are in People first/);
   assert.deepEqual(sent, []);
+});
+
+test('a piece\'s relative link resolves beside its own file; a piece with no file in Studio\'s roots leaves relative links as words', async () => {
+  const draw = async (filesRef) => {
+    const asked = [];
+    const api = async (u) => { if (u.startsWith('/api/studio/files/resolve')) { asked.push(new URL(u, 'http://x').searchParams); return { ok: false }; } return { ok: true, ...told, pieces: [{ ...told.pieces[0], text: 'Read [the plan](plan.md).', filesRef }] }; };
+    const e = fakeEl({ innerHTML: '', contains: () => true, querySelector: () => null, addEventListener() {} });
+    await toldView(e, { id: 'dev1-impl@acme', name: 'dev1-impl' }, { api, href: () => '#', store: { get: (_k, d) => d, set() {} } }, new AbortController().signal);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    return asked;
+  };
+  const beside = await draw({ root: 'work', path: 'seat/CLAUDE.md' });
+  assert.deepEqual(beside.map((q) => [q.get('target'), q.get('root'), q.get('path')]), [['plan.md', 'work', 'seat/CLAUDE.md']], 'looked up beside seat/CLAUDE.md, not at the root\'s top');
+  assert.deepEqual(await draw(null), [], 'no file to resolve from: no lookup at a root\'s top');
+});
+
+test('through the host: an open card that asks someone else says whom it waits for, never "for you"', async (t) => {
+  const { post } = await host(t, { people: [{ entityId: 'pat', displayName: 'Pat' }, { entityId: 'rosa', displayName: 'Rosa' }], propose: { ok: true, qitemId: 'qitem-card-1', existing: true, person: 'rosa@external' }, cookie: 'studio_person=pat' });
+  assert.deepEqual(await post('propose', { repair: repair.id }), { ok: true, qitemId: 'qitem-card-1', existing: true, waitingFor: 'Rosa' });
+  assert.equal(TWORDS.waitingFor('Rosa'), 'Already waiting for Rosa in Needs you →');
+});
+
+test('through the host: an open card that asks the viewer is "already waiting for you"', async (t) => {
+  const { post } = await host(t, { propose: { ok: true, qitemId: 'qitem-card-1', existing: true, person: 'pat' } });
+  assert.deepEqual(await post('propose', { repair: repair.id }), { ok: true, qitemId: 'qitem-card-1', existing: true });
 });
 
 test('the tab sits between What it knows and About, for every agent on this machine', () => {

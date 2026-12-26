@@ -3456,7 +3456,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const person = await personId(req).catch(() => null);
           if (!person) return json(res, 200, { ok: false, why: "Choose who you are in People first, so it can wait for you in Needs you." });
           const t = await daemonPost(`/api/context/repairs/${repair}/propose`, { person });
-          return json(res, 200, (t.status === 200 || t.status === 201) && t.body?.qitemId ? { ok: true, qitemId: t.body.qitemId, existing: t.body.existing === true } : { ok: false, why: t.body?.message ?? "It couldn't be put in Needs you just now." });
+          if (!((t.status === 200 || t.status === 201) && t.body?.qitemId)) return json(res, 200, { ok: false, why: t.body?.message ?? "It couldn't be put in Needs you just now." });
+          // An open card may ask someone else (Core names whom): the tab then says whom it waits for, by their name in People.
+          const asks = typeof t.body.person === "string" ? t.body.person.replace(/@external$/, "") : person;
+          const other = t.body.existing === true && asks !== person ? asks : "";
+          const name = other ? ((await humans().catch(() => null))?.find((h) => h.id === other)?.name ?? other) : "";
+          return json(res, 200, { ok: true, qitemId: t.body.qitemId, existing: t.body.existing === true, ...(name ? { waitingFor: name } : {}) });
         }
         // Watch: THIS agent's own screen, read through box-chat's curtain (its seat, never a generic box terminal). Typing comes next.
         if (what === "terminal") {

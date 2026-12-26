@@ -79,3 +79,20 @@ test('Build\'s read of #5440: a repair card draws no Decline, its receipt names 
   assert.match(told, /rep\.effectAt \? rep\.effectAt === "next-start" : rep\.file === r\.guidanceFile/, 'Core\'s effectAt decides the line');
   assert.doesNotMatch(told, /hasn't started it yet/);
 });
+
+test('a refusal newer than an earlier application is the answer: "Not applied", never "Fixed"; the newer application wins the other way', async () => {
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  const refusedLater = await repairReceipt(daemonOf(repair({ applied: { at: ago(30_000), by: null, gone: true }, refused: { at: ago(1_000), code: 'changed', message: 'x' } })), row({ repair: 'accept' }), null);
+  assert.equal(refusedLater.outcome, 'refused');
+  const appliedLater = await repairReceipt(daemonOf(repair({ applied: { at: ago(1_000), by: null, gone: true }, refused: { at: ago(30_000), code: 'changed', message: 'x' } })), row({ repair: 'accept' }), null);
+  assert.equal(appliedLater.outcome, 'fixed');
+});
+
+test('a record that couldn\'t be kept: Core\'s words as they are, never "Nothing changed." added to them', () => {
+  const kept = REPAIR_WORDS.refused({ code: 'not_recorded', why: 'This repair\'s record couldn\'t be kept (disk full), and its change couldn\'t be taken back (the file changed after this repair wrote it): line 2 of /w/seat/CLAUDE.md has the repaired text.' });
+  assert.equal(kept, 'This repair\'s record couldn\'t be kept (disk full), and its change couldn\'t be taken back (the file changed after this repair wrote it): line 2 of CLAUDE.md has the repaired text.');
+  const back = REPAIR_WORDS.refused({ code: 'not_recorded', why: 'This repair\'s record couldn\'t be kept (disk full), so its change was taken back. Nothing changed.' });
+  assert.equal(back, 'This repair\'s record couldn\'t be kept (disk full), so its change was taken back. Nothing changed.', 'said once');
+  const already = REPAIR_WORDS.refused({ code: 'not_recorded', why: 'The change was already in /w/seat/CLAUDE.md, but its record couldn\'t be kept (disk full), so undo can\'t find it.' });
+  assert.doesNotMatch(already, /Nothing changed/);
+});
