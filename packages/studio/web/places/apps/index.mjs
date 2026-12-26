@@ -176,16 +176,19 @@ export function placeFrame(f, src, place) {
   } catch { f.src = atPlace(src, place); }
 }
 // What each open app declared for its half of the header (mergeHeader), so a kept app that declared once on load keeps its header when the
-// person comes back to it. It goes with the app's frame.
-const declared = new Map();
+// person comes back to it. It goes with the app's frame, and with the document that declared it (declaredDoc): a new document in the same
+// frame (a link inside the app, a reload) starts from nothing, so it never shows an action only the old document declared.
+const declared = new Map(), declaredDoc = new Map();
+/** A frame's document now, or null where it can't be read. @param {any} frame */
+const docOf = (frame) => { try { return frame?.contentDocument ?? null; } catch { return null; } };
 /** The frames of the apps opened in this visit to Apps, kept in one stage element: an app's frame is made on its first open and kept (hidden)
  *  when another is shown, so it keeps its state and keeps polling for what an agent asks of it. The contract's opt-out: an app with
  *  unmountOnBlur loses its frame when another is shown, and starts again on its return. make(a, src) makes a frame element.
  *  @param {HTMLElement} stage @param {(a: any, src: string) => HTMLIFrameElement} make */
 export function frameStage(stage, make) {
-  /** @type {Map<string, { el: HTMLIFrameElement, frame: string, unmount: boolean }>} */ const frames = new Map();
+  /** @type {Map<string, { el: HTMLIFrameElement, frame: string, unmount: boolean, at: string }>} */ const frames = new Map();
   // What the app declared (its header, and its board and target for marks) goes with its frame: a new frame is a new document.
-  const drop = (/** @type {string} */ id) => { frames.get(id)?.el.remove(); frames.delete(id); declared.delete(id); loadedAnnotations?.forgetDeclared?.(id); };
+  const drop = (/** @type {string} */ id) => { frames.get(id)?.el.remove(); frames.delete(id); declared.delete(id); declaredDoc.delete(id); loadedAnnotations?.forgetDeclared?.(id); };
   // What a kept app declares for its marks (its context or nested target) is recorded for it for as long as its frame is kept, whatever
   // is on screen: another app, the Apps page, an app with no frame here or one in its own tab (annotations-host declare, with the document
   // that sent it). A kept app doesn't load again when it's shown again, so a declaration missed while it was hidden would leave it on its
@@ -203,16 +206,20 @@ export function frameStage(stage, make) {
     frameOf: (/** @type {string} */ id) => frames.get(id)?.el ?? null,
     /** Whether a window is one of these frames' own. */
     owns: (/** @type {any} */ win) => !!win && [...frames.values()].some((f) => f.el.contentWindow === win),
-    /** Show this app's frame (made now, at the place if one is asked for; or kept, moved to the place) and hide the rest. -> { el, isNew } */
-    show(/** @type {any} */ a, /** @type {string | null} */ place = null) {
+    /** Show this app's frame (made now, at the place if one is asked for; or kept, moved to the place) and hide the rest. -> { el, isNew }
+     *  A kept frame of this Studio's own path also follows a new page fragment (/apps/board#open=B after a visit at #open=A): at is where
+     *  it was made or last placed, so a revisit with the same fragment, or none, leaves it where the person left it. */
+    show(/** @type {any} */ a, /** @type {string | null} */ place = null, hash = typeof location === "object" ? location.hash : "") {
+      const pageAt = String(a.frame ?? "").startsWith("/") && /^#./.test(String(hash ?? "")) ? String(hash) : "";
       for (const [id, f] of [...frames]) if (id !== a.id && f.unmount) drop(id);
       let f = frames.get(a.id), isNew = false;
       if (f && f.frame !== a.frame) { drop(a.id); f = undefined; }   // the host frames it at another address now
       if (!f) {
         // Made at the place asked for; with none, as a fresh frame of this Studio's own path is, at the page's own #… (frameAt).
-        const el = make(a, place ? atPlace(a.frame, place) : frameAt(a.frame)); stage.append(el);
-        f = { el, frame: a.frame, unmount: a.unmountOnBlur === true }; frames.set(a.id, f); isNew = true;
-      } else if (place) placeFrame(f.el, a.frame, place);
+        const el = make(a, place ? atPlace(a.frame, place) : frameAt(a.frame, hash)); stage.append(el);
+        f = { el, frame: a.frame, unmount: a.unmountOnBlur === true, at: place || pageAt }; frames.set(a.id, f); isNew = true;
+      } else if (place) { placeFrame(f.el, a.frame, place); f.at = place; }
+      else if (pageAt && pageAt !== f.at) { placeFrame(f.el, a.frame, pageAt); f.at = pageAt; }
       for (const [id, x] of frames) x.el.hidden = id !== a.id;
       return { el: f.el, isNew };
     },
@@ -491,7 +498,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         render(html`${repeat(h.actions, (x) => x.id, (x) => html`<button class="or-btn small" type="button" data-header-action=${x.id} title=${x.title ?? nothing} ?disabled=${x.disabled === true} aria-pressed=${x.on ? "true" : nothing} @click=${() => reply({ t: "header-action", id: x.id })}>${x.label}</button>`)}`, actionsEl);
       };
       // This page starts with no app actions (the last app's are gone with its page), then what this app declared before, if it did.
-      if (declared.has(a.id)) drawHead(headerState(declared.get(a.id)));
+      if (declared.has(a.id) && declaredDoc.get(a.id) === docOf(frame)) drawHead(headerState(declared.get(a.id)));
       // Only this Studio's own app frames are heard: any of them may open an app; only the one on screen writes the header or the rest.
       const ours = (/** @type {any} */ w) => (st ? st.owns(w) : w === frame.contentWindow);
       const onMsg = (e) => {
@@ -517,7 +524,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         if (e.source !== frame.contentWindow || e.origin !== location.origin) return;
         const h = headerState(e.data);
         if (h) {
-          const m = mergeHeader(declared.get(a.id), e.data); declared.set(a.id, m); drawHead(headerState(m));
+          const doc = docOf(frame), m = mergeHeader(declaredDoc.get(a.id) === doc ? declared.get(a.id) : undefined, e.data);
+          declared.set(a.id, m); declaredDoc.set(a.id, doc); drawHead(headerState(m));
           if (h.dropped.length) {
             console.warn(`${a.name}: the header shows at most ${HEADER_ACTIONS_MAX} actions; dropped ${h.dropped.join(", ")}`);
             reply({ t: "header-overflow", limit: HEADER_ACTIONS_MAX, declared: h.declared, dropped: h.dropped });

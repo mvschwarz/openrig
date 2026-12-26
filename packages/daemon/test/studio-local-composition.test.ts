@@ -38,6 +38,13 @@ describe("local Studio composition", () => {
     expect(localStudioComposition(options()).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
   });
 
+  it("keeps an operator's own marks file when Core's environment already names one", () => {
+    const own = { ...options(), environment: { ...options().environment, OPENRIG_STUDIO_ANNOTATIONS: "/srv/marks.json" } };
+    expect(localStudioComposition(own).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/srv/marks.json" });
+    const blank = { ...options(), environment: { ...options().environment, OPENRIG_STUDIO_ANNOTATIONS: "" } };
+    expect(localStudioComposition(blank).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
+  });
+
   it("tells the SDK's providers which daemon is this box's own, and leaves Tailscale sign-in to the owner", () => {
     const { runtime } = localStudioComposition(options());
     expect(runtime.sdkEnvironment).toMatchObject({ STUDIO_HOSTS_DAEMON: "http://127.0.0.1:7433", STUDIO_LOCAL_OWNER: "1" });

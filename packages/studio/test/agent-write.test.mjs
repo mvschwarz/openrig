@@ -74,7 +74,10 @@ test("with the daemon's key, a live seat's drive reaches the app's runtime with 
   await h.send("/api/studio/agent-write/quickstart/drive", { body: { surface: "quickstart-board", say: "hi" } });
   assert.equal(h.seen.at(-1).body.surface, "quickstart-board");
   await h.send("/api/studio/agent-write/quickstart/focus", { body: { selection: "row-3" } });
-  assert.deepEqual([h.seen.at(-1).url, h.seen.at(-1).body], ["/api/focus", { selection: "row-3", by: SEAT }]);
+  assert.deepEqual([h.seen.at(-1).url, h.seen.at(-1).body], ["/api/focus", { selection: "row-3", surface: "quickstart", by: SEAT }],
+    "a focus write with no surface is this app's (so the agent's own read and --since find it)");
+  await h.send("/api/studio/agent-write/quickstart/focus", { body: { selection: "row-4", surface: null } });
+  assert.deepEqual(h.seen.at(-1).body, { selection: "row-4", surface: null, by: SEAT }, "an explicit null stays no app's");
   await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [] } });
   assert.deepEqual([h.seen.at(-1).url, h.seen.at(-1).body.by], ["/api/annotations", SEAT]);
   // Reading what the app reports: focus and drive's state, through the same route.

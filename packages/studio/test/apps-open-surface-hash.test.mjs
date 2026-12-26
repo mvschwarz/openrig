@@ -80,3 +80,25 @@ test("a popout app opens in a new tab at the place", async (t) => {
   p.send(p.frame("Files").contentWindow, { t: "open-surface", id: "tab", hash: "#view=2" });
   assert.deepEqual(p.opened, [["/surfaces/tab.html#view=2", "_blank", "noopener"]]); assert.deepEqual(p.went, []);
 });
+
+// A kept frame of this Studio's own path follows a new page fragment: /apps/files#open=b.md after a visit at #open=a.md moves its place
+// (a link followed inside Apps, Back or Forward, a typed address). A revisit with the same fragment, or none, leaves it where it is.
+test("a kept frame follows the page's new #… (the documented deep link); the same one, or none, leaves it where the person left it", () => {
+  /** @type {any[]} */ const made = [];
+  const stage = { append() {}, remove() {} };
+  const st = A.frameStage(/** @type {any} */ (stage), (_a, src) => { const f = { src, hidden: false, remove() {}, contentWindow: fakeWin(`${ORIGIN}${src}`) }; made.push(f); return /** @type {any} */ (f); });
+  const first = st.show(FILES, null, "#open=a.md");
+  assert.equal(first.isNew, true); assert.equal(made[0].src, "/surfaces/files.html#open=a.md", "made at the page's place");
+  st.show(TAB, null, ""); st.show(FILES, null, "#open=a.md");
+  assert.deepEqual(made[0].contentWindow.replaced, [], "the same place: not moved");
+  st.show(FILES, null, "#open=b.md");
+  assert.deepEqual(made[0].contentWindow.replaced, [`${ORIGIN}/surfaces/files.html#open=b.md`], "a new place: moved, without a reload");
+  st.show(FILES, null, "");
+  assert.equal(made[0].contentWindow.replaced.length, 1, "no fragment: left where it is");
+  st.show(FILES, "#open=c.md", "#open=b.md");
+  assert.equal(made[0].contentWindow.replaced.at(-1), `${ORIGIN}/surfaces/files.html#open=c.md`, "an asked place wins, and is recorded");
+  st.show(FILES, null, "#open=b.md");
+  assert.equal(made[0].contentWindow.replaced.at(-1), `${ORIGIN}/surfaces/files.html#open=b.md`, "so the page's #… moves it back");
+  assert.equal(made.length, 2, "one frame per app throughout (Files and Big view)");
+  st.clear();
+});

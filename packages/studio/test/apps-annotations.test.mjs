@@ -679,6 +679,28 @@ test("a board whose latest save failed isn't reloaded over by the poll until a s
   s.handle.destroy();
 });
 
+// A new document loading in the app's frame (a link, a reload) doesn't reload over a mark whose save failed either: on the same board it's
+// only re-measured, whether the load comes at once or waits for the person to stop.
+test("a new document loaded over a board whose save failed keeps the person's unsaved mark", async () => {
+  const el = frame(`${ORIGIN}/surfaces/board.html`, { id: "A" });
+  el.on = {}; el.addEventListener = (t, fn) => { (el.on[t] ??= []).push(fn); }; el.removeEventListener = (t, fn) => { el.on[t] = (el.on[t] ?? []).filter((f) => f !== fn); };
+  const s = await setup({ frames: { board: el }, api: { readOk: false } }), overlay = s.layer.seen.shell.overlay;
+  await s.layer.seen.loads[0];
+  await assert.rejects(s.layer.seen.opts.store.save("board", [{ id: "p1", source: "person", note: "drawn meanwhile" }]));
+  s.api.setReadOk(true);
+  const load = () => { for (const fn of [...(el.on.load ?? [])]) fn({}); };
+  let before = s.layer.seen.refreshes;
+  el.contentDocument = { id: "B" }; load();
+  assert.deepEqual(s.layer.seen.surfaces, [], "a load at once: the unsaved mark isn't replaced by the stored board");
+  assert.ok(s.layer.seen.refreshes > before, "it's re-measured instead");
+  overlay.fire("pointerdown"); el.contentDocument = { id: "C" }; load(); s.win.fire("pointerup");
+  before = s.layer.seen.refreshes;
+  await s.advance(2000); await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, [], "a load while drawing, told at the next quiet moment: still not replaced");
+  assert.ok(s.layer.seen.refreshes > before);
+  s.handle.destroy();
+});
+
 // An app that loads a new document while the person is drawing (its own timer, a live reload) doesn't drop the stroke under way: the
 // layer is told at the next quiet moment.
 test("a new document loaded while the person is drawing tells the layer only once they've stopped", async () => {

@@ -2721,7 +2721,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const agentWrite = async (req, res, url) => {
     // The caller waits at most 15 s (the daemon's forward): a write still waiting its board's turn when the caller has gone, or past this
-    // Studio's own budget (inside those 15 s, so the caller hears a definite answer), is never written.
+    // Studio's own budget (12 s, inside those 15), is never written. A write whose turn starts inside the budget runs to its end: its read
+    // and forward can outlast the daemon's 15 s, and the caller then hears that Studio didn't answer while the write may have been made.
     const t0 = Date.now(); let left = false;
     res.on("close", () => { if (!res.writableEnded) left = true; });
     const key = req.headers["x-openrig-daemon-key"];
@@ -2787,8 +2788,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           ], by: seat }) };
         };
       }
-      // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
-      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
+      // The app's own surface for drive unless the request names one; whoever sent it, this seat did it. A focus write that leaves surface
+      // out (a selection, a view or a note alone) is this app's too, so the agent's own read and --since find it; an explicit null stays no
+      // app's, and a write naming no focus field gets the runtime's refusal as it is.
+      const focusOwn = verb === "focus" && b.surface === undefined && ["selection", "view", "note"].some((k) => b[k] !== undefined);
+      body = JSON.stringify({ ...b, ...((verb === "drive" && typeof b.surface !== "string") || focusOwn ? { surface } : {}), by: seat });
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);

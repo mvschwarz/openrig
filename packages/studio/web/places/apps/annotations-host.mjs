@@ -305,7 +305,7 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
     // Busy: no read this time; the next poll looks again.
     if (!quiet()) { stirred = false; return schedulePoll(); }
     // A new document that loaded while the person was busy: the layer reads its board now (that is its reload).
-    if (loadedWhileBusy) { loadedWhileBusy = false; each(surfaceListeners, id); return schedulePoll(); }
+    if (loadedWhileBusy) { loadedWhileBusy = false; reloadFor(id); return schedulePoll(); }
     const ac = new AbortController(); pollRead = ac;
     /** @type {unknown[] | null} */ let board = null;
     try { board = await store.read(scope, ac.signal); } catch { board = null; }
@@ -359,11 +359,14 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
   // The app on screen loading a new document in its frame (a link inside it, a reload) is the same event as a new app for the layer: the
   // old document's declaration no longer applies (heldFor), so the board is the new document's (its default until it declares again).
   // Never while the person is drawing or editing (an app's own timer or live reload): then it's told at the poll's next quiet moment.
+  // A board whose last save failed isn't read over (as the poll keeps it): its marks are only re-measured. A new document that declares
+  // another context has another scope, whose board loads as usual.
   let watched = /** @type {any} */ (null), loadedWhileBusy = false;
+  const reloadFor = (/** @type {string} */ id) => { if (store?.unsaved(shell.scope())) each(refreshListeners); else each(surfaceListeners, id); };
   const onFrameLoad = () => {
     if (gone || !shown || watched !== shownFrame) return;
     if (!quiet()) { loadedWhileBusy = true; return; }
-    each(surfaceListeners, shown);
+    reloadFor(shown);
   };
   const watch = (/** @type {any} */ frame) => {
     if (watched === frame) return;

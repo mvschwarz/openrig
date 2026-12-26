@@ -72,3 +72,24 @@ test("more than six: six show, the console names the rest, and header-overflow g
   assert.equal(win.sent.length, 1, "a message without actions doesn't report the old overflow again");
   assert.equal((p.part("#appactions").html.match(/data-header-action=/g) ?? []).length, 6);
 });
+
+// A new document in the same frame (a link inside the app, a reload) is a new declaration: it starts from nothing, never with an action
+// only the old document declared, whether it's on screen when it speaks or the app is shown again after it loaded.
+test("a new document in the app's frame starts its header from nothing; the old document's actions never carry over", async (t) => {
+  const p = page([BOARD, NOTES]); t.after(() => p.done());
+  await p.open("board"); const el = p.frame("Board"), win = el.contentWindow;
+  el.contentDocument = { id: "first" };
+  p.send(win, { t: "header", title: "PLAN", actions: [{ id: "delete", label: "DELETE" }] });
+  assert.match(p.part("#appactions").html, /data-header-action="delete"/);
+  el.contentDocument = { id: "second" };
+  p.send(win, { t: "header", title: "READ ONLY" });
+  assert.equal(p.part("#apptitle").textContent, "READ ONLY");
+  assert.doesNotMatch(p.part("#appactions").html, /data-header-action="delete"/, "the new document never declared Delete");
+  p.send(win, { t: "header", crumb: "page 2" });
+  assert.equal(p.part("#apptitle").textContent, "READ ONLY", "the new document's own fields still merge");
+  await p.open("notes");
+  el.contentDocument = { id: "third" };
+  await p.open("board");
+  assert.ok(!/READ ONLY|PLAN/.test(p.part("#apptitle").textContent), "shown again after another load: not the old document's header");
+  assert.equal(p.part("#appactions").html, "");
+});
