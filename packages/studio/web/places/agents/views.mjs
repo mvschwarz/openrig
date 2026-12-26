@@ -231,13 +231,17 @@ function dataOf(ctx) {
       if (i < 0) return;
       const o = keepGood(d.others[i], fresh, goodAt.get(fresh.machine.id)); noteGood(fresh);
       if (JSON.stringify(d.others[i]) === JSON.stringify(o)) return;
-      const next = [...d.others]; next[i] = o; d.others = next; bumpAll();
+      const next = Object.assign([...d.others], d.others.listWhy ? { listWhy: d.others.listWhy } : {}); next[i] = o; d.others = next; bumpAll();
     };
     othersFlight = otherMachinesAgents(ctx, undefined, put).then((got) => {
-      if (!Array.isArray(got) || (/** @type {any} */ (got).listWhy && Array.isArray(d.others) && d.others.length)) return;
-      const o = Object.assign(got.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), /** @type {any} */ (got).listWhy ? { listWhy: /** @type {any} */ (got).listWhy } : {});
+      if (!Array.isArray(got) || !Array.isArray(d.others)) return;
+      // The list's failure (listWhy) is compared on its own: JSON leaves an array's own properties out, so "[]" failing and "[]" read
+      // would look alike. A failed list keeps the machines shown and says so; a list read again clears it.
+      const why = String(/** @type {any} */ (got).listWhy ?? ""), was = String(/** @type {any} */ (d.others).listWhy ?? "");
+      if (why && d.others.length) { if (why !== was) { d.others = Object.assign([...d.others], { listWhy: why }); bumpAll(); } return; }
+      const o = Object.assign(got.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), why ? { listWhy: why } : {});
       for (const x of got) noteGood(x);
-      if (JSON.stringify(o) !== JSON.stringify(d.others)) { d.others = o; bumpAll(); }
+      if (why !== was || JSON.stringify(o) !== JSON.stringify(d.others)) { d.others = o; bumpAll(); }
     }, () => {}).finally(() => { othersFlight = null; });
   };
   // Each machine as its own read lands (one frozen machine held the whole page in Loading): the list first, each machine
