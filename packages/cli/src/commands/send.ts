@@ -232,6 +232,32 @@ export function refuseEmptyMessage(body: string, verb: "send" | "broadcast", jso
   return true;
 }
 
+/**
+ * A line whose first non-whitespace character is `!` runs as a shell command when typed into a Claude Code prompt
+ * (bash mode). The From/To envelope keeps ordinary sends safe; --raw drops it, so a plain raw send refuses such a
+ * line anywhere in its final payload. CR acts as Enter in the pane, so CR, LF and CRLF each start a new line.
+ * --dangerously-interact (which requires --reason and is audit-logged) is the explicit opt-in and is not refused.
+ */
+export function refuseRawShellLine(
+  body: string,
+  opts: { raw?: boolean; dangerouslyInteract?: boolean },
+  verb: "send" | "broadcast",
+  json = false,
+): boolean {
+  if (!opts.raw || opts.dangerouslyInteract) return false;
+  if (!body.split(/\r\n|\r|\n/).some((line) => /^\s*!/.test(line))) return false;
+  const fact = `rig ${verb}: a line of this --raw message starts with "!", which a Claude Code prompt runs as a shell command.`;
+  const consequence = "The message transport did not run and nothing was delivered.";
+  const action = "Reword the line, or send it without --raw to an agent seat (the From/To envelope makes it plain text there; a bound terminal seat gets the exact text with no envelope), or, to type it into a prompt on purpose, use --dangerously-interact --reason \"<why>\".";
+  if (json) {
+    console.log(JSON.stringify({ ok: false, error: { fact, consequence, action } }));
+  } else {
+    console.error(`Error: ${fact}\n${consequence}\n${action}`);
+  }
+  process.exitCode = 1;
+  return true;
+}
+
 /** The LOCAL send target. The status probe is advisory,
  *  never authoritative: a busy/wedged daemon fails the probe while the
  *  transport would succeed (the false-daemon-down incident). Resolution:
@@ -516,6 +542,7 @@ different hosts is an error).`)
           return;
         }
         if (refuseEmptyMessage(message, "send", Boolean(opts.json), Boolean(opts.dangerouslyInteract))) return;
+        if (refuseRawShellLine(message, opts, "send", Boolean(opts.json))) return;
         if (opts.host) {
           console.error("--host (cross-host) supports single-seat sends only; --to/--pod/--rig are local.");
           process.exitCode = 1;
@@ -578,6 +605,7 @@ different hosts is an error).`)
         // text is validated-defined here: --context is rejected with --host (above,
         // for both explicit and sugar forms), and the single-seat (no text && no
         // context) guard requires it on this path.
+        if (refuseRawShellLine(text!, opts, "send", Boolean(opts.json))) return;
         const originId = await resolveOriginSelfHostId(deps.lifecycleDeps);
         await runCrossHostSend(opts.host, session, text!, opts, deps, waitForIdleMs, crossHostHint, originId, seatSender);
         return;
@@ -616,6 +644,8 @@ different hosts is an error).`)
         if (warn && !opts.json) console.log(`Advisory: ${warn}`);
       }
       if (refuseEmptyMessage(payload, "send", Boolean(opts.json), Boolean(opts.dangerouslyInteract))) return;
+      // After --context is resolved: the check sees the exact bytes that will be typed.
+      if (refuseRawShellLine(payload, opts, "send", Boolean(opts.json))) return;
       // Send/broadcast header (ruling 03c35295): a directed `rig send` is a DM — stamp it at send-time
       // (Sent: MM-DD HH:MMZ) so transcripts are timestamped; the To line stays the single recipient.
       const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession) });
