@@ -236,15 +236,18 @@ function dataOf(ctx) {
   /** @type {Map<string, string>} */ const goodAt = new Map();
   const noteGood = (/** @type {any} */ o) => { if (o?.machine?.id && !o.why && !o.pending && !o.unrouted) goodAt.set(o.machine.id, goodTimeOf(o)); };
   const prevOf = (/** @type {string} */ id) => (Array.isArray(d.others) ? d.others.find((/** @type {any} */ x) => x?.machine?.id === id) : undefined);
-  // How many times a refresh has set the machine list: once one has, the first read's final answer (older) never replaces it.
+  // How many refreshes have read the machine list well, whether or not it changed: once one has, its reads are newer than the first read's,
+  // whose final answer then never replaces them.
   let listSets = 0;
+  // The machines the first read started from the last page's read (below); a refresh's own read of one ends that.
+  const seeded = new Set();
   const othersAgain = () => {
     if (othersFlight || !Array.isArray(d.others)) return;
     const put = (/** @type {any} */ fresh) => {
       if (!Array.isArray(d.others) || !fresh?.machine?.id) return;
       const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === fresh.machine.id);
       if (i < 0) return;
-      const o = keepGood(d.others[i], fresh, goodAt.get(fresh.machine.id)); noteGood(fresh);
+      const o = keepGood(d.others[i], fresh, goodAt.get(fresh.machine.id)); noteGood(fresh); seeded.delete(fresh.machine.id);
       if (JSON.stringify(d.others[i]) === JSON.stringify(o)) return;
       const next = Object.assign([...d.others], d.others.listWhy ? { listWhy: d.others.listWhy } : {}); next[i] = o; d.others = next; bumpAll();
     };
@@ -253,12 +256,13 @@ function dataOf(ctx) {
     // the machines' own reads are out (one stalled read never holds another network's machines on the page). A failed list changes nothing.
     const listed = (/** @type {any[]} */ ms, /** @type {string} */ why, /** @type {any[]} */ unrouted) => {
       if (why || !Array.isArray(d.others)) return;
+      listSets++;
       const next = ms.filter((m) => typeof m?.id === "string").map((m) => {
         const p = prevOf(m.id);
         return p && !p.unrouted && sameMachine(p.machine, m) ? p : { machine: { id: m.id, name: m.name }, agents: [], pending: true };
       }).concat(unrouted);
       if (!d.others.listWhy && JSON.stringify(next) === JSON.stringify(d.others)) return;
-      d.others = next; listSets++; bumpAll();
+      d.others = next; bumpAll();
     };
     const bound = new AbortController(), timer = setTimeout(() => bound.abort(), OTHERS_READ_MS);
     othersFlight = otherMachinesAgents(ctx, bound.signal, put, listed).then((got) => {
@@ -276,7 +280,6 @@ function dataOf(ctx) {
   // "still reading" until it answers, then its agents. The final answer replaces them all.
   // A machine the last page already read starts from that read, never "still reading" again (every route change dropped
   // and rebuilt the other machines' rows while their reads were cached); its fresh answer replaces it when it lands.
-  const seeded = new Set();
   otherMachinesAgents(ctx, undefined, (o) => {
     if (!Array.isArray(d.others) || !o?.machine?.id) return;
     const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === o.machine.id);
@@ -293,7 +296,7 @@ function dataOf(ctx) {
       return { machine: { id: m.id, name: m.name }, agents: [], pending: true };
     }).concat(unrouted); bumpAll();
   }).then((o) => {
-    // A refresh set the list since: that list is newer than this answer, whose machines have already come in one by one above.
+    // A refresh read the list since: what it read is newer than this answer, whose machines have already come in one by one above.
     if (listSets) return;
     const kept = Object.assign(o.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), /** @type {any} */ (o).listWhy ? { listWhy: /** @type {any} */ (o).listWhy } : {});
     for (const x of o) noteGood(x); d.others = kept; bumpAll();

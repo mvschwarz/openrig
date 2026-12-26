@@ -963,3 +963,35 @@ test("a refresh's new list shows before a stalled machine read finishes", async 
     assert.match(el.innerHTML, /one-lead/, "the machine still being read keeps its agents");
   } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); _forgetLast(); }
 });
+
+// The same, when the refresh lists the same machines: its newer read of one machine stands over the first read's older answer.
+test("a slow first read never replaces a newer refresh's read of a machine, when the list is unchanged", async () => {
+  forgetMachines(); _forgetLast();
+  let clock = 0, gen = "old", release = () => {}, twoReads = 0;
+  const ac = new AbortController();
+  const realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+  const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+  const slow = new Promise((r) => { release = () => r({ agents: [box("two-lead")] }); });
+  try {
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }, { id: "box-2", name: "June's box" }] }
+      : p === "/api/places/machines/box-1/agents" ? { agents: [box(gen === "old" ? "old-lead" : "new-lead")] }
+      // The first read of box-2 is held; every later one never answers, so the refresh's own final answer never lands.
+      : p === "/api/places/machines/box-2/agents" ? (twoReads++ === 0 ? slow : new Promise(() => {}))
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({});
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/old-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /old-lead/);
+    gen = "new"; forgetMachines();
+    for (let i = 0; i < 300 && !/new-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /new-lead/, "the refresh read box-1 again");
+    release();
+    await new Promise((r) => realSet(r, 60));
+    ac.abort(); await p.catch(() => {});
+    assert.match(el.innerHTML, /new-lead/, "the newer read stands");
+    assert.doesNotMatch(el.innerHTML, /old-lead/, "the first read's older answer doesn't come back");
+  } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); _forgetLast(); }
+});
