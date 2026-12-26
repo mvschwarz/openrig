@@ -318,11 +318,37 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     })().finally(() => { listFlight = null; }));
   }
 
+  /** One machine's agents and services from its rigs' node lists (null: a rig that couldn't be read), within the bounds; what the bounds
+   *  left out is counted (truncated), so a page can say there are more rather than look complete. @param {(any[] | null)[]} groups
+   *  @param {string[]} unreadRigs @param {any} m @param {number} rigsLeft rigs past MAX_RIGS, never read */
+  function agentsFrom(groups, unreadRigs, m, rigsLeft) {
+    const agents = [], services = [], ids = new Set(); let nodesLeft = 0;
+    for (const nodes of groups) for (const n of nodes ?? []) {
+      const s = serviceOf(n, m.id);
+      if (s) { if (ids.has(s.id)) continue; if (services.length < MAX_AGENTS) { ids.add(s.id); services.push(s); } else nodesLeft++; continue; }
+      const a = agentOf(n, m.id); if (!a || ids.has(a.id)) continue;
+      if (agents.length >= MAX_AGENTS) { nodesLeft++; continue; }
+      ids.add(a.id); agents.push(a);
+    }
+    return { agents, ...(services.length ? { services } : {}), ...(unreadRigs.length ? { unreadRigs } : {}),
+      ...(rigsLeft || nodesLeft ? { truncated: { rigs: rigsLeft, nodes: nodesLeft } } : {}) };
+  }
+
   async function readAgents(daemon, m) {
     const q = `host=${enc(m.id)}`;
+    // One trip first: every rig's nodes at once (Core's GET /api/rigs/nodes, the same nodes as each rig's own read), so a slow machine
+    // is asked once, not once per rig. Slow: it's slow, and the per-rig read below isn't piled on. An older Core (404), a home that
+    // doesn't forward it (403), or a failed batch (it fails whole when one rig can't be read): the per-rig read, which names that rig.
+    const all = await daemon(`/api/rigs/nodes?${q}`).catch(() => ({ status: 0, body: null }));
+    const byRig = all.status === 200 && all.body && typeof all.body.rigs === "object" && all.body.rigs && !Array.isArray(all.body.rigs) ? all.body.rigs : null;
+    if (byRig) {
+      const lists = Object.values(byRig);
+      return agentsFrom(lists.slice(0, MAX_RIGS).map((n) => (Array.isArray(n) ? n : [])), [], m, Math.max(0, lists.length - MAX_RIGS));
+    }
+    if (slowAnswer(all, m)) return { slow: true };
     const ps = await daemon(`/api/ps?${q}`).catch(() => ({ status: 0, body: null }));
     if (ps.status !== 200 || !Array.isArray(ps.body)) return slowAnswer(ps, m) ? { slow: true } : null;
-    const rigs = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId).slice(0, MAX_RIGS);
+    const listed = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId), rigs = listed.slice(0, MAX_RIGS);
     const groups = new Array(rigs.length); let next = 0;
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, rigs.length) }, async () => {
       while (next < rigs.length) {
@@ -331,16 +357,10 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         groups[i] = r.status === 200 && Array.isArray(r.body) ? r.body : null;
       }
     }));
-    const agents = [], services = [], ids = new Set();
-    for (const nodes of groups) for (const n of nodes ?? []) {
-      const s = serviceOf(n, m.id);
-      if (s) { if (!ids.has(s.id) && services.length < MAX_AGENTS) { ids.add(s.id); services.push(s); } continue; }
-      const a = agentOf(n, m.id); if (!a || ids.has(a.id)) continue;
-      ids.add(a.id); agents.push(a); if (agents.length >= MAX_AGENTS) break;
-    }
     const unreadRigs = rigs.filter((_, i) => groups[i] === null).map((e) => str(e.rigName) ?? str(e.name) ?? e.rigId.slice(0, 80));
-    return { agents, ...(services.length ? { services } : {}), ...(unreadRigs.length ? { unreadRigs } : {}) };
+    return agentsFrom(groups, unreadRigs, m, listed.length - rigs.length);
   }
+
 
   /** A failed agents read that was only slow: this Studio's wait ran out (the host's daemon() answers 503 with no body), or Core's read of
    *  the machine timed out (its read-through: failureClass "unreachable" with "timed out" in its detail). Never when Core's own check of

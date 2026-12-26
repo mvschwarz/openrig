@@ -26,6 +26,15 @@ function fakeDaemon(state) {
     const ok = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (u.pathname === "/api/hosts") return state.hostsDown ? ok({ error: "invalid_registry" }, 500) : ok({ ownName: "home", selected: "local", hosts: state.hosts ?? HOSTS });
     const host = u.searchParams.get("host");
+    // Core's one-trip read of every rig's nodes (GET /api/rigs/nodes): answered only when the state offers it (else 404, an older Core).
+    if (u.pathname === "/api/rigs/nodes" && host) {
+      if (state.slow?.get(host) === "core") return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 10000ms" }, 502);
+      if (state.slow?.get(host) === "studio") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      if (state.batch === "fails") return ok({ error: "remote_read_failed", hostId: host, failureClass: "remote-error" }, 502);
+      if (!state.batch) return ok({}, 404);
+      const rigs = {}; for (const r of state.rigs[host] ?? []) rigs[r.rigId] = state.nodes[`${host}/${r.rigId}`] ?? [];
+      return ok({ rigs });
+    }
     if (u.pathname === "/api/ps" && host) {
       if (state.down.has(host)) return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable" }, 502);
       // Slow: Core's read of the machine timed out (its read-through files that under "unreachable", saying it timed out), or this
@@ -138,6 +147,40 @@ test("a slow machine never read before says it's slow, with none; a machine Core
   assert.deepEqual(a.body.agents, []); assert.doesNotMatch(String(a.body.why), /couldn't be reached/); assert.equal(a.body.why, WORDS.slow("laptop")); assert.equal(a.body.slow, true);
   const c = await get("/api/places/machines/hosted-2/agents");
   assert.match(c.body.why, /couldn't be reached just now\.$/); assert.equal(c.body.slow, undefined);
+});
+
+test("one trip: a machine's agents come from Core's read of every rig's nodes at once, with no per-rig reads; an older Core gets the per-rig read", async (t) => {
+  const s = state(); s.batch = true;
+  const { get, seen } = await serve(t, s);
+  const a = await get("/api/places/machines/laptop/agents");
+  assert.equal(a.body.agents.length, 3); assert.equal(a.body.why, undefined);
+  const reads = seen.filter((x) => x.path.includes("host=laptop")).map((x) => x.path.split("?")[0]);
+  assert.deepEqual(reads, ["/api/rigs/nodes"], "one trip to the machine");
+  // An older Core (404): the per-rig read, as before.
+  const o = state(); const older = await serve(t, o);
+  const b = await older.get("/api/places/machines/laptop/agents");
+  assert.equal(b.body.agents.length, 3);
+  assert.ok(older.seen.some((x) => x.path.startsWith("/api/ps?host=laptop")), "the per-rig read after a 404");
+});
+
+test("one trip that fails whole (one rig can't be read) falls back to the per-rig read, which names that rig; one that's slow isn't followed by per-rig reads", async (t) => {
+  const s = state(); s.batch = "fails"; s.badRig = "r1";
+  const { get, seen } = await serve(t, s);
+  const a = await get("/api/places/machines/laptop/agents");
+  assert.deepEqual(a.body.unreadRigs, ["team"]);
+  const z = state(); z.batch = true; z.slow = new Map([["laptop", "core"]]);
+  const slow = await serve(t, z);
+  const b = await slow.get("/api/places/machines/laptop/agents");
+  assert.equal(b.body.slow, true);
+  assert.ok(!slow.seen.some((x) => x.path.startsWith("/api/ps?host=laptop") || /\/api\/rigs\/[^/]+\/nodes\?/.test(x.path)), "no per-rig reads piled on a slow machine");
+});
+
+test("a machine with more agents than the bounds: the answer says how many were left out", async (t) => {
+  const s = state(); s.batch = true;
+  s.nodes["laptop/r1"] = Array.from({ length: 305 }, (_, i) => node(`a${i}@team`));
+  const { get } = await serve(t, s);
+  const a = await get("/api/places/machines/laptop/agents");
+  assert.equal(a.body.agents.length, 300); assert.deepEqual(a.body.truncated, { rigs: 0, nodes: 5 + 1 }, JSON.stringify(a.body.truncated));
 });
 
 test("an unreachable machine: its last good agents for 10 minutes, marked; then it says so; a rig that fails is named", async (t) => {
