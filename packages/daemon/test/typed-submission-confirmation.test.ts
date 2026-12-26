@@ -187,6 +187,18 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(s.calls).toEqual([]);
   });
 
+  it("a message joined to a person's draft whose submission is unconfirmed calls only the joining normal, and points at the delivery result", async () => {
+    const s = seat({ draft: "I am still typing a message", reports: false, otherHook: true });
+    const result = await send(s, "hello", undefined, () => true);
+    expect(result).toMatchObject({ ok: true, submission: "unconfirmed" });
+    expect(result.warning).toContain("OpenRig couldn't confirm");
+    expect(result.warning).toContain("transport.draft_delivery is deliver");
+    expect(result.warning).not.toContain("nothing needs fixing");
+    expect(result.warning).not.toContain("both were sent together");
+    expect(result.warning).toContain("the joining needs no fixing or follow-up");
+    expect(result.warning).toContain("Check the delivery result");
+  });
+
   it("a collapsed label with a terminal client active since the paste isn't taken for OpenRig's: no more Enter", async () => {
     const s = seat({ lost: 1, otherHook: true, clientActivity: () => Date.now() + 5_000 });
     const result = await send(s, ENVELOPE);
