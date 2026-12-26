@@ -33,6 +33,22 @@ export interface ComposeLogsResult {
   error?: string;
 }
 
+/**
+ * Byte ceiling for a logs response. The shared shell executor carries the tmux
+ * capture bound (64 MiB), which is far more than a logs read should buffer and
+ * serialize; 1 MiB is the former exec default this API effectively had.
+ */
+export const COMPOSE_LOGS_MAX_BYTES = 1024 * 1024;
+
+/** Keep only the last `maxBytes` of captured output, on a UTF-8 boundary. */
+function capOutputBytes(output: string, maxBytes: number): string {
+  const bytes = Buffer.from(output, "utf8");
+  if (bytes.length <= maxBytes) return output;
+  let start = bytes.length - maxBytes;
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+  return bytes.subarray(start).toString("utf8");
+}
+
 /** Shell-quote a string using single quotes (POSIX-safe). */
 function sq(s: string): string {
   return "'" + s.replace(/'/g, "'\"'\"'") + "'";
@@ -47,11 +63,11 @@ function formatExecError(err: unknown): string {
     const stderr = typeof execErr.stderr === "string"
       ? execErr.stderr.trim()
       : "";
-    const details = [stdout, stderr].filter(Boolean).join("\n");
-    if (details && !err.message.includes(details)) {
-      return `${err.message}\n${details}`;
-    }
-    return err.message;
+    const details = capOutputBytes([stdout, stderr].filter(Boolean).join("\n"), COMPOSE_LOGS_MAX_BYTES);
+    const combined = details && !err.message.includes(details) ? `${err.message}\n${details}` : err.message;
+    // Cap by UTF-8 bytes unconditionally: string length is UTF-16 units, so a
+    // multibyte message below the length limit can still exceed the byte ceiling.
+    return capOutputBytes(combined, COMPOSE_LOGS_MAX_BYTES);
   }
   return String(err);
 }
@@ -189,7 +205,7 @@ export class ComposeServicesAdapter {
     const cmd = `docker compose ${args} logs${tailArg}${serviceArg} 2>&1`;
     try {
       const output = await this.exec(cmd);
-      return { ok: true, output };
+      return { ok: true, output: capOutputBytes(output, COMPOSE_LOGS_MAX_BYTES) };
     } catch (err) {
       return { ok: false, output: "", error: formatExecError(err) };
     }
