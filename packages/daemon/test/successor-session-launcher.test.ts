@@ -1134,6 +1134,16 @@ describe("SuccessorSessionLauncher", () => {
         expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
         expect(launchHarness).not.toHaveBeenCalled();
       });
+
+      it("an in-place handover's respawned pane passes by its name, as before: its shell runs under -Command, which no process read accepts", async () => {
+        // The respawn names the shell as its command, so the loader runs `powershell -Command powershell` (windows-scoped-launch.ts).
+        tables = [[ownLoader, { ...started(500, "powershell"), command: `"powershell" -Command powershell` }, { ...started(600, "powershell"), ppid: 500 }]];
+        const res = await windowsLauncher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: String.raw`C:\w` },
+          departingSessionName: "queue-worker@kernel" });
+        expect(res.ok).toBe(true);
+        expect(respawnPane.mock.calls[0]![1]).toBe("powershell");
+        expect(launchHarness).toHaveBeenCalledTimes(1);
+      });
     });
 
     it("a pane whose name matches a bare default-shell is still accepted by name, on either read, as before", async () => {
@@ -1152,15 +1162,6 @@ describe("SuccessorSessionLauncher", () => {
       const res = await stage();
       expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
       expect(launchHarness).not.toHaveBeenCalled();
-    });
-
-    it("a seat's own respawned pane is read the same way before its successor starts", async () => {
-      const res = await windowsLauncher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: String.raw`C:\w` },
-        departingSessionName: "queue-worker@kernel" });
-      expect(res.ok).toBe(true);
-      expect(respawnPane.mock.calls[0]![1]).toBe(shellPath);
-      expect(consoleProcesses).toHaveBeenCalledWith(500);
-      expect(launchHarness).toHaveBeenCalledTimes(1);
     });
 
     it("starts no try after ten seconds, even when reads are slow and a sleep runs long", async () => {

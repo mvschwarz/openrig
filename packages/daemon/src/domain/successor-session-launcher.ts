@@ -427,7 +427,7 @@ export class SuccessorSessionLauncher {
     const warnings = [...preflightWarnings, ...(environmentWarning ? [environmentWarning] : []),
       ...(folderWarning ? [folderWarning] : []), ...(respawned.warnings ?? [])];
     const warningsNotice = warnings.length ? { warnings } : {};
-    const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell);
+    const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell, false);
     if (!blank.ok) {
       return {
         ok: false,
@@ -555,7 +555,7 @@ export class SuccessorSessionLauncher {
       // psmux reports the stem ("powershell") even when default-shell is an
       // absolute .exe path. Match only the shell selected for this fresh pane.
       const blank = await this.verifyPaneIsBlankShell(pane, this.tmuxAdapter.isNativeWindows
-        ? shell.replace(/\.exe$/i, "") : shell);
+        ? shell.replace(/\.exe$/i, "") : shell, true);
       if (!blank.ok) {
         return { ok: false, code: "successor_pane_not_blank", message: `The staging pane is running ${blank.observed ?? "an unknown command"}, not a blank shell; the target runtime wasn't started.`, ...limitsNotice };
       }
@@ -810,16 +810,18 @@ export class SuccessorSessionLauncher {
    *  (r2-B1: a configured tcsh/csh — or any configured default shell — is a valid blank; a
    *  hard-coded set here false-refused AFTER the destructive cutover). One bounded retry absorbs
    *  shell spawn latency; a null probe counts as unverified (refuse, never assume). */
-  private async verifyPaneIsBlankShell(paneId: string, expectedShell: string): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+  private async verifyPaneIsBlankShell(paneId: string, expectedShell: string, fresh: boolean): Promise<{ ok: true } | { ok: false; observed: string | null }> {
     // On native Windows OpenRig's loader is Windows PowerShell, so that name may be the loader before its shell starts.
+    // Only a fresh pane's processes can show its shell idle: a respawn runs it under `<shell> -Command <shell>`.
+    const processRead = fresh && this.tmuxAdapter.isNativeWindows;
     const named = (name: string | null) => !!name && isShellForeground(name, expectedShell)
-      && !(this.tmuxAdapter.isNativeWindows && name.toLowerCase() === "powershell");
+      && !(processRead && name.toLowerCase() === "powershell");
     let observed = await this.tmuxAdapter.getPaneCommand(paneId);
     if (named(observed)) return { ok: true };
     await this.sleep(this.exitPollMs);
     observed = await this.tmuxAdapter.getPaneCommand(paneId);
     if (named(observed)) return { ok: true };
-    if (this.tmuxAdapter.isNativeWindows) return this.verifyWindowsPaneIsBlankShell(paneId, observed);
+    if (processRead) return this.verifyWindowsPaneIsBlankShell(paneId, observed);
     return { ok: false, observed };
   }
 
