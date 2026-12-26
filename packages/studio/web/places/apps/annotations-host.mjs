@@ -114,7 +114,7 @@ export function mergeBoard(board, base, mine) {
 export function annotationStore(ctx, signal) {
   /** @type {Map<string, unknown[]>} */ const held = new Map();
   /** @type {Map<string, Promise<void>>} */ const saves = new Map();
-  let saving = 0;
+  let saving = 0, loading = 0;
   /** The stored board, or null when it couldn't be read. */
   const read = async (/** @type {string} */ scope, /** @type {AbortSignal} */ sig = signal) => {
     const r = await ctx.api(`/api/annotations?scope=${encodeURIComponent(scope)}`, { fresh: true, ...(sig ? { signal: sig } : {}) });
@@ -124,7 +124,8 @@ export function annotationStore(ctx, signal) {
     load: async (/** @type {string} */ scope) => {
       // A read that failed isn't an empty board: the marks this page last held for it stay shown, and stay its base. Only an answer that
       // says the board is empty is one; a board never read stays without a base.
-      const records = await read(scope);
+      loading++;
+      const records = await read(scope).finally(() => { loading--; });
       if (!records) return copy(held.get(scope) ?? []);
       held.set(scope, copy(records));
       return records;
@@ -143,6 +144,8 @@ export function annotationStore(ctx, signal) {
     },
     held: (/** @type {string} */ scope) => held.get(scope) ?? null,
     busy: () => saving > 0,
+    /** Whether a layer's load is under way (its board isn't held yet because it's still being read, not because the read failed). */
+    loading: () => loading > 0,
     read,
   };
 }
@@ -301,9 +304,11 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
     if (pollRead === ac) pollRead = null;
     if (gen !== pollGen || gone) return;
     const mine = store.held(scope);
-    // Reload only the board read for the app still shown, against what the page holds (nothing yet: the layer is still loading), and
-    // only if the person is still not drawing (the read took a moment).
-    if (board && mine && activeId() === id && shell.scope() === scope && quiet() && !sameMarks(board, mine)) each(surfaceListeners, id);
+    // Reload only the board read for the app still shown, and only if the person is still not drawing (the read took a moment): when it
+    // differs from what the page holds, or when the page holds nothing for it because its load's read failed (never while that load is
+    // still under way), so a board whose first read failed shows once a read works.
+    const differs = mine ? !sameMarks(board ?? [], mine) : !store.loading();
+    if (board && differs && activeId() === id && shell.scope() === scope && quiet()) each(surfaceListeners, id);
     // The app itself may have moved what a mark is anchored to (an agent's drive op redraws it), with nothing for the layer to notice: each
     // quiet read also re-measures, so a mark follows its element within a poll, in any app.
     else if (activeId() === id && quiet()) each(refreshListeners);
@@ -342,6 +347,16 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
     el.append(button);
   });
 
+  // The app on screen loading a new document in its frame (a link inside it, a reload) is the same event as a new app for the layer: the
+  // old document's declaration no longer applies (heldFor), so the board is the new document's (its default until it declares again).
+  let watched = /** @type {any} */ (null);
+  const onFrameLoad = () => { if (!gone && shown && watched === shownFrame) each(surfaceListeners, shown); };
+  const watch = (/** @type {any} */ frame) => {
+    if (watched === frame) return;
+    watched?.removeEventListener?.("load", onFrameLoad); watched = frame ?? null; watched?.addEventListener?.("load", onFrameLoad);
+  };
+  watch(shownFrame);
+
   const api = {
     /** The app shown now changed (or the same app has a new frame): markup goes off for the one left, and the board is the next app's. */
     setActive(/** @type {string | null} */ id) {
@@ -350,7 +365,7 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
       if (id === shown && frame === shownFrame) return;
       // Markup belongs to the app being marked; it doesn't follow the person into the next one.
       if (markupOn) setMarkup(false, shown);
-      shown = id; shownFrame = frame;
+      shown = id; shownFrame = frame; watch(frame);
       each(surfaceListeners, id);
       // The poll follows the app on screen: the one left stops, the next one (if any) starts.
       startPoll();
@@ -392,7 +407,7 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
       if (typeof unslot === "function") unslot();
       overlay.remove(); restorePosition();
       // What the app declared stays: its frame may be kept for the next layer (forgetDeclared lets it go with the frame).
-      markupListeners.clear(); surfaceListeners.clear(); refreshListeners.clear();
+      markupListeners.clear(); surfaceListeners.clear(); refreshListeners.clear(); watch(null);
       // The layer's stylesheet goes with the last layer on the page.
       try { if (!doc.querySelector?.(".studio-annotations")) doc.querySelector?.("link[data-studio-annotations]")?.remove(); } catch { /* no document */ }
     },

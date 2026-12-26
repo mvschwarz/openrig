@@ -104,3 +104,19 @@ test("an app's annotation context is kept for it whether it's on screen or kept 
   assert.deepEqual(mod.declares, [["board", "annotation-context", "page-3"], ["notes", "annotation-target", "inner"]]);
   assert.deepEqual(mod.calls.at(-1).messages, [["annotation-target", notes]], "only the app on screen's message reaches the layer");
 });
+
+// A kept app is still running while the Apps page (or an app with no frame here) is shown: what it declares then is kept for it too, so
+// it's on the board it declared when it's shown again.
+test("an app's annotation context sent while the Apps page is shown is still kept for it", async (t) => {
+  const mod = standIn(), p = page([BOARD, NOTES], { annotations: mod }); t.after(() => p.done());
+  await p.open("board"); const board = p.frame("Board").contentWindow;
+  await p.open("");   // the Apps page: Board is kept, hidden
+  p.send(board, { t: "annotation-context", id: "page-3" });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(mod.declares, [["board", "annotation-context", "page-3"]]);
+  // And one message is recorded once, whatever is on screen when it comes.
+  await p.open("notes"); mod.declares.length = 0;
+  p.send(board, { t: "annotation-context", id: "page-4" });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(mod.declares, [["board", "annotation-context", "page-4"]]);
+});

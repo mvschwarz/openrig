@@ -2689,6 +2689,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
    *  turn, the same one agent writes take, to the board as it is then (mergeBoard), so a mark an agent or another page made since that
    *  page's read stays. A save with no base goes to the runtime as it came. */
   const pageBoardSave = async (/** @type {any} */ req, /** @type {any} */ res, /** @type {URL} */ url) => {
+    // A save is the page's only while the page waits for it: one whose page has gone before its turn, or before the write, isn't made.
+    let left = false;
+    res.on("close", () => { if (!res.writableEnded) left = true; });
     const viewer = viewerOf(req, cfg);
     const raw = await readBody(req, 4 * 1024 * 1024).catch(() => null);
     if (raw === null) return json(res, 413, { ok: false, why: "That request is too large." });
@@ -2699,14 +2702,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!viewer?.admitted) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
     const scope = typeof b.scope === "string" ? b.scope : "";
     return inBoardTurn(scope, async () => {
+      if (left) return;
       const held = await readBoard(scope);
       if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." });
+      if (left) return;
       const { base: _base, ...rest } = b;
+      // The page's own Origin goes on with it, so the apps runtime still makes its own check of who may write, as for any page request.
       let r; try {
-        r = await fetch(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { "content-type": "application/json" },
+        r = await fetch(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { "content-type": "application/json", ...(typeof req.headers.origin === "string" ? { origin: req.headers.origin } : {}) },
           body: JSON.stringify({ ...rest, scope, records: mergeBoard(held, b.base, b.records) }), redirect: "manual", signal: AbortSignal.timeout(15000) });
       } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
-      const text = await readCapped(r.body, AGENT_ANSWER_MAX).catch(() => null);
+      // The runtime answers a board write with the whole board, so its answer is carried up to the size of a board a merge reads.
+      const text = await readCapped(r.body, AGENT_BOARD_MAX).catch(() => null);
       if (text === null) return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." });
       res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC }); res.end(text);
     });
@@ -2790,22 +2797,41 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       let r; try {
         r = await fetch(target, { method: req.method, headers: sent ? { "content-type": "application/json" } : {}, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
       } catch { return { fail: [502, "The apps runtime isn't answering."] }; }
-      let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return { fail: [502, "The apps runtime didn't finish its answer."] }; }
-      if (text === null) return { fail: [502, "The apps runtime's answer was too long to carry back (over 1 MB)."] };
+      // A board write's answer is the whole board: carried up to the size of a board a merge reads; any other answer up to 1 MB.
+      const max = merge ? AGENT_BOARD_MAX : AGENT_ANSWER_MAX;
+      let text; try { text = await readCapped(r.body, max); } catch { return { fail: [502, "The apps runtime didn't finish its answer."] }; }
+      if (text === null) return { fail: [502, `The apps runtime's answer was too long to carry back (over ${max === AGENT_ANSWER_MAX ? "1" : "4"} MB).`] };
       return { status: r.status, type: r.headers.get("content-type") ?? "application/json", text };
     };
     // A marks write reads, merges and writes back in its board's turn; anything else goes straight through.
     const budget = cfg.agentWriteBudgetMs ?? AGENT_WRITE_BUDGET_MS;
     const stale = () => (left ? { fail: [499, "The request was given up before its turn, so nothing was written."] }
       : Date.now() - t0 > budget ? { fail: [504, "This write waited too long behind others on its board, so nothing was written. Send it again."] } : null);
-    const out = merge ? await inBoardTurn(turn, async () => { const s0 = stale(); if (s0) return s0; const m = await merge(); if (m.fail) return m; return stale() ?? forward(m.body); }) : await forward(body);
+    // Waiting for the board's turn has its own deadline (the budget), so the caller hears the refusal while the daemon still waits, even
+    // if the write ahead runs long; the turn, when it comes, then writes nothing. Once the turn starts, the deadline is off: a write under
+    // way is never reported as one that wasn't made.
+    const queued = () => new Promise((done) => {
+      let settled = false;
+      const finish = (/** @type {any} */ v) => { if (!settled) { settled = true; clearTimeout(timer); done(v); } };
+      const timer = setTimeout(() => finish({ fail: [504, "This write waited too long behind others on its board, so nothing was written. Send it again."] }), Math.max(0, budget - (Date.now() - t0)));
+      inBoardTurn(turn, async () => {
+        if (settled) return;
+        clearTimeout(timer);
+        const s0 = stale(); if (s0) return finish(s0);
+        const m = await merge(); if (m.fail) return finish(m);
+        finish(stale() ?? await forward(m.body));
+      }).catch(() => finish({ fail: [502, "The apps runtime isn't answering."] }));
+    });
+    const out = merge ? await queued() : await forward(body);
     if (out.fail) return json(res, out.fail[0], { ok: false, why: out.fail[1] });
     // The runtime keeps one focus record, whichever app wrote it last: a read for this app answers with it only when it's this app's
     // surface's, never another app's view or selection as this one's.
     if (verb === "focus" && req.method === "GET" && out.status === 200) {
       let j = null; try { j = JSON.parse(out.text); } catch { j = null; }
+      // A record that names no app (surface null or missing, as a partial focus write can leave it) is no app's, this one's included.
       const owner = j?.focus && typeof j.focus === "object" ? j.focus.surface : undefined;
-      if (typeof owner === "string" && owner && owner !== surface) return json(res, 200, { ok: true, focus: null, why: `${app} hasn't said what it's showing yet; the focus this machine holds is another app's.` });
+      if (j?.focus && typeof j.focus === "object" && owner !== surface) return json(res, 200, { ok: true, focus: null,
+        why: typeof owner === "string" && owner ? `${app} hasn't said what it's showing yet; the focus this machine holds is another app's.` : `${app} hasn't said what it's showing yet.` });
     }
     res.writeHead(out.status, { "content-type": out.type, "cache-control": "no-store", ...SEC });
     return res.end(out.text);

@@ -133,7 +133,8 @@ function api({ capable = true, persistence = "file", saveOk = true, readOk = tru
   };
   const reads = () => calls.filter((c) => c.path.startsWith("/api/annotations?")).length;
   const writes = () => calls.filter((c) => c.path === "/api/annotations");
-  return { fn, calls, reads, writes, release: () => release(), board: (scope) => held.get(scope), setBoard: (scope, records) => { held.set(scope, copy(records)); } };
+  return { fn, calls, reads, writes, release: () => release(), board: (scope) => held.get(scope), setBoard: (scope, records) => { held.set(scope, copy(records)); },
+    setReadOk: (v) => { readOk = v; } };
 }
 async function setup(o = {}) {
   const { win, doc, clock, observers, advance } = page();
@@ -629,4 +630,34 @@ test("saves of one board go one at a time, each from the last save's baseline: a
   await new Promise((r) => setImmediate(r));
   a.release(); await first; await second;
   assert.deepEqual(a.board("board"), [], "the removed mark stays removed");
+});
+
+// A board whose first read failed has no base, which isn't the same as an empty board; a later quiet read that works loads it, once.
+test("a board whose first read failed is loaded by the next quiet read that works, and only once", async () => {
+  const s = await setup({ api: { readOk: false } });
+  assert.deepEqual(await s.layer.seen.loads[0], [], "the first read failed: nothing to show yet");
+  s.api.setReadOk(true);
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "the next read that works goes through the layer's own reload");
+  assert.deepEqual(await s.layer.seen.loads.at(-1), [M1]);
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "once loaded, it isn't reloaded again");
+  s.handle.destroy();
+});
+
+// The app on screen loading a new document (a link inside it, a reload) is the same event as a new app: the layer is told, so it reads
+// the board the new document is on (its default until it declares), never the old document's.
+test("the app on screen loading a new document tells the layer, so it reads that document's board", async () => {
+  const H = await host();
+  const el = frame(`${ORIGIN}/surfaces/board.html`, { id: "A" });
+  el.on = {}; el.addEventListener = (t, fn) => { (el.on[t] ??= []).push(fn); }; el.removeEventListener = (t, fn) => { el.on[t] = (el.on[t] ?? []).filter((f) => f !== fn); };
+  H.declare("board", el, { t: "annotation-context", id: "page-2" });
+  const s = await setup({ frames: { board: el } });
+  assert.equal(s.layer.seen.shell.scope(), "board\u0000page-2");
+  el.contentDocument = { id: "B" }; for (const fn of [...(el.on.load ?? [])]) fn({});
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "told once the new document has loaded");
+  assert.equal(s.layer.seen.shell.scope(), "board", "and its board is the new document's default");
+  s.handle.destroy();
+  assert.equal((el.on.load ?? []).length, 0, "let go with the layer");
+  H.forgetDeclared("board");
 });

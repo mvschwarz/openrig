@@ -186,6 +186,18 @@ export function frameStage(stage, make) {
   /** @type {Map<string, { el: HTMLIFrameElement, frame: string, unmount: boolean }>} */ const frames = new Map();
   // What the app declared (its header, and its board and target for marks) goes with its frame: a new frame is a new document.
   const drop = (/** @type {string} */ id) => { frames.get(id)?.el.remove(); frames.delete(id); declared.delete(id); loadedAnnotations?.forgetDeclared?.(id); };
+  // What a kept app declares for its marks (its context or nested target) is recorded for it for as long as its frame is kept, whatever
+  // is on screen: another app, the Apps page, an app with no frame here or one in its own tab (annotations-host declare, with the document
+  // that sent it). A kept app doesn't load again when it's shown again, so a declaration missed while it was hidden would leave it on its
+  // old board. Only this Studio's own frames are heard; headers and the layer's other messages stay with the app on screen (Apps' onMsg).
+  const onDeclare = (/** @type {MessageEvent} */ e) => {
+    const t = e?.data?.t;
+    if ((t !== "annotation-context" && t !== "annotation-target") || e.origin !== globalThis.location?.origin) return;
+    const from = [...frames].find(([, f]) => f.el.contentWindow === e.source); if (!from) return;
+    const [fid, { el: fel }] = from, data = e.data; let doc = null; try { doc = fel.contentDocument ?? null; } catch { doc = null; }
+    void annotationsHost().then((m) => m?.declare?.(fid, fel, data, doc));
+  };
+  globalThis.window?.addEventListener?.("message", onDeclare);
   return {
     stage, frames, drop,
     frameOf: (/** @type {string} */ id) => frames.get(id)?.el ?? null,
@@ -217,7 +229,7 @@ export function frameStage(stage, make) {
         else f.unmount = a.unmountOnBlur === true;
       }
     },
-    clear() { for (const id of [...frames.keys()]) drop(id); stage.remove(); },
+    clear() { for (const id of [...frames.keys()]) drop(id); stage.remove(); globalThis.window?.removeEventListener?.("message", onDeclare); },
   };
 }
 /** @type {ReturnType<typeof frameStage> | null} */ let kept = null;
@@ -497,10 +509,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         }
         // What an app declares for its marks is kept for it from any of its frames, shown or kept hidden, and before a layer is up
         // (annotations-host declare, read with its document now); the app on screen's message also reaches the layer, below.
-        if (e.data.t === "annotation-context" || e.data.t === "annotation-target") {
-          const from = st ? [...st.frames].find(([, f]) => f.el.contentWindow === e.source) : e.source === frame.contentWindow ? [a.id, { el: frame }] : null;
-          if (from) { const [fid, { el: fel }] = from, data = e.data; let doc = null; try { doc = fel.contentDocument ?? null; } catch { doc = null; }
-            void annotationsHost().then((m) => m?.declare?.(fid, fel, data, doc)); }
+        // With a stage, its own listener records them for every kept frame (frameStage); a frame drawn in place is heard only here.
+        if (!st && (e.data.t === "annotation-context" || e.data.t === "annotation-target") && e.source === frame.contentWindow) {
+          const data = e.data; let doc = null; try { doc = frame.contentDocument ?? null; } catch { doc = null; }
+          void annotationsHost().then((m) => m?.declare?.(a.id, frame, data, doc));
         }
         if (e.source !== frame.contentWindow || e.origin !== location.origin) return;
         const h = headerState(e.data);

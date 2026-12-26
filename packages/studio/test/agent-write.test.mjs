@@ -11,7 +11,7 @@ const { createHost } = hostModule;
 const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
-async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [], liveBoard = false, writeMs = 0, budgetMs, focus = null } = {}) {
+async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [], liveBoard = false, writeMs = 0, budgetMs, focus = null, ack = null } = {}) {
   const seen = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
@@ -22,7 +22,7 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
       if (huge) { res.writeHead(200, { "content-type": "application/json" }); for (let i = 0; i < 17; i++) res.write("x".repeat(64 * 1024)); res.end(); return; }
       // liveBoard: the runtime keeps the last whole-board write (after writeMs), as the real one does, and reads give what it holds.
       if (liveBoard && req.method === "POST" && req.url.startsWith("/api/annotations")) {
-        const next = JSON.parse(body).records; setTimeout(() => { board = next; res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); }, writeMs); return;
+        const next = JSON.parse(body).records; setTimeout(() => { board = next; res.writeHead(200, { "content-type": "application/json" }); res.end(ack ?? '{"ok":true}'); }, writeMs); return;
       }
       // focus: the runtime's one focus record, whichever app last wrote it.
       if (focus && req.method === "GET" && req.url.startsWith("/api/focus")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, focus })); return; }
@@ -262,4 +262,64 @@ test("focus: an agent's read for one app never answers with another app's focus 
   const own = await host(t, { focus: { surface: "quickstart", selection: ["row-3"], view: { page: "team" }, note: null, at: "2026-12-26T03:00:00Z", by: null } });
   const o = await own.send("/api/studio/agent-write/quickstart/focus", { method: "GET" });
   assert.deepEqual(o.body.focus.selection, ["row-3"], "its own record passes as it came");
+});
+
+// A write waiting behind a long one is refused at this Studio's budget, while the daemon still waits, not only once that one finishes;
+// the late write is never written after.
+test("annotations: a queued write is refused at the budget even while the write ahead of it is still running", async (t) => {
+  const h = await host(t, { live: [SEAT, "dev-qa@team"], liveBoard: true, writeMs: 1500, budgetMs: 250 });
+  const path = "/api/studio/agent-write/quickstart/annotations";
+  const first = h.send(path, { seat: SEAT, body: { scope: "quickstart", records: [{ id: "a1", source: "agent" }] } });
+  await new Promise((r) => setTimeout(r, 30));
+  const t0 = Date.now(), l = await h.send(path, { seat: "dev-qa@team", body: { scope: "quickstart", records: [{ id: "c1", source: "agent" }] } });
+  assert.equal(l.status, 504, JSON.stringify(l.body)); assert.match(String(l.body?.why), /nothing was written/);
+  assert.ok(Date.now() - t0 < 1000, `answered at the budget, not after the write ahead (${Date.now() - t0} ms)`);
+  assert.equal((await first).status, 200);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(h.board().map((r) => r.id), ["a1"], "the refused write was never written");
+});
+
+// A focus record that names no app (surface null or missing, as a partial focus write can leave it) isn't this app's either.
+test("focus: a record with no surface, or a null one, is no app's: the read says the app hasn't said what it's showing", async (t) => {
+  for (const focus of [{ surface: null, selection: ["row-9"], view: { page: "x" } }, { selection: ["row-9"], view: { page: "x" } }]) {
+    const h = await host(t, { focus });
+    const r = await h.send("/api/studio/agent-write/quickstart/focus", { method: "GET" });
+    assert.equal(r.status, 200); assert.equal(r.body.focus, null, JSON.stringify(r.body)); assert.match(String(r.body.why), /hasn't said what it's showing/);
+  }
+});
+
+// The page's merged save still carries the page's Origin to the apps runtime, which keeps its own check of it.
+test("annotations: a page's merged save carries the page's Origin on to the apps runtime", async (t) => {
+  const h = await host(t, { liveBoard: true });
+  const origin = `http://127.0.0.1:${h.cfg.port}`;
+  const r = await fetch(`${origin}/api/annotations`, { method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ scope: "quickstart", base: [], records: [{ id: "p1", source: "person" }] }) });
+  assert.equal(r.status, 200);
+  const post = h.seen.filter((x) => x.method === "POST" && x.url.startsWith("/api/annotations")).at(-1);
+  assert.equal(post?.origin, origin);
+});
+
+// The runtime answers a board write with the whole board: a board bigger than 1 MB (but within what a merge reads) is a saved board,
+// never a failure reported for a write that was made.
+test("annotations: a write the runtime answers with a board over 1 MB is reported as saved, on the page's path and the agent's", async (t) => {
+  const big = JSON.stringify({ ok: true, records: [{ id: "x", note: "n".repeat(1_200_000) }] });
+  const h = await host(t, { liveBoard: true, ack: big });
+  const origin = `http://127.0.0.1:${h.cfg.port}`;
+  const page = await fetch(`${origin}/api/annotations`, { method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ scope: "quickstart", base: [], records: [{ id: "p1", source: "person" }] }) });
+  assert.equal(page.status, 200, (await page.clone().text()).slice(0, 200));
+  const agent = await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [{ id: "a1", source: "agent" }] } });
+  assert.equal(agent.status, 200, JSON.stringify(agent.body)?.slice(0, 200));
+});
+
+// A page's save waiting its board's turn is the page's only while the page waits: one whose page has gone is never written.
+test("annotations: a page's save is never written once the page has gone while it waited its board's turn", async (t) => {
+  const h = await host(t, { liveBoard: true, writeMs: 400 });
+  const origin = `http://127.0.0.1:${h.cfg.port}`;
+  const first = h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [{ id: "a1", source: "agent" }] } });
+  await new Promise((r) => setTimeout(r, 30));
+  const ac = new AbortController();
+  const gone = fetch(`${origin}/api/annotations`, { method: "POST", signal: ac.signal, headers: { "content-type": "application/json", origin }, body: JSON.stringify({ scope: "quickstart", base: [], records: [{ id: "p1", source: "person" }] }) }).catch(() => "aborted");
+  await new Promise((r) => setTimeout(r, 30)); ac.abort();
+  assert.equal((await first).status, 200); assert.equal(await gone, "aborted");
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(h.board().map((r) => r.id), ["a1"], "the abandoned page save was never written");
 });
