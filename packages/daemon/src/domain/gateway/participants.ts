@@ -14,6 +14,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { getOpenRigHome } from "../../openrig-compat.js";
+import { readPersonNotes, type NotesChange } from "./person-notes.js";
 import { ADDRESS_DOMAIN, ENTITY_ID_PATTERN, HANDLE_PATTERN, atomicWrite, participantsPath, projectHumans, type HumanFragment } from "./human-registry.js";
 
 // The path lives beside the person registry, which reads it to keep a person off a shared channel's id.
@@ -291,6 +292,9 @@ export interface ParticipantView {
   groups: Array<{ id: string; name: string }>;
   default: boolean;
   policy: PolicyPart[];
+  /** What OpenRig learned to bring this person (their Needs you notes, gateway/notes/<id>.md), beside their own policy. A person
+   *  without notes has none. Routing context agents read before raising a card; never a permission. */
+  notes?: { text: string; revision: string; bytes: number; last: NotesChange | null; path: string };
   channel?: { connector: "slack"; channelId: string };
 }
 
@@ -313,9 +317,13 @@ export function participantsView(home: string = getOpenRigHome()): ParticipantsV
     const groups = (entry?.groups ?? []).map((groupId) => ({ id: groupId, name: file.groups[groupId]!.name }));
     return { organization, groups, policy: effectivePolicy(id, file) };
   };
+  const notesOf = (id: string) => {
+    const n = readPersonNotes(id, home);
+    return n.ok && (n.exists || n.last) ? { notes: { text: n.text, revision: n.revision, bytes: n.bytes, last: n.last, path: n.path } } : {};
+  };
   const views: ParticipantView[] = people.entities.map((entity) => ({
     id: entity.entityId, address: entity.address, kind: "person", displayName: entity.displayName,
-    ...placementOf(entity.entityId), default: chosen.person?.entityId === entity.entityId,
+    ...placementOf(entity.entityId), default: chosen.person?.entityId === entity.entityId, ...notesOf(entity.entityId),
   }));
   for (const [id, entry] of Object.entries(file.participants)) {
     if (entry.kind !== "shared-channel") continue;
