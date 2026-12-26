@@ -845,12 +845,11 @@ export async function handle(req, res, args) {
       const done = await daemon(`/api/queue/list?${new URLSearchParams({ destinationSession: personAddress(c.person), state: "done", sort: "updated", limit: String(HISTORY_MAX), ...since })}`);
       const rows = done.status === 200 && Array.isArray(done.body) ? done.body : null;
       if (!rows) return json(res, 200, { known: false, viewKey: c.person?.entityId ?? null, layer, items: [], why: "What you decided couldn’t be read.", canWrite: false });
-      // History's count (the sidebar): from this one list read, never hydrated, so it's one read even where every read crosses a relay.
-      // A full list is a floor ("200+"). The rows are read in full only when History itself is opened.
-      // Closed updates aren't History's (they're FYI's), so they aren't counted.
+      // The quick sidebar read counts closed local items, not History cards: this list has no answer records and
+      // cannot distinguish an answered question from one merely closed. Keep its one-read cost and label its scope.
+      // A full list is a floor ("200+"). Closed updates belong to FYI, so they aren't counted here.
       const counted = rows.filter((r) => r?.humanIntent !== "update").length;
-      if (url.searchParams.get("count") === "1") return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, count: counted, bounded: rows.length >= HISTORY_MAX, items: [] });
-      extra = { ...extra, count: counted };
+      if (url.searchParams.get("count") === "1") return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, window: extra.window, count: counted, countScope: "closed-items", bounded: rows.length >= HISTORY_MAX, items: [] });
       // Core's list omits answers[]: hydrate at most HISTORY_MAX exact rows, eight at a time, through the existing single-item GET.
       // Without this join a free-text answer (humanAnswers=null) disappears from Decided, although Work can read it.
       const selected = rows.slice(0, HISTORY_MAX), detailed = new Array(selected.length);
@@ -926,7 +925,9 @@ export async function handle(req, res, args) {
           if (await recordedViaSlack(daemon, i, hist)) i.ask = { ...i.ask, recorded: { ...i.ask.recorded, via: "slack" } };
         }
       }));
-      extra = { ...extra, bounded: rows.length >= HISTORY_MAX, recordedUnread };
+      // Each included source can leave unseen cards behind; the visible-card count is then a floor.
+      extra = { ...extra, bounded: rows.length >= HISTORY_MAX || extra.answeredForBounded === true || extra.conversationBounded === true
+        || extra.answeredForUnread === true || extra.conversationUnread === true || recordedUnread > 0, recordedUnread };
       if (extra.window && rows.length >= HISTORY_MAX) extra.window.bounded = { limit: HISTORY_MAX };
     }
     items.sort((a, b) => yoursFirst(a, b) || sortWaiting(a, b));
@@ -935,6 +936,7 @@ export async function handle(req, res, args) {
     // The conditions lead the current layer (they're why the team isn't working); cleared ones are History, with the recent answers.
     if (layer === "current") items = recNow.concat(items);
     if (layer === "decided") items = items.concat(recCleared);
+    if (layer === "decided") extra = { ...extra, count: items.length };
     const counts = { current: 0, fyi: 0, later: 0, withdrawn: 0 };
     // Failed-refresh cards remain visible as dated evidence, not a lower bound on current work.
     for (const i of own.filter((i) => w.refresh !== "failed" || i.layer !== "current")) counts[i.layer] = (counts[i.layer] ?? 0) + 1;
@@ -959,7 +961,7 @@ export async function handle(req, res, args) {
       + phase("waiting", arrived.waiting) + phase("rec", arrived.rec));
     return json(res, 200, {
       // A UI state key for the selected queue perspective, not authentication or a message envelope.
-      known: true, viewKey: c.person?.entityId ?? null, ...(everyone ? { everyone: true, people: pickable(viewer) } : { yours }), layer, items, counts, readAt: w.readAt, partial: w.partial, unreadable: w.unreadable + w.parkedUnread, listBounded: w.listBounded, ...extra,
+      known: true, viewKey: c.person?.entityId ?? null, viewAddress: personAddress(c.person), ...(everyone ? { everyone: true, people: pickable(viewer) } : { yours }), layer, items, counts, readAt: w.readAt, partial: w.partial, unreadable: w.unreadable + w.parkedUnread, listBounded: w.listBounded, ...extra,
       machinesCovered: Array.isArray(w.machinesCovered) ? w.machinesCovered : null,
       // The machines this read couldn't check: the page says a card there "couldn't be read", never "not waiting".
       machinesDown: Array.isArray(w.machinesDown) ? w.machinesDown.slice(0, 50) : [],

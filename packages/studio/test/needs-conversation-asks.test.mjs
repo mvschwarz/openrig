@@ -364,6 +364,8 @@ test("History is Core's answered=conversation list (one read), each row read onc
     answered: { place: 'conversation', by: CONV, at: at(`2026-12-08T04:${String(n).padStart(2, '0')}:00.000Z`), words: `w${n}` } }));
   const dm = daemon(many, { coreHistory: true }), hm = await decided(dm, cfgOf(), MAYA);
   assert.equal(hm.body.items.filter((i) => i.askedIn === 'conversation').length, 20); assert.equal(hm.body.conversationBounded, true);
+  assert.equal(hm.body.count, hm.body.items.length, 'count only the cards actually read');
+  assert.equal(hm.body.bounded, true, 'conversation truncation makes that count a lower bound');
   assert.equal(dm.calls.reads.filter((p) => /^\/api\/queue\/qitem-/.test(p)).length, 20);
   // An older Core ignores the parameter (no item carries answered): the remembered conversations' lists, as before. The badge's read
   // remembers the conversation too, so a question seen only as the badge reaches History.
