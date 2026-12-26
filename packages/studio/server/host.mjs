@@ -1343,7 +1343,23 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return { status: r.status, body: await r.json().catch(() => null) };
     } catch { return { status: 0, body: null }; }   // sent and no answer: it may have been changed (the place reads it again)
   };
-  const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b) => settingCall("POST", p, b), del: (/** @type {string} */ p) => settingCall("DELETE", p, null) };
+  // A person's Needs you notes (places/settings.mjs, What I bring you): Core's PUT /api/gateway/human/<id>/notes with exactly { text, expect },
+  // and POST .../notes/undo with exactly { of }, each as the person themselves (<id>@external), which the place has checked is who's acting.
+  // No other path, body or session.
+  const NOTES_PERSON = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+  const notesCall = async (/** @type {"PUT" | "POST"} */ method, /** @type {string} */ id, /** @type {any} */ body, /** @type {string} */ session) => {
+    if (!NOTES_PERSON.test(id) || session !== `${id}@external`) return { status: 403, body: { error: "not a write this machine makes" } };
+    const p = `/api/gateway/human/${encodeURIComponent(id)}/notes${method === "POST" ? "/undo" : ""}`;
+    const sent = method === "PUT" ? { text: String(body?.text ?? ""), expect: String(body?.expect ?? "") } : { of: String(body?.of ?? "") };
+    try {
+      const r = await fetchImpl(cfg.daemon + p, { method, headers: { "content-type": "application/json", accept: "application/json", "x-openrig-session": session,
+        ...(cfg.bearer ? { authorization: `Bearer ${cfg.bearer}` } : {}) }, body: JSON.stringify(sent), signal: AbortSignal.timeout(15000) });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    } catch { return { status: 0, body: null }; }
+  };
+  const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b) => settingCall("POST", p, b), del: (/** @type {string} */ p) => settingCall("DELETE", p, null),
+    notes: { put: (/** @type {string} */ id, /** @type {any} */ b, /** @type {string} */ session) => notesCall("PUT", id, b, session),
+      undo: (/** @type {string} */ id, /** @type {string} */ of, /** @type {string} */ session) => notesCall("POST", id, { of }, session) } };
   const mfCore = {
     get: daemon,
     post: async (/** @type {string} */ p, /** @type {any} */ body, /** @type {any} */ by) => {

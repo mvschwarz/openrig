@@ -1,0 +1,85 @@
+// @ts-check
+// Settings › What I bring you: a person's Needs you notes, what OpenRig learned to bring them from what they did with their cards (the
+// Operator's daily update), in plain words with the evidence for each line. Agents read them before asking the person anything; the
+// person's own policy always wins. The person edits their own here, sees each change (who made it, when and why) and undoes the newest;
+// anyone here reads anyone's. Server: places/settings.mjs (GET /notes[/<id>], POST /notes/save, /notes/undo).
+import { html, render, nothing, mount, trusted } from "../../shell/tpl.mjs";
+import { waiting } from "../../kit/waiting.mjs";
+
+export const BRING_WORDS = Object.freeze({
+  title: "What I bring you", titleOf: (/** @type {string} */ name) => `What OpenRig brings ${name}`, side: "What I bring you", you: "You",
+  lede: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything, and your own policy always wins. Change anything here; every change can be undone.",
+  ledeOf: (/** @type {string} */ name) => `What OpenRig learned from what ${name} did with their cards. Agents read this before asking ${name} anything. Only ${name} can change it.`,
+  reading: "Reading the notes…",
+  empty: "Nothing yet. As you answer, set aside or decline cards, or say \"Fewer like this\" or \"More like this\", OpenRig writes down what it learns here, and tells you each time.",
+  emptyOf: (/** @type {string} */ name) => `Nothing yet for ${name}.`,
+  noPerson: "Choose who you are in the account menu to see your own notes.",
+  last: (/** @type {string} */ when, /** @type {string} */ who, /** @type {string} */ kind) => `Last changed ${when} by ${who}${kind ? ` (${kind})` : ""}.`,
+  kinds: /** @type {Record<string, string>} */ ({ person: "your own edit", distill: "an update from what you did", undo: "an undo" }),
+  undo: "Undo this change", undone: "Undone. Your notes are back as they were before it.",
+  edit: "Edit", save: "Save", cancel: "Cancel", saving: "Saving…", saved: "Saved.",
+  earlier: "Earlier versions", show: "Show", hide: "Hide",
+  others: "Other people's notes", failed: "That didn't go through. Try again.",
+});
+
+const when = (/** @type {unknown} */ at) => { const t = typeof at === "string" ? Date.parse(at) : NaN; return Number.isFinite(t) ? new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "at some point"; };
+const whoWords = (/** @type {any} */ change, /** @type {string | null} */ personId) => !change?.by ? "someone" : change.by === `${personId}@external` ? "you" : String(change.by).split("@")[0];
+
+/** The page. @param {any} d the server's answer @param {{ editing: boolean, busy: boolean, said: { text: string, bad?: boolean } | null, draft: string | null, open: Set<string>, href: (id: string) => string }} st */
+export function bringTpl(d, st) {
+  if (!d?.ok) return html`<div class="v2-page"><p class="sub" role="alert">${d?.why ?? BRING_WORDS.failed}</p></div>`;
+  const p = d.person, mine = !!p && d.me?.id === p.id, n = d.notes;
+  const others = (d.people ?? []).filter((/** @type {any} */ x) => x.id !== p?.id);
+  const kind = (/** @type {any} */ c) => BRING_WORDS.kinds[c?.kind] ?? c?.kind ?? "";
+  const history = [...(n?.history ?? [])].reverse();
+  return html`<div class="v2-page" data-bring>
+    <div class="v2-head"><h1 class="v2-title">${!p || mine ? BRING_WORDS.title : BRING_WORDS.titleOf(p.name)}</h1></div>
+    ${!p ? html`<p class="sub">${BRING_WORDS.noPerson}</p>` : html`
+    <p class="sub" style="max-width:68ch">${mine ? BRING_WORDS.lede : BRING_WORDS.ledeOf(p.name)}</p>
+    ${n?.last ? html`<p class="sub" data-bring-last>${BRING_WORDS.last(when(n.last.at), whoWords(n.last, p.id), kind(n.last))}${n.last.reason ? html` <q>${n.last.reason}</q>` : nothing}${
+      d.canEdit && !st.editing ? html` <button class="btn ghost sm" type="button" data-bring-undo=${n.revision} ?disabled=${st.busy}>${BRING_WORDS.undo}</button>` : nothing}</p>` : nothing}
+    ${st.said ? html`<p class="sub" role=${st.said.bad ? "alert" : "status"} data-bring-said>${st.said.text}</p>` : nothing}
+    ${st.editing ? html`<div class="card" style="padding:var(--or-space-3)"><textarea data-bring-text rows="14" maxlength="6144" style="width:100%;font:inherit" .value=${st.draft ?? n?.text ?? ""}></textarea>
+      <div class="row" style="margin-top:var(--or-space-2)"><button class="btn pri sm" type="button" data-bring-save ?disabled=${st.busy}>${st.busy ? BRING_WORDS.saving : BRING_WORDS.save}</button><button class="btn ghost sm" type="button" data-bring-cancel ?disabled=${st.busy}>${BRING_WORDS.cancel}</button></div></div>`
+    : html`<div class="card" style="padding:var(--or-space-3);white-space:pre-wrap" data-bring-notes>${n?.text ? n.text : html`<span class="sub">${mine ? BRING_WORDS.empty : BRING_WORDS.emptyOf(p.name)}</span>`}</div>
+      ${d.canEdit ? html`<div class="row" style="margin-top:var(--or-space-2)"><button class="btn sec sm" type="button" data-bring-edit>${BRING_WORDS.edit}</button></div>` : nothing}`}
+    ${history.length ? html`<section class="v2-section" style="margin-top:var(--or-space-4)" data-bring-history><h2 class="v2-sech">${BRING_WORDS.earlier}</h2><ul class="sub">${history.map((/** @type {any} */ h) => html`<li data-bring-version=${h.revision}>${when(h.at)}, ${whoWords(h, p.id)}${kind(h) ? ` (${kind(h)})` : ""}${h.reason ? html`: <q>${h.reason}</q>` : nothing}
+      <button class="lnk" type="button" data-bring-show=${h.revision}>${st.open.has(h.revision) ? BRING_WORDS.hide : BRING_WORDS.show}</button>${st.open.has(h.revision) ? html`<div class="card" style="padding:var(--or-space-2);white-space:pre-wrap">${h.text || "—"}</div>` : nothing}</li>`)}</ul></section>` : nothing}`}
+    ${others.length ? html`<section class="v2-section" style="margin-top:var(--or-space-4)" data-bring-others><h2 class="v2-sech">${BRING_WORDS.others}</h2><ul class="sub">${others.map((/** @type {any} */ x) => html`<li><a class="lnk" href=${st.href(x.id)} data-bring-person=${x.id}>${x.name}</a>${x.hasNotes ? nothing : html` <span class="muted">(nothing yet)</span>`}</li>`)}</ul></section>` : nothing}
+  </div>`;
+}
+
+/** Draw the page into el and run it. @param {HTMLElement} el @param {any} route @param {any} ctx @param {AbortSignal} signal */
+export async function bringMain(el, route, ctx, signal) {
+  const root = mount(el);
+  render(html`<div class="v2-page">${trusted(waiting(BRING_WORDS.reading))}</div>`, root);
+  const url = route.notes && route.notes !== true ? `/api/places/settings/notes/${encodeURIComponent(route.notes)}` : "/api/places/settings/notes";
+  const load = () => Promise.resolve(ctx.api(url, { signal })).catch(() => null);
+  let d = await load(); if (signal.aborted) return;
+  /** @type {{ editing: boolean, busy: boolean, said: { text: string, bad?: boolean } | null, draft: string | null, open: Set<string>, href: (id: string) => string }} */
+  const st = { editing: false, busy: false, said: null, draft: null, open: new Set(), href: (id) => ctx.href({ settings: { notes: id } }) };
+  const draw = () => { if (!signal.aborted) render(bringTpl(d, st), root); };
+  const send = async (/** @type {string} */ path, /** @type {any} */ body, /** @type {string} */ done) => {
+    st.busy = true; draw();
+    const r = await Promise.resolve(ctx.api(path, { method: "POST", body })).catch(() => null);
+    st.busy = false; if (signal.aborted) return;
+    if (r?.ok) { st.editing = false; st.draft = null; st.said = { text: done }; d = await load(); if (signal.aborted) return; }
+    else { st.said = { text: String(r?.why || BRING_WORDS.failed), bad: true }; const again = await load(); if (signal.aborted) return; if (again?.ok) d = again; }
+    draw();
+  };
+  root.addEventListener("click", (e) => {
+    const t = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (e.target)?.closest?.("button"));
+    if (!t || st.busy || !d?.ok) return;
+    const ds = t.dataset;
+    if ("bringEdit" in ds) { st.editing = true; st.said = null; draw(); /** @type {HTMLTextAreaElement | null} */ (root.querySelector("[data-bring-text]"))?.focus(); }
+    else if ("bringCancel" in ds) { st.editing = false; st.draft = null; st.said = null; draw(); }
+    else if ("bringSave" in ds) {
+      const text = /** @type {HTMLTextAreaElement | null} */ (root.querySelector("[data-bring-text]"))?.value ?? "";
+      st.draft = text;   // kept if the save is refused (a newer version came in): the person's words stay in the box
+      void send("/api/places/settings/notes/save", { person: d.person.id, text, expect: d.notes?.revision ?? "" }, BRING_WORDS.saved);
+    }
+    else if (ds.bringUndo) void send("/api/places/settings/notes/undo", { person: d.person.id, of: ds.bringUndo }, BRING_WORDS.undone);
+    else if (ds.bringShow) { if (st.open.has(ds.bringShow)) st.open.delete(ds.bringShow); else st.open.add(ds.bringShow); draw(); }
+  });
+  draw();
+}
