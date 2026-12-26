@@ -97,6 +97,7 @@ export interface RecordRelayOwnerNotificationTransportFailedInput extends Format
   qitemId: string;
   actorSession?: string;
 }
+import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
@@ -3213,9 +3214,14 @@ export class QueueRepository {
       if (destClass !== "pane-bound") return null;
       const physical = physicalSessionName(this.db, destinationSession);
       if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return "terminal-seat";
-      const newest = this.db.prepare("SELECT status FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
-        .get(physical) as { status: string } | undefined;
-      return newest?.status === "exited" || newest?.status === "detached" ? "stopped" : null;
+      const newest = this.db.prepare("SELECT status, node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
+        .get(physical) as { status: string; node_id: string | null } | undefined;
+      if (newest?.status === "exited" || newest?.status === "detached") return "stopped";
+      // A row still running whose tmux session the identity poll confirmed gone (a crash ends the session; nothing rewrites
+      // the row while the daemon runs): positive evidence too. Only session_missing counts. An agent that exited into its
+      // shell, or a verdict for another session or pane, isn't proof, and stays as today.
+      if (newest?.status === "running" && newest.node_id && nodeExecutorStoppedReason(this.db, newest.node_id) === "session_missing") return "stopped";
+      return null;
     } catch {
       return null;
     }

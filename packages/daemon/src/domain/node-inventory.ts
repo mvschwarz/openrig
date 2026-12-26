@@ -770,7 +770,9 @@ function mapStatus(status: string): NodeRestoreOutcome {
   return "n-a";
 }
 
-function deriveHeldReason(db: Database.Database, rigId: string, nodeId: string, sessionStatus: string | null): string | null {
+/** The seat's held reason as its state shows it (`heldReason`): the latest `node.held`, unless a later restore event names
+ *  this seat. Null for a running or attached session; a null `sessionStatus` reads it whatever the session's state. */
+export function deriveHeldReason(db: Database.Database, rigId: string, nodeId: string, sessionStatus: string | null): string | null {
   // A seat attached from an outside program (rig attach) isn't held back from a launch, as it wasn't while its record read running.
   if (sessionStatus === "running" || sessionStatus === "attached") return null;
 

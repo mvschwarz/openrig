@@ -63,11 +63,30 @@ export function readProcessTableCensus(): Promise<ProcessTableCensus> {
 
 /** A census of the table that begins now and is shared with no other caller, for evidence that must be newer than this
  *  moment: a shared read still in flight may have listed its processes before a process started. Its permission-hidden
- *  pids are kept, so a caller using absence as evidence can tell it couldn't see every process. */
-export function readProcessTableCensusNow(): Promise<ProcessTableCensus> {
-  return process.platform === "win32" ? readWindowsProcessesStrict().then(rows => ({ rows, permissionHiddenPids: [] }))
+ *  pids are kept, so a caller using absence as evidence can tell it couldn't see every process. `pids` are processes a
+ *  caller will read absence of: Linux's hidepid=2 leaves another user's process out of /proc's listing altogether, with
+ *  no EPERM to mark it, so each of them the census doesn't list while a process still holds its pid is hidden too. */
+export function readProcessTableCensusNow(pids: readonly number[] = []): Promise<ProcessTableCensus> {
+  const read: Promise<ProcessTableCensus> = process.platform === "win32" ? readWindowsProcessesStrict().then(rows => ({ rows, permissionHiddenPids: [] }))
     : process.platform === "linux" ? readProcCensus(procRoot)
     : readPsTable().then(rows => ({ rows, permissionHiddenPids: [] }));
+  return read.then((census) => {
+    const unlisted = pids.filter(pid => !census.rows.some(row => row.pid === pid) && !census.permissionHiddenPids.includes(pid) && pidHeld(pid));
+    return unlisted.length ? { ...census, permissionHiddenPids: [...census.permissionHiddenPids, ...unlisted] } : census;
+  });
+}
+
+/** Whether a process holds `pid` now. kill(pid, 0) asks the kernel, which no /proc mount option hides from: it fails with
+ *  ESRCH only when no process does (EPERM is another user's process). A /proc of a test's own answers by its pid's
+ *  directory. */
+function pidHeld(pid: number): boolean {
+  if (procRoot !== "/proc") return fs.existsSync(`${procRoot}/${pid}`);
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
 }
 
 /** Whether /proc is mounted with hidepid, which can leave another user's processes out of a census altogether, so

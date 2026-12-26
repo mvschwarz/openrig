@@ -101,6 +101,8 @@ function normalizeExpansionPodFragment(raw: Record<string, unknown>): ExpansionP
     id,
     label: typeof label === "string" ? label : id,
     summary: typeof raw["summary"] === "string" ? raw["summary"] : undefined,
+    // The pod's cold_start (its members' default) as authored, for the canonical validator, as a rig spec's pod carries it.
+    ...(raw["cold_start"] !== undefined ? { coldStart: raw["cold_start"] } : raw["coldStart"] !== undefined ? { coldStart: raw["coldStart"] } : {}),
     // Preserve the member as authored; the service translates legacy aliases and
     // the canonical RigSpec validator decides its shape and accepted fields.
     members: members as ExpansionPodFragment["members"],

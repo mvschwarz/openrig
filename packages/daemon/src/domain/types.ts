@@ -1913,6 +1913,8 @@ export interface ExpansionPodFragment {
   id: string;
   label: string;
   summary?: string;
+  /** The pod's cold_start, its members' default, as authored (the RigSpec validator checks it). */
+  coldStart?: unknown;
   members: Array<{
     /** Canonical RigSpec member fields pass through unchanged; the schema validates them. */
     [field: string]: unknown;
