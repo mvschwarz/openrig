@@ -30,6 +30,10 @@
     "./mission-parent": { "types": "./dist/mission-parent-surface.d.ts", "import": "./dist/mission-parent-surface.js" },
     "./scope-manifest": { "types": "./dist/scope-manifest-surface.d.ts", "import": "./dist/scope-manifest-surface.js" },
     "./transcript-redaction": { "types": "./dist/transcript-redaction-surface.d.ts", "import": "./dist/transcript-redaction-surface.js" },
+    "./home-instance-id": {
+      "types": "./dist/home-instance-id.d.ts",
+      "import": "./dist/home-instance-id.js"
+    },
     "./daemon-shutdown": {
       "types": "./dist/daemon-shutdown.d.ts",
       "import": "./dist/daemon-shutdown.js"

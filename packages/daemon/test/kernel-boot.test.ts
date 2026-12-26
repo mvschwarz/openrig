@@ -21,9 +21,11 @@ import {
   chosenRuntimes,
   probeCodexReadiness,
   selectCodexProviderAuth,
+  kernelBootRetry,
   type KernelBootDeps,
   type RuntimeAuthStatus,
 } from "../src/domain/kernel-boot.js";
+import { KernelBootTracker } from "../src/domain/kernel-boot-tracker.js";
 import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -443,6 +445,170 @@ describe("bootKernelIfNeeded — only the providers chosen at setup count", () =
     expect(chosenRuntimes(both, "claude,codex")).toEqual(both);
     expect(chosenRuntimes(both, "claude")).toEqual({ claudeCode: "ok", codex: "unavailable" });
     expect(chosenRuntimes({ claudeCode: "unavailable", codex: "ok" }, "codex")).toEqual({ claudeCode: "unavailable", codex: "ok" });
+  });
+});
+
+// After a sign-in, the boot that stopped at auth_blocked runs again on the daemon's one tracker (no restart).
+describe("kernelBootRetry — the boot again after a sign-in, on the daemon's one tracker", () => {
+  const NOBODY = { claudeCode: "unavailable", codex: "unavailable" } as const;
+  const trackerFor = (deps: KernelBootDeps, degradedTimeoutMs = 0) => new KernelBootTracker({
+    eventBus: deps.eventBus, sessionRegistry: deps.sessionRegistry, rigRepo: deps.rigRepo, degradedTimeoutMs,
+  });
+  const calls = (bootstrap: BootstrapOrchestrator) => (bootstrap as unknown as { bootstrap: ReturnType<typeof vi.fn> }).bootstrap;
+
+  it("boots on the tracker it's given", async () => {
+    const deps = makeBaseDeps({ probeRuntimes: async () => NOBODY }, tmpSpecsDir);
+    const tracker = trackerFor(deps);
+    expect(await bootKernelIfNeeded({ ...deps, tracker })).toBe(tracker);
+    expect(tracker.getStatus().kernelState).toBe("auth_blocked");
+  });
+
+  it("moves auth_blocked to booting on that same tracker once a provider is signed in", async () => {
+    let signedIn = false;
+    const bootstrap = makeBootstrapMock();
+    const deps = makeBaseDeps({ bootstrapOrchestrator: bootstrap,
+      probeRuntimes: async () => signedIn ? { claudeCode: "ok", codex: "unavailable" } : NOBODY }, tmpSpecsDir);
+    const tracker = trackerFor(deps);
+    const booted = { ...deps, tracker };
+    await bootKernelIfNeeded(booted);
+    expect(tracker.getStatus().kernelState).toBe("auth_blocked");
+    const retry = kernelBootRetry(booted);
+    signedIn = true;
+    expect(await retry()).toEqual({ started: true });
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "booting", variant: "rig-claude-only.yaml", detail: null });
+    expect(calls(bootstrap)).toHaveBeenCalledOnce();
+    expect(calls(bootstrap).mock.calls[0]![0]).toMatchObject({ mode: "apply", sourceRef: join(tmpSpecsDir, "rigs/launch/kernel", "rig-claude-only.yaml") });
+    tracker.stop();
+  });
+
+  it("starts Claude when the probe run again can't decide its sign-in, and the status says why it's unconfirmed", async () => {
+    let signedIn = false;
+    const note = "Claude's sign-in wasn't confirmed: `claude auth status` didn't answer within 5 s.";
+    const bootstrap = makeBootstrapMock();
+    const deps = makeBaseDeps({ bootstrapOrchestrator: bootstrap,
+      probeRuntimes: async () => signedIn ? { claudeCode: "unconfirmed", codex: "unavailable", claudeCodeNote: note } : NOBODY }, tmpSpecsDir);
+    const tracker = trackerFor(deps);
+    await bootKernelIfNeeded({ ...deps, tracker });
+    expect(tracker.getStatus().kernelState).toBe("auth_blocked");
+    signedIn = true;
+    expect(await kernelBootRetry({ ...deps, tracker })()).toEqual({ started: true });
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "booting", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
+    expect(calls(bootstrap)).toHaveBeenCalledOnce();
+    tracker.stop();
+  });
+
+  it("stays auth_blocked with Core's reason when the probe still finds no one, and starts no bootstrap", async () => {
+    const bootstrap = makeBootstrapMock();
+    const deps = makeBaseDeps({ bootstrapOrchestrator: bootstrap, probeRuntimes: async () => NOBODY }, tmpSpecsDir);
+    const tracker = trackerFor(deps);
+    await bootKernelIfNeeded({ ...deps, tracker });
+    expect(await kernelBootRetry({ ...deps, tracker })()).toEqual({ started: true });
+    expect(tracker.getStatus().kernelState).toBe("auth_blocked");
+    expect(tracker.getStatus().detail).toMatch(/^Error: Kernel rig cannot boot/);
+    expect(calls(bootstrap)).not.toHaveBeenCalled();
+  });
+
+  it("does nothing from every other state: no probe, no bootstrap, the state unchanged", async () => {
+    // A kernel rig with one ready seat, so a finished boot reads ready.
+    const rigRepo = {
+      ...makeRigRepo([{ id: "k1", name: "kernel" }]),
+      getRig: () => ({ nodes: [{ id: "n1", logicalId: "operator.agent", runtime: "codex" }] }),
+    } as unknown as RigRepository;
+    const sessionRegistry = { getSessionsForRig: () => [{ id: "s1", nodeId: "n1", sessionName: "operator-agent@kernel",
+      startupStatus: "ready", status: "running", createdAt: "2026-12-20T00:00:00Z" }] } as unknown as SessionRegistry;
+    const never = new Promise<never>(() => {});
+    const states: Array<[string, (t: KernelBootTracker) => Promise<void> | void, number?]> = [
+      ["skipped", (t) => t.setSkipped("kernel rig already managed")],
+      ["spec_missing", (t) => t.setSpecMissing("/missing/rig.yaml")],
+      ["booting", (t) => t.startBooting("rig.yaml", never)],
+      ["ready", async (t) => { t.startBooting("rig.yaml", Promise.resolve({ errors: [] })); await flushPromises(); }],
+      ["bootstrap_failed", async (t) => { t.startBooting("rig.yaml", Promise.resolve({ errors: ["seat failed"] })); await flushPromises(); }],
+      ["degraded", async (t) => { t.startBooting("rig.yaml", never); await new Promise((r) => setTimeout(r, 30)); }, 5],
+    ];
+    for (const [state, enter, degradedMs] of states) {
+      const probe = vi.fn(async () => ({ claudeCode: "ok", codex: "ok" } as const));
+      const bootstrap = makeBootstrapMock();
+      // Only "ready" needs the ready seat; a degraded boot is one with no seat ready.
+      const deps = makeBaseDeps({ bootstrapOrchestrator: bootstrap, probeRuntimes: probe,
+        rigRepo: state === "ready" ? rigRepo : makeRigRepo([]), sessionRegistry }, tmpSpecsDir);
+      const tracker = trackerFor(deps, degradedMs ?? 0);
+      await enter(tracker);
+      const before = tracker.getStatus();
+      expect(before.kernelState, state).toBe(state);
+      expect(await kernelBootRetry({ ...deps, tracker })(), state).toEqual({ started: false });
+      expect(tracker.getStatus().kernelState, state).toBe(state);
+      expect(tracker.getStatus().detail, state).toBe(before.detail);
+      expect(probe, state).not.toHaveBeenCalled();
+      expect(calls(bootstrap), state).not.toHaveBeenCalled();
+      tracker.stop();
+    }
+  });
+
+  it("re-reads provider.selected, so a choice changed since the daemon started is the one used", async () => {
+    const saved = process.env["OPENRIG_PROVIDER_SELECTED"];
+    try {
+      process.env["OPENRIG_PROVIDER_SELECTED"] = "codex";
+      const deps = makeBaseDeps({ probeRuntimes: async () => ({ claudeCode: "ok", codex: "unavailable" }) }, tmpSpecsDir);
+      const tracker = trackerFor(deps);
+      await bootKernelIfNeeded({ ...deps, tracker });
+      expect(tracker.getStatus().kernelState).toBe("auth_blocked");
+      process.env["OPENRIG_PROVIDER_SELECTED"] = "claude";
+      expect(await kernelBootRetry({ ...deps, tracker })()).toEqual({ started: true });
+      expect(tracker.getStatus()).toMatchObject({ kernelState: "booting", variant: "rig-claude-only.yaml" });
+      tracker.stop();
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_PROVIDER_SELECTED"]; else process.env["OPENRIG_PROVIDER_SELECTED"] = saved;
+    }
+  });
+
+  it("finds a kernel made since the daemon started instead of booting a second one", async () => {
+    const rigs: Array<{ id: string; name: string }> = [];
+    const bootstrap = makeBootstrapMock();
+    const deps = makeBaseDeps({ bootstrapOrchestrator: bootstrap, rigRepo: makeRigRepo(rigs),
+      probeRuntimes: async () => ({ claudeCode: "ok", codex: "ok" }) }, tmpSpecsDir);
+    const tracker = trackerFor(deps);
+    tracker.setAuthBlocked("Error: Kernel rig cannot boot");
+    rigs.push({ id: "k1", name: "kernel" });
+    expect(await kernelBootRetry({ ...deps, tracker })()).toEqual({ started: true });
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "skipped", detail: "kernel rig already managed" });
+    expect(calls(bootstrap)).not.toHaveBeenCalled();
+  });
+
+  it("follows the seats of a kernel it finds: as they start, the status moves on from skipped", async () => {
+    // A kernel made since the daemon started (the TUI's kernel setup), with two seats and no session yet.
+    const rigs = [{ id: "k1", name: "kernel" }];
+    const rigRepo = { ...makeRigRepo(rigs), getRig: () => ({ nodes: [
+      { id: "n1", logicalId: "operator.agent", runtime: "codex" }, { id: "n2", logicalId: "queue.worker", runtime: "codex" },
+    ] }) } as unknown as RigRepository;
+    const sessions: Array<Record<string, string>> = [];
+    const sessionRegistry = { getSessionsForRig: () => sessions, getBindingForNode: () => null } as unknown as SessionRegistry;
+    const deps = makeBaseDeps({ rigRepo, sessionRegistry }, tmpSpecsDir);
+    const tracker = trackerFor(deps);
+    tracker.setAuthBlocked("Error: Kernel rig cannot boot");
+    expect(await kernelBootRetry({ ...deps, tracker })()).toEqual({ started: true });
+    expect(tracker.getStatus().kernelState).toBe("skipped");
+    const seat = (nodeId: string, sessionName: string) => ({ id: `s-${nodeId}`, nodeId, sessionName, startupStatus: "ready",
+      status: "running", createdAt: "2026-12-20T00:00:00Z" });
+    sessions.push(seat("n1", "operator-agent@kernel"));
+    expect(tracker.getStatus().kernelState).toBe("partial_ready");
+    sessions.push(seat("n2", "queue-worker@kernel"));
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "ready", firstUnreadySince: null });
+  });
+
+  it("keeps the note it's given for a kernel it finds, and only for one it follows from auth_blocked", async () => {
+    const note = "Claude's sign-in wasn't confirmed: `claude auth status` didn't answer within 5 s.";
+    const rigs: Array<{ id: string; name: string }> = [];
+    const deps = makeBaseDeps({ rigRepo: makeRigRepo(rigs) }, tmpSpecsDir);
+    const tracker = trackerFor(deps);
+    tracker.setAuthBlocked("Error: Kernel rig cannot boot");
+    rigs.push({ id: "k1", name: "kernel" });
+    expect(await kernelBootRetry({ ...deps, tracker })({ signInUnconfirmed: note })).toEqual({ started: true });
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "skipped", signInUnconfirmed: note });
+    // From any other state the retry does nothing, the note included.
+    const ready = trackerFor(deps);
+    ready.setSkipped("kernel rig already managed");
+    expect(await kernelBootRetry({ ...deps, tracker: ready })({ signInUnconfirmed: note })).toEqual({ started: false });
+    expect(ready.getStatus()).not.toHaveProperty("signInUnconfirmed");
   });
 });
 
