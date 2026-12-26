@@ -382,18 +382,38 @@ test("the person count reads a fresh roster each time: a second person who joins
   assert.equal(reads, 2);
 });
 
-test("only an ordinary open ask from an agent to this machine's person is copied; a card closed since the list was read isn't", async (t) => {
+test("only an ordinary ask from an agent to this machine's person is copied; one parked right now waits; a closed card isn't", async (t) => {
   const ask = { state: "pending", destinationSession: "owner@external", sourceSession: "advisor-lead@kernel", tags: [] };
-  assert.equal(relayable(ask, "owner"), true);
+  assert.equal(relayable(ask, "owner"), "yes");
+  assert.equal(relayable({ ...ask, destinationSession: "human@host" }, "owner"), "yes", "a bare human seat is this machine's person too (Core's rule)");
   for (const [why, row] of [["a conversation's question", { ...ask, destinationSession: "advisor-lead@kernel" }], ["another person's", { ...ask, destinationSession: "sam@external" }],
-    ["from a person", { ...ask, sourceSession: "sam@external" }], ["host pairing", { ...ask, sourceSession: "host-pair@kernel" }], ["a permission request", { ...ask, tags: ["runner-permission"] }],
-    ["a prompt alert", { ...ask, tags: ["wake-prompt-refusal"] }], ["an update", { ...ask, humanIntent: "update" }], ["parked", { ...ask, blockedOn: "x@y" }], ["closed", { ...ask, state: "done" }]])
-    assert.equal(relayable(row, "owner"), false, why);
+    ["from a person", { ...ask, sourceSession: "sam@external" }], ["from a bare human seat", { ...ask, sourceSession: "human@host" }], ["host pairing", { ...ask, sourceSession: "host-pair@kernel" }],
+    ["a permission request", { ...ask, tags: ["runner-permission"] }], ["a prompt alert", { ...ask, tags: ["wake-prompt-refusal"] }], ["an update", { ...ask, humanIntent: "update" }]])
+    assert.equal(relayable(row, "owner"), "never", why);
+  for (const [why, row] of [["parked", { ...ask, blockedOn: "x@y" }], ["not open right now", { ...ask, state: "in-progress" }]]) assert.equal(relayable(row, "owner"), "later", why);
   const lines = [], was = console.error; console.error = (...a) => { lines.push(a.join(" ")); }; t.after(() => { console.error = was; });
   const w = world(t, { items: [A, B] }); w.state.rows[A] = { ...w.state.rows[A], tags: ["runner-permission"] }; w.state.rows[B] = { ...w.state.rows[B], state: "done" };
   await settled(w);
   assert.deepEqual(w.state.asks, [], "neither is copied");
   assert.equal(lines.filter((l) => /its answer couldn't come back from the network/.test(l)).length, 1, "the permission request is said once");
+});
+
+// A card parked just as the pass reads it isn't settled for good: once it's an open ask again, it goes.
+test("a card parked when the pass reads it is copied once it's open again", async (t) => {
+  const w = world(t); w.state.rows[A] = { ...w.state.rows[A], blockedOn: "someone@else" };
+  await settled(w); assert.deepEqual(w.state.asks, [], "parked: not now");
+  delete w.state.rows[A].blockedOn; w.at(T0 + MIRROR_SETTLE_MS + 120_000); await w.pass();
+  assert.equal(w.state.asks.length, 1, "open again: copied");
+});
+
+// With 500 copies still out, a new card still ages into a send: the cap drops settled records, never an open card's settle clock.
+test("with 500 copies still out, a newly seen card is still copied after its settle", async (t) => {
+  const w = world(t); const cards = {};
+  for (let i = 0; i < 500; i++) cards[`qitem-20261223${String(70000 + i).padStart(6, "0")}-${(i + 1).toString(16).padStart(16, "0")}`] = { person: "owner", seen: "2026-12-23T03:00:00Z", sent: { how: "seat", req: `qitem-20261223${String(80000 + i).padStart(6, "0")}-${(i + 1).toString(16).padStart(16, "0")}`, at: "2026-12-23T03:01:00Z", attempt: 1 } };
+  await storeFor(w.cfg).update("mirror", (d) => ({ data: { ...d, cards }, result: null }));
+  await w.pass(); w.at(T0 + MIRROR_SETTLE_MS); await w.pass();
+  assert.equal(w.state.asks.length, 1, "A is copied");
+  assert.equal(Object.keys(storeFor(w.cfg).read("mirror").data.cards).length, 501, "all 500 copies kept, and A's");
 });
 
 test("trimming the mirror's record never drops a copy still out; the cap bounds the rest", () => {
