@@ -58,7 +58,7 @@ export function readTaskTerminalView(
   qitemId: string,
   resolveSeat: (address: string) => TaskSeat | null,
 ): TaskTerminalView | null {
-  return db.transaction(() => readTaskTerminalSnapshot(db, qitemId, resolveSeat))();
+  return db.transaction(() => readTaskTerminalSnapshot(db, qitemId, resolveSeat)).deferred(); // a read only: no writer
 }
 
 function readTaskTerminalSnapshot(

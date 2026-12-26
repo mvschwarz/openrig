@@ -615,7 +615,7 @@ function entryKind(e: RegistryEntry): string {
 function transportCell(h: HostEntry): string {
   const queue = [
     ...(h.queue_delivery === "pull" ? ["queue: pull"] : []),
-    ...(h.transport === "ssh" && h.queue_pull ? [`pulls queue${h.queue_pull_as ? ` as ${h.queue_pull_as}` : ""}`] : []),
+    ...((h.transport === "ssh" || h.transport === "http") && h.queue_pull ? [`pulls queue${h.queue_pull_as ? ` as ${h.queue_pull_as}` : ""}`] : []),
   ];
   return queue.length > 0 ? `${h.transport} (${queue.join(", ")})` : h.transport;
 }
@@ -671,8 +671,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--bearer-file <path>", "File PATH holding the bearer token — http transport (optional pointer, never a value; at most one bearer flag)")
     .option("--headers-file <path>", "File PATH of extra request headers for this host only, one Name: value per line (an access gateway's service token, for example) — http transport. Keep it 0600; its values are sent to this host's URL only, and a redirect isn't followed")
     .option("--queue-delivery <mode>", "pull: this host's queue rows are staged here for it to pull, never pushed. With no --transport, adds a pull receiver (no address)")
-    .option("--queue-pull", "ssh transport: rig queue pull on this machine pulls the queue rows that host staged for it")
-    .option("--queue-pull-as <name>", "ssh transport, with --queue-pull: the receiver name to pull as on that host (default: this host's self id)")
+    .option("--queue-pull", "ssh or http transport: rig queue pull on this machine pulls the queue rows that host staged for it (over http, with the entry's bearer: that host's operator token, which pairing gives)")
+    .option("--queue-pull-as <name>", "ssh or http transport, with --queue-pull: the receiver name to pull as on that host (default: this host's self id)")
     .option("--notes <text>", "Free-form operator note")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
@@ -829,9 +829,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--url <url>", "Remote daemon base URL — http transport")
     .option("--headers-file <path>", "File PATH of extra request headers for this host only, one Name: value per line — http transport (empty string clears the value)")
     .option("--queue-delivery <mode>", "pull: stage this host's queue rows here for it to pull (ssh or http transport; empty string clears the value)")
-    .option("--queue-pull", "Pull the queue rows that host stages for this one (ssh transport)")
+    .option("--queue-pull", "Pull the queue rows that host stages for this one (ssh transport, or http with that host's operator token as the bearer)")
     .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
-    .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh transport, with queue_pull; empty string clears the value)")
+    .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh or http transport, with queue_pull; empty string clears the value)")
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value)")
     .option("--json", "JSON output")
@@ -1200,7 +1200,9 @@ The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured o
 
 If the home machine requires sign-in (a sign-in door in front of its daemon), add --headers-file <path> with the door's pass, the same file format as a host's headers_file. This daemon reads it for every dial.
 
-Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.
+Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's link token: OPENRIG_AUTH_BEARER_TOKEN when OpenRig here runs with one, otherwise a private file OpenRig makes on the first link (secrets/link-token in the OpenRig home), with no restart. That file is only what the link uses; it doesn't change what this machine's own routes check.
+
+If OPENRIG_AUTH_BEARER_TOKEN is later set to a different value, it wins and the home no longer recognizes this machine: link again, or set it to the file's value.
 
 Replying to the home by queue: linking lets the home reach this machine, not this machine reach the home, and the link doesn't collect rows staged here. The home pulls them only through an ssh entry of its own for this machine with queue_pull, which this machine can't see. Without that, a rig queue create to the home (a seat's reply to a person there) needs this machine to pair with the home:
   1. If a pull receiver stands for the home here, remove it: rig host remove <alias>. A pull receiver for the home keeps every create staged, even after pairing (and pairing under its alias is refused while it's there). If it's an http entry set to receive by pull, it already has the home's address: rig host edit <alias> --queue-delivery "" makes it push instead, then rig host doctor <alias> checks that it reaches the home, and step 2 isn't needed.
@@ -1223,7 +1225,7 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
               ? `Linked to ${st.homeUrl} as '${st.hostId}': the home's address answered with a redirect, as a sign-in door does without a pass it takes (next try ${st.nextDialAt}). Check the headers file and the address.`
               : `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
           case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;
-          case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present.`;
+          case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this machine has no link token (OPENRIG_AUTH_BEARER_TOKEN, or the file linking made), so it has no grant to present. Link it again with a new attempt made on the home machine.`;
           case "linking": return st.code ? `Waiting for approval on this machine: if the home machine shows code ${st.code}, approve it with rig host approve ${st.code}.` : `Connecting to ${st.homeUrl}…`;
           default: return st.config ? `Linked to ${st.config.homeUrl}, not dialing right now.` : "This machine isn't linked to a home machine.";
         }
@@ -1250,14 +1252,16 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
         // whose pairing is refused here. The check only advises: a daemon too old to say (no setup), or a read of it that fails, links as
         // before, and a check that couldn't tell is said and doesn't stop the link (the pairing's approval here still decides).
         const auth = operatorAuthHeaders(opts.bearer);
-        type Setup = { operatorToken?: string; tokenRemedy?: string; approver?: { message?: string } | null; approverUnknown?: string; unspent?: string };
+        type Setup = { operatorToken?: string; linkToken?: string; tokenRemedy?: string; approver?: { message?: string } | null; approverUnknown?: string; unspent?: string };
         let setup: Setup | undefined;
         try { const before = await client.get<State & { setup?: Setup }>("/api/hosts/dial-home"); setup = before.status === 200 ? before.data?.setup : undefined; }
         catch { setup = undefined; }
         const unspent = setup?.unspent ?? "This run sent nothing to the home, so it didn't use the link command. Once that's done, run the same command again if it's still unused and under 10 minutes old; otherwise make a new one on the home.";
         if (setup) {
+          // operatorToken is what OpenRig's routes check; linkToken (a daemon that makes the link's token itself) says linking needs
+          // no token here when the check has none. An older daemon without it can't link without one.
           const steps = [
-            ...(setup.operatorToken === "absent" ? [setup.tokenRemedy ?? "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN); start it with one."]
+            ...(setup.operatorToken === "absent" ? (setup.linkToken ? [] : [setup.tokenRemedy ?? "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN); start it with one."])
               : Object.keys(auth).length === 0 ? [DIAL_HOME_TERMINAL_TOKEN] : []),
             ...(setup.approver?.message ? [setup.approver.message.replace(/ No approval row was created\.$/, "")] : []),
           ];
@@ -1291,6 +1295,10 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
+              // The connection never opened: what answered instead, and that the link command wasn't used (nothing reached the home).
+              : outcome === "unreached" && st.lastLink?.why
+                ? `The link didn't start: ${st.lastLink.why}`
+              : outcome === "not-opened" && st.lastLink?.why ? `The link didn't start: ${st.lastLink.why}`
               : st.lastLink?.attempt === opts.attempt.trim() && st.lastLink.why
                 ? `The link didn't complete (${outcome}): this machine refused the pairing. ${st.lastLink.why} Then make a new link command on the home machine: this one was used.`
                 : `The link didn't complete (${outcome}). If the attempt is still open on the home machine, try again; otherwise make a new one there.`);

@@ -39,7 +39,7 @@ import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { createHash, randomUUID } from "node:crypto";
-import { isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
+import { CLAUDE_DEFAULT_MODE, isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
 import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
@@ -165,7 +165,7 @@ export interface SeatLifecycleDeps {
   hookBridge?: { retireArm(nodeId: string): void } | null;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
-  transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPath(threadId: string): string | null };
+  transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPathForSession(threadId: string, sessionName: string): string | null | Promise<string | null> };
   /** The identity-verified current Pi runner and its own session file; without it a Pi seat's launch and native effort are unknown. */
   piRecords?: Pick<CurrentModelReader, "currentPiRecord">;
   /** The registered people, read when a seat's permission answer owner is chosen; without it no owner can be chosen. */
@@ -242,6 +242,7 @@ export interface SeatRefusal {
     | "missing_env"
     | "invalid_env"
     | "env_unavailable"
+    | "env_expectation_conflict"
     /** #3253: an explicit fresh launch whose process limit can't be applied, refused before anything is stopped. */
     | ProcessLimitsCode
     | "runtime_home_unsupported"
@@ -249,6 +250,8 @@ export interface SeatRefusal {
     | "permissions_to_unavailable";
   message: string;
   guidance?: string;
+  /** #5036: keys whose current stored value failed a compare-and-set expectation; names only, never values. */
+  conflictingKeys?: string[];
   matches?: Array<{ rig_name: string; logical_id: string; current_occupant: string | null }>;
   /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
   retryable?: boolean;
@@ -1043,7 +1046,12 @@ export class SeatLifecycleService {
   /** #4273: save values in (and remove names from) one seat's own launch environment, its member `env:`, for its next
    *  managed launch, restore or handover. The edit merges into what's stored, so other names keep their values, and it
    *  is written with an audited event in one transaction. It never restarts the seat or touches its peers. */
-  async setEnv(input: SeatSettingTarget & { assignments: readonly string[]; unset: readonly string[]; reason: string; operator?: string | null }): Promise<SetEnvResult> {
+  async setEnv(input: SeatSettingTarget & {
+    assignments: readonly string[]; unset: readonly string[]; reason: string; operator?: string | null;
+    /** #5036 compare-and-set preconditions, checked against the stored env inside the write transaction.
+     *  `expect` entries are KEY=VALUE that must currently match; `expectAbsent` names must currently be unset. */
+    expect?: readonly string[]; expectAbsent?: readonly string[];
+  }): Promise<SetEnvResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
     if (input.assignments.length === 0 && input.unset.length === 0) {
@@ -1061,6 +1069,23 @@ export class SeatLifecycleService {
       const nameError = validateSeatEnvName(name);
       if (nameError) return { ok: false, code: "invalid_env", message: `--unset ${nameError}; nothing was saved.` };
       if (name in set) return { ok: false, code: "invalid_env", message: `${name} is both set and unset; nothing was saved.` };
+    }
+    const expectValues: SeatEnv = {};
+    for (const assignment of input.expect ?? []) {
+      const parsed = parseSeatEnvAssignment(assignment);
+      if (!parsed.ok) {
+        // why: a token without '=' is echoed verbatim by the shared parser and may carry a secret-looking value; report only the shape problem
+        const detail = assignment.indexOf("=") <= 0 ? "expected KEY=VALUE with a valid non-empty KEY" : parsed.error;
+        return { ok: false, code: "invalid_expectation", message: `Invalid --expect: ${detail}; nothing was saved.` };
+      }
+      if (parsed.name in expectValues) return { ok: false, code: "invalid_expectation", message: `${parsed.name} is given more than once as an expectation; nothing was saved.` };
+      expectValues[parsed.name] = parsed.value;
+    }
+    const expectAbsent = [...new Set(input.expectAbsent ?? [])];
+    for (const name of expectAbsent) {
+      const nameError = validateSeatEnvName(name);
+      if (nameError) return { ok: false, code: "invalid_expectation", message: `--expect-absent ${nameError}; nothing was saved.` };
+      if (name in expectValues) return { ok: false, code: "invalid_expectation", message: `${name} is both expected with a value and expected absent; nothing was saved.` };
     }
     const resolved = this.resolveSettingTarget(input);
     if ("code" in resolved) return resolved;
@@ -1084,6 +1109,20 @@ export class SeatLifecycleService {
         return { ok: false, code: "env_unavailable", message: stored === undefined
           ? "This daemon's database has no saved launch environment for this seat (checked: nodes.env_json); nothing was saved."
           : `The saved launch environment of seat "${this.settingTargetLabel(input)}" can't be read as NAME -> value; nothing was saved.` };
+      }
+      // #5036: compare-and-set inside the same write transaction as the merge, so a concurrent change cannot be lost.
+      const conflictingKeys: string[] = [];
+      for (const [name, expected] of Object.entries(expectValues)) {
+        if (stored[name] !== expected) conflictingKeys.push(name);
+      }
+      for (const name of expectAbsent) {
+        if (name in stored) conflictingKeys.push(name);
+      }
+      if (conflictingKeys.length > 0) {
+        const keys = [...new Set(conflictingKeys)].sort();
+        const noun = keys.length === 1 ? "key" : "keys";
+        return { ok: false, code: "env_expectation_conflict", conflictingKeys: keys,
+          message: `Compare-and-set refused: the saved launch environment changed for ${keys.length} ${noun} (${keys.join(", ")}) since the expectation was read. Nothing was saved; re-read the current value and retry with an updated expectation.` };
       }
       const next: SeatEnv = { ...stored, ...set };
       for (const name of unset) delete next[name];
@@ -1150,6 +1189,10 @@ export class SeatLifecycleService {
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else {
+      const originalBinding = JSON.stringify(binding);
+      const originalToken = this.sessionResumeToken(session.id);
+      const originalGeneration = this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid;
+      const originalNameGeneration = this.sessionRegistry.currentOccupantGenerationForSession(session.session_name);
       const launch = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
       if (!launch) {
         emitted = { state: "unknown", detail: `No single ${runtime === "claude-code" ? "Claude" : "Codex"} process could be read in the seat's pane.` };
@@ -1167,6 +1210,19 @@ export class SeatLifecycleService {
           const native = "detail" in joined ? { state: "not_verified" as const, detail: joined.detail }
             : readNativeEffort(runtime, joined.path, process.startedAt ?? null);
           observed = native.state === "observed" ? { ...native, matchesEmitted: native.value === value } : native;
+          // The async transcript lookup selects by name. A replacement can have the same thread
+          // in another home, so recheck the original launch and registration before joining them.
+          const after = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+          const current = this.latestSession(seat.nodeId);
+          if (after?.fingerprint !== launch.fingerprint || current?.id !== session.id
+            || current.session_name !== session.session_name || TERMINAL_SESSION_STATUSES.has(current.status)
+            || this.sessionResumeToken(session.id) !== originalToken
+            || JSON.stringify(this.sessionRegistry.getBindingForNode(seat.nodeId)) !== originalBinding
+            || this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid !== originalGeneration
+            || this.sessionRegistry.currentOccupantGenerationForSession(session.session_name) !== originalNameGeneration) {
+            emitted = { state: "unknown", detail: "The seat or its native process changed while effort was read." };
+            observed = { state: "not_verified", detail: "The launch and native turn could not be tied to the same current occupant." };
+          }
         }
       }
     }
@@ -1252,7 +1308,7 @@ export class SeatLifecycleService {
           own = home ? await io.readThreadId(process.pid, process.startedAt, home) : undefined;
         }
         if (own !== recorded) return { detail: mismatch };
-        return { path: this.transcripts.readCodexTranscriptPath(recorded) };
+        return { path: await this.transcripts.readCodexTranscriptPathForSession(recorded, session.session_name) };
       }
       const sidecar = this.transcripts.readSidecar(session.session_name);
       if (!sidecar.ok) return { detail: "Claude's status sidecar for this session isn't available, so its transcript isn't known." };
@@ -2825,8 +2881,8 @@ export class SeatLifecycleService {
       saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
         posture: (() => {
           try {
-            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode);
-            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag.replace(/^--permission-mode /, "");
+            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode, applied.claudeNativeDefault);
+            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag === "" ? CLAUDE_DEFAULT_MODE : flag.replace(/^--permission-mode /, "");
           } catch { return applied.permissionMode ?? null; }
         })() },
       binding: applied,

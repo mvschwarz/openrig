@@ -7,6 +7,7 @@
 // is the guard rail. The security wall lives in lib/file-transfer.ts.
 
 import { Command } from "commander";
+import { buildSftpArgv } from "../lib/native-sftp-copy.js";
 import {
   planFileCopy,
   buildRsyncArgv,
@@ -25,18 +26,23 @@ function operandLabel(side: CopyPlan["src"]): string {
 
 export function fileCommand(deps: FileCommandDeps = {}): Command {
   const file = new Command("file").description(
-    "Cross-host file movement over ssh/rsync (v0: one explicit verb — copy)",
+    "Copy files locally or over SSH (native SFTP on Windows, rsync on POSIX)",
   );
 
   file
     .command("copy <src> <dst>")
     .description(
-      "Copy a file or a folder. A folder source copies the folder itself; dir/, dir/. or . copies its contents. <hostId>:<absolute-path> = remote (ssh registry entry); bare path = local; drive and UNC paths are local on native Windows; other local colon names need the ./ prefix. Valid shapes: local→remote, remote→local, local→local. An existing destination is OVERWRITTEN — preview with --dry-run.",
+      "Copy a file or a folder. A folder source copies the folder itself; dir/, dir/. or . copies its contents. <hostId>:<absolute-path> = remote (ssh registry entry); bare path = local. Windows drive and UNC paths are local; other local colon names need the ./ prefix. Valid shapes: local→remote, remote→local, local→local. An existing destination is OVERWRITTEN — preview with --dry-run.",
     )
     .option("--dry-run", "Print the exact planned transfer (src, dst, host, files/bytes) and move nothing")
     .option("--json", "JSON output for agents")
     .addHelpText("after", `
-IPv6 targets:
+Native Windows uses OpenSSH's SFTP subsystem. To address a remote Windows drive,
+use an absolute path such as windows-box:/C:/Users/me/report.txt.
+End a destination with a separator to copy into a directory, creating it if missing.
+Windows uploads to POSIX keep existing file modes and create new files with mode 0600.
+
+IPv6 targets when using rsync:
   Literal IPv6 addresses need GNU rsync. macOS's bundled openrsync does
   not support IPv6 literals, even when bracketed.
   With openrsync, configure an SSH Host alias in ~/.ssh/config:
@@ -74,14 +80,17 @@ IPv6 targets:
             exitCode: result.exitCode,
             error: result.ok ? null : result.stderr.trim() || `file copy failed (${result.failedStep})`,
             hint: result.hint ?? null,
+            ...(result.warnings?.length ? { warnings: result.warnings } : {}),
             transport: result.transport ?? "rsync",
-            rsyncArgv: result.transport === "native-local" ? null : buildRsyncArgv(plan), // transparency for agents; the builder is closed
+            rsyncArgv: result.transport && result.transport !== "rsync" ? null : buildRsyncArgv(plan),
+            ...(result.transport === "sftp" ? { sshArgv: buildSftpArgv(plan) } : {}),
           }),
         );
         if (!result.ok) process.exitCode = 1;
         return;
       }
 
+      for (const warning of result.warnings ?? []) console.error(`Warning: ${warning}`);
       if (result.ok) {
         if (plan.dryRun) {
           console.log(`DRY RUN — nothing moved. Planned transfer:`);

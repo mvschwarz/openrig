@@ -35,6 +35,17 @@ describe("a code result in an item's artifact", () => {
     }
   });
 
+  it("carries the tests the work ran when the manifest records them, and keeps the code result without a malformed tests record", () => {
+    const tests = { command: "npm test", passed: 480, failed: 1, skipped: 4, failing: ["adds an item"], at: "2026-12-25T06:34:00.000Z" };
+    expect(codeResultOf(manifest({ tests }))).toEqual({ codeResult: { repo: "/work/app", base: BASE, revision: REVISION, paths: [], tests } });
+    expect(codeResultOf(manifest({ tests: { passed: 3, failed: 0 } }))).toEqual({ codeResult: { repo: "/work/app", base: BASE, revision: REVISION, paths: [], tests: { passed: 3, failed: 0 } } });
+    for (const bad of [{ passed: -1, failed: 0 }, { passed: 1.5, failed: 0 }, { passed: "3", failed: 0 }, { failed: 0 }, { passed: 1, failed: 0, failing: "x" },
+      { passed: 1, failed: 0, failing: Array(21).fill("x") }, { passed: 1, failed: 0, command: "x".repeat(201) }, "all passed", []]) {
+      // The delivery's evidence stands; only the tests it can't read are left out.
+      expect(codeResultOf(manifest({ tests: bad }))).toEqual({ codeResult: { repo: "/work/app", base: BASE, revision: REVISION, paths: [] } });
+    }
+  });
+
   it("leaves every other file as it was: not this kind, not JSON, binary or cut", () => {
     expect(codeResultOf({ content: JSON.stringify({ kind: "something-else", base: BASE, revision: REVISION, repo: "/r" }) })).toBeNull();
     expect(codeResultOf({ content: "# A report\nNot JSON." })).toBeNull();
@@ -51,6 +62,30 @@ describe("a code result in an item's artifact", () => {
     expect(planItemArtifact("/shared/proof/a.md", [])).toMatchObject({ unavailable: expect.stringContaining("shares no roots") });
     expect(planItemArtifact("run/result.json", roots)).toMatchObject({ unavailable: expect.stringContaining("relative path") });
     expect(planItemArtifact("/elsewhere/a.md", roots)).toMatchObject({ unavailable: expect.stringContaining("outside every shared root") });
+  });
+
+  it("reads a relative evidenceRef only from a root among those given, as an absolute one", () => {
+    // Through an item, the roots given are those its writer could attach from: here attached, while the daemon also shares other.
+    const attachedOnly = [{ name: "attached", path: "/shared/attached" }];
+    const everyRoot = [...attachedOnly, { name: "other", path: "/shared/other" }];
+    expect(planItemArtifact("report.md", attachedOnly, "attached", everyRoot)).toEqual({ read: { root: "attached", path: "report.md" } });
+    expect(planItemArtifact("report.md", attachedOnly, "other", everyRoot)).toMatchObject({ unavailable: expect.stringContaining("other isn't a shared root") });
+    expect(planItemArtifact("/shared/other/report.md", attachedOnly, undefined, everyRoot)).toMatchObject({ unavailable: expect.stringContaining("outside every shared root") });
+    // A root the daemon doesn't share at all goes to the daemon, whose root_unknown says which roots this caller may read.
+    expect(planItemArtifact("report.md", attachedOnly, "stale", everyRoot)).toEqual({ read: { root: "stale", path: "report.md" } });
+    // A writer with no root limit: every shared root is given, so either one is read.
+    expect(planItemArtifact("report.md", everyRoot, "other", everyRoot)).toEqual({ read: { root: "other", path: "report.md" } });
+  });
+
+  it("says why no root is read: the daemon shares none, or none is one this attachment may be read from, naming no root", () => {
+    const shared = [{ name: "proof", path: "/shared/proof" }];
+    expect(planItemArtifact("/shared/proof/a.md", [], undefined, [])).toMatchObject({ unavailable: expect.stringContaining("shares no roots") });
+    // The daemon shares proof, but this attachment's writer recorded no root: nothing is read, and the reason says so.
+    const none = planItemArtifact("/shared/proof/a.md", [], undefined, shared) as { unavailable: string };
+    expect(none.unavailable).toContain("None of the daemon's shared roots is one this item's attachment can be read from");
+    expect(none.unavailable).not.toContain("OPENRIG_FILES_ALLOWLIST");
+    expect(none.unavailable).not.toContain("proof");
+    expect(planItemArtifact("a.md", [], "proof", shared)).toMatchObject({ unavailable: expect.stringContaining("can be read from") });
   });
 });
 

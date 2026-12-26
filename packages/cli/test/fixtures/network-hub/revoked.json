@@ -2,9 +2,9 @@
   "schema": "network-hub-contract/v1",
   "scenario": "revoked",
   "description": "The hub refuses the participant's credential with 401 and its challenge: the binding ends revoked.",
-  "recordedFrom": "The network connector of @openrig/cli 0.7.23 against a hub that answers application/json (never SSE). Seats, ids, times and texts are synthetic.",
+  "recordedFrom": "Hand-updated to OpenRig 0.8.2's hub shape (agent addresses pod-seat@rig@location, connection ids on every item and transition, rig_team's you and its members' connections, and the connector's clientInfo version 2) from a recording of the network connector of @openrig/cli 0.7.23 against a hub that answers application/json (never SSE). Not re-recorded against a 0.8.2 hub. Seats, ids, times and texts are synthetic.",
   "participant": {
-    "hubSeat": "alex@team",
+    "hubSeat": "dev-impl@lab@host-1a2b3c4d",
     "token": "<TOKEN>"
   },
   "normalize": {
@@ -14,7 +14,8 @@
       "authorization",
       "rpcMethod",
       "tool",
-      "arguments"
+      "arguments",
+      "clientInfo"
     ],
     "argumentsFor": [
       "tools/call"
@@ -49,7 +50,7 @@
   "passes": [
     {
       "pass": 1,
-      "does": "Idle pass while the credential is good."
+      "does": "Idle pass while the credential is good: the binding learns its participant's ids from rig_team."
     },
     {
       "pass": 2,
@@ -73,7 +74,7 @@
             "capabilities": {},
             "clientInfo": {
               "name": "openrig-network-connector",
-              "version": "1"
+              "version": "2"
             }
           },
           "jsonrpc": "2.0",
@@ -189,6 +190,62 @@
                 }
               }
             ]
+          }
+        }
+      }
+    },
+    {
+      "pass": 1,
+      "required": true,
+      "note": "The first contact of a binding made with a hub URL: rig_team without a rig answers this participant's address, connection and network (you).",
+      "request": {
+        "method": "POST",
+        "path": "/mcp",
+        "headers": {
+          "authorization": "Bearer <TOKEN>"
+        },
+        "body": {
+          "method": "tools/call",
+          "params": {
+            "name": "rig_team",
+            "arguments": {}
+          },
+          "jsonrpc": "2.0",
+          "id": 100
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "jsonrpc": "2.0",
+          "id": 100,
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"you\":{\"address\":\"dev-impl@lab@host-1a2b3c4d\",\"connection\":\"con_alex\",\"network\":\"net7f3a9c\"},\"seats\":[{\"session\":\"orch-lead@acme@host-5e6f7a8b\",\"connection\":\"con_lead\"},{\"session\":\"dev-impl@lab@host-1a2b3c4d\",\"connection\":\"con_alex\"}]}"
+              }
+            ],
+            "structuredContent": {
+              "you": {
+                "address": "dev-impl@lab@host-1a2b3c4d",
+                "connection": "con_alex",
+                "network": "net7f3a9c"
+              },
+              "seats": [
+                {
+                  "session": "orch-lead@acme@host-5e6f7a8b",
+                  "connection": "con_lead"
+                },
+                {
+                  "session": "dev-impl@lab@host-1a2b3c4d",
+                  "connection": "con_alex"
+                }
+              ]
+            }
           }
         }
       }
@@ -327,7 +384,7 @@
             "capabilities": {},
             "clientInfo": {
               "name": "openrig-network-connector",
-              "version": "1"
+              "version": "2"
             }
           },
           "jsonrpc": "2.0",

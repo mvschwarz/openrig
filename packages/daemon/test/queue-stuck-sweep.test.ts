@@ -30,6 +30,9 @@ import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { nodeSessionConfirmedMissing } from "../src/domain/node-inventory.js";
 import { noticeRosterReady, rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
+import { giveNetworkInstructions } from "../src/domain/network/network-instructions.js";
+import type { NetworkBinding } from "../src/domain/network/network-bindings.js";
+import type { HubSession } from "../src/domain/network/hub-client.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { expectSameBytes } from "./helpers/same-bytes.js";
@@ -1937,6 +1940,86 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
       expect(repo.getById(notice)!.lastNudgeResult).toBe("ok");
       expect(await findingsFor(notice)).toHaveLength(0);
       expect(result.findings).not.toContainEqual(expect.objectContaining({ qitemId: notice }));
+    } finally {
+      deliver.mockRestore();
+      classify.mockRestore();
+    }
+  });
+
+  // OpenRig's standing instructions for a network, the notice a seat gets when it joins one, are information to read, as
+  // the roster-ready notice is: no finding is filed about them, their waiting view promises no sweep, and the sweep
+  // leaves them as they are, given or read. A row that only looks like them is work like any other.
+  /** The notice as the connector gives it (giveNetworkInstructions), from a hub that doesn't offer the network's guidance. */
+  async function networkNotice(dest = "worker@r"): Promise<string> {
+    const binding = { id: "netb-00000000000000000001", nodeId: "node-1", connectionId: "con_01", networkId: "net01",
+      hubSeat: "member@net01", installationId: null } as unknown as NetworkBinding;
+    const given = await giveNetworkInstructions({ db, queueRepo: repo }, binding, {} as HubSession, dest);
+    expect(given).toEqual({ id: expect.stringMatching(/^qitem-network-instructions-[0-9a-f]{16}-[0-9a-f]{8}$/) });
+    return given.id!;
+  }
+
+  it("OpenRig's network instructions, unclaimed past the age, get no finding and no promised sweep; an ordinary row does", async () => {
+    const notice = await networkNotice();
+    const control = await mkRow();
+    ageCreated(notice, 120);
+    ageCreated(control.qitemId, 120);
+    expect(repo.waitingView(control.qitemId)!.nextBackstop.mechanism).toBe("queue-stuck-sweep:unclaimed");
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(await findingsFor(notice)).toHaveLength(0);
+    expect(await findingsFor(control.qitemId)).toHaveLength(1);
+    expect(repo.waitingView(notice)!.nextBackstop).toMatchObject({ owner: "worker@r", dueAt: null, intervalSeconds: null,
+      mechanism: expect.stringMatching(/^none \(OpenRig's standing instructions for a network: information to read/) });
+    // Still given, not read: the sweep neither claims nor closes them.
+    expect(repo.getById(notice)!.state).toBe("pending");
+    expect(repo.getById(notice)!.claimedAt ?? null).toBeNull();
+  });
+
+  it("a row that only looks like OpenRig's network instructions still gets its finding", async () => {
+    const real = repo.getById(await networkNotice())!;
+    const words = { destinationSession: "worker@r", summary: real.summary, body: real.body, tags: real.tags ?? [] };
+    const lookAlikes = [
+      // Their id's shape, from another sender: any seat can choose a row's id.
+      await repo.create({ ...words, qitemId: "qitem-network-instructions-0123456789abcdef-01234567", sourceSession: "sender@r" }),
+      // Their tags and words on another sender's row.
+      await repo.create({ ...words, sourceSession: "sender@r" }),
+      // From OpenRig, with their tags and words, under an id they're never given.
+      await repo.create({ ...words, qitemId: "qitem-network-instructions-unrecognized", sourceSession: OPENRIG_SENDER }),
+    ];
+    for (const id of [real.qitemId, ...lookAlikes.map((row) => row.qitemId)]) ageCreated(id, 120);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(await findingsFor(real.qitemId)).toHaveLength(0);
+    for (const row of lookAlikes) expect(await findingsFor(row.qitemId)).toHaveLength(1);
+  });
+
+  it("an unclaimed finding filed about OpenRig's network instructions before this change closes, naming why", async () => {
+    const id = await networkNotice();
+    // Before the exemption the sweep treated the notice as work. Model that state as the roster-ready case does: file the
+    // finding while the row's source isn't OpenRig, then give it back OpenRig's source.
+    db.prepare("UPDATE queue_items SET source_session = ? WHERE qitem_id = ?").run("sender@r", id);
+    ageCreated(id, 120);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    const [finding] = await findingsFor(id);
+    expect(finding).toMatchObject({ state: "pending" });
+    db.prepare("UPDATE queue_items SET source_session = ? WHERE qitem_id = ?").run(OPENRIG_SENDER, id);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+    const closing = repo.transitionLog.listForQitem(finding!.qitemId).at(-1)!;
+    expect(closing.transitionNote).toContain("OpenRig's standing instructions for a network: information to read, not work");
+  });
+
+  it("OpenRig's network instructions whose wake was recorded unroutable before their seat's pane was bound are still woken", async () => {
+    const notice = await networkNotice();
+    setNudgeResult(notice, "unroutable:no-pane", new Date(Date.now() - 10 * 60_000));
+    const classify = vi.spyOn(repo, "classifyDestinationOf").mockReturnValue({ class: "pane-bound" } as ReturnType<typeof repo.classifyDestinationOf>);
+    // Only the external wake is fake; the sweep's selection and its writes are real.
+    const deliver = vi.spyOn(repo, "deliverWakeForSuccessor").mockImplementation(async (id) => {
+      repo.recordNudgeAttempt(id, "ok");
+    });
+    try {
+      await runSweep({ resolveOrchestrator: () => "orch@r" });
+      expect(deliver).toHaveBeenCalledWith(notice, "worker@r", true, OPENRIG_SENDER);
+      expect(repo.getById(notice)!.lastNudgeResult).toBe("ok");
+      expect(await findingsFor(notice)).toHaveLength(0);
     } finally {
       deliver.mockRestore();
       classify.mockRestore();

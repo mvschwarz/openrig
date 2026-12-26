@@ -9,14 +9,16 @@ function fixture(){vi.spyOn(console,'log').mockImplementation(()=>{});vi.spyOn(c
 it('manual request allows 240s HTTP ceiling and skip-map applies only to this invocation',async()=>{const f=fixture();await f.cmd.parseAsync(['node','rig','writer@demo','--skip-map']);expect(f.post).toHaveBeenCalledWith('/api/compaction/trigger',{session:'writer@demo',skipMap:true},expect.objectContaining({timeoutMs:240000}));});
 it('ordinary manual request does not implicitly skip the map',async()=>{const f=fixture();await f.cmd.parseAsync(['node','rig','writer@demo']);expect(f.post.mock.calls[0]?.[1]).toEqual({session:'writer@demo'});});
 it('state is read-only; cancel does not trigger',async()=>{const f=fixture();await f.cmd.parseAsync(['node','rig','writer@demo','--state']);expect(f.post).not.toHaveBeenCalled();expect(f.get).toHaveBeenCalledWith('/api/compaction/state?session=writer%40demo',{headers:terminalAuthHeaders()});const g=fixture();await g.cmd.parseAsync(['node','rig','writer@demo','--cancel']);expect(g.post.mock.calls[0]?.[0]).toBe('/api/compaction/cancel');});
+it('rearm posts its own operation without triggering compaction',async()=>{const f=fixture();await f.cmd.parseAsync(['node','rig','writer@demo','--rearm']);expect(f.post.mock.calls[0]?.[0]).toBe('/api/compaction/rearm');expect(f.get).not.toHaveBeenCalled();});
 it('contradictory explicit actions do not contact daemon',async()=>{const f=fixture();await f.cmd.parseAsync(['node','rig','writer@demo','--cancel','--skip-map']);expect(f.post).not.toHaveBeenCalled();expect(f.get).not.toHaveBeenCalled();expect(process.exitCode).toBe(1);});
+it.each(['--state','--cancel','--skip-map'])('rearm with %s does not contact daemon',async(flag)=>{const f=fixture();await f.cmd.parseAsync(['node','rig','writer@demo','--rearm',flag]);expect(f.post).not.toHaveBeenCalled();expect(f.get).not.toHaveBeenCalled();expect(process.exitCode).toBe(1);});
 
 // Exercise command -> actual client -> authenticated route without a listener.
 it('state and cancel reach an authenticated daemon; a missing bearer stays rejected',async()=>{
  vi.stubEnv('OPENRIG_TERMINAL_BEARER_TOKEN','synthetic-compaction-test-token');
  const app=new Hono();const records:{path:string;status:number;authorized:boolean}[]=[];
  app.use('*',async(c,next)=>{
-  c.set('compactionEnforcer' as never,{getManualCompactionState:()=>null,getPreparationState:()=>({status:'waiting'}),getStrandedCompaction:()=>null,getOwedRestore:()=>null,getPreparationNotice:()=>null,getLiveConversationDelay:()=>null,cancelPreparation:()=>({status:'stopped'})} as never);
+  c.set('compactionEnforcer' as never,{getManualCompactionState:()=>null,getAutomaticThresholdLatch:()=>false,getPreparationState:()=>({status:'waiting'}),getStrandedCompaction:()=>null,getOwedRestore:()=>null,getPreparationNotice:()=>null,getUnconfirmedCompaction:()=>null,getLiveConversationDelay:()=>null,cancelPreparation:()=>({status:'stopped'}),hasUnsavedRecord:()=>false} as never);
   c.set('sessionTransport' as never,{resolveSessions:async()=>({ok:true,sessions:['writer@demo']})} as never);await next();
  });
  app.route('/api/compaction',compactionRoutes({bearerToken:'synthetic-compaction-test-token'}));

@@ -1,0 +1,53 @@
+/* Work for a person's library (web/places/work/library.mjs): the progress line, each line's row (its label, words and source, then
+   "Not right?"), the toast at the main area's foot, and a Code session in the drawer. The kit's parts (.or-chip.mono, .or-act, .or-link,
+   .or-notice, .or-crumbs, .or-dot) on its tokens; this is only the rows' own layout. */
+.lib-page{max-width:900px}
+.lib-progress{display:flex;align-items:center;gap:10px;margin:0;padding-bottom:10px;box-shadow:inset 0 -1px 0 var(--or-line);color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.lib-first{margin:4px 0}
+.lib-offer{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.lib-h2{margin:8px 0 0;font:500 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans)}
+.lib-h2 a{color:var(--or-text);text-decoration:none}
+.lib-h2 a:hover{text-decoration:underline;text-underline-offset:3px}
+.lib-thread{display:flex;flex-direction:column;gap:8px}
+.lib-rows{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.lib-row{display:grid;grid-template-columns:72px minmax(0,1fr) auto;gap:4px 12px;align-items:baseline;padding:12px 14px;border-radius:var(--r8);background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line)}
+.lib-lab{justify-self:start}
+.lib-lab.done{color:var(--or-ok)}
+.lib-lab.open{color:var(--or-wait)}
+.lib-lab.next{color:var(--prop)}
+.lib-body{display:flex;flex-direction:column;gap:2px;min-width:0}
+.lib-text{color:var(--or-text);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans);overflow-wrap:anywhere}
+.lib-meta{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);overflow-wrap:anywhere}
+.lib-fix{position:relative;display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+/* "Not right?": the quietest thing in the row. Muted and not underlined at rest; underlined on hover and on keyboard focus. */
+.lib-nr{font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);color:var(--or-muted);text-decoration:none;text-underline-offset:3px}
+.lib-nr:hover,.lib-nr:focus-visible{color:var(--or-text-2);text-decoration:underline;text-decoration-thickness:1px}
+.lib-nr[aria-expanded="true"]{color:var(--or-text)}
+.lib-menu{display:flex;flex-direction:column;gap:2px;min-width:160px;padding:4px;border-radius:var(--r4);background:var(--or-raised);box-shadow:inset 0 0 0 1px var(--or-line)}
+.lib-menu > button{appearance:none;border:0;background:none;text-align:left;padding:4px 8px;border-radius:var(--r4);color:var(--or-text);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);cursor:pointer}
+.lib-menu > button:hover,.lib-menu > button:focus-visible{background:var(--or-panel);outline:none}
+.lib-menu > .lib-back{color:var(--or-muted)}
+.lib-menuhead{margin:0;padding:4px 8px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.lib-menu.editing{min-width:min(360px,70vw);gap:8px;padding:8px}
+.lib-edit{width:100%;box-sizing:border-box;padding:6px 8px;border:0;border-radius:var(--r4);background:var(--or-base);color:var(--or-text);box-shadow:inset 0 0 0 1px var(--or-line);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.lib-edit:focus-visible{outline:var(--or-focus);outline-offset:2px}
+.lib-editacts{display:flex;align-items:center;gap:12px}
+@media (max-width:560px){.lib-row{grid-template-columns:minmax(0,1fr)}.lib-fix{align-items:flex-start}}
+/* "Got it…" with Undo: the last thing in the main area, at its foot. */
+.lib-toast-host{position:sticky;bottom:0;margin-top:auto;padding:12px 26px;pointer-events:none}
+.lib-toast{display:inline-block;margin:0;pointer-events:auto;background:var(--or-raised)}
+.lib-toast p{margin:0}
+/* A Code session in the drawer: who said it, then their words; the cited part ruled. */
+.lib-sess{display:flex;flex-direction:column;gap:12px;padding:16px 20px}
+.lib-msgs{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px}
+.lib-msg{display:flex;flex-direction:column;gap:2px;padding-left:12px;box-shadow:inset 2px 0 0 var(--or-line)}
+.lib-msg.cited{box-shadow:inset 2px 0 0 var(--accent)}
+.lib-who{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.lib-msg.you .lib-who{color:var(--or-text-2)}
+.lib-say{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--or-text);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.lib-sessline{margin:0}
+.lib-linkbtn{font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.lib-linkbtn:disabled{color:var(--or-muted);cursor:default}
+/* The session beside a library page: the drawer sits over the page's right side, so the main area keeps that much room on its right
+   while it's open (and none when it's closed). Work's library pages only; the drawer's width is studio.css's #viewer one. */
+@media (min-width:768px){openrig-shell:has(> or-drawer#viewer[open]) > .vmain:has(.lib-page){padding-right:min(440px,100%);box-sizing:border-box}}

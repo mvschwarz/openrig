@@ -61,10 +61,11 @@ function mockTmux(overrides?: Partial<{
   } as unknown as TmuxAdapter;
 }
 
-function createApp(deps: { sessionTransport: SessionTransport; outboxHandler?: OutboxHandler }): Hono {
+function createApp(deps: { sessionTransport: SessionTransport; outboxHandler?: OutboxHandler; db?: Database.Database }): Hono {
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("sessionTransport" as never, deps.sessionTransport);
+    if (deps.db) c.set("db" as never, deps.db);
     if (deps.outboxHandler) c.set("outboxHandler" as never, deps.outboxHandler);
     await next();
   });
@@ -168,7 +169,7 @@ describe("transport routes", () => {
   function outboxRows(): Array<Record<string, unknown>> {
     return db.prepare("SELECT * FROM outbox_entries ORDER BY rowid").all() as Array<Record<string, unknown>>;
   }
-  function sendApp() {
+  function sendApp(withDb = false) {
     // createFullTestDb excludes 027 (outbox is not on the shared core edge — P24); migrate it inline,
     // plus the 067 identity_provenance column (outbox part), so the auto-record can stamp the era.
     migrate(db, [outboxEntriesSchema]);
@@ -176,7 +177,14 @@ describe("transport routes", () => {
       .some((c) => c.name === "identity_provenance");
     if (!hasProv) db.exec("ALTER TABLE outbox_entries ADD COLUMN identity_provenance TEXT");
     const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux() });
-    return createApp({ sessionTransport: transport, outboxHandler: new OutboxHandler(db) });
+    return createApp({ sessionTransport: transport, outboxHandler: new OutboxHandler(db), ...(withDb ? { db } : {}) });
+  }
+  /** An active network binding for dev-impl@my-rig on `network`: this machine is on that network. */
+  function onNetwork(network: string) {
+    const node = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.impl'").get() as { id: string }).id;
+    const at = new Date().toISOString();
+    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at, network_id)
+      VALUES ('netb-19', ?, 'dev-impl@my-rig', 'https://hub.example/mcp', 'dev-impl@my-rig@host-self-19', 'active', ?, ?, ?)`).run(node, at, at, network);
   }
 
   it("A3 — a DERIVED send auto-records exactly ONE outbox row (sender=derived actor, provenance=transport:v1)", async () => {
@@ -254,6 +262,52 @@ describe("transport routes", () => {
       });
       expect(res.status).toBe(200);
       expect(outboxRows()[0]!["sender_session"]).toBe("orch@my-rig");
+    } finally { setSelfHostId(prior); }
+  });
+
+  // A seat at this machine's own location is this machine's. A sender that hasn't learned this
+  // machine's id sends the address whole (rig send --host). Red before: "No local rig my-rig@host-self-19", recorded, not
+  // delivered. Another location keeps today's outcome.
+  it("#19 — a send to a seat at THIS daemon's own location, with or without its network, is delivered here; another location or network isn't", async () => {
+    seedRig();
+    const prior = getSelfHostId();
+    setSelfHostId("host-self-19");
+    try {
+      const app = sendApp(true);
+      onNetwork("net-19");
+      const send = (session: string) => app.request("/api/transport/send", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+        body: JSON.stringify({ session, text: "from a machine that hasn't learned this one's id" }) });
+      expect((await send("dev-impl@my-rig@host-self-19")).status).toBe(200);
+      // With this machine's network after it, the same seat.
+      expect((await send("dev-impl@my-rig@host-self-19@net-19")).status).toBe(200);
+      expect(outboxRows()).toEqual([expect.objectContaining({ destination_session: "dev-impl@my-rig", delivery_state: "delivered" }),
+        expect.objectContaining({ destination_session: "dev-impl@my-rig", delivery_state: "delivered" })]);
+      // Another location, or a network this machine isn't on, keeps today's outcome.
+      for (const session of ["dev-impl@my-rig@host-other", "dev-impl@my-rig@host-self-19@net-other", "dev-impl@my-rig@host-other@net-19"]) {
+        const elsewhere = await (await send(session)).json() as { sent?: boolean };
+        expect(elsewhere.sent).not.toBe(true);
+      }
+      expect(outboxRows().filter((r) => r["delivery_state"] === "delivered")).toHaveLength(2);
+    } finally { setSelfHostId(prior); }
+  });
+
+  it("#19 — a capture of a seat at THIS daemon's own location, with or without its network, reads it here; another location or network isn't found", async () => {
+    seedRig();
+    const prior = getSelfHostId();
+    setSelfHostId("host-self-19");
+    try {
+      const transport = new SessionTransport({ db, rigRepo, sessionRegistry,
+        tmuxAdapter: mockTmux({ hasSession: async (name: string) => name === "dev-impl@my-rig" }) });
+      const app = createApp({ sessionTransport: transport, db });
+      onNetwork("net-19");
+      const capture = (session: string) => app.request("/api/transport/capture", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session }) });
+      // Red before: 404, "Session 'dev-impl@my-rig@host-self-19' not found".
+      expect((await capture("dev-impl@my-rig@host-self-19")).status).toBe(200);
+      expect((await capture("dev-impl@my-rig@host-self-19@net-19")).status).toBe(200);
+      expect((await capture("dev-impl@my-rig@host-other")).status).toBe(404);
+      expect((await capture("dev-impl@my-rig@host-self-19@net-other")).status).toBe(404);
     } finally { setSelfHostId(prior); }
   });
 
@@ -1042,6 +1096,89 @@ describe("transport routes", () => {
         actorSession: "orch@my-rig",
       });
     }
+  });
+
+  // Raw JSON, so a number too large for a double (1e999, read as Infinity) reaches the route as sent.
+  it.each([
+    ['"waitForIdleMs": -5'],
+    ['"waitForIdleMs": 0'],
+    ['"waitForIdleMs": "soon"'],
+    ['"waitForIdleMs": null'],
+    ['"waitForIdleMs": 1e999'],
+    ['"waitForIdleMs": 1000, "force": true'],
+  ])("POST /broadcast answers {%s} the way /send does, once, before any seat is sent to", async (wait) => {
+    seedRig();
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux({ sendText }) });
+    const broadcastSpy = vi.spyOn(transport, "broadcast");
+    const sendSpy = vi.spyOn(transport, "send");
+    const app = createApp({ sessionTransport: transport });
+    const post = (path: string, target: string) => app.request(`/api/transport/${path}`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" }, body: `{${target}, "text": "hello", ${wait}}` });
+
+    const single = await post("send", '"session": "dev-impl@my-rig"');
+    const fanOut = await post("broadcast", '"sessions": ["dev-impl@my-rig", "dev-qa@my-rig"]');
+
+    expect(single.status).toBe(400);
+    expect(fanOut.status).toBe(400);
+    const answer = await fanOut.json();
+    expect(answer).toMatchObject({ ok: false, reason: "invalid_wait_for_idle" });
+    expect(answer).toEqual(await single.json());
+    expect(broadcastSpy).not.toHaveBeenCalled();
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no reason", {}],
+    ["a blank reason", { reason: "   " }],
+    ["a reason that is not text", { reason: 42 }],
+  ])("POST /broadcast with dangerouslyInteract and %s still sends, and records and reports that no reason was given", async (_label, given) => {
+    seedRig();
+    const eventBus = new EventBus(db);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus });
+    agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "Stop" });
+    const typed: string[] = [];
+    const tmux = mockTmux({ sendText: async (_target, text) => { typed.push(text); return { ok: true }; } });
+    const app = createApp({ sessionTransport: new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, agentActivityStore }) });
+
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ sessions: ["dev-impl@my-rig", "dev-qa@my-rig"], text: "hello", dangerouslyInteract: true, ...given }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { sent: number; results: Array<{ sessionName: string; warning?: string }> };
+    expect(body.sent).toBe(2);
+    expect(typed).toEqual(["hello", "hello"]);
+    for (const result of body.results) expect(result.warning).toContain("No reason was given for --dangerously-interact.");
+    const audit = (db.prepare("SELECT payload FROM events WHERE type = 'transport.prompt_override'").all() as Array<{ payload: string }>)
+      .map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+    expect(audit).toHaveLength(2);
+    for (const row of audit) expect(row).toMatchObject({ actorSession: "orch@my-rig", noReasonGiven: true });
+  });
+
+  it("POST /broadcast with dangerouslyInteract and a reason records the reason and reports no missing one", async () => {
+    seedRig();
+    const eventBus = new EventBus(db);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus });
+    agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "Stop" });
+    const app = createApp({ sessionTransport: new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux(), eventBus, agentActivityStore }) });
+
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ sessions: ["dev-impl@my-rig"], text: "hello", dangerouslyInteract: true, reason: "drive the stuck prompt" }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { sent: number; results: Array<{ warning?: string }> };
+    expect(body.sent).toBe(1);
+    expect(body.results[0]!.warning ?? "").not.toContain("No reason was given");
+    const audit = (db.prepare("SELECT payload FROM events WHERE type = 'transport.prompt_override'").all() as Array<{ payload: string }>)
+      .map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ overrideReason: "drive the stuck prompt" });
+    expect(audit[0]).not.toHaveProperty("noReasonGiven");
   });
 
   it("POST /broadcast includes external_cli targets as explicit transport_unavailable failures", async () => {

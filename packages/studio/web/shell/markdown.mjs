@@ -1,0 +1,161 @@
+// Marked supplies the grammar; every URL and HTML token is handled here. Only resolved local image references load inline; raw HTML stays text.
+import { withBack } from "./back.mjs";
+import "./vendor/marked/marked.min.js";
+import { esc, qs } from "./html.mjs";
+const M = globalThis.marked;
+/** A path to one of Studio's own pages (the Press's link shapes: server/places/lib/press.mjs). */
+// The same places as a Press page's frame (server/places/lib/press-read.mjs, the registry's places), so a post and a page link the same.
+export const STUDIO_PATH = /^\/(?:home|needs|work|agents|people|files|apps|accounts|settings)(?=[/?#]|$)[^\s\\]*$/;
+// studioFallback (an agent's text: Needs you's card body, Work's How it ended) links only addresses a place really opens: a Work item or
+// decision, a code result's change (/work/change/<repo>@<base>..<revision>), a Needs you ref, an app, an agent, a Press piece. Any other path that isn't a file reads "(not available)", never a dead Studio
+// page (e.g. /home/ubuntu/app/report.md used to link Home's "nothing at this address").
+export const FALLBACK_PATH = /^\/(?:work\/(?:item|decision)\/[A-Za-z0-9][\w.:-]{0,160}|work\/change\/[A-Za-z0-9][\w.\/-]{0,200}@(?:[0-9a-f]{7,64}\.\.)?[0-9a-f]{7,64}|needs(?:\/[A-Za-z0-9][\w-]{0,160})?(?:\?ref=[\w#-]{1,40})?|apps\/[A-Za-z0-9][\w-]{0,80}|agents\/[^\s/?#]{1,200}|home\/\d{4}-\d{2}-\d{2}(?:\/(?:front-page|journals\/[\w-]{1,80}|posts\/[\w.-]{1,120}))?)(?:[?#][^\s\\]*)?$/;
+/** One app in Apps (/apps/<id>): a Studio link wherever a lead's Markdown is drawn (Conversation, Needs you, Work), since the hand-over
+ *  skill tells leads to link what they made this way. No file path starts with /apps/, so it never shadows a file. */
+export const APP_PATH = /^\/apps\/[a-z0-9][a-z0-9-]{0,63}(?:[/?#][^\s\\]*)?$/;
+/** No path segment is "." or ".." (as typed or percent-encoded): a link into Studio lands on the route it names, never one a browser would
+ *  resolve to elsewhere (/apps/x/../../api/files/raw would reach an API). The query and fragment are left as they are. */
+export const noDotSegments = (href) => String(href).split(/[?#]/, 1)[0].split("/").every((seg) => {
+  let d = seg; try { d = decodeURIComponent(seg); } catch { return false; }
+  return d !== "." && d !== "..";
+});
+/** A link into Studio: the route shape and no dot segments. */
+const studioRoute = (href, re) => re.test(href) && noDotSegments(href);
+const unavailable = (label) => `${label} <span class="gone">(not available)</span>`;
+// An explicit trailing slash names a folder. It opens the full Files tree, never a file quick view or an automatic image request.
+const folderRef = (href) => { try { return decodeURIComponent(String(href).split(/[?#]/, 1)[0]).endsWith("/"); } catch { return false; } };
+const fragmentOf = (href) => { try { return decodeURIComponent(href.includes("#") ? href.slice(href.indexOf("#") + 1) : ""); } catch { return ""; } };
+function external(href) {
+  if (!/^https?:/i.test(href)) return null;
+  try { const u = new URL(href); return ["http:", "https:"].includes(u.protocol) && u.hostname ? u.href : null; } catch { return null; }
+}
+/** A file's leading YAML front matter ('---' ... '---' or '...'): { meta, body }. Only a file has it; a message never does. */
+export function frontMatter(src) {
+  const s = String(src ?? "");
+  const m = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(s);
+  return m ? { meta: m[1], body: s.slice(m[0].length) } : { meta: null, body: s };
+}
+/** How long one link's availability check may take before its link is left as plain text. */
+export const RESOLVE_MS = 4000;
+const SLOW = Symbol("slow");
+/** A request's signal that the page's own signal or a time limit aborts, plus a promise that settles with SLOW at the limit (for a ctx.api
+ *  that doesn't honour its signal) and whether the limit fired. @param {AbortSignal | undefined} signal @param {number} ms */
+export function limited(signal, ms) {
+  const ac = new AbortController(); let fired = false;
+  const late = new Promise((ok) => { const t = setTimeout(() => { fired = true; ac.abort(); ok(SLOW); }, ms); ac.signal.addEventListener("abort", () => clearTimeout(t), { once: true }); });
+  if (signal?.aborted) ac.abort(); else signal?.addEventListener("abort", () => ac.abort(), { once: true });
+  return { signal: ac.signal, late, done: () => fired, SLOW };
+}
+/** A bare absolute path in an agent's text (e.g. /home/ubuntu/media/page-2.png) as a Markdown link, resolved like any other. Paths inside code
+ *  or an existing link are left alone. `found` collects the paths it made links of (the caller's pathLinks: unresolved, they stay text).
+ *  @param {unknown} text @param {Set<string>} [found] */
+export const withPaths = (text, found) => String(text ?? "").split(/(```[\s\S]*?```|`[^`\n]*`)/).map((part, i) => i % 2 ? part
+  : part.replace(/(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/gm, (all, pre, p) => {
+    if (pre === "(") return all;
+    found?.add(p);
+    return `${pre}[${p}](<${p}>)`;
+  })).join("");
+// breaks: a single line break shows as a break. Messages use it: people and agents write short lines on purpose (lists, steps, addresses),
+// and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
+/**
+ * @param {string} src
+ * @param {{ ctx?: { href(target: Record<string, any>): string }, file?: { root: string, path: string } | null, toFile?: (f: { root: string, path: string }) => string, signal?: AbortSignal, cache?: Map<string, any>, breaks?: boolean, studioLinks?: boolean, studioFallback?: boolean, appLinks?: boolean, back?: string | null, quiet?: boolean, seat?: string, pathLinks?: boolean | null, localFiles?: boolean }} [opts]
+ * @returns {Promise<string>} escape-first HTML
+ */
+export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href({ file: f }), signal, cache = new Map(), breaks = false, studioLinks = false, studioFallback = false, appLinks = true, back = null, quiet = false, seat = null, pathLinks = false, localFiles = true, resolveMs = RESOLVE_MS } = {}) {
+  const parser = new M.Marked({ gfm: true, breaks });
+  // A SPEC's front matter rendered as a giant heading (its closing '---' made the YAML a
+  // setext heading). In a file, it's a quiet metadata block above the document instead.
+  const fm = file ? frontMatter(src) : { meta: null, body: String(src ?? "") };
+  // pathLinks (an agent's own messages: the operator handed over /home/<you>/my-site/index.html as text): a bare
+  // absolute path that names a file in Files becomes its Files link; one that doesn't stays as written, never "(not available)".
+  const bare = new Set();
+  if (pathLinks && !file) fm.body = withPaths(fm.body, bare);
+  const meta = fm.meta !== null && fm.meta.trim() ? `<pre class="md-meta" aria-label="File details">${esc(fm.meta)}</pre>` : "";
+  const tokens = parser.lexer(fm.body);
+  const hrefs = new Set(); parser.walkTokens(tokens, (t) => { if (t.type === "link" || t.type === "image") hrefs.add(String(t.href ?? "")); });
+  const links = new Map(), pending = [...hrefs];
+  // Four same-origin, read-only availability checks at once. The cache is per render, never a later file state or another viewer.
+  await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
+    for (;;) {
+      const href = pending.shift(); if (href === undefined || signal?.aborted) return;
+      // An app (/apps/<id>) is a link into this Studio's Apps (appLinks false: another machine's text, whose apps aren't this Studio's).
+      if (appLinks && studioRoute(href, APP_PATH)) { links.set(href, { studio: href }); continue; }
+      // studioLinks (a Press post, which Studio writes itself): a Studio path (/needs?ref=ND-0141, /home/<date>/journals/<ws>) is a link into
+      // Studio, never a file lookup.
+      if (studioLinks && studioRoute(href, STUDIO_PATH)) { links.set(href, { studio: withBack(href, back) }); continue; }
+      // studioFallback (an agent's text, as Work's How it ended): a real file wins, since /home/... is also how a box's files are named. The
+      // file is looked up first, and the Studio route is used only when there's none.
+      const studioPath = studioFallback && studioRoute(href, FALLBACK_PATH);
+      const ext = external(href);
+      if (ext) { links.set(href, { external: ext }); continue; }
+      // An email address (GFM autolinks it as mailto:) or another non-web scheme is text, not a missing file: no "(not available)" after it
+      // (a commit author's address read "sam.rivera@example.test (not available)").
+      if (/^mailto:/i.test(href)) { links.set(href, { text: true }); continue; }
+      if (!href || href.startsWith("//") || /[\\\0]/.test(href) || /^[a-z][a-z0-9+.-]*:/i.test(href) && !/\.[a-z0-9]+:\d+(?::\d+)?(?:#.*)?$/i.test(href)) { links.set(href, null); continue; }
+      // localFiles false (another machine's text): its paths name that machine's files, never this Studio's, so a link or image path is its
+      // words, unchecked and never loaded (a path that also existed here opened this machine's file).
+      if (!localFiles) { links.set(href, { text: true, target: href }); continue; }
+      const key = JSON.stringify([file?.root, file?.path, href, file ? null : seat]);
+      if (!cache.has(key) && cache.size >= 128) { links.set(href, { unchecked: true }); continue; }
+      if (!cache.has(key)) cache.set(key, (async () => {
+        // A check that doesn't answer within resolveMs leaves the link as plain text (SLOW). One hung check used to hold the whole render,
+        // and with it an agent's Conversation, at "Loading the conversation…".
+        // The limit also cancels the request: a hung server must not keep a connection per check (a browser has ~6 per host).
+        const { signal: within, late, done } = limited(signal, resolveMs);
+        try {
+          // seat: a conversation's own agent, whose working folder a bare name like "index.html" is read from (host.mjs seatFolder).
+          const ask = (/** @type {boolean} */ bySeat) => Promise.race([ctx.api(`/api/studio/files/resolve${qs({ target: href, root: file?.root ?? "", path: file?.path ?? "", entry: folderRef(href) ? "1" : "", ...(!file && seat && bySeat ? { seat } : {}) })}`, { signal: within }), late]);
+          const fileOf = (/** @type {any} */ r) => (r && r.ok !== false && r.file && typeof r.file.root === "string" && typeof r.file.path === "string" ? r.file : null);
+          const r = await ask(true);
+          if (r === SLOW || done()) return SLOW;
+          // Not in the agent's own folder: as Files names it, from the Files roots (an agent links "pottery-site/muddy-paws/index.html" as
+          // Files shows it, while its own folder is elsewhere: it read "(not available)"). Inside the same time limit.
+          if (!fileOf(r) && !file && seat) { const again = await ask(false); if (again === SLOW || done()) return SLOW; return fileOf(again); }
+          return fileOf(r);
+        } catch { return done() ? SLOW : null; }
+      })());
+      const found = await cache.get(key);
+      if (found === SLOW) cache.delete(key);   // not kept: a later render checks again
+      links.set(href, found === SLOW ? { text: true } : !found && studioPath ? { studio: href } : { file: found });
+    }
+  }));
+  if (signal?.aborted) return "";
+  const renderer = new M.Renderer(), headingIds = new Map();
+  renderer.html = (html) => esc(html);
+  const link = (href, title, label) => {
+    const resolved = links.get(String(href));
+    if (resolved?.studio) return `<a class="lnkin" href="${esc(resolved.studio)}">${label}</a>`;
+    if (resolved?.external) return `<a class="lnkin" href="${esc(resolved.external)}" target="_blank" rel="noopener noreferrer">${label}<span class="vh"> (opens in a new tab)</span></a>`;
+    // Another machine's path: its words, then where it points when that isn't already the words.
+    if (resolved?.text) return resolved.target && resolved.target !== label ? `${label} <span class="muted">(${esc(resolved.target)})</span>` : label;
+    if (resolved?.unchecked) return `${label} <span class="gone">(not linked)</span>`;
+    // quiet (Needs you's cards): a reference to nothing here reads as written, with no "(not available)" after it.
+    if (!resolved?.file) return quiet || bare.has(String(href)) ? label : unavailable(label);
+    let dest = folderRef(href) ? ctx.href({ file: resolved.file }) : toFile(resolved.file);
+    const anchor = fragmentOf(String(href));
+    if (anchor) { const u = new URL(dest, "https://studio.invalid"); u.searchParams.set("anchor", anchor); dest = u.pathname + u.search; }
+    return `<a class="lnkin" href="${esc(dest)}">${label}</a>`;
+  };
+  renderer.link = link;
+  // Only a checked file in an existing Files root may load inline. External, missing, SVG and HTML references stay explicit links/text.
+  renderer.image = (href, title, text) => {
+    const f = links.get(String(href))?.file;
+    // Marked12 already escapes image-token text for its alt attribute (including quotes); escaping it twice changes what people hear.
+    const label = text || "Image";
+    if (!f || folderRef(href) || !/\.(?:png|jpe?g|gif|webp|avif)$/i.test(f.path)) return link(href, title, label);
+    return `<a class="lnkin" href="${esc(toFile(f))}"><img src="/api/studio/files/raw${esc(qs({ root: f.root, path: f.path }))}" alt="${label}" loading="lazy" decoding="async" style="display:block;max-width:100%;height:auto;max-height:480px;object-fit:contain"></a>`;
+  };
+  const table = renderer.table.bind(renderer);
+  renderer.table = (header, body) => `<div class="md-table" role="region" aria-label="Table" tabindex="0">${table(header, body)}</div>`;
+  renderer.heading = (text, level, raw) => {
+    const base = String(raw).toLowerCase().replace(/<[^>]*>/g, "").replace(/[^\p{L}\p{N}\s_-]/gu, "").trim().replace(/\s+/g, "-") || "heading";
+    const n = headingIds.get(base) ?? 0; headingIds.set(base, n + 1);
+    return `<h${level} id="${esc(base + (n ? "-" + n : ""))}">${text}</h${level}>\n`;
+  };
+  return `<div class="markdown">${meta}${parser.parser(tokens, { renderer, gfm: true, breaks })}</div>`;
+}
+export function scrollMarkdownAnchor(el) {
+  const anchor = new URLSearchParams(globalThis.location?.search ?? "").get("anchor");
+  if (anchor) [...el.querySelectorAll("[id]")].find((e) => e.id === anchor)?.scrollIntoView({ block: "start" });
+}

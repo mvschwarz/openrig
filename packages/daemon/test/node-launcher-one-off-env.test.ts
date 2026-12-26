@@ -4,6 +4,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { TmuxOptionDefaultsApplier } from "../src/domain/tmux-option-defaults.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
@@ -119,6 +120,112 @@ describe("NodeLauncher: a one-off --env stays with the first pane", () => {
     const warnings = (result.warnings ?? []).filter((w) => w.includes("--env setting"));
     expect(warnings.map((w) => w.match(/--env setting (\S+)/)![1]).sort()).toEqual(["ONLY_THIS_LAUNCH", "SHARED"]);
     expect(killSession).not.toHaveBeenCalled();
+  });
+
+  // #4372: a launch that fails after its terminal step still reports the warnings it had collected.
+  // The selection checks before the terminal step take calls 1-3; the 4th is right after it.
+  for (const [failingCheck, where] of [[5, "pane observation"], [6, "registration"], [7, "the registration transaction"]] as const) {
+    it(`a selection change at ${where} still reports the one-off that stays in the kept session`, async () => {
+      const { rig, node } = seed();
+      failOn = (call) => call.startsWith("set SHARED=");
+      let checks = 0;
+      const result = await launcher().launchNode(rig.id, "dev1-impl", {
+        env: { SHARED: "one-off-secret" }, expectedNodeId: node.id,
+        beforeEffect: () => true, beforeRegistration: () => ++checks < failingCheck,
+      });
+      expect(result).toMatchObject({ ok: false, code: "selection_changed_after_creation" });
+      expect(killSession).not.toHaveBeenCalled();
+      const warnings = (result.warnings ?? []).filter((w) => w.includes("--env setting SHARED"));
+      expect(warnings).toHaveLength(1);
+    });
+  }
+
+  it.each(["removed", "guard_target_unknown", "seat_target_unproven"] as const)("a database failure preserves the relevant warnings when cleanup returns %s", async (cleanup) => {
+    const { rig } = seed();
+    killSession.mockResolvedValue(cleanup === "removed"
+      ? { ok: true }
+      : { ok: false, code: cleanup, message: "Session left running" });
+    const sessionRegistry = new SessionRegistry(db);
+    vi.spyOn(sessionRegistry, "registerSession").mockImplementation(() => { throw new Error("disk full"); });
+    const tmux = {
+      createSession: async () => ({ ok: true as const }),
+      setSessionEnv: async (_s: string, key: string) => { if (key === "SHARED") throw new Error("no"); },
+      unsetSessionEnv: async () => {},
+      killSession, listPanes: async () => [], listSessions: async () => [], hasSession: async () => false,
+    } as unknown as TmuxAdapter;
+    const result = await new NodeLauncher({
+      db, rigRepo, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: tmux, sessionEnv: { OPENRIG_HOME: "/home" },
+      createFolder: () => { throw new Error("read-only"); },
+    }).launchNode(rig.id, "dev1-impl", { env: { SHARED: "one-off-secret" }, cwd: "/work/dev1", createCwd: true });
+    expect(result).toMatchObject({ ok: false, code: "db_error" });
+    expect(killSession).toHaveBeenCalledExactlyOnceWith("r01-dev1-impl");
+    expect(result.warnings).toEqual([
+      expect.stringContaining("working directory /work/dev1 couldn't be created"),
+      ...(cleanup === "removed" ? [] : [expect.stringContaining("--env setting SHARED")]),
+    ]);
+    expect(result.warnings?.join("\n")).not.toContain("one-off-secret");
+    expect(sessionRegistry.getSessionsForRig(rig.id)).toHaveLength(0);
+    expect(rigRepo.getRig(rig.id)!.nodes[0]!.binding).toBeNull();
+  });
+
+  it.each(["removed", "left running"] as const)("a database failure keeps the tmux server-option warning when the new session is %s", async (cleanup) => {
+    const { rig } = seed();
+    if (cleanup === "left running") killSession.mockResolvedValue({ ok: false, code: "guard_target_unknown", message: "Session left running" });
+    const sessionRegistry = new SessionRegistry(db);
+    vi.spyOn(sessionRegistry, "registerSession").mockImplementation(() => { throw new Error("disk full"); });
+    const tmux = {
+      createSession: async () => ({ ok: true as const }),
+      setSessionOption: async (_s: string, option: string) => option === "mouse"
+        ? { ok: false as const, code: "tmux_error", message: "mouse refused" } : { ok: true as const },
+      setServerOption: async (option: string) => option === "set-clipboard"
+        ? { ok: false as const, code: "tmux_error", message: "clipboard refused" } : { ok: true as const },
+      // Another seat's session stays on the same tmux server after this one is removed.
+      killSession, listPanes: async () => [], listSessions: async () => [{ name: "r01-other" }], hasSession: async () => false,
+    } as unknown as TmuxAdapter;
+    const tmuxOptionDefaults = new TmuxOptionDefaultsApplier({ tmuxAdapter: tmux, platform: "linux", hasCommand: () => false });
+    const result = await new NodeLauncher({
+      db, rigRepo, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: tmux, sessionEnv: { OPENRIG_HOME: "/home" },
+      tmuxOptionDefaults,
+    }).launchNode(rig.id, "dev1-impl");
+    expect(result).toMatchObject({ ok: false, code: "db_error" });
+    expect(killSession).toHaveBeenCalledExactlyOnceWith("r01-dev1-impl");
+    // Only a confirmed removal drops the warning about the removed session's own option.
+    expect(result.warnings).toEqual([
+      ...(cleanup === "removed" ? [] : ['tmux "mouse" option not set for r01-dev1-impl: mouse refused']),
+      'tmux "set-clipboard" server option not set: clipboard refused',
+    ]);
+  });
+
+  it("a selection change before terminal creation reports the folder note without creating a session", async () => {
+    const { rig, node } = seed();
+    const createSession = vi.fn(async () => ({ ok: true as const }));
+    const tmux = { createSession, killSession } as unknown as TmuxAdapter;
+    const createFolder = vi.fn(() => { throw new Error("read-only"); });
+    let checks = 0;
+    const result = await new NodeLauncher({
+      db, rigRepo, sessionRegistry: new SessionRegistry(db), eventBus: new EventBus(db), tmuxAdapter: tmux, sessionEnv: { OPENRIG_HOME: "/home" },
+      createFolder,
+    }).launchNode(rig.id, "dev1-impl", {
+      cwd: "/work/dev1", createCwd: true, expectedNodeId: node.id,
+      beforeEffect: () => true, beforeRegistration: () => ++checks < 3,
+    });
+    expect(result).toMatchObject({ ok: false, code: "selection_changed" });
+    expect(checks).toBe(3);
+    expect(createFolder).toHaveBeenCalledWith("/work/dev1");
+    expect(createSession).not.toHaveBeenCalled();
+    expect(killSession).not.toHaveBeenCalled();
+    expect(result.warnings).toEqual([expect.stringContaining("working directory /work/dev1 couldn't be created")]);
+  });
+
+  it("a failed terminal step after a folder-creation failure reports the folder note", async () => {
+    const { rig } = seed();
+    const tmux = { createSession: async () => ({ ok: false as const, code: "tmux_error", message: "no server" }), killSession } as unknown as TmuxAdapter;
+    const result = await new NodeLauncher({
+      db, rigRepo, sessionRegistry: new SessionRegistry(db), eventBus: new EventBus(db), tmuxAdapter: tmux, sessionEnv: { OPENRIG_HOME: "/home" },
+      createFolder: () => { throw new Error("read-only"); },
+    }).launchNode(rig.id, "dev1-impl", { cwd: "/work/dev1", createCwd: true });
+    expect(result).toMatchObject({ ok: false, code: "tmux_error" });
+    expect(result.warnings).toEqual([expect.stringContaining("working directory /work/dev1 couldn't be created")]);
   });
 
   it("a launch whose session could not be created removes nothing", async () => {

@@ -1,7 +1,7 @@
 name: Windows native CLI tests
 
 # Native Windows run of the CLI tests that exercise the Windows-only paths of `rig file copy`
-# (local copy without rsync), `rig terminal open` (Windows Terminal view of psmux seats) and
+# (local and SFTP copy without rsync), `rig terminal open` (Windows Terminal view of psmux seats) and
 # `rig ui open` (default browser). The native local-copy tests skip on Linux, so tests.yml never
 # runs them. This job needs no desktop, psmux download, daemon, team or credentials: the terminal
 # and browser tests inject the platform and the launcher, and the copy tests use temporary
@@ -33,10 +33,14 @@ on:
       - packages/cli/src/lib/file-transfer.ts
       - packages/cli/src/lib/local-entry-move.ts
       - packages/cli/src/lib/native-local-copy.ts
+      - packages/cli/src/lib/native-sftp-copy.ts
+      - packages/cli/src/lib/sftp-protocol.ts
       - packages/cli/src/terminal-window.ts
       - packages/cli/src/tmux-attachment.ts
       - packages/cli/test/file-command.test.ts
       - packages/cli/test/file-transfer.test.ts
+      - packages/cli/test/*sftp*.test.ts
+      - packages/cli/test/helpers/sftp-fault-proxy.cjs
       - packages/cli/test/native-local-copy-*.test.ts
       - packages/cli/test/terminal-window-windows-terminal.test.ts
       - packages/cli/test/ui.test.ts
@@ -107,6 +111,7 @@ jobs:
           test/native-local-copy-time-range.test.ts
           test/file-transfer.test.ts
           test/file-command.test.ts
+          sftp
           test/terminal-window-windows-terminal.test.ts
           test/ui.test.ts
       - name: Test ACP cancellation and adapter discovery
