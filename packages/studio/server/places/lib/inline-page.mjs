@@ -177,6 +177,19 @@ export function cssUrlSpans(css) {
   return out;
 }
 
+const UTF8 = /^utf-?8$/i;
+/** A stylesheet's or script's text as the browser would read it from a UTF-8 page, or null when that can't be preserved inline: a UTF-16
+ *  byte-order mark, bytes that aren't UTF-8, or (`declared`) another encoding the file or its tag names (a CSS @charset, a script's
+ *  charset). A UTF-8 byte-order mark is taken off, as the browser does: inline, it would be a character of the CSS or script.
+ *  @param {Uint8Array} b @param {string} [declared] */
+function assetText(b, declared = "") {
+  if (b.length >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))) return null;
+  if (declared.trim() && !UTF8.test(declared.trim())) return null;
+  let text; try { text = new TextDecoder("utf-8", { fatal: true }).decode(b); } catch { return null; }
+  const charset = /^@charset "([^"]*)";/.exec(text)?.[1];
+  return charset !== undefined && !UTF8.test(charset) ? null : text;
+}
+
 /**
  * The page with its own files inlined. `read(path, max)` gives a file's bytes by its path inside the page's folder (already checked by the
  * caller: inside the folder's real path), or null; it's asked at most INLINE_REFS_MAX times, and never once INLINE_TOTAL_MAX is spent. `max`
@@ -291,7 +304,8 @@ export async function inlinePage(html, read) {
         if (p && inlineType(p) === "text/css") {
           // Each stylesheet is expanded once; every link to it is still charged for what it adds.
           if (!linked.has(p)) {
-            const b = await get(p); const raw = b ? Buffer.from(b).toString("utf8") : null;
+            // Read as the browser reads it, or left a link when its own encoding can't be kept (assetText; CodeRabbit on #5536).
+            const b = await get(p); const raw = b ? assetText(b) : null;
             const x = raw !== null && raw.length <= INLINE_OUTPUT_MAX - added ? await cssUrls(raw, folderOf(p), INLINE_OUTPUT_MAX - added - raw.length) : null;
             linked.set(p, x ? { css: breakClose(x.text, "style"), n: x.n + 1 } : null);
           }
@@ -309,8 +323,8 @@ export async function inlinePage(html, read) {
       const type = (attrOf(t.attrs, "type")?.value ?? "").trim().toLowerCase();
       if (!t.attrs.some((a) => a.name.startsWith("on") || ["defer", "async", "integrity", "crossorigin"].includes(a.name)) && type !== "module") {
         const p = inlineRef(attrOf(t.attrs, "src")?.value ?? ""); const b = p && inlineType(p) === "text/javascript" ? await get(p) : null;
-        const js = b ? Buffer.from(b).toString("utf8") : "";
-        if (b && !/<!--|<\/?script/i.test(js) && js.length <= INLINE_OUTPUT_MAX - added) { out = `${rewrite(tagText, t.at, t.attrs, new Map(), new Set(["src"]))}${js}</script>`; n = 1; }
+        const js = b ? assetText(b, attrOf(t.attrs, "charset")?.value ?? "") : null;
+        if (b && js !== null && !/<!--|<\/?script/i.test(js) && js.length <= INLINE_OUTPUT_MAX - added) { out = `${rewrite(tagText, t.at, t.attrs, new Map(), new Set(["src"]))}${js}</script>`; n = 1; }
       }
     } else if (t.name === "style" && t.body) {
       const css = page.slice(t.body.from, t.body.to);

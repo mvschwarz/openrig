@@ -4073,7 +4073,9 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
           // A file whose size isn't said, or is past what may still be read (its own bound, or what's left of the page's), isn't read: it stays
           // a reference.
           const len = Number(a?.headers.get("content-length") ?? NaN);
-          if (!a?.ok || !Number.isFinite(len) || len > cap) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
+          // An answer that names a charset other than UTF-8 is read that way by the browser: it stays a reference (CodeRabbit on #5536).
+          const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(a?.headers.get("content-type") ?? "")?.[1];
+          if (!a?.ok || !Number.isFinite(len) || len > cap || (charset && !/^utf-?8$/i.test(charset))) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
           return readBounded(a, cap, until);
         };
         const bytes = gone ? null : await readBounded(r, INLINE_PAGE_MAX, until);
