@@ -3522,6 +3522,8 @@ export function queueRoutes(opts: {
       listLocalAttention: () => repo.listAttention({ state: ["pending", "in-progress", "blocked"] }) as unknown as AttentionItem[],
       listSubscriptions: () => (store ? store.listFeedHostSubscriptions() : []),
       loadRegistry: registryLoader,
+      // The context's fetch, as every other remote reader uses: it reaches a reverse-paired machine over its channel.
+      fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
     }, c.req.query("host"));
     return c.json(payload);
   });

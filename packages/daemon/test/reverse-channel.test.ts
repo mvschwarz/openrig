@@ -1,7 +1,7 @@
 // PROOF: a machine with no route in dials its home daemon and holds a reverse channel; the home serves its EXISTING
 // remote paths for that machine over it. Two daemons in one process on loopback:
-// - the HOME runs the real read-through edge, the real transport routes (Talk) and the real terminal relay, plus the
-//   channel route and context. Its registry has NO URL for the peer (a `transport: reverse` entry), and its outbound fetch
+// - the HOME runs the real read-through edge, the real transport routes (Talk), the real queue routes (Needs you's
+//   attention aggregate) and the real terminal relay, plus the channel route and context. Its registry has NO URL for the peer (a `transport: reverse` entry), and its outbound fetch
 //   is a spy that fails the test if the home ever dials anything: everything for the peer rides the channel.
 // - the PEER's own daemon is a stand-in on loopback (its /api/ps, /api/queue/list, /api/transport/send and /capture, and a
 //   terminal socket like terminal-remote-relay.test.ts's), with its own bearer. The peer's dialer is the real one.
@@ -11,8 +11,9 @@ import { createNodeWebSocket } from "@hono/node-ws";
 import { serve, type ServerType } from "@hono/node-server";
 import { hostReadThrough } from "../src/domain/hosts/read-through.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { queueRoutes } from "../src/routes/queue.js";
 import { registerTerminalWs } from "../src/routes/terminal-ws.js";
-import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { LOCAL_HOST_ID, setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,6 +31,9 @@ const LINK_TOKEN = PEER_LOCAL_TOKEN;
 process.env.MINI_LINK_TOKEN = LINK_TOKEN;
 /** A PNG's signature plus bytes that aren't valid UTF-8: decoding them as text would change them. */
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0xc3]);   // the home resolves its entry's bearer from its own environment, as for an http host
+/** An open question on each side, as each daemon's own attention read returns it. */
+const HOME_QUESTION = { qitemId: "home-ask", tier: "human-gate", destinationSession: "human-operator@external", summary: "Ship the home's change?" };
+const PEER_QUESTION = { qitemId: "peer-ask", tier: "human-gate", destinationSession: "human-operator@external", summary: "Ship the machine's change?" };
 const servers: ServerType[] = [];
 const listen = (app: Hono, inject: (s: ServerType) => void) => new Promise<number>((resolve) => {
   const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, (info) => resolve(info.port));
@@ -62,8 +66,9 @@ async function peerDaemon(): Promise<number> {
     await next();
   });
   app.get("/api/ps", async (c) => { if (holdRead) await holdRead; return c.json([{ rigId: "peer-rig", name: "peer-rig", nodeCount: 2 }]); });
-  app.get("/api/queue/list", (c) => c.json({ rows: [{ qitemId: "q1", destinationSession: c.req.query("destinationSession") }] }, 200,
-    { "X-OpenRig-Limit": c.req.query("limit") ?? "", "X-OpenRig-Truncated": "true" }));
+  app.get("/api/queue/list", (c) => c.req.query("attention") === "1" ? c.json([PEER_QUESTION])
+    : c.json({ rows: [{ qitemId: "q1", destinationSession: c.req.query("destinationSession") }] }, 200,
+      { "X-OpenRig-Limit": c.req.query("limit") ?? "", "X-OpenRig-Truncated": "true" }));
   app.get("/api/admin-only", (c) => c.json({ secret: "should never cross" }));
   app.get("/api/files/asset", (c) => {
     const m = /^bytes=(\d+)-(\d+)$/.exec(c.req.header("range") ?? "");
@@ -124,6 +129,9 @@ async function homeDaemon(): Promise<number> {
     c.set("remoteSocketImpl" as never, ((url: string) => { homeDialsOut.push(url); throw new Error("home must not open sockets out"); }) as never);
     // This home's local transport must never be used for the peer's seats.
     c.set("sessionTransport" as never, { resolveSessions: vi.fn(async () => ({ ok: false, code: "not_found", error: "not here" })), send: vi.fn(), capture: vi.fn() } as never);
+    // The home's own open question, and Needs you subscribed to both machines.
+    c.set("queueRepo" as never, { listAttention: () => [HOME_QUESTION] } as never);
+    c.set("settingsStore" as never, { listFeedHostSubscriptions: () => [{ hostId: "mini", enabled: true }, { hostId: "vps", enabled: true }] } as never);
     await next();
   });
   app.use("*", reverseChannelContext(hub));
@@ -134,6 +142,7 @@ async function homeDaemon(): Promise<number> {
   });
   registerTerminalWs(app, upgradeWebSocket as never, { bearerToken: null, remoteOpenTimeoutMs: 2_000 });
   app.route("/api/transport", transportRoutes());
+  app.route("/api/queue", queueRoutes());
   return listen(app, injectWebSocket as never);
 }
 
@@ -197,6 +206,24 @@ describe("reverse channel: what rides it", () => {
     // The host envelope was stripped; the machine's daemon saw the pairing token (its own operator token), as from a paired http home.
     expect(peerCalls.map((c) => c.path)).toEqual(["/api/ps", "/api/queue/list?destinationSession=dev%40lab&limit=1"]);
     expect(peerCalls.every((c) => c.authorization === `Bearer ${PEER_LOCAL_TOKEN}`)).toBe(true);
+  });
+
+  it("Needs you: the attention aggregate reads the machine's questions over its channel, beside local and the http host", async () => {
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    const all = await home("/api/queue/attention-aggregate");
+    expect(all.status).toBe(200);
+    expect(await all.json()).toEqual({
+      items: [{ ...HOME_QUESTION, hostId: LOCAL_HOST_ID }, { ...PEER_QUESTION, hostId: "mini" }],
+      hosts: [{ hostId: LOCAL_HOST_ID, status: "ok" }, { hostId: "mini", status: "ok" }, { hostId: "vps", status: "ok" }],
+    });
+    const one = await home("/api/queue/attention-aggregate?host=mini");
+    expect(one.status).toBe(200);
+    expect(await one.json()).toEqual({ items: [{ ...PEER_QUESTION, hostId: "mini" }], hosts: [{ hostId: "mini", status: "ok" }] });
+    // The machine answered its own attention read with the pairing token; the http host went out through the ordinary fetch.
+    expect(peerCalls.map((c) => c.path)).toEqual(["/api/queue/list?attention=1", "/api/queue/list?attention=1"]);
+    expect(peerCalls.every((c) => c.authorization === `Bearer ${PEER_LOCAL_TOKEN}`)).toBe(true);
+    expect(homeDialsOut).toEqual(["http://vps.test:7433/api/queue/list?attention=1"]);
   });
 
   it("an answer's bytes cross unchanged: an image (not UTF-8) arrives byte for byte, and JSON still arrives as text", async () => {
@@ -335,6 +362,21 @@ describe("reverse channel: offline and unknown outcomes", () => {
     expect(await send.json()).toMatchObject({ ok: false, outcome: "unavailable" });
     const term = await openTerminal("/api/terminal/dev%40lab?host=mini");
     expect(term.code).toBe(4503);
+    expect(peerCalls).toEqual([]);
+  });
+
+  it("with no channel: Needs you says the machine couldn't be checked, and still shows local and the http host", async () => {
+    expect(hub.isConnected("mini")).toBe(false);
+    const res = await home("/api/queue/attention-aggregate");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      items: [{ ...HOME_QUESTION, hostId: LOCAL_HOST_ID }],
+      hosts: [
+        { hostId: LOCAL_HOST_ID, status: "ok" },
+        { hostId: "mini", status: "unreachable", error: "host 'mini' has no reverse channel connected", failedStep: "remote-daemon-unreachable" },
+        { hostId: "vps", status: "ok" },
+      ],
+    });
     expect(peerCalls).toEqual([]);
   });
 
