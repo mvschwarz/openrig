@@ -3813,20 +3813,31 @@ export function studioHostTakesSocket(appsRoot, { read = (f) => fs.readFileSync(
 }
 
 /** A response's body as bytes, at most `max` of them (null past that, or on a failed read): from its stream when it has one, so it serves
- *  socketFetch's answer (text, json and body, no arrayBuffer) and a native Response alike, never more than `max` in memory.
- *  @param {any} res @param {number} max @returns {Promise<Uint8Array | null>} */
-export async function readBounded(res, max) {
+ *  socketFetch's answer (text, json and body, no arrayBuffer) and a native Response alike, never more than `max` in memory. With `until` (a
+ *  time in ms), a body still coming then is given up (its stream cancelled) and null: a body that stalls after its headers can't hold the
+ *  caller past it. @param {any} res @param {number} max @param {number} [until] @returns {Promise<Uint8Array | null>} */
+export async function readBounded(res, max, until = Infinity) {
+  let timer = null;
+  const late = Number.isFinite(until) ? new Promise((r) => { timer = setTimeout(() => r(LATE), Math.max(0, until - Date.now())); }) : null;
+  const inTime = (/** @type {Promise<any>} */ p) => (late ? Promise.race([p, late]) : p);
   try {
     const reader = res?.body?.getReader?.();
     if (reader) {
       const chunks = []; let n = 0;
-      for (;;) { const { done, value } = await reader.read(); if (done) break; n += value.byteLength; if (n > max) { try { await reader.cancel(); } catch { /* drained */ } return null; } chunks.push(value); }
+      for (;;) {
+        const got = await inTime(reader.read());
+        if (got === LATE) { reader.cancel().catch(() => { /* drained */ }); return null; }
+        const { done, value } = got; if (done) break;
+        n += value.byteLength; if (n > max) { try { await reader.cancel(); } catch { /* drained */ } return null; } chunks.push(value);
+      }
       const out = new Uint8Array(n); let at = 0; for (const c of chunks) { out.set(c, at); at += c.byteLength; } return out;
     }
-    const b = typeof res?.arrayBuffer === "function" ? new Uint8Array(await res.arrayBuffer()) : typeof res?.text === "function" ? new TextEncoder().encode(await res.text()) : null;
+    const got = await inTime(typeof res?.arrayBuffer === "function" ? res.arrayBuffer().then((x) => new Uint8Array(x)) : typeof res?.text === "function" ? res.text().then((x) => new TextEncoder().encode(x)) : Promise.resolve(null));
+    const b = got === LATE ? null : got;
     return b && b.byteLength <= max ? b : null;
-  } catch { return null; }
+  } catch { return null; } finally { if (timer) clearTimeout(timer); }
 }
+const LATE = Symbol("late");
 /** fetch over a unix socket (enough for the Files bridge: status, headers, json(), and body as a web stream). The URL's host is ignored. */
 export function socketFetch(socketPath) {
   return (u, init = {}) => new Promise((resolve, reject) => {
@@ -4028,6 +4039,8 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
       return json(res, 200, { versions });
     }
     if (v === "raw") {
+      // Whether the viewer has left, watched from before the first await: a viewer who goes while studio-host answers is gone too.
+      let gone = !!res.destroyed; res.on("close", () => { gone = true; });
       const r = await ask(up("/api/files/raw", { path: abs }), { headers: req.headers.range ? { range: req.headers.range } : {} });
       if (!r) { res.writeHead(503, SEC); return res.end(); }
       if (!r.ok && r.status !== 206) { res.writeHead(404, SEC); return res.end(); }
@@ -4035,12 +4048,15 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
       // carry no sign-in cookie. Each one read from inside the page's folder, by its real path (no symlink out). A part read (Range) is as it was.
       // Only a page whose size is said and within INLINE_PAGE_MAX is read whole; any other streams as before (never a large page in memory).
       const pageLen = Number(r.headers.get("content-length") ?? NaN);
-      if (asPage && r.status === 200 && /\.html?$/i.test(rel) && !req.headers.range && Number.isFinite(pageLen) && pageLen <= INLINE_PAGE_MAX) {
+      // A page under a policy the file server sent beyond its sandbox (script-src, default-src, ...) is sent as it is, as a meta policy is
+      // (inline-page.mjs): inlining would change what that policy allows.
+      const policy = String(r.headers.get("content-security-policy") ?? "").split(/[;,]/).map((d) => d.trim().split(/\s+/)[0].toLowerCase()).filter(Boolean);
+      if (asPage && r.status === 200 && /\.html?$/i.test(rel) && !req.headers.range && Number.isFinite(pageLen) && pageLen <= INLINE_PAGE_MAX && policy.every((d) => d === "sandbox")) {
         const folder = path.dirname(abs);
         let realFolder = null; try { realFolder = realpath(folder); } catch { realFolder = null; }
         // The assembly is tied to the viewer: once they leave (the answer's connection closes) or one deadline for the whole page passes, no
-        // further read starts, so an abandoned preview releases its share of Files (CodeRabbit on #5536).
-        let gone = false; res.on("close", () => { gone = true; });
+        // further read starts, and a body still coming at the deadline is given up, so an abandoned or stalled preview releases its share of
+        // Files (CodeRabbit on #5536).
         const until = Date.now() + timeoutMs;
         const read = async (/** @type {string} */ p, /** @type {number} */ max = INLINE_FILE_MAX) => {
           if (gone || Date.now() > until) return null;
@@ -4053,9 +4069,10 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
           // a reference.
           const len = Number(a?.headers.get("content-length") ?? NaN);
           if (!a?.ok || !Number.isFinite(len) || len > cap) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
-          return readBounded(a, cap);
+          return readBounded(a, cap, until);
         };
-        const bytes = await readBounded(r, INLINE_PAGE_MAX);
+        const bytes = gone ? null : await readBounded(r, INLINE_PAGE_MAX, until);
+        if (gone) { try { await r.body?.cancel(); } catch { /* drained */ } return res.end(); }
         // The page's body is read now: a read that failed can't fall back to streaming it, so it says Files didn't answer.
         if (!bytes) { res.writeHead(503, SEC); return res.end(); }
         // Only a page that is UTF-8 is rewritten (a UTF-16 byte-order mark, or bytes that aren't UTF-8, go out as they came), and a page with
@@ -4067,7 +4084,9 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
         if (!inlined) return sendBytes(res, new Response(bytes, { status: 200, headers: new Headers(r.headers) }), rel);
         {
           const headers = new Headers(r.headers); headers.delete("content-length"); headers.delete("content-encoding");
-          return sendBytes(res, new Response(html, { status: 200, headers }), rel);
+          // A UTF-8 byte-order mark (the decoder took it off) goes back on: it may be all that says the page is UTF-8.
+          const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+          return sendBytes(res, new Response(bom ? `\uFEFF${html}` : html, { status: 200, headers }), rel);
         }
       }
       return sendBytes(res, r, rel);

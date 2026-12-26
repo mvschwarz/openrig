@@ -226,6 +226,14 @@ export async function inlinePage(html, read) {
    *  only while what it adds fits `room`: null past that. @param {string} css @param {string} base @param {number} room
    *  @returns {Promise<{ text: string, n: number } | null>} */
   const cssUrls = async (css, base, room) => {
+    // Moved out of its folder, a stylesheet keeps its targets only where each one is a url(...) this file can rebase. An @import or an
+    // image-set names files by plain strings too, and a CSS escape in a name (\75rl(, @\69mport) or a reference (im\67.png) hides what it
+    // names: such a stylesheet stays a link, so nothing it names moves (CodeRabbit on #5536).
+    if (base) {
+      const plain = css.replace(/\\(?:([0-9a-f]{1,6})\s?|([^\n]))/gi, (_, h, c) => (h ? String.fromCodePoint(Math.min(parseInt(h, 16), 0x10ffff) || 0xfffd) : c));
+      const urls = (/** @type {string} */ x) => (x.match(/url\(/gi) ?? []).length;
+      if (/@import|image-set\(/i.test(plain) || urls(plain) !== urls(css) || cssUrlSpans(css).some((u) => u.ref.includes("\\"))) return null;
+    }
     const parts = []; let at = 0, grew = 0, n = 0;
     const encBase = base.split("/").map((x) => encodeURIComponent(x)).join("/");
     for (const u of cssUrlSpans(css)) {
@@ -260,6 +268,9 @@ export async function inlinePage(html, read) {
   const tags = scanTags(page);
   // A page with a <base href> resolves its references against that address, not its folder: it's left as it is.
   if (tags.some((t) => t.name === "base" && attrOf(t.attrs, "href"))) return { html: page, inlined: 0 };
+  // So is a page with its own Content Security Policy: inlining would hand the policy code and styles to judge as inline that it judged as
+  // files (a script it would block by its address could run as inline code it allows), and data: images it may not allow (CodeRabbit on #5536).
+  if (tags.some((t) => t.name === "meta" && (attrOf(t.attrs, "http-equiv")?.value ?? "").trim().toLowerCase() === "content-security-policy")) return { html: page, inlined: 0 };
   const linked = new Map();   // a stylesheet's path: its expanded CSS and how many files it inlined, or null (unreadable, or no room)
   const parts = []; let at = 0, size = 0;
   for (const t of tags) {
@@ -271,7 +282,8 @@ export async function inlinePage(html, read) {
       // named set), integrity-pinned or crossorigin (the check the page asks the browser to make), not text/css, or with an id or an event
       // handler (a script that finds it, or waits for its load).
       const type = (attrOf(t.attrs, "type")?.value ?? "").trim().toLowerCase();
-      const keep = t.attrs.some((a) => a.name.startsWith("on") || ["id", "title", "disabled", "integrity", "crossorigin"].includes(a.name)) || (type !== "" && type !== "text/css");
+      // A nonce with a character reference this file doesn't decode (&plus;) can't be copied with its meaning, so that link stays too.
+      const keep = t.attrs.some((a) => a.name.startsWith("on") || ["id", "title", "disabled", "integrity", "crossorigin"].includes(a.name) || (a.name === "nonce" && a.opaque)) || (type !== "" && type !== "text/css");
       if (rel.includes("stylesheet") && !rel.includes("alternate") && !keep) {
         const p = inlineRef(attrOf(t.attrs, "href")?.value ?? "");
         if (p && inlineType(p) === "text/css") {
