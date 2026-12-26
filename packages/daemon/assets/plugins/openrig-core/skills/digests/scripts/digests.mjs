@@ -656,8 +656,9 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
   // This machine's work since the band's start, read once for every team here (each team's own window is within it): one read for the
   // page, never one per team. A full page or no answer leaves each team to its own reads.
   let shared;
+  let wholePage = false;   // the read answered a whole page: there's more than one read holds
   const local = () => { if (shared === undefined) { shared = null;
-    try { const all = list(run(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows"); if (all.length < BATCH_LIMIT) shared = all; } catch { shared = null; } }
+    try { const all = list(run(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows"); if (all.length < BATCH_LIMIT) shared = all; else wholePage = true; } catch { shared = null; } }
     return shared; };
   const sinceLastPost = [], couldnt = [];
   // A team's name in a line: with its rig when that isn't the reader's own.
@@ -696,6 +697,9 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
   // post (another rig beside the kernel) did work the band's figures count, so its teams are told too, each under its pod and rig. A
   // rig some team already posts for, whole or by pod, keeps its posts; only its other pods are read. Without that read, none is guessed.
   const rows = local();
+  // More of this machine's work changed than one read holds: the band's figures can count rigs this page can't find, so it says so. (A
+  // Core that can't answer the read at all is the per-seat way: there the band has no figures either, so the two agree, and nothing's said.)
+  if (rows === null && wholePage) couldnt.push("the work in other rigs on this machine");
   const otherRigs = [...new Set((rows ?? []).filter((r) => typeof r?.destinationSession === "string" && !systemRow(r) && inWindow(r.tsUpdated, from, until))
     .map((r) => rigOfSession(r.destinationSession)).filter((r) => r && NAMED.test(r) && r !== myRig && r !== "external"))].sort();
   for (const rig of otherRigs) {

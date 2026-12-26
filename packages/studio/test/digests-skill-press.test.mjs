@@ -545,6 +545,21 @@ test("studioPost writes as this machine's own page (Origin, JSON) and hands back
 });
 
 
+// A write whose socket accepted it but didn't answer in time may already have been made: it isn't sent again by the port. A read is.
+test("studioPost never resends a write that timed out on the named socket; studioGet falls back to the port", async (t) => {
+  const home = tmp(), named = path.join(home, "slow.sock"), hits = [];
+  const slow = http.createServer(() => { /* accepts, never answers */ });
+  await new Promise((r) => slow.listen(named, r));
+  const viaPort = http.createServer((req, res) => { hits.push(req.method); res.end(JSON.stringify({ ok: true })); });
+  await new Promise((r) => viaPort.listen(0, "127.0.0.1", r));
+  t.after(() => { slow.closeAllConnections?.(); slow.close(); viaPort.close(); });
+  const port = viaPort.address().port;
+  await assert.rejects(studioPost("/api/places/needs/workstreams", { id: "payments" }, { port, socket: named, timeoutMs: 200 }));
+  assert.deepEqual(hits, [], "the write isn't sent a second time by the port");
+  assert.deepEqual(await studioGet("/x", { port, socket: named, timeoutMs: 200 }), { ok: true }, "a read is safe to repeat");
+  assert.deepEqual(hits, ["GET"]);
+});
+
 test("a post's sections: only for the workstreams its header lists (12), the rest with Other work; one workstream plus Other work is split too", { skip: multiStudio }, () => {
   const many = Array.from({ length: 13 }, (_, i) => ({ who: "a@yard", workstream: `ws-${i + 1}`, what: `Did ${i + 1}.` }));
   const md = renderPost(draft({ lines: many }), { press, streams: [] });

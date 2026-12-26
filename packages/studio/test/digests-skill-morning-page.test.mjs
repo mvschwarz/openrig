@@ -361,6 +361,15 @@ test("quiet only when truly quiet: a night with no pieces but a team's unposted 
   assert.match(stopped.couldntRead, /^Couldn't read shop's next daily post \(its reminder isn't running\)\./);
 });
 
+// More work changed than one read holds: the band's figures can count rigs the page can't find, so the page names them as unread.
+test("unpostedWork: when the machine's work fills a whole read, the work in other rigs is named as unread", { skip }, async (t) => {
+  const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
+  const many = Array.from({ length: 5000 }, (_, i) => row(`row-${i}`, until - H, { destinationSession: "crew-lead@far" }));
+  const fx = { nodes: NODES, jobs: [postJob("shop")], batch: true, rows: { "builder@demo": [row("row-1", until - H)], "crew-lead@far": many } };
+  const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
+  assert.ok(got.couldnt.includes("the work in other rigs on this machine"), JSON.stringify(got.couldnt));
+});
+
 test("unpostedWork: a team whose records can't be read is named, never quiet; the others are still gathered", { skip }, async (t) => {
   const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
   const fx = { nodes: [...NODES, { logicalId: "garden.lead", canonicalSessionName: "garden-lead@demo" }], jobs: [postJob("shop"), postJob("garden"), postJob("gone")],

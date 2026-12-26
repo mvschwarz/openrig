@@ -258,6 +258,13 @@ export function retimes(jobs, { tz, now = Date.now(), configFile = null, seats =
     if (!Number.isFinite(base) || due === null || due <= now) continue;
     const [hh, mm] = PRESS_SLOTS[kind];
     const want = nextSlot(/** @type {string} */ (tz), now, hh, mm);
+    // The slot just passed, by local calendar day: today's when it's already gone, else yesterday's.
+    const w = wallOf(/** @type {string} */ (tz), now);
+    let last = localInstant(/** @type {string} */ (tz), w.y, w.m, w.d, hh, mm);
+    if (last > now) { const y = new Date(Date.UTC(w.y, w.m - 1, w.d - 1)); last = localInstant(/** @type {string} */ (tz), y.getUTCFullYear(), y.getUTCMonth() + 1, y.getUTCDate(), hh, mm); }
+    // Not yet fired for that slot (its last evaluation is before it) and due before the next one: that slot's firing, a little late.
+    // It's left to fire today; moving it to the next slot would skip the day.
+    if (want !== null && base < last - 60_000 && due < want) continue;
     if (want === null || Math.abs(due - want) < 60_000) continue;
     const to = Math.round((want - base) / 1000);
     if (to < 60) continue;

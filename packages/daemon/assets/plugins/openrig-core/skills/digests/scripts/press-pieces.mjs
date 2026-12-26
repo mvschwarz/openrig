@@ -638,7 +638,7 @@ export function studioGet(pathname, { port, socket = null, timeoutMs = 8000 } = 
     });
     req.on("timeout", () => req.destroy(new Error("Studio didn't answer in time"))); req.on("error", reject); req.end();
   });
-  return reach(once, { port, socket });
+  return reach(once, { port, socket }, { retryAny: true });
 }
 
 /** The default local socket path (a Studio with a sign-in listens there when its config names none). */
@@ -648,8 +648,10 @@ const DEFAULT_SOCKET = () => path.join(os.homedir(), ".studio-ui", "local.sock")
  * reached at all, the default socket: on a machine running several Studios that path is whichever Studio took it last, so reading it first
  * answered with another Studio's Needs you (empty while the person's own questions waited).
  */
-function reach(once, { port, socket }) {
-  if (socket) return fs.existsSync(socket) ? once({ socketPath: socket }).catch(() => once({ host: "127.0.0.1", port })) : once({ host: "127.0.0.1", port });
+function reach(once, { port, socket }, { retryAny = false } = {}) {
+  // A write is sent again only when the socket couldn't be reached: one that timed out or reset may already have been made.
+  const again = (/** @type {any} */ e) => (retryAny || e?.code === "ENOENT" || e?.code === "ECONNREFUSED" ? once({ host: "127.0.0.1", port }) : Promise.reject(e));
+  if (socket) return fs.existsSync(socket) ? once({ socketPath: socket }).catch(again) : once({ host: "127.0.0.1", port });
   const fallback = (/** @type {unknown} */ e) => (fs.existsSync(DEFAULT_SOCKET()) ? once({ socketPath: DEFAULT_SOCKET() }) : Promise.reject(e));
   if (!port) return fallback(new Error("Studio's port isn't known"));
   return once({ host: "127.0.0.1", port }).catch((e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" ? fallback(e) : Promise.reject(e)));

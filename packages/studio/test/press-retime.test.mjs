@@ -111,3 +111,8 @@ test("retimes: a shared roster isn't ownership. A seat's journal named for anoth
   const drifted = { ...j, intervalSeconds: 60770 };
   assert.deepEqual(retimes([drifted], { tz: LA, now: Date.parse("2026-12-19T15:10:00Z"), configFile: "/a/studio-ui.json", seats }).map((x) => [x.jobId, x.to]), [["journal-a", 86400]], "A puts its own seat's journal back");
 });
+
+test("retimes: a reminder a few seconds behind the time just passed fires today, never moved to tomorrow", () => {
+  const j = job({ lastEvaluationAt: "2026-12-19T13:00:05Z", intervalSeconds: 86400 });
+  assert.deepEqual(retimes([j], { tz: LA, now: Date.parse("2026-12-20T13:00:01Z") }), []);
+});
