@@ -3,7 +3,7 @@ import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueDisplayText, QUEUE_DISPLAY_PREFIX_UNITS } from "./queue-display.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
 import { RigDeliveryDrainStore } from "./rig-delivery-drain.js";
-import { DRAFT_HELD_WAKE_RESULT, type PermissionPromptObservation, PROMPT_ALERT_TAG, WAKE_ESCALATION_TAG, readWakeLadderBackstop, resolveWakeRetryCap } from "./queue-wake-ladder.js";
+import { DRAFT_HELD_WAKE_RESULT, type PermissionPromptObservation, PROMPT_ALERT_TAG, RECOVERY_INDEX_MIN_ROWS, WAKE_ESCALATION_TAG, readWakeLadderBackstop, resolveWakeRetryCap } from "./queue-wake-ladder.js";
 import { LADDER_ATTEMPT_PREFIX } from "./queue-stuck-sweep.js";
 import { withUrgentLine } from "./urgent-line.js";
 import { quietCustodyBackstop, quietHoldCustody } from "./quiet-hold-custody.js";
@@ -8777,7 +8777,10 @@ export class QueueRepository {
       LIMIT ?
     `;
     const rows = this.db.prepare(sql).all(...params) as QueueItemRow[];
-    return rows.map((r) => this.rowToItem(r, opts?.includeWaiting ?? true));
+    // Each row's waiting view asks findQueueRecovery, which scans every recovery-tagged row. From RECOVERY_INDEX_MIN_ROWS
+    // rows up the listing shares one recovery index, built once; below it, reading each row's recovery costs less.
+    const project = () => rows.map((r) => this.rowToItem(r, opts?.includeWaiting ?? true));
+    return rows.length < RECOVERY_INDEX_MIN_ROWS ? project() : withRecoveryIndex(this.db, project);
   }
 
   /** The team's questions in the person's own conversation that were answered (closed done), newest first: a history of

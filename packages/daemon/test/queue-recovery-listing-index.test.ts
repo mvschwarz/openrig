@@ -2,10 +2,14 @@
 // recovery-tagged row per listed row, and findQueueRecovery still chooses exactly the row the query chooses.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { RECOVERY_INDEX_SQL, findQueueRecovery, recoveryTag, withRecoveryIndex } from "../src/domain/queue-recovery.js";
+import { RECOVERY_INDEX_SQL, createRecoveryLookup, findQueueRecovery, recoveryTag, withRecoveryIndex } from "../src/domain/queue-recovery.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RECOVERY_INDEX_MIN_ROWS } from "../src/domain/queue-wake-ladder.js";
 
 describe("withRecoveryIndex: one recovery index per listing", () => {
   let db: Database.Database, repo: QueueRepository;
@@ -103,6 +107,170 @@ describe("withRecoveryIndex: one recovery index per listing", () => {
     expect(outside).toBe(30);
     const listing = recoveryLookups(() => repo.list({ destinationSession: "orq@r", state: ["pending"], limit: 1000 }));
     expect(listing).toBe(0);
+  });
+
+  it("an attention listing reads the recovery rows once, not once per listed row, and finds the same recovery", () => {
+    for (let i = 0; i < 30; i++) {
+      row(`qitem-${i}`, "pending", "[]", at, "human-alice@kernel");
+      row(`rec-${i}`, i % 2 ? "done" : "in-progress", JSON.stringify([recoveryTag(`qitem-${i}`)]));
+    }
+    const perRow = recoveryLookups(() => repo.list({ destinationSession: "human-alice@kernel", state: ["pending"], limit: 1000 }));
+    expect(perRow).toBe(0);
+    const backstops = (items: Array<{ qitemId: string; waiting?: { nextBackstop?: unknown } }>) =>
+      Object.fromEntries(items.map((item) => [item.qitemId, item.waiting?.nextBackstop ?? null]));
+    const expected = backstops(repo.list({ destinationSession: "human-alice@kernel", state: ["pending"], limit: 1000 }));
+    // The recovery rows are what each row's waiting view reports, so the comparison below reads them.
+    expect(Object.values(expected).filter((b) => (b as { recovery?: unknown } | null)?.recovery)).toHaveLength(30);
+    let attention: ReturnType<QueueRepository["listAttention"]> = [];
+    expect(recoveryLookups(() => { attention = repo.listAttention({ limit: 1000 }); })).toBe(0);
+    expect(attention).toHaveLength(30);
+    expect(backstops(attention)).toEqual(expected);
+    // Below the threshold a short attention listing reads each row's recovery itself, and builds no index.
+    let few: ReturnType<QueueRepository["listAttention"]> = [];
+    expect(indexBuilds(() => { few = repo.listAttention({ limit: RECOVERY_INDEX_MIN_ROWS - 2 }); })).toBe(0);
+    expect(backstops(few)).toEqual(Object.fromEntries(few.map((item) => [item.qitemId, expected[item.qitemId]])));
+  });
+
+  // A write between two rows' lookups (here from inside the listing, as a projection callback could make, or from another
+  // connection) must read as the per-row query reads it after that write: the shared index is only a cache of unchanged data.
+  describe("a recovery-affecting write during a shared-index listing reads as the per-row query reads it", () => {
+    const setupRows = () => {
+      // Five attention rows, newest first in the listing; each has its own destination, so the activity reader can tell them apart.
+      for (let i = 0; i < 5; i++) row(`qitem-w${i}`, "pending", "[]", `2026-10-09T10:0${i}:00.000Z`, `human-w${i}@kernel`);
+      db.prepare("UPDATE queue_items SET ts_created = ts_updated WHERE qitem_id LIKE 'qitem-w%'").run();
+      for (let i = 0; i < 5; i++) row(`rec-w${i}`, "in-progress", JSON.stringify([recoveryTag(`qitem-w${i}`)]), "2026-10-09T11:00:00.000Z");
+    };
+    const recoveryOf = (items: ReturnType<QueueRepository["listAttention"]>, id: string) =>
+      ((items.find((item) => item.qitemId === id) as { waiting?: { nextBackstop?: { recovery?: { qitemId: string; state: string } } } } | undefined)
+        ?.waiting?.nextBackstop?.recovery ?? null);
+    // Runs `write` once, when the listing reaches the second row (after the first row's lookup built the index).
+    const listWithWriteAtSecondRow = (write: () => void) => {
+      let fired = false;
+      repo.attachActivityReader((session: string) => {
+        if (!fired && session === "human-w3@kernel") { fired = true; write(); }
+        return null;
+      });
+      const builds = { n: 0 };
+      const items = (() => { let out: ReturnType<QueueRepository["listAttention"]> = []; builds.n = indexBuilds(() => { out = repo.listAttention({ limit: 100 }); }); return out; })();
+      expect(fired).toBe(true);
+      expect(builds.n).toBe(1);
+      return items;
+    };
+    const cases: Array<[string, () => void, { qitemId: string; state: string } | null]> = [
+      ["a new recovery candidate", () => row("rec-w3-new", "pending", JSON.stringify([recoveryTag("qitem-w3")]), "2026-10-09T12:00:00.000Z"),
+        { qitemId: "rec-w3-new", state: "pending" }],
+      ["a candidate closed, so another one now ranks first",
+        () => { row("rec-w3-old", "blocked", JSON.stringify([recoveryTag("qitem-w3")]), "2026-10-09T09:00:00.000Z");
+          db.prepare("UPDATE queue_items SET state = 'done', ts_updated = '2026-10-09T12:00:00.000Z' WHERE qitem_id = 'rec-w3'").run(); },
+        { qitemId: "rec-w3-old", state: "blocked" }],
+      ["a candidate folded into the backlog, so it no longer counts",
+        () => db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = 'rec-w3'").run(JSON.stringify([recoveryTag("qitem-w3"), "stuck-sweep-folded-into-backlog"])),
+        null],
+    ];
+    it.each(cases)("%s", (_name, write, expected) => {
+      setupRows();
+      // Without the write, every row's recovery is its own active row.
+      expect(recoveryOf(repo.listAttention({ limit: 100 }), "qitem-w3")).toEqual({ qitemId: "rec-w3", state: "in-progress" });
+      const items = listWithWriteAtSecondRow(write);
+      expect(recoveryOf(items, "qitem-w3")).toEqual(expected);
+      // Exactly what the per-row query reads after the write, and the rows after it agree too.
+      expect(recoveryOf(items, "qitem-w3")).toEqual(findQueueRecovery(db, "qitem-w3"));
+      for (const id of ["qitem-w4", "qitem-w2", "qitem-w1", "qitem-w0"]) expect(recoveryOf(items, id)).toEqual(findQueueRecovery(db, id));
+    });
+
+    it("a write by another connection reads the same way", () => {
+      setupRows();
+      const dir = mkdtempSync(join(tmpdir(), "recovery-index-"));
+      const file = join(dir, "db.sqlite");
+      writeFileSync(file, db.serialize());
+      db.close();
+      db = new Database(file);
+      db.pragma("journal_mode = WAL");
+      const other = new Database(file);
+      repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      try {
+        const items = listWithWriteAtSecondRow(() => other.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,tags,body)
+          VALUES ('rec-w3-other', ?, ?, 'sender@r', 'worker@r', 'pending', ?, 'body')`).run(at, "2026-10-09T12:00:00.000Z", JSON.stringify([recoveryTag("qitem-w3")])));
+        expect(recoveryOf(items, "qitem-w3")).toEqual({ qitemId: "rec-w3-other", state: "pending" });
+      } finally { other.close(); rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    // The counters can't always be read (a closing or failing connection): an index nobody can check is never trusted.
+    const failCounters = (from: () => boolean) => {
+      const prepare = db.prepare.bind(db);
+      const counts = { builds: 0, perRow: 0 };
+      const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+        if (sql.includes("pragma_data_version") && from()) throw new Error("counter read failed");
+        if (sql === RECOVERY_INDEX_SQL) counts.builds++;
+        if (sql.includes("json_each(tags) WHERE value = ?") && sql.includes("qitem_id DESC LIMIT 1")) counts.perRow++;
+        return prepare(sql);
+      });
+      return { counts, restore: () => spy.mockRestore() };
+    };
+
+    it("when the counters can't be read from the start, the listing builds no index and reads each row itself", () => {
+      setupRows();
+      repo.attachActivityReader(() => null);
+      const expected = Object.fromEntries(["qitem-w0", "qitem-w1", "qitem-w2", "qitem-w3", "qitem-w4"].map((id) => [id, findQueueRecovery(db, id)]));
+      const failing = failCounters(() => true);
+      let items: ReturnType<QueueRepository["listAttention"]> = [];
+      try { items = repo.listAttention({ limit: 100 }); } finally { failing.restore(); }
+      expect(failing.counts.builds).toBe(0);
+      expect(failing.counts.perRow).toBe(5);
+      for (const id of Object.keys(expected)) expect(recoveryOf(items, id)).toEqual(expected[id]);
+    });
+
+    it("when the counters stop being readable after the index was built, a write they would have shown still reads fresh", () => {
+      setupRows();
+      let broken = false;
+      const failing = failCounters(() => broken);
+      let items: ReturnType<QueueRepository["listAttention"]> = [];
+      let fired = false;
+      repo.attachActivityReader((session: string) => {
+        if (!fired && session === "human-w3@kernel") {
+          fired = true;
+          row("rec-w3-new", "pending", JSON.stringify([recoveryTag("qitem-w3")]), "2026-10-09T12:00:00.000Z");
+          broken = true;
+        }
+        return null;
+      });
+      try { items = repo.listAttention({ limit: 100 }); } finally { failing.restore(); }
+      expect(fired).toBe(true);
+      expect(failing.counts.builds).toBe(1);
+      expect(recoveryOf(items, "qitem-w3")).toEqual({ qitemId: "rec-w3-new", state: "pending" });
+      for (const id of ["qitem-w3", "qitem-w2", "qitem-w1", "qitem-w0"]) expect(recoveryOf(items, id)).toEqual(findQueueRecovery(db, id));
+    });
+
+    it("a held lookup's index, built by find(), is still shared by the lookups run() lends it to while nothing is written", () => {
+      setupRows();
+      const lookup = createRecoveryLookup(db);
+      expect(lookup.find("qitem-w0")).toEqual({ qitemId: "rec-w0", state: "in-progress" });
+      expect(recoveryLookups(() => lookup.run(() => findQueueRecovery(db, "qitem-w1")))).toBe(0);
+      lookup.invalidate();
+      row("rec-w1-new", "pending", JSON.stringify([recoveryTag("qitem-w1")]), "2026-10-09T12:00:00.000Z");
+      expect(lookup.run(() => findQueueRecovery(db, "qitem-w1"))).toEqual(findQueueRecovery(db, "qitem-w1"));
+    });
+
+    it("a write that a lent lookup sees leaves find()'s snapshot as it was until invalidate(), with no rebuild", () => {
+      setupRows();
+      const lookup = createRecoveryLookup(db);
+      expect(lookup.find("qitem-w1")).toEqual({ qitemId: "rec-w1", state: "in-progress" });
+      row("rec-w1-new", "pending", JSON.stringify([recoveryTag("qitem-w1")]), "2026-10-09T12:00:00.000Z");
+      // The lookup run() lends it to sees the write, and reads the row itself.
+      expect(lookup.run(() => findQueueRecovery(db, "qitem-w1"))).toEqual({ qitemId: "rec-w1-new", state: "pending" });
+      // find() is a snapshot from its first lookup until invalidate(): no rebuild, and the row it was built with.
+      let snapshot: unknown;
+      expect(indexBuilds(() => { snapshot = lookup.find("qitem-w1"); })).toBe(0);
+      expect(snapshot).toEqual({ qitemId: "rec-w1", state: "in-progress" });
+      lookup.invalidate();
+      expect(lookup.find("qitem-w1")).toEqual({ qitemId: "rec-w1-new", state: "pending" });
+    });
+
+    it("with no write, the listing keeps one index for every row", () => {
+      setupRows();
+      repo.attachActivityReader(() => null);
+      expect(recoveryLookups(() => repo.listAttention({ limit: 100 }))).toBe(0);
+    });
   });
 
   it("is scoped to the call: after it, a new recovery row is seen at once; nested calls reuse the index", () => {
