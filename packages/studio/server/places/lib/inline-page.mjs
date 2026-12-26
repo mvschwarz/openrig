@@ -270,7 +270,9 @@ export async function inlinePage(html, read) {
   if (tags.some((t) => t.name === "base" && attrOf(t.attrs, "href"))) return { html: page, inlined: 0 };
   // So is a page with its own Content Security Policy: inlining would hand the policy code and styles to judge as inline that it judged as
   // files (a script it would block by its address could run as inline code it allows), and data: images it may not allow (CodeRabbit on #5536).
-  if (tags.some((t) => t.name === "meta" && (attrOf(t.attrs, "http-equiv")?.value ?? "").trim().toLowerCase() === "content-security-policy")) return { html: page, inlined: 0 };
+  // A meta whose http-equiv has a reference this file doesn't decode (&#99 with no semicolon) may be a policy too, so it counts as one.
+  const policyMeta = (/** @type {Attr | null} */ h) => !!h && (h.opaque || (h.value ?? "").trim().toLowerCase() === "content-security-policy");
+  if (tags.some((t) => t.name === "meta" && policyMeta(attrOf(t.attrs, "http-equiv")))) return { html: page, inlined: 0 };
   const linked = new Map();   // a stylesheet's path: its expanded CSS and how many files it inlined, or null (unreadable, or no room)
   const parts = []; let at = 0, size = 0;
   for (const t of tags) {

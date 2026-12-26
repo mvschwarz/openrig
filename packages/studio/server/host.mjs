@@ -3904,10 +3904,13 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
   };
   const up = (p, q) => `http://127.0.0.1:${internalPort}${p}?${new URLSearchParams(q)}`;
   // A bounded ask of studio-host, and "not answering" (503) said apart
-  // from "not there" (404). The bound covers the wait for the answer's start only, so a long video still streams.
-  const ask = async (u, init = {}) => {
-    const ac = new AbortController(), t = setTimeout(() => ac.abort(), timeoutMs);
-    try { return await fetchImpl(u, { ...init, signal: ac.signal }); } catch { return null; } finally { clearTimeout(t); }
+  // from "not there" (404). The bound covers the wait for the answer's start only, so a long video still streams. A page's assembly asks
+  // with a shorter bound (what's left of its deadline) and its own signal (the viewer left), either of which ends the wait.
+  const ask = async (u, init = {}, ms = timeoutMs) => {
+    const { signal: also, ...rest } = /** @type {any} */ (init);
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), Math.max(0, ms));
+    const stop = () => ac.abort(); if (also?.aborted) stop(); else also?.addEventListener?.("abort", stop, { once: true });
+    try { return await fetchImpl(u, { ...rest, signal: ac.signal }); } catch { return null; } finally { clearTimeout(t); also?.removeEventListener?.("abort", stop); }
   };
   const asJson = async (u) => { const r = await ask(u); if (!r) return undefined; try { return await r.json(); } catch { return undefined; } };
   const notAnswering = (res) => json(res, 503, { ok: false, why: FILES_NOT_ANSWERING });
@@ -4040,7 +4043,9 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
     }
     if (v === "raw") {
       // Whether the viewer has left, watched from before the first await: a viewer who goes while studio-host answers is gone too.
-      let gone = !!res.destroyed; res.on("close", () => { gone = true; });
+      // The assembly's own signal ends a file's wait that's still going when they leave.
+      const left = new AbortController();
+      let gone = !!res.destroyed; res.on("close", () => { gone = true; left.abort(); });
       const r = await ask(up("/api/files/raw", { path: abs }), { headers: req.headers.range ? { range: req.headers.range } : {} });
       if (!r) { res.writeHead(503, SEC); return res.end(); }
       if (!r.ok && r.status !== 206) { res.writeHead(404, SEC); return res.end(); }
@@ -4064,7 +4069,7 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
           const f = path.resolve(folder, p);
           let real = null; try { real = realpath(f); } catch { return null; }
           if (!realFolder || !real.startsWith(realFolder + path.sep)) return null;
-          const a = await ask(up("/api/files/raw", { path: f }));
+          const a = await ask(up("/api/files/raw", { path: f }), { signal: left.signal }, until - Date.now());
           // A file whose size isn't said, or is past what may still be read (its own bound, or what's left of the page's), isn't read: it stays
           // a reference.
           const len = Number(a?.headers.get("content-length") ?? NaN);
