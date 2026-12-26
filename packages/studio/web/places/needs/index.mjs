@@ -343,6 +343,13 @@ export const TEACH_WORDS = {
   title: "Teaches what OpenRig brings you (Settings › What I bring you)",
 };
 /** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request. */
+/** On an update saying an agent changed the person's notes: Undo it, and where to see them. Words: program-ux. */
+export const NOTES_CHANGE_WORDS = { undo: "Undo it", see: "See what I bring you", undone: "Undone. Your notes are back as they were." };
+/** The update's Undo and its link, or what came of the Undo. @param {any} i @param {Map<string, any>} notes @param {any} ctx */
+export const notesChangeRow = (i, notes, ctx) => {
+  const k = keyOf(i), said = notes.get(`notes-undo:${k}`), href = ctx?.href ? ctx.href({ settings: { notes: true } }) : "/settings/notes";
+  return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said ? html`${said.ok ? NOTES_CHANGE_WORDS.undone : said.why} ` : html`<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="lnk" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
+};
 export const canTeach = (/** @type {any} */ i, /** @type {any} */ data, /** @type {boolean} */ canAct) =>
   !!canAct && data?.canWrite !== false && !i?.link && !i?.machine && i?.assignee?.kind === "you";
 /** The pair, or what came of a press: the noted line, or why it wasn't recorded. @param {any} i @param {Map<string, any>} notes */
@@ -873,6 +880,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
     !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
     canTeach(i, data, data.canWrite !== false) ? teachRow(i, notes) : nothing}${
+    i.notesChange && i.assignee?.kind === "you" && data.canWrite !== false ? notesChangeRow(i, notes, ctx) : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
     senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
   return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
@@ -1782,6 +1790,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
+      // Undo an agent's change to the person's notes, from its update: What I bring you's own undo, by the revision the update names.
+      if (ds.notesUndo) { t.disabled = true; const res = await writeApi("/api/places/settings/notes/undo", { method: "POST", body: { person: ds.person, of: ds.of } }); notes.set(`notes-undo:${ds.notesUndo}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't undone." } : { ok: true }); draw(); return; }
       // Fewer or More like this: one signal for the person's notes. The card stays as it is; the pair becomes the line saying it was noted.
       if (ds.signal) { const it = find(ds.id); t.disabled = true; const res = await writeApi("/api/places/needs/feedback", { method: "POST", body: { id: it?.id ?? ds.id, signal: ds.signal, viewKey: viewOf(it) } }); notes.set(`teach:${ds.id}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't recorded." } : { ok: true, signal: ds.signal }); draw(); return; }
       if (ds.layer) { t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res); return; }

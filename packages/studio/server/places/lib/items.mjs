@@ -460,11 +460,18 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
     updatedAt: typeof row.tsUpdated === "string" ? row.tsUpdated : null,
     // Whether this row carried Core's answers at all (a compact list row may not): only then can "not answered" be said (work view.mjs).
     answersRead: Array.isArray(row.answers),
+    // A change to a person's Needs you notes they didn't make themselves (Core tags its one update to them person-notes, with the revision):
+    // the card offers Undo, by that revision, and a link to What I bring you.
+    ...(row.humanIntent === "update" && tags.includes("person-notes") && /^[^@\s]+@external$/.test(String(row.destinationSession ?? "")) && notesRevisionOf(tags)
+      ? { notesChange: { person: String(row.destinationSession).slice(0, -"@external".length), revision: notesRevisionOf(tags) } } : {}),
     // A staged tour item carries the tag 'tour' and is labelled so nobody takes it for real work.
     tour: tags.includes("tour"),
     layer: layer(row.qitemId, row),
   };
 }
+
+/** The notes revision a person-notes update names (person-notes-revision:<hex>), or null. @param {string[]} tags */
+const notesRevisionOf = (tags) => tagValues(tags, "person-notes-revision").find((v) => /^[0-9a-f]{1,64}$/.test(v)) ?? null;
 
 /** The item's reference: its own ref: tag first (Core, always wins), else the interim map entry for (daemonId, id), else null. */
 export function referenceOf(id, tags, { daemonId = null, map = null } = {}) {
