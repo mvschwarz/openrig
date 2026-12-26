@@ -428,6 +428,10 @@ function deriveAgentLiveness(
   const command = verdict?.evidence.observedCommand?.trim().toLowerCase();
   if (!runtime || sessionStatus !== "running" || startupStatus === "pending" || deriveNodeKind(runtime) !== "agent"
     || !verdict || verdict.verdict === "verified" || !command || !isShellForeground(command)) return undefined;
+  // The identity poll's two-sample idle-shell proof: the agent exited into its shell.
+  if (verdict.reason === "agent_exited_to_shell") {
+    return { state: "exited", reason: "agent_exited_to_shell", command: command.replace(/^-/, ""), observedAt: verdict.observedAt };
+  }
   return { state: "not_verified", reason: "shell_foreground", command: command.replace(/^-/, ""), observedAt: verdict.observedAt };
 }
 
@@ -2003,12 +2007,15 @@ export function attachTerminalActivityAndWork(
     }
     // S19 — the arbitrated taxonomy state from the ONE oracle, display pre-derived
     // through the single bridge (consumers render, never re-arbitrate).
-    let activityState: NodeInventoryEntry["activityState"] = sessionMissing ? null : undefined;
+    // An agent proven exited to its shell has no activity to serve: its last hook state (working, a pending prompt) would
+    // read beside "exited" as current, so neither its state nor its needs-input count is served.
+    const agentExited = entry.agentLiveness?.state === "exited";
+    let activityState: NodeInventoryEntry["activityState"] = sessionMissing || agentExited ? null : undefined;
     // Capability-checked: a partial injected double without the S19 surface keeps the
     // pre-taxonomy shape (undefined) rather than faking a null oracle answer.
-    const arb = !sessionMissing && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
+    const arb = !sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
       ? seatActivity.getSeatStateBySession(entry.canonicalSessionName) : null;
-    if (!sessionMissing && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
+    if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {
             activity: arb.activity,
@@ -2499,9 +2506,9 @@ export async function attachAgentActivity(
   const sampledAt = deps.now ?? new Date();
   const captureFallback = deps.captureFallback ?? false;
   const attached = await Promise.all(entries.map(async (entry): Promise<NodeInventoryEntry> => {
-    // A cached hook, pane sample or motion cannot revive a confirmed absent executor.
-    // Preserve the applicable missing-session or exited-pane observation without probing.
-    if (identityVerdictConfirmsExecutorStopped(entry.identityVerdict)) {
+    // A cached hook, pane sample or motion cannot revive a confirmed absent executor, nor an agent the identity poll
+    // proved exited into its shell (agent_exited_to_shell). Preserve the applicable observation without probing.
+    if (identityVerdictConfirmsExecutorStopped(entry.identityVerdict) || entry.agentLiveness?.state === "exited") {
       return {
         ...entry,
         agentActivity: {

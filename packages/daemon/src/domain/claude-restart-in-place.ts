@@ -1,4 +1,5 @@
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
+import { getSelfHostId } from "./hosts/fanout-contract.js";
 import type { StatusLineDecision } from "./types.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -11,7 +12,7 @@ import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegis
 import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
 import {
-  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess,
+  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyPaneEmptyShell,
   type ClaudeLaunchedProcess, type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
@@ -261,6 +262,8 @@ export class ClaudeInPlaceRestart {
   private readonly io: ClaudeRestartIo;
   private readonly timing: PaneCutoverTiming;
   private readonly listProcesses: NativeProcessLister;
+  /** A fixture's own lister, when given: the exited proof takes it; otherwise it reads its strict census. */
+  private readonly injectedListProcesses?: NativeProcessLister;
   private readonly now: () => Date;
   private readonly daemonStartedAt: Date;
 
@@ -272,6 +275,7 @@ export class ClaudeInPlaceRestart {
       sleep: deps.timing?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
     };
     this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.injectedListProcesses = deps.listProcesses;
     this.now = deps.now ?? (() => new Date());
     this.daemonStartedAt = deps.daemonStartedAt ?? new Date(Date.now() - process.uptime() * 1000);
   }
@@ -618,6 +622,27 @@ export class ClaudeInPlaceRestart {
     const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid, getPaneCommand: pane => this.deps.tmux.getPaneCommand(pane) }, listProcesses: async () => rows,
       expectedToken: token, rotation });
     if (!native || native.panePid !== panePid) {
+      // The agent exited (a crash, its pane back at a prompt): the two-sample idle-shell proof a launch uses, with no child of
+      // the shell at all, so a Claude suspended to it (Ctrl+Z) isn't called gone. There's no
+      // Claude to restart; the snapshot, the stop and the launch that bring it back on its conversation are named. Same code:
+      // readers key on it.
+      if (await verifyPaneEmptyShell({ target: pane, tmux: { getPanePid: (p) => this.deps.tmux.getPanePid(p) },
+        ...(this.injectedListProcesses ? { listProcesses: this.injectedListProcesses } : {}) }).catch(() => false)) {
+        // A snapshot taken now, while the seat is still recorded running, records its current conversation: one taken after the
+        // stop records it absent, and an earlier one can hold an older conversation, so no earlier snapshot is named. The shell
+        // was seen at one moment, so the check that justifies the stop is named for just before it. The machine these act on is
+        // named when this daemon knows its id, so a restart relayed from another machine isn't followed there.
+        const { rigName, logicalId } = target.seat;
+        const selfHost = getSelfHostId();
+        return { ok: false, code: "resume_binding_unverified",
+          message: `${target.sessionName}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`,
+          guidance: `${selfHost ? `These steps act on the daemon they run on: run them on ${selfHost}, where this seat is. ` : ""}`
+            + `To bring it back on its conversation: run rig snapshot ${rigName} now, while this seat is still recorded running, and use the id it prints: `
+            + `that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). `
+            + `Just before the stop, check that rig seat status ${target.sessionName} still says its agent exited; if an agent is running there again, don't stop it. `
+            + `Then rig seat stop ${target.sessionName} --reason "<why>", then rig launch ${rigName} ${logicalId} --snapshot-id <that id> `
+            + `(the stop closes the pane; the launch resumes the conversation that snapshot records, or says what it would do instead).` };
+      }
       return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line couldn't be read as a Claude resume of that conversation: an option OpenRig doesn't recognise, another id, or none, with no recorded rotation covering it). Nothing was stopped." };
     }
     const process = native.process;

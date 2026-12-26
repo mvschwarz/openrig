@@ -497,6 +497,28 @@ describe("agent liveness beside the lifecycle", () => {
     }
   });
 
+  // A crashed Claude (kill -9, its pane back at a shell prompt): the identity poll's two-sample idle-shell proof records
+  // agent_exited_to_shell. The seat then reads its agent exited, and its activity unknown, never the last hook's "working".
+  it("a seat whose agent exited to its shell reads agent exited and activity unknown, not the last hook's working", async () => {
+    const db = createFullTestDb();
+    try {
+      seedRunningSeat(db);
+      new SeatIdentityStore(db).upsert(observed("mismatch", "agent_exited_to_shell" as never, "bash", { evidenceSource: "pane_process" }));
+      const entry = read(db);
+      expect(entry.agentLiveness).toEqual({ state: "exited", reason: "agent_exited_to_shell", command: "bash", observedAt: "2026-07-02T12:00:00.000Z" });
+      const [withActivity] = await attachAgentActivity([entry], {
+        tmuxAdapter: { capturePaneContent: () => { throw new Error("not captured"); } } as never,
+        activityStore: { getLatestForNode: () => ({ state: "running", reason: "hook" }) } as never,
+        now: new Date("2026-07-02T12:00:01.000Z"),
+      });
+      expect(withActivity!.agentActivity).toMatchObject({ state: "unknown", reason: "agent_exited_to_shell" });
+      const status = new SeatStatusService({ rigRepo: new RigRepository(db) }).getStatusByNodeId("n1");
+      expect(status.ok && status.status.agent_liveness).toEqual(entry.agentLiveness);
+    } finally {
+      db.close();
+    }
+  });
+
   it("a mismatch with a shell reads the same beside its existing attention; the lifecycle isn't changed by it", () => {
     const db = createFullTestDb();
     try {

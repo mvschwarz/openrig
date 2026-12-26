@@ -275,6 +275,8 @@ describe("A3 Claude shell sampling", () => {
       ...(runtime === "codex" ? {} : { argv: ["codex", "resume", "other-token"] }) }]);
     await f.rec.reconcileAll();
     expect(f.verdict()).toMatchObject({ verdict: "mismatch", reason: "process_identity_mismatch" });
+    // The two shared snapshots only: the idle-shell proof for a shell where the agent should be takes its first sample from
+    // this pass's own listing, and stops there (the shell doesn't own the foreground, so it isn't idle).
     expect(f.listProcesses).toHaveBeenCalledTimes(2);
   });
 
@@ -327,6 +329,7 @@ describe("A3 Claude shell sampling", () => {
     });
     await f.rec.reconcileAll();
     expect(f.verdict()?.verdict).toBe(mode === "steady" ? "verified" : mode === "pid" || mode === "start" ? "mismatch" : "unconfirmed");
+    // A mismatch with a shell in the foreground runs the idle-shell proof's first sample on this pass's own listing: no extra read.
     expect(f.listProcesses).toHaveBeenCalledTimes(2);
   });
 
@@ -537,6 +540,26 @@ describe("SeatIdentityReconciler.reconcileAll", () => {
     expect(v?.reason).toBe("process_identity_mismatch");
     expect(v?.evidenceSource).toBe("pane_process");
     expect(v?.evidence.observedCommand).toBe("zsh");
+    db.close();
+  });
+
+  // A crashed agent (kill -9, its pane back at a shell prompt): the same two-sample idle-shell proof a launch uses marks the
+  // mismatch with its own reason, agent_exited_to_shell. A shell with another process holding the foreground isn't an idle shell, and isn't marked.
+  it.each([
+    ["the pane's own shell owns the foreground, alone", [{ pid: 9999, ppid: 1, pgid: 9999, tpgid: 9999, executableName: "bash", command: "-bash", startedAt: "start" }], true],
+    // Claude suspended with Ctrl+Z: the shell owns the foreground, but the stopped Claude is still its child. `fg` resumes it.
+    ["a Claude suspended to it (Ctrl+Z) is still its child", [{ pid: 9999, ppid: 1, pgid: 9999, tpgid: 9999, executableName: "bash", command: "-bash", startedAt: "start" },
+      { pid: 10000, ppid: 9999, pgid: 10000, tpgid: 9999, executableName: "claude", command: "claude --resume saved", startedAt: "start", state: "T" }], false],
+    ["another process holds the foreground", [{ pid: 9999, ppid: 1, pgid: 9999, tpgid: 10000, executableName: "bash", command: "-bash", startedAt: "start" },
+      { pid: 10000, ppid: 9999, pgid: 10000, tpgid: 10000, executableName: "vim", command: "vim notes", startedAt: "start" }], false],
+  ] as const)("MISMATCH with a shell in the foreground: agent_exited_to_shell when %s", async (_name, rows, exited) => {
+    const db = createFullTestDb();
+    seedSeat(db, { nodeId: "n1", sessionName: "s1@rig", pane: "%1", runtime: "claude-code" });
+    const tmux = makeTmux({ sessions: ["s1@rig"], panePid: { "%1": 9999 }, paneCommand: { "%1": "bash" } });
+    const rec = new SeatIdentityReconciler({ db, tmux, listProcesses: async () => rows as never, now: NOW });
+    await rec.reconcileAll();
+    const v = new SeatIdentityStore(db).getForNode("n1");
+    expect(v).toMatchObject({ verdict: "mismatch", reason: exited ? "agent_exited_to_shell" : "process_identity_mismatch" });
     db.close();
   });
 

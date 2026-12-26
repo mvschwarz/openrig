@@ -4,7 +4,7 @@ import { readProcessTableCensus } from "./process-table.js";
 import { recordedProcessStillRunning } from "./reconciler.js";
 import { nodeSessionConfirmedMissing } from "./node-inventory.js";
 import { ActivityGrantStore, hasActivityGrantsTable } from "./activity-grants.js";
-import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
+import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, verifyPaneEmptyShell, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { claudeResumeRotation, codexResumeRotation } from "./session-registry.js";
 import { SessionRegistry } from "./session-registry.js";
@@ -204,6 +204,9 @@ export class SeatIdentityReconciler {
   private readonly now: () => Date;
   private readonly store: SeatIdentityStore;
   private readonly listProcesses: NativeProcessLister;
+  /** A fixture's own lister, when one was given: the exited proof takes it. Without one the proof reads its strict census
+   *  (verifyPaneEmptyShell's own: hidden pids and the shell's children list count), never the plain default listing. */
+  private readonly injectedListProcesses?: NativeProcessLister;
   private readonly readPiRunnerState?: SeatIdentityReconcilerDeps["readPiRunnerState"];
   private readonly readRunnerCensus: () => Promise<RunnerProcessCensus>;
   private readonly canSampleBackground: boolean;
@@ -221,6 +224,7 @@ export class SeatIdentityReconciler {
     this.now = deps.now ?? (() => new Date());
     this.store = new SeatIdentityStore(deps.db);
     this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.injectedListProcesses = deps.listProcesses;
     this.readPiRunnerState = deps.readPiRunnerState;
     this.canSampleBackground = !deps.listProcesses || !!deps.readProcessTableCensus;
     // Unlike the native best-effort recognizer, absence proof must not turn a census failure into an empty table.
@@ -483,7 +487,11 @@ export class SeatIdentityReconciler {
     if (generation !== this.generation) return;
     const nativeProofs = new Map<string, TimedNativeProof | null>();
     const contradictedNative = new Set<string>();
+    // The pass's latest process listing per native seat: the exited proof below takes its first sample from it.
+    const passRows = new Map<string, NativeProcessRow[]>();
     nativeSeats.forEach((seat, index) => {
+      const rows = second[index]?.rows ?? first[index]?.rows;
+      if (rows) passRows.set(seat.node_id, rows);
       const earlier = first[index]?.proof;
       const later = second[index]?.proof;
       nativeProofs.set(seat.node_id, earlier && later && mergeNativeProcessEvidence(nativeProcessEvidence(earlier), nativeProcessEvidence(later)) ? later : null);
@@ -500,19 +508,44 @@ export class SeatIdentityReconciler {
       panes = await readPanes();
       if (generation !== this.generation) return;
     }
+    // One process listing for the whole pass, for exited proofs whose seat has no listing from its native proof.
+    let passListing: ReturnType<NativeProcessLister> | undefined;
+    const readPassListing = () => passListing ??= this.listProcesses();
     let runnerProcesses: Promise<RunnerProcessCensus> | undefined;
     const readRunnerProcesses = () => runnerProcesses ??= Promise.resolve().then(() => this.readRunnerCensus());
     for (const seat of seats) {
       try {
-        const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
+        let verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
         if (generation !== this.generation) return;
+        // A shell where the agent should be: the two-sample idle-shell proof a launch uses, with no child of the shell at all
+        // (verifyPaneEmptyShell), says the agent exited into it (a crash). A Claude suspended to its shell (Ctrl+Z) is still
+        // its child, so it isn't called exited: `fg` resumes it. Only that proof marks it; anything else (a proof that fails or can't read) leaves the mismatch as it was.
+        // A community runner's bare shell keeps its own detection (above), so it isn't marked here.
+        if (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && seat.tmux_pane
+          && !communityHarnessOf(seat.community_harness, seat.runtime)
+          && isShellForeground(verdict.evidence.observedCommand?.trim().toLowerCase() ?? "")) {
+          const exited = await verifyPaneEmptyShell({ target: seat.tmux_pane, tmux: this.tmux,
+            ...(this.injectedListProcesses ? { listProcesses: this.injectedListProcesses } : {}),
+            // Its first sample is this pass's own batch (the pane pid and process listing it already read), so a shell
+            // that isn't idle and empty costs no read; only one that is gets the second, fresh sample.
+            ...(() => {
+              // On a process_identity_mismatch the verdict's own pane read gave both: the pane pid it observed.
+              const observed = verdict.evidence.observedPanePid ?? verdict.evidence.observedPid;
+              const pid = typeof observed === "number" ? observed : panes?.get(seat.tmux_pane)?.pid ?? null;
+              return pid !== null ? { first: { pid, rows: passRows.get(seat.node_id) ?? readPassListing } } : {};
+            })() }).catch(() => false);
+          // A stop while the proof ran fences this sweep, whatever the proof found.
+          if (generation !== this.generation) return;
+          if (exited) verdict = { ...verdict, reason: "agent_exited_to_shell" };
+        }
         if (!this.selectionIsCurrent(seat)) continue;
         // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored
         // observation still orders after every event its readers compare observed_at with; it then counts as accepted.
         if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) continue;
         const observedGrant = observedGrants.get(seat.node_id);
         if (observedGrant && (verdict.verdict === "pane_missing"
-          || (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && observedGrant.shellExitConfirmed))) {
+          || (verdict.verdict === "mismatch" && (verdict.reason === "process_identity_mismatch" || verdict.reason === "agent_exited_to_shell")
+            && observedGrant.shellExitConfirmed))) {
           grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
         }
       } catch {

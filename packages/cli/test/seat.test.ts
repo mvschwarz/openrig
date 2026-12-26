@@ -792,6 +792,33 @@ describe("rig seat status", () => {
     expect((await run({})).some(line => line.startsWith("Agent:"))).toBe(false);
   });
 
+  // An agent proven exited into its shell: the step is true for any seat. rig launch --plan shows the snapshot it would
+  // use, and --snapshot-id brings it back on its conversation (without it, a non-pod seat starts a new session).
+  it("names the stop, the launch plan and the snapshot launch for an agent that exited to its shell", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "codex", lifecycle_state: "running",
+      agent_liveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-11-27T12:15:30.000Z" } } }, []);
+    const shown = (await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    })).logs;
+    expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
+      + "2026-11-27T12:15:30.000Z). "
+      + "To bring it back on its conversation: run rig snapshot seat-rig now, while this seat is still recorded running, and use the id it prints: that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). Just before the stop, check that rig seat status dev-impl@seat-rig still says its agent exited; if an agent is running there again, don't stop it. Then rig seat stop dev-impl@seat-rig --reason \"<why>\", and rig launch seat-rig dev.impl --snapshot-id <that id> brings back the conversation it records.");
+    expect(shown.join("\n")).not.toContain("rig seat restart");
+  });
+
+  // An adopted seat (origin=claimed) refuses rig seat stop: its exited line names rig unclaim instead, as its origin line does.
+  it("names rig unclaim, not stop and launch, for an adopted seat whose agent exited", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "claude-code", lifecycle_state: "running", origin: "claimed",
+      agent_liveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-11-27T12:15:30.000Z" } } }, []);
+    const shown = (await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    })).logs;
+    expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
+      + "2026-11-27T12:15:30.000Z). It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim dev-impl@seat-rig "
+      + "(it releases the session from OpenRig and leaves its process running), then end that process and its tmux session.");
+    expect(shown.join("\n")).not.toContain("rig seat stop dev-impl@seat-rig --reason");
+  });
+
   // #4443: a ready startup is the runtime; the conversation it was asked to resume is shown beside it until proven.
   it("shows an unproven conversation beside a ready startup, and says nothing when the daemon serves none", async () => {
     const run = async (extra: Record<string, unknown>) => {
