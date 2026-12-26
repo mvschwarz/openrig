@@ -673,7 +673,8 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     const seats = t.pod === WHOLE_RIG ? [...all.values()].flatMap((x) => x.seats) : all.get(t.pod)?.seats ?? [];
     if (!seats.length) { couldnt.push(`the work of ${nameOf(t)} (no seats found)`); continue; }
     const id = teamIdOf(t);
-    const since = Math.max(unpostedSince(pressDir, { team: id, now: until, timeZone, records }, press).since, from);
+    // No previous post: the band's start (a 25-hour day's band starts an hour before the last 24 hours do).
+    const u = unpostedSince(pressDir, { team: id, now: until, timeZone, records }, press), since = u.from === "day" ? from : Math.max(u.since, from);
     if (since >= until) continue;
     let d; try { d = draftTeam(runOn(run, t.host), { pod: t.pod === WHOLE_RIG ? String(t.rig) : t.pod, ...(t.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), since, until, seats, registry, ...(t.host ? {} : { places, prefetched: local() }) }); }
     catch { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }

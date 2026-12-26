@@ -10,7 +10,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { loadPress, fileNext, renderPost, draftFrontPage, figuresOf, recordDaily, unpostedSince, FRONT_WORDS } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+import { loadPress, fileNext, renderPost, draftFrontPage, figuresOf, recordDaily, unpostedSince, band, FRONT_WORDS } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
 import { draftTeam, postingPods, postingTeams, unpostedWork, teamOfSpec, sameTeam, teamIdOf, teamFlags, reminder, podReminders, teamWords, WHOLE_RIG, WHOLE_RIG_LINES } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
@@ -401,6 +401,15 @@ test("unpostedWork: a team whose records can't be read is named, never quiet; th
   assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, x.lines.length]), [["shop", "The shop", 1]]);
   assert.deepEqual(got.couldnt, ["the work of garden since its last post", "the work of gone (no seats found)"]);
   assert.deepEqual((await unpostedWork(fakeRun({ jobs: new Error("down") }), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC" })).couldnt, ["which teams write a daily post (their reminders)"]);
+});
+
+// A team with no post yet starts at the band's start, even on a 25-hour day (the autumn clock change): its first hour is counted.
+test("unpostedWork: a team with no previous post is read from the band's start on a 25-hour day", { skip }, async (t) => {
+  const dir = tmp(t), b = band("2026-11-01", "America/Los_Angeles"), from = Date.parse(b.from), until = Date.parse(b.to);
+  assert.equal(until - from, 25 * H, "the band holds the autumn clock change");
+  const fx = { nodes: NODES, jobs: [postJob("shop")], rows: { "builder@demo": [row("row-first-hour", from + H / 2), row("row-later", from + 3 * H)] } };
+  const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from, until, timeZone: "America/Los_Angeles", label: async () => null });
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.since, x.lines.map((l) => l.facts.item)]), [["shop", b.from, ["row-first-hour", "row-later"]]]);
 });
 
 // ---- another rig's team, here or on another machine ------------------------------------------------------------------------------
