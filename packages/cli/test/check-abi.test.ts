@@ -143,15 +143,18 @@ describe("postinstall ABI check", () => {
     expect(result).toEqual({ ok: true });
   });
 
-  it("fails when the addon loads but a database cannot be opened", () => {
+  it("fails when the addon loads but a database cannot be opened, naming the Node version and the platform", () => {
     const result = checkAbi({
       nodeVersion: "v22.22.1",
       loadNativeAddon: () => {},
       openNativeDatabase: () => ({ ok: false, detail: "database open was killed by SIGSEGV" }),
+      platform: "linux",
+      arch: "arm64",
     });
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.message).toContain("better-sqlite3 loaded but could not open a database");
+    expect(result.message).toContain("Current: v22.22.1 on linux-arm64");
     expect(result.message).toContain("SIGSEGV");
     expect(result.message).toContain("reinstall @openrig/cli");
     expect(result.message).not.toContain("npm rebuild");

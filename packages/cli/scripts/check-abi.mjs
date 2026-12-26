@@ -151,7 +151,7 @@ export function checkAbi({ nodeVersion, loadNativeAddon, openNativeDatabase, pla
         lines = [`The native binary for ${target} in better-sqlite3`, "could not be loaded (damaged, or built for another system).",
           "", ...FIX_REINSTALL];
       } else {
-        lines = ["better-sqlite3 loaded but could not open a database.", `Current: ${nodeVersion}`, "", ...FIX_REINSTALL,
+        lines = ["better-sqlite3 loaded but could not open a database.", `Current: ${nodeVersion} on ${target}`, "", ...FIX_REINSTALL,
           "If that fails, use Node 22 or 24."];
       }
       return { ok: false, message: box(lines) + `  Detail: ${opened.detail}\n` };
