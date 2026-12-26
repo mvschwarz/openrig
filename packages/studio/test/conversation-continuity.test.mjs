@@ -89,7 +89,8 @@ test("earlier replies render, an unreadable earlier session always offers Try ag
   // The bubble body is the markdown cache; draw() fills it only for the current thread, so earlier agent replies could draw empty.
   assert.match(fn, /const renderAll = async \(\/\*\* @type \{any\[\]\} \*\/ list\) => \{\s*for \(const m of list\) \{\s*if \(m\.from === "other"\) continue;\s*mdKeep\.add\(`\$\{m\.from\}\|\$\{m\.text\}`\);[^\n]*\s*if \(md\.has\(`\$\{m\.from\}\|\$\{m\.text\}`\)\) continue;\s*md\.set\(`\$\{m\.from\}\|\$\{m\.text\}`, await markdown\(m\.text,/, "earlier messages get their markdown before they paint");
   assert.ok(fn.indexOf("await renderAll(r.messages)") < fn.indexOf("got = r.messages;"), "filled before got is set (and so before the paint)");
-  assert.ok(fn.indexOf("if (p.ok) await renderAll(p.messages ?? []);") < fn.indexOf("got = [...(p.messages ?? []),"), "an older page's too");
+  const olderRender = fn.indexOf("if (p.ok) await renderAll(p.messages ?? []);"), olderGot = fn.indexOf("got = [...(p.messages ?? []),");
+  assert.ok(olderRender >= 0 && olderGot >= 0 && olderRender < olderGot, "an older page's too (both present, render first)");
   // A record moved aside then put back: Core said gone/readable:false, then readable; the page had no way to read again until a reload.
   assert.match(fn, /else \[err, retry\] = earlierSaid\(r, a\.name\);/, "gone or unreadable still offers Try again (earlierSaid)");
   // Show always asks, rather than trusting the list read at open: readable only feeds a note (gone / can't tell), never a branch.

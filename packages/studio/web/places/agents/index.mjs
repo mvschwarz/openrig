@@ -68,6 +68,15 @@ export const when = (iso, now = new Date()) => {
  *    or a line they typed straight into the seat's terminal before it spoke, shows as theirs.
  *  - And it ends at anyone else's message (from another sender than OpenRig): only OpenRig's own notices are part of a start.
  *  @param {any[]} messages */
+/** The thread's entries: a seat's startup run first (startupRun), then OpenRig's notices folded (foldEntries). gap: where an unread stretch
+ *  sits (pages let go below the loaded run, before the newest window), as an index into messages, or 0: nothing folds across it, while
+ *  adjacent loaded pages still fold together. @param {any[]} messages @param {string[]} keys @param {number} gap */
+export function foldThread(messages, keys, gap = 0) {
+  const lead = gap > 0 ? Math.min(startupRun(messages), gap) : startupRun(messages);
+  const part = (/** @type {number} */ i, /** @type {number} */ j) => (i < j ? foldEntries(messages.slice(i, j), keys.slice(i, j)) : []);
+  const rest = gap > lead ? [...part(lead, gap), ...part(gap, messages.length)] : part(lead, messages.length);
+  return lead ? [{ key: `started:${keys[0]}`, started: messages.slice(0, lead) }, ...rest] : rest;
+}
 export function startupRun(messages) {
   if (!Array.isArray(messages) || !messages.length) return 0;
   if (!(messages[0]?.from === "other" && messages[0]?.sender === "OpenRig")) return 0;
@@ -629,7 +638,9 @@ export function earlierSaid(r, n) {
 }
 /** A page back's failure, as the person reads it: [words, whether Try again can help].
  *  @param {{ error?: string, gone?: boolean } | null} r @returns {[string, boolean]} */
-export const olderWords = (r) => (r?.gone === true || (typeof r?.error === "string" && (EARLIER_FOR_GOOD.has(r.error) || r.error === "record_gone"))
+// Gone (record_gone, or gone on an older relay) keeps Try again, as earlierSaid does: Core's generation is the file's device, inode and birth
+// time, so a record moved aside and put back reads again under the same generation. A copy is a new record: record_changed.
+export const olderWords = (r) => (typeof r?.error === "string" && EARLIER_FOR_GOOD.has(r.error)
   ? [SESSION_WORDS.olderCantOpen, false] : [SESSION_WORDS.olderCant, true]);
 /** Windows a press of Show earlier messages reads past ones with no messages in them (one long tool output), before it stops. */
 export const OLDER_READS = 8;
@@ -1007,7 +1018,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const older = { pages: /** @type {HistoryPage[]} */ ([]), above: /** @type {HistoryWindow[]} */ ([]), below: /** @type {HistoryWindow[]} */ ([]),
     from: /** @type {number | undefined} */ (undefined), frontier: /** @type {number | undefined} */ (undefined), gen: "",
     busy: /** @type {"" | "earlier" | "later"} */ (""), reading: /** @type {HistoryWindow | null} */ (null),
-    err: "", retry: false, laterErr: "", filling: false, epoch: 0, v: 0 };
+    err: "", retry: false, laterErr: "", filling: false, next: /** @type {any} */ (null), epoch: 0, v: 0 };
   // Markdown kept for messages no longer loaded goes with them (an earlier session's own, mdKeep, stays).
   const forget = (/** @type {HistoryPage[]} */ gone, /** @type {any[]} */ newest = shown) => {
     if (!gone.length) return;
@@ -1018,7 +1029,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   const olderReset = (/** @type {number | undefined} */ from, /** @type {string} */ gen, /** @type {any[]} */ newest = shown) => {
     const gone = older.pages;
-    Object.assign(older, { pages: [], above: [], below: [], from, frontier: from, gen, err: "", retry: false, laterErr: "", reading: null, epoch: older.epoch + 1, v: older.v + 1 });
+    Object.assign(older, { pages: [], above: [], below: [], from, frontier: from, gen, err: "", retry: false, laterErr: "", reading: null, next: null, epoch: older.epoch + 1, v: older.v + 1 });
     forget(gone, newest);
   };
   /** Pages past the cap, let go: only their windows stay, above or below the loaded run. @param {ReturnType<typeof capPages>} c */
@@ -1032,7 +1043,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const step = syncStep(older, { from, gen, firstId: r.messages?.[0]?.id });
     if (step.kind === "reset") { olderReset(from, gen, r.messages ?? []); return; }
     if (step.kind === "trim") { older.pages = step.pages; older.below = step.below; older.frontier = from; older.epoch++; older.v++; return; }
-    if (step.kind === "none" || older.filling) return;
+    if (step.kind === "none") return;
+    // A newest window that moves on again while a gap is being read is kept, and synced once that gap lands, so the stretch between them
+    // is read too and never shown as a silent hole.
+    if (older.filling) { older.next = r; return; }
     // The newest window moved on: read what it left behind, from its new start back to frontier, and put it under the loaded run.
     older.filling = true;
     const target = step.before, stop = step.after, epoch = older.epoch;
@@ -1040,7 +1054,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       const gap = await gapPages((page) => api.older?.(page, { signal }), { before: target, after: stop, ...(gen ? { generation: gen } : {}) });
       if (signal.aborted) return;
       older.filling = false;
-      if (epoch !== older.epoch) return;
+      if (epoch !== older.epoch) { older.next = null; return; }
       // A gap that can't be read is never left as a silent hole: the paging starts again from the newest window.
       if (!gap.ok || older.frontier !== stop) olderReset(target, gen);
       else {
@@ -1048,6 +1062,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
         // Past the cap, the pages farthest from the reader go; a press in flight does that itself when it lands.
         if (!older.busy) keepCapped(capPages(older.pages, { reader: readerAt() }));
       }
+      const again = older.next; older.next = null;
+      if (again && epoch === older.epoch) olderSync(again);
       if (!signal.aborted) draw({ local: true });
     })();
   };
@@ -1249,12 +1265,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const keys = messageKeys(view);
     // A lead's conversation used to open on a stack of OpenRig maintenance notices. They fold (foldEntries);
     // opened, each reads as before.
-    const lead = startupRun(view);
-    const entries = lead ? [{ key: `started:${keys[0]}`, started: view.slice(0, lead) }, ...foldEntries(view.slice(lead), keys.slice(lead))] : foldEntries(view, keys);
+    // Pages let go below the loaded run leave an unread stretch before the newest window: nothing folds or continues across it.
+    const gap = older.below.length && loaded.length ? loaded.length : 0, gapAt = gap ? view[gap] : null;
+    const entries = foldThread(view, keys, gap);
     const flow = v2 ? threadFlow(entries, asks?.items ?? []) : entries;
     cont = new WeakSet();
     if (v2) for (let i = 1; i < flow.length; i++) { const p = flow[i - 1]?.m, m = flow[i]?.m;
-      if (p && m && p.from === "agent" && m.from === "agent" && !p.event && !m.event && Date.parse(m.at ?? "") - Date.parse(p.at ?? "") <= 10 * 60_000 && Date.parse(m.at ?? "") >= Date.parse(p.at ?? "")) cont.add(m); }
+      if (p && m && m !== gapAt && p.from === "agent" && m.from === "agent" && !p.event && !m.event && Date.parse(m.at ?? "") - Date.parse(p.at ?? "") <= 10 * 60_000 && Date.parse(m.at ?? "") >= Date.parse(p.at ?? "")) cont.add(m); }
     const stuckFold = (run) => { const last = run.at(-1);
       return html`<div class="msg other" data-stuck-checks=${run.length}><details class="orig"><summary>${stuckWorkWords(run.length)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub">${body(n)}</div>`)}</details></div>`; };
     // A guidance fold: the notices, then the lead's own reply to them (as its usual row), all behind one quiet line, muted like an

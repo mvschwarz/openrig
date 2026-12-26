@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import { createHost, forgetPairedSessions } from "../server/host.mjs";
-import { SESSION_WORDS, EARLIER_FOR_GOOD, OLDER_READS, earlierSaid, olderPage, olderWords, skippedMessageWords, gapPages, GAP_PAGES } from "../web/places/agents/index.mjs";
+import { SESSION_WORDS, EARLIER_FOR_GOOD, OLDER_READS, earlierSaid, olderPage, olderWords, skippedMessageWords, gapPages, GAP_PAGES, foldThread } from "../web/places/agents/index.mjs";
 import { pageQuery, pairedConversationApi } from "../web/places/agents/machine-seat.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {} };
@@ -150,7 +150,10 @@ test("olderPage: the window ending at before goes above; empty windows are read 
 test("a page back that fails: 'just now' with Try again, or for good with no Try again", () => {
   assert.deepEqual(olderWords({ ok: false }), ["Couldn't read the earlier messages just now.", true]);
   assert.deepEqual(olderWords({ ok: false, error: "record_unreadable" }), ["Couldn't read the earlier messages just now.", true]);
-  for (const error of ["record_changed", "invalid_before", "record_truncated", "unsupported_runtime", "record_gone"]) assert.deepEqual(olderWords({ ok: false, error }), ["These earlier messages can't be opened here.", false], error);
+  // Gone: a record moved aside and put back keeps its generation (the file's device, inode and birth time), so Try again can help.
+  assert.deepEqual(olderWords({ ok: false, error: "record_gone" }), ["Couldn't read the earlier messages just now.", true]);
+  assert.deepEqual(olderWords({ ok: false, gone: true }), ["Couldn't read the earlier messages just now.", true]);
+  for (const error of ["record_changed", "invalid_before", "record_truncated", "unsupported_runtime"]) assert.deepEqual(olderWords({ ok: false, error }), ["These earlier messages can't be opened here.", false], error);
   assert.ok(EARLIER_FOR_GOOD.has("record_changed") && EARLIER_FOR_GOOD.has("invalid_before"), "box-chat's own two");
   assert.equal(SESSION_WORDS.older, "Show earlier messages");
   assert.equal(SESSION_WORDS.olderReading, "Reading earlier messages…");
@@ -217,6 +220,13 @@ test("the page: Show earlier messages above the earlier session and the paired t
   const sync = src.slice(src.indexOf("const olderSync = (r) => {"), src.indexOf("const olderMore = async () => {"));
   assert.match(sync, /const gap = await gapPages\(\(page\) => api\.older\?\.\(page, \{ signal \}\), \{ before: target, after: stop, \.\.\.\(gen \? \{ generation: gen \} : \{\}\) \}\);/, "the gap is read whole by gapPages, or not used");
   assert.match(sync, /if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);\s*else \{\s*Object\.assign\(older, addGap\(older, gap\.pages \?\? \[\], mint, older\.reading\)\); older\.frontier = target; older\.v\+\+;/);
+  // A newest window that moves on again while a gap is read is kept and synced once that gap lands, so nothing between them is left as a hole.
+  assert.match(sync, /if \(older\.filling\) \{ older\.next = r; return; \}/, "kept while a gap is read");
+  assert.match(sync, /const again = older\.next; older\.next = null;\s*if \(again && epoch === older\.epoch\) olderSync\(again\);/, "synced when it lands");
+  assert.match(sync, /if \(epoch !== older\.epoch\) \{ older\.next = null; return; \}/, "dropped when the paging started again");
+  // Nothing folds or continues across the unread stretch that pages let go below the loaded run leave before the newest window.
+  assert.match(draw, /const gap = older\.below\.length && loaded\.length \? loaded\.length : 0, gapAt = gap \? view\[gap\] : null;\s*const entries = foldThread\(view, keys, gap\);/);
+  assert.match(draw, /if \(p && m && m !== gapAt && p\.from === "agent"/, "a reply after the gap never reads as continuing the one before it");
   assert.match(sync, /if \(step\.kind === "reset"\) \{ olderReset\(from, gen, r\.messages \?\? \[\]\); return; \}/, "a new record starts again (syncStep; widening-window retention is exercised in the browser)");
   // This machine's agents page back through Studio's own conversation route; only the full Conversation does (a wall's tile doesn't).
   assert.match(src, /older: \/\*\* @type \{null \| \(\(page: any, o: any\) => Promise<any>\)\} \*\/ \(\(page, o\) => ctx\.api\(`\$\{base\}\/conversation\?\$\{pageQuery\(page\)\}`, o\)\),/);
@@ -286,4 +296,14 @@ test("an older conversation provider (no olderFrom, no generation, its old refus
   const r = (await get(`/api/studio/agents/${encodeURIComponent("lead@team")}/earlier?session=01OLD`)).body;
   assert.equal("error" in r, false);
   assert.deepEqual(earlierSaid(r, "lead"), ["Couldn't read lead's earlier session just now.", true], "the words it said before paging");
+});
+
+test("foldThread: OpenRig's checks on either side of an unread stretch never fold into one; across loaded pages they still do", () => {
+  const check = (n) => ({ id: `c${n}`, from: "other", handoff: true, sender: "OpenRig", text: `Stuck sweep: queue-stuck on qitem-${n}`, at: "2026-12-26T08:00:00Z" });
+  const said = (n) => ({ id: `a${n}`, from: "agent", text: `Reply ${n}`, at: "2026-12-26T08:00:00Z" });
+  const msgs = [said(1), check(2), check(3), check(4), said(5)], keys = msgs.map((m) => m.id);
+  const stuck = (es) => es.filter((e) => e.stuck).map((e) => e.stuck.map((m) => m.id));
+  assert.deepEqual(stuck(foldThread(msgs, keys)), [["c2", "c3", "c4"]], "no gap: one fold");
+  assert.deepEqual(stuck(foldThread(msgs, keys, 3)), [["c2", "c3"], ["c4"]], "a gap before c4: the newest window's check stays below it");
+  assert.equal(foldThread(msgs, keys, 3).flatMap((e) => e.stuck ?? (e.m ? [e.m] : e.run ?? [])).length, msgs.length, "every message once");
 });
