@@ -83,12 +83,16 @@ test("what was kept while connecting is dropped, and counted, if that socket nev
   assert.equal(term.options.disableStdin, true);
   c.reconnect(); all[1].open();
   assert.deepEqual(all[1].sent, [], "the dropped keys never reach the new socket");
-  // A bounded amount: a line or a pasted code, not a session's worth.
-  const t2 = fakeTerm(), s2 = fakeSockets();
-  termConnection({ connect: s2.connect, term: t2, typing: true, onState: () => {} });
-  t2.type("a".repeat(5000)); t2.type("b");
+  // A bounded amount: a line or a pasted code, not a session's worth. More than that, and none of this attempt's typing goes (part of a
+  // line is never submitted): typed, a paste too big, then Enter sends nothing, and the open says what was dropped.
+  const t2 = fakeTerm(), s2 = fakeSockets(), st2 = [];
+  termConnection({ connect: s2.connect, term: t2, typing: true, onState: (s, i) => st2.push([s, i]) });
+  t2.type("ls -la "); t2.type("a".repeat(5000)); t2.type("\r"); t2.type("b");
   s2.all[0].open();
-  assert.deepEqual(s2.all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "b" }]);
+  assert.deepEqual(s2.all[0].sent, [], "nothing of it, not the start of the line and not its Enter");
+  assert.equal(st2.at(-1)[0], "open"); assert.ok(st2.at(-1)[1]?.dropped > 0, "the page can say it wasn't sent");
+  t2.type("x");
+  assert.deepEqual(s2.all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "x" }], "typing after the open goes as usual");
 });
 
 test("the terminal's own Device Attributes replies (ESC[?1;2c) are never sent as typing, alone or inside other input", () => {

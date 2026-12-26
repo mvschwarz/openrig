@@ -4,7 +4,8 @@
 // terminal, often their first action on a new machine, would see nothing happen.
 //
 // Input goes only to a live socket. While THIS attempt is connecting (choosing Type reconnects, a second or so), what's typed is kept in
-// order and sent the moment it opens, so a line started as the terminal appears isn't cut short. From the moment it closes, errors or
+// order and sent the moment it opens, so a line started as the terminal appears isn't cut short; more than it keeps, and none of it is
+// sent (the page is told `dropped` with 'open'). From the moment it closes, errors or
 // never opens, the terminal's stdin is disabled and it loses focus, what was kept is dropped (counted in 'down''s info as `dropped`, so the
 // page can say it wasn't sent), and the page is told 'down' with a way to reconnect. Nothing typed while it's down is kept or replayed: a
 // sign-in code typed into a dead socket must never arrive late.
@@ -39,7 +40,7 @@ const EARLY_MAX_CHARS = 4096;
 export function termConnection({ connect, term, typing, onState, onGeometry = null, onTalk = null }) {
   let ws = null, gen = 0, state = "", opened = false;
   /** What was typed while this attempt connects, in order (frames), sent when it opens. @type {string[]} */
-  let early = [], earlyChars = 0;
+  let early = [], earlyChars = 0, earlyOver = false;
   const set = (s, info) => {
     state = s;
     if (typing) {
@@ -51,7 +52,7 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
   };
   const down = (info) => {
     if (state === "down") return;
-    const dropped = earlyChars; early = []; earlyChars = 0;
+    const dropped = earlyChars + (earlyOver ? 1 : 0); early = []; earlyChars = 0; earlyOver = false;
     set("down", { everOpened: opened, ...info, ...(dropped ? { dropped } : {}) });
   };
   const open = () => {
@@ -62,10 +63,12 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     ws.onopen = () => {
       if (my !== gen) return;
       opened = true;
-      // What was typed while it connected goes first, in order, then typing goes straight through.
-      const kept = early; early = []; earlyChars = 0;
+      // What was typed while it connected goes first, in order, then typing goes straight through. More than it keeps: none of it goes (part
+      // of a line must never be submitted), and the page says so.
+      const kept = earlyOver ? [] : early, dropped = earlyOver ? earlyChars + 1 : 0;
+      early = []; earlyChars = 0; earlyOver = false;
       for (const f of kept) { try { ws.send(f); } catch { break; } }
-      set("open");
+      set("open", dropped ? { dropped } : undefined);
     };
     ws.onmessage = (m) => {
       if (my !== gen) return;
@@ -88,12 +91,14 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     const d = raw.replace(TERMINAL_REPLY, "");
     if (!d) return;
     if (state === "open" && ws?.readyState === OPEN) { ws.send(JSON.stringify(frameFor(d))); return; }
-    if (state === "connecting" && earlyChars + d.length <= EARLY_MAX_CHARS) { early.push(JSON.stringify(frameFor(d))); earlyChars += d.length; }
+    if (state !== "connecting" || earlyOver) return;
+    if (earlyChars + d.length > EARLY_MAX_CHARS) { earlyOver = true; return; }   // from here on nothing of this attempt's typing is kept
+    early.push(JSON.stringify(frameFor(d))); earlyChars += d.length;
   });
   open();
   return {
     /** A new socket (the old one, if any, is let go first and can't change the state any more). */
-    reconnect() { const old = ws; gen++; early = []; earlyChars = 0; try { old?.close(); } catch { /* closed */ } open(); },
+    reconnect() { const old = ws; gen++; early = []; earlyChars = 0; earlyOver = false; try { old?.close(); } catch { /* closed */ } open(); },
     /** The tab is going away: let the socket go quietly. */
     close() { gen++; try { ws?.close(); } catch { /* closed */ } },
     get state() { return state; },

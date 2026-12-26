@@ -422,3 +422,12 @@ describe("TalkGate: Codex pass 2 (history ! line, one Ctrl-C quits an idle Codex
     expect(await c.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
   });
 });
+
+describe("composerShellMode: a multi-line draft isn't shell mode (review round)", () => {
+  it("an indented continuation row starting \"! \" is the draft's words, on Claude Code and Codex alike", () => {
+    expect(composerShellMode([RULE, "❯ please check two things:", "  ! the build is red", "  and the docs", RULE, "  ? for shortcuts"].join("\n"))).toBe(false);
+    expect(composerShellMode(["• done", "", "› please check:", "  ! the build is red", "", "  model-x default · ~/project"].join("\n"))).toBe(false);
+    // Still read: the composer's own row at column 0.
+    expect(composerShellMode(["• done", "", "! touch /tmp/x", "", "  model-x default · ~/project"].join("\n"))).toBe(true);
+  });
+});
