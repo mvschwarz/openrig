@@ -9,6 +9,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { syncNetworkDecisions } from "../src/domain/network/network-decisions.js";
 import { readHubDecisions, HubError, type HubDecision } from "../src/domain/network/hub-client.js";
+import { streamSubscriptionsSchema } from "../src/db/migrations/130_stream_subscriptions.js";
+import { pruneStreamItems } from "../src/domain/queue-retention.js";
 
 const NET = "netaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const record = (n: number, extra: Partial<HubDecision> = {}): HubDecision => ({
@@ -48,6 +50,21 @@ describe("a network's decisions in this machine's stream", () => {
     expect(body.id).toBe(item.streamItemId);
   });
 
+  // A decision is a record people and agents follow for as long as it stands, not a stream message: retention keeps it at any age.
+  // Before, an unreferenced item was pruned after 30 days, and a copied network decision has no local row to reference, so a Standing
+  // decision dropped out of the skill and Studio, and the cursor (past it) never copied it back until a restart. A person's Change of
+  // it (a replacement record with no source row) went the same way, so the original came back active after a restart.
+  it("keeps a copied decision, and a replacement of it, past stream retention; other unreferenced items still go", async () => {
+    migrate(db, [coreSchema, eventsSchema, streamItemsSchema, streamSubscriptionsSchema]);
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "lead@lab" }, hubOf([record(1)]));
+    const changed = { ...record(1), id: "decision-20261225-1101-refund-window", decision: "Keep it at 45 days", replaces: record(1).id };
+    stream.emit({ streamItemId: changed.id, sourceSession: "maya@external", body: JSON.stringify(changed), format: "json", hintType: "decision", hintTags: ["decision", "standing"] });
+    stream.emit({ streamItemId: "note-1", sourceSession: "lead@lab", body: "an ordinary message nobody acted on" });
+    expect(pruneStreamItems(db, { nowIso: new Date(Date.now() + 31 * 86_400_000).toISOString() })).toEqual({ deletedRows: 1 });
+    expect(stream.list({ hintTag: "decision" }).map((i) => i.streamItemId).sort()).toEqual([changed.id, record(1).id].sort());
+    expect(stream.getById("note-1")).toBeNull();
+  });
+
   it("writes each once: a second pass reads only newer ones, and a fresh read of them all leaves one row each", async () => {
     const all = [record(1)];
     const hub = hubOf(all);
@@ -65,8 +82,25 @@ describe("a network's decisions in this machine's stream", () => {
   it("pages past 200, and keeps no record of another network", async () => {
     const many = Array.from({ length: 250 }, (_, n) => record(0, { id: `decision-20261225-1000-d${n}`, at: new Date(Date.UTC(2026, 11, 25, 10, 0, n)).toISOString() }));
     many.push(record(59, { id: "decision-20261225-1059-elsewhere", at: "2026-12-25T11:00:00.000Z", scope: { network: "netbbbbbbbbbbbbbbbbbbbbbbbbbb" } }));
-    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf(many))).toBe(250);
+    const lines: string[] = [];
+    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf(many), () => true, (l) => lines.push(l))).toBe(250);
     expect(stream.list({ hintTag: "decision", limit: 500 })).toHaveLength(250);
+    // Said once, so a hub naming its network another way is visible.
+    expect(lines).toEqual([`network decision decision-20261225-1059-elsewhere names another network (netbbbbbbbbbbbbbbbbbbbbbbbbbb), not ${NET}, so it wasn't copied`]);
+  });
+
+  // The network's record is the one thing that crosses into this machine here. Only the fields a network decision has are kept, so a
+  // record can't reach this machine's own records or work: it can't mark a local decision changed (replaces), list itself on local work
+  // (source.qitemId, askedBy, path), widen its reach (askedIn), or read as the local viewer (a bare person id).
+  it("keeps only a network decision's own fields: never links to this machine's records, rows, seats or people", async () => {
+    const crafted = record(1, { replaces: "decision-20261120-0900-local", source: { network: NET, via: "chat", app: "claude", qitemId: "qitem-local-1" },
+      askedBy: "dev-build@greystone", askedIn: { project: "importer" }, path: ["dev-build@greystone"], decidedBy: { name: "June", entityId: "maya" },
+      until: "2027-01-31T00:00:00.000Z", extra: "anything" });
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "lead@lab" }, hubOf([crafted]));
+    const body = JSON.parse(stream.list({ hintTag: "decision" })[0]!.body);
+    expect(body).toEqual({ schema: "openrig.decision/v1", id: crafted.id, title: crafted.title, decision: crafted.decision, reason: null, kind: "standing",
+      decidedBy: { name: "June" }, at: crafted.at, scope: { network: NET }, source: { network: NET, via: "chat", app: "claude" }, words: null,
+      until: "2027-01-31T00:00:00.000Z" });
   });
 
   it("says so when another network's decision already has the id, and keeps the first", async () => {
@@ -116,6 +150,10 @@ describe("a network's decisions in this machine's stream", () => {
 describe("rig_decisions' answer", () => {
   it("keeps what reads as a decision and leaves the rest out; an answer with no list can't be read", () => {
     expect(readHubDecisions({ decisions: [record(1), { schema: "other", id: "decision-x" }, { ...record(2), id: "../etc" }, null] })).toEqual([record(1)]);
+    // One check with Studio's record: a minute-stamped id, a kind and who decided. Otherwise the skill and Studio could disagree.
+    const { kind: _k, ...noKind } = record(3);
+    expect(readHubDecisions({ decisions: [{ ...record(2), id: "decision-kettle" }, noKind, { ...record(4), decidedBy: {} }, { ...record(5), kind: "forever" }, record(6)] }))
+      .toEqual([record(6)]);
     expect(() => readHubDecisions({ text: "no" })).toThrow(HubError);
   });
 });

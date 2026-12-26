@@ -123,14 +123,22 @@ export interface HubSession {
 /** A person's decision as the hub keeps it: the decisions skill's record (openrig.decision/v1), with the network it belongs to. */
 export interface HubDecision { schema: "openrig.decision/v1"; id: string; title: string; decision: string; at: string; [field: string]: unknown }
 
-/** rig_decisions' answer: the records that read as decisions (schema, a decision id, a title, what was decided and when). Anything
- *  else in the list is left out, never guessed at; an answer without a list can't be read, and throws. */
+// A decision id as Studio's record check reads one (decision-record.mjs ID_RE): decision-<yyyymmdd>-<hhmm>-<slug>.
+const DECISION_ID = /^decision-\d{8}-\d{4}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** rig_decisions' answer: the records that read as decisions, by the same check Studio's record makes (schema, a decision id, a title,
+ *  what was decided, when, its kind and who decided), so the decisions skill and Studio never disagree on one. Anything else in the list
+ *  is left out, never guessed at; an answer without a list can't be read, and throws. */
 export function readHubDecisions(value: unknown): HubDecision[] {
   const list = (value as { decisions?: unknown } | null)?.decisions;
   if (!Array.isArray(list)) throw new HubError("refused", "The hub's answer to rig_decisions had no list, so it couldn't be read.");
-  return list.filter((d): d is HubDecision => !!d && typeof d === "object" && (d as HubDecision).schema === "openrig.decision/v1"
-    && typeof (d as HubDecision).id === "string" && /^decision-[a-z0-9-]{1,100}$/.test((d as HubDecision).id)
-    && typeof (d as HubDecision).title === "string" && typeof (d as HubDecision).decision === "string" && typeof (d as HubDecision).at === "string");
+  const str = (v: unknown) => typeof v === "string" && v.trim() !== "";
+  return list.filter((d): d is HubDecision => {
+    if (!d || typeof d !== "object") return false;
+    const r = d as HubDecision & { kind?: unknown; decidedBy?: { name?: unknown } };
+    return r.schema === "openrig.decision/v1" && typeof r.id === "string" && r.id.length <= 120 && DECISION_ID.test(r.id)
+      && str(r.title) && str(r.decision) && str(r.at) && (r.kind === "standing" || r.kind === "one-time") && str(r.decidedBy?.name);
+  });
 }
 
 /** A network's sharing guidance as the hub's rig_policy answers it. */

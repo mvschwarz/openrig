@@ -358,7 +358,8 @@ describe("network connector", () => {
     const emitted: Array<Record<string, unknown>> = [];
     deps = { ...deps, streams: { emit: (input) => { emitted.push(input as never); return input; } }, log: () => {} };
     const decision = { schema: "openrig.decision/v1", id: "decision-20261225-1002-refund-window", title: "Refund window: 30 days",
-      decision: "Keep the refund window at 30 days", at: "2026-12-25T10:02:00.000Z", decidedBy: { name: "June", entityId: "person-june" }, scope: { network: NETWORK } };
+      decision: "Keep the refund window at 30 days", reason: null, kind: "standing", at: "2026-12-25T10:02:00.000Z",
+      decidedBy: { name: "June", entityId: `person-june@n-${NETWORK}` }, scope: { network: NETWORK }, source: { network: NETWORK, via: "chat", app: "claude" }, words: null };
     hub.decisionsKept = [decision];
     const b = bind();
     await pass(b.id);

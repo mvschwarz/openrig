@@ -18,6 +18,23 @@ const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 // idempotent), and the next reads only newer ones.
 const cursors = new WeakMap<DecisionStream, Map<string, string>>();
 
+const text = (v: unknown) => (typeof v === "string" ? v : null);
+/** The record as this machine keeps it: only the fields a network decision has. The network's record is the one thing that crosses
+ *  into the machine here, so nothing in it may point at the machine's own records, rows, seats or people: no `replaces` (it would mark
+ *  a local decision changed), no source row, asker, path or asked-in area (they'd list it on local work or widen its reach), and who
+ *  decided keeps their network seat only (a bare id could read as a local person). */
+export function networkRecord(d: HubDecision, networkId: string): Record<string, unknown> {
+  const by = (d.decidedBy ?? {}) as { name?: unknown; entityId?: unknown };
+  const source = (d.source ?? {}) as { via?: unknown; app?: unknown };
+  const entityId = text(by.entityId);
+  return {
+    schema: d.schema, id: d.id, title: d.title, decision: d.decision, reason: text(d.reason), kind: d.kind,
+    decidedBy: { name: text(by.name), ...(entityId && entityId.includes("@") ? { entityId } : {}) },
+    at: d.at, scope: { network: networkId }, source: { network: networkId, via: text(source.via), app: text(source.app) }, words: text(d.words),
+    ...(text(d.until) ? { until: d.until } : {}),
+  };
+}
+
 /** Copy the network's decisions recorded since the last read into the stream. -> how many it read (written or already there). */
 export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick<NetworkBinding, "networkId" | "localSession">,
   hub: Pick<HubSession, "decisions">, live: () => boolean = () => true, log?: (line: string) => void): Promise<number> {
@@ -32,8 +49,11 @@ export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick
     for (const decision of page) {
       // A record that names another network isn't this one's to keep (a hub answers only its own; this holds that).
       const scoped = (decision.scope as { network?: unknown } | undefined)?.network;
-      if (scoped !== undefined && scoped !== networkId) continue;
-      const body = JSON.stringify({ ...decision, scope: { ...(decision.scope as object | undefined), network: networkId } });
+      if (scoped !== undefined && scoped !== networkId) {
+        log?.(`network decision ${decision.id} names another network (${String(scoped)}), not ${networkId}, so it wasn't copied`);
+        continue;
+      }
+      const body = JSON.stringify(networkRecord(decision, networkId));
       const kept = stream.emit({
         streamItemId: decision.id,
         sourceSession: binding.localSession,
