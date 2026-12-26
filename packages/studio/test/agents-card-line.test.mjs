@@ -82,6 +82,10 @@ test("a turn that closes a row and also says something to the person stays on th
     "Sent qitem-parked-unclaimed-0000abcd to accounting, due Friday.", "Closed qitem-parked-unclaimed-0000abcd: the site is live.",
     "Sent qitem-parked-unclaimed-0000abcd to the lead, should I wait"])
     assert.equal(saysOf([work, said(t)]).says, sayOf(t), t);
+  // A bare row action whose own words carry news, words to the person or a number shows too.
+  for (const t of ["Marked qitem-parked-unclaimed-0000abcd as failed.", "Created qitem-parked-unclaimed-0000abcd for you.", "Parked qitem-parked-unclaimed-0000abcd for today.",
+    "Marked qitem-parked-unclaimed-0000abcd as blocked.", "Sent qitem-parked-unclaimed-0000abcd to shift2.", "I closed the broken build (qitem-parked-unclaimed-0000abcd)."])
+    assert.equal(saysOf([work, said(t)]).says, sayOf(t), t);
   // Queue chatter that's recognisably a row action and says nothing more is passed over.
   for (const t of ["Sent qitem-parked-unclaimed-0000abcd to the lead.", "Created qitem-parked-unclaimed-0000abcd for QA."])
     assert.equal(saysOf([work, said(t)]).says, "The label page is built: four cards on one Letter page.", t);
