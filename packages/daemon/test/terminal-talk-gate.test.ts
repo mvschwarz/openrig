@@ -431,3 +431,18 @@ describe("composerShellMode: a multi-line draft isn't shell mode (review round)"
     expect(composerShellMode(["• done", "", "! touch /tmp/x", "", "  model-x default · ~/project"].join("\n"))).toBe(true);
   });
 });
+
+describe("TalkGate: Codex streaming its answer (Codex pass 3)", () => {
+  it("Ctrl-C passes while Codex is writing (pane output in the last moment), though it draws no 'esc to interrupt' row; quiet and empty, it's refused", async () => {
+    let t = 10_000, outAt: number | null = 9_700;   // output 300 ms ago: an answer streaming
+    const screen = ["• Once upon a time, a story", "", "› Ask Codex to do anything", "", "  model-x default · ~/project"].join("\n");
+    const g = new TalkGate({ foreground: async () => "codex", screen: async () => screen, composer: async () => "", lastOutputAt: () => outAt }, () => t);
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    // Quiet for a while: idle, so the one Ctrl-C would quit Codex.
+    t = 20_000; outAt = 17_000;
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+    // No output reading (an older broker): judged by the screen, as before.
+    const h = new TalkGate({ foreground: async () => "codex", screen: async () => screen, composer: async () => "" }, () => t);
+    expect(await h.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+  });
+});

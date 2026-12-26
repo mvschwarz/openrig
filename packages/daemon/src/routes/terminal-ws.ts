@@ -237,6 +237,8 @@ export function registerTerminalWs(
       let earlyFrameBytes = 0;
       // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter; its lines name this machine.
       let talk: TalkGate | null = null;
+      // When the pane last wrote to this viewer: Talk's sign that the agent is writing (a Codex answer streaming draws no "working" row).
+      let lastOutputAt = 0;
       let sendTalk: ((frame: Record<string, unknown>) => void) | null = null;
       let frontTimer: ReturnType<typeof setTimeout> | null = null;
       const settings = c.get("settingsStore") as { resolveOne?: (k: string) => { value: unknown; source: string } | undefined } | undefined;
@@ -296,7 +298,7 @@ export function registerTerminalWs(
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
           // the seed, the fanout, honest session-death close, and cleanup.
           const sub: TerminalSubscriber = {
-            send: (data: string) => { try { ws.send(data); } catch { /* closed socket */ } },
+            send: (data: string) => { lastOutputAt = Date.now(); try { ws.send(data); } catch { /* closed socket */ } },
             close: (code: number, reason: string) => { try { ws.close(code, reason); } catch { /* already closed */ } },
           };
           if (wantsGeometry) {
@@ -308,6 +310,7 @@ export function registerTerminalWs(
           if (wantsTalk) sendTalk = (frame) => { try { ws.send(new TextEncoder().encode(JSON.stringify(frame))); } catch { /* closed socket */ } };
           // Async so a tmux without these reads (or one that throws) fails open inside the gate, never failing the frame.
           talk = new TalkGate({
+            lastOutputAt: () => (lastOutputAt > 0 ? lastOutputAt : null),
             foreground: async () => (typeof tmux.getPaneCommand === "function" ? tmux.getPaneCommand(sessionName, true) : null),
             screen: async () => (typeof tmux.capturePaneContent === "function" ? tmux.capturePaneContent(sessionName, 20, undefined, true) : null),
             composer: async () => {

@@ -38,6 +38,9 @@ export interface TalkProbe {
   /** The agent's composer input as Core's composer reader sees it (session-transport inspectComposerInput: the input box at the cursor,
    *  a dim suggestion left out): "" when it's empty, its text, or null when it can't be read. Optional: without it, "unknown". */
   composer?(): Promise<string | null>;
+  /** When the pane last wrote output to this viewer (ms, the broker's stream), or null when unknown. Optional: a Codex answer streaming
+   *  draws no "esc to interrupt" row after its first moments, so recent output is how Talk knows it's working. */
+  lastOutputAt?(): number | null;
 }
 
 export type TalkWhy = "bang" | "leave" | "quit" | "plain" | "unread" | "unchecked";
@@ -70,6 +73,8 @@ export function leaveCommand(text: string): string | null {
  *  again to quit". Then the next Ctrl-C leaves the agent, so Talk holds it back. */
 const EXIT_ARMED = /ctrl\s*[-+]?\s*c\s+again\s+to\s+(exit|quit)/i;
 const SECOND_CTRL_C = "a second Ctrl-C";
+/** Output this recent means the agent is writing (an answer streaming): a Ctrl-C then stops it, never quits it. */
+const WRITING_MS = 1500;
 /** A Ctrl-C this soon after one that passed, at an idle prompt, is the harness's quit (before its "again to exit" line is even drawn). */
 const SECOND_CTRL_C_MS = 1000;
 /** The harness is working (Ctrl-C there stops the work): Claude Code and Codex both say "esc to interrupt" while they run. */
@@ -176,7 +181,8 @@ export class TalkGate {
     // Trimmed first: a fresh session (or one after /clear) draws its box high, with blank rows under it.
     const tail = screen ? screen.replace(/\s+$/, "").split("\n").slice(-8).join("\n") : "";
     if (tail && EXIT_ARMED.test(tail)) return SECOND_CTRL_C;
-    const working = !!tail && WORKING.test(tail);
+    const outAt = (() => { try { return this.probe.lastOutputAt?.() ?? null; } catch { return null; } })();
+    const working = (!!tail && WORKING.test(tail)) || (outAt !== null && this.now() - outAt < WRITING_MS);
     // Codex (CLI 0.171): the FIRST Ctrl-C at an idle, empty composer quits it. Only when the composer reads empty (the reader, else its prompt
     // row): a draft is cleared by that Ctrl-C, and a composer that can't be read passes as before.
     if (this.codex && !working) {
