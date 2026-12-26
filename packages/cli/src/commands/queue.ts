@@ -1816,7 +1816,7 @@ const QUEUE_HOST_OPTION_HELP =
   "Route this queue write to the REGISTERED host with this name in hosts.yaml (see rig host ls), as named: --host is the explicit choice, and OpenRig never reroutes it. Queue verbs never follow the persisted 'rig host select' selection. A destination's pod-seat@rig@location is different: its location is a machine's id, which is this machine, the registered host whose id it is, or a machine on your network.";
 
 const QUEUE_HOST_ROW_OPTION_HELP =
-  "#2637: read or act on a row held by a REGISTERED remote host (see rig host ls). This CLI calls that host's daemon directly with its bearer, as send --host does; a write is recorded there as <seat>@<rig>@<this host>. EXPLICIT-ONLY — queue verbs never follow the persisted 'rig host select' selection. A blocker, watchdog or row id given with it must exist on that host.";
+  "#2637: read or act on a row held by a REGISTERED remote host (see rig host ls). This CLI calls that host's daemon directly with its bearer, as send --host does; a write is recorded there as <seat>@<rig>@<this host>. EXPLICIT-ONLY — queue verbs never follow the persisted 'rig host select' selection. A blocker, watchdog or row id given with it must exist on that host, except a host:<host>/<qitem-id> blocker, which that host reads from the host it names.";
 
 export function queueCommand(depsOverride?: QueueDeps): Command {
   const cmd = new Command("queue").description("Coordination L3 — owned-work queue + inbox/outbox");
@@ -1852,7 +1852,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--tier <tier>", "Tier (e.g. fast, routine, deep, critical) — drives SLA")
     .option("--tags <tags>", "Comma-separated tags (composes with --mission and --slice)")
     .option("--expires-at <iso>", "Informational ISO timestamp with no effect on queue state")
-    .option("--blocked-on <blocker>", "Create in state=blocked on a live qitem, a human seat, or a typed gate; uses the same blocker rules as queue update. Not needed on an ask to a person: it already waits on their answer. To make your own work wait for that answer, create the ask, then block your work row on the ask's id (rig queue block <work-id> --on <ask-id>)")
+    .option("--blocked-on <blocker>", "Create in state=blocked on a live qitem, a human seat, or a typed gate; uses the same blocker rules as queue update (host:<host>/<qitem-id> names an item on another registered host; --host still names where the new row goes). Not needed on an ask to a person: it already waits on their answer. To make your own work wait for that answer, create the ask, then block your work row on the ask's id (rig queue block <work-id> --on <ask-id>)")
     .option("--wake-after <duration>", "For a blocked create: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
     .option("--id <qitemId>", "Retry identity: reuse for the same create after an unknown outcome; otherwise generated and printed before sending")
     .option("--target-repo <name>", "PL-007: typed repo scope (must match a repo in the source rig's RigSpec.workspace.repos[])")
@@ -2398,7 +2398,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--closure-target <target>", "Required for state=done with handed_off_to or escalation, and for state=canceled with superseded (the successor qitem); state=done with superseded does not require it. blocked_on park records use state=blocked with --blocked-on")
     .option("--closure-required-at <iso>", "Accept a revised closure deadline on an in-progress item; keeps the claim and records the old/new time and accepting actor")
     .option("--resolution <text>", "The outcome, stored on the row and shown by rig queue show. Needs --state done, canceled, denied, failed or handed-off, and non-blank text. Stored when the update closes an open row, after anything the row already has (a fallback line, an earlier outcome); a row that is already closed keeps what it has")
-    .option("--blocked-on <blocker>", "For state=blocked: the blocker — a qitem id (must exist and be live), a human seat (FR-6 park; requires summary + evidence_ref), or a typed non-qitem gate 'fold:<what>' / 'auth:<what>' / 'external:<what>'. To wait on a person, ask them with a row to their registered address (rig gateway human list) and block on that row, which their answer resolves; an unregistered human seat such as human@host asks no one and doesn't close by itself")
+    .option("--blocked-on <blocker>", "For state=blocked: the blocker — a qitem id (must exist and be live), a human seat (FR-6 park; requires summary + evidence_ref), or a typed non-qitem gate 'fold:<what>' / 'auth:<what>' / 'external:<what>'. 'host:<host>/<qitem-id>' waits on a live item another registered host keeps: this daemon checks it on its stuck-sweep tick and returns the row to pending when it closes, or moves the wait to its successor when it was handed off (--host still names where the row is). To wait on a person, ask them with a row to their registered address (rig gateway human list) and block on that row, which their answer resolves; an unregistered human seat such as human@host asks no one and doesn't close by itself")
     .option("--wake-watchdog <jobId>", "For state=blocked: attach an existing live watchdog id targeting the row owner")
     .option("--wake-after <duration>", "For state=blocked: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
     .option("--summary <text>", "Summary persisted onto the item, with or without a state change (a blank one isn't stored)")
@@ -2528,7 +2528,9 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // update did (a learned self-id routes queue verbs only; send reads the registry alone).
           const kept = after.length > 0 && !opts.json ? (advisories as unknown[]).filter((advisory) => !after.includes(advisory as never)) : advisories;
           const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
-          const hostRow = withHostTransitionsCommand(verified.row, writtenId, target);
+          // Whether a park on another host's item has a timed backstop comes with the write only; the stored row doesn't say.
+          const armed = (res.data as { backstopArmed?: unknown } | null)?.backstopArmed;
+          const hostRow = { ...withHostTransitionsCommand(verified.row, writtenId, target), ...(typeof armed === "boolean" ? { backstopArmed: armed } : {}) };
           const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...hostRow, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...hostRow, ...sentAs };
           await printQueueItemResult(target.client, writtenId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           await printAfterReceipt(after.map((advisory) => advisory.message));
@@ -2648,7 +2650,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
   cmd
     .command("block <qitemId>")
     .description("Park a qitem as HELD with a continuation and wake. Requires --on <blocker>. Choose --wake-watchdog, --wake-after, or a live blocker qitem for the wake.")
-    .requiredOption("--on <blocker>", "The blocker: a live blocker qitem, typed gate, or human-seat session. To wait on a person, block on a row you sent to their registered address (rig gateway human list), which their answer resolves; an unregistered human seat such as human@host asks no one")
+    .requiredOption("--on <blocker>", "The blocker: a live blocker qitem, typed gate, or human-seat session; host:<host>/<qitem-id> names a live item on another registered host (--host names where the row is, not the blocker). To wait on a person, block on a row you sent to their registered address (rig gateway human list), which their answer resolves; an unregistered human seat such as human@host asks no one")
     .option("--actor <session>", "(deprecated, ignored) the actor is derived from the seat env (X-OpenRig-Session); the park writes via the same P21 I3 header-deriving update route")
     .option("--summary <text>", "Plain-language summary of the decision owed (required for human-seat parks unless already on the item)")
     .option("--evidence-ref <path>", "Durable artifact the human judges (required for human-seat parks unless already on the item)")
@@ -2667,6 +2669,11 @@ Every deliberate HELD row should name its continuation and one live wake:
   --wake-after <duration>  arm a timer atomically with the park
 
 A live blocker qitem supplied with --on also wakes the row when resolved.
+--on host:<host>/<qitem-id> waits on an item another registered host keeps:
+this daemon checks that host on its stuck-sweep tick and wakes the row when
+the item closes. When the item is handed off, the wait follows it to its
+successor. Add --wake-after as a backstop in case that host can't be reached;
+rig queue resolve <qitemId> --decision "..." ends the wait by hand.
 
 --on external:<name> with no wake is an event-only hold: it stays visible, no
 reminder fires, and rig queue resolve <qitemId> --decision "..." ends it.
@@ -2732,7 +2739,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
   // in-progress on the SAME item) — never a closure, never a new owner.
   cmd
     .command("resolve <qitemId>")
-    .description("Resolve a qitem blocked on a human seat or a typed gate (external:, fold:, auth:): records the decision or satisfaction evidence durably, unparks blocked -> in-progress, and nudges the owner. Non-closure; qitem dependencies are not resolved by this command.")
+    .description("Resolve a qitem blocked on a human seat or a typed gate (external:, fold:, auth:, or host:<host>/<qitem-id>, an item on another host): records the decision or satisfaction evidence durably, unparks blocked -> in-progress, and nudges the owner. Non-closure; a wait on a qitem of this daemon is not resolved by this command.")
     .requiredOption("--decision <text>", "The human decision or typed-gate satisfaction evidence (non-empty; lands in transition_note + the audit row)")
     .option("--actor <session>", "(deprecated, ignored) resolver is derived from the seat env (X-OpenRig-Session)")
     .option("--bearer <token>", "Operator bearer token for the mission-control write gate (or set OPENRIG_AUTH_BEARER_TOKEN; loopback daemons without a configured bearer need none)")
@@ -3982,13 +3989,22 @@ Examples:
     });
 
   cmd
-    .command("outbox-list <senderSession>")
-    .description("List outbox entries for a sender seat")
-    .option("--limit <n>", "Result limit", "100")
+    .command("outbox-list [senderSession]")
+    .description("List a seat's sent messages (its send log on this machine), newest first; with --rig, a rig's messages sent from or "
+      + "to its seats. A completed message keeps its text for retention.send_log_text_days (default 90); to keep messages that "
+      + "matter, save this list first on each machine, once for each seat or rig, for example: "
+      + "rig queue outbox-list --rig <rig> --limit -1 --json > <rig>-messages.json")
+    .option("--rig <rig>", "List the messages sent from or to this rig's seats on this machine (any address ending in @<rig>, ignoring case), instead of one seat's")
+    .option("--limit <n>", "Result limit (-1 for all)", "100")
     .option("--json", "JSON output for agents")
-    .action(async (senderSession: string, opts: { limit: string; json?: boolean }) => {
+    .action(async (senderSession: string | undefined, opts: { rig?: string; limit: string; json?: boolean }) => {
+      if (!senderSession === !opts.rig) {
+        console.error("Name one seat, or a rig with --rig.");
+        process.exitCode = 1;
+        return;
+      }
       const deps = getDeps();
-      const params = new URLSearchParams({ senderSession, limit: opts.limit });
+      const params = new URLSearchParams({ ...(senderSession ? { senderSession } : { rig: opts.rig! }), limit: opts.limit });
       await withClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/outbox/list?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);

@@ -2,7 +2,7 @@ import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
-import { networkClosedElsewhere } from "../domain/network/network-connector.js";
+import { carryHeldBinding, networkClosedElsewhere } from "../domain/network/network-connector.js";
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
@@ -68,7 +68,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     // kept and active, and `held` says why in the rule's words, for any reader that shows the binding.
     const held = (b: { installationId: string | null; state: string; nodeId: string }): string | null => {
       if (!b.installationId || b.state !== "active") return null;
-      const named = networkLocalOf(db(c), b.nodeId);
+      const named = networkLocalOf(db(c), b.nodeId, true);
       return named.ok ? null : named.message;
     };
     // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.
@@ -79,10 +79,24 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
 
   // With a hub URL and token, bind to that hub directly, as the address the hub assigned (`hubSeat`, three parts); with
   // neither, through an enrolled account, as the seat's own name (`network` names which enrollment when there are several).
+  // With `binding`, carry that held binding, with its connection and open work, to the seat (carryHeldBinding).
   router.post("/bindings", async (c) => {
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
+      if (body.binding !== undefined) {
+        if (body.hubUrl !== undefined || body.token !== undefined || body.hubSeat !== undefined || body.network !== undefined) {
+          throw new NetworkBindingError("invalid_carry", "A carried binding stays on its own network and connection: give the seat and the binding only.");
+        }
+        const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+        if (!queueRepo) throw new NetworkBindingError("queue_unavailable", "This daemon's queue isn't available, so the binding's work can't be moved with it.", 503);
+        const enrolled = installations(c);
+        const carried = await carryHeldBinding({ db: db(c), queueRepo, bindings: store(c), home, installations: enrolled }, { session: body.session, binding: body.binding });
+        // Its next pass takes its work now, not at the next poll.
+        (c.get("networkConnector" as never) as { resultReady?(ids: string[]): void } | undefined)?.resultReady?.([carried.binding.id]);
+        const { binding, ...carry } = carried;
+        return c.json({ ...binding, network: enrolled.networkOf(binding), carried: carry });
+      }
       if (body.hubUrl === undefined && body.token === undefined) {
         // A seat joins an account's network as its own name, so there's no other name to give.
         if (body.participantName !== undefined || body.hubSeat !== undefined) {
@@ -185,7 +199,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   const requestDeps = (c: Context) => {
     const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
     if (!queueRepo) throw new NetworkBindingError("queue_unavailable", "This daemon's queue isn't available, so no request can be recorded.", 503);
-    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect };
+    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect, installations: installations(c) };
   };
   router.get("/bindings/:id/peers", async (c) => {
     try {

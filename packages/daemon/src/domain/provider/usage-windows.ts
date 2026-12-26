@@ -7,6 +7,8 @@
 
 import { NEARING_THRESHOLD_PERCENT } from "./host-usage-rollup.js";
 import type {
+  CodexCreditsFact,
+  CodexReportedFacts,
   ProviderKind,
   ProviderUsageAllowance,
   SignInFact,
@@ -45,6 +47,9 @@ export interface UsageReading<I> {
   identity: I;
   windows: UsageReadWindow[];
   limitEvidence: string | null;
+  /** Codex (#5203): the bucket's credit and spend-control facts, as reported with this reading. Absent from other
+   *  providers' readings and from stored readings made before these facts were kept. */
+  codexReported?: CodexReportedFacts;
   observedAt: string;
 }
 
@@ -114,6 +119,32 @@ export function usageLevel(window: UsageReadWindow, limitEvidence: string | null
   if (limitEvidence !== null) return { level: "exhausted", levelReason: `provider limit evidence: ${limitEvidence}` };
   if (window.usedPercent >= NEARING_THRESHOLD_PERCENT) return { level: "nearing", levelReason: `${NEARING_THRESHOLD_PERCENT}% or more used` };
   return { level: "ok" };
+}
+
+/** #5203: a Codex reading's credit facts as served, aged like its windows. Available or unavailable only from a
+ *  reported hasCredits on a fresh reading; everything else is unknown, with the reason. Nothing is inferred from
+ *  unlimited, balance, spend control, percentages or resets. */
+export function codexCreditsFact(
+  reported: CodexReportedFacts | undefined,
+  observedAt: string,
+  freshness: Pick<UsageWindowRow, "freshness" | "freshnessReason">,
+): CodexCreditsFact {
+  const facts = reported ?? { credits: null, spendControlReached: null };
+  const hasCredits = facts.credits?.hasCredits ?? null;
+  const availability: Pick<CodexCreditsFact, "creditAvailability" | "availabilityReason"> = reported === undefined
+    ? { creditAvailability: "unknown", availabilityReason: "not read: this stored reading is from before credit facts were kept" }
+    : freshness.freshness !== "fresh"
+      ? { creditAvailability: "unknown", availabilityReason: `not a current reading (${freshness.freshnessReason ?? freshness.freshness})` }
+      : hasCredits === true ? { creditAvailability: "available", availabilityReason: "reported hasCredits: true" }
+        : hasCredits === false ? { creditAvailability: "unavailable", availabilityReason: "reported hasCredits: false" }
+          : { creditAvailability: "unknown", availabilityReason: facts.credits === null ? "credits not reported" : "hasCredits not reported" };
+  return {
+    credits: facts.credits === null ? null : { ...facts.credits },
+    spendControlReached: facts.spendControlReached,
+    observedAt,
+    ...freshness,
+    ...availability,
+  };
 }
 
 /** Whether a window's known reset has passed. No reset, no expectation: one is never invented. */
@@ -298,6 +329,10 @@ export class UsageWindows<I extends { source: string }, R> {
       }));
       const known = reading.latest && failedAfter === null && windows.length > 0
         && windows.every((w) => w.freshness === "fresh" && w.level !== "unknown");
+      // The reading's own freshness, for facts that aren't a window (the same rule as the windows').
+      const readingFreshness = reading.retained
+        ? { freshness: "stale" as const, freshnessReason: `read at ${reading.observedAt}, before the daemon restarted at ${this.startedAt}; refresh with rig provider status --refresh` }
+        : usageFreshness(reading.observedAt, now, failedAfter, !reading.latest);
       rows.push({
         provider,
         ...(reading.probe ? { probe: reading.probe } : {}),
@@ -307,6 +342,7 @@ export class UsageWindows<I extends { source: string }, R> {
         seats: "unknown",
         windows,
         limitEvidence: reading.limitEvidence,
+        ...(provider === "codex" ? { codexCredits: codexCreditsFact(reading.codexReported, reading.observedAt, readingFreshness) } : {}),
         latestFromSource: reading.latest,
         lastRefresh: this.lastRefresh,
         currentAvailability: known ? "known" : "unknown",

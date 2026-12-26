@@ -1,6 +1,6 @@
 # Finding your skills and context
 
-- **Claude Code Bash:** one plain `rig` command per call; row text via `--body-file`. See `openrig-user` for the method and why compound commands can prompt.
+- **Claude Code Bash only:** one plain `rig` command per call; row text via `--body-file`. See `openrig-user` for the method and why compound commands can prompt.
 - **Skills:** `openrig-skills` routes tasks; `rig skill loadout --seat self` lists your seat's skills.
 - **Help:** `rig context get help` for OpenRig problems; `rig context list` lists available context.
 - **Your work:** `rig context work-install` lists declared project intent, context and skills.

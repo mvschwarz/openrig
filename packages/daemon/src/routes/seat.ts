@@ -26,7 +26,7 @@ import { resolveAuthoredRecapPointer, resolveSeatRecapDirectory, retireRebuildRe
 import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { transportSenderSession } from "./require-sender-identity.js";
+import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
@@ -226,11 +226,14 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
     seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
     compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined });
-  const result = service.getStatus(c.req.param("seatRef")!);
+  // A seat at this machine's own location is this machine's, as send, capture and transcript read it. Another machine's relay
+  // asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the seat in that form too.
+  const seatRef = localSeatAddress(c.req.param("seatRef")!, rigRepo.db);
+  const result = service.getStatus(seatRef);
 
   if (result.ok) {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
-    const target = guard?.maybeTarget(c.req.param("seatRef")!);
+    const target = guard?.maybeTarget(seatRef);
     const node = rigRepo.db.prepare(`
       SELECT n.id, b.tmux_pane
       FROM nodes n JOIN rigs r ON r.id = n.rig_id
@@ -627,7 +630,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed"
     || code === "env_unavailable") return 500;
   // seat_ambiguous / session_live / session_not_live / no_session / claimed_session /
-  // nothing_to_clean — state conflicts, not client syntax errors.
+  // nothing_to_clean / env_expectation_conflict — state conflicts, not client syntax errors.
   return 409;
 }
 
@@ -848,7 +851,9 @@ seatRoutes.post("/set-statusline-throttle/node/:nodeId", setStatuslineThrottleHa
 
 // #4273: save KEY=VALUE assignments in (and remove names from) one seat's launch environment for its next launch.
 // A distinct route fails closed against daemons without it.
-const setEnvHandler = async (c: Context) => {
+// #5036: the compare-and-set expectations live on their own /set-env-cas route, so a daemon older than the feature
+// answers 404 instead of silently applying a conditional write unconditionally.
+const setEnvHandler = async (c: Context, mode: { cas: boolean }) => {
   const parsed: unknown = await c.req.json().catch(() => ({}));
   const body: Record<string, unknown> = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
     ? parsed as Record<string, unknown> : {};
@@ -856,19 +861,28 @@ const setEnvHandler = async (c: Context) => {
     value === undefined ? [] : Array.isArray(value) && value.every(entry => typeof entry === "string") ? value : null;
   const assignments = list(body["set"]);
   const unset = list(body["unset"]);
-  if (!assignments || !unset) return c.json({ ok: false, code: "invalid_env", message: "set and unset must be lists of strings." }, 400);
+  const expect = list(body["expect"]);
+  const expectAbsent = list(body["expectAbsent"]);
+  if (!assignments || !unset || !expect || !expectAbsent) return c.json({ ok: false, code: "invalid_env", message: "set, unset, expect and expectAbsent must be lists of strings." }, 400);
+  if (!mode.cas && (body["expect"] !== undefined || body["expectAbsent"] !== undefined)) {
+    // why: never let a conditional payload fall through the unconditional endpoint on a daemon that knows nothing of CAS
+    return c.json({ ok: false, code: "invalid_expectation", message: "Compare-and-set expectations require the /set-env-cas endpoint; this /set-env endpoint applies writes unconditionally." }, 400);
+  }
   const result = await seatLifecycleService(c).setEnv({
     ...settingTarget(c),
     assignments,
     unset,
+    ...(mode.cas ? { expect, expectAbsent } : {}),
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: transportSenderSession(c) ?? (typeof body["operator"] === "string" ? body["operator"] : null),
   });
   if (result.ok) return c.json(result);
   return c.json(result, seatLifecycleStatus(result.code));
 };
-seatRoutes.post("/set-env/:seatRef", setEnvHandler);
-seatRoutes.post("/set-env/node/:nodeId", setEnvHandler);
+seatRoutes.post("/set-env/:seatRef", c => setEnvHandler(c, { cas: false }));
+seatRoutes.post("/set-env/node/:nodeId", c => setEnvHandler(c, { cas: false }));
+seatRoutes.post("/set-env-cas/:seatRef", c => setEnvHandler(c, { cas: true }));
+seatRoutes.post("/set-env-cas/node/:nodeId", c => setEnvHandler(c, { cas: true }));
 
 // Choose (or, with clear: true, remove) the registered person who answers this seat's runner permission requests.
 // Audited; like set-permissions, the actor is required.

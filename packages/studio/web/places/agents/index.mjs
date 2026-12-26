@@ -3,6 +3,7 @@
 // Every tab is drawn only for a capability the host reports for THIS agent ): no pretend terminal, no invented chat.
 // About is on every agent; a network agent never has a Terminal.
 import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { qs } from "../../shell/html.mjs";
 import { busyTyping } from "../../shell/cache.mjs";
 import { markdown, limited } from "../../shell/markdown.mjs";
@@ -15,7 +16,7 @@ import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, p
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrAppHref } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
@@ -110,10 +111,13 @@ export const STOPPED_WORDS = Object.freeze({
 });
 /** Why there's no Conversation (the host's conversationWhy), said in the tab, with the one useful action where there is one. */
 export const CONV_WHY = Object.freeze({
-  "not-running": (/** @type {string} */ n) => `${n} isn't running, so there's no conversation to show. It's kept, and shows here when ${n} runs again.`,
-  pending: (/** @type {string} */ n) => `No conversation yet. It shows here once ${n}'s conversation is recorded, usually soon after it starts. If it's waiting at a prompt, answer it in its terminal.`,
-  "no-record": (/** @type {string} */ n) => `${n}'s app keeps no conversation Studio can show. Its terminal shows its work.`,
-  unknown: (/** @type {string} */ n) => `${n}'s conversation isn't available here.`,
+  "not-running": (/** @type {any} */ a) => `${a.name} isn't running, so there's no conversation to show. It's kept, and shows here when ${a.name} runs again.`,
+  pending: (/** @type {any} */ a) => `No conversation yet. It shows here once ${a.name}'s conversation is recorded, usually soon after it starts. If it's waiting at a prompt, answer it in its terminal.`,
+  // #5102: names the runtime, so a seat whose conversations Studio can't read (Pi) is said as such — never as a provenance failure.
+  "no-record": (/** @type {any} */ a) => typeof a.app === "string" && a.app
+    ? `${a.name}'s app (${a.app}) keeps no conversation Studio can show. Its terminal shows its work.`
+    : `${a.name}'s app keeps no conversation Studio can show. Its terminal shows its work.`,
+  unknown: (/** @type {any} */ a) => `${a.name}'s conversation isn't available here.`,
 });
 // A network agent runs in someone else's app: Conversation, Work and About, never a Terminal.
 export const NET_TABS = Object.freeze(VIEW_TABS.network.map((t) => Object.freeze([t, AWORDS.tabs[t]])));
@@ -569,7 +573,7 @@ export const CONV_FULL_MS = 30_000, CONV_PLAIN_MS = 2_000;   // the plain read k
 export const CONV_READ_MS = 15_000, CONV_SLOW = "This machine took too long to answer.";
 /** The Conversation tab with no conversation: one honest line and, where the agent has a Terminal, the way there. @param {any} a @param {any} ctx */
 export function convWhyTpl(a, ctx) {
-  const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a.name);
+  const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a);
   return html`<div class="pad v2a-convwhy" data-conv-why=${a?.conversationWhy ?? "unknown"}><p class="v2-none" role="status">${say}</p>${
     a.capabilities?.terminal ? html`<p><a class="or-link" href=${ctx.href({ agent: a.id, tab: "term" })}>Open its terminal →</a></p>` : nothing}</div>`;
 }
@@ -733,6 +737,8 @@ export const HELLO = Object.freeze({
  * @param {{ a: any, lead?: string | null, canSend: boolean, messages: any[], echoes?: any[] }} o */
 export const helloShows = ({ a, lead, canSend, messages, echoes = [] }) => !!lead && a?.id === lead && canSend && !echoes.length && !messages.some((m) => m?.from === "me");
 /** The chat box's own words. */
+/** How long a request on its way holds Send before it reads as unconfirmed (its page reloaded or closed before the answer). */
+export const REQUEST_PENDING_MS = 60_000;
 export const CWORDS = Object.freeze({
   enterHint: "Enter to send",   // fewer words; Shift+Enter is in its title
   asRequest: "Send as a queue request",   // "request" alone was too generic
@@ -787,10 +793,28 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const keepUnconfirmed = () => { const u = state.echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed").slice(-UNCONFIRMED_KEPT)
     .map(({ text, at, before, phase, why }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "" } : { text, at, before }));
     drafts.set(unconfirmedKey, u.length ? u : ""); };
-  form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; } };
+  form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
+    // An unconfirmed (or old pending) request's hold lets go once its words are edited, and its stored copy of the words goes with it: the
+    // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
+    const h = drafts.get(requestKey, "");
+    if (h) { if (!requestHeld() && !(h.state === "pending" && Date.now() - (Number(h.at) || 0) < pendingMs)) drafts.set(requestKey, ""); controls(); } };
   // A send never waits on a read. The host says whether this Studio sends; a failed read never takes that away.
   let canSend = opts.canSend === true, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
-  let requestHeld = false;   // an unconfirmed queue request: Send stays off until its words are edited
+  // The first conversation read has answered (or failed): only then is canSend this agent's own, so an arriving ask waits for it rather than
+  // taking the request route on the page's starting canSend (CodeRabbit 5031633570).
+  let readSettled = false;
+  // A queue request this box sent, kept beside its draft so it outlives the page (a person who leaves while it's on its way, or after an
+  // unconfirmed one, comes back to the same hold): { words, state: "pending" | "unknown" }. Send stays off while it's on its way, and while
+  // an unconfirmed one's words are still in the box, so a second click can't send it twice; editing the words lets it go. A pending one is
+  // stamped (at): one older than REQUEST_PENDING_MS, whose page was reloaded or closed before the answer came, reads as unconfirmed, so Send
+  // is never off for good.
+  const requestKey = "request:" + key, pendingMs = Number.isFinite(opts.requestPendingMs) ? opts.requestPendingMs : REQUEST_PENDING_MS;
+  const requestHeld = () => {
+    const h = drafts.get(requestKey, "");
+    if (!h || typeof h !== "object") return false;
+    if (h.state === "pending" && Date.now() - (Number(h.at) || 0) < pendingMs) return true;
+    return (h.state === "pending" || h.state === "unknown") && form.text.value.trim() === String(h.words ?? "").trim();
+  };
   // A wall's tile can hand over its already-drawn rows (trusted: our own renderer) so the first paint isn't empty.
   render(opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`)), cv);
   const controls = () => {
@@ -803,7 +827,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (req && req.disabled !== onlyRequest) { req.disabled = onlyRequest; req.checked = onlyRequest; }
     const hint = form.querySelector(".v2a-chint"); if (hint) hint.textContent = onlyRequest ? CWORDS.requestOnly(a.name) : CWORDS.enterHint;
     form.text.disabled = !canSend && !onlyRequest;
-    form.querySelector("button").disabled = (!canSend && !onlyRequest) || state.pending || requestHeld;
+    form.querySelector("button").disabled = (!canSend && !onlyRequest) || state.pending || requestHeld();
     // One orange at a time: while the agent needs a sign-in (the head's Sign in is it) or a card in the thread asks (its action is it),
     // Send is quiet. A wall tile keeps its own button.
     if (v2) form.querySelector("button").classList.toggle("primary", !needsSignIn(a) && !opts.asks?.items?.some((/** @type {any} */ x) => !x.done));
@@ -811,10 +835,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // waits for that one, so it's never dropped), the asked words go through the same send as the Send button (its bubble, Sending…, then
     // Sent or why not), once. Only while the box still holds exactly those words: an edit (here, or in another tab) is the person's own and
     // waits for their Send. An ask whose box held the person's own words is never sent (kept).
-    if (arrival && !form.text.disabled && !(arrival.send && state.pending)) {
+    if (arrival && readSettled && !form.text.disabled && !(arrival.send && state.pending)) {
       const words = form.text.value.trim(), go = arrival.send === true && !arrival.kept && words === String(arrival.words ?? "").trim();
       arrival = null; focusEnd(form.text);
-      if (go && words) send(words, true);
+      // On a machine this Studio can't type into, the box only sends as a request: the ask goes the way Send would take it.
+      if (go && words) { if (onlyRequest) form.requestSubmit?.(); else send(words, true); }
     }
     out.textContent = state.status;
     if (state.statusLink) { const l = document.createElement("a"); l.className = "lnk"; l.href = ctx.href({ agent: a.id, tab: "term" }); l.textContent = "Open its terminal →"; out.append(" ", l); }
@@ -974,6 +999,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
     const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
     if (r.ok !== false) canSend = r.canSend === true;
+    if (!local) readSettled = true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
     // Terminal, where its work shows. The link only where the agent HAS a Terminal tab (tabsFor); otherwise the sentence alone.
@@ -1091,14 +1117,29 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const asRequest = /** @type {HTMLInputElement | null} */ (form.querySelector("[data-as-request]"));
   const sendRequest = async (/** @type {string} */ text) => {
     if (!text || !opts.request) return;
-    const btn = /** @type {HTMLButtonElement} */ (form.querySelector("button[type=submit]")); btn.disabled = true; out.textContent = CWORDS.requestSending;
-    const r = await opts.request.send(text).catch(() => null); if (signal.aborted) return;
-    // An unconfirmed request may have arrived: its words stay and Send stays off until they're edited, so a second click can't send it twice
-    // (as Work's Ask did).
-    if (r?.unknown) { out.textContent = r.why || CWORDS.requestFailed; requestHeld = true; form.text.addEventListener("input", () => { requestHeld = false; controls(); }, { once: true, signal }); return; }
-    btn.disabled = false;
-    if (r?.ok) { form.text.value = ""; drafts.set(draftKey, ""); opts.onDraft?.(""); if (asRequest && !asRequest.disabled) asRequest.checked = false; out.textContent = CWORDS.requestSent(a.name); return; }
-    out.textContent = r?.why || CWORDS.requestFailed;
+    // Conversation reads repaint the status too: keep a request's answer in the same state as ordinary sends.
+    const say = (/** @type {string} */ words) => { state.status = words; state.statusLink = false; out.textContent = words; };
+    if (requestHeld()) return;
+    // On its way: held in the store, not just on this button, so a conversation read's repaint (controls) keeps Send off, and so does a
+    // return to the page before the answer comes.
+    // Each request's hold names it (id), so an older one settling late never touches a newer one's hold or status (CodeRabbit 5031633576).
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    drafts.set(requestKey, { id, words: text, state: "pending", at: Date.now() }); say(CWORDS.requestSending); controls();
+    const r = await opts.request.send(text).catch(() => null);
+    const held = drafts.get(requestKey, ""), mine = !!held && typeof held === "object" && held.id === id;
+    // The outcome is kept even when the person has left (the store outlives the page): an unconfirmed request may have arrived, so its words
+    // stay held until they're edited (as Work's Ask did); any other outcome lets go. A sent request clears only the words it sent: anything
+    // typed while it was on its way stays.
+    if (mine) drafts.set(requestKey, r?.unknown ? { id, words: text, state: "unknown" } : "");
+    if (r?.ok && String(drafts.get(draftKey, "") ?? "").trim() === text) { drafts.set(draftKey, ""); if (!signal.aborted) opts.onDraft?.(""); }
+    // Its outcome's words go into the conversation's shared status even when the view has closed (a return draws them, never a stale
+    // "Sending…"; CodeRabbit 5031633585, 4992060117); only the page's own nodes wait for an open view.
+    const words = r?.unknown ? (r.why || CWORDS.requestFailed) : r?.ok ? CWORDS.requestSent(a.name) : (r?.why || CWORDS.requestFailed);
+    if (mine) { state.status = words; state.statusLink = false; }
+    if (signal.aborted) return;
+    if (r?.ok && asRequest && !asRequest.disabled) asRequest.checked = false;
+    if (mine) out.textContent = words;
+    controls();
   };
   form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.
@@ -1161,9 +1202,10 @@ export const TERM_DOWN = Object.freeze({
 });
 
 // "Open in Herdr": the same agents in Herdr's own layout, in a new tab. Offered only where this Studio's apps runtime serves Herdr
-// (its place says team: '/team/') AND this host can carry it (herdr 'forwarded'); where Herdr exists but the host can't carry it yet, a plain
-// line says so; elsewhere nothing. Name it by what it does; the tooltip teaches the tool's name.
-export const HERDR_LABEL = "Open all terminals", HERDR_TIP = "Every agent's terminal side by side, in Herdr, in a new tab", HERDR_NOT_YET = "Side-by-side terminals aren't available on this machine yet.";
+// (its place says team: '/team/') AND this host can carry it (herdr 'forwarded'); elsewhere nothing. Name it by what it does; the tooltip
+// teaches the tool's name.
+export const HERDR_LABEL = "Open all terminals", HERDR_TIP = "Every agent's terminal side by side, in Herdr, in a new tab",
+  HERDR_APP_TIP = "Every agent's terminal side by side, in Herdr's layout, here in Studio";
 // On the owner's own computer (the host says herdr 'desktop': a browser on this computer, Core's Herdr running), the same control
 // asks Core to open every rig side by side in the Herdr app here (no new tab). These words; a technical reason (a path,
 // an exit code, a code name) becomes a plain line, the raw reason stays in the host's answer for the logs; no Herdr installed: nothing.
@@ -1179,9 +1221,20 @@ export const herdrFailed = (/** @type {unknown} */ why) => {
   return !w || /[/\\]|\bexit\b|\bcode\b|\berrno\b|\bspawn\b|\bE[A-Z]{3,}\b|\b[a-z]+_[a-z_]+\b|\d{2,}/i.test(w) ? "Herdr didn't open. Try again, or open Herdr yourself." : `Herdr didn't open: ${w}.`;
 };
 // The Herdr words, for Everything's groups and the agent page's '<Rig> rig in Herdr'.
-const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
-async function herdrLink(bar, herdr, ctx, signal) {
-  if (!bar || !herdr) return;
+const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, appTip: HERDR_APP_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
+async function herdrLink(bar, ctx, signal, /** @type {any} */ a = null) {
+  if (!bar) return;
+  // Where Herdr opens comes from the Agents page's own read (herdrWhere, kept a minute), NOT the terminal info route: attach
+  // never waits on Core's Herdr status (#5241). Read here, after the terminal is drawn, so the socket opens regardless of its answer.
+  const { at: herdr, app } = await herdrWhere(ctx);
+  if (signal.aborted) return;
+  // The Herdr app on this Studio: this agent's rig, here, on this agent (no new tab).
+  if (app && a?.id) {
+    const slot = document.createElement("span"); slot.className = "herdr"; slot.style.marginLeft = "auto";
+    render(html`<a class="or-btn small" href=${herdrAppHref(a.about?.rigName || a.rig || "", a.id)} title=${HERDR_APP_TIP}>${HERDR_LABEL}</a>`, slot);
+    bar.lastElementChild?.before(slot); return;
+  }
+  if (!herdr) return;
   if (herdr === "desktop") {
     const where = ctx.workspace || "this computer";
     const slot = document.createElement("span"); slot.className = "herdr row"; slot.style.marginLeft = "auto";
@@ -1198,7 +1251,6 @@ async function herdrLink(bar, herdr, ctx, signal) {
   if (signal.aborted || place?.team !== "/team/") return;
   const slot = document.createElement("span"); slot.className = "herdr"; slot.style.marginLeft = "auto";   // beside Watch/Type
   if (herdr === "forwarded") render(html`<a class="or-btn small" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`, slot);
-  else render(html`<span class="lab lab2">${HERDR_NOT_YET}</span>`, slot);
   bar.lastElementChild?.before(slot);
 }
 
@@ -1308,7 +1360,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const follow = () => { live(); if (open && tl) tl.textContent = idle(); };
   follow(); document.addEventListener("agent-state", follow, { signal });
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
-  herdrLink(el.querySelector(".bigterm > .row"), r.herdr, ctx, signal);
+  // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
+  // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).
+  if (!paired) herdrLink(el.querySelector(".bigterm > .row"), ctx, signal, a);   // the button's own read, off the attach path
   if (r.ws) {
     let Terminal; try { Terminal = await loadXterm(); } catch (e) { tv.textContent = r.text; tl.textContent = e.message; return; }
     if (signal.aborted) return;
@@ -1587,13 +1641,27 @@ export const offlineLine = (a, name) => (a?.connection === "disconnected" ? (typ
 /** Whether the request a composer sent has an outcome now (answered, failed or withdrawn), so its "Waiting" can go. @param {any} requests @param {string} id */
 export const requestsEnded = (requests, id) => Array.isArray(requests) && requests.some((q) => q?.id === id && ["done", "failed", "canceled"].includes(q.state));
 /**
+ * A network agent and the agent here it hears from (Core's binding: sentAs, by its seat sentAsAddress) when they share a short name: Live's
+ * one naming rule over both addresses, so the thread and composer read them apart ("dev-build · beta sees this from dev-build · alpha").
+ * The binding's own seat is that agent; this Studio's lead stands in only where an older host doesn't serve the seat, and only when its short
+ * name is sentAs. A machine with no kernel has no lead, and the binding still names its agent. -> { pair: ((a) => string) | null, seat }
+ * @param {{ name: string, address?: unknown, sentAs?: string | null, sentAsAddress?: unknown, lead?: unknown }} o
+ */
+export function bindingPair({ name, address, sentAs, sentAsAddress, lead }) {
+  const bound = typeof sentAsAddress === "string" && sentAsAddress ? sentAsAddress : "";
+  const seat = bound || (typeof lead === "string" && lead && sentAs && lead.split("@")[0] === sentAs ? lead : "");
+  const pair = sentAs && sentAs === name && seat && typeof address === "string" && address && address !== seat ? namesOf([address, seat]) : null;
+  return { pair, seat };
+}
+/**
  * The composer's line on who a request comes from: the plain one when the team's lead has the same name here and on the
  * network; else the name the person knows, then the network's once.
  * @param {string} agent @param {string} sentAs the lead's name on the network @param {string | null | undefined} lead this Studio's lead seat
- * @param {string} network
+ * @param {string} network @param {boolean} [isLead] false on a machine with no lead (no kernel): the line names no title
  */
-export function sentAsLine(agent, sentAs, lead, network = "") {
+export function sentAsLine(agent, sentAs, lead, network = "", isLead = true) {
   const here = typeof lead === "string" ? lead.split("@")[0] : "";
+  if (!isLead) return NWORDS.sentAsPlain(agent, sentAs);
   return here && here !== sentAs ? NWORDS.sentAsRenamed(agent, here, sentAs, network) : NWORDS.sentAs(agent, sentAs);
 }
 /**
@@ -1653,6 +1721,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const networkName = list.network?.name ? String(list.network.name) : "";
   // Its name without the network's label suffix, everywhere it shows here.
   const name = netName(a);
+  // This agent and the team's lead it hears from, when they share a short name (one dev-build here, another on the network): read apart by
+  // Live's one rule, each by its address, wherever the thread and composer name both ("dev-build · beta sees this from dev-build · alpha").
+  const { pair, seat: leadSeat } = bindingPair({ name, address: a.address, sentAs, sentAsAddress: list.sentAsAddress, lead: ctx.lead });
+  const shownName = pair ? pair(a.address) : name, shownSentAs = pair ? pair(leadSeat) : sentAs;
   // Header: the name, then only what's known, in words: its app, whose it is, which network.
   // '<App> · <Whose> · on the <network> network', leaving out absent parts; the app's own logo when known.
   const app = netApp(a);
@@ -1713,7 +1785,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     return;
   }
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(name, sentAs, ctx.lead, networkName)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   const draftKey = "network-draft:" + id;
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.
@@ -1772,8 +1844,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       long ? html`<button class="btn ghost sm" type="button" data-answer-toggle="${i}" aria-controls="network-answer-${i}" aria-expanded="${open}" @click=${() => toggle(q.id)}>${open ? "Show less" : "Show all"}</button>` : nothing}${
       q.answerTruncated ? html`<p class="sub">${q.answer?.length ? `Only the first ${q.answer.length.toLocaleString()} of ${Number(q.answerLength).toLocaleString()} characters of this answer show here.` : `This answer is too long to show here (${Number(q.answerLength).toLocaleString()} characters).`}</p>` : nothing}</div>`;
   };
-  const rowTpl = (x) => html`<div data-message-id="${x.q.id}" tabindex="-1" style="display:flex;flex-direction:column;gap:16px;flex:none">${x.q.dm ? threadMessage(x.q.dm, x.q.at ? when(x.q.at) : "")
-    : threadItem(x.q, name, x.md === null ? "" : answerTpl(x), x.message, a.app, sentAs)}</div>`;
+  const rowTpl = (x) => html`<div data-message-id="${x.q.id}" tabindex="-1" style="display:flex;flex-direction:column;gap:16px;flex:none">${x.q.dm ? threadMessage(x.q.dm, x.q.at ? when(x.q.at) : "", pair)
+    : threadItem(x.q, shownName, x.md === null ? "" : answerTpl(x), x.message, a.app, shownSentAs)}</div>`;
   // The messages that weren't sent, or may not have been, each its own bubble; then the one being sent, last in the thread.
   const unsentTpl = (/** @type {NonNullable<typeof send.unsent>[number]} */ u) => u.phase === "sending"
     ? html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${u.text}</span></div></div>`

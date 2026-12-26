@@ -16,6 +16,7 @@ import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type N
 import { connectMcpHub, HubError, teamMembers, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
+import { networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { closeEndedNetworkInstructions } from "./network-instructions.js";
 
 export interface NetworkRequestDeps {
@@ -27,6 +28,8 @@ export interface NetworkRequestDeps {
   now?: () => Date;
   /** How long a create or a team read may wait on the hub; a create past it reads unknown and the next pass checks it. */
   hubTimeoutMs?: number;
+  /** The enrollments' lists, sent again for a seat renamed since its enrollment last listed it, as the connector's pass does. */
+  installations?: Pick<NetworkInstallationStore, "resync">;
 }
 
 export type NetworkRequestState = "sent" | "unknown" | "refused";
@@ -112,10 +115,13 @@ function continuationId(hubQitemId: string): string {
   return `qitem-netwait-${sha256(hubQitemId).slice(0, 20)}`;
 }
 
-function continuation(deps: NetworkRequestDeps, receipt: Pick<RequestRow, "hub_qitem_id" | "local_qitem_id">): QueueItem | null {
+function continuation(deps: Pick<NetworkRequestDeps, "queueRepo">, receipt: Pick<RequestRow, "hub_qitem_id" | "local_qitem_id">): QueueItem | null {
   const item = deps.queueRepo.getById(continuationId(receipt.hub_qitem_id));
   return item?.sourceSession === OPENRIG_SENDER && item.tags?.includes(`network-request:${receipt.local_qitem_id}`) ? item : null;
 }
+/** A request's continuation, for a binding carried to another seat (network-connector.ts carryHeldBinding), which moves it. */
+export const networkRequestContinuation = (deps: Pick<NetworkRequestDeps, "queueRepo">, request: { localQitemId: string; hubQitemId: string }): QueueItem | null =>
+  continuation(deps, { local_qitem_id: request.localQitemId, hub_qitem_id: request.hubQitemId });
 
 /** Normally closure auto-unparks the waiter. Repair only this recorded, still-blocked continuation if a dead/missing
  * blocker was observed (including an old lost propagation or a custom id the queue reads as a typed gate).
@@ -158,6 +164,47 @@ function requesterPrior(tags: readonly string[] | null | undefined): { state: st
   const rest = tag.slice(PRIOR_WAIT.length);
   const at = rest.indexOf(":");
   return at > 0 ? { state: rest.slice(0, at), blockedOn: rest.slice(at + 1) || null } : null;
+}
+
+/** The requester questions whose wait the network itself holds on this work, uninterrupted: its run of blocked transitions,
+ *  read back from the latest (for an item a carry handed on, from before that handoff closed it). The same blocker can be
+ *  an owner's later wait. A claim/unclaim ended the network's park even if they then blocked on this question again, and
+ *  so does an owner's own park in between (on another blocker, or on this question again): a park arms a wake, which a
+ *  note-only update or a timer's fire never does. The network's own restore of an earlier wait (a later question refused
+ *  first) is passed over like its wait. */
+function ownRequesterWaits(queueRepo: QueueRepository, workId: string, visited: Set<string> = new Set()): Set<string> {
+  const ownWaits = new Set<string>();
+  visited.add(workId);
+  const transitions = queueRepo.listTransitions(workId);
+  while (transitions.at(-1)?.state === "handed-off") transitions.pop();
+  let i = transitions.length - 1;
+  for (; i >= 0; i--) {
+    const transition = transitions[i]!;
+    if (transition.state !== "blocked") break;
+    if (transition.transitionNote === REQUESTER_WAIT_NOTE && transition.wake?.kind === "blocker") ownWaits.add(transition.wake.ref);
+    else if (transition.wake?.phase === "armed" && !transition.transitionNote?.startsWith(REQUESTER_REFUSED_NOTE)) return ownWaits;
+  }
+  // The run reaches back to the item's creation by a handoff that kept the work's wait (a carry, the only handoff that
+  // creates an item already parked): the run goes on in the item it was handed from, so a refusal can walk back through
+  // every question that was open across the carry, not only the one the work waited on when it moved.
+  const from = i === 0 && transitions.length > 1 && ownWaits.size > 0 ? queueRepo.getById(workId)?.handedOffFrom : null;
+  if (from && !visited.has(from)) for (const wait of ownRequesterWaits(queueRepo, from, visited)) ownWaits.add(wait);
+  return ownWaits;
+}
+
+/** The note a carry gives the wait it keeps for work it hands to another seat (network-connector.ts carryHeldBinding): the
+ *  network's own requester wait, when that is the wait the work holds on its blocker (ownRequesterWaits), so a refusal of
+ *  that question still puts back what the work waited on before it was asked; null for any other wait. */
+export function carriedRequesterWaitNote(queueRepo: QueueRepository, work: Pick<QueueItem, "qitemId" | "blockedOn">): string | null {
+  return work.blockedOn && ownRequesterWaits(queueRepo, work.qitemId).has(work.blockedOn) ? REQUESTER_WAIT_NOTE : null;
+}
+
+/** A requester question's record of its work's wait for the seat a carry moves the work to: the version a refusal's
+ *  restore checks the recorded wait against (firstOpenPriorState), as the question would have recorded it there. It's
+ *  added beside the first, which stays the question's own. Null for a question that recorded no wait. */
+export function carriedRequesterWaitVersion(question: Pick<QueueItem, "tags">, destination: string): string | null {
+  const prior = requesterPrior(question.tags);
+  return prior ? requesterWaitVersion({ ...prior, destinationSession: destination }) : null;
 }
 
 /** The seat's current address: the node's latest session, as the connector reads it. */
@@ -492,10 +539,47 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (requesterLocal && text(input.peer)) throw new NetworkBindingError("invalid_request_route", "Choose a peer or --requester-of, not both.");
   if (!requestId || /\s/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "Give the request an id of your own with no spaces, unique to this request; retry only with the same id.");
   if (!body.trim()) throw new NetworkBindingError("invalid_body", "The request needs a body: what to do and what to return.");
-  const token = usableToken(deps, binding);
+  let token = usableToken(deps, binding);
+  // A seat on an account's network whose name breaks the network's rule is held there, as the connector's pass holds it: its
+  // binding, connection and work are kept, and no new request goes out through it under its old address until its seat is
+  // renamed. The words are the pass's. A retry of a request it recorded before is answered from what was saved (below), without
+  // the hub; only what would reach the hub waits for the rename.
+  let relisted = "";
+  /** Said when the binding was carried to another seat while this request was recorded, which it was then recorded for. */
+  let carriedWords = "";
+  let held: NetworkBindingError | undefined;
+  let renamedTo: string | null = null;
+  if (binding.installationId) {
+    const named = networkLocalOf(deps.db, binding.nodeId, true);
+    if (!named.ok) held = new NetworkBindingError("held", named.message, 409);
+    else if (named.local !== binding.participantName) renamedTo = named.local;
+  }
+  // A seat renamed since its enrollment last listed it is listed again first, through the resync the connector's pass runs,
+  // so its address moves on the same connection before this request goes out under it. That's done only where the request is
+  // about to reach the hub: a retry answered from what was saved here needs no listing, and one the account's answer could end
+  // would otherwise fail before that saved answer. When the listing can't be confirmed, the request goes on as it would have,
+  // and its words add the rename, that the new listing wasn't confirmed, and the address the binding still records. They say
+  // nothing of a send: whether this call sent anything is the result's own words.
+  const relist = async (): Promise<void> => {
+    const to = renamedTo;
+    renamedTo = null;
+    if (!to || !binding.installationId) return;
+    const listed = deps.installations
+      ? await deps.installations.resync(deps.bindings, binding.installationId)
+        .catch((error: unknown) => ({ resynced: [] as string[], problems: [error instanceof Error ? error.message : String(error)] }))
+      : { resynced: [] as string[], problems: ["this daemon can't send its enrollment's list from here"] };
+    binding = deps.bindings.get(binding.id) ?? binding;
+    token = usableToken(deps, binding);
+    if (binding.participantName !== to) {
+      relisted = ` Its seat was renamed to ${to}, and listing it again under that name couldn't be confirmed (${listed.problems.join("; ") || "no answer for it"}); this binding still records ${binding.hubSeat}.`;
+    }
+  };
   peer = onThisNetwork(peer, binding, !!requesterLocal);
-  const session = currentSession(deps.db, binding.nodeId);
-  if (!session) throw new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);
+  // The seat the request is recorded for: the binding's now, or the one a carry moves it to while the hub is asked below
+  // (prepareLocal).
+  const seat = currentSession(deps.db, binding.nodeId);
+  if (!seat) throw new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);
+  let session: string = seat;
   // A request recorded already keeps the hub id it was recorded under, which an earlier derivation may have made: every
   // word about it names that stored id, never one derived again.
   let hubId = networkHubRequestId(binding, requestId);
@@ -519,7 +603,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession}. OpenRig attempts to wake that seat when the local request finishes; a full held-message quota can prevent the wake even though the result is saved. If no wake arrives, check rig queue show ${wait.qitemId} directly; operators can inspect rig queue undelivered. Read rig queue show ${receipt.local_qitem_id} for the recorded outcome before resuming.`
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
-    return { ...result(receipt, state, message + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}) };
+    return { ...result(receipt, state, message + relisted + carriedWords + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}) };
   };
   // The recipient a caller chose by its connection (Studio does, from an earlier team read). A retry that names none is the
   // same request; one that names another connection than the request was pinned to isn't.
@@ -529,6 +613,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   try { existing = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined; }
   catch (error) { throw localFailure(error); }
   if (!existing) {
+    if (held) throw held;
+    await relist();
     if (requesterLocal) {
       // Discovery precedes even the local receipt: old hubs may silently ignore unknown arguments.
       try {
@@ -554,6 +640,24 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     // leave a new queue item with no receipt for the connector to read. No hub create or subscriber runs in this transaction.
     let callerRefusal: unknown;
     const prepareLocal = deps.db.transaction(() => {
+      // A binding carried to another seat while the hub was asked (network-connector.ts carryHeldBinding): the request is
+      // that seat's now, as the binding's carried work is. It's recorded for the seat the binding is on, under the hub id that
+      // seat's node gives it, so its answer and the wait for it go there and a same-id retry from there reads it. Only reads
+      // reached the hub before this, so nothing went out under the other id; the hub knows the participant by its
+      // connection, which the carry keeps. Read before a competing call's receipt below, which the carry also moved (or
+      // which that call recorded at the new seat): it's compared with the binding as it is now.
+      const carried = deps.bindings.get(binding.id);
+      const carriedSeat = carried && carried.nodeId !== binding.nodeId ? currentSession(deps.db, carried.nodeId) : null;
+      if (carried && carriedSeat) {
+        carriedWords = ` ${binding.id} was carried to ${carriedSeat} while this request was being recorded, so it's recorded there: its answer and the wait for it go to ${carriedSeat}.`;
+        // A key the carry's list replaced is read again; a binding no longer active is found so at the create, which says so.
+        if (carried.credentialRevision !== binding.credentialRevision) {
+          try { token = usableToken(deps, carried); } catch { /* the create below reads the binding as it is */ }
+        }
+        binding = carried;
+        session = carriedSeat;
+        hubId = networkHubRequestId(carried, requestId);
+      }
       // A caller may have completed preparation while requester discovery awaited the hub. Keep its original receipt.
       const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
       const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
@@ -678,10 +782,16 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   if (existing) {
     hubId = existing.hub_qitem_id;
+    // A question to a requester names its recipient by the work it's about, its requester link, which a carry to a renamed
+    // seat moves to the work's new item (network-connector.ts finishCarriedWork); its peer text keeps the id the question was
+    // asked with, which its stored head is built from, so it's left as it is and not compared. The same question is asked about
+    // the linked work, or an item that work was handed on from. Any other request compares its peer.
+    const sameRecipient = existing.requester_local_qitem_id
+      ? requesterLocal !== null && handedOnTo(deps.queueRepo, requesterLocal, existing.requester_local_qitem_id)
+      : requesterLocal === null && existing.peer === peer;
     // A saved request, or one a competing first call recorded meanwhile, keeps its pinned recipient: a call that chose another
     // connection is another request under this id, and nothing about the saved one changes.
-    if (existing.node_id !== binding.nodeId || existing.connection_id !== binding.connectionId
-      || existing.peer !== peer || existing.body_sha256 !== bodySha || (existing.requester_local_qitem_id ?? null) !== requesterLocal
+    if (existing.node_id !== binding.nodeId || existing.connection_id !== binding.connectionId || !sameRecipient || existing.body_sha256 !== bodySha
       || (chosenConnection !== undefined && existing.peer_connection !== null && existing.peer_connection !== chosenConnection)) throw reused();
     if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
     if (existing.hub_created_at) {
@@ -697,13 +807,26 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   const receipt = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow;
 
-  // The payload comes from the local item, so a retry sends what the first attempt recorded, summary included.
+  // The payload comes from the local item, so a retry sends what the first attempt recorded, summary included. One closed or
+  // erased here is settled so, held seat or not: that's local, and it's never sent.
   const local = deps.queueRepo.getById(requestId);
   const payload = local && !LOCAL_CLOSED.has(local.state) ? requestPayload(local, receipt) : null;
   if (!payload) {
     const closedHere = !!local && LOCAL_CLOSED.has(local.state);
     settle(deps, receipt, closedHere ? "local_closed" : "unknown", now, closedHere ? null : "The request's text is gone here, so it can't be sent.");
     return reply(receipt, "unknown", `${requestId} was ${closedHere ? "closed" : "erased"} here before the hub confirmed hub item ${hubId}, so it isn't sent.`);
+  }
+  // Recorded, still open here, and not confirmed on the hub: whether the hub has it is unknown, and it waits while the seat is
+  // held (a new request was refused above). One recorded before requests were pinned is only ever read by its saved id, never
+  // created (legacyRead), and one already held that way stays held whatever the seat's name, so each gets its own words.
+  if (held) {
+    return reply(receipt, "unknown", !isLegacy(receipt)
+      ? `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
+        + `while this seat is held: ${held.message} Once this binding is carried to the new seat, the connector's next pass `
+        + `checks hub item ${hubId} and creates it under the same id if it's missing. Retry only with the same --id.`
+      : isLegacyHeld(receipt)
+        ? `${legacyHeld(receipt)} A new request from this seat is refused while it's held: ${held.message}`
+        : `${requestId} isn't read while this seat is held: ${held.message} ${LEGACY_UNKNOWN}`);
   }
   /** A refused credential when the hub may hold the request anyway: it stays open and unknown, said once, for a new
    *  binding for the same seat and connection to read. */
@@ -712,7 +835,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     if (receipt.last_error !== note && writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: requestId, actorSession: OPENRIG_SENDER, transitionNote: note }))) noteError(deps, receipt, note);
     return reply(receipt, "unknown", `${note} (${error.message})`);
   };
-  // A request recorded before whose create wasn't confirmed: its hub item is shown first, as the connector's pass does.
+  // A request recorded before whose create wasn't confirmed: its hub item is shown first, as the connector's pass does. A new
+  // request listed its renamed seat above; a retry that reaches the hub lists it here (relist runs once).
+  await relist();
   let outcome: Reached;
   try {
     outcome = await withHub(deps, binding, token, (hub) => reachOnHub(deps, hub, binding.id, receipt, !!existing));
@@ -750,6 +875,16 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
     + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`);
+}
+
+/** Whether `from` is the item `to`, or one `to` came from through local handoffs (its handed_off_from, followed up to 20 hops). */
+function handedOnTo(queueRepo: QueueRepository, from: string, to: string): boolean {
+  let at: string | null = to;
+  for (let hop = 0; at !== null && hop <= 20; hop++) {
+    if (at === from) return true;
+    at = queueRepo.getById(at)?.handedOffFrom ?? null;
+  }
+  return false;
 }
 
 function result(receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult {
@@ -852,8 +987,10 @@ function firstOpenPriorState(deps: NetworkRequestDeps, workId: string, destinati
   for (;;) {
     if (!ownWaits.has(asked.qitemId)) return null;
     const prior = requesterPrior(asked.tags);
-    const version = (asked.tags ?? []).find((tag) => tag.startsWith("network-requester-state:"));
-    if (!prior || !version || requesterWaitVersion({ ...prior, destinationSession: destination }) !== version) return null;
+    // The version its first create recorded, or the one a carry added for the seat it moved the work to
+    // (carriedRequesterWaitVersion).
+    const versions = (asked.tags ?? []).filter((tag) => tag.startsWith("network-requester-state:"));
+    if (!prior || !versions.includes(requesterWaitVersion({ ...prior, destinationSession: destination }))) return null;
     if ((prior.state === "in-progress" || prior.state === "pending") && !prior.blockedOn) return { state: prior.state, blockedOn: null };
     if (prior.state !== "blocked" || !prior.blockedOn || seen.has(prior.blockedOn)) return null;
     const blocker = deps.queueRepo.getById(prior.blockedOn);
@@ -878,17 +1015,8 @@ function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, que
     const events = deps.db.transaction(() => {
       const work = deps.queueRepo.getById(workId);
       if (!work || !session || work.state !== "blocked" || work.blockedOn !== question.qitemId || work.destinationSession !== session) return [];
-      // The same blocker can be an owner's later wait. A claim/unclaim ended the network's park even if they
-      // then blocked on this question again, and so does an owner's own park in between (on another blocker, or on this
-      // question again): a park arms a wake, which a note-only update or a timer's fire never does. The network's own
-      // restore of an earlier wait (a later question refused first) is passed over like its wait. Only the uninterrupted
-      // park carrying our own wait may be restored.
-      const ownWaits = new Set<string>();
-      for (const transition of deps.queueRepo.listTransitions(workId).reverse()) {
-        if (transition.state !== "blocked") break;
-        if (transition.transitionNote === REQUESTER_WAIT_NOTE && transition.wake?.kind === "blocker") ownWaits.add(transition.wake.ref);
-        else if (transition.wake?.phase === "armed" && !transition.transitionNote?.startsWith(REQUESTER_REFUSED_NOTE)) break;
-      }
+      // Only the uninterrupted park carrying our own wait may be restored.
+      const ownWaits = ownRequesterWaits(deps.queueRepo, workId);
       const earlier = firstOpenPriorState(deps, workId, work.destinationSession, question, ownWaits);
       if (!earlier) return [];
       // A claim goes back only to the occupant who made it. A handover or switch while the question was open left this

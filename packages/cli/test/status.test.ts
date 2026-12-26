@@ -300,6 +300,97 @@ describe("rig status", () => {
       }
     });
 
+    // #5275: every agent stored ready, no Claude seat signed in. Two failed a turn on their sign-in; the Advisor's
+    // startup prompt never submitted, so nothing flagged it, and the person's agent read it as normal idle.
+    it("#5275: a kernel started with Claude's sign-in unconfirmed reads as started, lists each Claude seat's sign-in, and says so in --json", async () => {
+      const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+      // Each signed-out seat also carries the startup's recorded error, which says to continue it; the sign-in failure replaces it.
+      const signedOut = (seat: string) => ({ canonicalSessionName: seat, runtime: "claude-code", needsAttention: true, startupStatus: "attention_required",
+        latestError: `Startup requires attention: Not logged in · Please run /login. The startup context is still owed.; After resolving it in ${seat}, run: rig seat continue '${seat}'`,
+        agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z", evidence: null,
+          rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false } });
+      const finished = (seat: string) => ({ canonicalSessionName: seat, runtime: "claude-code", needsAttention: false, startupStatus: "ready", latestError: null,
+        agentActivity: { state: "idle", reason: "turn_complete", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z", evidence: null, rawEvent: "Stop", stale: false } });
+      const agents = [
+        { session_name: "advisor-lead@kernel", runtime: "claude-code", startup_status: "ready" },
+        { session_name: "operator-agent@kernel", runtime: "claude-code", startup_status: "ready" },
+        { session_name: "operator-human@kernel", runtime: "terminal", startup_status: "ready" },
+        { session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "ready" },
+      ];
+      const serve = (nodes: unknown[]) => createDaemonServer([], { available: false },
+        { code: 200, body: { kernel_state: "ready", sign_in_unconfirmed: note, agents } },
+        { "/api/ps": [{ rigId: "k1", rigName: "kernel" }], "/api/rigs/k1/nodes": nodes });
+      const run = async (srvPort: number, args: string[]) => {
+        const program = new Command();
+        program.addCommand(statusCommand({
+          lifecycleDeps: mockLifecycleDeps({
+            exists: vi.fn((p: string) => p === STATE_FILE),
+            readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(runningState(srvPort)) : null)),
+            fetch: vi.fn(async () => ({ ok: true })),
+          }),
+          clientFactory: (baseUrl: string) => new DaemonClient(baseUrl),
+        }));
+        return (await captureLogs(() => program.parseAsync(["node", "rig", "status", ...args]))).join("\n");
+      };
+      const c5 = serve([
+        { canonicalSessionName: "advisor-lead@kernel", runtime: "claude-code", needsAttention: false, startupStatus: "ready", latestError: null },
+        signedOut("operator-agent@kernel"),
+        { canonicalSessionName: "operator-human@kernel", runtime: "terminal", needsAttention: false, startupStatus: "ready", latestError: null },
+        signedOut("queue-worker@kernel"),
+      ]);
+      const c5Port = await c5.listen();
+      try {
+        const output = await run(c5Port, []);
+        expect(output).toContain("Kernel: started, Claude sign-in unconfirmed (kernel_state=ready; boots on daemon-start; distinct from daemon health)");
+        expect(output).not.toContain("Kernel: ready (");
+        expect(output).toContain(`  ${note}`);
+        expect(output).toContain("  operator-agent@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture operator-agent@kernel");
+        expect(output).toContain("  queue-worker@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture queue-worker@kernel");
+        expect(output).toContain("  advisor-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture advisor-lead@kernel");
+        expect(output).not.toContain("operator-human@kernel");
+        const parsed = JSON.parse(await run(c5Port, ["--json"]));
+        expect(parsed.kernel).toMatchObject({ state: "ready", claudeSignIn: "unconfirmed", signInUnconfirmed: note });
+        expect(parsed.kernel.attention.signIn).toEqual({ note, seats: ["advisor-lead@kernel", "operator-agent@kernel", "queue-worker@kernel"],
+          confirmed: [], unconfirmed: ["advisor-lead@kernel"], signedOut: ["operator-agent@kernel", "queue-worker@kernel"] });
+        expect(parsed.kernel.attention.attention.map((a: { seat: string }) => a.seat)).toEqual(["operator-agent@kernel", "queue-worker@kernel"]);
+        // Only the fresh launch, in the text and the JSON: never the startup's continue advice for a seat whose sign-in failed.
+        expect(parsed.kernel.attention.attention.map((a: { reason: string }) => a.reason))
+          .toEqual(["provider_auth_error (authentication_failed)", "provider_auth_error (authentication_failed)"]);
+        expect(output).not.toContain("run: rig seat continue");
+        expect(output).toContain('    rig seat launch operator-agent@kernel --fresh --stop --reason "Claude sign-in"');
+        expect(output).toContain('    rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
+      } finally {
+        await c5.close();
+      }
+      // A boot that failed (bootstrap_failed) with the same note keeps its own state, never "started",
+      // as rig daemon start says "failed to start". The note and the seat lines still show.
+      const failedBoot = createDaemonServer([], { available: false },
+        { code: 200, body: { kernel_state: "bootstrap_failed", sign_in_unconfirmed: note, agents } },
+        { "/api/ps": [{ rigId: "k1", rigName: "kernel" }], "/api/rigs/k1/nodes": [signedOut("operator-agent@kernel")] });
+      const failedPort = await failedBoot.listen();
+      try {
+        const output = await run(failedPort, []);
+        expect(output).toContain("Kernel: bootstrap_failed (boots on daemon-start; distinct from daemon health)");
+        expect(output).not.toContain("Kernel: started");
+        expect(output).toContain(`  ${note}`);
+        expect(output).toContain("  operator-agent@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture operator-agent@kernel");
+      } finally {
+        await failedBoot.close();
+      }
+      // The same note, and every Claude seat has since finished a turn: ready, with what showed it.
+      const c2 = serve([finished("advisor-lead@kernel"), finished("operator-agent@kernel"), finished("queue-worker@kernel")]);
+      const c2Port = await c2.listen();
+      try {
+        const output = await run(c2Port, []);
+        expect(output).toContain("Kernel: ready (boots on daemon-start; distinct from daemon health)");
+        expect(output).not.toContain(note);
+        expect(output).toContain("  operator-agent@kernel finished a turn, so its Claude sign-in works.");
+        expect(JSON.parse(await run(c2Port, ["--json"])).kernel.claudeSignIn).toBe("confirmed");
+      } finally {
+        await c2.close();
+      }
+    });
+
     it("marks the workspace root as an override when OPENRIG_WORKSPACE_ROOT is set", async () => {
       const prev = process.env.OPENRIG_WORKSPACE_ROOT;
       process.env.OPENRIG_WORKSPACE_ROOT = process.cwd(); // a real existing dir

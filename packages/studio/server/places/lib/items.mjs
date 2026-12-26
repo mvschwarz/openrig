@@ -397,7 +397,10 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
   const q = Array.isArray(row.humanQuestions) ? row.humanQuestions : null;
   const questionsOk = q === null || q.every((x) => x && typeof x.id === "string" && typeof x.question === "string" && Array.isArray(x.options) && x.options.length >= 2 && x.options.every((o) => o && typeof o.id === "string" && typeof o.label === "string"));
   // A request sent to a network agent is that agent's to answer, not Core's relay (daemon@kernel): named as the network names it.
-  const assignee = out ? /** @type {const} */ ({ kind: "agent", address: "", name: out.to ?? "a network agent", rig: "" }) : classify(row.destinationSession, who);
+  // Its address stays "" (no seat on this machine: nothing local acts on it); networkAddress is the network's address for it, so the page's
+  // one naming rule (partyAddress -> namesOf) reads it apart from a same-named seat here ("dev-build · beta" / "dev-build · alpha").
+  const assignee = out ? /** @type {const} */ ({ kind: "agent", address: "", name: out.to ?? "a network agent", rig: "", ...(out.toAddress ? { networkAddress: out.toAddress } : {}) })
+    : classify(row.destinationSession, who);
   const lastAnswer = Array.isArray(row.answers) ? row.answers.at(-1) : null;
   const delegated = row.delegatedDecision;
   return {

@@ -443,6 +443,17 @@ it("a broadcast naming another machine goes to that machine's own broadcast rout
   expect(local.broadcast).not.toHaveBeenCalled();
 });
 
+it.each([
+  [{ waitForIdleMs: -5 }],
+  [{ waitForIdleMs: 1000, force: true }],
+])("a broadcast naming another machine with a wait it can't use (%j) is answered here, and nothing goes to that machine", async (wait) => {
+  answer = fanned("worker-a@other");
+  const out = await broadcast({ rig: "other", text: "standup in 5", host: "box2", ...wait }, "sender-a@team");
+  expect(out).toMatchObject({ status: 400, data: { ok: false, reason: "invalid_wait_for_idle" } });
+  expect(calls).toHaveLength(0);
+  expect(local.broadcast).not.toHaveBeenCalled();
+});
+
 it("an enveloped fan-out asks that machine for the envelope; its From: comes from the relayed header, or none when unsigned", async () => {
   answer = fanned("worker-a@other");
   await broadcast({ sessions: ["worker-a@other"], text: "hello", host: "box2", envelopeSender: "claimed@other" }, "sender-a@team");

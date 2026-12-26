@@ -162,10 +162,10 @@ function pendingTransportFailureReceipt(
 }
 
 /** Default local-attachment reader: an absolute path with an attachment extension, a regular file
- *  of at most LOCAL_ATTACHMENT_MAX_BYTES, readable — else null (not an attachment), or { skipped }
- *  when it is an attachment that can't be sent (too large, missing, unreadable), so the miss is
- *  logged rather than silent. */
-export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope): LocalAttachment | null {
+ *  of at most `maxBytes` (LOCAL_ATTACHMENT_MAX_BYTES unless a caller with a smaller cap names one), readable — else null
+ *  (not an attachment), or { skipped } when it is an attachment that can't be sent (too large, missing, unreadable), so
+ *  the miss is logged rather than silent. A network answer's file reads through this too (network-connector.ts). */
+export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope, maxBytes = LOCAL_ATTACHMENT_MAX_BYTES): LocalAttachment | null {
   if (!path.isAbsolute(refPath)) return null;
   if (!LOCAL_ATTACHMENT_EXT.has(path.extname(refPath).toLowerCase())) return null;
   // A scoped writer's evidence is read only inside the roots its grant names, judged now, at the read: the reference
@@ -190,8 +190,8 @@ export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope):
     const st = fs.fstatSync(fd);
     if (!st.isFile()) return { skipped: "not a regular file" };
     if (scope && !stillAt(file, st)) return { skipped: "outside the shared roots its writer may read" };
-    if (st.size > LOCAL_ATTACHMENT_MAX_BYTES) {
-      return { skipped: `${st.size} bytes is over the ${LOCAL_ATTACHMENT_MAX_BYTES}-byte attachment cap` };
+    if (st.size > maxBytes) {
+      return { skipped: `${st.size} bytes is over the ${maxBytes}-byte attachment cap` };
     }
     const bytes = new Uint8Array(st.size);
     let read = 0;

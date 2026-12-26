@@ -247,6 +247,50 @@ execution:
     subject.db.close();
   });
 
+  // #5523: a slice's acceptance contract is held to the same fields as an authored workflow step's.
+  it.each([
+    { acceptance: "{}", field: "candidate" },
+    { acceptance: "{ candidate: demo-v1 }", field: "verdicts" },
+    { acceptance: "{ candidate: demo-v1, verdicts: [], evidence_ref: review.md }", field: "verdicts" },
+    { acceptance: "{ candidate: demo-v1, verdicts: [CLEAR] }", field: "evidence_ref" },
+  ])("refuses the incomplete acceptance $acceptance, naming $field", async ({ acceptance, field }) => {
+    const slicePath = join(missionDir, "slices", "01-build", "slice.yaml");
+    writeFileSync(slicePath, `schema: openrig.slice/v0alpha1
+kind: slice
+metadata: { id: build }
+composition: { mission: ../../mission.yaml }
+execution:
+  actor_role: builder
+  preferred_targets: [builder@rig]
+  allowed_exits: [done]
+  acceptance: ${acceptance}
+`);
+    const subject = runtime();
+    try {
+      const refusal = expect.objectContaining({ message: expect.stringContaining(`${realpathSync(slicePath)}: execution.acceptance.${field}`) });
+      expect(() => subject.runtime.compileLifecycle(missionDir, "release-op")).toThrow(refusal);
+      await expect(subject.runtime.instantiateLifecycle({ missionPath: missionDir, operationKey: "release-op", rootObjective: "Build", createdBySession: "owner@rig" })).rejects.toThrow(refusal);
+    } finally { subject.db.close(); }
+  });
+
+  it("instantiates a slice that declares a complete acceptance contract", async () => {
+    writeFileSync(join(missionDir, "slices", "01-build", "slice.yaml"), `schema: openrig.slice/v0alpha1
+kind: slice
+metadata: { id: build }
+composition: { mission: ../../mission.yaml }
+execution:
+  actor_role: builder
+  preferred_targets: [builder@rig]
+  allowed_exits: [done]
+  acceptance: { candidate: demo-v1, verdicts: [CLEAR], evidence_ref: review.md }
+`);
+    const subject = runtime();
+    try {
+      const result = await subject.runtime.instantiateLifecycle({ missionPath: missionDir, operationKey: "release-op", rootObjective: "Build", createdBySession: "owner@rig" });
+      expect(result.instance.status).toBe("active");
+    } finally { subject.db.close(); }
+  });
+
   it("includes a released slice in provenance without requiring an execution contract", () => {
     mkdirSync(join(missionDir, "slices", "00-released"), { recursive: true });
     writeFileSync(join(missionDir, "slices", "00-released", "slice.yaml"), `schema: openrig.slice/v0alpha1
