@@ -260,7 +260,10 @@ export function addGitContext(source: string, opts: { pack?: string; name?: stri
     try {
       const served = readSelection(target);
       const origin = (dir: string) => optionalGit(dir, ["config", "--get", "remote.origin.url"]);
-      return served.pack === pack && !!origin(checkout) && origin(checkoutRoot(served.checkout)) === origin(checkout);
+      if (served.pack !== pack) return false;
+      // A --checkout names one the person keeps: only that same checkout served is this pack already present.
+      if (opts.checkout) return realpathSync(checkoutRoot(served.checkout)) === realpathSync(checkout);
+      return !!origin(checkout) && origin(checkoutRoot(served.checkout)) === origin(checkout);
     } catch { return false; }
   };
   const present = () => {

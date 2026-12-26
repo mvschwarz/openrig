@@ -136,7 +136,21 @@ describe("Git context selections preserve author work", () => {
   });
 });
 
-// ws09 item 4: four simultaneous adds of one pack, each its own process (a real race, not a mock of it). One installs it;
+// A --checkout add names a checkout the person keeps: it's already present only when that same checkout is the one served.
+// Another checkout of the same repository is a different source, and is refused as before.
+describe("--checkout and an already served pack", () => {
+  it("counts only the same checkout as already present; another checkout of the same repository is refused", () => {
+    const f = fixture();
+    const other = join(f.home, "other-checkout");
+    execFileSync("git", ["clone", "-q", "--", f.upstream, other], { stdio: ["ignore", "pipe", "pipe"] });
+    expect(() => addGitContext(other, { checkout: true, pack: f.pack }, f.root)).toThrow(/already exists/);
+    const same = addGitContext(f.checkout, { checkout: true, pack: f.pack }, f.root) as { alreadyPresent?: boolean };
+    expect(same.alreadyPresent).toBe(true);
+    expect(existsSync(f.checkout)).toBe(true);
+  });
+});
+
+// Four simultaneous adds of one pack, each its own process (a real race, not a mock of it). One installs it;
 // the others find it already present and succeed, and each loser removes the checkout and staging it made.
 describe("concurrent adds of one Git pack", () => {
   it("all succeed, one installs it, the rest find it present, and no loser's checkout or staging is left", async () => {
