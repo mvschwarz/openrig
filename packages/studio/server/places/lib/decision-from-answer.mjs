@@ -23,7 +23,7 @@ export async function recordFromAnswer(daemon, { it, choices, text, edit, person
   // The card sends back the proposal as its title when the person didn't touch it, so an unchanged topic is completed too.
   const title = savedTitle({ proposal: prop, sent: edit?.title, decision, subject: subjectOf(it.title, it.ask?.questions?.[0]?.question) });
   // Standing only when the PERSON chose it (the asker proposes, the person confirms: no
-  // Standing decision is saved unseen). The card always sends the kind it showed (the proposal's, prefilled); a caller that sends none gets a
+  // Standing decision is saved unseen). The card sends one-time unless the person turned its switch on; a caller that sends none gets a
   // one-time record, whatever the asker proposed.
   const asked = ["standing", "one-time"].includes(edit?.kind) ? edit.kind : "one-time";
   // A Standing decision applies to the whole mission unless the person picks otherwise (slice-only tagging made a

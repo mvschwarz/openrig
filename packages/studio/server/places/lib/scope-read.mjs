@@ -93,7 +93,8 @@ const SEAT = /^[A-Za-z0-9._-]+@(?!external$)[A-Za-z0-9._-]+$/;
 export function runOf(items, { recordedOwner = null, proven = false, started = false, anySeat = false } = {}) {
   const h = healthOf(items);
   const t = (/** @type {any} */ i) => (Number.isFinite(Date.parse(i.updatedAt)) ? Date.parse(i.updatedAt) : 0);
-  const open = items.filter((i) => i.open).sort((a, b) => (b.stuck ? 1 : 0) - (a.stuck ? 1 : 0) || t(b) - t(a));
+  // An FYI (an update to a person, items.mjs fyi) is something to read, never open work or a step that waits on anyone.
+  const open = items.filter((i) => i.open && !i.fyi).sort((a, b) => (b.stuck ? 1 : 0) - (a.stuck ? 1 : 0) || t(b) - t(a));
   // anySeat: a mission on a paired machine, whose seats this Studio's own roster doesn't list (every slice read "no owner"):
   // an assignee with a seat's address (name@rig, never a person or a conversation) is that machine's agent.
   const seat = (/** @type {any} */ a) => a?.kind === "agent" || (anySeat && a?.kind === "unknown" && SEAT.test(String(a.address ?? "")));

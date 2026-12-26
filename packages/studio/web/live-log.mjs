@@ -1,7 +1,8 @@
 // Live's one log: everything Live shows is the event log applied up to a moment, so
 // live, catch-up, pause and replay are the same code at different speeds, and a reload puts every card back where it was.
 // - stepOf(event, { isPerson }) turns one daemon event into one of the page's steps, or null:
-//     ask (a request created), need (a request created for a person: Needs you), claim, back (unclaimed or sent back to waiting),
+//     ask (a request created; fyi when it's an update for a person to read, Core's humanIntent "update"), need (a request created for a
+//     person: Needs you), claim, back (unclaimed or sent back to waiting),
 //     pass (handed off: this request ends, its successor is its own ask), done (closed, with how), answer (a person's answer recorded),
 //     route (rerouted to another agent: its holder from then on), reopen (a closed request opened again).
 //   An opening snapshot's steps (opening: true) are today's rows standing in for events older than the log: they say a request was open,
@@ -27,10 +28,16 @@ export function stepOf(e, { isPerson = () => false } = {}) {
   if (!base.id) return null;
   // OpenRig's own team notice to each new seat ("Team seats and edges recorded (information only)", Core's roster-ready-notice.ts) is
   // information, not work: it is never asked, open or finished here. Core marks it by its id.
-  if (ROSTER_NOTICE.test(String(base.id))) return null;
+  // Core's stream intake row ("1 new stream observation(s) from …", stream-intake.ts) is bookkeeping too: Core gathering what arrived on a
+  // stream for its Queue worker to sort. Work folds it the same way (housekeeping.mjs); a person never acts on it.
+  if (ROSTER_NOTICE.test(String(base.id)) || STREAM_INTAKE.test(String(base.id))) return null;
   switch (e.type) {
-    case "queue.created":
-      return { ...base, k: isPerson(e.destinationSession) ? "need" : "ask", from: e.sourceSession, to: e.destinationSession, title: e.summary ?? null,
+    case "queue.created": {
+      // An update for a person (Core's humanIntent "update", Work's FYI) is something to read, never a need: it waits on no one. Core's
+      // queue.created event and the open requests' snapshot both carry humanIntent.
+      const fyi = e.humanIntent === "update" && isPerson(e.destinationSession);
+      // The request's intent goes with it (update), so a reroute can say again whether it's an FYI or a need.
+      return { ...base, k: isPerson(e.destinationSession) && !fyi ? "need" : "ask", ...(fyi ? { fyi: true } : {}), ...(e.humanIntent === "update" ? { update: true } : {}), from: e.sourceSession, to: e.destinationSession, title: e.summary ?? null,
         mission: e.mission ?? null, slice: e.slice ?? null, ...(e.project !== undefined ? { project: e.project } : {}),
         // Where it was asked: known when the event carries all three place fields (null is "none"; the daemon always sends them now).
         // An older daemon's event lacks them, so its place then isn't known (placeKnown: false), and a snapshot may lend today's.
@@ -42,6 +49,7 @@ export function stepOf(e, { isPerson = () => false } = {}) {
         gates: Array.isArray(e.gates) ? e.gates.filter((g) => typeof g === "string") : null, ...(e.opening ? { opening: true } : {}),
         // Placed at creation by the default (the work its agent was on), kept apart from asked-in-place and from a later filing.
         ...(e.scopeInherited ? { inherited: { from: Array.isArray(e.scopeInherited.from) ? e.scopeInherited.from : [], basis: e.scopeInherited.basis ?? null } } : {}) };
+    }
     case "queue.claimed": return { ...base, k: "claim", to: e.destinationSession, ...(e.opening ? { opening: true } : {}) };
     // Rerouted: who has it now, and whether that's a person (a request to a person, as its ask was classed), so a request moved from a
     // person to an agent stops waiting on a person, and the other way round.
@@ -73,7 +81,7 @@ export function stepOf(e, { isPerson = () => false } = {}) {
 
 /**
  * The state at `upTo` (ms; default: the whole log). steps: in log order. Returns { requests: Map(id -> request), rows: Map(mission -> lanes),
- * at }. A request: { id, title, from, to, known, placed, gates, mission, slice, st: "wait" | "claim" | "done", need, asked, since, backs, how, lane }.
+ * at }. A request: { id, title, from, to, known, placed, gates, mission, slice, st: "wait" | "claim" | "done", need, fyi, asked, since, backs, how, lane }.
  * known: whether `to` is established by the log at this moment (an event, not an opening snapshot's row of today); placed: the same for
  * its project, mission and slice (an event's tags, or a dated filing).
  * rows: per mission ("" when untagged), the lane array: lanes[i] is the id in lane i, or null when free.
@@ -96,7 +104,7 @@ export function applyLog(steps, upTo = Infinity, { doneHoldMs = 0 } = {}) {
     let r = requests.get(s.id);
     if (s.k === "ask" || s.k === "need") {
       if (r) continue;   // a replayed ask never deals a second lane
-      r = { id: s.id, title: s.title, from: s.from, to: s.to, known: !s.opening, placed: !s.opening && s.placeKnown !== false, gates: s.opening ? null : s.gates, mission: s.mission, slice: s.slice, ...(s.project !== undefined ? { project: s.project } : {}), missions: s.missions ?? (s.mission ? [s.mission] : []), inherited: s.inherited ?? null, filed: null, ...(unseen.has(s.id) ? { closedUnseen: true } : {}), st: "wait", need: s.k === "need", asked: s.t, since: s.t, backs: 0, how: null, lane: null };
+      r = { id: s.id, title: s.title, from: s.from, to: s.to, known: !s.opening, placed: !s.opening && s.placeKnown !== false, gates: s.opening ? null : s.gates, mission: s.mission, slice: s.slice, ...(s.project !== undefined ? { project: s.project } : {}), missions: s.missions ?? (s.mission ? [s.mission] : []), inherited: s.inherited ?? null, filed: null, ...(unseen.has(s.id) ? { closedUnseen: true } : {}), st: "wait", need: s.k === "need", ...(s.fyi ? { fyi: true } : {}), ...(s.update ? { update: true } : {}), asked: s.t, since: s.t, backs: 0, how: null, lane: null };
       requests.set(s.id, r); take(r); continue;
     }
     if (r && r.st === "done" && s.k === "reopen") {   // closed, then opened again: open from now, in a lane again
@@ -106,7 +114,9 @@ export function applyLog(steps, upTo = Infinity, { doneHoldMs = 0 } = {}) {
     // When the log last saw it change hands or state (claimed, sent back, held, let go, rerouted; an event, not today's snapshot): a
     // judgement made of it before then (Core's stuck reading) no longer describes it.
     if (!s.opening && ["claim", "back", "hold", "unhold", "route"].includes(s.k)) r.movedAt = s.t;
-    if (s.k === "route") { if (s.to) { r.to = s.to; r.known = true; if (typeof s.need === "boolean") r.need = s.need; } continue; }
+    // A reroute says again what the request is for its new destination: an update to a person is an FYI, any other request to a person a
+    // need, and anything to an agent open work.
+    if (s.k === "route") { if (s.to) { r.to = s.to; r.known = true; if (typeof s.need === "boolean") { const fyi = s.need && r.update === true; r.need = s.need && !fyi; if (fyi) r.fyi = true; else delete r.fyi; } } continue; }
     if (s.k === "gate") { r.gates = s.gates; continue; }
     if (s.k === "file") {   // filed: it moves into its mission's row (a new lane there), keeping its state
       free(r); if (s.project !== undefined) r.project = s.project; if (s.mission !== undefined) r.mission = s.mission; if (s.slice !== undefined) r.slice = s.slice; if (s.placeKnown) r.placed = true;
@@ -171,6 +181,8 @@ export function mergeSteps(...logs) {
 // ---- agents' names in one reading (the drawer, the feeds)
 // Core's roster-ready notice ids (roster-ready-notice.ts rosterReadyNoticeId / isRosterReadyNotice).
 const ROSTER_NOTICE = /^qitem-roster-ready-[a-f0-9]{20}$/;
+// Core's stream intake row ids (stream-intake.ts streamIntakeQitemId), as housekeeping.mjs knows them.
+const STREAM_INTAKE = /^qitem-stream-intake-[0-9a-f]{16}$/;
 /** An agent's short name: the kernel's members by their names ("Advisor", "Operator": kernel-team.mjs, as the roster names them), anyone
  *  else by the pod-seat of its address. @param {unknown} a */
 export const shortName = (a) => kernelNameOf(a) || String(a ?? "").split("@")[0] || "someone";

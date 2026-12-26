@@ -83,7 +83,8 @@ test("a page's header: exactly one inert JSON block, never another script; a pos
 test("the fields: kind and date match where the file is; author, title, summary, workstream, drewOn, needs, at; every reason at once", () => {
   assert.deepEqual(checkHeader(J, { kind: "journal", date: "2026-12-03", slug: "booking" }), []);
   const w = (h, where = { kind: "journal", date: "2026-12-03", slug: "booking" }) => checkHeader(h, where).join(" | ");
-  assert.match(w({ ...J, colour: "orange" }), /colour isn't a Press field/);
+  // A field the Press doesn't know is left out, never a reason: a writer's own field (a journal's status) doesn't hide the piece.
+  assert.equal(w({ ...J, colour: "orange", status: "ok" }), "");
   assert.match(w({ ...J, kind: "magazine" }), /kind must be one of front-page, journal, post/);
   assert.match(w({ ...J, kind: "post" }), /kind is post, but the file is where a journal goes/);
   assert.match(w({ ...J, date: "2026-02-30" }), /date must be a real date/);
@@ -115,6 +116,12 @@ test("the fields: kind and date match where the file is; author, title, summary,
   // Every reason is listed, not only the first.
   assert.equal(checkHeader({ kind: "x", colour: 1 }, { kind: "post", date: "2026-12-03", slug: "t" }).length >= 4, true);
   assert.deepEqual([...FIELDS], ["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at"]);
+});
+
+test("parsePiece: a journal whose writer adds its own field (status) still reads, with the Press's fields", () => {
+  const r = parsePiece("2026-12-03/journals/booking.html", page({ ...J, status: "warn" }), { size: 900, mtimeMs: 0 });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.piece.title, "Fewer steps");
 });
 
 test("parsePiece: a good page and post, the time from the header or else the file's, and the 1 MB cap (text or stat)", () => {
@@ -150,7 +157,7 @@ test("the busy day: the corrected front page wins, journals with the posts they 
   assert.deepEqual(day.other.map((x) => x.slug), ["weekend", "suppliers"], "posts no journal drew on, newest first");
   assert.equal(day.broken.length, 1);
   assert.equal(day.broken[0].rel, "2026-12-03/posts/launch-notes.md");
-  assert.deepEqual(day.broken[0].reasons.length, 5, day.broken[0].reasons.join(" | "));
+  assert.deepEqual(day.broken[0].reasons.length, 4, day.broken[0].reasons.join(" | "));
   assert.equal(day.count, 1 + 2 + 6 + 1);
   assert.ok(!JSON.stringify(p).includes("Text stays"), "the spine carries no post text");
   for (const x of day.other) assert.equal(x.body, undefined);
@@ -404,7 +411,7 @@ test("one piece: a post under two journals has the day, its front page and its f
   assert.deepEqual([f1.body.piece.rev, f1.body.piece.newest], [1, 2]); assert.equal(f1.body.frame, "/api/places/home/press/frame/2026-12-03/front-page?r=1");
   // A file that breaks a rule is said with every reason, never shown; a slot with nothing is 404.
   const b = await get(cfg, "press/piece/2026-12-03/posts/launch-notes");
-  assert.equal(b.body.broken.rel, "2026-12-03/posts/launch-notes.md"); assert.equal(b.body.broken.reasons.length, 5); assert.equal(b.body.text, undefined);
+  assert.equal(b.body.broken.rel, "2026-12-03/posts/launch-notes.md"); assert.equal(b.body.broken.reasons.length, 4); assert.equal(b.body.text, undefined);
   assert.equal((await get(cfg, "press/piece/2026-12-03/posts/nobody")).code, 404);
   assert.equal((await get(cfg, "press/piece/2026-12-03/front-page?r=7")).code, 404);
   assert.equal((await get(cfg, "press/nothing")).code, 404);

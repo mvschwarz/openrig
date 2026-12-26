@@ -158,6 +158,21 @@ test('who Ask talks to: the owner, else the lead; another machine\'s card keeps 
   assert.match(noLead,/data-send="c"[^>]*>Add note</);
 });
 
+test('the kernel\'s members on the card by their names: Ask Advisor, Open Advisor\'s terminal; the address stays the address',async()=>{
+  const {agentName}=await import('../web/places/needs/filters.mjs');
+  const {classify}=await import('../server/places/lib/items.mjs');
+  assert.deepEqual(askeeOf({assignee:{kind:'you'}},'advisor-lead@kernel'),{kind:'agent',name:'Advisor',address:'advisor-lead@kernel'});
+  assert.deepEqual(classify('operator-agent@kernel',{agents:new Set(['operator-agent@kernel'])}),{kind:'agent',address:'operator-agent@kernel',name:'Operator',rig:'kernel'});
+  assert.equal(classify('operator-agent@team',{agents:new Set(['operator-agent@team'])}).name,'operator-agent','only the kernel\'s own');
+  assert.equal(agentName({kind:'agent',address:'advisor-lead@kernel'}),'Advisor');
+  assert.equal(agentName({kind:'agent',name:'advisor-lead',address:'advisor-lead@kernel'}),'Advisor','a seat given as the name still reads by its name');
+  assert.equal(agentName({kind:'agent',address:'builder@team'}),'builder');
+  const noOwnerItem=itemOf('k',{asker:null,from:{kind:'unknown',address:'operator@payrig'}});
+  const h=(await draw([noOwnerItem],{open:'k'},{has:(k)=>k!=='network',lead:'advisor-lead@kernel'})).html;
+  assert.match(h,/data-tstart="k"[^>]*>Ask Advisor</);
+  assert.doesNotMatch(h,/advisor-lead</);
+});
+
 test('an ancestor that can\'t be read means no line, never a path with a silent gap',async()=>{
   const A='qitem-20261123050100-a1a1a1a1',P0='qitem-20261123040100-b0b0b0b0',P1='qitem-20261123040101-b1b1b1b1',HOLD='qitem-20261123040103-b3b3b3b3';
   const rows=new Map([[A,row(A,{destinationSession:'maya@external',sourceSession:'gap2@team',humanIntent:'decision',decisionRevision:'r1'})],

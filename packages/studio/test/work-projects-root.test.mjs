@@ -165,3 +165,42 @@ test("a root with more than 300 folders still finds projects/<id> (projects/ by 
   assert.equal(await projectDirOf(cfg.roots, "ops"), path.join(cfg.root, "projects", "ops"));
   assert.ok((await projectFolders(cfg.root)).includes(path.join(cfg.root, "projects", "ops")));
 });
+
+// A fresh install's workspace: its project.yaml records no id, so Core calls the project "default" (and Work's links carry
+// project=default). The same files Core writes for a new workspace; the mission's files are invented.
+const FRESH_PROJECT = "schema: openrig.project/v0alpha1\nkind: project\ninstall:\n  intent: SPEC.md\n  context: []\n  skills: []\nmissions:\n  root: missions\n";
+const fresh = (extra = {}) => ({ "project.yaml": FRESH_PROJECT, "workspace.yaml": "schema: openrig.workspace/v0alpha1\nprojects:\n  - id: default\n    root: .\n",
+  "missions/first-steps/SPEC.md": "---\nid: DEF.1\n---\n# First steps\n", "missions/first-steps/slices/01-hello/SPEC.md": "---\nid: DEF.1.1\n---\n# Hello\n", ...extra });
+
+test("a workspace root's project.yaml with no id is Core's \"default\" project: its missions, names and folder resolve", async () => {
+  const cfg = root(fresh());
+  assert.equal((await findMission(cfg.roots, "first-steps", "default")).dir?.rel, "missions/first-steps", "the mission's folder is found for project=default");
+  const plan = await get(cfg, "/plan", "project=default&mission=first-steps");
+  assert.equal(plan.ok, true, plan.why); assert.equal(plan.mission.project, "default");
+  assert.doesNotMatch(String(plan.mission.identityWhy ?? ""), /can't confirm which project/, "the project is known");
+  assert.deepEqual((await get(cfg, "/projects")).projects, ["default"]);
+  const ms = await get(cfg, "/plan", "project=default&missions=1");
+  assert.equal(ms.ok, true, ms.why); assert.deepEqual(ms.missions.map((/** @type {any} */ m) => m.id), ["first-steps"]);
+  assert.equal(await projectDirOf(cfg.roots, "default"), cfg.root);
+  assert.equal((await nodeNames(cfg.roots, { project: "default", mission: "first-steps" })).mission, "First steps");
+});
+
+test("only the workspace root's own project.yaml reads as \"default\"; a recorded id always stands", async () => {
+  // One level down, a project.yaml with no id is no project id at all, as before.
+  const below = root({ "team/project.yaml": FRESH_PROJECT, "team/missions/first-steps/slices/01-hello/SPEC.md": "---\nid: DEF.1.1\n---\n# Hello\n" });
+  assert.ok((await findMission(below.roots, "first-steps", "default")).missing);
+  assert.equal(await projectDirOf(below.roots, "default"), null);
+  // A workspace root that records its own id keeps it.
+  const named = root(fresh({ "project.yaml": project("bakery", "Bakery") }));
+  assert.deepEqual((await get(named, "/projects")).projects, ["bakery"]);
+  assert.ok((await findMission(named.roots, "first-steps", "default")).missing, "a recorded id is never read as default");
+  assert.equal((await findMission(named.roots, "first-steps", "bakery")).dir?.rel, "missions/first-steps");
+});
+
+test("a workspace root whose id is recorded but rejected (flow style, duplicated or invalid) is no project, never \"default\"", async () => {
+  for (const meta of ["metadata: { id: bakery, id: orchard }", "metadata: { id: bad/id }", "metadata:\n  id: bakery\n  id: orchard"]) {
+    const cfg = root(fresh({ "project.yaml": `schema: openrig.project/v0alpha1\nkind: project\n${meta}\nmissions:\n  root: missions\n` }));
+    assert.deepEqual((await get(cfg, "/projects")).projects, [], meta);
+    assert.ok((await findMission(cfg.roots, "first-steps", "default")).missing, `${meta}: not read as default`);
+  }
+});

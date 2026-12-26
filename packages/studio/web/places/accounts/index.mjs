@@ -310,12 +310,15 @@ export function providersUsed(roster) {
 /** The person's next needed sign-in, the one orange on Sign-ins: the first provider this machine's agents use that isn't signed in (or
  *  whose sign-in stopped working). None when everything they need is signed in. @param {any} d @returns {"claude" | "codex" | ""} */
 export function nextSignin(d) {
-  // Agents unread: the page's order (Claude, then Codex), as before.
-  for (const p of providersUsed(d?.roster) ?? /** @type {("claude" | "codex")[]} */ (["claude", "codex"])) {
+  return neededSignins(d)[0] ?? "";
+}
+/** Every sign-in this machine's agents still need, in the page's order (Claude, then Codex, where the agents are unread).
+ *  @param {any} d @returns {("claude" | "codex")[]} */
+export function neededSignins(d) {
+  return (providersUsed(d?.roster) ?? /** @type {("claude" | "codex")[]} */ (["claude", "codex"])).filter((p) => {
     const cur = d?.signin?.current?.[p] ?? {};
-    if ((cur.signedIn === false && !seatSaysIn(d, p)) || (cur.signedIn && heldBy(d?.roster, p, d?.signin).lost.length)) return p;
-  }
-  return "";
+    return (cur.signedIn === false && !seatSaysIn(d, p)) || (cur.signedIn && heldBy(d?.roster, p, d?.signin).lost.length);
+  });
 }
 /**
  * The one link: /accounts?start=claude (or codex) starts that sign-in on arrival, through the page's own start,
@@ -325,7 +328,8 @@ export function nextSignin(d) {
 export function startFromLink(d, want, now = Date.now()) {
   if (want !== "claude" && want !== "codex") return "";
   if (!d || d.signin?.ok === false) return "";
-  if (nextSignin(d) !== want) return "";
+  // Any sign-in this machine still needs, not only the first: Home's line links the one its lead needs (home leadSigninOf).
+  if (!neededSignins(d).includes(want)) return "";
   const a = latest(d.signin?.attempts, want);
   if (a && (openNow(a, now) || a.status === "verifying")) return "";
   return want;

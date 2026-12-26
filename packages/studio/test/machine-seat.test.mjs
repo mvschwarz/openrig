@@ -294,6 +294,21 @@ test("pairedConversationApi read: its current session through home's Core, the p
     { canSend: true, messages: [] }, "nothing recorded yet: an empty conversation, not a failure");
 });
 
+// A kept conversation (the machine was slow) never reads as live: the page says it's as of when it was read, and that a read behind it
+// failed when one did. TWORDS has the words.
+test("pairedConversationApi read: a kept /current answer says it's as of its read time, and when a fresh read failed behind it", async () => {
+  const keptAt = "2026-12-14T10:00:00.000Z";
+  const at = new Date(keptAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const typing = [/only=typing/, { typing: "on" }];
+  const kept = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: true, current: true, keptAt, messages: [{ from: "agent", text: "Done.", at: keptAt }] }], typing]), pairedWho).read({});
+  assert.equal(kept.why, `Showing work-builder's conversation as of ${at}, while Build VM answers.`);
+  assert.deepEqual(kept.messages.map((m) => m.text), ["Done."]);
+  const failed = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: true, current: true, keptAt, keptFailed: true, messages: [] }], typing]), pairedWho).read({});
+  assert.equal(failed.why, `work-builder's conversation couldn't be read from Build VM. Showing it as of ${at}.`);
+  const live = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: true, current: true, messages: [] }], typing]), pairedWho).read({});
+  assert.equal("why" in live, false, "a fresh answer: no line");
+});
+
 test("pairedConversationApi read: a failed /current read is the Conversation's failure line", async () => {
   const typing = [/only=typing/, { typing: "on" }];
   assert.deepEqual(await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, why: "Build VM refused the read." }], typing]), pairedWho).read({}),

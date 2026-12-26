@@ -17,7 +17,7 @@ const limited = (extra = {}) => ({ logicalId: "dev.build", canonicalSessionName:
 
 test("the words: every word in one place", () => {
   assert.equal(LIMIT_WORDS.line("Builder", "at 9:40 AM"), "Builder ran out of usage on its plan. It resumes at 9:40 AM.");
-  assert.equal(LIMIT_WORDS.line("Builder", LIMIT_WORDS.unknown), "Builder ran out of usage on its plan. It resumes when its usage resets.");
+  assert.equal(LIMIT_WORDS.line("Builder", LIMIT_WORDS.unknown), "Builder ran out of usage on its plan. It resumes when the plan's usage resets.");
   assert.equal(LIMIT_WORDS.tomorrow("9:40 AM"), "tomorrow at 9:40 AM");
   assert.equal(LIMIT_WORDS.on("Tue, Dec 22", "9:40 AM"), "on Tue, Dec 22 at 9:40 AM");
 });
@@ -49,7 +49,7 @@ test("recoveryOf: 'limit' with its reset, after a sign-in and a stop; the line n
   assert.equal(recoveryOf({ ...a, about: {} }), null);
   const before = Date.parse(RESET) - 3600_000;
   assert.equal(limitLine(a, before), LIMIT_WORDS.line("Builder", limitWhen(RESET, before)));
-  assert.equal(limitLine({ ...a, about: { usageLimit: { resetsAt: null } } }, before), "Builder ran out of usage on its plan. It resumes when its usage resets.");
+  assert.equal(limitLine({ ...a, about: { usageLimit: { resetsAt: null } } }, before), "Builder ran out of usage on its plan. It resumes when the plan's usage resets.");
   assert.equal(limitLine({ ...a, about: {} }), "");
 });
 
@@ -59,14 +59,14 @@ test("a prompt waiting with a usage limit keeps its Needs you card, and the limi
   const { conditionsOf } = await import("../server/places/recovery.mjs");
   const a = { id: "build@team", name: "Builder", state: "running", about: { activity: "needs-input", usageLimit: { resetsAt: null } } };
   assert.equal(recoveryOf(a)?.reason, "prompt");
-  assert.equal(limitLine(a), "Builder ran out of usage on its plan. It resumes when its usage resets.");
+  assert.equal(limitLine(a), "Builder ran out of usage on its plan. It resumes when the plan's usage resets.");
   const cards = await conditionsOf({ here: { name: "Bench", agents: [a] } });
   assert.deepEqual(cards.map((c) => c.kind), ["prompt"]);
   assert.equal(cards[0].agent, "build@team");
 });
 
 // Once the reset Core stated has passed (Core still reports the limit until the agent's next turn), the line says it has reset, never
-// that it "resumes when its usage resets".
+// that it "resumes when the plan's usage resets".
 test("a usage limit whose reset has passed says it has reset", () => {
   const a = { id: "build@team", name: "Builder", state: "running", about: { usageLimit: { resetsAt: RESET } } };
   const after = Date.parse(RESET) + 60_000;
@@ -76,23 +76,51 @@ test("a usage limit whose reset has passed says it has reset", () => {
   assert.equal(limitLine(a, Date.parse(RESET) - 60_000), LIMIT_WORDS.line("Builder", limitWhen(RESET, Date.parse(RESET) - 60_000)));
 });
 
-test("when it resumes, in the viewer's own time: today, tomorrow, a later day; no time or one already past says 'when its usage resets'", () => {
+test("when it resumes, in the viewer's own time: today, tomorrow, a later day; no time or one already past says 'when the plan's usage resets'", () => {
   const now = new Date(2026, 11, 20, 8, 0).getTime();   // local time, so the test holds in any zone
   const time = (/** @type {Date} */ d) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   const today = new Date(2026, 11, 20, 15, 40), tomorrow = new Date(2026, 11, 21, 9, 5), later = new Date(2026, 11, 23, 9, 5);
   assert.equal(limitWhen(today.toISOString(), now), `at ${time(today)}`);
   assert.equal(limitWhen(tomorrow.toISOString(), now), `tomorrow at ${time(tomorrow)}`);
   assert.equal(limitWhen(later.toISOString(), now), `on ${later.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} at ${time(later)}`);
-  assert.equal(limitWhen(null, now), "when its usage resets");
-  assert.equal(limitWhen(new Date(2026, 11, 20, 7, 0).toISOString(), now), "when its usage resets", "a reset already past");
+  assert.equal(limitWhen(null, now), "when the plan's usage resets");
+  assert.equal(limitWhen(new Date(2026, 11, 20, 7, 0).toISOString(), now), "when the plan's usage resets", "a reset already past");
 });
 
 test("Agents: the agent's card says why it stopped and when it resumes, over its last words", () => {
   const a = { id: "build@team", name: "Builder", rig: "team", pod: "dev", app: "claude-code", state: "running", capabilities: { conversation: true }, about: { activity: "unknown", usageLimit: { resetsAt: null } } };
   const m = buildModel({ hereName: "Bench", agents: [a], says: new Map([["build@team", { says: "Working on the form.", log: [] }]]) });
-  assert.equal(m.rows[0].says, "Builder ran out of usage on its plan. It resumes when its usage resets.");
+  assert.equal(m.rows[0].says, "Builder ran out of usage on its plan. It resumes when the plan's usage resets.");
   const ok = buildModel({ hereName: "Bench", agents: [{ ...a, about: { activity: "idle" } }], says: new Map([["build@team", { says: "Working on the form.", log: [] }]]) });
   assert.equal(ok.rows[0].says, "Working on the form.", "no limit: its own words, as before");
+});
+
+// The same state everywhere the agent shows: its card in Agents, its page's chip and terminal strip, the wall, and the terminal's footer
+// says why it waits. A usage limit reads "Out of usage", never "Working", whatever its activity reads.
+test("out of usage: the card, the page's chip and the terminal footer say it, in the waiting colour, never 'Working'", async () => {
+  const { limitState, LIMIT_WORDS: W } = await import("../web/places/agents/recovery.mjs");
+  const { buildModel } = await import("../web/places/agents/locations.mjs");
+  const { headState } = await import("../web/places/agents/agent-page.mjs");
+  const { termLine } = await import("../web/places/agents/index.mjs");
+  // The card, chip and footer read the clock themselves, so the reset is three hours from now.
+  const now = Date.now(), reset = new Date(now + 3 * 3600_000).toISOString();
+  const agent = { id: "build@team", seat: "build@team", name: "Builder", rig: "team", pod: "dev", app: "claude-code", state: "running",
+    about: { activity: "working", lastActivity: new Date(now - 60_000).toISOString(), usageLimit: { resetsAt: reset } } };
+  const st = limitState(agent, now);
+  assert.deepEqual([st?.kind, st?.cls], ["limit", "waiting"]);
+  assert.equal(st?.words, W.state(limitWhen(reset, now).replace(/^at /, "").replace(/ at /, " ")));
+  assert.doesNotMatch(st?.words ?? "", /resumes at /, "a clock time, no 'at'");
+  assert.match(st?.words ?? "", /^Out of usage · resumes /);
+  assert.equal(limitState({ ...agent, about: { ...agent.about, usageLimit: { resetsAt: null } } }, now)?.words, "Out of usage", "no reset stated");
+  assert.equal(limitState({ ...agent, about: { activity: "working" } }, now), null, "no limit: its usual state");
+  assert.equal(limitState({ ...agent, about: { ...agent.about, usageLimit: { resetsAt: new Date(now - 60_000).toISOString() } } }, now), null, "the reset has passed");
+  const row = buildModel({ hereName: "Computer 1", agents: [agent] }).rows.find((r) => r.id === "build@team");
+  assert.equal(row?.kind, "limit"); assert.equal(row?.cls, "waiting"); assert.match(row?.words ?? "", /^Out of usage/);
+  assert.equal(headState(agent).kind, "limit", "the page's chip and its terminal strip");
+  assert.equal(termLine(agent), `${limitLine(agent)} Choose Type to take part.`, "the footer says why it waits and when it resumes, and how to take part");
+  // A prompt waiting while out of usage is the prompt (recoveryOf's order: its Needs you card), never "Out of usage" on the card.
+  assert.equal(limitState({ ...agent, about: { ...agent.about, activity: "needs-input" } }, now), null, "a prompt says more");
+  assert.equal(termLine({ ...agent, about: { activity: "working" } }), "Watching. Choose Type to take part.");
 });
 
 test("the host's agents answer carries the limit on the agent's about", async (t) => {
@@ -169,7 +197,7 @@ test("followLimit draws the note now, again when the stated reset passes, and ag
   delete a.about.usageLimit; redraw();
   assert.equal(seen.at(-1), "", "over: no note");
   a.about.usageLimit = { resetsAt: null }; redraw();
-  assert.equal(seen.at(-1), "Builder ran out of usage on its plan. It resumes when its usage resets.", "reached again, no reset stated: no time invented");
+  assert.equal(seen.at(-1), "Builder ran out of usage on its plan. It resumes when the plan's usage resets.", "reached again, no reset stated: no time invented");
   const n = seen.length; t.mock.timers.tick(24 * 3600_000);
   assert.equal(seen.length, n, "no reset stated: nothing scheduled");
   ac.abort();
@@ -190,7 +218,7 @@ test("a paired machine's agent's page says it's out of usage, and follows it as 
   const ac = new AbortController(); t.after(() => ac.abort());
   await machineAgent(el, { agent: "m:box2:build@team", tab: "conv" }, ctx, ac.signal, ui);
   await flushAll();
-  assert.match(limitSlot.html, /data-limit[^>]*>Builder ran out of usage on its plan\. It resumes when its usage resets\.<\/p>/, "said under its name, as on its card");
+  assert.match(limitSlot.html, /data-limit[^>]*>Builder ran out of usage on its plan\. It resumes when the plan's usage resets\.<\/p>/, "said under its name, as on its card");
   list = { ...list, agents: [{ ...far, usageLimit: undefined, activity: "working" }] };
   delete list.agents[0].usageLimit;
   t.mock.timers.tick(10_000); await flushAll();

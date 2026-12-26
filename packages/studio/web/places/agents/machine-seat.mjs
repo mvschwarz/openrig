@@ -112,6 +112,9 @@ export const TWORDS = Object.freeze({
   // Conversation's read-failure line (pairedConversationApi), never the "doesn't show here yet" line. No "just now": a
   // refused credential lasts.
   currentCant: (agent, machine) => `${agent}'s conversation couldn't be read from ${machine}.`,
+  // The last conversation kept while that machine's read is slow (keptAt), and when a read behind it failed (keptFailed).
+  currentKept: (agent, machine, at) => `Showing ${agent}'s conversation as of ${at}, while ${machine} answers.`,
+  currentKeptFailed: (agent, machine, at) => `${agent}'s conversation couldn't be read from ${machine}. Showing it as of ${at}.`,
   busy: (agent, machine) => `${agent} is waiting for an answer on ${machine}, so nothing was sent. Answer it there first, then send again.`,
   gone: (agent, machine) => `${agent} isn't running on ${machine} right now, so nothing was sent.`,
   // An agent this Studio doesn't type into (its machine's list; never called "protected" on the page): Talk would type into its terminal,
@@ -210,7 +213,11 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       if (session !== null && session !== now) onSession?.();
       session = now;
       const messages = Array.isArray(c.messages) ? c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)) : [];
-      return { canSend: canSend === true, messages };
+      // A kept answer (the machine was slow) reads as of when it was read, never as live; the page says the why above the thread.
+      const kept = typeof c.keptAt === "string" && !Number.isNaN(Date.parse(c.keptAt))
+        ? new Date(c.keptAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+      const machine = who.machineName ?? who.machine;
+      return { canSend: canSend === true, messages, ...(kept ? { why: (c.keptFailed === true ? TWORDS.currentKeptFailed : TWORDS.currentKept)(who.agent, machine, kept) } : {}) };
     },
     send: async (/** @type {{ text: string }} */ { text }) => {
       const r = await Promise.resolve(ctx.api(talk, { method: "POST", body: { text } })).catch(() => null);

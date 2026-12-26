@@ -15,6 +15,7 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { pairedNameOf } from "../../web/places/agents/names.mjs";   // one name per machine, as the Agents tree shows it
+import { kernelMember, KERNEL_RIG } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by name, as on this computer
 import { promptCommandOf, promptProgramOf } from "./lib/prompt-command.mjs";
 const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
@@ -62,6 +63,9 @@ export const WORDS = {
   // A paired machine's Terminal: the host's plain refusals before it opens anything.
   noTerminal: (name) => `${name}'s terminals can't be opened from this Studio.`,
   notNow: (name) => `That agent isn't on ${name} now.`,
+  // A list cut at its bound (bounded: true) says nothing about what it left out: the host never reads an omission there as gone.
+  boundedMachines: "That machine isn't among the machines your Studio reads at a time, so it can't tell whether it's still connected.",
+  boundedAgents: "That agent isn't among the agents your Studio reads from that machine at a time, so it can't tell whether it's still there.",
 };
 // A paired machine's Terminal (Core's relay): GET /api/hosts says per machine whether Core can relay its terminal
 // (terminal: true) or why not (terminalReason, in the same words as the relay's close codes). Only these words pass; an older Core has no
@@ -173,6 +177,9 @@ export function serviceOf(n, machineId) {
   if (!n || typeof n !== "object" || n.nodeKind !== "infrastructure") return null;
   const seat = str(n.canonicalSessionName, 241); if (!seat || !SEAT.test(seat)) return null;
   const [name, rig] = seat.split("@");
+  // The kernel's shared terminal (operator.human) is the person's own window into the kernel, not a service: this computer's tree doesn't
+  // show it, so another machine's doesn't either.
+  if ((str(n.rigName) ?? rig) === KERNEL_RIG && n.logicalId === "operator.human") return null;
   return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig,
     pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0], state: nodeState(n) };
 }
@@ -187,11 +194,13 @@ export function addressKey(url) {
 export function agentOf(n, machineId) {
   if (!n || typeof n !== "object" || n.nodeKind === "infrastructure") return null;
   const seat = str(n.canonicalSessionName, 241); if (!seat || !SEAT.test(seat)) return null;
-  const [name, rig] = seat.split("@");
+  const [seatName, seatRig] = seat.split("@"), rig = str(n.rigName) ?? seatRig;
+  // The kernel's own members carry their pod's name ("Advisor", "Operator"), as on this computer (host.mjs); the seat's name stays as seatName.
+  const kernel = kernelMember(rig, n.logicalId), name = kernel?.name ?? seatName;
   // A seat whose session isn't running there (stopped, exited, detached) keeps Core's last startup state (a sign-in it waited on, say), but
   // nothing waits on it now: no sign-in or startup prompt is reported for it, so Sign-ins and Needs you don't count it.
   const st = nodeState(n), startup = st === "stopped" || st === "exited" || st === "detached" ? null : startupOf(n);
-  return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig, app: str(n.runtime, 40), pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0],
+  return { id: `m:${machineId}:${seat}`, seat, name, ...(kernel ? { seatName } : {}), rig, app: str(n.runtime, 40), pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0],
     state: st, model: str(n.model, 80), role: str(n.role, 80),
     // The seat's own attach command on its machine, as Core gives it (rig ps): the exact step a page prints where Studio can't do it yet.
     attach: stepText(n.tmuxAttachCommand, 300),
@@ -266,7 +275,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list };
       // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine,
       // and an entry Core marks self: true is this machine too (a registry entry that names its own daemon): it's listed once, as this machine.
-      const seen = new Set(), seenAt = new Set(), out = [];
+      const seen = new Set(), seenAt = new Set(), out = []; let bounded = false;
       for (const h of r.body.hosts) {
         // A machine that dials this home in (transport: reverse) reads through the same routes, over its channel.
         if (!h || (h.transport !== "http" && h.transport !== "reverse") || typeof h.id !== "string" || !HOST_ID.test(h.id) || h.id === "local" || h.self === true || seen.has(h.id)) continue;
@@ -293,7 +302,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
           // link), so the network's entry for the same computer joins this one and it's listed once (web locations.mjs).
           ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}) });
-        if (out.length >= MAX_MACHINES) break;
+        if (out.length >= MAX_MACHINES) { bounded = true; break; }   // the rest aren't read: the list is bounded, never a full roll call
       }
       // Two machines that would read alike (two Cores on one box, both named by its hostname) are told apart by their entry ids.
       const count = new Map();
@@ -305,7 +314,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const nets = new Set(dirs.map(({ d }) => d.networkId).filter((n) => typeof n === "string" && n));
       const recs = dirs.filter(({ d }) => d.kind === "hosted").map(({ h, d }) => ({ net: typeof d.networkId === "string" ? d.networkId : null, name: String(d.displayName || h.name || "").trim() })).filter((x) => x.name);
       const hostedInNetwork = hostedNames(recs, nets, null);
-      const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
+      const value = { machines: out, ...(bounded ? { bounded: true } : {}), ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
       list = { at: now(), value };
       return value;
     })().finally(() => { listFlight = null; }));
@@ -315,7 +324,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const q = `host=${enc(m.id)}`;
     const ps = await daemon(`/api/ps?${q}`).catch(() => ({ status: 0, body: null }));
     if (ps.status !== 200 || !Array.isArray(ps.body)) return null;
-    const rigs = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId).slice(0, MAX_RIGS);
+    const all = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId), rigs = all.slice(0, MAX_RIGS);
+    let bounded = all.length > rigs.length;   // rigs past the bound aren't read: their agents can't be counted as gone
     const groups = new Array(rigs.length); let next = 0;
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, rigs.length) }, async () => {
       while (next < rigs.length) {
@@ -329,16 +339,16 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const s = serviceOf(n, m.id);
       if (s) { if (!ids.has(s.id) && services.length < MAX_AGENTS) { ids.add(s.id); services.push(s); } continue; }
       const a = agentOf(n, m.id); if (!a || ids.has(a.id)) continue;
-      ids.add(a.id); agents.push(a); if (agents.length >= MAX_AGENTS) break;
+      ids.add(a.id); agents.push(a); if (agents.length >= MAX_AGENTS) { bounded = true; break; }
     }
     const unreadRigs = rigs.filter((_, i) => groups[i] === null).map((e) => str(e.rigName) ?? str(e.name) ?? e.rigId.slice(0, 80));
-    return { agents, ...(services.length ? { services } : {}), ...(unreadRigs.length ? { unreadRigs } : {}) };
+    return { agents, ...(services.length ? { services } : {}), ...(unreadRigs.length ? { unreadRigs } : {}), ...(bounded ? { bounded: true } : {}) };
   }
 
   async function agents(daemon, id) {
-    const { machines: ms, why } = await machines(daemon);
+    const { machines: ms, why, bounded } = await machines(daemon);
     const m = ms.find((x) => x.id === id);
-    if (!m) return { status: why ? 503 : 404, body: { ok: false, why: why ?? WORDS.unknown } };
+    if (!m) return why ? { status: 503, body: { ok: false, why } } : bounded ? { status: 503, body: { ok: false, why: WORDS.boundedMachines } } : { status: 404, body: { ok: false, why: WORDS.unknown } };
     const kept = byMachine.get(id);
     // A machine Core names nowhere gets the Agents tree's own fallback (names.mjs pairedNameOf: its one rig, else its id), so its page,
     // its outage line and its terminal's words name it as the tree does, never "Unnamed machine" or "That machine".
@@ -416,10 +426,14 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   };
   // A machine left (Forget) or joined (a link approved): the next list read asks Core, and a forgotten machine's last agents aren't kept
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
+  // Who else keeps something per machine is told too (host.mjs forgetPairedMachine: its kept paired conversations end with the pairing).
+  /** @type {Set<(id: string) => void>} */ const dropped = new Set();
   handle.drop = (/** @type {string | undefined} */ id) => {
     list = null; listFlight = null;
     if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); if (keptNames().delete(id)) saveKept(); }
+    if (id) for (const fn of dropped) { try { fn(id); } catch { /* a listener never stops a Forget */ } }
   };
+  handle.onDrop = (/** @type {(id: string) => void} */ fn) => { dropped.add(fn); return () => dropped.delete(fn); };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
   handle.machinesOf = machines; handle.agentsOf = agents;

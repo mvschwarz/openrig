@@ -181,3 +181,16 @@ test("open: a small list is one read; a full first page is followed by the whole
   // A first page that can't be read is the only failure.
   assert.equal((await createLiveReads({ daemon: async () => ({ status: 504, body: null }) }).open()).status, 502);
 });
+
+test("the open snapshot keeps an update for a person (Core's humanIntent) apart from an ask: an FYI, never a need", async () => {
+  const { stepOf, applyLog } = await import("../web/live-log.mjs");
+  const rows = [{ qitemId: "f", tsCreated: "2026-12-21T09:00:00Z", state: "pending", sourceSession: "maker@ops", destinationSession: "rosa@external", summary: "The menu page is live", humanIntent: "update", tags: [] },
+    { qitemId: "a", tsCreated: "2026-12-21T09:01:00Z", state: "pending", sourceSession: "maker@ops", destinationSession: "rosa@external", summary: "Which logo?", humanIntent: "decision", tags: [] }];
+  const r = createLiveReads({ daemon: async () => ({ status: 200, body: rows }) });
+  const events = (await r.open()).body.events;
+  assert.deepEqual(events.map((e) => e.humanIntent), ["update", "decision"], "passed through as Core says it");
+  const steps = events.map((e) => stepOf(e, { isPerson: (a) => a.endsWith("@external") }));
+  assert.deepEqual(steps.map((s) => [s.k, !!s.fyi]), [["ask", true], ["need", false]]);
+  const st = applyLog(steps);
+  assert.deepEqual([st.requests.get("f").need, st.requests.get("f").fyi, st.requests.get("a").need], [false, true, true]);
+});

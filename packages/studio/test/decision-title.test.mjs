@@ -37,7 +37,8 @@ test("decisionOf: the line follows what Decide sends: the picked option when the
   assert.equal(decisionOf(item(), notesOf(), {})?.shown, "Importer test DB: SQLite or Postgres");
   const topic = item({ ask: { ...item().ask, proposal: { title: "Importer test DB", topicOnly: true, kind: "standing" } } });
   const d = decisionOf(topic, notesOf(), { q1: "b" });
-  assert.equal(d?.shown, "Importer test DB: Postgres"); assert.equal(d?.title, "Importer test DB", "the card sends the topic; the server completes it"); assert.equal(d?.kind, "standing");
+  assert.equal(d?.shown, "Importer test DB: Postgres"); assert.equal(d?.title, "Importer test DB", "the card sends the topic; the server completes it");
+  assert.equal(d?.kind, "one-time", "the agent proposed Standing, but only the person turns it on");
   // A full proposed title shows the answer given, and the card still sends the proposal, which the server completes the same way.
   const full = item({ ask: { ...item().ask, proposal: { title: "Importer test DB: SQLite", kind: "standing" } } });
   assert.equal(decisionOf(full, notesOf(), { q1: "b" })?.shown, "Importer test DB: Postgres"); assert.equal(decisionOf(full, notesOf(), { q1: "b" })?.title, "Importer test DB: SQLite");

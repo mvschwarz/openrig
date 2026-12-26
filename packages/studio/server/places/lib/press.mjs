@@ -30,7 +30,7 @@
 //               the day before (the evening's posts a morning journal or front page draws on) is named <YYYY-MM-DD>/<id>, that day only.
 //   needs       the Needs you refs the writing links (e.g. ND-0141)
 //   at          optional ISO time it was written (with Z or an offset); without it Studio uses the file's modified time
-// Any other field is refused (the skill imports this validator, so a new field is added here and in the skill together).
+// Any other field is left out of the piece, never a reason it can't be read (a writer's own field, like a journal's status, doesn't hide it).
 // Cap: 1 MB per file. A file that breaks any rule is listed as "can't be read, because <reasons>" with every reason; it is never dropped
 // and never shown as content.
 //
@@ -243,7 +243,8 @@ const oneLine = (v, max) => typeof v === "string" && v.trim().length > 0 && v.le
  */
 export function checkHeader(h, where) {
   const why = [];
-  for (const k of Object.keys(h)) if (!FIELDS.includes(k)) why.push(`${k} isn't a Press field (the fields are ${FIELDS.join(", ")})`);
+  // A field the Press doesn't know (a writer's own, such as a journal's status) is left out, never a reason to hide the piece: the
+  // fields below are the ones read and checked.
   if (!KINDS.includes(h.kind)) why.push(`kind must be one of ${KINDS.join(", ")}`);
   else if (h.kind !== where.kind) why.push(`kind is ${h.kind}, but the file is where a ${where.kind} goes`);
   if (!realDate(h.date)) why.push("date must be a real date, YYYY-MM-DD");

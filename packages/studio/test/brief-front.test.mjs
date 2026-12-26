@@ -36,6 +36,16 @@ test('a daily edition as its day\'s front page: the lead story first (the marked
   assert.doesNotMatch(h, /fstand/, 'no standfirst written: none derived');
 });
 
+test('an older edition names the kernel\'s members by their names ("Advisor", "Operator"), as the roster does', () => {
+  const e = validEdition(base({ author: 'advisor-lead@kernel', sections: [{ id: 's1', workstream: null, author: 'operator-agent@kernel', headline: 'One' }] }), '2026-11-23-r1.json').edition;
+  const h = toHtml(olderFront(e, { date: e.date }, ctx));
+  assert.match(h, /Written by Advisor and Operator/);
+  assert.doesNotMatch(h, /advisor-lead|operator-agent/);
+  const j = toHtml(olderJournal({ title: 'Launch', date: '2026-12-04', author: 'operator-agent@kernel', sections: [] }, {}, ctx));
+  assert.match(j, /Written by Operator/);
+  assert.match(toHtml(olderFront(validEdition(base(), '2026-11-23-r1.json').edition, { date: '2026-11-23' }, ctx)), /Written by lead/, 'anyone else: the seat');
+});
+
 test('a team file as a post, line by line with each line\'s links; a workstream edition as a journal whose stories open the team posts', () => {
   const dg = { team: 'app-team', label: 'App team', date: '2026-12-04', by: 'builder@demo', at: '2026-12-04T17:54:46Z',
     lines: [{ who: 'builder@demo', at: '2026-12-04T17:00:00Z', what: 'Shipped [the address book](mention:1).', links: [{ kind: 'url', target: 'https://example.com/pr/1', text: 'The change', resolved: { href: 'https://example.com/pr/1', host: 'example.com' } }] }] };

@@ -61,14 +61,15 @@ export function reduceExecution(/** @type {any} */ row) {
   const lanes = Array.isArray(row.q1_lanes) ? row.q1_lanes : [], parks = Array.isArray(row.q5_park) ? row.q5_park : [];
   const ready = new Map((row.readiness?.slices ?? []).map((/** @type {any} */ s) => [s.scope, s.readiness ?? null]));
   const pos = (/** @type {any} */ l) => { const i = q2.findIndex((s) => s.slice_id === l.slice_id || s.dir === l.dir); return i < 0 ? q2.length : i; };
-  const slices = [...row.q4_ladder].sort((a, b) => pos(a) - pos(b)).map((l) => {
+  const slices = [...row.q4_ladder].sort((a, b) => pos(a) - pos(b)).map((l, order) => {
     const seq = q2.find((s) => s.slice_id === l.slice_id || s.dir === l.dir) ?? null, care = q3.find((c) => c.slice_id === l.slice_id) ?? null;
     const lane = lanes.find((x) => x.slice === l.slice_id || x.slice === l.dir) ?? null, park = lane ? parks.find((p) => p.qitem_id === lane.qitem_id) ?? null : null;
     const work = Array.isArray(seq?.work_rows) && seq.work_rows.length ? seq.work_rows : lane ? [lane] : [];
     const f = /** @type {any} */ ({ id: l.slice_id, dir: l.dir, seq, lane, park, work, ladder: l, readiness: ready.get(l.dir) ?? null });
     f.problem = problemOf(f); f.state = stateWord(f); f.next = nextOf(f);
     return {
-      id: str(l.slice_id), dir: str(l.dir), wave: known(care?.build_wave) ? care.build_wave : null, reviewModel: known(care?.review_model) ? care.review_model : null,
+      // order: its place in Core's own order, before the waves group it (Next is chosen in this order).
+      id: str(l.slice_id), dir: str(l.dir), order, wave: known(care?.build_wave) ? care.build_wave : null, reviewModel: known(care?.review_model) ? care.review_model : null,
       dial: known(care?.planning_dial) ? care.planning_dial : null, outcomeKnown: !!f.readiness?.configured, state: f.state, mark: MARK[f.state] ?? "○", problem: f.problem, next: f.next,
       owners: [...new Set(work.map((/** @type {any} */ w) => String(w.seat ?? "").split("@")[0]).filter(Boolean))],
       // Their seats too, so the page can name two owners with one short name apart (Live's one rule), as its slice table does.

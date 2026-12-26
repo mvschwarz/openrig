@@ -6,6 +6,8 @@
 // it was asked. Core has no "approve" or "review" kind, no deadline and no rank (rig queue create), so there's no Approve or Review
 // chip, no To approve or Overdue tile, and Most important first orders by the asker's priority alone, then newest. Never a score made up here.
 
+import { kernelNameOf } from "../agents/kernel-team.mjs";
+
 /** The words. */
 export const NWORDS = {
   // Nobody chosen: everything that needs anyone on the team, each card for its person; picking a name puts theirs first.
@@ -114,10 +116,10 @@ export const NWORDS = {
   feedOn: "Show their questions here",
   feedFailed: "That didn't turn on just now. Try again in a moment.",
 };
-/** An agent as the page names it (work/view.mjs whoWords' rule for one): its name, else its seat; read apart from a namesake on the page
- *  (named: Live's one rule over the page's parties). @param {any} w @param {any} [named] */
+/** An agent as the page names it (work/view.mjs whoWords' rule for one): a kernel member by its name ("Advisor": kernel-team.mjs), else
+ *  its name, else its seat; read apart from a namesake on the page (named: Live's one rule over the page's parties). @param {any} w @param {any} [named] */
 export const agentName = (w, named = null) => { const a = typeof w?.address === "string" && w.address ? w.address : "", n = a && typeof named === "function" ? named(a) : "";
-  return n.includes(" · ") ? n : w?.name || (a ? a.split("@")[0] : "an agent"); };
+  return n.includes(" · ") ? n : kernelNameOf(a) || w?.name || (a ? a.split("@")[0] : "an agent"); };
 /** The option chosen on an ask, by its label ("Allow once"), from Core's answers; "" when none can be named. @param {any} i */
 const chosenLabel = (i) => { for (const [q, o] of Object.entries(i?.ask?.answers ?? {})) { const l = (i.ask?.questions ?? []).find((x) => x.id === q)?.options?.find((x) => x.id === o)?.label; if (l) return l; } return ""; };
 /** Who answered a conversation question in Studio, as the line's subject: "You", a person's name, else "Someone". @param {any} by */
