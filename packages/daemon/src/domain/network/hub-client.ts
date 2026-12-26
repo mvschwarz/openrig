@@ -136,7 +136,7 @@ export function readHubDecisions(value: unknown): unknown[] {
 
 // Studio's record limits (decision-record.mjs LIMITS), measured as Studio measures them: text after folding its whitespace, the person's
 // words after trimming them.
-const DECISION_LIMITS = { title: 120, decision: 600, reason: 600, name: 120, words: 4000 };
+export const DECISION_LIMITS = { title: 120, decision: 600, reason: 600, name: 120, words: 4000 };
 const folded = (v: string) => v.replace(/\s+/g, " ").trim();
 // Studio's time check: an ISO date and time that Date.parse reads.
 const studioIso = (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}T/.test(v) && Number.isFinite(Date.parse(v));

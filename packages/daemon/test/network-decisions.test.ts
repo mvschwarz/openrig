@@ -246,6 +246,45 @@ describe("a copy the stream can keep whole, from a live binding, read to the end
     expect((big.words as string).startsWith(body.words.slice(0, -2))).toBe(true);
   });
 
+  // Studio counts the person's words after trimming them, in characters, up to 4,000: a copy the stream keeps whole is one Studio reads,
+  // however the words were shortened.
+  const studioParse = async (body: string) => {
+    const at = new URL("../../studio/server/places/lib/decision-record.mjs", import.meta.url).href;
+    return ((await import(at)) as { parse: (b: string) => { ok: boolean; why?: string } }).parse(body);
+  };
+  /** A record whose JSON body is `over` bytes past the stream's cap, padded in its source. */
+  const sized = (words: string, over: number) => {
+    const base = record(1, { words, source: { via: "", app: "claude" } } as Partial<HubDecision>);
+    const room = STREAM_BODY_CAP_BYTES - Buffer.byteLength(JSON.stringify(networkRecord(base, NET)));
+    return record(1, { words, source: { via: "x".repeat(room + over), app: "claude" } } as Partial<HubDecision>);
+  };
+
+  it("keeps shortened words within Studio's 4,000 characters when the last one cut is a control character", async () => {
+    const d = sized("a".repeat(3999) + "\u0001", 1);
+    expect(hubDecision(d)).not.toBeNull();
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([d]));
+    const item = stream.getById(d.id)!;
+    expect(Buffer.byteLength(item.body)).toBeLessThanOrEqual(STREAM_BODY_CAP_BYTES);
+    expect(JSON.parse(item.body).words.endsWith(" \u2026")).toBe(true);
+    expect(await studioParse(item.body)).toMatchObject({ ok: true });
+  });
+
+  it("trims the person's words before keeping them, so trailing spaces never end up inside shortened words", async () => {
+    const d = sized("\u6c7a".repeat(4000) + " ".repeat(100), 50);
+    expect(hubDecision(d)).not.toBeNull();
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([d]));
+    const item = stream.getById(d.id)!;
+    // Whole or shortened, the words hold only the person's characters (and the mark): none of the spaces that followed them.
+    expect(JSON.parse(item.body).words.replace(/ \u2026$/, "")).toMatch(/^\u6c7a+$/);
+    expect(await studioParse(item.body)).toMatchObject({ ok: true });
+    // Over the cap with no spaces to lose: shortened, and still within Studio's count.
+    const wide = sized("\u6c7a".repeat(4000), 10);
+    const other = new StreamStore(db, new EventBus(db));
+    await syncNetworkDecisions(other, { networkId: "netcccccccccccccccccccccccccc", localSession: "s@r" }, hubOf([{ ...wide, scope: { network: "netcccccccccccccccccccccccccc" } }]));
+    const cut = other.getById(networkDecisionId(wide.id, "netcccccccccccccccccccccccccc")) ?? other.getById(wide.id)!;
+    expect(await studioParse(cut.body)).toMatchObject({ ok: true });
+  });
+
   // This network's own copy of the decision already in the stream (written by an earlier OpenRig, or archived by a person) is that
   // decision already read: never a second, active copy under the network's id.
   it("takes this network's own earlier or archived copy as already read, never copying it again", async () => {

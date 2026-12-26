@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { STREAM_BODY_CAP_BYTES, type StreamEmitInput } from "../stream-store.js";
 import type { NetworkBinding } from "./network-bindings.js";
-import { hubDecision, type HubDecision, type HubSession } from "./hub-client.js";
+import { DECISION_LIMITS, hubDecision, type HubDecision, type HubSession } from "./hub-client.js";
 
 /** The stream as this needs it: the idempotent emit (the same streamItemId answers the row already there). */
 export interface DecisionStream { emit(input: StreamEmitInput): unknown }
@@ -34,7 +34,8 @@ export function networkRecord(d: HubDecision, networkId: string): Record<string,
     decidedBy: { name: text(by.name), ...(entityId && entityId.includes("@") ? { entityId } : {}) },
     // The chat that wrote it down stays as attribution in `source`, where no reader takes it for an asker.
     at: d.at, scope: { network: networkId }, source: { network: networkId, via: text(source.via), app: text(source.app), ...(text(d.askedBy) ? { agent: d.askedBy } : {}) },
-    words: text(d.words),
+    // Trimmed, as Studio keeps them, so shortening never leaves trailing spaces inside the words.
+    words: text(d.words)?.trim() ?? null,
     ...(text(d.until) ? { until: d.until } : {}),
   };
 }
@@ -58,14 +59,16 @@ function bodyWithin(rec: Record<string, unknown>): { body: string; shortened: bo
   const words = Array.from(typeof rec.words === "string" ? rec.words : "");
   if (!words.length) return null;
   const withWords = (n: number) => JSON.stringify({ ...rec, words: words.slice(0, n).join("") + SHORTENED });
+  // Within the stream's bytes, and within Studio's count of the words (trimmed, in characters as JavaScript counts them): a character
+  // cut can be one byte in the words and six in the JSON, so bytes alone can leave words one over.
+  const fits = (n: number) => Buffer.byteLength(withWords(n)) <= STREAM_BODY_CAP_BYTES && (words.slice(0, n).join("") + SHORTENED).trim().length <= DECISION_LIMITS.words;
   let lo = 0, hi = words.length - 1;
   // The most whole characters of the words that fit with the mark.
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (Buffer.byteLength(withWords(mid)) <= STREAM_BODY_CAP_BYTES) lo = mid; else hi = mid - 1;
+    if (fits(mid)) lo = mid; else hi = mid - 1;
   }
-  const cut = withWords(lo);
-  return Buffer.byteLength(cut) <= STREAM_BODY_CAP_BYTES ? { body: cut, shortened: true } : null;
+  return fits(lo) ? { body: withWords(lo), shortened: true } : null;
 }
 
 /** Whether a kept item's body is this network's own copy of this decision (an earlier OpenRig's, or one a person archived): that

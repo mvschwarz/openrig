@@ -1219,7 +1219,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Decisions you can point to: a decision is a Core stream item. Besides emitting one, the host links it to its source row
   // (act, which also keeps it from retention) and archives it (retire, or the old one after a change), on decision ids only. Emit itself
   // is checked by the decisions module, which writes only a valid record.
-  const DECISION_WRITE = /^\/api\/stream\/decision-\d{8}-\d{4}-[a-z0-9-]{1,60}\/(act|archive)$/;
+  // The same ids as the decisions place (lib/decisions.mjs ID), a network's included.
+  const DECISION_WRITE = /^\/api\/stream\/decision-\d{8}-\d{4}-[a-z0-9-]{1,110}\/(act|archive)$/;
   // ...and tells the owner of each open row that cited a changed or retired decision, with a queue row (Core delivers it to the seat;
   // its annotate alone notifies nobody). Only that notice: tagged decision-notice, its summary one of the two the decisions module writes.
   const decisionNotice = (p, b) => p === "/api/queue/create" && Array.isArray(b?.tags) && b.tags.includes("decision-notice")

@@ -828,3 +828,33 @@ test("changing where a network's decision applies keeps its network", async () =
   assert.equal(ch.code, 200, JSON.stringify(ch.body));
   assert.deepEqual(recOfId(core, ch.body.decision.id).scope, { project: "importer", network: "net_harbor" });
 });
+
+// A network's decision keeps its id from the hub (a slug of up to 97 characters), plus -n<8 hex> when another item already holds it:
+// Studio opens, changes and retires every id its record check lists, through its own routes and the host's.
+test("a network decision with a long id, kept under its network's id, opens, changes and retires", async (t) => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = `decision-20261225-1000-${"refund-window-for-the-spring-launch-of-greystone-ab".padEnd(55, "c")}-n1a2b3c4d`;
+  const body = JSON.stringify({ schema: "openrig.decision/v1", id, title: "Refund window: 30 days", decision: "Keep the refund window at 30 days", reason: null, kind: "standing",
+    decidedBy: { name: "June" }, at: "2026-12-25T10:00:00.000Z", scope: { network: "net1" }, source: { network: "net1", via: "chat", app: "claude", decision: id.slice(0, -10) }, words: null });
+  core.stream.push({ streamItemId: id, streamSortKey: "00000001", tsEmitted: "2026-12-25T10:00:00.000Z", sourceSession: "s@r", body, hintType: "decision", hintTags: ["decision", "network:net1"], archivedAt: null });
+  assert.equal((await call(decisions, core.d, cfg, { p: "/" })).body.decisions.some((x) => x.id === id), true, "listed");
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.equal(one.code, 200, "opens"); assert.equal(one.body.decision.id, id);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "Keep it at 14 days" } });
+  assert.equal(ch.code, 200, "changes");
+  const newId = ch.body.decision?.id ?? ch.body.id;
+  const r = await call(decisions, core.d, cfg, { method: "POST", p: `/${newId}/retire`, body: { viewKey: "maya" } });
+  assert.equal(r.code, 200, "retires");
+  // The host passes a place's act and archive of that id to Core.
+  const seen = [];
+  const hcfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Maya" }, person: "maya", people: {}, roots: {}, appsRoot: null, dataDir: null };
+  const handler = await createHost(hcfg, {
+    fetchImpl: async (u) => { const url = new URL(String(u)); seen.push(url.pathname); return new Response(JSON.stringify(url.pathname.endsWith("/archive") ? { ok: true } : { humans: [{ entityId: "maya", displayName: "Maya" }] }), { status: 200 }); },
+    accessGate: null,
+    places: { probe: async (_req, _res, args) => args.json(200, { status: (await args.daemon.post(`/api/stream/${id}/archive`, {})).status }) },
+  });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close()); hcfg.port = server.address().port;
+  const got = await (await fetch(`http://127.0.0.1:${hcfg.port}/api/places/probe/`)).json();
+  assert.equal(got.status, 200, "the host lets the archive through"); assert.ok(seen.includes(`/api/stream/${id}/archive`));
+});

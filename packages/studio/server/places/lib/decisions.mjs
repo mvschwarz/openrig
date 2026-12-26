@@ -12,7 +12,8 @@
 import { decisionId, format, parse, tagsOf, toApi, validate, covers } from "./decision-record.mjs";
 
 const PAGE = 200, MAX_PAGES = 50;
-const ID = /^decision-\d{8}-\d{4}-[a-z0-9-]{1,60}$/;
+// Up to 110 after the time: a network's decision keeps the hub's id (a slug of up to 97) and, when another item holds it, -n<8 hex>.
+const ID = /^decision-\d{8}-\d{4}-[a-z0-9-]{1,110}$/;
 const QITEM = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 
 /** Every decision record, archived ones included, oldest first. { ok, items: [{ rec, archivedAt, emittedAt, by }], skipped, why? }.
