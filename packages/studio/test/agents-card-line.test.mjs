@@ -70,4 +70,10 @@ test("a turn that closes a row and also says something to the person stays on th
   // Short news after a row action, and news in the same sentence as an id, are news: both are the line.
   for (const t of ["I closed qitem-parked-unclaimed-0000abcd. Deployment failed.", "Your deployment failed for qitem-parked-unclaimed-0000abcd."])
     assert.equal(saysOf([work, said(t)]).says, sayOf(t), t);
+  // News in the very sentence that closes the row is news too.
+  const fail = "I closed qitem-parked-unclaimed-0000abcd, but your deployment failed.";
+  assert.equal(saysOf([said("Your deployment succeeded."), said(fail)]).says, sayOf(fail), "the failure is the line, not the earlier success");
+  // Queue chatter that says nothing more is passed over, whatever its verb.
+  for (const t of ["Sent qitem-parked-unclaimed-0000abcd to the lead.", "Created qitem-parked-unclaimed-0000abcd for QA."])
+    assert.equal(saysOf([work, said(t)]).says, "The label page is built: four cards on one Letter page.", t);
 });
