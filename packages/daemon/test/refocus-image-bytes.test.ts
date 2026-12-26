@@ -59,12 +59,14 @@ const stateOf = (home: string) =>
   JSON.parse(readFileSync(join(home, "refocus", `${SEAT}__occupant-img.json`), "utf8"));
 const text = (n: number) =>
   JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "t".repeat(n) }] } }) + "\n";
+// Shaped like a real Read of a PNG (Claude Code 2.1.x): the same base64 in the tool_result and in toolUseResult.file.
 const image = (n: number) =>
   JSON.stringify({
     type: "user",
     message: { content: [{ type: "tool_result", content: [
       { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(n) } },
     ] }] },
+    toolUseResult: { type: "image", file: { base64: "A".repeat(n), type: "image/png", originalSize: n } },
   }) + "\n";
 
 describe("refocus growth without image payloads", () => {

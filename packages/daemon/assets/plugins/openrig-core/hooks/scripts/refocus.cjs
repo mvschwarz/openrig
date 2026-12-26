@@ -85,7 +85,8 @@ function threshold() {
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_THRESHOLD;
 }
 
-// Growth is measured WITHOUT base64 image payloads. A screenshot adds hundreds of kilobytes to the transcript but a
+// Growth is measured WITHOUT base64 image payloads, every copy of them: a Read of an image writes the base64 twice in
+// one line (message.content[].content[].source.data and toolUseResult.file.base64). A screenshot adds hundreds of kilobytes to the transcript but a
 // bounded number of tokens to the model's context, so on a screenshot-heavy seat raw bytes reach the threshold within
 // minutes of a fresh start. The measurement is incremental: complete lines are scanned once and the position is kept
 // in the occupant's state (imageScan = { ino, offset, imageBytes }). A trailing partial line that already names an
@@ -103,6 +104,8 @@ function imageBytesIn(value) {
     if (!v || typeof v !== "object") continue;
     if (Array.isArray(v)) { for (const x of v) stack.push(x); continue; }
     if (v.type === "image" && v.source && typeof v.source.data === "string") total += Buffer.byteLength(v.source.data);
+    // Claude Code's Read tool writes a second copy of the same image in the line's toolUseResult.
+    if (v.type === "image" && v.file && typeof v.file.base64 === "string") total += Buffer.byteLength(v.file.base64);
     for (const k of Object.keys(v)) if (v[k] && typeof v[k] === "object") stack.push(v[k]);
   }
   return total;
