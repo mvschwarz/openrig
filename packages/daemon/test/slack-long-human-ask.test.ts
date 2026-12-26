@@ -74,6 +74,20 @@ describe("long human asks (#897)", () => {
     expect(onPosted).toHaveBeenCalledOnce();
   });
 
+  it("delivers four full questions whose thens would overflow the primary, labels only, with a long brief in the thread", async () => {
+    const posts: Post[] = [];
+    const questions = ["q1", "q2", "q3", "q4"].map((id) => ({ id, question: `${id} `.padEnd(100, "x"),
+      options: ["a", "b", "c", "d"].map((o) => ({ id: o, label: `${id}${o} `.padEnd(75, "l"), then: `${id}${o} `.padEnd(160, "t") })) }));
+    const deliver = subsystemSlackDeliver({ ...stores("then"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(posts) });
+    expect(await deliver(decision("then", { body: longBody, humanQuestions: questions }))).toEqual({ ok: true });
+    for (const p of posts) {
+      expect(p.text.length).toBeLessThanOrEqual(SLACK_TEXT_CAP);
+      for (const b of p.blocks) if (b.text) expect(b.text.text.length).toBeLessThanOrEqual(SLACK_SECTION_CAP);
+    }
+    expect(posts[0]!.blocks.filter((b) => b.type === "actions")).toHaveLength(4);
+    expect(posts[0]!.text).toContain(`• ${"q4d ".padEnd(75, "l")}`);
+  });
+
   it("leaves a brief that fits exactly as before: one message, no thread", async () => {
     const posts: Post[] = [];
     const deliver = subsystemSlackDeliver({ ...stores("short"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(posts) });
@@ -454,6 +468,98 @@ describe("long human asks (#897)", () => {
     expect(all).not.toContain("xoxb-");
     expect(all).not.toContain("ABCDEFGHIJ");
     expect(all).toContain("[redacted-secret]");
+  });
+
+  it("a brief that fits in 20 messages labels-only but needs 21 with its thens is delivered labels-only, and a retry replays that plan", async () => {
+    const questions = ["q1", "q2"].map((id) => ({ id, question: `${id}?`,
+      options: ["a", "b", "c", "d"].map((o) => ({ id: o, label: `${id}${o}`, then: `${id}${o} `.padEnd(160, "t") })) }));
+    const bare = questions.map((q) => ({ ...q, options: q.options.map(({ then: _then, ...o }) => o) }));
+    const brief = (words: number) => `${"word ".repeat(words)}end.`;
+    let n = 0;
+    const postsFor = async (words: number, qs: unknown) => {
+      const posts: Post[] = [];
+      const deliver = subsystemSlackDeliver({ ...stores(`probe-${n++}`), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(posts) });
+      // The delivery's own decision id: its reconcile marker is part of the message text.
+      const out = await deliver(decision("bare-plan", { body: brief(words), humanQuestions: qs }));
+      return out.ok ? posts.length : Infinity;
+    };
+    // The longest brief that labels-only fits in 20 messages.
+    let lo = 1000, hi = (SLACK_SECTION_CAP * MAX_HUMAN_MESSAGE_PARTS) / 5;
+    while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (await postsFor(mid, bare) <= MAX_HUMAN_MESSAGE_PARTS) lo = mid; else hi = mid - 1; }
+    expect(await postsFor(lo, bare)).toBe(MAX_HUMAN_MESSAGE_PARTS);
+
+    expect(await postsFor(lo, questions)).toBe(MAX_HUMAN_MESSAGE_PARTS);
+    // Interrupted after two posts, then retried: the retry replays the labels-only plan, so the parts join up exactly.
+    const posts: Post[] = [];
+    let calls = 0;
+    const fetchImpl: FetchImpl = async (url, init) => {
+      if (!url.endsWith("chat.postMessage")) return reply({ ok: true, messages: posts });
+      calls++;
+      if (calls === 3) throw new Error("synthetic 429");
+      const msg = { ...JSON.parse(String(init?.body)), ts: `${calls}.1` };
+      posts.push(msg);
+      return reply({ ok: true, ts: msg.ts });
+    };
+    const opts = { ...stores("bare-plan"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl };
+    const ask = decision("bare-plan", { body: brief(lo), humanQuestions: questions });
+    expect((await subsystemSlackDeliver(opts)(ask)).ok).toBe(false);
+    expect(await subsystemSlackDeliver(opts)(ask)).toEqual({ ok: true });
+    expect(posts).toHaveLength(MAX_HUMAN_MESSAGE_PARTS);
+    const bodies = posts.map((p) => unescape(p.blocks[2]!.text!.text));
+    expect([bodies[0]!.slice(0, -NOTE.length), ...bodies.slice(1)].join("")).toBe(brief(lo));
+    expect(posts[0]!.blocks.filter((b) => b.type === "actions")).toHaveLength(2);
+    expect(posts.map((p) => p.text).join("\n")).not.toContain("tttt");
+  });
+
+  it("a brief whose first message has no room for any body with its thens is delivered labels-only, and a retry replays that plan", async () => {
+    // One long question with four long thens: with them, the first message's frame leaves no room for the body at all.
+    const questions = [{ id: "q", question: "q".repeat(450), options: ["A", "B", "C", "D"].map((label) => ({ id: label.toLowerCase(), label, then: "&".repeat(160) })) }];
+    const body = "x".repeat(4000);
+    const posts: Post[] = [];
+    let calls = 0;
+    const fetchImpl: FetchImpl = async (url, init) => {
+      if (!url.endsWith("chat.postMessage")) return reply({ ok: true, messages: posts });
+      calls++;
+      if (calls === 2) throw new Error("synthetic 429");
+      const msg = { ...JSON.parse(String(init?.body)), ts: `${calls}.1` };
+      posts.push(msg);
+      return reply({ ok: true, ts: msg.ts });
+    };
+    const opts = { ...stores("no-room"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl };
+    const ask = decision("no-room", { summary: "Pick", body, humanQuestions: questions });
+    expect((await subsystemSlackDeliver(opts)(ask)).ok).toBe(false);
+    expect(await subsystemSlackDeliver(opts)(ask)).toEqual({ ok: true });
+    expect(posts.length).toBeGreaterThan(1);
+    const bodies = posts.map((p) => unescape(p.blocks[2]!.text!.text));
+    expect([bodies[0]!.slice(0, -NOTE.length), ...bodies.slice(1)].join("")).toBe(body);
+    expect(posts[0]!.blocks.filter((b) => b.type === "actions")).toHaveLength(1);
+    expect(posts.map((p) => p.text).join("\n")).not.toContain("&&&&");
+  });
+
+  it("on a brief that spans several messages, the thens never take brief text out of the message with the buttons", async () => {
+    const questions = ["q1", "q2"].map((id) => ({ id, question: `${id}?`,
+      options: ["a", "b"].map((o) => ({ id: o, label: `${id}${o}`, then: `${id}${o} `.padEnd(200, "t") })) }));
+    const bare = questions.map((q) => ({ ...q, options: q.options.map(({ then: _then, ...o }) => o) }));
+    const body = paragraph(1).repeat(8);
+    const postsOf = async (name: string, qs: unknown) => {
+      const posts: Post[] = [];
+      expect(await subsystemSlackDeliver({ ...stores(name), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(posts) })(
+        decision("moved", { body, humanQuestions: qs }))).toEqual({ ok: true });
+      return posts;
+    };
+    const labelsOnly = await postsOf("moved-bare", bare);
+    expect(labelsOnly.length).toBeGreaterThan(1);
+    const withThens = await postsOf("moved-then", questions);
+    // The message with the buttons carries as much of the brief as it would without any thens, so the thens give way.
+    expect(withThens[0]!.blocks[2]!.text!.text).toBe(labelsOnly[0]!.blocks[2]!.text!.text);
+    expect(withThens.map((p) => p.text).join("\n")).not.toContain("tttt");
+    // A brief that fits in one message keeps its thens.
+    const one: Post[] = [];
+    const short = await subsystemSlackDeliver({ ...stores("moved-short"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(one) })(
+      decision("moved", { body: "Short brief.", humanQuestions: questions }));
+    expect(short).toEqual({ ok: true });
+    expect(one).toHaveLength(1);
+    expect(one[0]!.text).toContain("tttt");
   });
 
   it("still refuses what can't fit, with no post and a visible reason", async () => {
