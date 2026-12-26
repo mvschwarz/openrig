@@ -131,6 +131,9 @@ test("paths inside every code form stay as written, each case on its own", async
     "~~~ fence open to the end": "Run this:\n\n~~~sh\ncat /home/ana/seed-swap/index.html",
     "``` fence open to the end": "Run this:\n\n```sh\ncat /home/ana/seed-swap/index.html",
     "indented block with a blank line inside": "Run this:\n\n    cd /tmp\n\n    cat /home/ana/seed-swap/index.html\n",
+    "fence inside a blockquote": "> ```sh\n> cat /home/ana/seed-swap/index.html\n> ```",
+    "fence inside a list item": "- ```sh\n  cat /home/ana/seed-swap/index.html\n  ```",
+    "code span over several lines": "Run ```cat\n/home/ana/seed-swap/index.html\n``` now.",
   };
   for (const [name, src] of Object.entries(cases)) await t.test(name, async () => {
     const out = await markdown(src, { ctx, pathLinks: true });
@@ -141,6 +144,12 @@ test("paths inside every code form stay as written, each case on its own", async
   const after = await markdown("~~~\n```\ncat /home/ana/a.txt\n~~~\n\nYour page is /home/ana/seed-swap/index.html now.", { ctx, pathLinks: true });
   assert.match(after, />index\.html in Seed swap<\/a>/);
   assert.doesNotMatch(after, /\]\(&lt;\/home\/ana\/a\.txt/);
+  // After code in a blockquote, a list item or a code span over lines, the prose that follows still links.
+  for (const lead of ["> ```sh\n> cat /home/ana/a.txt\n> ```", "- ```sh\n  cat /home/ana/a.txt\n  ```", "Run ```cat\n/home/ana/a.txt``` now."]) {
+    const out = await markdown(`${lead}\n\nYour page is /home/ana/seed-swap/index.html now.`, { ctx, pathLinks: true });
+    assert.match(out, />index\.html in Seed swap<\/a>/, lead);
+    assert.doesNotMatch(out, /\]\(&lt;\/home\/ana\/a\.txt/, lead);
+  }
   // Triple backticks closed on the same line are inline code, not a fence: the next line's prose still links.
   const inline = await markdown("```cat /home/ana/a.txt```\nYour page is /home/ana/seed-swap/index.html now.", { ctx, pathLinks: true });
   assert.match(inline, />index\.html in Seed swap<\/a>/);

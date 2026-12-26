@@ -68,28 +68,23 @@ export function pathLabel(p) {
 // The links withPaths makes carry this title (a private-use character, never shown: the renderer doesn't print titles), so the renderer tells
 // them from a link someone wrote, even one whose words and target are the same path.
 export const BARE_TITLE = "\uE000";
-// Code, as Marked reads it, is left alone: a ``` or ~~~ fence (closed by a fence of the same kind at least as long, or open to the end), an
-// indented block (4 spaces or a tab, after a blank line or another such line, blank lines within it included), and inline backtick spans.
-// One pass over the lines keeps that state across a line's inline spans.
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
-const BARE_PATH = /(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/g;
+// What's code is Marked's to say (the same lexer the render uses): every path inside a fenced or indented block, a code span (one that runs
+// over lines too) or raw HTML, in a blockquote or a list item as anywhere, stays exactly as written. A path that also appears outside code
+// in the same text stays as written there too (the quiet fallback, never a link inside code).
+const BARE_PATH = /(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/gm;
+/** The raw text of every code block, code span and raw HTML in `src`, as Marked lexes it; null when it can't be lexed. @param {string} src */
+const codeTexts = (src) => {
+  try { const p = new M.Marked({ gfm: true }), out = /** @type {string[]} */ ([]); p.walkTokens(p.lexer(src), (t) => { if (t.type === "code" || t.type === "codespan" || t.type === "html") out.push(String(t.raw ?? "")); }); return out; }
+  catch { return null; }
+};
 export const withPaths = (text, found, keep = () => false) => {
-  let fence = "", indented = false, blank = true;
-  const link = (/** @type {string} */ prose) => prose.replace(BARE_PATH, (all, pre, p) => {
-    if (pre === "(" || keep(p)) return all;
+  const src = String(text ?? ""), code = codeTexts(src);
+  if (!code) return src;   // not lexed: nothing is made a link, never one inside code
+  return src.replace(BARE_PATH, (all, pre, p) => {
+    if (pre === "(" || keep(p) || code.some((c) => c.includes(p))) return all;
     found?.add(p);
     return `${pre}[${p}](<${p}> "${BARE_TITLE}")`;
   });
-  return String(text ?? "").split("\n").map((line) => {
-    // A backtick fence's info string has no backtick (CommonMark): "```ls /a/b```" on its own line is inline code, not a fence.
-    const run = FENCE.exec(line)?.[1] ?? "", open = run[0] === "`" && line.slice(line.indexOf(run) + run.length).includes("`") ? "" : run;
-    if (fence) { if (open && open[0] === fence[0] && open.length >= fence.length && !line.slice(line.indexOf(open) + open.length).trim()) fence = ""; return line; }
-    if (open) { fence = open; indented = false; blank = false; return line; }
-    if (!line.trim()) { blank = true; return line; }
-    indented = /^(?: {4}|\t)/.test(line) && (indented || blank); blank = false;
-    if (indented) return line;
-    return line.split(/(``[^`]+``|`[^`]*`)/).map((part, i) => (i % 2 ? part : link(part))).join("");
-  }).join("\n");
 };
 // breaks: a single line break shows as a break. Messages use it: people and agents write short lines on purpose (lists, steps, addresses),
 // and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
