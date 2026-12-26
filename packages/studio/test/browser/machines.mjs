@@ -215,6 +215,7 @@ window.harness.run = async () => {
   H.agents["hosted-2"] = { machine: { id: "hosted-2", name: "hosted-2" }, agents: [], why: "hosted-2 couldn't be reached just now." }; reset();
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("m:hosted-2") })), fresh(), again());
   await until(() => !!$("#main [data-location]"));
+  await until(() => !!$("#main .or-notice.warn")?.textContent.includes(LWORDS.cantReach("hosted-2")), 6000);
   check("an unreachable machine's Location page says so", !!$("#main .or-notice.warn")?.textContent.includes(LWORDS.cantReach("hosted-2")), main().textContent.slice(0, 300));
   // A machine whose rigs couldn't be read (the server's unreadRigs, with no why) and a home list that failed are said.
   const laptop = H.agents.laptop;
