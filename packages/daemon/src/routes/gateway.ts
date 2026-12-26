@@ -21,6 +21,7 @@ import { postOpenAsks } from "../domain/gateway/slack/open-asks.js";
 import { DispatchBuffer } from "../domain/gateway/dispatch-buffer.js";
 import { OPENRIG_HOME, getOpenRigHome } from "../openrig-compat.js";
 import { loadHumanRegistry } from "../domain/gateway/human-registry.js";
+import { readPersonNotes, undoPersonNotes, writePersonNotes } from "../domain/gateway/person-notes.js";
 import { participantsJsonView, sharedChannelAddresses } from "../domain/gateway/participants.js";
 import { resolvePrimaryRelayBinding, type RelayPayloadCarry } from "../domain/gateway/relay-outbound.js";
 import { resolveSecret } from "../domain/gateway/slack/secrets.js";
@@ -288,6 +289,54 @@ export function gatewayRoutes(opts: {
     ({ ended: quiet.end(entityId, { endedBy: actor, now: at }) })));
   app.post("/human/:entityId/quiet/clear", quietRoute("clearing quiet hours", ({ quiet, entityId, actor, at }) =>
     ({ cleared: quiet.clear(entityId, { clearedBy: actor, now: at }) })));
+
+  // A person's Needs you notes (person-notes.ts): what OpenRig learned to bring them. Read by anyone (routing, not a wall); written by
+  // the person's own edit (Studio's What I bring you) or a distill (the Operator), and undone one change at a time. Whose edit it is
+  // comes from who's acting, never from the body. A change by anyone but the person tells them once, as an update in Needs you.
+  const notesRoute = (verb: string, handler: (input: { entityId: string; actor: string; body: Record<string, unknown>; home: string }) =>
+    ReturnType<typeof writePersonNotes> & { kind?: string }) =>
+    async (c: import("hono").Context) => {
+      const entityId = c.req.param("entityId") ?? "";
+      const home = opts.home ?? OPENRIG_HOME;
+      const registry = loadHumanRegistry(home);
+      if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
+      if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId }, 404);
+      if (c.req.method === "GET") {
+        const read = readPersonNotes(entityId, home);
+        return read.ok ? c.json(read) : c.json({ ok: false, error: read.code, message: read.error }, read.code === "bad_id" ? 400 : 503);
+      }
+      const body = ((await c.req.json<Record<string, unknown>>().catch(() => ({}))) ?? {}) as Record<string, unknown>;
+      const identity = requireSenderIdentity(c, { verb, bodyClaim: typeof body.actor === "string" ? body.actor : null });
+      if (!identity.ok) return identity.response;
+      const actor = identity.session;
+      const result = handler({ entityId, actor, body, home });
+      if (!result.ok) {
+        const status = result.code === "stale" || result.code === "nothing_to_undo" ? 409 : result.code === "too_long" ? 413 : result.code === "bad_id" ? 400 : 503;
+        return c.json({ ok: false, error: result.code, message: result.error }, status);
+      }
+      let told: string | null = null;
+      const person = `${entityId}@external`;
+      if (result.changed && actor !== person) {
+        const queue = c.get("queueRepo" as never) as Pick<QueueRepository, "create"> | undefined;
+        const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.replace(/\s+/g, " ").trim().slice(0, 300) : "What I bring you changed.";
+        try {
+          const row = await queue?.create({ sourceSession: actor, destinationSession: person, humanIntent: "update", summary: reason,
+            body: `${reason}\n\nUndo it, or change it yourself, in Studio: Settings › What I bring you.`,
+            tags: ["person-notes", `person-notes-revision:${result.revision}`] });
+          told = row?.qitemId ?? null;
+        } catch { told = null; }
+      }
+      return c.json({ ok: true, entityId, changed: result.changed, revision: result.revision, previous: result.previous, ...(result.kind ? { kind: result.kind } : {}), told });
+    };
+  app.get("/human/:entityId/notes", notesRoute("reading notes", () => { throw new Error("unreachable"); }));
+  app.put("/human/:entityId/notes", notesRoute("writing a person's notes", ({ entityId, actor, body, home }) => {
+    const kind = actor === `${entityId}@external` ? "person" as const : "distill" as const;
+    return { ...writePersonNotes(entityId, { text: typeof body.text === "string" ? body.text : "", by: actor, kind,
+      reason: typeof body.reason === "string" ? body.reason : "", expect: typeof body.expect === "string" ? body.expect : undefined,
+      archive: typeof body.archive === "string" ? body.archive : undefined }, home), kind };
+  }));
+  app.post("/human/:entityId/notes/undo", notesRoute("undoing a change to a person's notes", ({ entityId, actor, body, home }) =>
+    undoPersonNotes(entityId, { of: typeof body.of === "string" ? body.of : "", by: actor }, home)));
 
   // Operating modes for a person: saved modes and the record of applying one. Same person check and actor as quiet
   // hours; applying or ending touches only the person's availability, their quiet window and the modes' own records.

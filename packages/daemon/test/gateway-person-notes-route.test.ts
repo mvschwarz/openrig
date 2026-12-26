@@ -1,0 +1,90 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { gatewayRoutes } from "../src/routes/gateway.js";
+import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
+import { NOTES_MAX_BYTES } from "../src/domain/gateway/person-notes.js";
+
+// A person's Needs you notes over HTTP: Studio's "What I bring you" reads and edits them, the Operator's distill writes them, and any
+// change can be undone. A change by anyone but the person tells the person once, as an update in Needs you.
+describe("/api/gateway/human/:id/notes", () => {
+  let home: string;
+  let created: Array<Record<string, unknown>>;
+  let app: Hono;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "person-notes-route-"));
+    for (const id of ["maya", "rosa"]) {
+      expect(addHumanFragment({ entityId: id, class: "human", displayName: id === "maya" ? "Maya" : "Rosa", address: `${id}@external`,
+        connectorBindings: [], prefs: { deliveryClass: "B" } }, home).ok).toBe(true);
+    }
+    created = [];
+    app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("queueRepo" as never, { create: async (input: Record<string, unknown>) => { created.push(input); return { qitemId: `qitem-${created.length}`, ...input }; } } as never);
+      await next();
+    });
+    app.route("/", gatewayRoutes({ home }));
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+  const as = (session: string, body: unknown, method = "PUT", path = "/human/maya/notes") =>
+    app.request(path, { method, headers: { "content-type": "application/json", "x-openrig-session": session }, body: JSON.stringify(body) });
+
+  it("reads empty notes for a registered person, and 404 for anyone else", async () => {
+    const r = await app.request("/human/maya/notes");
+    expect(r.status).toBe(200);
+    expect(await r.json()).toMatchObject({ ok: true, personId: "maya", text: "", revision: "", history: [] });
+    expect((await app.request("/human/nobody/notes")).status).toBe(404);
+  });
+
+  it("a distill writes the notes and tells the person once, as an update in Needs you that names the change", async () => {
+    const r = await as("operator-agent@kernel", { text: "- Group routine build updates into one.\n", reason: "I'll group routine build updates: you acknowledged 5 of 5 without replying." });
+    expect(r.status).toBe(200);
+    const body = await r.json();
+    expect(body).toMatchObject({ ok: true, changed: true, kind: "distill", told: "qitem-1" });
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ sourceSession: "operator-agent@kernel", destinationSession: "maya@external", humanIntent: "update",
+      summary: "I'll group routine build updates: you acknowledged 5 of 5 without replying.",
+      tags: ["person-notes", `person-notes-revision:${body.revision}`] });
+    expect(String(created[0]!.body)).toContain("What I bring you");
+    const read = await (await app.request("/human/maya/notes")).json();
+    expect(read).toMatchObject({ text: "- Group routine build updates into one.\n", last: { kind: "distill", by: "operator-agent@kernel" } });
+  });
+
+  it("the person's own edit is theirs (by who's acting, never by a field the caller sends), and tells nobody", async () => {
+    const r = await as("maya@external", { text: "- Bring me every refund over $500.\n", reason: "My own edit", kind: "distill" });
+    expect(await r.json()).toMatchObject({ ok: true, kind: "person" });
+    expect(created).toEqual([]);
+    // Someone else claiming kind: person is still a distill, so it tells the person and keeps the budget.
+    const other = await as("rosa@external", { text: "x".repeat(NOTES_MAX_BYTES + 1), reason: "r", kind: "person" });
+    expect(other.status).toBe(413);
+  });
+
+  it("refuses a write against notes that moved since they were read (409), and changes nothing", async () => {
+    const a = await (await as("maya@external", { text: "one\n" })).json();
+    await as("maya@external", { text: "two\n", expect: a.revision });
+    const stale = await as("operator-agent@kernel", { text: "three\n", reason: "r", expect: a.revision });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ ok: false, error: "stale" });
+    expect((await (await app.request("/human/maya/notes")).json()).text).toBe("two\n");
+  });
+
+  it("undo puts back the notes before a change, only while that change is current; it's the person's act and tells nobody", async () => {
+    await as("maya@external", { text: "before\n" });
+    const d = await (await as("operator-agent@kernel", { text: "after\n", reason: "I'll stop bringing you PR edits." })).json();
+    const u = await as("maya@external", { of: d.revision }, "POST", "/human/maya/notes/undo");
+    expect(u.status).toBe(200);
+    expect(await u.json()).toMatchObject({ ok: true, changed: true });
+    expect((await (await app.request("/human/maya/notes")).json())).toMatchObject({ text: "before\n", last: { kind: "undo" } });
+    expect(created).toHaveLength(1);
+    const again = await as("maya@external", { of: d.revision }, "POST", "/human/maya/notes/undo");
+    expect(again.status).toBe(409);
+  });
+
+  it("asks for who's acting when no seat or actor is given", async () => {
+    const r = await app.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "x" }) });
+    expect(r.status).toBe(400);
+  });
+});
