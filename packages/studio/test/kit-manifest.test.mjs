@@ -261,7 +261,7 @@ test("1.8.0: the public tokens are byte-identical to 1.7.1's; only the app scope
   assert.equal(crypto.createHash("sha256").update(bare(publicPart(tokens))).digest("hex"), "3137fec46e97aa1bd8d1dc0d3dec74439077169aba99ef4b4977548083593e07");
 });
 
-test("a text field's border reaches 3:1 on every surface a field sits on (WCAG 1.4.11); buttons and selects keep the quiet ring", () => {
+test("a text field's border reaches 3:1 on every surface a field sits on (WCAG 1.4.11); .or-select keeps the quiet ring", () => {
   const app = appScope(read("tokens.css")), css = read("components.css");
   const hex = (name) => new RegExp(`${name}: (#[0-9a-f]{6});`).exec(app)?.[1] ?? assert.fail(`${name} isn't in the app scope`);
   const lum = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)).reduce((n, c, i) => n + c * [0.2126, 0.7152, 0.0722][i], 0);
