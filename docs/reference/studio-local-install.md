@@ -69,6 +69,20 @@ An agent runs a command with those variables through `openrig-credentials`. Open
 
 `--only` takes the variable names to pass, separated by commas. 1Password's `op run` fills in their references for that one process and masks the values in its output. With another OpenRig home or Studio folder, start the path from that Studio folder instead.
 
+## Turning on Herdr, Observatory or Rig Architect
+
+These are Studio apps that ship with Studio, off until you turn them on. Asking to turn on or add Herdr, Observatory or
+Rig Architect in Studio means the Studio app: change Studio's apps, not install the program. (The Herdr program is a
+separate thing, for **Herdr in the browser** above.)
+
+1. Keep a copy of `$OPENRIG_HOME/studio/studio.json` (by default `~/.openrig/studio/studio.json`).
+2. Add the app's id, `herdr`, `observatory` or `rig-architect`, to both its `apps` and `profileKeep` lists.
+3. Restart OpenRig: `rig daemon stop && rig daemon start`. Until then the app is listed but its page doesn't open.
+
+The app is then in Studio's rail under Machine. To remove one, take its id out of both lists and restart the same way. An
+upgrade leaves `studio.json` as it is, so an app you removed stays removed. `rig ui install-app` is for apps you build: it
+refuses the apps Studio ships.
+
 ## Saving files in folders Studio serves
 
 The `files.studio_socket` setting names the local socket of Studio's Files service (`rig config set files.studio_socket <absolute path>`, then restart the daemon: Core reads it only when it starts). With it set, Core saves a file in a folder Studio serves through Studio, including a save that reaches Core from a paired machine. Studio keeps version history only for the folders it's configured to version. In those folders, changes saved this way appear in that history under the person who made them. Files in other folders, Studio's or not, have no versions, and files in folders Studio doesn't serve keep Core's own save. With the setting empty, the default, Core saves every folder itself.

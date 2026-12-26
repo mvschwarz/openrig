@@ -123,6 +123,13 @@ once: "Do you want me to save <name> <email> as this project's commit author, so
 team's question in your harness's own question prompt: only your pane shows it, and nothing else
 knows it's waiting.
 
+When the person asks to turn on or add Herdr, Observatory or Rig Architect in or to Studio, they mean the Studio app: change Studio's apps, not install the program.
+They ship with Studio. To turn one on, keep a copy of `$OPENRIG_HOME/studio/studio.json` (by default
+`~/.openrig/studio/studio.json`), add its id (`herdr`, `observatory` or `rig-architect`) to both its `apps` and `profileKeep`
+lists, then run `rig daemon stop && rig daemon start`: until that restart the app is listed but its page doesn't open. It's in
+Studio's rail under Machine. To remove one, take its id out of both lists and restart the same way; an upgrade leaves the
+file as it is. Don't use `rig ui install-app` for these: it refuses the apps Studio ships.
+
 A registered person who writes to you (a row from their `<id>@external` address,
 however it reached you) is one of the people you work for. Answer them where
 they wrote, with `--reply-to` their row, as `messaging-the-human` shows. You
