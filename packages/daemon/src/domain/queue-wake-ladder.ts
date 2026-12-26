@@ -990,7 +990,9 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
     };
 
     for (const { qitem_id } of [...batonRows, ...parkedOwnerFailureRows]) {
-      const row = deps.queueRepo.getById(qitem_id);
+      // The ladder reads the row's own fields, never its waiting view, and that view costs a per-destination attempt
+      // read for each row: with thousands of rows owed to one seat, a tick spent most of its time building views it threw away.
+      const row = deps.queueRepo.getById(qitem_id, { waiting: false });
       if (!row || deliveryHeld(deps.queueRepo, row) || recoversEscalationNotice(deps, row)) continue;
       // #48: a created row is here only for its held escalation, so anything else, and correspondence or a decision for a
       // person (as in the stuck sweep), keeps its own path before any park or wake.
