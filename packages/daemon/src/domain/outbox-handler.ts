@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ExpectedActivity, ExpectedConversation } from "./expected-conversation.js";
+import type { GuardTarget, WithheldPaste } from "./seat-delivery-guard.js";
 import type Database from "better-sqlite3";
 
 /**
@@ -1071,6 +1072,81 @@ export class OutboxHandler {
       } : {}),
       ...(row.text_scrubbed_at !== undefined ? { textScrubbedAt: row.text_scrubbed_at } : {}),
     };
+  }
+}
+
+/** The start of withheldInputNotice: a wake's nudge result that carries it names a paste standing in its seat's input. */
+export const WITHHELD_INPUT_NOTICE_START = "input holds OpenRig's unsubmitted message ";
+
+/** What a seat's input holds while OpenRig's own paste there stands unsubmitted, as the display surfaces say it. */
+export function withheldInputNotice(outboxId: string, since: string): string {
+  return `${WITHHELD_INPUT_NOTICE_START}${outboxId} since ${since}`;
+}
+
+/** A delivery whose paste the draft-aware guard left in the seat's input with its Enter withheld, while it stands. */
+export interface StandingWithheldPaste {
+  outboxId: string;
+  /** Every delivery that one paste was (a combined wake covers several). */
+  outboxIds: string[];
+  auditPointer: string | null;
+  destinationSession: string;
+  withheld: WithheldPaste;
+  /** When the paste went in, else when its Enter was withheld. */
+  since: string;
+  /** withheldInputNotice for it. */
+  notice: string;
+  /** Deliveries to the seat held before any paste since, because its input wasn't clear or couldn't be read, oldest first:
+   *  later ones, and this one when it was tried again and held. */
+  heldBehind: string[];
+}
+
+/** The newest paste the draft-aware guard left in a seat's input with the Enter withheld, while it stands: its receipt
+ *  names the withheld paste and no settlement (the guard records one when the input reads empty, when the seat is seen
+ *  to take OpenRig's Enter, or when the seat changes), and no other delivery first recorded after that paste reached the
+ *  input. Read from the receipts alone, so it survives a daemon restart, which forgets the guard's own record of the
+ *  paste. Order is the paste's own time, never the
+ *  order deliveries were recorded in: a wake recorded earlier can be pasted after a later send (a wake window defers it).
+ *  `sessions`: the names deliveries to the seat are addressed by, which keep the read to that seat's own rows. `current`:
+ *  the seat's binding now; a paste made for another occupant or pane isn't in this one's input (a handover respawns the
+ *  pane). Null otherwise. */
+export function standingWithheldPaste(db: Database.Database, nodeId: string, sessions: readonly (string | null | undefined)[],
+  current?: Pick<GuardTarget, "occupant" | "pane"> | null): StandingWithheldPaste | null {
+  const names = [...new Set(sessions.filter((name): name is string => !!name))];
+  if (!names.length) return null;
+  try {
+    // An attempt held again before any paste (a restart's recovery of the same wake) leaves it held, its facts kept.
+    const row = db.prepare(`SELECT rowid AS rid, outbox_id, audit_pointer, destination_session, delivery_state, guard_delivery FROM outbox_entries
+      WHERE destination_session IN (${names.map(() => "?").join(",")}) AND delivery_state IN ('indeterminate','retained','sending')
+        AND guard_delivery LIKE '%"withheldPaste"%' AND json_valid(guard_delivery)
+        AND json_extract(guard_binding,'$.nodeId')=? AND json_extract(guard_delivery,'$.withheldResolved') IS NULL
+        AND json_extract(guard_delivery,'$.withheldPaste.attemptId') IS NOT NULL
+        AND (? = 0 OR (json_extract(guard_binding,'$.occupant') IS ? AND json_extract(guard_binding,'$.pane') IS ?))
+      ORDER BY COALESCE(json_extract(guard_delivery,'$.withheldPaste.pastedAt'), json_extract(guard_delivery,'$.withheldPaste.recordedAt')) DESC, rowid DESC
+      LIMIT 1`).get(...names, nodeId, current ? 1 : 0, current?.occupant ?? null, current?.pane ?? null) as { rid: number; outbox_id: string;
+        audit_pointer: string | null; destination_session: string; delivery_state: string; guard_delivery: string } | undefined;
+    if (!row) return null;
+    const receipt = JSON.parse(row.guard_delivery) as { ids?: unknown; withheldPaste: WithheldPaste; result?: { reason?: string } };
+    const withheld = receipt.withheldPaste;
+    const since = withheld.pastedAt ?? withheld.recordedAt;
+    const ids = Array.isArray(receipt.ids) && receipt.ids.every(id => typeof id === "string") ? receipt.ids as string[] : [row.outbox_id];
+    // Another delivery reached the input after this paste, so the input was clear then: one first recorded after the
+    // paste, and delivered or recorded as written. One recorded before the paste proves nothing either way, even one
+    // delivered after it: its delivered time is when its send settled, which can come after a later paste.
+    const reached = db.prepare(`SELECT 1 FROM outbox_entries WHERE json_extract(guard_binding,'$.nodeId')=?
+      AND outbox_id NOT IN (SELECT value FROM json_each(?)) AND ts_dispatched > ?
+      AND (delivery_state='delivered' OR (json_valid(guard_delivery) AND json_extract(guard_delivery,'$.result.sent')=1)) LIMIT 1`)
+      .get(nodeId, JSON.stringify([...new Set([...ids, row.outbox_id])]), since);
+    if (reached) return null;
+    const heldBehind = (db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state='retained' AND rowid > ?
+      AND json_extract(guard_binding,'$.nodeId')=? AND json_valid(guard_delivery)
+      AND json_extract(guard_delivery,'$.result.reason') IN ('draft_input_busy','draft_input_unknown') ORDER BY rowid`)
+      .all(row.rid, nodeId) as Array<{ outbox_id: string }>).map(held => held.outbox_id);
+    // That delivery itself tried again and held before any paste: its input still wasn't clear.
+    if (row.delivery_state === "retained" && ["draft_input_busy", "draft_input_unknown"].includes(receipt.result?.reason ?? "")) heldBehind.unshift(row.outbox_id);
+    return { outboxId: ids[0] ?? row.outbox_id, outboxIds: ids, auditPointer: row.audit_pointer, destinationSession: row.destination_session,
+      withheld, since, notice: withheldInputNotice(ids[0] ?? row.outbox_id, since), heldBehind };
+  } catch {
+    return null;
   }
 }
 

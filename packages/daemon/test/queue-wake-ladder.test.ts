@@ -271,6 +271,30 @@ describe("S01 wake-or-escalate — retry ladder, named rungs, derived suspension
     expect(calls.some((c) => c.target === "worker@r")).toBe(false);
   });
 
+  it("WITHHELD PASTE NAMED: an indeterminate baton whose seat's input holds OpenRig's own unsubmitted paste escalates naming it, its ids and what to do", async () => {
+    const nodeId = bindSeat("worker@r", "work.worker");
+    const baton = await mkBaton();
+    const id = `wake-intent-${baton.qitemId}`;
+    const pastedAt = new Date(Date.now() - 45 * 60_000).toISOString();
+    const withheldPaste = { attemptId: "attempt-fixture", recordedAt: pastedAt, pastedAt, sha256: "ab".repeat(32), bytes: 300, newlines: 6,
+      recordedLabel: null, reading: { state: "text", label: "[Pasted text #20 +6 lines]", cursorAtEnd: true, frameMatched: false, rows: 1 },
+      reason: "draft_input_changed" };
+    // The wake's delivery receipt, as the draft-aware guard leaves it when it withholds the Enter.
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, ts_dispatched, delivery_state, audit_pointer,
+      guard_binding, guard_delivery) VALUES (?, 'relay@r', 'worker@r', 'wake', ?, 'indeterminate', ?, ?, ?)`).run(id, pastedAt, baton.qitemId,
+      JSON.stringify({ nodeId, session: "worker@r", occupant: null, pane: null }),
+      JSON.stringify({ ids: [id], withheldPaste, result: { ok: false, sent: true, reason: "draft_input_changed", withheldPaste } }));
+    setNudgeResult(baton.qitemId, `indeterminate:Text was pasted into 'worker@r', but Enter was not sent. The input holds OpenRig's unsubmitted message ${id} since ${pastedAt}.`, 45);
+    ageCreated(baton.qitemId, 45);
+    await tick();
+    const [rung, ...more] = markersOf(baton.qitemId, LADDER_RUNG_PREFIX);
+    expect(more).toHaveLength(0);
+    expect(rung).toContain(`OpenRig pasted wake ${id} (attempt attempt-fixture, 300 bytes, sha256 ${"ab".repeat(8)}) into worker@r's input at ${pastedAt}`);
+    expect(rung).toContain("withheld Enter because the input didn't hold only that text");
+    expect(rung).toContain("rig capture worker@r");
+    expect(calls.some((c) => c.target === "worker@r")).toBe(false);
+  });
+
   it("UNKNOWN READS UNKNOWN: a baton whose recorded wake result no reader recognises escalates past the window, never re-sent, and the notice says the outcome is unknown", async () => {
     const baton = await mkBaton();
     setNudgeResult(baton.qitemId, "accepted-by-some-new-route", 45);
