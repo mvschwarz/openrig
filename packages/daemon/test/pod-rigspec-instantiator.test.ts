@@ -37,7 +37,8 @@ import { stringify as stringifyYaml } from "yaml";
 import type { AgentResolverFsOps } from "../src/domain/agent-resolver.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import type { RigSpec } from "../src/domain/types.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import type { RigSpec, SessionSourceSpec } from "../src/domain/types.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -99,6 +100,7 @@ describe("PodRigInstantiator", () => {
     continuityPolicyMaterializer?: Pick<ContinuityPolicyMaterializer, "arm">,
     extraDeps?: Record<string, unknown>,
     launcherDeps?: Record<string, unknown>,
+    startupDeps?: Record<string, unknown>,
   ) {
     const db = createFullTestDb();
     const rigRepo = new RigRepository(db);
@@ -109,7 +111,7 @@ describe("PodRigInstantiator", () => {
     const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, ...(launcherDeps ?? {}) });
     const startupOrch = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {},
       listProcesses: async () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "codex",
-        command: "codex", argv: ["codex"], startedAt: "Sat Jan  1 12:00:00 2000" }] });
+        command: "codex", argv: ["codex"], startedAt: "Sat Jan  1 12:00:00 2000" }], ...(startupDeps ?? {}) });
     const adapter = mockAdapter();
     const codexAdapter = mockAdapter("codex");
     const files = fsFiles ?? { [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") };
@@ -246,6 +248,65 @@ describe("PodRigInstantiator", () => {
       expect(binding).toBeDefined();
       expect(binding!.tmuxPane).toBe(runtime === "pi" || runtime === "omp" ? "%47" : null);
       expect(sessionRegistry.getBindingForNode(binding!.nodeId)?.tmuxPane).toBe("%47");
+    } finally { db.close(); }
+  });
+
+  const PARENT = "11111111-2222-4333-8444-555555555555";
+  const forkOf: SessionSourceSpec = { mode: "fork", ref: { kind: "native_id", value: PARENT } };
+  it.each<[string, string, SessionSourceSpec, string | null]>([
+    ["a Claude fork", "claude-code", forkOf, "%47"],
+    ["a Claude agent image", "claude-code", { mode: "agent_image", ref: { kind: "image_name", value: "base" } }, "%47"],
+    ["a Codex fork", "codex", forkOf, null],
+  ])("forwards the observed pane to a member that starts as a Claude fork: %s", async (_case, runtime, sessionSource, pane) => {
+    const adapter = mockAdapter(runtime);
+    const agentImageLibrary = { recordConsumption: vi.fn(),
+      getByNameVersion: () => ({ id: "image", runtime: "claude-code", sourceResumeToken: PARENT }) };
+    const { db, inst, tmux } = setup(undefined, { [runtime]: adapter }, undefined, undefined, undefined, { agentImageLibrary });
+    try {
+      vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%47" } as Awaited<ReturnType<TmuxAdapter["listPanes"]>>[number]]);
+      const spec = makeRigSpec(); Object.assign(spec.pods[0]!.members[0]!, { runtime, sessionSource });
+      const result = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const [binding, options] = vi.mocked(adapter.launchHarness!).mock.calls[0]!;
+      expect(options.forkSource).toEqual({ kind: "native_id", value: PARENT });
+      expect(binding.tmuxPane).toBe(pane);
+    } finally { db.close(); }
+  });
+
+  // A fork redraws its parent's history. With more than a screen of it, Claude's header has scrolled off, bypass mode has no
+  // "accept edits on" line, and tmux names a natively installed Claude by its version ("2.1.320"), not "claude". So only the
+  // pane's process, which names the fork's own --session-id, shows that the fork is ready. This runs the real adapter, so a
+  // pane lost on the way to it fails here.
+  const history = Array.from({ length: 38 }, (_, i) => `  earlier answer, line ${i}`).join("\n");
+  const prompt = "\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+  it.each<[string, { fork: boolean; screen: string; named: "own" | "other"; ready: boolean }]>([
+    ["a fork whose screen shows only its history", { fork: true, screen: history + prompt, named: "own", ready: true }],
+    ["a pane whose Claude names another conversation", { fork: true, screen: history + prompt, named: "other", ready: false }],
+    ["a fresh start whose screen shows Claude's header", { fork: false, screen: `Claude Code v2.1.320${prompt}`, named: "own", ready: true }],
+  ])("starts a bypass-mode Claude member by what its pane proves: %s", async (_case, { fork, screen, named, ready }) => {
+    const ownId = "22222222-3333-4444-8555-666666666666";
+    const argv = ["claude", "--dangerously-skip-permissions", ...(fork ? ["--resume", PARENT, "--fork-session"] : []),
+      "--session-id", named === "own" ? ownId : "99999999-8888-4777-8666-555555555555", "--name", "dev-impl@test-rig"];
+    const listProcesses = async () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "2.1.320",
+      executablePath: "/home/user/.local/share/claude/versions/2.1.320", command: argv.join(" "), argv, startedAt: "Sat Jan  1 12:00:00 2000" }];
+    const adapters: Record<string, RuntimeAdapter> = {};
+    const { db, inst, tmux } = setup(undefined, undefined, undefined, undefined, undefined, { adapters }, undefined, { listProcesses,
+      // One readiness check: it either proves the launch or the member's start ends there.
+      readinessSettings: { resolveOne: (key: string) => ({ value: key === "runtime.readiness_timeout_seconds" ? 0 : undefined }) } });
+    Object.assign(tmux, { getPaneCommand: vi.fn(async () => "2.1.320"),
+      capturePaneContent: vi.fn(async () => screen), capturePaneScreen: vi.fn(async () => screen) });
+    const claude = new ClaudeCodeAdapter({ tmux, listProcesses, sessionIdFactory: () => ownId, sleep: async () => {},
+      fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false,
+        mkdirp: () => {}, copyFile: () => {}, listFiles: () => [] } });
+    adapters["claude-code"] = claude;
+    const launch = vi.spyOn(claude, "launchHarness");
+    try {
+      const spec = makeRigSpec();
+      Object.assign(spec.pods[0]!.members[0]!, { permissionPolicy: "builtin:yolo", ...(fork ? { sessionSource: forkOf } : {}) });
+      const outcome = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      if (ready) expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+      else expect(JSON.stringify(outcome)).toContain("Readiness timeout after 0s");
+      expect(launch.mock.calls[0]?.[0]).toMatchObject({ launchPosture: "full_bypass", tmuxPane: fork ? "%1" : null });
     } finally { db.close(); }
   });
 
