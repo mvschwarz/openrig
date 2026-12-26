@@ -334,6 +334,69 @@ window.harness.run = async () => {
     c.abort(); main().replaceChildren();
     H.roster = H.roster.filter((x) => x.id !== "sleeper@team");
   }
+
+  // A machine with no shell, and an agent that has dropped to its shell: Core still says its session runs, but the host marks it
+  // shellBlocked (no typing there). The page treats it as stopped: the line and Restart in place, and the Restart really restarts it (its
+  // first look must not take the running session for the agent being back). Elsewhere (agentGone alone) nothing new is offered.
+  {
+    _forgetRestarts();
+    const now = new Date().toISOString();
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team" && x.id !== "desk@team"),
+      agent("husk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true, shellBlocked: true } }),
+      agent("desk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true } })];
+    let c = new AbortController();
+    await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    check("no shell here: an agent dropped to its shell says it has stopped, with Restart right there", $("#main [data-stopped]")?.textContent.includes("husk has stopped.") && !!$("#main [data-stopped] [data-restart]"), $("#main [data-stopped]")?.textContent);
+    $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+    const sent = (H.writes ?? []).length;
+    H.restartAnswers = [{ ok: true }];
+    $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+    check("no shell here: its Restart is sent, never taken for 'running again'", (H.writes ?? []).length === sent + 1 && /\/agents\/husk%40team\/restart$/.test(H.writes.at(-1)?.path ?? ""), JSON.stringify(H.writes?.at(-1)));
+    check("no shell here: what happened is said under it", $("#main [data-restart-said]")?.textContent === "husk started a new session.", $("#main [data-restart-said]")?.textContent);
+    c.abort(); _forgetRestarts(); main().replaceChildren();
+    c = new AbortController();
+    await place.main(main(), { agent: "desk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    check("a Studio that offers a shell: an agent dropped to its shell gets no stopped line (unchanged)", !$("#main [data-stopped]"));
+    c.abort(); main().replaceChildren();
+    H.roster = H.roster.filter((x) => x.id !== "husk@team" && x.id !== "desk@team");
+  }
+  // CodeRabbit 5031334649: the Restart confirm takes the agent as back only from a confirmed reading (running, and Core's enrichment read it:
+  // agentGone false). A roster read that lists it running but couldn't enrich it (no agentGone at all) sends the Restart the person confirmed.
+  {
+    const now = new Date().toISOString();
+    for (const [read, back] of [[{ activity: null }, false], [{ activity: "idle", lastActivity: now, agentGone: false, shellBlocked: false }, true]]) {
+      _forgetRestarts();
+      H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true, shellBlocked: true } })];
+      const c = new AbortController();
+      await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+      $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+      // The agent's next roster read: running, with or without Core's enrichment.
+      H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: read })];
+      const sent = (H.writes ?? []).length; H.restartAnswers = [{ ok: true }];
+      $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+      const said = $("#main [data-restart-said]")?.textContent ?? "";
+      if (back) check("a confirmed running reading (agentGone false): back already, nothing sent", (H.writes ?? []).length === sent && /running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+      else check("an unenriched running reading: the confirmed Restart is sent, never 'running again'", (H.writes ?? []).length === sent + 1 && !/running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+      c.abort(); _forgetRestarts(); main().replaceChildren();
+    }
+    H.roster = H.roster.filter((x) => x.id !== "husk@team");
+  }
+  // A page opened STOPPED keeps base's rule: a running row, enriched or not, is real evidence it came back (another tab's Restart), so the
+  // confirm sends nothing and says so.
+  {
+    _forgetRestarts();
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { state: "stopped", about: { activity: null } })];
+    const c = new AbortController();
+    await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: { activity: null } })];
+    const sent = (H.writes ?? []).length; H.restartAnswers = [{ ok: true }];
+    $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+    const said = $("#main [data-restart-said]")?.textContent ?? "";
+    check("a page opened stopped: an unenriched running read is back already, nothing sent", (H.writes ?? []).length === sent && /running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+    c.abort(); _forgetRestarts(); main().replaceChildren();
+    H.roster = H.roster.filter((x) => x.id !== "husk@team");
+  }
   return out;
 };
 window.harnessReady = true;

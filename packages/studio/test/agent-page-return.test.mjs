@@ -52,3 +52,23 @@ test("a failed restart that exposes a Core sign-in requirement redraws to its si
  followReturn({id:'lead@team',state:'exited',about:{signinNeeded:null}},ctx,ac.signal,()=>redraws++,{everyMs:5,win:visible,busy:()=>typing});
  await tick(20);assert.equal(redraws,0);typing=false;await tick(25);ac.abort();assert.equal(redraws,1);
 });
+
+// A page that opened shell-blocked (the agent "running" with a shell in front, where this machine offers no shell) comes back only on a
+// confirmed reading: running AND Core's enrichment read it (agentGone false). A running row with no enrichment is unknown, never a return,
+// so the page keeps Not running and Restart. A page that opened stopped keeps base's rule: running is back.
+test("shell-blocked page: an unenriched running row isn't a return; agentGone false is; a stopped page still takes running as back", async () => {
+  const rows = (list) => { let i = 0; const reads = []; return { reads, api: async (p, o) => { reads.push([p, o?.fresh]); return { agents: [list[Math.min(i++, list.length - 1)]] }; } }; };
+  const blocked = { id: "lead@team", state: "running", about: { agentGone: true, shellBlocked: true } };
+  let back = 0, ac = new AbortController();
+  followReturn(blocked, rows([{ id: "lead@team", state: "running" }]), ac.signal, () => back++, { everyMs: 5, win: visible });
+  await tick(40); ac.abort();
+  assert.equal(back, 0, "no enrichment: unknown, not back");
+  back = 0; ac = new AbortController();
+  followReturn(blocked, rows([{ id: "lead@team", state: "running", about: { agentGone: false } }]), ac.signal, () => back++, { everyMs: 5, win: visible });
+  await tick(40); ac.abort();
+  assert.equal(back, 1, "a confirmed reading: back");
+  back = 0; ac = new AbortController();
+  followReturn({ id: "lead@team", state: "stopped" }, rows([{ id: "lead@team", state: "running" }]), ac.signal, () => back++, { everyMs: 5, win: visible });
+  await tick(40); ac.abort();
+  assert.equal(back, 1, "opened stopped: running is back, as before");
+});
