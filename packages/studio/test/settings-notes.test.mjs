@@ -104,7 +104,7 @@ test("someone else's notes: their name in the title, who can change them, and Ed
   const can = toHtml(bringTpl(page({ person: { id: "rosa", name: "Rosa" }, canEdit: true, notes: { text: "- Bring Rosa refunds.\n", revision: "aaa111", bytes: 22,
     last: { revision: "aaa111", at: "2026-12-26T01:00:00.000Z", by: "rosa@external", kind: "person", reason: "" }, history: [] } }), st())).replace(/&#39;/g, "'");
   assert.match(can, /data-bring-edit/); assert.match(can, /Anyone here can change it/);
-  assert.match(can, /by rosa \(their own edit\)/, "Rosa's own edit, seen by Maya, is hers, not Maya's");
+  assert.match(can, /by Rosa \(their own edit\)/, "Rosa's own edit, seen by Maya, is hers, not Maya's");
   assert.match(toHtml(bringTpl(page({ notes: { text: "", revision: "", bytes: 0, last: null, history: [] } }), st())).replace(/&#39;/g, "'"), new RegExp(BRING_WORDS.empty.slice(0, 40).replace(/[.*+?^${}()|[\]\\"]/g, ".")));
   assert.match(toHtml(bringTpl(page({ person: null, me: null, canEdit: false, notes: null }), st())).replace(/&#39;/g, "'"), /Choose who you are/);
 });
@@ -152,7 +152,7 @@ test("my own notes I can't change here (viewing as someone this Studio doesn't a
 
 test("an edit by someone else reads as an edit, with who made it", () => {
   const h = toHtml(bringTpl(page({ notes: { ...mayaNotes, last: { ...mayaNotes.last, by: "rosa@external", kind: "edit", reason: "Refunds go to me now" } } }), st())).replace(/&#39;/g, "'");
-  assert.match(h, /by rosa \(an edit\)\. <q>Refunds go to me now<\/q>/);
+  assert.match(h, /by Rosa \(an edit\)\. <q>Refunds go to me now<\/q>/, "a person is named by their name, never their id");
 });
 
 test("a malformed address for someone's notes is nobody's notes, never a crash", async () => {

@@ -14,6 +14,8 @@ test("the pair shows on the person's own card here, open or answered; never on s
   assert.equal(canTeach({ ...mine, machine: "station-b" }, data, true), false);
   assert.equal(canTeach({ ...mine, link: { id: "x" } }, data, true), false);
   assert.equal(canTeach(mine, { ...data, canWrite: false }, true), false);
+  // An update telling them their notes changed isn't a card to have fewer or more of: pressing would record nothing.
+  assert.equal(canTeach({ ...mine, notesChange: { person: "maya", revision: "0123456789abcdef" } }, data, true), false);
   assert.equal(canTeach(mine, data, false), false);
 });
 

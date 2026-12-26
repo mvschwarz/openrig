@@ -70,6 +70,18 @@ describe("/api/gateway/human/:id/notes", () => {
     expect((await (await app.request("/human/maya/notes")).json()).text).toBe("- B\n");
   });
 
+  // The update names who changed them, once: a title in the person's terms, and a body that doesn't repeat it.
+  it("a teammate's change with no reason tells the person who made it, and an undo's reason is in words", async () => {
+    const r = await (await as("rosa@external", { text: "- Refunds go to Rosa.\n", expect: "" })).json();
+    expect(created[0]).toMatchObject({ summary: "Rosa changed what I bring you." });
+    expect(String(created[0]!.body)).toBe("Changed by Rosa. Undo it here, or change it yourself in What I bring you.");
+    expect((await as("maya@external", { of: r.revision }, "POST", "/human/maya/notes/undo")).status).toBe(200);
+    expect((await (await app.request("/human/maya/notes")).json()).last.reason).toBe("Undid Rosa's edit.");
+    const mine = await (await as("maya@external", { text: "- Mine.\n" })).json();
+    await as("maya@external", { of: mine.revision }, "POST", "/human/maya/notes/undo");
+    expect((await (await app.request("/human/maya/notes")).json()).last.reason).toBe("Undid Maya's own edit.");
+  });
+
   it("a distill writes the notes and tells the person once, as an update in Needs you that names the change", async () => {
     const r = await as("operator-agent@kernel", { text: "- Group routine build updates into one.\n", kind: "distill", reason: "I'll group routine build updates: you acknowledged 5 of 5 without replying." });
     expect(r.status).toBe(200);
