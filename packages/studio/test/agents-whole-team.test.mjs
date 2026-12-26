@@ -120,7 +120,8 @@ test("a network agent on a machine this Studio reads, whose seat that read shows
   assert.deepEqual(other, ["dev-build@shop@host-0000aaaa", "dev-build@shop@host-8f6866f4", "dev-gone@late@host-8f6866f4"],
     "what no live agent row here offers stays in Other computers: a seat that machine doesn't list, a same-named seat elsewhere, and a service (a service row is no conversation)");
   // Its read failing, with its last good agents kept (or none): the network's live entry for dev-late stays, the one way to talk to it now.
-  for (const failing of [{ ...comp, why: MWORDS.cant("lane-comp"), lastSeen: ago(3) }, { ...comp, agents: [], services: undefined, why: MWORDS.cant("lane-comp") }]) {
+  for (const failing of [{ ...comp, why: MWORDS.cant("lane-comp"), lastSeen: ago(3) }, { ...comp, agents: [], services: undefined, why: MWORDS.cant("lane-comp") },
+    { ...comp, machine: { ...comp.machine, link: "down" }, why: "x", lastSeen: ago(3) }]) {
     const kept = buildModel({ hereName: "lane-home", agents: HERE, net, others: [failing] });
     assert.ok(kept.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.address === "dev-late@late@host-8f6866f4"), "a kept or failed read hides no network entry");
   }
