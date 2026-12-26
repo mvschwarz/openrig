@@ -569,7 +569,20 @@ describe("rig seat set-model", () => {
     expect(out).not.toContain("composes the new model");
   });
 
-  it("--clear on a seat with no saved model reports the no-op", async () => {
+  it("--clear on a seat with no saved model says the clear is recorded, so a restore doesn't bring back a snapshot's model", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const effect = "Cleared: the seat has no saved model now. The running process is unchanged; nothing was restarted.";
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: null, to: null, changed: false, recorded: true, effect } }, calls);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--clear", "--reason", "x"]);
+    });
+    const out = logs.join("\n");
+    expect(out).toContain("Model for dev.impl@seat-rig: none saved already — the clear is recorded (audited), so a restore doesn't bring back an older snapshot's model.");
+    expect(out).toContain(effect);
+    expect(out).not.toContain("no change recorded");
+  });
+
+  it("--clear against a daemon that records nothing for an empty seat still reports the no-op", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: null, to: null, changed: false } }, calls);
     const { logs } = await captureLogs(async () => {

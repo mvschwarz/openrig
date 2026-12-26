@@ -282,13 +282,15 @@ export interface SeatDescriptor {
 }
 
 export type SetModelResult =
-  /** `to: null`: the saved model was cleared, and `effect` says what the seat uses instead. */
-  | { ok: true; seat: SeatDescriptor; from: string | null; to: string | null; changed: boolean; effect?: string }
+  /** `to: null`: the saved model was cleared, and `effect` says what the seat uses instead. `recorded`: a clear on a seat
+   *  with no saved model already, recorded so a restore doesn't bring back an older snapshot's model. */
+  | { ok: true; seat: SeatDescriptor; from: string | null; to: string | null; changed: boolean; effect?: string; recorded?: true }
   | SeatRefusal;
 
 /** What a cleared model means for the seat's next launches. */
-const MODEL_CLEARED_EFFECT = "Cleared: the seat has no saved model now. Its next fresh launch takes its spec's model, if it names one, "
-  + "else the runtime's default. A managed resume, restore or restart passes no saved model: a running launch's own --model "
+const MODEL_CLEARED_EFFECT = "Cleared: the seat has no saved model now. A fresh start that a restore makes takes its spec's model, if it "
+  + "names one, else the runtime's default; rig seat launch --fresh passes no model, so the runtime's default applies there. "
+  + "A managed resume, restore or restart passes no saved model: a running launch's own --model "
   + "that it carries is kept, otherwise the runtime's own resume choice applies. The running process is unchanged; nothing was restarted.";
 
 export type SetPermissionsToResult =
@@ -596,7 +598,8 @@ export class SeatLifecycleService {
   }
 
   /** Save one seat's model id, or, with `model: null`, clear it (`rig seat set-model --clear`), as set-effort clears its
-   *  choice: nodes.model and one audited node.model_changed event in one transaction. It never restarts the seat or
+   *  choice: nodes.model and one audited node.model_changed event in one transaction (a clear records its event even
+   *  when no model is saved). It never restarts the seat or
    *  touches any other field. A string such as `default` or `inherit` is saved as a model name like any other. */
   async setModel(input: SeatSettingTarget & { model: string | null; reason: string; operator?: string | null }): Promise<SetModelResult> {
     const required = this.requireReason(input.reason);
@@ -610,16 +613,19 @@ export class SeatLifecycleService {
     const model = input.model === null ? null : input.model.trim();
     const seat = this.describe(resolved);
     const from = resolved.entry.model ?? null;
-    if (from === model) {
-      // Honest no-op: the persisted value already IS the target (none, for a clear); no event is minted.
-      return { ok: true, seat, from, to: model, changed: false, ...(model === null ? { effect: MODEL_CLEARED_EFFECT } : {}) };
+    if (from === model && model !== null) {
+      // Honest no-op: the persisted value already IS the target; no event is minted.
+      return { ok: true, seat, from, to: model, changed: false };
     }
+    // A clear is always recorded, even on a row with no model: restore tells a clear from a model never saved by this
+    // event, not by the row, so without it an older snapshot's model would come back.
+    const changed = from !== model;
 
     let persisted: PersistedEvent | null = null;
     const tx = this.db.transaction(() => {
       const decision = this.terminalPolicyCheck(seat.nodeId, "model", input.operator);
       if (!decision.ok) return decision;
-      this.rigRepo.setNodeModel(resolved.nodeId, model);
+      if (changed) this.rigRepo.setNodeModel(resolved.nodeId, model);
       persisted = this.eventBus.persistWithinTransaction({
         type: "node.model_changed",
         actorClass: decision.actorClass,
@@ -636,7 +642,7 @@ export class SeatLifecycleService {
     if (refused) return refused;
     if (persisted) this.eventBus.notifySubscribers(persisted);
 
-    return { ok: true, seat, from, to: model, changed: true, ...(model === null ? { effect: MODEL_CLEARED_EFFECT } : {}) };
+    return { ok: true, seat, from, to: model, changed, ...(model === null ? { effect: MODEL_CLEARED_EFFECT, ...(changed ? {} : { recorded: true as const }) } : {}) };
   }
 
   /**

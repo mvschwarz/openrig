@@ -431,10 +431,26 @@ describe("SeatLifecycleService", () => {
     expect(after.tenureCount).toBe(before.tenureCount);
     expect(tmux.killed).toEqual([]);
 
-    // Already cleared: an honest no-op, no second event.
+    // Already cleared: nothing changes, but the clear is recorded again, so a restore can tell it from a model never saved.
     const again = await service.setModel({ seatRef: sessionName, model: null, reason: "again" });
-    expect(again).toMatchObject({ ok: true, from: null, to: null, changed: false });
-    expect(eventsOfType(db, "node.model_changed")).toHaveLength(1);
+    expect(eventsOfType(db, "node.model_changed")).toEqual([expect.objectContaining({ from: "fable", to: null }),
+      expect.objectContaining({ from: null, to: null, reason: "again" })]);
+    expect(again).toMatchObject({ ok: true, from: null, to: null, changed: false, recorded: true });
+    expect(columns()).toEqual({ ...fullBefore, model: null });
+  });
+
+  it("set-model --clear on a seat with no saved model records the clear, changing nothing else", async () => {
+    const { node, sessionName } = seatFixture("s5-rig", "dev.impl");
+    db.prepare("UPDATE nodes SET model = NULL WHERE id = ?").run(node.id);
+    const columns = () => db.prepare("SELECT * FROM nodes WHERE id = ?").get(node.id) as Record<string, unknown>;
+    const fullBefore = columns();
+    expect(fullBefore["model"]).toBeNull();
+    const result = await service.setModel({ seatRef: sessionName, model: null, reason: "never bring the snapshot's back" });
+    expect(eventsOfType(db, "node.model_changed")).toEqual([expect.objectContaining({ nodeId: node.id, from: null, to: null })]);
+    expect(result).toMatchObject({ ok: true, from: null, to: null, changed: false, recorded: true,
+      effect: expect.stringContaining("nothing was restarted") });
+    expect(columns()).toEqual(fullBefore);
+    expect(tmux.killed).toEqual([]);
   });
 
   it.each(["default", "inherit"])("set-model saves %s as a model name, not as a clear", async (word) => {

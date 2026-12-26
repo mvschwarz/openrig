@@ -69,8 +69,25 @@ describe.skipIf(!["linux", "darwin"].includes(process.platform))("native launch 
   }, 15_000);
 });
 
-it("carries a required option value beginning with a dash", () => {
-  expect(continuationArguments(["claude", "--settings", "-rules.json", "--model", "opus"], help).args).toEqual(["--settings", "-rules.json", "--model", "opus"]);
+it("carries a required option value beginning with a dash, joined to its option", () => {
+  expect(continuationArguments(["claude", "--settings", "-rules.json", "--model", "opus"], help).args).toEqual(["--settings=-rules.json", "--model", "opus"]);
+});
+
+it("never reads another option's value as the running --model: a prompt that says --model=opus stays the prompt", () => {
+  const withPrompt = `${help}\n  --append-system-prompt <prompt>  Prompt\n  -x, --extra <value>  Extra\n  --dirs <dirs...>  Dirs`;
+  const launch = continuationArguments(["claude", "--append-system-prompt", "--model=opus", "--effort", "high"], withPrompt);
+  expect(capturedClaudeModel(launch.args)).toBeNull();
+  const saved = resolveContinuationModel({ captured: launch.args, saved: "sonnet" });
+  expect(saved).toMatchObject({ model: "sonnet", source: "saved", running: null });
+  expect(resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], saved))
+    .toEqual(["--append-system-prompt=--model=opus", "--effort", "high", "--model", "sonnet", "--resume", "same"]);
+  // A model kept for this launch is added; the prompt is left as it ran.
+  expect(resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [],
+    resolveContinuationModel({ captured: launch.args, keep: "fable", saved: "sonnet" })))
+    .toEqual(["--append-system-prompt=--model=opus", "--effort", "high", "--model", "fable", "--resume", "same"]);
+  // A short option's dash-led value goes with its long name; a list's further values follow under the same name.
+  expect(continuationArguments(["claude", "-x", "--model", "--dirs", "-a", "b", "--model", "opus"], withPrompt).args)
+    .toEqual(["--extra=--model", "--dirs=-a", "--dirs", "b", "--model", "opus"]);
 });
 
 it("selected posture replaces a running bypass while the running model is retained", () => {

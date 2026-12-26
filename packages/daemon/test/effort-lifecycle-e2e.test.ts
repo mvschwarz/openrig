@@ -799,6 +799,21 @@ describe("A model saved with rig seat set-model after the snapshot wins on resto
       expect(restored.launched).toBe(c.before);
       expect(restored.text).not.toContain("cleared after the snapshot");
     });
+
+    // The same empty row, then `rig seat set-model --clear`: the clear is recorded although nothing on the row changes,
+    // so the older snapshot's model doesn't come back either.
+    it(`${c.runtime}: a clear on a seat whose row already has no model isn't undone by the snapshot`, async () => {
+      const restored = await restoreAfter(c, null, async (ctx, nodeId) => {
+        ctx.db.prepare("UPDATE nodes SET model = NULL WHERE id = ?").run(nodeId);
+        const service = new SeatLifecycleService({ db: ctx.db, rigRepo: ctx.rigRepo, sessionRegistry: ctx.sessionRegistry, eventBus: ctx.eventBus,
+          tmuxAdapter: {} as unknown as TmuxAdapter });
+        expect(await service.setModel({ nodeId, model: null, reason: "never bring the snapshot's back" }))
+          .toMatchObject({ ok: true, from: null, to: null, changed: false });
+      });
+      expect(restored.ok).toBe(true);
+      expect(restored.launched ?? null).toBeNull();
+      expect(restored.text).toContain(`the seat's saved model was cleared after the snapshot, so this restore doesn't bring back ${c.before} from it`);
+    });
   }
 
   it("a snapshot whose time can't be read keeps today's fallback to its model, and says why", () => {

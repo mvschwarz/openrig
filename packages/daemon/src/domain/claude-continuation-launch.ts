@@ -90,11 +90,13 @@ const identity = new Set(["--resume", "-r", "--session-id", "--continue", "-c", 
 
 /** Parse arity from this executable's own help, rather than guessing future flags or replaying a positional prompt. */
 export function continuationArguments(argv: string[], help: string): { args: string[]; warnings: string[]; dropped: string[] } {
-  const options = new Map<string, { value: boolean; required: boolean; many: boolean }>();
+  const options = new Map<string, { value: boolean; required: boolean; many: boolean; long?: string }>();
   for (const line of help.split("\n")) {
     const syntax = /^  (-\S.*?)(?: {2,}|$)/.exec(line)?.[1];
     if (!syntax) continue;
-    for (const [, flag] of syntax.matchAll(/(?:^|,\s+)(--?[A-Za-z][\w-]*)/g)) options.set(flag!, { value: /[<[]/.test(syntax), required: syntax.includes("<"), many: syntax.includes("...") });
+    const flags = [...syntax.matchAll(/(?:^|,\s+)(--?[A-Za-z][\w-]*)/g)].map(match => match[1]!);
+    const long = flags.find(flag => flag.startsWith("--"));
+    for (const flag of flags) options.set(flag, { value: /[<[]/.test(syntax), required: syntax.includes("<"), many: syntax.includes("..."), ...(long ? { long } : {}) });
   }
   const args: string[] = [], warnings: string[] = [], dropped: string[] = [];
   const start = /^node(?:\.exe)?$/.test(basename(argv[0] ?? "")) ? 2 : 1;
@@ -110,7 +112,12 @@ export function continuationArguments(argv: string[], help: string): { args: str
     if (!arg.includes("=") && option.value) {
       while (n + 1 < argv.length && (!argv[n + 1]!.startsWith("-") || (option.required && values.length === 0))) { values.push(argv[++n]!); if (!option.many) break; }
     }
-    if (!identity.has(flag)) args.push(arg, ...values);
+    if (identity.has(flag)) continue;
+    // A value beginning with "-" is carried joined to its option's long name (--option=value, which Claude's parser reads
+    // the same), so code that reads these arguments flat, such as the --model reader, can't take it for an option itself.
+    const name = flag.startsWith("--") ? flag : option.long;
+    if (name && values[0]?.startsWith("-")) args.push(`${name}=${values[0]}`, ...(values.length > 1 ? [name, ...values.slice(1)] : []));
+    else args.push(arg, ...values);
   }
   return { args, warnings: [...new Set(warnings)], dropped: [...new Set(dropped)] };
 }

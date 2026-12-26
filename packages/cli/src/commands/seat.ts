@@ -1905,13 +1905,14 @@ Session lineage is untouched — only nodes.model changes, and every managed
 resume/successor launch reads it at call time. A Claude continuation that
 reuses the running launch's arguments (an in-place restart, a provider
 switch) keeps its own --model; with none, it carries the saved model.
---clear removes the saved model: the next fresh launch falls back to the
-spec's model, else the runtime's default, and a restore doesn't bring back
-an older snapshot's model. Words such as default are saved as model names,
+--clear removes the saved model: a fresh start that a restore makes takes
+the spec's model, else the runtime's default; rig seat launch --fresh
+passes no model, so the runtime's default applies there. A restore doesn't
+bring back an older snapshot's model. Words such as default are saved as model names,
 not as a clear. Examples:
   rig seat set-model dev-impl@my-rig --model claude-fable-5 --reason "alias fable -> canonical"
   rig seat set-model dev.impl --model claude-fable-5 --reason "canonical migration" --json
-  rig seat set-model dev.impl --clear --reason "follow the spec's model again"`)
+  rig seat set-model dev.impl --clear --reason "stop pinning a model"`)
     .action(async (seat: string, opts: { model?: string; clear?: boolean; reason: string; operator?: string; json?: boolean }) => {
       if (Boolean(opts.clear) === (opts.model !== undefined)) {
         console.error("Pass exactly one of --model <id> or --clear.");
@@ -1923,7 +1924,9 @@ not as a clear. Examples:
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
         const cleared = data["to"] === null;
         if (data["changed"] === false) {
-          console.log(cleared ? `Model for ${s?.logicalId}@${s?.rigName}: none saved already — no change recorded.`
+          console.log(cleared && data["recorded"] === true
+            ? `Model for ${s?.logicalId}@${s?.rigName}: none saved already — the clear is recorded (audited), so a restore doesn't bring back an older snapshot's model.`
+            : cleared ? `Model for ${s?.logicalId}@${s?.rigName}: none saved already — no change recorded.`
             : `Model for ${s?.logicalId}@${s?.rigName} already ${String(data["to"])} — no change recorded.`);
           if (cleared && data["effect"]) console.log(String(data["effect"]));
           return;
