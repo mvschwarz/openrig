@@ -159,21 +159,26 @@ and rows, and the pinned 90 by 27 when `terminal.fixed_geometry` is on; see
 
 ### Fit to my phone: the one viewer resize
 
-No viewer resizes the agent's pane, with one exception that a person chooses: **Fit to my phone**. A browser viewer in Type mode can send
+No viewer resizes the agent's pane, with one exception that a person chooses: **Fit to my phone** (Studio's button says "Fit to this
+screen" on a computer). The person typing chooses it: Studio sends a fit when its person starts typing in Type, at that screen's size, so
+whoever is typing sets the width, and the button asks for it before typing. A browser viewer in Type mode can send
 `{"type":"fit","cols":N,"rows":M,"label":"<who>"}` on its terminal socket, and the daemon pins the window to that size through the same
 pin record as the fixed geometry and readable captures, so an agent such as Claude Code or Codex redraws at a phone's width. (A phone can't
 get readable text any other way, because those agents hard-wrap at the pane's width themselves; joining wrapped lines gives the same
 lines back.)
 
-- **One holder at a time:** the viewer that asked last. Nothing else takes a fit over: not a viewer connecting, not input, not
-  output, and not a renewal.
+- **One holder at a time:** the viewer that asked last. The daemon takes a fit over only on a fit request: not a viewer connecting,
+  not input, not output, and not a renewal. Studio sends that request when its person types (at most once a second while it doesn't
+  hold the fit), so typing on another screen moves the width there; while its holder's box changes size (a phone turned, a window
+  resized), it sends the new size. Watching never sends one.
 - **Leased:** the holder sends `{"type":"fit-renew"}` every few seconds while it types. A missed renewal gives the size back (a
   phone's suspended page sends nothing and never closes cleanly), and so do `{"type":"fit-release"}` (the holder leaving Type or
   closing: it releases only the sender's own fit, so a page whose lease lapsed can never undo a fit another viewer took since),
   `{"type":"fit-give-back"}` (any viewer choosing "Give the size back", a person's explicit act, which releases whoever holds it),
   the holder disconnecting, and ten minutes without input from it. The lease is 12 seconds against a
   3-second renewal, so a lossy network can drop a few renewals without the width changing. A page whose lease lapsed doesn't ask again
-  by itself; the person chooses Fit again. A desktop viewer typing doesn't take the size back by typing: they choose "Give the size back".
+  by itself; Studio asks again when its person types again. A terminal that isn't a Studio page (a desktop Herdr tile, a person's own
+  `tmux attach`) doesn't take the size back by typing while a fit is held: its person chooses "Give the size back" in Studio.
 - **Shown:** viewers that connected with `?geometry=1` get a binary frame `{"type":"fit","holder":"<label>"|null,"you":bool}` on every
   change and when they join, nobody holding included (a page that reconnected after its fit was given back hears it). A refused fit
   comes back to the asker as the same frame with `"why":"fit_unavailable"` or `"why":"fit_bad_size"`. Every other viewer can say who holds the size.

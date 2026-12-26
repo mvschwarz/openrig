@@ -180,6 +180,25 @@ window.harness.run = async () => {
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, why: "Herdr has no window open yet" };
   check("a plain reason is said as it is", (await clickAndRead()) === "Herdr didn't open: Herdr has no window open yet.");
   H.openAll = { ok: true, opened: 2, absent: 0 };
+  // 10. Whoever is typing sets the size: in Type, a key sends this screen's fit; a second key while it's held sends none;
+  // someone else taking it, then a key here a second later, takes it back; watching never sends one.
+  const frames = () => H.sent.map((s) => { try { return JSON.parse(s); } catch { return {}; } });
+  const fitsSent = () => frames().filter((f) => f.type === "fit");
+  const typeIn = (d) => main().querySelector(".xterm-helper-textarea")?.dispatchEvent(new InputEvent("input", { data: d, inputType: "insertText", bubbles: true }));
+  store.set("termMode", "type");
+  await open({ width: 900, height: 600 }); await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
+  typeIn("a"); await until(() => fitsSent().length, 1000);
+  const f1 = fitsSent()[0];
+  check("typing takes the size: the key goes, then this screen's fit", frames().some((f) => f.type === "text" && f.text === "a") && !!f1 && f1.cols >= 20 && f1.rows >= 5 && /a (Mac|computer)/.test(f1.label ?? ""), JSON.stringify(frames()));
+  typeIn("b"); await sleep(150);
+  check("a second key while it's held sends no second fit", fitsSent().length === 1, JSON.stringify(fitsSent()));
+  FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "fit", holder: "an iPad", you: false })).buffer });
+  await until(() => /Sized for an iPad/.test(main().textContent), 1000); await sleep(1050);
+  typeIn("c"); await until(() => fitsSent().length === 2, 1000);
+  check("someone else took it: typing here a second later takes it back", fitsSent().length === 2, JSON.stringify(fitsSent()));
+  store.set("termMode", "watch");
+  await open({ width: 900, height: 600 }); typeIn("d"); await sleep(150);
+  check("watching never sizes the pane", fitsSent().length === 0, JSON.stringify(frames()));
   ctrl?.abort(); main().replaceChildren();
   return out;
 };

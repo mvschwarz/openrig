@@ -15,10 +15,32 @@ export const FIT_WORDS = Object.freeze({
   unavailable: "This terminal's size is fixed on its machine, so it can't be fitted.",
   badSize: "This screen's size is outside what a terminal can be fitted to.",
   label: (/** @type {string} */ ua) => (/iPhone/.test(ua) ? "an iPhone" : /iPad/.test(ua) ? "an iPad" : /Android/.test(ua) ? "an Android phone" : "a phone"),
+  /** The explicit button's words for this screen (typing takes the size by itself; the button stays for a person who wants it first). */
+  fitFor: (/** @type {string} */ device) => (/iPhone|Android phone|a phone/.test(device) ? "Fit to my phone" : "Fit to this screen"),
 });
+
+/** The screen a fit is named for, as every other viewer reads it ("Sized for an iPad while they type."). An iPad's Safari says
+ *  Macintosh, so touch tells the two apart. @param {string} ua @param {number} touchPoints navigator.maxTouchPoints */
+export function deviceLabel(ua, touchPoints = 0) {
+  if (/iPhone/.test(ua)) return "an iPhone";
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && touchPoints > 1)) return "an iPad";
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? "an Android phone" : "an Android tablet";
+  if (/Macintosh/.test(ua)) return "a Mac";
+  return "a computer";
+}
+
+/** Whoever is typing sets the size: a key typed here, in Type, on this machine's own terminal, takes the fit when this page
+ *  doesn't hold it, so the agent redraws at this screen's width; typing again after someone else took it takes it back (Core: the newest
+ *  fit wins). Not on every key while a take is on its way (once a second), never while watching, and not again after Core said this
+ *  terminal's size is fixed on its machine. A paired machine's older Core would ignore the request without a word, as the button's. */
+export function typingTakes({ typing, paired, holding, refused = "", lastTake = 0, now = Date.now() }) {
+  return !!typing && !paired && !holding && refused !== "fit_unavailable" && now - lastTake >= 1000;
+}
 
 /** The font a fitted terminal is drawn at: the smallest that reads comfortably on a phone. */
 export const FIT_FONT = 13;
+/** The font a fit is sized for: a phone's FIT_FONT on touch, a little larger with a mouse (a computer's screen is read from further away). */
+export const fitFont = ({ coarse = !!globalThis.matchMedia?.("(pointer: coarse)").matches } = {}) => (coarse ? FIT_FONT : 14);
 /** Core's accepted range (TerminalSessionBroker FIT_MIN/MAX). */
 const LIMITS = { minCols: 20, maxCols: 300, minRows: 5, maxRows: 200 };
 

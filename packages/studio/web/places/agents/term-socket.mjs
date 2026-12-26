@@ -30,9 +30,11 @@ const OPEN = 1;
  * onGeometry: the pane's size, from Core's geometry frame (a BINARY frame of UTF-8 JSON {"type":"geometry","cols":N,"rows":M}, sent only to a
  * socket opened with ?geometry=1; output is always a text frame, so the two never mix). Never written to the terminal.
  * onFit: who holds "Fit to my phone" (./term-fit-phone.mjs), from Core's fit frame on the same binary channel.
- * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null }} o
+ * onInput: typing went out on this socket (a key, the key row, a character xterm dropped, a paste); never a control frame. The page uses
+ * it so whoever is typing takes the size (term-fit-phone.mjs typingTakes).
+ * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onInput?: (() => void) | null }} o
  */
-export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null }) {
+export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null, onInput = null }) {
   let ws = null, gen = 0, state = "", opened = false;
   const set = (s, info) => {
     state = s;
@@ -69,12 +71,12 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
   // they follow the same rule. typed: how many times xterm handed input on (typedFallback tells from it whether xterm took a character).
   let typed = 0;
   const open1 = () => typing && state === "open" && ws?.readyState === OPEN;
-  const input = (/** @type {string} */ d) => { if (open1()) ws.send(JSON.stringify(frameFor(d))); };
+  const input = (/** @type {string} */ d) => { if (open1()) { ws.send(JSON.stringify(frameFor(d))); onInput?.(); } };
   // A paste is never a key press: what xterm hands on inside a paste event (pasted(), from the page's capture-phase paste listener) goes as
   // text, even one lone digit, so a "1" on the clipboard never picks option 1 at a menu. xterm hands a paste on within that same event, and
   // the mark lasts until the next task.
   let pasting = false;
-  if (typing) term.onData((d) => { typed++; if (pasting) { if (open1()) ws.send(JSON.stringify({ type: "text", text: d })); } else input(d); });
+  if (typing) term.onData((d) => { typed++; if (pasting) { if (open1()) { ws.send(JSON.stringify({ type: "text", text: d })); onInput?.(); } } else input(d); });
   open();
   return {
     /** A new socket (the old one, if any, is let go first and can't change the state any more). */

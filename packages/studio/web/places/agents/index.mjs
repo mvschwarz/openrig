@@ -26,7 +26,7 @@ import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE, scrollToKeep } from "./term-fit.mjs";
 import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
 import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } from "./term-keys.mjs";
-import { FIT_WORDS, fitLease, fitSize } from "./term-fit-phone.mjs";
+import { FIT_WORDS, fitLease, fitSize, typingTakes, deviceLabel, fitFont } from "./term-fit-phone.mjs";
 import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
@@ -1486,7 +1486,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     if (drawn > 0) rowRatio = drawn / term.rows / term.options.fontSize;
     refit();
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
-    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(refit) : null;
+    // While this page holds the size (it's the one typing), a box that changes (a phone turned, a window resized, an iPad split) sends its
+    // new size too, so the agent reflows to it straight away (resizeHeld, below).
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { refit(); resizeHeld(); }) : null;
     ro?.observe(tv);
     let sizeTimer = null;
     const followSize = async () => {
@@ -1525,6 +1527,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${withGeometry(r.ws)}`), term, typing,
       onGeometry: (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); },
       onFit: (f) => { if (!signal.aborted) drawFit(f); },
+      // Whoever is typing sets the size: typing here takes it (takeSize, below).
+      onInput: () => { if (!signal.aborted) takeSize(); },
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
         open = s === "open"; live();
@@ -1569,6 +1573,25 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const tfit = el.querySelector("#tfit");
     const lease = fitLease({ send: (frame) => conn.send(frame) });
     let fitState = { holder: null, you: false };
+    // Whoever is typing sets the size: a key typed here takes the fit at this screen's width when this page doesn't hold it,
+    // so the agent redraws for this screen; watching never does (typingTakes). The lease, its renewals and the give-back are Fit to my
+    // phone's. sent: the size last asked for, so a resize that changes nothing sends nothing.
+    const device = deviceLabel(navigator.userAgent, navigator.maxTouchPoints ?? 0);
+    const sizeHere = () => fitSize({ width: tv.clientWidth, height: tv.clientHeight, ratio, rowRatio, font: fitFont() });
+    let lastTake = 0, sent = "", heldTimer = null;
+    function takeSize() {
+      if (!typingTakes({ typing, paired: !!paired, holding: lease.holding, refused: fitState.why ?? "", lastTake })) return;
+      lastTake = Date.now(); const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lease.start(g.cols, g.rows, device);
+    }
+    function resizeHeld() {
+      if (!lease.holding) return;
+      clearTimeout(heldTimer);
+      heldTimer = setTimeout(() => {
+        if (signal.aborted || !lease.holding || !tv.clientWidth) return;
+        const g = sizeHere(); if (`${g.cols}x${g.rows}` === sent) return;
+        sent = `${g.cols}x${g.rows}`; lease.start(g.cols, g.rows, device);
+      }, 250);
+    }
     function drawFit(f) {
       fitState = f;
       // Not ours (someone else holds it, nobody does, or Core refused ours): this page stops renewing, and its leave sends nothing.
@@ -1582,9 +1605,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         : refused ? html`<span data-fit-refused>${refused}</span>`
         // Offered on this machine's own terminals: a paired machine's older Core would ignore the request without a word.
         : typing && !paired ? html`<button class="or-btn small" type="button" data-fit-start title=${FIT_WORDS.fitTitle} @click=${() => {
-            const g = fitSize({ width: tv.clientWidth, height: tv.clientHeight, ratio, rowRatio });
-            lease.start(g.cols, g.rows, FIT_WORDS.label(navigator.userAgent));
-          }}>${FIT_WORDS.fit}</button>` : nothing, tfit);
+            const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lastTake = Date.now();
+            lease.start(g.cols, g.rows, device);
+          }}>${FIT_WORDS.fitFor(device)}</button>` : nothing, tfit);
     }
     drawFit(fitState);
     // The composer (./term-composer.mjs): words to the prompt through this socket, and a picture through Core's image route.
@@ -1627,7 +1650,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         if (item) { e.preventDefault(); sendPicture(item.getAsFile()); }
       }, { signal });
     }
-    signal.addEventListener("abort", () => { lease.stop(); clearTimeout(sizeTimer); clearTimeout(typeTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
+    signal.addEventListener("abort", () => { lease.stop(); clearTimeout(heldTimer); clearTimeout(sizeTimer); clearTimeout(typeTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
     return;
   }
   // No terminal socket on this Studio: Watch through the agent's own screen text, refreshed while the tab is open.
