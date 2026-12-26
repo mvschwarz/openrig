@@ -954,7 +954,7 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         if (!healthy) process.exitCode = 1;
         return;
       }
-      const deps: DoctorDeps = depsOverride ?? {
+      let deps: DoctorDeps = depsOverride ?? {
         exists: existsSync,
         baseDir: import.meta.dirname,
         readFile: (p: string) => { try { return readFileSync(p, "utf-8"); } catch { return null; } },
@@ -977,8 +977,20 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         },
       };
 
+      // A config file that can't be read or parsed is reported as the first check, and the other checks run with the
+      // default settings: doctor is how a person finds the bad file, so one bad file must not stop it.
+      let configProblem: string | null = null;
+      try { deps.configStore.resolve(); } catch (error) {
+        configProblem = error instanceof Error ? error.message : String(error);
+        const defaults = new ConfigStore(undefined, { readFile: false });
+        deps = { ...deps, configStore: defaults };
+      }
+      const configCheck: DoctorCheck[] = configProblem
+        ? [{ name: "config_file", status: "fail", message: `${configProblem} The checks below used the default settings.` }]
+        : [];
+
       // Only the newly added provider probes inherit setup's timeout.
-      const providerChecks = checkProviderReadiness(depsOverride ?? {
+      const providerChecks = checkProviderReadiness(depsOverride ? deps : {
         ...deps,
         exec: (c: string) => execSync(c, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 30_000 }),
       }, deps.configStore.resolve().provider?.selected);
@@ -986,7 +998,7 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
       // `rig doctor` only, after the other checks; setup's verification reuses runDoctorChecks and is unchanged.
       const routing = buildRoutingDependenciesCheck(deps);
       const resolvedAsync = await Promise.all(asyncChecks);
-      const allChecks = [...checks, ...resolvedAsync, await routing];
+      const allChecks = [...configCheck, ...checks, ...resolvedAsync, await routing];
       const healthy = allChecks.every((c) => c.status !== "fail");
 
       if (opts.json) {

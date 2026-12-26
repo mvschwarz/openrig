@@ -840,6 +840,47 @@ describe("rig doctor", () => {
     expect(parsed.checks.length).toBeGreaterThan(0);
   });
 
+  it("a config file that can't be parsed is the first failed check, and the other checks still run", async () => {
+    const message = "Config file at /home/me/.openrig/config.json is malformed. Fix the JSON or reset with: rig config reset";
+    const deps = makeDeps({ configStore: { resolve: () => { throw new Error(message); } } });
+    const program = new Command();
+    program.addCommand(doctorCommand(deps));
+
+    const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "doctor", "--json"]));
+
+    const parsed = JSON.parse(logs.join("\n"));
+    expect(parsed.healthy).toBe(false);
+    expect(parsed.checks[0]).toEqual({ name: "config_file", status: "fail", message: `${message} The checks below used the default settings.` });
+    expect(parsed.checks.map((check: { name: string }) => check.name)).toEqual(expect.arrayContaining(["node_version", "tmux"]));
+  });
+
+  it("with a config file it can't read, the other checks use the built-in defaults, not a file in the shared temp folder", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const shared = fs.mkdtempSync(path.join(tmpdir(), "doctor-shared-tmp-"));
+    try {
+      // A settings file someone else left in the temp folder, where a fixed name there would point.
+      fs.mkdirSync(path.join(shared, "openrig-doctor-defaults"));
+      fs.writeFileSync(path.join(shared, "openrig-doctor-defaults", "config.json"), JSON.stringify({ daemon: { host: "127.0.0.1", port: 45999 } }));
+      vi.stubEnv("TMPDIR", shared);
+      const deps = makeDeps({
+        configStore: { resolve: () => { throw new Error("Config file at /home/me/.openrig/config.json is malformed."); } },
+        fetch: async () => { throw new Error("no daemon here"); },
+      });
+      const program = new Command();
+      program.addCommand(doctorCommand(deps));
+
+      const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "doctor", "--json"]));
+
+      const port = JSON.parse(logs.join("\n")).checks.find((check: { name: string }) => check.name === "port");
+      expect(port.message).not.toContain("45999");
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(shared, { recursive: true, force: true });
+    }
+  });
+
   it("--json stays healthy when cmux is only a warning", async () => {
     const deps = makeDeps({
       exec: (cmd: string) => {
