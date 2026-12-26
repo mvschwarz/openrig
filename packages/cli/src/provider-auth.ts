@@ -62,7 +62,25 @@ export function checkClaudeAuth(deps: ProviderAuthDeps, installed: boolean): Pro
         status: "fail",
         message: `Claude Code is installed but not ready to launch: ${(err as Error).message}`,
         reason: "Claude Code seats cannot launch until the Claude CLI is logged in and usable.",
-        fix: "Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.",
+        // Inside Claude Code's tool (CLAUDECODE=1), a token sign-in (CLAUDE_CODE_OAUTH_TOKEN) isn't passed to the commands it
+        // runs, so it can't be seen here: the person runs setup in their own terminal. A daemon the agent already started lacks the
+        // token too, so the words say to stop it first (rig daemon start refuses a running one). Nothing reads or asks for the token.
+        fix: (deps.env ?? process.env).CLAUDECODE === "1"
+          ? "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
+            + "run `rig setup` in your own terminal, where your token is set, with the options you used here (such as --providers or --no-herdr), so it "
+            + "checks and installs only what you chose. Then restart the daemon the way it's started, keeping its listener and bearer settings: through "
+            + "its service if systemd or launchd runs it, with the token in that service's environment, or with `rig daemon stop` and `rig daemon start` "
+            + "from that terminal (the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
+            + "only in that terminal, also add CLAUDE_CODE_OAUTH_TOKEN to the daemon's `recovery.provider_auth_env_allowlist` before starting it, so it "
+            + "passes the token to every seat. It's a comma list: keep the names already there. If OPENRIG_RECOVERY_PROVIDER_AUTH_ENV_ALLOWLIST is set "
+            + "where the daemon starts, that list wins, so add the name there; otherwise `rig config get recovery.provider_auth_env_allowlist` shows the "
+            + "saved names, and `rig config set recovery.provider_auth_env_allowlist <those names>,CLAUDE_CODE_OAUTH_TOKEN` adds it. Claude seats that "
+            + "were already running get the token only once relaunched. This reaches seats on their default Claude login: a seat with its own account "
+            + "home signs in through that account and doesn't take the shared token, so sign it in there. Before you stop the daemon, check that the terminal you'll start it from "
+            + "also has the other credentials your seats use (the allowlist's other names): a daemon passes only what its own terminal has. "
+            + "If you haven't signed in, run `claude auth login` "
+            + "or open `claude` once, then rerun `rig setup`."
+          : "Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.",
       };
     }
   } else {
