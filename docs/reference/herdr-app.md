@@ -34,21 +34,24 @@ rig-ended) and updates them when OpenRig is updated.
 - **From the TUI inside herdr-app:** Terminals, choose a view (Enter previews it), then **Open terminals**. The TUI
   recognises that it runs in a herdr-core terminal of a herdr-app window on this machine, and the preview and the
   open both use that window, so the plan you previewed is the one that opens. The preview says the view opens in
-  this window; it shows no desktop or SSH recipe. A shared TUI viewed from a herdr-app terminal does the same. The
-  kernel view opens in its narrow arrangement there (one seat per page): the window's width isn't the TUI's.
+  this window; it shows no desktop or SSH recipe. A shared TUI viewed from a herdr-app terminal does the same on
+  Linux, where it can read the viewing terminal's markers. The kernel view opens in its narrow arrangement there (one
+  seat per page): the window's width isn't the TUI's.
 - **From a shell:** `--provider herdr-app` opens the view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering. `--window` always asks for a new desktop window.
 
   | Command | Where the view opens |
   |---|---|
-  | `rig terminal open <view> --provider herdr-app [--app-home <dir>]` | In the herdr-app window this runs in (requires the window to answer). |
+  | `rig terminal open <view> --provider herdr-app [--app-home <dir>]` | In the herdr-app window this runs in (requires the window to answer); with no window on this machine, in this machine's herdr-core ([below](#a-herdr-app-on-another-machine)). |
   | `rig terminal open <view>` | Inside a herdr-app terminal when the window is answering, in that herdr-app window; otherwise a desktop window. |
   | `rig terminal open <view> --window` | Always asks for a new desktop terminal window, even inside a herdr-app terminal. |
 
 The herdr-app window must be answering on its socket (`<app home>/herdr-app.sock`); otherwise an explicit open fails and says
-so. Finding the socket file is how OpenRig guesses you are in a herdr-app window; whether the window is reachable is
-checked by asking it. When a plain `rig terminal open <view>` in a herdr-app terminal finds that the socket does not
-answer, it says so and opens a desktop window instead; `--provider herdr-app` never
-falls back to a desktop window or an SSH recipe.
+so, except on a machine with no window at all whose herdr-core answers, where the view is placed in that herdr-core
+([below](#a-herdr-app-on-another-machine)). Running in a herdr-core terminal (`HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`
+set) with that socket file present is how OpenRig guesses you are in a herdr-app window; whether the window is
+reachable is checked by asking it. When a plain `rig terminal open <view>` in a herdr-app terminal finds that the
+socket does not answer, it says so and opens a desktop window instead; `--provider herdr-app` never falls back to a
+desktop window or an SSH recipe.
 
 What an open does, in order:
 
@@ -132,6 +135,10 @@ All under `<app home>/openrig/`:
 rig terminal close <rv-id> [--app-home <dir>]     # the id is in the open result's `space`
 ```
 
+Each page of a view is its own Rig view with its own `rv-` id, and the open result's `space` names the first page. So a
+view of more than one page (the kernel view, which opens one seat per page here, or a view of more than 16 seats)
+closes one page per `rig terminal close`; the open result doesn't name the other pages' ids.
+
 The view's cells leave `rig.json` first. A viewer ends only after herdr-app confirms it shows a layout without it, or
 when the Rig layout isn't shown (herdr-app then reads the new file when it is). Only viewers OpenRig started (its
 record, its labels and its exact command all match, or, for a viewer herdr-core restarted, its process, below) are
@@ -165,7 +172,7 @@ connected to that machine shows it. The TUI does the same when it runs in a herd
 machine, and so does a shared TUI viewed from such a terminal (on Linux, where it can read the viewing terminal's
 markers): its preview says "Opens in this machine's herdr-core (<host>)".
 
-- **One space per view, one tab per seat.** Each viewer starts with herdr's own labels, `herdr.space=openrig-<view id>`
+- **One space per view page, one tab per seat.** Each viewer starts with herdr's own labels, `herdr.space=openrig-<rv id>`
   and `herdr.tab=openrig-<cell>`, which a connected herdr-app adopts. Each tab shows its seat's label (herdr names an
   unnamed tab after its program, and a viewer's command leads with the seat's label), and herdr orders the tabs. herdr
   names the space after the folder the viewers start in, `$OPENRIG_HOME/private/herdr-app/spaces/<view name>-<view id>`,
