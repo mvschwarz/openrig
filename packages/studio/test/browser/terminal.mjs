@@ -7,6 +7,8 @@ import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
 const ID = "builder@team";
 const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [] };
 const store = new Map();
+// These checks read the DOM renderer's rows, so they keep it; check 12 opens the default (WebGL where the browser has it).
+store.set("termRenderer", "dom");
 // A fresh ctx per scenario: herdrWhere (agent-page.mjs) keeps its Herdr read per ctx for a minute, and each opening must see
 // the scenario's own answer, not the opening before it.
 const makeCtx = () => {
@@ -221,6 +223,18 @@ window.harness.run = async () => {
     check("joined by other text at the prompt: the page says so, and the words don't come back to the box",
       cbox.value === "" && /other text joined them/.test(main().querySelector("#tcsaid")?.textContent ?? ""), JSON.stringify({ box: cbox.value }));
   } else check("the composer is there in Type", false, "no #tcbox or #tcompose");
+  // 12. The default renderer: WebGL where the browser has WebGL2 (a canvas in the screen, and the fit still holds the last row), the DOM
+  // renderer where it hasn't; no page errors either way.
+  store.delete("termRenderer"); store.set("termMode", "watch");
+  const hasGl = (() => { try { return !!document.createElement("canvas").getContext("webgl2"); } catch { return false; } })();
+  await open({ geometry: { cols: 80, rows: 24 }, width: 900, height: 600, stream: ["hello from the agent\r\n"] });
+  await until(() => !hasGl || main().querySelector(".xterm-screen canvas"), 3000);
+  const glScreen = main().querySelector(".xterm-screen"), glBox = main().querySelector("#tv");
+  check(hasGl ? "with WebGL2: the terminal draws with WebGL" : "without WebGL2: the terminal keeps the DOM renderer",
+    hasGl ? !!glScreen?.querySelector("canvas") : !!main().querySelector(".xterm-rows"), JSON.stringify({ hasGl }));
+  check("and the drawn screen fits its box", !!glScreen && !!glBox && glScreen.getBoundingClientRect().height <= glBox.getBoundingClientRect().height + 1,
+    JSON.stringify({ screen: glScreen?.getBoundingClientRect().height, box: glBox?.getBoundingClientRect().height }));
+  store.set("termRenderer", "dom");
   ctrl?.abort(); main().replaceChildren();
   return out;
 };

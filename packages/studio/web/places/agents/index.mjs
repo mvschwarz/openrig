@@ -1257,6 +1257,33 @@ function loadXterm() {
     const js = document.createElement("script"); js.src = "/shell/vendor/xterm/xterm.js"; js.onload = () => ok(globalThis.Terminal); js.onerror = () => { xtermReady = null; no(new Error("The terminal view couldn't load.")); }; document.head.append(js);
   });
 }
+// xterm's WebGL renderer (vendored beside it), loaded once, only for the Terminal tab's one focused terminal: tiles and walls stay on the
+// DOM renderer (a page can only hold so many WebGL contexts). Resolves to the addon's class, or null when it can't load.
+let webglReady = null;
+function loadWebgl() {
+  return webglReady ??= new Promise((ok) => {
+    const js = document.createElement("script"); js.src = "/shell/vendor/xterm/addon-webgl.js";
+    js.onload = () => ok(globalThis.WebglAddon?.WebglAddon ?? null); js.onerror = () => { webglReady = null; ok(null); }; document.head.append(js);
+  });
+}
+/** Draws `term` with WebGL where the browser can, and keeps the DOM renderer where it can't: no WebGL2, the addon failing to load, or
+ *  the person's choice (store "termRenderer": "dom"). A lost context (a phone that backgrounded the page, a GPU reset) drops back to the
+ *  DOM renderer by itself: the addon is disposed and xterm redraws with its own. `then` runs after a switch either way (the fit measures
+ *  again). @param {any} term @param {any} store @param {AbortSignal} signal @param {() => void} then */
+export async function useWebgl(term, store, signal, then) {
+  if (store?.get?.("termRenderer", "") === "dom") return false;
+  try { if (!document.createElement("canvas").getContext("webgl2")) return false; } catch { return false; }
+  const Addon = await loadWebgl();
+  if (!Addon || signal.aborted) return false;
+  try {
+    const gl = new Addon();
+    gl.onContextLoss(() => { try { gl.dispose(); } catch { /* already gone */ } then(); });
+    term.loadAddon(gl);
+    signal.addEventListener("abort", () => { try { gl.dispose(); } catch { /* the terminal went first */ } }, { once: true });
+  } catch { return false; }
+  then();
+  return true;
+}
 // Keys by tmux name, everything else as literal text: ./term-socket.mjs (kept exported here for its callers).
 export { frameFor };
 // A terminal whose socket isn't open says so over the terminal, with Reconnect.
@@ -1487,6 +1514,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const drawn = tv.querySelector(".xterm-rows")?.getBoundingClientRect().height;
     if (drawn > 0) rowRatio = drawn / term.rows / term.options.fontSize;
     refit();
+    // Then WebGL where the browser has it (measured on the DOM rows first: WebGL draws to a canvas). Its cells can come out a pixel
+    // different, so the fit runs again once it draws.
+    useWebgl(term, ctx.store, signal, () => { if (!signal.aborted) refit(); });
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
     // While this page holds the size (it's the one typing), a box that changes (a phone turned, a window resized, an iPad split) sends its
     // new size too, so the agent reflows to it straight away (resizeHeld, below).
