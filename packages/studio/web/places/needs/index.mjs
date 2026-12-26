@@ -74,6 +74,10 @@ function holdAnswer(k, send) {
 const secondsLeft = (h) => Math.max(1, Math.ceil((h.until - Date.now()) / 1000));
 /** Tests: drop every held answer. */
 export const _dropHolds = () => { for (const k of [...holds.keys()]) unhold(k); };
+/** Questions a partial answer from this page answered, before the next read shows them: "<card key>\n<question id>". */
+const answeredHere = new Set();
+/** A card's questions still open: no answer in the read, and none sent from here since. @param {any} i */
+const openQuestions = (i) => (i?.ask?.questions ?? []).filter((/** @type {any} */ q) => i.ask?.answers?.[q.id] == null && !answeredHere.has(`${keyOf(i)}\n${q.id}`));
 const CHECKING = "Not confirmed yet. Checking whether your answer was saved…";
 // "Not saved" may not be true.
 const NOT_SAVED = "Not confirmed: OpenRig isn't answering right now. Your choice is kept here. Press Decide to try again; it won't be saved twice.";
@@ -82,7 +86,15 @@ const NOT_SAVED_GONE = "Not confirmed: OpenRig isn't answering right now. Your c
 /** Whether a closed item records this very answer: each chosen option in Core's answers (ask.answers, question id -> option id), or
  *  these typed words as its recorded text (ask.recorded.text, from the row's last answer; server/places/lib/items.mjs). */
 export function holdsAnswer(item, body) {
-  const ch = body?.choices && typeof body.choices === "object" ? Object.entries(body.choices) : [];
+  const wf = typeof body?.textFor === "string" ? body.textFor : null;
+  const ch = body?.choices && typeof body.choices === "object" ? Object.entries(body.choices).filter(([q]) => q !== wf) : [];
+  // Picks with words: each other pick as chosen, and the words' question answered (Core keeps typed words, not an option id, there).
+  if (wf) {
+    // The words as the server records them: after the pick's label on their question, when it has one.
+    const label = item?.ask?.questions?.find((q) => q.id === wf)?.options?.find((o) => o.id === body.choices?.[wf])?.label;
+    const t = String(body.text ?? "").trim(), want = label ? `${label}: ${t}` : t, got = item?.ask?.answers?.[wf];
+    return ch.every(([q, o]) => item?.ask?.answers?.[q] === o) && typeof got?.text === "string" && got.text.trim() === want;
+  }
   if (ch.length) return ch.every(([q, o]) => item?.ask?.answers?.[q] === o);
   const t = typeof body?.text === "string" ? body.text.trim() : "";
   return !!t && typeof item?.ask?.recorded?.text === "string" && item.ask.recorded.text.trim() === t;
@@ -107,6 +119,23 @@ const showAll = new Set();
 const isLong = (s) => s.split("\n").length > 16 || s.length > 1400;
 // The open folds of background, by card (kept across the view's draws).
 const bgOpen = new Set();
+// "More ways to answer", by card (kept across the view's draws): open or shut as the person last left it; until they touch it, open only when
+// the card has words of theirs (a draft back after a reload is never hidden). A press keeps what the fold holds (the person's words, the
+// switch once they've turned it on) and the card says so, by the row while the fold is shut and on the hold line; an asker's proposal of a
+// standing decision the person never saw goes one-time.
+const moreOpen = new Map();
+/** Whether a card's fold shows. @param {string} k @param {unknown} words */
+const foldShown = (k, words) => (moreOpen.has(k) ? moreOpen.get(k) === true : !!String(words ?? "").trim());
+// The option a press is holding, by card: drawn pressed while its answer is held, let go on Undo. Never the card's chosen options.
+const pressing = new Map();
+// What a held press carries besides its option, by card, for the hold line: { words, standing }.
+const pressWith = new Map();
+/** Cards whose pressed answer is on its way (its hold ended, the reply not back yet): Sending…, no Undo, the answers locked. @type {Set<string>} */
+const sendingNow = new Set();
+/** What a one-press card's fold would send with a press. A shut fold sends no standing decision the person hasn't turned on themselves.
+ *  @param {any} i @param {Map<string, unknown>} notes @param {boolean} shown */
+const foldCarries = (i, notes, shown) => { const k = keyOf(i);
+  return { words: !!String(notes.get(`own:${k}`) ?? "").trim(), standing: shown ? decisionOf(i, notes, {})?.kind === "standing" : notes.get(`dkind:${k}`) === "standing" }; };
 // Its body as safe Markdown (the shared renderer: no raw HTML, links checked); plain text if the renderer can't run.
 // markdown()'s escape-first HTML (a string, the one trusted part), or, if it fails, the plain text as a template.
 // A path that names no file here is left as it is written, never followed by "(not available)" (quiet).
@@ -462,10 +491,12 @@ export const sentToLine = (n) => (n.sentTo && n.passedOn ? ` ${DECIDED_WORDS.pas
 /** The decided card's first words for an answer: the option picked, or the person's own words (a permission prompt's own-words answer
  *  keeps its own line, its card's path). @param {any} i @param {any} body @param {boolean} [done] */
 export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
+  : typeof body?.textFor === "string" && typeof body?.text === "string" && body.text.trim() ? `${Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ")}. ${DECIDED_WORDS.yourAnswer(body.text.trim())}`
   : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
   : Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
 // "Answered · just now" (the card turns in place the moment the answer is in).
-const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
+const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${
+  n.wordsDropped ? html`<p class="warn" role="status" data-words-dropped>${ANSWER_WORDS.wordsDropped}</p><blockquote class="nd-unsent">${n.wordsDropped}</blockquote><button class="or-link" type="button" data-copy=${n.wordsDropped}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
   n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
@@ -474,12 +505,18 @@ const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><di
 const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-answered-line>${decidedCard(n, n.title, ctx)}${
   ctx?.href ? html`<a class="lnk nd-inhistory" href=${needsHref(ctx, { layer: "decided" })}>${NWORDS.inHistory} ›</a>` : nothing}</div>`;
 /** An answer's own states on the card: pressed, and refused with no reason of the server's. */
-export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not sent. Try again.",
+export const ANSWER_WORDS = Object.freeze({ sending: "Sending…",
+  // A page loaded before this Studio was changed back to one that can't send words with a pick: nothing goes, and the words stay.
+  reloadForWords: "Your words can't go with a choice from this page any more. Reload the page, then answer again; your words are kept.",
+  wordsDropped: "Your choice was recorded, but your words didn't go with it. Copy them and send them as a reply.", notSent: "Not sent. Try again.",
   // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
-  answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo" });
+  answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo",
+  // Picks and the person's own words, on a card with several questions: the words answer one of them (Core holds a pick or words per
+  // question), so the card asks which before anything is sent.
+  wordsFor: "Which question are your words for? They go as its answer, after anything you picked for it.",
+  // Picks and words, but every question has its answer: the words have nowhere to go, so nothing is sent.
+  noneOpen: "Every question here has its answer already, so nothing was sent. Your words are still in the box." });
 export const DECIDED_WORDS = Object.freeze({ unblocked: "See the work it was holding up →",
-  /** Picked options and own words both given: the picks were the answer. */
-  wordsKept: "Your choice was sent. Your own words weren't sent with it.",
   /** The person's own words on a seat's prompt, which went to the agent they were talking to, to judge. */
   toConversation: "Sent to the agent you were talking to.",
   /** The same, when that agent wasn't notified (too many messages already wait for it): the words are queued, and nothing was allowed. */
@@ -693,6 +730,18 @@ export const answerableHere = (i, data, layer = "") => {
   return !linkRequestOf(i) && data?.canAnswer === true && !i?.readOnly && !decided && !answered
     && !i?.parked && !i?.inTerminal && !!i?.revision && i?.ask?.intent !== "update";
 };
+/** An open card answers in one press when it can be answered here, asks one question with options,
+ *  and isn't a seat's permission prompt (that one already answers on a press): its options press to answer, recommended first, each held with
+ *  Undo as the A key's is; its own words, the standing switch, Decide and Decline fold under "More ways to answer". Several
+ *  questions, words only, updates and the rest keep the whole form. @param {any} i @param {any} data */
+export const onePressOf = (i, data, layer = "") => { const qs = i?.ask?.questions;
+  return answerableHere(i, data, layer) && !isPromptPick(i) && Array.isArray(qs) && qs.length === 1 && Array.isArray(qs[0]?.options) && qs[0].options.length > 0; };
+/** A permission prompt answers on its pick and can't carry words beside it. */
+export const PICK_WORDS = Object.freeze({ prompt: "Your words can't go with this choice. Press Decide to send them on their own, or clear them to choose.",
+  done: "Your words can't go with Done. Press Decide to send them, or clear them first." });
+export const MORE_WORDS = Object.freeze({ fold: "More ways to answer", words: "Goes with your words", standing: "Agents follow this from now on" });
+/** The line for what a press carries, or "". @param {{ words: boolean, standing: boolean } | undefined} w */
+const carriesLine = (w) => [w?.words ? MORE_WORDS.words : "", w?.standing ? MORE_WORDS.standing : ""].filter(Boolean).join(" · ");
 export function recOf(i, data, layer = "") {
   const qs = i?.ask?.questions, one = Array.isArray(qs) && qs.length === 1 ? qs[0] : null, rec = one ? one.options?.find((o) => o.recommended) : null;
   return rec && answerableHere(i, data, layer) ? { q: one.id, o: rec.id, label: rec.label } : null;
@@ -793,8 +842,9 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     open || !preview ? nothing : html`<span class="prevw">${preview}</span>`}${open ? nothing : pathLine(i.path, false, named)}${tagline(i, ctx, { hideStream: true, hideRef: true })}${
     !open && n?.outcome === "refused" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing}</div>${quick}</div>`;
   // A held answer (an open card's A) says so on any draw of its card, open or closed, with Undo, until it sends.
-  const held = holds.get(keyOf(i));
-  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)}>${ANSWER_WORDS.answering(secondsLeft(held))}</span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button></div>` : nothing;
+  const held = holds.get(keyOf(i)), sending = !held && sendingNow.has(keyOf(i)), locked = !!held || sending;
+  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)}>${ANSWER_WORDS.answering(secondsLeft(held))}</span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button>${carriesLine(pressWith.get(keyOf(i))) ? html` <span class="nd-with" data-held-with>· ${carriesLine(pressWith.get(keyOf(i)))}.</span>` : nothing}</div>`
+    : sending ? html`<div class="nd-quick" data-sending=${keyOf(i)}><span role="status">${ANSWER_WORDS.sending}</span></div>` : nothing;
   if (!open) return html`<article class="ask-card">${head}${heldRow}</article>`;
   const why = personText;
   // The text as card-parts.mjs splits it: read open (main), background folded, each option's result; else the whole text as one.
@@ -803,6 +853,17 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const opts = qsList === null ? html`<p class="muted">This item's options can't be read. You can still answer in your own words.</p>`
     : qsList.map((q) => html`${qsList.length > 1 ? html`<span class="lab">${q.question}</span>` : nothing}<div class="opts" role="group" aria-label=${q.question ?? ""}>${q.options.map((o) => html`<button class="opt" type="button" data-opt=${keyOf(i)} data-q=${q.id} data-o=${o.id} aria-pressed=${String(ch[q.id] === o.id)}><span class="radio"></span><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
       results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>`);
+  // One press (onePressOf): the options answer, recommended first; a press is held undoMs with Undo (the A key's hold). As one row under the
+  // reading and the chat, the recommended one filled; options that carry a line on what each leads to keep
+  // their full rows, since the line needs the room.
+  const onePress = onePressOf(i, data, r.layer);
+  const pressOrder = onePress ? [...qsList[0].options.filter((o) => o.recommended), ...qsList[0].options.filter((o) => !o.recommended)] : [];
+  const rowMode = onePress && !pressOrder.some((o) => results?.get(o.id));
+  const isPressed = (o) => String(!!held && pressing.get(keyOf(i)) === o.id);
+  const pressBtns = rowMode ? pressOrder.map((o) => html`<button class="btn ${o.recommended ? "pri" : "sec"} nd-pressb" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${locked}>${o.label}${o.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`) : nothing;
+  const pressOpts = onePress && !rowMode ? html`<div class="opts nd-press" role="group" aria-label=${qsList[0].question ?? ""}>${pressOrder.map((o) => html`<button class="opt press" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${locked}><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
+      results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>` : nothing;
+  const ownBox = html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`;
   // A parked item is an agent's row waiting on the person: it has no answer of its own here; the person replies in that agent's
   // conversation.
   const answered = !!i.ask?.recorded || !!qsList?.length && qsList.every((q) => !!i.ask?.answers?.[q.id]);
@@ -827,24 +888,31 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const askee = askeeOf(i, ctx.lead);
   const owner = noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
   const clipped = long && !full;
+  const declineBtn = !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing;
+  const withdrawBox = !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing;
+  const termLink = senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing;
+  const shownFold = foldShown(keyOf(i), notes.get(`own:${keyOf(i)}`));
   const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
       long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
       sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
     evidenceHtml ? html`<div class="why evidence">${typeof evidenceHtml === "string" ? trusted(evidenceHtml) : evidenceHtml}</div>` : nothing}${
     pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
     decided ? html`${i.answeredIn ? conversationAnswerHtml(i, named) : recordedAnswerHtml(i, named)}${resumedHtml(i, ctx, named)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
-      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>${
+      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${onePress ? pressOpts : html`${opts}${ownBox}`}${
       promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(nameIn(i.assignee, named, whoWords(i.assignee)), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
       : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(nameIn(i.assignee, named, whoWords(i.assignee)))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(nameIn(i.assignee, named, whoWords(i.assignee)))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${nameIn(from, named, whoWords(from))} about it instead.</p>`}${
     note}${
+    // Picks and words on a card with several questions: which question the words answer. A press sends.
+    answerable && notes.get(`askFor:${keyOf(i)}`) && !held ? html`<div class="row nd-wordsfor" role="group" data-words-for=${keyOf(i)}><p class="sub">${ANSWER_WORDS.wordsFor}</p>${
+      openQuestions(i).map((q) => html`<button class="btn sec sm" type="button" data-decide=${keyOf(i)} data-wq=${q.id}>${q.question}</button>`)}</div>` : nothing}${
     // UX10:17: a decision's answer and question are separate. Ask reveals its note editor; a kept draft stays visible after kind changes.
     // Core takes notes only on OPEN rows; closed cards have neither the editor nor a no-network Ask button.
     !link && !decided && i.open !== false && !i.inTerminal && !promptPick && data.canAnswer === true && data.canWrite !== false
       ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
         replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
-    answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
-    answerable ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
+    answerable && !promptPick && !onePress ? decisionBits(i, notes, ch) : nothing}<div class="row">${pressBtns}${
+    answerable && !onePress ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     canAct && i.update ? updateButtons(i, "") : canAct && r.layer === "current" ? html`<button class="btn ghost" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing}${
     // Where conversations aren't set up, 'Ask … about this' opens the card's reply box, not a dead conversation.
@@ -854,16 +922,20 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
-    !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
-    !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    !onePress ? declineBtn : html`<button class="or-link nd-ownwords" type="button" data-more-fold=${keyOf(i)} aria-expanded=${String(shownFold)}>${MORE_WORDS.fold}</button>`}</div>${
+    onePress && !shownFold && !held && carriesLine(foldCarries(i, notes, false)) ? html`<p class="sub nd-holds" data-fold-holds=${keyOf(i)}>${carriesLine(foldCarries(i, notes, false))}</p>` : nothing}${
+    !onePress ? withdrawBox : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
-    senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
-  return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
+    !onePress ? termLink : nothing}${
+    // One press: everything else, under the row, behind "More ways to answer".
+    onePress ? html`<div class="nd-more-in" data-more-in=${keyOf(i)} ?hidden=${!shownFold} ?inert=${locked}>${ownBox}${decisionBits(i, notes, locked && pressing.has(keyOf(i)) ? { [qsList[0].id]: pressing.get(keyOf(i)) } : ch)}<div class="row"><button class="btn sec" type="button" data-decide=${keyOf(i)}>${verb}</button>${declineBtn}</div>${withdrawBox}${termLink}</div>` : nothing}</div>`;
+  return html`<article class=${`ask-card open${th?.open ? " nd-chatting" : ""}`}>${head}${heldRow}${body}</article>`;
 }
 
 /** A card's kept draft comes back the first time this page draws it (after a reload or a sign-in): its words into the own-words box and its
  *  options chosen. Nothing is sent. Once per card per page: after that the page's own state is the draft. */
-function restoreDrafts({ notes, chosen, restored }, items) {
+/** keepPicks: whether a card's form shows picks (a one-press card's doesn't, so a draft's picks would go unseen with its words). */
+function restoreDrafts({ notes, chosen, restored }, items, keepPicks = (/** @type {any} */ _i) => true) {
   for (const i of items ?? []) {
     const k = keyOf(i);
     if (restored.has(k)) continue;
@@ -871,7 +943,7 @@ function restoreDrafts({ notes, chosen, restored }, items) {
     if (notes.has(`own:${k}`) || chosen.has(k)) continue;
     const dr = readDraft(i); if (!dr) continue;
     if (dr.text) notes.set(`own:${k}`, dr.text);
-    if (Object.keys(dr.choices).length) chosen.set(k, dr.choices);
+    if (Object.keys(dr.choices).length && keepPicks(i)) chosen.set(k, dr.choices);
   }
 }
 let pruned = false;
@@ -1229,7 +1301,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const draw = () => {
       if (d.ok === false || !d.known) { render(html`<div class="pad"><h2 class="t">Needs you</h2><p class="muted">${whyOf(d)}</p></div>`, root); return; }
       const { notes } = viewState(d.viewKey), state = viewState(d.viewKey);
-      restoreDrafts(state, d.items);
+      restoreDrafts(state, d.items, (/** @type {any} */ i) => !onePressOf(i, d, r.layer));
       const { base, items, shown } = lists();
       // Too little to filter: the cards alone (fewToFilter).
       const few = fewToFilter(d, r, F());
@@ -1545,7 +1617,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // proxy can cut a long request, and its error read as 'refused'). Now a write gives up after answerTiming.writeMs and says it isn't confirmed;
     // the page then checks once on its own (recheckMs later) by sending the same answer again (same operation id and revision: Core takes it at most once,
     // and an answer that already landed comes back closed), and says plainly whether it was saved. The choice is kept throughout.
-    const answer = async (i, body, { quick = false, again = false, wordsKept = "", done = false } = {}) => {
+    const answer = async (i, body, { quick = false, again = false, done = false } = {}) => {
       unhold(keyOf(i));   // an answer sent another way (Decide) replaces a held one; the hold's own send has already let go
       // One operation id per intended answer at this revision: re-opening a changed item makes a new one.
       const key = `op:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
@@ -1571,18 +1643,23 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // given there, never as a failure; nothing was sent.
       const was = !landed && !res.ok && res.outcome === "changed" && res.already && typeof res.already.place === "string" ? res.already : null;
       const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === keyOf(i)), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null;
-      const notSent = !landed && !was && !res.ok && res.outcome === "changed" && res.item?.open === false;
+      // A refusal after part of the answer went (another tab answered the rest in between) that left the ask closed is kept the same way:
+      // the card leaves the list, so its unsent words stay here, with Copy.
+      // Picks with words that a server without words-with-picks took (a rollback after this page read the list): Core holds the bare
+      // option for the words' question, so the words went nowhere. The answer stands; the words stay on its receipt, with Copy.
+      const dropped = res.ok && typeof body.textFor === "string" && typeof body.text === "string" && body.text.trim()
+        && typeof res.item?.ask?.answers?.[body.textFor] === "string" ? body.text.trim() : "";
+      const notSent = !landed && !was && !res.ok && (res.outcome === "changed" || res.partlySent === true) && res.item?.open === false;
       // An answer in the person's own words may be one of Your replies now, confirmed on its first send or found landed on a retry: its
       // count is read again on the next sidebar draw (the sidebar reads it only while it has none).
       if (closed && typeof body.text === "string" && body.text.trim()) { primingReplies = null; repliesCount = null; }
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
-        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(dropped ? { wordsDropped: dropped } : {}), ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
           ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),
-          ...(typeof wordsKept === "string" && wordsKept ? { wordsKept } : {}),
           ...(res.decision?.id ? { decision: { id: res.decision.id, title: res.decision.title ?? null } } : {}), ...(typeof res.decisionWhy === "string" ? { decisionWhy: res.decisionWhy } : {}) }
         : notSent ? { outcome: "notsent", answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, why: res.why ?? "This is closed now, so your answer wasn't sent.",
             typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
@@ -1599,6 +1676,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id), for Check to send it again.
       { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick } }); }
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
+      // A partial answer that carried the person's words: they've gone, so they leave the box (never sent again as another question's
+      // answer), and so do the picks that went with them; the questions they answered are answered.
+      if (!closed && notes.get(keyOf(i))?.outcome === "partial" && typeof body.text === "string" && body.text.trim()) {
+        const went = [...Object.keys(body.choices ?? {}), ...(body.textFor ? [body.textFor] : [])], left = { ...(chosen.get(keyOf(i)) ?? {}) };
+        for (const q of went) { delete left[q]; answeredHere.add(`${keyOf(i)}\n${q}`); }
+        chosen.set(keyOf(i), left); notes.delete(`own:${keyOf(i)}`); writeDraft(i, "", left);
+      }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
         historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
@@ -1653,6 +1737,31 @@ export default /** @satisfies {import("../../types").Place} */ ({
       else if (!String(notes.get(`dtitle:${k}`) ?? "").trim()) notes.delete(`dtitle:${k}`);
       notes.delete(`dedit:${k}`); notes.delete(`dtitle-was:${k}`); draw();
       /** @type {HTMLElement | null} */ (el.querySelector(`[data-dedit="${CSS.escape(k)}"]`))?.focus();
+    };
+    // Cards whose answer is in flight on this page: a second press sends nothing until it's done.
+    const deciding = new Set();
+    // Whether the person has words on this card (in its box, or kept from before): a pick that can't carry them doesn't go.
+    const wordsOn = (/** @type {any} */ it) => { const k = keyOf(it), typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.value;
+      if (typeof typed === "string") notes.set(`own:${k}`, typed);
+      return !!String(notes.get(`own:${k}`) ?? "").trim(); };
+    // One press on an open card (onePressOf), and A there: the answer is held undoMs with Undo, then sent. What the fold holds goes with it:
+    // the person's words (never dropped), for the card's one question, and the switch once they've turned it on; the row and the hold
+    // line say so. The fold is locked while the answer is held (inert), so what goes is what the line said. before() runs as it sends
+    // (A's move to the next card).
+    const pressAnswer = (/** @type {any} */ it, /** @type {string} */ q, /** @type {string} */ o, /** @type {() => void} */ before = () => {}) => {
+      const k = keyOf(it), typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.value;
+      if (typeof typed === "string") notes.set(`own:${k}`, typed);
+      // sendingNow outlives the page (deciding doesn't): an answer still on its way from before a navigation refuses a second one.
+      if (deciding.has(k) || holds.has(k) || sendingNow.has(k)) return;
+      const own = String(notes.get(`own:${k}`) ?? "").trim(), shown = foldShown(k, own);
+      // A server that doesn't say it sends words with a pick (an older one, after a rollback) would send the pick alone: nothing goes.
+      if (own && d?.wordsWithPicks !== true) { notes.set(k, { outcome: "refused", why: ANSWER_WORDS.reloadForWords }); draw(); return; }
+      const body = own ? { choices: { [q]: o }, text: own, textFor: q } : { choices: { [q]: o } };
+      // The hold has ended: Sending… in its place (no Undo), the answers locked, until the reply settles.
+      const send = async () => { before(); pressWith.delete(k); deciding.add(k); sendingNow.add(k); liveDraw?.();
+        try { await act(() => answer(it, body, { quick: !shown })); } finally { deciding.delete(k); sendingNow.delete(k); pressing.delete(k); } };
+      pressing.set(k, o); pressWith.set(k, foldCarries(it, notes, shown));
+      if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
     };
     el.addEventListener("click", async (e) => {
       const at = /** @type {Element} */ (e.target);
@@ -1737,19 +1846,39 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // A seat's permission prompt in the person's conversation (one question: Allow once / Deny) answers when an option is pressed, like
         // the recommendation's quick button; there's nothing else to set, and Decide sat apart (a person pressed Allow once three times
         // over 80 s and nothing was sent). Typed words still go with Decide.
-        if (it && isPromptPick(it) && (it.ask?.questions?.length ?? 0) === 1) { pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
+        if (it && isPromptPick(it) && (it.ask?.questions?.length ?? 0) === 1) {
+          // Words in its box can't go with a pick: said, and nothing sent (they stay, for Decide).
+          if (wordsOn(it)) { notes.set(keyOf(it), { outcome: "refused", why: PICK_WORDS.prompt }); draw(); return; }
+          pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
         const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
+      // One press on an open card (onePressOf), or A there: pressAnswer.
+      if (ds.press) { const it = find(ds.press); if (it) pressAnswer(it, ds.q ?? "", ds.o ?? ""); return; }
+      // "More ways to answer": opens or shuts the own words, the switch, Decide and Decline under the row; opened, the words box takes focus.
+      if (ds.moreFold !== undefined) {
+        const k = ds.moreFold, typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.value;
+        if (typeof typed === "string") notes.set(`own:${k}`, typed);
+        const open = !foldShown(k, notes.get(`own:${k}`)); moreOpen.set(k, open); draw();
+        if (open) /** @type {HTMLElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.focus?.();
+        return;
+      }
       // Undo on a held answer (an open card's A): nothing is sent, and the card is as it was, its head focused.
-      if (ds.undo) { if (unhold(ds.undo)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
-      // A closed card's option: open the card with it chosen (the whole text first; Decide sends). Never an answer from the closed card.
+      if (ds.undo) { if (unhold(ds.undo)) { pressing.delete(ds.undo); pressWith.delete(ds.undo); draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
+      // A closed card's option: one click answers, as a one-time answer. When the card holds the person's words, the option opens the
+      // card instead (the words show, and go with a press there): never an answer that leaves them behind.
       if (ds.pick) {
-        // One click answers: the closed card's choice goes as a one-time answer.
         const it = find(ds.pick); if (!it) return;
+        if (wordsOn(it)) { refocus = keyOf(it); ctx.go(ctx.href({ needs: { ...r, open: keyOf(it) } }), { replace: true }); return; }
         pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return;
       }
       if (ds.done) {
         const it = find(ds.done); if (!it) return;
+        // Done never leaves the person's words behind: a card that isn't open opens (the words show, and Decide sends them); on the
+        // open card, Done with words in the box says so and sends nothing.
+        if (wordsOn(it)) {
+          if (r.open === keyOf(it)) { notes.set(keyOf(it), { outcome: "refused", why: PICK_WORDS.done }); draw(); return; }
+          refocus = keyOf(it); ctx.go(ctx.href({ needs: { ...r, open: keyOf(it) } }), { replace: true }); return;
+        }
         pressed(t); await act(() => answer(it, { text: NWORDS.doneWords }, { quick: true, done: true })); return;
       }
       if (ds.decide) {
@@ -1758,10 +1887,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // The words as they are in the box are the draft, before anything is sent (they come back if the send is refused or the page reloads).
         if (typeof typed === "string") { notes.set(`own:${keyOf(i)}`, typed); writeDraft(i, typed, ch); }
         if (!own && !Object.keys(ch).length) { notes.set(keyOf(i), { outcome: "refused", why: "Choose an option or write an answer." }); draw(); return; }
-        // The options the person picked are their answer; their own words go when nothing is picked. Both: the picks go, and the card
-        // says the words didn't (they stay as the card's draft).
-        const picked = Object.keys(ch).length > 0;
-        pressed(t); await act(() => answer(i, picked ? { choices: ch } : { text: own }, picked && own ? { wordsKept: own } : {})); return;
+        // The picks and the person's own words both go, always: typed words are never dropped from an answer. Core holds a pick or words
+        // per question, so the words answer one question, after its pick: a one-question card's own, else the one the person names first
+        // (the card asks; nothing goes until they say). Only questions still open take the words.
+        const picked = Object.keys(ch).length > 0, qs = openQuestions(i);
+        const wf = picked && own ? (qs.length === 1 ? qs[0].id : ds.wq) : null;
+        if (picked && own && !qs.length) { notes.set(keyOf(i), { outcome: "refused", why: ANSWER_WORDS.noneOpen }); draw(); return; }
+        if (picked && own && !qs.some((q) => q.id === wf)) { notes.set(`askFor:${keyOf(i)}`, true); draw(); return; }
+        if (picked && own && d?.wordsWithPicks !== true) { notes.set(keyOf(i), { outcome: "refused", why: ANSWER_WORDS.reloadForWords }); draw(); return; }
+        // One send per card at a time: a second press (another question's button) while one is in flight sends nothing.
+        if (deciding.has(keyOf(i))) return;
+        notes.delete(`askFor:${keyOf(i)}`);
+        const body = picked && own ? { choices: ch, text: own, textFor: /** @type {string} */ (wf) } : picked ? { choices: ch } : { text: own };
+        deciding.add(keyOf(i));
+        try { pressed(t); await act(() => answer(i, body)); } finally { deciding.delete(keyOf(i)); }
+        return;
       }
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
@@ -1880,7 +2020,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const o = (chosen.get(keyOf(i)) ?? {})[rec?.q ?? ""] ?? rec?.o;
         // Held undoMs with Undo before it sends (holdAnswer), the same answer; a navigation in the meantime doesn't drop it.
         // Triage moves on to the next card when it sends, if the person is still on its Undo (not when they've moved elsewhere meanwhile).
-        if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
+        // A one-press card's A is its recommended option's press: the same answer, with what the fold holds. Never a pick the card doesn't
+        // show (a draft's restored choice from the full form): the recommended option, as A says.
+        if (rec && r.open === keyOf(i) && onePressOf(i, d, r.layer)) { e.preventDefault(); const k = keyOf(i);
+          pressAnswer(i, rec.q, rec.o, () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) triageFocus.set(d.viewKey, at); }); }
+        else if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
           const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) triageFocus.set(d.viewKey, at); return act(() => answer(i, body, { quick: false })); };
           if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); } }
         else if (rec) { e.preventDefault(); refocus = keyOf(i); ctx.go(ctx.href({ needs: { ...r, open: keyOf(i) } }), { replace: true }); }

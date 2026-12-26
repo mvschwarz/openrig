@@ -695,6 +695,79 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
 });
 
+test("a multi-question ask whose earlier part was answered in words (Core keeps them as a typed answer) records those words at that question's place", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  // The first request picked "Change" and wrote words for "when": Core holds that question's answer as a typed reply, "<label>: <words>".
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer",
+    ask: { intent: "decision", questions: qs, answers: { when: { kind: "typed-reply", text: "Change: Only weekdays", placement: "explicit" } } } };
+  const r = await recordFromAnswer(core.d, { it, choices: { who: "team" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.decision.decision, "Change: Only weekdays; The team", "the earlier words aren't dropped from what was decided");
+});
+
+test("a stale pick from another tab for a question Core already holds never replaces what Core holds in the saved Decision", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  // Another tab answered "when" in words; this tab still carries its old pick "Now" for it and finishes "who". Studio didn't send "when".
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer",
+    ask: { intent: "decision", questions: qs, answers: { when: { kind: "typed-reply", text: "Change: Only weekdays", placement: "explicit" } } } };
+  const r = await recordFromAnswer(core.d, { it, choices: { when: "now", who: "team" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.decision.decision, "Change: Only weekdays; The team", "what Core holds for it, not the tab's old pick");
+  // A pick Core already holds, and a different stale pick for it: Core's wins too.
+  const picked = await recordFromAnswer(core.d, { it: { ...it, id: "q-picked", ask: { ...it.ask, answers: { when: "change" } } }, choices: { when: "now", who: "me" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(picked.decision.decision, "Change; Me");
+});
+
+test("a Decision too long for its line keeps every pick there, shortens only the words (marked), and keeps the person's full words", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  const long = `Change: ${"Only on weekdays, and never during the close. ".repeat(16).trim()}`;
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer",
+    ask: { intent: "decision", questions: qs, answers: { when: { kind: "typed-reply", text: long, placement: "explicit" } } } };
+  const r = await recordFromAnswer(core.d, { it, choices: { who: "team" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.ok(long.length + "; The team".length > 600, "the joined answer is over the line's 600");
+  assert.ok(r.decision.decision.length <= 600, r.decision.decision.length);
+  assert.ok(r.decision.decision.endsWith("…; The team"), "the later pick stays whole, and the shortened words say so");
+  assert.equal(r.decision.words, long, "the record keeps every word the person wrote");
+  // A typed answer alone, too long for the line, is kept whole in the words too.
+  const typed = "We ship on weekdays only. ".repeat(30).trim();
+  const t = await recordFromAnswer(core.d, { it: { ...it, id: "q-typed", ask: { intent: "decision", questions: [] } }, text: typed, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(t.ok, true, JSON.stringify(t));
+  assert.ok(t.decision.decision.length <= 600 && t.decision.decision.endsWith("…"));
+  assert.equal(t.decision.words, typed);
+});
+
+test("a long answer over several parts still saves its Decision: its words fit the record's 4,000, each part shortened fairly and marked", async () => {
+  const core = fakeCore();
+  const q = (id) => ({ id, question: `${id}?`, options: [{ id: "a", label: "A" }] });
+  const qs = [q("one"), q("two"), q("three"), q("four")];
+  // Three parts in the person's words, each near the card's 4,000 per box, and a short one: 12,000+ characters in all.
+  const said = (n) => `${n}: ${"We keep the release on weekdays only. ".repeat(100).trim()}`;
+  const answers = { one: { kind: "typed-reply", text: said("First"), placement: "explicit" }, two: { kind: "typed-reply", text: "Short and whole.", placement: "explicit" },
+    three: { kind: "typed-reply", text: said("Third"), placement: "explicit" } };
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer", ask: { intent: "decision", questions: qs, answers } };
+  const r = await recordFromAnswer(core.d, { it, choices: {}, text: said("Fourth"), person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const words = r.decision.words;
+  assert.ok(words.length <= 4000, words.length);
+  const lines = words.split("\n");
+  assert.equal(lines.length, 4, "every part keeps its place");
+  assert.equal(lines[1], "Short and whole.", "a short part is never cut to make room");
+  for (const [i, n] of [[0, "First"], [2, "Third"], [3, "Fourth"]]) {
+    assert.ok(lines[i].startsWith(`${n}: We keep`) && lines[i].endsWith("…"), lines[i].slice(0, 40));
+    assert.ok(lines[i].length > 1200, `each long part keeps a fair share: ${lines[i].length}`);
+  }
+  // Under the limit nothing is shortened.
+  const short = await recordFromAnswer(core.d, { it: { ...it, id: "q-short", ask: { ...it.ask, answers: { one: answers.two } } }, choices: { two: "a", three: "a", four: "a" }, text: "", person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(short.decision.words, "Short and whole.");
+});
+
 // A kernel's asks carry a mission (and slice) tag but no project. A mission with no project is still an area: the card offers the
 // mission or the slice, defaulting to the mission, and the save keeps the reach the card showed, so "from now on" reaches the team's next
 // slice. Card and save get it from one function (askReach), so a reach the person wasn't shown is never saved.

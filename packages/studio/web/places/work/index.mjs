@@ -19,7 +19,7 @@ import { installCopy } from "../../kit/copy.mjs";
 import { installTree, setExpanded } from "../../kit/tree.mjs";   // the sidebar's folders open and close as Agents' do
 import { updatedWords, dayClock } from "../../shell/times.mjs";
 import { windowLine } from "../../shell/window.mjs";
-import { olderUnlabelled, isProjected, whereWords, missionMap, fitMissionMap, slicePage, spacePage, shippedPage, releasePage, stageWords, endedWord, endedBanner, missionIntent, endingHtml, itemEndingHtml } from "./plan.mjs";
+import { olderUnlabelled, isProjected, whereWords, missionMap, fitMissionMap, fitOnResize, slicePage, spacePage, shippedPage, releasePage, stageWords, endedWord, endedBanner, missionIntent, endingHtml, itemEndingHtml } from "./plan.mjs";
 import { blockerLabel, waitWords } from "./blocker.mjs";
 import { workState, netName } from "../agents/index.mjs";   // the agent's own Work tab's words, so both tables read the same
 import { hereName, hhmm } from "../agents/machines.mjs";
@@ -321,7 +321,7 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
   const paint = (/** @type {HTMLElement} */ body, /** @type {any} */ o) => {
     last = { body, o };
     // A past moment: each slice where the log puts it then (missionAt), never today's step; the present is today's records.
-    const then = o.past ? missionAt({ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }, o.requests).slices : cur.slices, shown = then === cur.slices ? cur : { ...cur, slices: then };
+    const then = o.past ? missionAt({ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }, o.requests).slices : cur.slices, shown = o.past ? { ...cur, slices: then, past: true } : cur;
     shown.lwPieces = (/** @type {any} */ sl) => piecesTpl(piecesOf(o.requests, { mission: names, slice: [sl.key, sl.id, ...(sl.aliases ?? [])].filter(Boolean), project: r.project }), { now: o.now });
     const one = [{ ...shown.mission, slices: shown.slices }], v = shownView(r, head.views);
     setPlaces(one, r.project ?? "");
@@ -354,8 +354,11 @@ function missionMain(el, r, d, plan, ctx, signal) {
   if (m.shape?.shape === "release" && m.shape.statusWords === "Shipped") { draw(el, html`<div class="wl" style="max-width:980px">${legacy(shippedPage(plan, ctx))}${relatedWork(plan, ctx)}</div>`); return; }
   // A release in progress: its record, its lifecycle when one is bound, and its slices as the map (no Items switch).
   if (m.shape?.shape === "release" && !m.ended) {
-    draw(el, html`<div class="wl" style="max-width:980px">${legacy(releasePage(plan, ctx))}${why("The work couldn't be read, so item counts aren't shown.")}${relatedWork(plan, ctx)}</div>`);
+    // Its map takes the width the page has (a four-slice row needs 1,032px; the 980px frame cut the fourth box off at 1440px), and fits
+    // again when the window changes.
+    draw(el, html`<div class="wl" style="max-width:1180px">${legacy(releasePage(plan, ctx))}${why("The work couldn't be read, so item counts aren't shown.")}${relatedWork(plan, ctx)}</div>`);
     const fit = () => { if (el.isConnected) fitMissionMap(el); }; fit(); document.fonts?.ready.then(fit);
+    fitOnResize(signal, fit);
     const css = /** @type {HTMLLinkElement | null} */ (document.querySelector('link[data-place-css="/places/work/work.css"]')); if (css && !css.sheet) css.addEventListener("load", fit, { once: true });
     return;
   }
