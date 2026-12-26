@@ -12,7 +12,7 @@ import type { QueueDeps } from "../src/commands/queue.js";
 import { queueRecoveryCommand } from "../src/queue-recovery-command.js";
 import type { CrossHostResult } from "../src/cross-host-executor.js";
 import type { HostEntry } from "../src/host-registry.js";
-import { QUEUE_PULL_PROTOCOL, type PullCursor, type PullCursorStore } from "../src/queue-pull.js";
+import { PULL_MAX_PAGES, QUEUE_PULL_PROTOCOL, type PullCursor, type PullCursorStore } from "../src/queue-pull.js";
 import { createProgram } from "../src/index.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -92,7 +92,7 @@ describe("rig queue pull", () => {
     { id: "vm-b", transport: "ssh", target: "vm-b.lan", queue_pull: true, queue_pull_as: "laptop-on-b" },
   ];
 
-  function pullDeps(answerFor: Record<string, (argv: readonly string[], stdin?: string) => CrossHostResult>, localInstance = true) {
+  function pullDeps(answerFor: Record<string, (argv: readonly string[], stdin?: string) => CrossHostResult>, localInstance = true, cursorStore: PullCursorStore = memoryCursors()) {
     const remote: Array<{ host: string; argv: readonly string[]; stdin?: string }> = [];
     let n = 0;
     const made = makeDeps({
@@ -101,7 +101,7 @@ describe("rig queue pull", () => {
     }, {
       hostRegistryLoader: () => ({ ok: true, registry: { hosts, pullReceivers: [] } }),
       selfHostId: async () => "laptop-host",
-      pullCursorStore: memoryCursors(),
+      pullCursorStore: cursorStore,
       crossHostRun: async (host, argv, opts) => {
         remote.push({ host: host.id, argv, stdin: opts?.stdin });
         return answerFor[host.id](argv, opts?.stdin);
@@ -223,6 +223,91 @@ describe("rig queue pull", () => {
 
     expect(process.exitCode).toBeUndefined();
     expect(remote.map((r) => r.host)).toEqual(["vm-b"]);
+  });
+
+  // A note about where the last pull stopped, or about the page limit, is reported in the entry's cursorNote. The pull
+  // went on and delivered, so it doesn't change the exit status; a failed entry, an item not accepted or not
+  // acknowledged, and a possible duplicate still do.
+  describe("a cursor note and the exit status", () => {
+    const ackAll = (stdin: string | undefined): CrossHostResult => acked((JSON.parse(stdin!) as { acks: Array<{ qitemId: string }> }).acks.map((a) => a.qitemId));
+    const unknownCursor: CrossHostResult = { ok: false, failedStep: "remote-command-failed", stdout: `${JSON.stringify({ error: "pull_cursor_unknown" })}\n`, stderr: "", remoteExitCode: 1 };
+    const storeOf = (saved: PullCursor | undefined, failure?: "get" | "set"): PullCursorStore => ({
+      get: () => { if (failure === "get") throw new Error("EACCES: permission denied"); return saved; },
+      set: () => { if (failure === "set") throw new Error("EROFS: read-only file system"); },
+    });
+    const knownCursor: PullCursor = { after: "q-old", senderHostId: "host-a" };
+    // vm-a lists one item, qa, for any cursor but q-gone, which it doesn't know.
+    const onePage = (argv: readonly string[], stdin?: string): CrossHostResult => {
+      if (argv[2] === "staged-ack") return ackAll(stdin);
+      return argv.includes("q-gone") ? unknownCursor : listing("host-a", [{ qitemId: "qa", digest: "da" }]);
+    };
+    const pages = (argv: readonly string[], stdin?: string): CrossHostResult => {
+      if (argv[2] === "staged-ack") return ackAll(stdin);
+      const n = argv.includes("--after") ? Number(argv[argv.indexOf("--after") + 1].replace("qp-", "")) + 1 : 1;
+      const base = listing("host-a", [{ qitemId: `qp-${n}`, digest: `dp-${n}` }]);
+      return { ...base, stdout: JSON.stringify({ ...JSON.parse((base as { stdout: string }).stdout), nextAfter: `qp-${n}` }) };
+    };
+
+    it.each([
+      ["a saved point the sender doesn't know", storeOf({ after: "q-gone", senderHostId: "host-a" }), onePage, /the sender doesn't know q-gone, where the last pull stopped/, 1],
+      ["a saved point that can't be read", storeOf(undefined, "get"), onePage, /couldn't read where the last pull stopped \(EACCES/, 1],
+      ["a saved point that can't be written", storeOf(knownCursor, "set"), onePage, /couldn't save where this pull stopped \(EROFS/, 1],
+      ["a saved point from another sender", storeOf({ after: "q-old", senderHostId: "host-x" }), onePage, /the saved cursor belongs to a different sender/, 1],
+      ["the page limit", storeOf(undefined), pages, new RegExp(`stopped after ${PULL_MAX_PAGES} pages`), PULL_MAX_PAGES],
+    ])("%s: the pull exits 0 and reports the note", async (_name, store, answer, note, delivered) => {
+      const { deps } = pullDeps({ "vm-a": answer }, true, store);
+
+      await rig(deps, ["pull", "--host", "vm-a", "--json"]);
+
+      expect(process.exitCode).toBeUndefined();
+      const report = JSON.parse(stdout.join("\n")) as { ok: boolean; entries: Array<{ outcome: string; accepted: number; acked: number; cursorNote?: string; error?: string }> };
+      expect(report.ok).toBe(true);
+      expect(report.entries[0]).toMatchObject({ outcome: "pulled", accepted: delivered, acked: delivered });
+      expect(report.entries[0].cursorNote).toMatch(note);
+      expect(report.entries[0].error).toBeUndefined();
+    });
+
+    it("prints the note on its own line", async () => {
+      const { deps } = pullDeps({ "vm-a": onePage }, true, storeOf({ after: "q-gone", senderHostId: "host-a" }));
+
+      await rig(deps, ["pull", "--host", "vm-a"]);
+
+      expect(process.exitCode).toBeUndefined();
+      const lines = stdout.join("\n").split("\n");
+      expect(lines[0]).toBe("vm-a: listed 1, accepted 1, already here 0, acknowledged 1");
+      expect(lines).toContain("  cursor: the sender doesn't know q-gone, where the last pull stopped; listed from the first page");
+    });
+
+    it("a cursor note beside an item that was not acknowledged still exits 1", async () => {
+      const { deps } = pullDeps({
+        "vm-a": (argv) => {
+          if (argv[2] === "staged-ack") return acked(["qa"]);
+          return argv.includes("q-gone") ? unknownCursor : listing("host-a", [{ qitemId: "qa", digest: "da" }, { qitemId: "qb", digest: "db" }]);
+        },
+      }, true, storeOf({ after: "q-gone", senderHostId: "host-a" }));
+
+      await rig(deps, ["pull", "--host", "vm-a", "--json"]);
+
+      expect(process.exitCode).toBe(1);
+      const report = JSON.parse(stdout.join("\n")) as { ok: boolean; entries: Array<{ acked: number; cursorNote?: string; error?: string }> };
+      expect(report.ok).toBe(false);
+      expect(report.entries[0]).toMatchObject({ acked: 1, error: "some items were not accepted or not acknowledged; they stay staged on the sender" });
+      expect(report.entries[0].cursorNote).toMatch(/the sender doesn't know q-gone/);
+    });
+
+    it("a cursor note beside a failed entry still exits 1, and the failure keeps the note in its error", async () => {
+      const { deps } = pullDeps({
+        "vm-a": () => ({ ok: false, failedStep: "ssh-unreachable", sshStderr: "ssh: connect to host vm-a.lan: No route to host" }),
+      }, true, storeOf(undefined, "get"));
+
+      await rig(deps, ["pull", "--host", "vm-a", "--json"]);
+
+      expect(process.exitCode).toBe(1);
+      const report = JSON.parse(stdout.join("\n")) as { ok: boolean; entries: Array<{ outcome: string; error?: string }> };
+      expect(report.ok).toBe(false);
+      expect(report.entries[0].outcome).toBe("unreachable");
+      expect(report.entries[0].error).toMatch(/No route to host.*couldn't read where the last pull stopped/);
+    });
   });
 });
 
