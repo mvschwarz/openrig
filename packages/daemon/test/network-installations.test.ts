@@ -11,6 +11,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { PodRepository } from "../src/domain/pod-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { SelfAttachService } from "../src/domain/self-attach-service.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
@@ -18,6 +21,7 @@ import { readNetworkCredential, readPrivateToken } from "../src/domain/network/n
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { rigsRoutes } from "../src/routes/rigs.js";
 import { NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -92,6 +96,8 @@ class FakeAccount {
   delayMs = 0;
   /** After this many applied lists, the account goes down. */
   downAfterPuts: number | null = null;
+  /** Runs once, while the next participant list waits for its answer: what changes on this machine meanwhile. */
+  duringNextList: (() => void | Promise<void>) | null = null;
 
   /** The owner removed this installation on the account page. */
   forget(): void { this.instance = null; }
@@ -134,6 +140,7 @@ class FakeAccount {
         if (this.needsParticipants) return reply(400, { error: "bad_names" });
         return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length });
       }
+      if (this.duringNextList) { const change = this.duringNextList; this.duringNextList = null; await change(); }
       if (this.participantsAnswer) return reply(this.participantsAnswer.status, this.participantsAnswer.body);
       const list = body.participants!;
       // OpenRig 0.8.2 sends each seat by its own name, and its address's location as `host`: never a plain name.
@@ -1077,5 +1084,146 @@ describe("each listed seat's runtime", () => {
     const restarted = await freshProcess();
     expect(await restarted.refreshRuntimes(bindings, enrolled(restarted))).toBe("none");
     expect(account.calls).toBe(calls);
+  });
+});
+
+// A connect names its seat to the account, then binds the seat once the account answers. Meanwhile the session name it was
+// given can move to another seat: the seat's rig is archived, or the seat is stopped, and another seat is attached under
+// that name. The tests marked controlled make that change inside the fake account's pending answer, which is how a test
+// reaches the window; they say nothing about how long it is. Red before: the other seat was bound, under this seat's name.
+describe("a session name that moves to another seat while the account answers", () => {
+  let sessions: SessionRegistry;
+  let rigApp: Hono;
+  beforeEach(() => {
+    sessions = new SessionRegistry(db);
+    const bus = new EventBus(db);
+    const attach = new SelfAttachService({ db, rigRepo: rigs, podRepo: new PodRepository(db), sessionRegistry: sessions, eventBus: bus });
+    rigApp = new Hono();
+    rigApp.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigs as never); c.set("eventBus" as never, bus as never); c.set("selfAttachService" as never, attach as never);
+      await next();
+    });
+    rigApp.route("/api/rigs", rigsRoutes);
+  });
+  /** The daemon's rig routes, as rig archive and an attach of a terminal to a seat reach them. */
+  const rigPost = async (path: string, body: unknown) => {
+    const res = await rigApp.request(`/api/rigs${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return { status: res.status, data: await res.json() as Record<string, any> };
+  };
+  const archive = (rigId: string) => rigPost(`/${rigId}/archive`, { force: true });
+  const attachTerminal = (rigId: string, logicalId: string, tmuxSession: string) =>
+    rigPost(`/${rigId}/attach-self`, { logicalId, attachmentType: "tmux", tmuxSession, tmuxPane: "%9" });
+  /** A seat as the session registry records it: its node `<pod>.<member>` in its pod, then a session for each name given, in
+   *  order (a terminal's own name as it was adopted, its pod-seat@rig as it was launched), its terminal bound to the last.
+   *  With no name, it's declared and hasn't started. */
+  function registered(rig: { id: string; name: string }, pod: string, member: string, ...names: string[]): string {
+    const podId = `pod-${rig.id}-${pod}`;
+    db.prepare("INSERT OR IGNORE INTO pods (id, rig_id, namespace, label) VALUES (?, ?, ?, ?)").run(podId, rig.id, pod, pod);
+    const node = rigs.addNode(rig.id, `${pod}.${member}`, { runtime: "claude-code", podId }).id;
+    for (const name of names) {
+      if (name === `${pod}-${member}@${rig.name}`) sessions.registerSession(node, name);
+      else sessions.registerClaimedSession(node, name);
+    }
+    if (names.length) sessions.updateBinding(node, { attachmentType: "tmux", tmuxSession: names.at(-1)!, tmuxPane: "%1" });
+    return node;
+  }
+
+  it("controlled: its rig archived and another seat attached under its name, the seat isn't connected, nothing is bound, and the account drops the name", async () => {
+    const lab = rigs.createRig("lab"), crew = rigs.createRig("crew");
+    registered(lab, "dev", "a", "dev-a@lab");
+    const b = registered(crew, "dev", "b");
+    await enroll();
+    let archived: Awaited<ReturnType<typeof rigPost>> | undefined;
+    let attached: Awaited<ReturnType<typeof rigPost>> | undefined;
+    account.duringNextList = async () => {
+      archived = await archive(lab.id);
+      attached = await attachTerminal(crew.id, "dev.b", "dev-a@lab");
+    };
+    const refused = await connect("dev-a@lab");
+    // The other seat took the name through the attach route, which the session registry allowed once the rig was archived.
+    expect(archived?.status).toBe(200);
+    expect(attached).toMatchObject({ status: 201, data: { ok: true, nodeId: b, sessionName: "dev-a@lab" } });
+    expect(refused).toEqual({ status: 409, data: { error: "seat_changed", message: "dev-a@lab wasn't connected: while the account answered, "
+      + "the session name dev-a@lab moved to another seat here, dev-b@crew, so nothing was bound. Connect the seat you mean by its current session name." } });
+    expect((await status()).bindings).toEqual([]);
+    // Listed once as dev-a@lab, then a list without it, so the account drops the name.
+    expect(account.puts).toEqual([[{ local: "dev-a@lab" }], []]);
+    expect(account.named("dev-a@lab")!.state).toBe("revoked");
+  });
+
+  it("controlled: the seat stopped and another seat attached under a name it had before, the seat isn't connected, and the words give its current name", async () => {
+    const lab = rigs.createRig("lab");
+    // Adopted from a terminal named work-a, then launched as itself: both names give this seat.
+    const a = registered(lab, "dev", "a", "work-a", "dev-a@lab");
+    const b = registered(lab, "dev", "b");
+    await enroll();
+    let attached: Awaited<ReturnType<typeof rigPost>> | undefined;
+    account.duringNextList = async () => {
+      // Stopped as rig down records a stop: its session stopped and its binding cleared, together.
+      const latest = db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(a) as { id: string };
+      db.transaction(() => { sessions.markIntentionallyStopped(latest.id); sessions.clearBinding(a); })();
+      attached = await attachTerminal(lab.id, "dev.b", "work-a");
+    };
+    const refused = await connect("work-a");
+    expect(attached).toMatchObject({ status: 201, data: { ok: true, nodeId: b, sessionName: "work-a" } });
+    // Its current name still gives it, so the words name that one, never the name the other seat has now.
+    expect(refused).toEqual({ status: 409, data: { error: "seat_changed", message: "dev-a@lab wasn't connected: while the account answered, "
+      + "the session name work-a moved to another seat here, dev-b@lab, so nothing was bound. To connect dev-a@lab, run rig network connect dev-a@lab." } });
+    expect((await status()).bindings).toEqual([]);
+    expect(account.puts).toEqual([[{ local: "dev-a@lab" }], []]);
+    expect(account.named("dev-a@lab")!.state).toBe("revoked");
+  });
+
+  it("controlled: when the account's drop of the name fails too, the refusal says the account may still list it", async () => {
+    const lab = rigs.createRig("lab"), crew = rigs.createRig("crew");
+    registered(lab, "dev", "a", "dev-a@lab");
+    registered(crew, "dev", "b");
+    await enroll();
+    account.downAfterPuts = 1;
+    account.duringNextList = async () => {
+      await archive(lab.id);
+      await attachTerminal(crew.id, "dev.b", "dev-a@lab");
+    };
+    const refused = await connect("dev-a@lab");
+    expect(refused).toMatchObject({ status: 409, data: { error: "seat_changed" } });
+    expect(refused.data.message).toContain("dev-a@lab wasn't connected: while the account answered, the session name dev-a@lab moved to another seat here, dev-b@crew, so nothing was bound.");
+    expect(refused.data.message).toContain("OpenRig couldn't confirm the account dropped dev-a@lab again (");
+    expect(refused.data.message).toMatch(/; it may still list it\.$/);
+    expect((await status()).bindings).toEqual([]);
+    expect(account.puts).toEqual([[{ local: "dev-a@lab" }]]);
+    expect(account.named("dev-a@lab")!.state).toBe("connected");
+  });
+
+  it("controlled: its rig archived and launched again with the same rig, pod and member, the connect binds the seat as it is now, under the same name", async () => {
+    const lab = rigs.createRig("lab");
+    const first = registered(lab, "dev", "a", "dev-a@lab");
+    await enroll();
+    let archived: Awaited<ReturnType<typeof rigPost>> | undefined;
+    let relaunched: string | undefined;
+    account.duringNextList = async () => {
+      archived = await archive(lab.id);
+      // Launched again: a new rig by the same name, whose seat has the same pod and member, so the same name on the network.
+      relaunched = registered(rigs.createRig("lab"), "dev", "a", "dev-a@lab");
+    };
+    const made = await connect("dev-a@lab");
+    expect(archived?.status).toBe(200);
+    expect(relaunched).toBeDefined();
+    expect(relaunched).not.toBe(first);
+    // A check that compared nodes alone would refuse this, though it's the same seat on the network.
+    expect(made).toMatchObject({ status: 201, data: { nodeId: relaunched, localSession: "dev-a@lab", participantName: "dev-a@lab",
+      hubSeat: "dev-a@lab@host-a", state: "active" } });
+    expect(account.puts).toEqual([[{ local: "dev-a@lab" }]]);
+    expect(account.named("dev-a@lab")!.state).toBe("connected");
+  });
+
+  it("the same seat connects as itself by a name it had before or by its own", async () => {
+    const lab = rigs.createRig("lab");
+    const a = registered(lab, "dev", "a", "work-a", "dev-a@lab");
+    await enroll();
+    const byEarlier = await connect("work-a");
+    expect(byEarlier).toMatchObject({ status: 201, data: { nodeId: a, localSession: "work-a", participantName: "dev-a@lab", hubSeat: "dev-a@lab@host-a" } });
+    expect((await post(`/bindings/${byEarlier.data.id}/disconnect`, {})).status).toBe(200);
+    const byOwn = await connect("dev-a@lab");
+    expect(byOwn).toMatchObject({ status: 201, data: { nodeId: a, localSession: "dev-a@lab", participantName: "dev-a@lab", hubSeat: "dev-a@lab@host-a" } });
   });
 });

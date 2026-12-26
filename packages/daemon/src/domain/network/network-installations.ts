@@ -13,7 +13,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
-import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
+import { resolveRigRepresentativeNodeId, resolveSessionNodeId } from "../queue-owner.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
@@ -692,7 +692,9 @@ export class NetworkInstallationStore {
    *  the account's MCP front with the new bearer, as the address, connection and network the account answered. There's
    *  no other name to choose: a seat's network address is its own name at this machine's id, the name a cross-host send
    *  reaches it by too. The seat, its name and this machine's id are checked first, so a refusal here sends nothing. An
-   *  answer that lists the seat without a bearer had an earlier answer lost: it's dropped and listed again for a fresh one. */
+   *  answer that lists the seat without a bearer had an earlier answer lost: it's dropped and listed again for a fresh one.
+   *  As the binding is written, the seat is read again (stillNamed): a name that gives another seat by then binds nothing,
+   *  and the account is asked to drop it again. */
   async connect(bindings: NetworkBindingStore, input: { session: unknown; network?: unknown }): Promise<NetworkBinding> {
     // One deadline with the account covers the whole connect, waiting for a turn included: a connect whose enrollment
     // ended while it waited chooses again from the enrollments as they are now, within the time it has left.
@@ -708,7 +710,7 @@ export class NetworkInstallationStore {
         const current = this.get(installation.id);
         // Unenrolled while this waited: nothing is sent with its key, and the connect is answered as one made after it.
         if (current.endedAt) return null;
-        const { nodeId } = bindings.freeSeat(input.session);
+        const { session, nodeId } = bindings.freeSeat(input.session);
         const local = this.joinable(nodeId);
         const location = this.location();
         const already = this.listParticipants(bindings, current).find((p) => p.local === local);
@@ -742,7 +744,10 @@ export class NetworkInstallationStore {
         try {
           const problem = listedProblem(listed, local, location);
           if (problem) throw new NetworkBindingError("account_unexpected", problem, 502);
-          return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
+          // A stop or an archive of this seat, then another seat attached under the same name, can move the name while the
+          // account answers. stillNamed gives the seat to bind, and the store checks the name still gives it as it writes.
+          const seat = this.stillNamed(session, nodeId, local, current);
+          return bindings.create({ session: input.session, nodeId: seat, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
             token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId } });
         } catch (error) {
           // Best effort: nothing here holds that bearer, so the account is asked to stop listing the seat. If that fails,
@@ -791,6 +796,31 @@ export class NetworkInstallationStore {
     const named = networkLocalOf(this.db, nodeId);
     if (!named.ok) throw new NetworkBindingError("seat_name_not_allowed", named.message, 400);
     return named.local;
+  }
+
+  /** The seat a connect binds: the one its session name gives now, when that seat joins as `local`, the name the account
+   *  was told. That's the seat the connect started with, or a new generation of it (its rig launched again with the same
+   *  rig, pod and member names). Another seat is refused in words, and nothing is bound. A name that gives no seat now is
+   *  left to the bind, which refuses it as it always has. The remedy names the enrollment this connect used when there are
+   *  several, since a bare connect would choose by the seat's latest connection instead. */
+  private stillNamed(session: string, nodeId: string, local: string, enrollment: NetworkInstallation): string {
+    const now = resolveSessionNodeId(this.db, session);
+    if (!now || now === nodeId) return nodeId;
+    const named = networkLocalOf(this.db, now);
+    if (named.ok && named.local === local) return now;
+    // The other seat by its pod-seat@rig, from its node's records.
+    const other = this.db.prepare("SELECT n.logical_id AS logicalId, r.name AS rig FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
+      .get(now) as { logicalId: string; rig: string } | undefined;
+    const which = other ? `, ${other.logicalId.replace(/\./g, "-")}@${other.rig}` : "";
+    // Its own current session name is offered only while it still gives this seat, so the remedy never connects the other.
+    const current = currentSessionOf(this.db, nodeId);
+    const among = this.list();
+    // The selector compares by the listed record, so this connect's enrollment is taken from the same list.
+    const through = among.length > 1 ? ` --network ${selector(among.find((i) => i.id === enrollment.id) ?? enrollment, among)}` : "";
+    const remedy = current && resolveSessionNodeId(this.db, current) === nodeId
+      ? `To connect ${local}, run rig network connect ${current}${through}.` : "Connect the seat you mean by its current session name.";
+    throw new NetworkBindingError("seat_changed",
+      `${local} wasn't connected: while the account answered, the session name ${session} moved to another seat here${which}, so nothing was bound. ${remedy}`, 409);
   }
 
   /** This machine's location on the network, its own id, or a refusal in words that sends nothing. */
