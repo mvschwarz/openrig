@@ -6,7 +6,7 @@
 // every dial: `--headers-file <path>` names a private file of `Name: value` lines (the same format and reader as a host's headers_file),
 // read again for the attempt and for every dial and refusal check. dial-home.json keeps only its path, never what's in it.
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { link, mkdir, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { getOpenRigHome } from "../../openrig-compat.js";
@@ -75,7 +75,17 @@ export function createLinkToken(envToken: string | null, home: () => string = ge
       const file = linkTokenFile(home());
       try {
         await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-        await createPrivateTextFileAsync(file, `${randomBytes(32).toString("hex")}\n`);
+        // Written whole in a private staging file, then linked into place: link() refuses a file that's there, and the file only
+        // ever appears complete, so a concurrent make() that loses the race reads the winner's token, never an empty file.
+        const staging = `${file}.${randomBytes(8).toString("hex")}.staging`;
+        const token = `${randomBytes(32).toString("hex")}\n`;
+        await createPrivateTextFileAsync(staging, token);
+        try { await link(staging, file); }
+        catch (error) {
+          // A volume without hard links (as seat-recap-store.ts allows): main's exclusive create, race and all.
+          if (!["EOPNOTSUPP", "ENOTSUP", "EPERM", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+          await createPrivateTextFileAsync(file, token);
+        } finally { await unlink(staging).catch(() => {}); }
         return { ok: true };
       } catch (error) {
         // Made meanwhile by another link: that one is used. One that's there but unreadable is said, never replaced: it may hold the
