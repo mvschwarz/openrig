@@ -22,7 +22,8 @@ const text = (v: unknown) => (typeof v === "string" ? v : null);
 /** The record as this machine keeps it: only the fields a network decision has. The network's record is the one thing that crosses
  *  into the machine here, so nothing in it may point at the machine's own records, rows, seats or people: no `replaces` (it would mark
  *  a local decision changed), no source row, asker, path or asked-in area (they'd list it on local work or widen its reach), and who
- *  decided keeps their network seat only (a bare id could read as a local person). */
+ *  decided keeps their network seat only (a bare id could read as a local person). The chat that wrote it down (askedBy) is kept as
+ *  `source.agent`, attribution no reader takes for an asker. */
 export function networkRecord(d: HubDecision, networkId: string): Record<string, unknown> {
   const by = (d.decidedBy ?? {}) as { name?: unknown; entityId?: unknown };
   const source = (d.source ?? {}) as { via?: unknown; app?: unknown };
@@ -30,7 +31,9 @@ export function networkRecord(d: HubDecision, networkId: string): Record<string,
   return {
     schema: d.schema, id: d.id, title: d.title, decision: d.decision, reason: text(d.reason), kind: d.kind,
     decidedBy: { name: text(by.name), ...(entityId && entityId.includes("@") ? { entityId } : {}) },
-    at: d.at, scope: { network: networkId }, source: { network: networkId, via: text(source.via), app: text(source.app) }, words: text(d.words),
+    // The chat that wrote it down stays as attribution in `source`, where no reader takes it for an asker.
+    at: d.at, scope: { network: networkId }, source: { network: networkId, via: text(source.via), app: text(source.app), ...(text(d.askedBy) ? { agent: d.askedBy } : {}) },
+    words: text(d.words),
     ...(text(d.until) ? { until: d.until } : {}),
   };
 }

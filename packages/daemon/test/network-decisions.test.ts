@@ -60,9 +60,25 @@ describe("a network's decisions in this machine's stream", () => {
     const changed = { ...record(1), id: "decision-20261225-1101-refund-window", decision: "Keep it at 45 days", replaces: record(1).id };
     stream.emit({ streamItemId: changed.id, sourceSession: "maya@external", body: JSON.stringify(changed), format: "json", hintType: "decision", hintTags: ["decision", "standing"] });
     stream.emit({ streamItemId: "note-1", sourceSession: "lead@lab", body: "an ordinary message nobody acted on" });
-    expect(pruneStreamItems(db, { nowIso: new Date(Date.now() + 31 * 86_400_000).toISOString() })).toEqual({ deletedRows: 1 });
+    // A hint alone keeps nothing: not a message claiming the decision hint, nor a record under another item's id, nor a body that isn't JSON.
+    stream.emit({ streamItemId: "claims-1", sourceSession: "lead@lab", body: "keep me forever", hintType: "decision" });
+    stream.emit({ streamItemId: "claims-2", sourceSession: "lead@lab", body: JSON.stringify({ ...record(2), id: "decision-20261225-1002-other" }), format: "json", hintType: "decision" });
+    stream.emit({ streamItemId: "claims-3", sourceSession: "lead@lab", body: "{not json", hintType: "decision" });
+    expect(pruneStreamItems(db, { nowIso: new Date(Date.now() + 31 * 86_400_000).toISOString() })).toEqual({ deletedRows: 4 });
+    for (const id of ["claims-1", "claims-2", "claims-3"]) expect(stream.getById(id)).toBeNull();
     expect(stream.list({ hintTag: "decision" }).map((i) => i.streamItemId).sort()).toEqual([changed.id, record(1).id].sort());
     expect(stream.getById("note-1")).toBeNull();
+  });
+
+  it("decision records don't count toward the stream's item cap, so they never push other items out", async () => {
+    migrate(db, [coreSchema, eventsSchema, streamItemsSchema, streamSubscriptionsSchema]);
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "lead@lab" }, hubOf([record(1), record(2), record(3)]));
+    stream.emit({ streamItemId: "note-1", sourceSession: "lead@lab", body: "older message" });
+    stream.emit({ streamItemId: "note-2", sourceSession: "lead@lab", body: "newer message" });
+    expect(pruneStreamItems(db, { nowIso: new Date().toISOString(), streamMaxItems: 2 })).toEqual({ deletedRows: 0 });
+    expect(pruneStreamItems(db, { nowIso: new Date().toISOString(), streamMaxItems: 1 })).toEqual({ deletedRows: 1 });
+    expect(stream.getById("note-1")).toBeNull();
+    expect(stream.list({ hintTag: "decision" })).toHaveLength(3);
   });
 
   it("writes each once: a second pass reads only newer ones, and a fresh read of them all leaves one row each", async () => {
@@ -99,7 +115,7 @@ describe("a network's decisions in this machine's stream", () => {
     await syncNetworkDecisions(stream, { networkId: NET, localSession: "lead@lab" }, hubOf([crafted]));
     const body = JSON.parse(stream.list({ hintTag: "decision" })[0]!.body);
     expect(body).toEqual({ schema: "openrig.decision/v1", id: crafted.id, title: crafted.title, decision: crafted.decision, reason: null, kind: "standing",
-      decidedBy: { name: "June" }, at: crafted.at, scope: { network: NET }, source: { network: NET, via: "chat", app: "claude" }, words: null,
+      decidedBy: { name: "June" }, at: crafted.at, scope: { network: NET }, source: { network: NET, via: "chat", app: "claude", agent: "dev-build@greystone" }, words: null,
       until: "2027-01-31T00:00:00.000Z" });
   });
 
