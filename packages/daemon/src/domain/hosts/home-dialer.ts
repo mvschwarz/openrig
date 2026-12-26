@@ -146,7 +146,7 @@ export interface HomeDialerDeps {
 export class HomeDialer {
   private running: AbortController | null = null;
   private current: DialHomeState = { state: "off" };
-  private lastLink: { outcome: string; at: string; attempt: string; why?: string } | null = null;
+  private lastLink: { outcome: string; at: string; attempt: string; why?: string; blocked?: true; home?: string } | null = null;
   private socket: WebSocket | null = null;
   constructor(private readonly deps: HomeDialerDeps) {}
   private now() { return (this.deps.now ?? Date.now)(); }
@@ -177,7 +177,7 @@ export class HomeDialer {
     } catch { /* kept as it was: the reply line stays as sent */ }
   }
 
-  status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string; why?: string }; bufferedBytes?: number } {
+  status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string; why?: string; blocked?: true; home?: string }; bufferedBytes?: number } {
     // What the channel holds that the home hasn't taken yet (the socket's own send buffer): the measure of a link slower than this
     // machine's answers.
     const buffered = this.current.state === "connected" && this.socket ? this.socket.bufferedAmount : undefined;
@@ -271,7 +271,8 @@ export class HomeDialer {
           writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso(), ...(headersFile ? { headersFile } : {}) } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
           renameSync(tmp, this.file());
         }
-        this.lastLink = { outcome: result.outcome, at: this.iso(), attempt, ...(result.why && result.outcome !== "approved" ? { why: result.why } : {}) };
+        this.lastLink = { outcome: result.outcome, at: this.iso(), attempt, ...(result.why && result.outcome !== "approved" ? { why: result.why } : {}),
+          ...(result.blocked ? { blocked: true as const, ...(result.home ? { home: result.home } : {}) } : {}) };
         this.running = null;
         this.current = { state: "off" };
         this.start(); // A refused attempt leaves an earlier saved link as it was.
