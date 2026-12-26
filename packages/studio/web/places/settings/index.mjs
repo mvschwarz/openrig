@@ -9,6 +9,7 @@ import { waiting } from "../../kit/waiting.mjs";   // the kit's one waiting mark
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines } from "../../shell/paired.mjs";
 import { hereName } from "../agents/machines.mjs";
+import { bringMain, BRING_WORDS } from "./notes.mjs";
 
 export const SWORDS = Object.freeze({
   title: "Settings",
@@ -103,15 +104,21 @@ export function pageTpl(d, where, q, onFind, ed = {}) {
 
 export default /** @satisfies {import("../../types").Place} */ ({
   id: "settings", label: "Settings", glyph: "settings", order: 70, sideButton: "Settings",
-  parse(segments) { return !segments.length ? {} : segments.length === 2 && segments[0] === "m" && segments[1] ? { machine: segments[1] } : null; },
-  href(r = {}) { return r.machine ? `/m/${encodeURIComponent(r.machine)}` : ""; },
+  parse(segments) {
+    if (!segments.length) return {};
+    if (segments[0] === "notes" && segments.length <= 2) return { notes: segments[1] ? segments[1] : true };   // What I bring you (notes.mjs)
+    return segments.length === 2 && segments[0] === "m" && segments[1] ? { machine: segments[1] } : null;
+  },
+  href(r = {}) { return r.notes ? (r.notes === true ? "/notes" : `/notes/${encodeURIComponent(r.notes)}`) : r.machine ? `/m/${encodeURIComponent(r.machine)}` : ""; },
 
   async sidebar(el, route, ctx, signal) {
     const root = mount(el), here = hereName(ctx);
     const link = (/** @type {string} */ label, /** @type {string | undefined} */ machine) => html`<a class="tn" href=${ctx.href({ settings: machine ? { machine } : {} })}
-      aria-current=${(route.machine ?? "") === (machine ?? "") ? "true" : nothing} data-settings-machine=${machine ?? ""}><span>${label}</span></a>`;
+      aria-current=${!route.notes && (route.machine ?? "") === (machine ?? "") ? "true" : nothing} data-settings-machine=${machine ?? ""}><span>${label}</span></a>`;
+    // Above the machines: the person's own, What I bring you (their Needs you notes).
+    const mine = html`<h5 class="fl-h">${BRING_WORDS.you}</h5><a class="tn" href=${ctx.href({ settings: { notes: true } })} aria-current=${route.notes ? "true" : nothing} data-settings-notes><span>${BRING_WORDS.side}</span></a>`;
     // One heading for every machine, as Files' sidebar has it: this computer first, then each paired machine.
-    const draw = (/** @type {any[] | null} */ ms) => render(html`<div class="tree"><h5 class="fl-h">${SWORDS.locations}</h5>${link(here, undefined)}${
+    const draw = (/** @type {any[] | null} */ ms) => render(html`<div class="tree">${mine}<h5 class="fl-h">${SWORDS.locations}</h5>${link(here, undefined)}${
       ms?.length ? ms.map((m) => link(String(m.name ?? m.id), String(m.id))) : nothing}</div>`, root);
     draw(null);
     const ms = await pairedMachines(ctx); if (signal.aborted) return;
@@ -119,6 +126,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
   },
 
   async main(el, route, ctx, signal) {
+    if (route.notes) return bringMain(el, route, ctx, signal);
     const root = mount(el);
     const ms = route.machine ? await pairedMachines(ctx) : null; if (signal.aborted) return;
     const where = route.machine ? String((ms ?? []).find((m) => m.id === route.machine)?.name ?? route.machine) : hereName(ctx);

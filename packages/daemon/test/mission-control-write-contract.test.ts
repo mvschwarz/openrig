@@ -158,6 +158,40 @@ describe("MissionControlWriteContract (PL-005 Phase A; atomic 7-verb)", () => {
     expect(list[0]?.annotation).toBe("operator note");
   });
 
+  // What a person did with a card that teaches what to bring them (Needs you notes): "more like this", "fewer like this", Later, a
+  // Decline with its reason, Already done. One audit record each, from any surface (Studio today, the network's Needs you later). It
+  // changes nothing on the row, and a card already closed (answered, declined, done another way) still takes it.
+  it("feedback records the person's signal and words on the card, changes nothing, and works on a closed card", async () => {
+    const qitemId = await seedQitem();
+    const before = queueRepo.getById(qitemId)?.state;
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "fewer", annotation: "routine PR edits don't need me" });
+    expect(queueRepo.getById(qitemId)?.state).toBe(before);
+    await writeContract.act({ verb: "approve", qitemId, actorSession: "maya@external" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "already-done" });
+    const list = actionLog.listForQitem(qitemId).filter((a) => a.actionVerb === "feedback");
+    expect(list.map((a) => [a.auditNotes?.signal, a.annotation ?? null]).sort()).toEqual([["already-done", null], ["fewer", "routine PR edits don't need me"]]);
+  });
+
+  // A second tap of the same signal on the same card (a reload shows the pair again) is the same signal, not twice the evidence.
+  it("feedback records one signal of a kind per person and card; another kind, or another person, is its own", async () => {
+    const qitemId = await seedQitem();
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "fewer" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "fewer", annotation: "again" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "more" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "rosa@external", signal: "fewer" });
+    const list = actionLog.listForQitem(qitemId).filter((a) => a.actionVerb === "feedback");
+    expect(list.map((a) => [a.actorSession, a.auditNotes?.signal]).sort()).toEqual([["maya@external", "fewer"], ["maya@external", "more"], ["rosa@external", "fewer"]]);
+  });
+
+  it("feedback takes only a known signal, and never a card that doesn't exist", async () => {
+    const qitemId = await seedQitem();
+    for (const signal of [undefined, "loud", ""]) {
+      await expect(writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal } as never)).rejects.toMatchObject({ code: "signal_required" });
+    }
+    await expect(writeContract.act({ verb: "feedback", qitemId: "qitem-missing", actorSession: "maya@external", signal: "more" })).rejects.toMatchObject({ code: "qitem_not_found" });
+    expect(actionLog.listForQitem(qitemId)).toEqual([]);
+  });
+
   it("annotate rejects unknown qitem instead of creating a ghost audit row", async () => {
     const auditCountBefore = actionLog.countAll();
     try {

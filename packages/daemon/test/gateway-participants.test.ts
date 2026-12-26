@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -8,6 +8,7 @@ import {
   participantsPath, participantsView, readParticipantsFile, removeParticipantEntry, resolveDefaultPerson, updateParticipantsFile,
 } from "../src/domain/gateway/participants.js";
 import { projectHumans } from "../src/domain/gateway/human-registry.js";
+import { writePersonNotes } from "../src/domain/gateway/person-notes.js";
 
 // The participant side file: organizations, groups, readable policy, shared channels and the default person live in
 // gateway/participants.yaml, never in a person's fragment, so a v0.7.0 daemon (which refuses a fragment with any key it
@@ -163,5 +164,19 @@ describe("the participant side file", () => {
     if (!read.ok) throw new Error(read.error);
     expect(read.file.participants["acme-customers"]?.kind).toBe("shared-channel");
     expect(read.file.default).toBe("sarah");
+  });
+  // What OpenRig learned to bring a person sits beside their own hand-written policy, labelled as learned, in the same read agents
+  // already make before contacting them. The participants file itself is never touched (an older daemon keeps reading it).
+  it("lists a person's learned Needs you notes beside their policy, and none for a person without notes", () => {
+    addPerson(home, "maya", "UMAYA");
+    addPerson(home, "rosa", "UROSA");
+    const w = writePersonNotes("maya", { text: "- Bring Maya decisions only she can make.\n", by: "operator-agent@kernel", kind: "distill", reason: "defaults" }, home);
+    expect(w.ok).toBe(true);
+    const view = participantsView(home);
+    if (!view.ok) throw new Error(view.error);
+    const maya = view.participants.find((p) => p.id === "maya")!;
+    expect(maya.notes).toMatchObject({ text: "- Bring Maya decisions only she can make.\n", revision: w.ok ? w.revision : "", last: { kind: "distill", by: "operator-agent@kernel" } });
+    expect(view.participants.find((p) => p.id === "rosa")!.notes).toBeUndefined();
+    expect(existsSync(participantsPath(home)), "notes never write the participants file").toBe(false);
   });
 });

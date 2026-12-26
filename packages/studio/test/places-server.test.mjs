@@ -47,6 +47,7 @@ function fakeDaemon({ rows: init, attention = true, capability = "supported", an
   daemon.post = async (p, body) => {
     posts.push({ p, body });
     if (body.verb === "annotate") return { status: annotateStatus, body: annotateStatus === 200 ? { ok: true } : { message: "refused" } };
+    if (body.verb === "feedback") return { status: 200, body: { ok: true } };
     if (answerStatus !== 200) return { status: answerStatus, body: { message: answerStatus === 409 ? "stale revision" : "answer_not_recorded" } };
     const r = rows.get(body.qitemId);
     if (r.decisionRevision !== body.expectedRevision) return { status: 409, body: { message: "stale revision" } };
@@ -132,7 +133,10 @@ test("Later and Withdraw are the person's own, durable; Withdraw tells the asker
   const refused = fakeDaemon({ answerStatus: 403 });
   assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "withdrawn", reason: "not mine" }, d: refused, cfg })).body.ok, false);
   const w = await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "withdrawn", reason: "Asked twice" }, d, cfg });
-  assert.equal(w.body.ok, true); assert.deepEqual([d.posts.at(-1).body.verb, d.posts.at(-1).body.decision], ["answer", "Declined by Maya: Asked twice"]);
+  // The answer, then the person's own Decline teaches their notes (feedback, with the reason).
+  const sentBack = d.posts.filter((x) => x.body?.verb !== "feedback");
+  assert.equal(w.body.ok, true); assert.deepEqual([sentBack.at(-1).body.verb, sentBack.at(-1).body.decision], ["answer", "Declined by Maya: Asked twice"]);
+  assert.deepEqual(((x) => [x.body.signal, x.body.annotation, x.body.actorSession])(d.posts.at(-1)), ["declined", "Asked twice", "maya@external"]);
   assert.equal(d.rows.get(ASK).state, "done", "Core closed the ask: a no with a reason is an answer"); assert.equal(w.body.tell.told, true);
 });
 
@@ -231,10 +235,10 @@ test("one home in its layer, parked items, already-answered questions, scope and
   const items = await call(needs, { p: "items", url: "http://x/api/places/needs/items", d, cfg });
   assert.equal(items.body.items.find((i) => i.id === PARKED).parked, true);
   const pa = await call(needs, { method: "POST", p: "answer", body: { viewKey: "maya", id: PARKED, revision: "dr1-p", text: "go", operationId: "op-parked0001" }, d, cfg });
-  assert.equal(pa.code, 409); assert.equal(pa.body.outcome, "refused"); assert.match(pa.body.why, /Reply on this card, or in dev-impl.s conversation/); assert.equal(d.posts.length, 0);
+  assert.equal(pa.code, 409); assert.equal(pa.body.outcome, "refused"); assert.match(pa.body.why, /Reply on this card, or in dev-impl.s conversation/); assert.equal(d.posts.filter((x) => x.body?.verb !== "feedback").length, 0, "only the Later's feedback was sent");
   // A stale perspective is redrawn, never acted on.
   const stale = await call(needs, { method: "POST", p: "answer", body: { viewKey: "sam", id: ASK, revision: "dr1-a", choices: { q1: "yes" }, operationId: "op-stale00001" }, d, cfg });
-  assert.equal(stale.code, 409); assert.equal(stale.body.outcome, "changed"); assert.equal(d.posts.length, 0);
+  assert.equal(stale.code, 409); assert.equal(stale.body.outcome, "changed"); assert.equal(d.posts.filter((x) => x.body?.verb !== "feedback").length, 0);
   // Later on an item that waits on nobody (an agent's own row) changes nothing; Bring back needs a record.
   assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: AGENTS_ITEM, layer: "later" }, d, cfg })).code, 409);
   assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: BLOCKED, layer: "current" }, d, cfg })).code, 409);
@@ -242,7 +246,7 @@ test("one home in its layer, parked items, already-answered questions, scope and
   const w1 = await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "withdrawn", reason: "Asked twice" }, d, cfg });
   const w2 = await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "withdrawn", reason: "Asked twice" }, d, cfg });
   assert.equal(w1.body.ok && w2.body.ok, true); assert.equal(d.posts.filter((x) => x.body.verb === "answer").length, 1, "one answer, sent once");
-  assert.match(d.posts[0].body.auditNotes.operationId, /^wd-[0-9a-f]{32}$/);
+  assert.match(d.posts.find((x) => x.body.verb === "answer").body.auditNotes.operationId, /^wd-[0-9a-f]{32}$/);
 });
 
 test("a question Core already holds an answer for isn't sent again", async () => {
@@ -326,4 +330,30 @@ test("the badge: a failed read is unread ('?'), never no badge; nobody chosen co
   assert.equal(await place.badge({ api: async () => ({ count: null }) }), null);
   assert.equal(await place.badge({ api: async () => ({ count: 0 }) }), null);
   assert.equal(await place.badge({ api: async () => ({ count: 2 }) }), 2);
+});
+
+test("what a person does with their own cards teaches their notes: Later, a Decline with its reason, and More or Fewer like this record one signal each in Core", async () => {
+  const cfg = cfgOf();
+  const d = fakeDaemon();
+  const signals = () => d.posts.filter((x) => x.body?.verb === "feedback").map((x) => [x.body.qitemId, x.body.actorSession, x.body.signal, x.body.annotation ?? null]);
+  assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "later" }, d, cfg })).body.ok, true);
+  assert.deepEqual(signals(), [[ASK, "maya@external", "later", null]]);
+  assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "current" }, d, cfg })).body.ok, true);
+  assert.equal(signals().length, 1, "Bring back is no signal");
+  assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "withdrawn", reason: "Not mine to decide" }, d, cfg })).body.ok, true);
+  assert.deepEqual(signals().at(-1), [ASK, "maya@external", "declined", "Not mine to decide"]);
+  // The pair, on any card of theirs, open or closed.
+  const fewer = await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: ASK, signal: "fewer", words: " routine approvals don't need me " }, d, cfg });
+  assert.equal(fewer.code, 200); assert.equal(fewer.body.ok, true);
+  assert.deepEqual(signals().at(-1), [ASK, "maya@external", "fewer", "routine approvals don't need me"]);
+  assert.equal((await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: ASK, signal: "more" }, d, cfg })).body.ok, true);
+  assert.equal((await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: ASK, signal: "later" }, d, cfg })).code, 400, "only More or Fewer here");
+  assert.equal((await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: BLOCKED, signal: "fewer" }, d, cfg })).code, 409, "not a card of theirs");
+  // Someone acting in another person's view doesn't teach that person's notes.
+  const n = signals().length;
+  const visitor = { owner: true, name: "Rosa", entityId: "maya", actorEntityId: null, admittedEmail: "rosa@example.com" };
+  const otherPerson = { owner: true, name: "Rosa", entityId: "maya", actorEntityId: "rosa" };
+  await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: ASK, signal: "fewer" }, viewer: otherPerson, d, cfg });
+  await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: ASK, signal: "fewer" }, viewer: visitor, d, cfg });
+  assert.equal(signals().length, n);
 });

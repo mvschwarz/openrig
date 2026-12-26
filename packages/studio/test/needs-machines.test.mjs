@@ -422,8 +422,9 @@ test("home's own ask: Withdraw answers with Core's revision, the asker is told, 
   await call(f.d, cfg, { p: "items" });
   const r = await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "withdrawn", reason: "Plan changed" } });
   assert.equal(r.code, 200, JSON.stringify(r.body));
-  const wd = f.posts.at(-1);
+  const wd = f.posts.filter((x) => x.verb !== "feedback").at(-1);
   assert.deepEqual([wd.verb, wd.hostId, wd.decision, wd.expectedRevision], ["answer", undefined, "Declined by maya: Plan changed", "r1"]);
+  assert.equal(f.posts.at(-1).signal, "declined", "Maya's own Decline of her own card teaches her notes");
   assert.deepEqual(r.body.tell, { told: true, name: "lead" });
   assert.equal(f.home.get(HOME).state, "done", "Core closed the ask");
   assert.equal((await call(f.d, cfg, { p: "items" })).body.counts.withdrawn, 1, "the sidebar still counts the person's closed decline");

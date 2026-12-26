@@ -21,6 +21,8 @@ import { postOpenAsks } from "../domain/gateway/slack/open-asks.js";
 import { DispatchBuffer } from "../domain/gateway/dispatch-buffer.js";
 import { OPENRIG_HOME, getOpenRigHome } from "../openrig-compat.js";
 import { loadHumanRegistry } from "../domain/gateway/human-registry.js";
+import { readPersonNotes, undoPersonNotes, writePersonNotes } from "../domain/gateway/person-notes.js";
+import { personSignals } from "../domain/gateway/person-signals.js";
 import { participantsJsonView, sharedChannelAddresses } from "../domain/gateway/participants.js";
 import { resolvePrimaryRelayBinding, type RelayPayloadCarry } from "../domain/gateway/relay-outbound.js";
 import { resolveSecret } from "../domain/gateway/slack/secrets.js";
@@ -50,6 +52,9 @@ interface SubsystemHandle {
   acceptForwarded?: (env: unknown) => Promise<{ status: string; reason?: string } | null>;
   releaseOutboundKey?: (key: string) => void;
 }
+
+/** A notes or signals request for someone the registry doesn't have, in words the CLI prints as they are. */
+const notFoundWords = (entityId: string) => `"${entityId}" isn't a person here. See who is with: rig gateway human list`;
 
 export function gatewayRoutes(opts: {
   home?: string;
@@ -288,6 +293,83 @@ export function gatewayRoutes(opts: {
     ({ ended: quiet.end(entityId, { endedBy: actor, now: at }) })));
   app.post("/human/:entityId/quiet/clear", quietRoute("clearing quiet hours", ({ quiet, entityId, actor, at }) =>
     ({ cleared: quiet.clear(entityId, { clearedBy: actor, now: at }) })));
+
+  // A person's Needs you notes (person-notes.ts): what OpenRig learned to bring them. Read by anyone (routing, not a wall); written by
+  // the person's own edit (Studio's What I bring you) or a distill (the Operator), and undone one change at a time. Whose edit it is
+  // comes from who's acting, never from the body. A change by anyone but the person tells them once, as an update in Needs you.
+  const notesRoute = (verb: string, handler: (input: { entityId: string; actor: string; body: Record<string, unknown>; home: string; nameOf: (session: string) => string }) =>
+    ReturnType<typeof writePersonNotes> & { kind?: string }) =>
+    async (c: import("hono").Context) => {
+      const entityId = c.req.param("entityId") ?? "";
+      const home = opts.home ?? OPENRIG_HOME;
+      const registry = loadHumanRegistry(home);
+      if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
+      if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
+      if (c.req.method === "GET") {
+        const read = readPersonNotes(entityId, home);
+        return read.ok ? c.json(read) : c.json({ ok: false, error: read.code, message: read.error }, read.code === "bad_id" ? 400 : 503);
+      }
+      const body = ((await c.req.json<Record<string, unknown>>().catch(() => ({}))) ?? {}) as Record<string, unknown>;
+      const identity = requireSenderIdentity(c, { verb, bodyClaim: typeof body.actor === "string" ? body.actor : null });
+      if (!identity.ok) return identity.response;
+      const actor = identity.session;
+      // Who someone is, in words: a person by their name, anyone else by their seat's name.
+      const nameOf = (session: string) => {
+        const id = /^(.+)@external$/.exec(session)?.[1];
+        return (id && registry.entities.find((e) => e.entityId === id)?.displayName) || session.split("@")[0] || session;
+      };
+      const result = handler({ entityId, actor, body, home, nameOf });
+      if (!result.ok) {
+        const status = result.code === "stale" || result.code === "nothing_to_undo" ? 409 : result.code === "too_long" ? 413 : result.code === "bad_id" ? 400 : 503;
+        return c.json({ ok: false, error: result.code, message: result.error }, status);
+      }
+      // The update's id; false when it couldn't be filed (the change stands, and the one making it is told to tell them another way);
+      // null when nobody needs telling (the person's own change, or nothing changed).
+      let told: string | false | null = null;
+      const person = `${entityId}@external`;
+      if (result.changed && actor !== person) {
+        const queue = c.get("queueRepo" as never) as Pick<QueueRepository, "create"> | undefined;
+        const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.replace(/\s+/g, " ").trim().slice(0, 300) : `${nameOf(actor)} changed what I bring you.`;
+        try {
+          const row = await queue?.create({ sourceSession: actor, destinationSession: person, humanIntent: "update", summary: reason,
+            body: `Changed by ${nameOf(actor)}. Undo it here, or change it yourself in What I bring you.`,
+            tags: ["person-notes", `person-notes-revision:${result.revision}`] });
+          told = row?.qitemId ?? false;
+        } catch { told = false; }
+      }
+      return c.json({ ok: true, entityId, changed: result.changed, revision: result.revision, previous: result.previous, ...(result.kind ? { kind: result.kind } : {}), told });
+    };
+  app.get("/human/:entityId/notes", notesRoute("reading notes", () => { throw new Error("unreachable"); }));
+  app.put("/human/:entityId/notes", notesRoute("writing a person's notes", ({ entityId, actor, body, home }) => {
+    // The person's own edit only when the person is acting; a distill when the one writing says so (the needs-notes skill's --distill);
+    // anyone else's change is their edit, recorded as theirs.
+    const kind = actor === `${entityId}@external` ? "person" as const : body.kind === "distill" ? "distill" as const : "edit" as const;
+    return { ...writePersonNotes(entityId, { text: typeof body.text === "string" ? body.text : "", by: actor, kind,
+      reason: typeof body.reason === "string" ? body.reason : "", expect: typeof body.expect === "string" ? body.expect : undefined,
+      archive: typeof body.archive === "string" ? body.archive : undefined }, home), kind };
+  }));
+  app.post("/human/:entityId/notes/undo", notesRoute("undoing a change to a person's notes", ({ entityId, actor, body, home, nameOf }) =>
+    undoPersonNotes(entityId, { of: typeof body.of === "string" ? body.of : "", by: actor, nameOf }, home)));
+
+  // What a person did with their cards (person-signals.ts), for the distill of their notes: since `since`, else since the notes last
+  // changed (what's new since the last distill), else the last 30 days. Titles and the person's own words, never a card's body.
+  app.get("/human/:entityId/signals", (c) => {
+    const entityId = c.req.param("entityId") ?? "";
+    const db = c.get("db" as never) as Database.Database | undefined;
+    if (!db) return c.json({ error: "signals_unavailable", message: "The daemon's database isn't available to this route." }, 503);
+    const home = opts.home ?? OPENRIG_HOME;
+    const registry = loadHumanRegistry(home);
+    if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
+    if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
+    const asked = c.req.query("since");
+    const notes = readPersonNotes(entityId, home);
+    // The later of the last change and the last look (a distill that kept the notes as they were has seen what came before it).
+    const lastLook = notes.ok ? [notes.last?.at, notes.observedAt].filter((t): t is string => typeof t === "string").sort().at(-1) : undefined;
+    const since = asked ?? lastLook ?? new Date(now().getTime() - 30 * 86_400_000).toISOString();
+    const result = personSignals(db, entityId, { since, now: now() });
+    if (!result.ok) return c.json({ error: result.code, message: result.error }, 400);
+    return c.json(result);
+  });
 
   // Operating modes for a person: saved modes and the record of applying one. Same person check and actor as quiet
   // hours; applying or ending touches only the person's availability, their quiet window and the modes' own records.

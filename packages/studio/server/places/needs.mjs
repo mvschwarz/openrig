@@ -1058,7 +1058,7 @@ export async function handle(req, res, args) {
 
   // The page names the perspective it was showing (viewKey). If the selected person changed since, the page's Later and Declined would be
   // another person's: the view is stale, so it's redrawn instead (correctness, not a permission).
-  if ((sub === "answer" || sub === "layer" || sub === "reply") && (body.viewKey ?? null) !== (c.person?.entityId ?? null)) return json(res, 409, { ok: false, outcome: "changed", why: "Who you're viewing as changed since this page loaded, so nothing was done. This is the current view." });
+  if ((sub === "answer" || sub === "layer" || sub === "reply" || sub === "feedback") && (body.viewKey ?? null) !== (c.person?.entityId ?? null)) return json(res, 409, { ok: false, outcome: "changed", why: "Who you're viewing as changed since this page loaded, so nothing was done. This is the current view." });
   // An answer or a layer change changes what waits: the served read is dropped, so the next read is Core's.
   // What the write answered decides how the served read follows it (patched when certain, dropped otherwise).
   const said = { code: 0, obj: null }, told = (r, code, obj) => { said.code = code; said.obj = obj; return json(r, code, obj); };
@@ -1074,6 +1074,7 @@ export async function handle(req, res, args) {
     return r;
   }
   if (sub === "reply") return reply(c, body, { daemon, json, res });
+  if (sub === "feedback") return giveFeedback(c, body, { daemon, json, res });
   // A team-recovery card's Dismiss: anyone here hides it for everyone while its cause stays the same (recovery.mjs createConditionHistory).
   if (sub === "recovery-dismiss") {
     if (c.canWrite === false) return json(res, 403, { ok: false, why: "This Studio is read-only, so nothing was dismissed." });
@@ -1663,6 +1664,47 @@ async function ackUpdate(c, id, layer, { json, res }) {
   return json(res, r.ok ? 200 : 503, r.ok ? { ok: true, id, record: r.result } : { ok: false, why: r.why });
 }
 
+/** A person's signal about a card of their own, for their Needs you notes: Core's mission-control feedback verb (more, fewer, later,
+ *  declined, already-done, with their words). Only the person's own act, in their own view, on a card on this machine (the notes and their
+ *  signals are this machine's): anyone else acting there, or another machine's card, teaches nothing. Best effort: a signal that doesn't
+ *  reach Core never undoes the act it came with. @returns {Promise<boolean>} */
+async function recordSignal(c, daemon, { id, to, machine = null, signal, words = null }) {
+  const vp = viewOf(c), own = vp ? personAddress(vp) : null;
+  // Only the person, on a card addressed to them: someone acting on another person's card teaches nobody's notes.
+  if (!own || machine || c.actedBy || c.actor !== own || to !== own || typeof daemon.post !== "function") return false;
+  const said = typeof words === "string" && words.trim() ? words.trim().slice(0, 600) : null;
+  try {
+    const r = await daemon.post("/api/mission-control/action", { verb: "feedback", qitemId: id, actorSession: own, signal, ...(said ? { annotation: said } : {}) });
+    return !!r && r.status >= 200 && r.status < 300;
+  } catch { return false; }
+}
+
+/** The More like this / Fewer like this pair on a card of the person's own, open or closed. */
+async function giveFeedback(c, body, { daemon, json, res }) {
+  const { id, signal, words } = body;
+  if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
+  if (signal !== "more" && signal !== "fewer") return json(res, 400, { ok: false, why: "More like this, or fewer?" });
+  if (words !== undefined && words !== null && !(typeof words === "string" && words.length <= 600)) return json(res, 400, { ok: false, why: "Say it in a few words (600 characters at most)." });
+  const vp = viewOf(c), own = vp ? personAddress(vp) : null;
+  if (!own) return json(res, 409, { ok: false, outcome: "changed", why: FEEDBACK_WORDS.noView });
+  if (c.actedBy || c.actor !== own) return json(res, 403, { ok: false, why: FEEDBACK_WORDS.notYours(vp.name || vp.entityId) });
+  const mm = machineIn(body); if (!mm.ok || mm.machine) return json(res, 400, { ok: false, why: FEEDBACK_WORDS.otherMachine });
+  const now = await current(c, daemon, id, null);
+  if (!now.row) return json(res, now.gone ? 404 : 503, { ok: false, why: now.gone ? "This item isn't there any more." : "This item couldn't be read, so nothing was recorded." });
+  if (now.row.destinationSession !== own) return json(res, 409, { ok: false, outcome: "changed", why: FEEDBACK_WORDS.notTheirCard });
+  if (!(await recordSignal(c, daemon, { id, to: now.row.destinationSession, signal, words }))) return json(res, 502, { ok: false, why: FEEDBACK_WORDS.notRecorded });
+  return json(res, 200, { ok: true, id, signal });
+}
+
+/** The pair's refusals (the pair's own words are the page's, TEACH_WORDS). */
+export const FEEDBACK_WORDS = {
+  noView: "Choose who you are in the account menu, so this goes into your own notes.",
+  notYours: (/** @type {string} */ name) => `Only ${name} can say what to bring them.`,
+  otherMachine: "This card is on another machine, so its notes are kept there.",
+  notTheirCard: "This card isn't addressed to you, so it doesn't teach your notes.",
+  notRecorded: "That wasn't recorded. Try again in a moment.",
+};
+
 /** How many layer changes made for someone else are kept (Later, Bring back, Withdraw with actedBy). */
 const LAYER_LOG_MAX = 200;
 async function setLayer(c, body, { daemon, json, res }) {
@@ -1744,6 +1786,8 @@ async function setLayer(c, body, { daemon, json, res }) {
     return { data: { ...d, byPerson, ...(layerLog ? { layerLog } : {}) }, result: mine[key] ?? { layer: "current", at } };
   });
   if (!r.ok) return json(res, 503, { ok: false, why: r.why });
+  // Later and a Decline teach the person's notes (Bring back takes nothing back: it's no signal).
+  if (layer !== "current") await recordSignal(c, daemon, { id, to: now.row?.destinationSession, machine: mm.machine, signal: layer === "later" ? "later" : "declined", words: layer === "withdrawn" ? reason : null });
   return json(res, 200, { ok: true, id, record: r.result, ...(tell ? { tell } : {}) });
 }
 

@@ -1,0 +1,201 @@
+// Settings › What I bring you: a person's Needs you notes (what OpenRig learned to bring them), read and changed by anyone here, each change
+// recorded as the one who made it (the host's notes calls: fixed paths, that person's own session). The person is told of anyone else's
+// change and can undo it. Names are invented.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createSettings, NOTES_WORDS } from "../server/places/settings.mjs";
+
+const participants = { ok: true, participants: [
+  { id: "maya", kind: "person", displayName: "Maya", notes: { text: "## Bring me\n- Refunds over $500.\n", revision: "abc123", bytes: 34, last: { at: "2026-12-26T01:00:00.000Z", by: "operator-agent@kernel", kind: "distill", reason: "I'll bring refunds over $500 at once." } } },
+  { id: "rosa", kind: "person", displayName: "Rosa" },
+  { id: "ops", kind: "shared-channel", displayName: "#ops" },
+] };
+const mayaNotes = { ok: true, personId: "maya", text: participants.participants[0].notes.text, revision: "abc123", bytes: 34, last: participants.participants[0].notes.last,
+  history: [{ revision: "old111", at: "2026-12-20T00:00:00.000Z", by: "maya@external", kind: "person", reason: "", text: "- Refunds.\n" }] };
+
+function core({ put = { status: 200, body: { ok: true, changed: true, revision: "def456", previous: "abc123" } }, undo = { status: 200, body: { ok: true, changed: true, revision: "old111", previous: "abc123" } } } = {}) {
+  const calls = [];
+  return { calls, get: async (p) => { calls.push(["GET", p]); return p === "/api/gateway/participants" ? { status: 200, body: participants }
+      : p === "/api/gateway/human/maya/notes" ? { status: 200, body: mayaNotes } : p === "/api/gateway/human/rosa/notes" ? { status: 200, body: { ok: true, personId: "rosa", text: "", revision: "", bytes: 0, last: null, history: [] } } : { status: 404, body: null }; },
+    notes: { put: async (id, body, session) => { calls.push(["PUT", id, body, session]); return put; }, undo: async (id, of, session) => { calls.push(["UNDO", id, of, session]); return undo; } } };
+}
+const run = async (method, path, { daemon = core(), viewer = { entityId: "maya", name: "Maya" }, body = null, writes = true } = {}) => {
+  let out = null;
+  const handled = await createSettings()({ method }, null, { path, daemon, viewer, cfg: { writes }, readBody: async () => JSON.stringify(body), json: (code, b) => { out = { code, body: b }; } });
+  return { handled, ...out, calls: daemon.calls };
+};
+
+test("What I bring you: my notes, their last change and history, and everyone here whose notes can be read", async () => {
+  const r = await run("GET", "/notes");
+  assert.equal(r.code, 200);
+  assert.deepEqual(r.body.me, { id: "maya", name: "Maya" });
+  assert.deepEqual(r.body.people, [{ id: "maya", name: "Maya", hasNotes: true }, { id: "rosa", name: "Rosa", hasNotes: false }], "people only, never a shared channel");
+  assert.equal(r.body.person.id, "maya"); assert.equal(r.body.canEdit, true);
+  assert.equal(r.body.notes.revision, "abc123"); assert.equal(r.body.notes.history.length, 1);
+  const other = await run("GET", "/notes/rosa");
+  assert.equal(other.body.person.id, "rosa"); assert.equal(other.body.canEdit, true, "anyone here can read and change anyone's notes, as themselves");
+  assert.equal((await run("GET", "/notes/nobody")).code, 404);
+  assert.equal((await run("GET", "/notes", { viewer: { owner: true } })).body.me, null, "nobody chosen: the list, and no notes of one's own");
+});
+
+test("saving: the person's own edit, as them, from the revision they read; a stale one says so and keeps their words", async () => {
+  const ok = await run("POST", "/notes/save", { body: { person: "maya", text: "- Refunds over $1000.\n", expect: "abc123" } });
+  assert.equal(ok.code, 200); assert.equal(ok.body.ok, true); assert.equal(ok.body.revision, "def456");
+  assert.deepEqual(ok.calls.find((c) => c[0] === "PUT"), ["PUT", "maya", { text: "- Refunds over $1000.\n", expect: "abc123" }, "maya@external"]);
+  const stale = await run("POST", "/notes/save", { daemon: core({ put: { status: 409, body: { ok: false, error: "stale" } } }), body: { person: "maya", text: "x", expect: "abc123" } });
+  assert.equal(stale.code, 409); assert.equal(stale.body.why, NOTES_WORDS.stale);
+  const tooLong = await run("POST", "/notes/save", { daemon: core({ put: { status: 413, body: { ok: false, error: "too_long" } } }), body: { person: "maya", text: "x", expect: "abc123" } });
+  assert.equal(tooLong.body.why, NOTES_WORDS.tooLong);
+});
+
+test("anyone here acting as a person changes anyone's notes, recorded as themselves; a visitor, or a read-only Studio, can't", async () => {
+  // Rosa changes Maya's notes: sent as Rosa (Core records it as her edit and tells Maya, with Undo), never as Maya.
+  const rosa = await run("POST", "/notes/save", { viewer: { entityId: "maya", actorEntityId: "rosa" }, body: { person: "maya", text: "- Refunds go to Rosa.\n", expect: "abc123" } });
+  assert.equal(rosa.code, 200); assert.deepEqual(rosa.calls.find((c) => c[0] === "PUT"), ["PUT", "maya", { text: "- Refunds go to Rosa.\n", expect: "abc123" }, "rosa@external"]);
+  const undo = await run("POST", "/notes/undo", { viewer: { entityId: "maya", actorEntityId: "rosa" }, body: { person: "maya", of: "abc123" } });
+  assert.deepEqual(undo.calls.find((c) => c[0] === "UNDO"), ["UNDO", "maya", "abc123", "rosa@external"]);
+  // Someone this Studio can't name (a visitor) records nothing.
+  const visitor = await run("POST", "/notes/save", { viewer: { entityId: "maya", actorEntityId: null, admittedEmail: "rosa@example.com" }, body: { person: "maya", text: "x", expect: "abc123" } });
+  assert.equal(visitor.code, 403); assert.equal(visitor.body.why, NOTES_WORDS.noActor); assert.equal(visitor.calls.filter((c) => c[0] === "PUT").length, 0);
+  assert.equal((await run("GET", "/notes/rosa", { viewer: { entityId: "maya", actorEntityId: null } })).body.canEdit, false);
+  assert.equal((await run("POST", "/notes/save", { writes: false, body: { person: "maya", text: "x", expect: "abc123" } })).code, 403);
+  assert.equal((await run("POST", "/notes/save", { body: { person: "maya", text: 5, expect: "abc123" } })).code, 400);
+});
+
+test("undo: the current change, by its revision, as the person; anything else says why", async () => {
+  const ok = await run("POST", "/notes/undo", { body: { person: "maya", of: "abc123" } });
+  assert.equal(ok.body.ok, true); assert.deepEqual(ok.calls.find((c) => c[0] === "UNDO"), ["UNDO", "maya", "abc123", "maya@external"]);
+  const gone = await run("POST", "/notes/undo", { daemon: core({ undo: { status: 409, body: { ok: false, error: "stale" } } }), body: { person: "maya", of: "abc123" } });
+  assert.equal(gone.code, 409); assert.equal(gone.body.why, NOTES_WORDS.undoStale);
+});
+
+// The page (web/places/settings/notes.mjs) and its route.
+import settingsPlace from "../web/places/settings/index.mjs";
+import { bringTpl, BRING_WORDS, doneWords } from "../web/places/settings/notes.mjs";
+import { toHtml } from "./browser/tpl-string.mjs";
+
+test("the route: /notes is mine, /notes/<id> someone's; the machines' pages are as before", () => {
+  assert.deepEqual(settingsPlace.parse(["notes"]), { notes: true });
+  assert.deepEqual(settingsPlace.parse(["notes", "rosa"]), { notes: "rosa" });
+  assert.equal(settingsPlace.href({ notes: true }), "/notes"); assert.equal(settingsPlace.href({ notes: "rosa" }), "/notes/rosa");
+  assert.deepEqual(settingsPlace.parse(["m", "station-b"]), { machine: "station-b" }); assert.deepEqual(settingsPlace.parse([]), {});
+});
+
+const st = (o = {}) => ({ editing: false, busy: false, said: null, draft: null, open: new Set(), href: (id) => `/settings/notes/${id}`, ...o });
+const page = (o = {}) => ({ ok: true, me: { id: "maya", name: "Maya" }, people: [{ id: "maya", name: "Maya", hasNotes: true }, { id: "rosa", name: "Rosa", hasNotes: false }],
+  person: { id: "maya", name: "Maya" }, canEdit: true, notes: { ...mayaNotes, history: mayaNotes.history }, ...o });
+
+test("my notes: the text, the last change (who, why) with Undo, Edit, earlier versions, and other people's to read", () => {
+  const h = toHtml(bringTpl(page(), st())).replace(/&#39;/g, "'");
+  assert.match(h, /<h1 class="v2-title">What I bring you<\/h1>/);
+  assert.match(h, /data-bring-notes>## Bring me\n- Refunds over \$500\.\n<\/div>/);
+  assert.match(h, /by operator-agent \(an update from what you did\)\. <q>I'll bring refunds over \$500 at once\.<\/q> <button[^>]*data-bring-undo="abc123"/);
+  assert.match(h, /data-bring-edit>Edit<\/button>/);
+  assert.match(h, /data-bring-version="old111">[^<]*, you \(your own edit\)/);
+  assert.match(h, /<a class="lnk" href="\/settings\/notes\/rosa" data-bring-person="rosa">Rosa<\/a> <span class="muted">\(nothing yet\)<\/span>/);
+});
+
+test("someone else's notes: their name in the title, who can change them, and Edit when I can; empty notes say how they fill", () => {
+  const h = toHtml(bringTpl(page({ person: { id: "rosa", name: "Rosa" }, canEdit: false, notes: { text: "", revision: "", bytes: 0, last: null, history: [] } }), st())).replace(/&#39;/g, "'");
+  assert.match(h, /What OpenRig brings Rosa/); assert.match(h, /Nothing yet for Rosa\./);
+  assert.doesNotMatch(h, /data-bring-edit|data-bring-undo/);
+  assert.doesNotMatch(h, /Only Rosa can/);
+  assert.match(h, new RegExp(BRING_WORDS.readOnlyOf("Rosa").slice(0, 40).replace(/[.*+?^${}()|[\]\\"]/g, "\\$&")));
+  const can = toHtml(bringTpl(page({ person: { id: "rosa", name: "Rosa" }, canEdit: true, notes: { text: "- Bring Rosa refunds.\n", revision: "aaa111", bytes: 22,
+    last: { revision: "aaa111", at: "2026-12-26T01:00:00.000Z", by: "rosa@external", kind: "person", reason: "" }, history: [] } }), st())).replace(/&#39;/g, "'");
+  assert.match(can, /data-bring-edit/); assert.match(can, /Anyone here can change it/);
+  assert.match(can, /by Rosa \(their own edit\)/, "Rosa's own edit, seen by Maya, is hers, not Maya's");
+  assert.match(toHtml(bringTpl(page({ notes: { text: "", revision: "", bytes: 0, last: null, history: [] } }), st())).replace(/&#39;/g, "'"), new RegExp(BRING_WORDS.empty.slice(0, 40).replace(/[.*+?^${}()|[\]\\"]/g, ".")));
+  assert.match(toHtml(bringTpl(page({ person: null, me: null, canEdit: false, notes: null }), st())).replace(/&#39;/g, "'"), /Choose who you are/);
+});
+
+test("editing keeps the person's words after a refused save, with why", () => {
+  const h = toHtml(bringTpl(page(), st({ editing: true, draft: "- My own words\n", said: { text: NOTES_WORDS.stale, bad: true } }))).replace(/&#39;/g, "'");
+  assert.match(h, /role="alert" data-bring-said>Your notes changed since you opened them/);
+  assert.match(h, /data-bring-save/); assert.doesNotMatch(h, /data-bring-undo/, "no Undo while editing");
+});
+
+test("on this computer's own page the host acts as its configured person (actorSession): they edit and undo their own notes, nobody else's", async () => {
+  // The host's real local viewer: no signed-in actor, the configured customer seat as the actor, the pick as the view.
+  const local = (view, session = "maya@external") => ({ entityId: view, viewEntityId: view, actorEntityId: null, actorSession: session, actorLocal: true, name: view });
+  const mine = await run("GET", "/notes", { viewer: local("maya") });
+  assert.equal(mine.body.canEdit, true, "Maya at her own computer edits her own notes");
+  const saved = await run("POST", "/notes/save", { viewer: local("maya"), body: { person: "maya", text: "- Refunds over $1000.\n", expect: "abc123" } });
+  assert.equal(saved.code, 200); assert.deepEqual(saved.calls.find((c) => c[0] === "PUT")?.[3], "maya@external");
+  assert.equal((await run("POST", "/notes/undo", { viewer: local("maya"), body: { person: "maya", of: "abc123" } })).code, 200);
+  // Viewing as Rosa, the change is still Maya's (the person this Studio acts as): recorded as hers, and Rosa is told.
+  assert.equal((await run("GET", "/notes/rosa", { viewer: local("rosa") })).body.canEdit, true);
+  const asMaya = await run("POST", "/notes/save", { viewer: local("rosa"), body: { person: "rosa", text: "x", expect: "" } });
+  assert.equal(asMaya.code, 200); assert.equal(asMaya.calls.find((c) => c[0] === "PUT")?.[3], "maya@external");
+  assert.equal((await run("GET", "/notes", { viewer: local("maya", "human@host") })).body.canEdit, false, "Core's unattributed person is nobody's notes");
+});
+
+test("a save longer than notes can be says so, not that it isn't a person's notes", async () => {
+  const r = await run("POST", "/notes/save", { body: { person: "maya", text: "x".repeat(6145), expect: "abc123" } });
+  assert.equal(r.code, 413); assert.equal(r.body.why, NOTES_WORDS.tooLong);
+  assert.equal(r.calls.filter((c) => c[0] === "PUT").length, 0);
+});
+
+test("a change from outside any seat (a CLI with no sender) reads as someone outside a seat, never a raw placeholder", () => {
+  const h = toHtml(bringTpl(page({ notes: { ...mayaNotes, last: { ...mayaNotes.last, by: "<unknown sender>", kind: "distill" } } }), st())).replace(/&#39;/g, "'");
+  assert.match(h, /by someone outside a seat \(an update from what you did\)/);
+  assert.doesNotMatch(h, /unknown sender/);
+});
+
+test("my own notes I can't change here (viewing as someone this Studio doesn't act as): no promise to change anything, and why, with no Edit or Undo", () => {
+  const h = toHtml(bringTpl(page({ canEdit: false }), st())).replace(/&#39;/g, "'");
+  assert.doesNotMatch(h, /Change anything/);
+  assert.match(h, new RegExp(BRING_WORDS.readOnly.slice(0, 40).replace(/[.*+?^${}()|[\]\\"]/g, "\\$&")));
+  assert.doesNotMatch(h, /data-bring-edit|data-bring-undo/);
+  assert.match(toHtml(bringTpl(page(), st())), /Change anything/, "when I can, the lede still says so");
+});
+
+test("an edit by someone else reads as an edit, with who made it", () => {
+  const h = toHtml(bringTpl(page({ notes: { ...mayaNotes, last: { ...mayaNotes.last, by: "rosa@external", kind: "edit", reason: "Refunds go to me now" } } }), st())).replace(/&#39;/g, "'");
+  assert.match(h, /by Rosa \(an edit\)\. <q>Refunds go to me now<\/q>/, "a person is named by their name, never their id");
+});
+
+test("a malformed address for someone's notes is nobody's notes, never a crash", async () => {
+  const r = await run("GET", "/notes/%E0");
+  assert.equal(r.code, 404); assert.equal(r.body.why, NOTES_WORDS.noPerson);
+});
+
+// The host's notes calls: fixed paths and bodies, sent as a person's own session, the one acting (anyone's notes), never an agent's.
+import http from "node:http";
+import { createHost } from "../server/host.mjs";
+test("the host sends a notes change as the person acting, for anyone's notes; never as an agent or to another path", async (t) => {
+  const sent = [], got = [];
+  const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Maya" }, person: "maya", people: {}, roots: {}, appsRoot: null, dataDir: null };
+  const handler = await createHost(cfg, {
+    fetchImpl: async (u, init) => {
+      const url = new URL(String(u));
+      if (url.pathname.startsWith("/api/gateway/human/")) { sent.push([init.method, url.pathname, init.headers["x-openrig-session"]]); return new Response(JSON.stringify({ ok: true })); }
+      return new Response(JSON.stringify({ humans: [{ entityId: "maya", displayName: "Maya" }] }));
+    },
+    accessGate: null,
+    places: { settings: async (_req, _res, args) => {
+      got.push((await args.daemon.notes.put("maya", { text: "x", expect: "" }, "rosa@external")).status);
+      got.push((await args.daemon.notes.undo("maya", "abc", "maya@external")).status);
+      got.push((await args.daemon.notes.put("maya", { text: "x", expect: "" }, "dev-build@greystone")).status);
+      got.push((await args.daemon.notes.put("../x", { text: "x", expect: "" }, "rosa@external")).status);
+      return args.json(200, { ok: true });
+    } },
+  });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close()); cfg.port = server.address().port;
+  await fetch(`http://127.0.0.1:${cfg.port}/api/places/settings/`);
+  assert.deepEqual(got, [200, 200, 403, 403]);
+  assert.deepEqual(sent, [["PUT", "/api/gateway/human/maya/notes", "rosa@external"], ["POST", "/api/gateway/human/maya/notes/undo", "maya@external"]]);
+});
+
+// A teammate's change whose update to the person couldn't be filed: saved, and said, never a plain "Saved." beside "is told each time".
+test("a change the person couldn't be told of says so, and tells the one who made it to tell them", async () => {
+  const r = await run("POST", "/notes/save", { viewer: { entityId: "maya", actorEntityId: "rosa" },
+    daemon: core({ put: { status: 200, body: { ok: true, changed: true, revision: "def456", previous: "abc123", told: false } } }), body: { person: "maya", text: "x", expect: "abc123" } });
+  assert.equal(r.code, 200); assert.equal(r.body.told, false);
+  assert.equal((await run("POST", "/notes/save", { body: { person: "maya", text: "x", expect: "abc123" } })).body.told, null, "nobody to tell: null");
+  assert.equal(doneWords({ ok: true, told: false }, "Maya", BRING_WORDS.saved), BRING_WORDS.notTold("Maya"));
+  assert.equal(BRING_WORDS.notTold("Maya"), "Saved, but Maya couldn't be told just now. Tell them yourself.");
+  assert.equal(doneWords({ ok: true, told: "qitem-1" }, "Maya", BRING_WORDS.saved), BRING_WORDS.saved);
+  assert.equal(doneWords({ ok: true, told: null }, "Maya", BRING_WORDS.undone), BRING_WORDS.undone);
+});

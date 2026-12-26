@@ -142,6 +142,8 @@ test("Decline on someone else's card names who declined, for whom; it goes as th
   assert.equal(r.code, 200, JSON.stringify(r.body));
   const sent = posts.at(-1)[1];
   assert.equal(sent.decision, "Declined by Sam for Maya: Not now"); assert.equal(sent.actorSession, "sam@external");
+  // Someone else's Decline teaches nobody's notes: no feedback act, as Sam or anyone, on Maya's card.
+  assert.equal(posts.filter(([p, b]) => p === "/api/mission-control/action" && b.verb === "feedback").length, 0);
   assert.equal(WITHDRAW_WORDS.decision("Maya", "Not now"), "Declined by Maya: Not now", "your own: no 'for'");
   // A visitor's Decline names their email.
   const w2 = world(t); const c2 = (await w2.call("items", VISITOR)).body.items.find((/** @type {any} */ i) => i.for?.id === "sam");
