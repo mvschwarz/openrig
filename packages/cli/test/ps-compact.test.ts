@@ -859,6 +859,29 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // A seat recorded running whose tmux server doesn't answer: "no answer" in the narrow cells, "not answering" as its
+  // reason, and a Terminal line in place of the liveness one.
+  it("shows a seat whose tmux server doesn't answer as not answering, not running and not merely unconfirmed", async () => {
+    const at = "2026-12-24T06:03:30.000Z";
+    const node = { ...makeFatNode("rig-a", "openrig-build", "ops.frozen", { lifecycleState: "not_answering", activityState: "unknown", activityReason: "tmux_unavailable" }), storedSessionStatus: "running",
+      identityVerdict: { verdict: "tmux_unavailable", reason: "tmux_not_answering", observedAt: at } };
+    RIG_A_NODES.push(node as unknown as typeof RIG_A_NODES[number]);
+    try {
+      for (const view of [[], ["--full"]]) {
+        const { logs } = await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        });
+        const out = logs.join("\n");
+        const row = out.split("\n").find((line) => line.includes("ops-frozen@"))!;
+        expect(row).toContain("no answer");
+        expect(row).toContain("not answering");
+        expect(row).not.toMatch(/\brunning\b|\brun\b|liveness unconfirmed/);
+        expect(out).toContain(`Terminal (ops-frozen@openrig-build): not answering: recorded running, but its tmux server gave no answer at the last check (${at}). Nothing can be typed into it until it answers.`);
+        expect(out).not.toContain("Liveness (ops-frozen@");
+      }
+    } finally { RIG_A_NODES.pop(); }
+  });
+
   // Slice 60: Hermes was killed and its pane's shell lived on; the seat read "run" before and after. The daemon's
   // agentLiveness shows it beside the unchanged lifecycle, and an ordinary seat's row stays as it was.
   it("shows a running seat's agent as not verified beside its lifecycle, and leaves an ordinary seat alone", async () => {

@@ -656,6 +656,22 @@ describe("Ps CLI", () => {
     expect(output).toContain("att");
   });
 
+  // A rig whose seats' tmux server doesn't answer says so in words, never "running", and its cells aren't cut.
+  it("ps reads a rig whose tmux server doesn't answer as not answering, uncut, beside a running rig", async () => {
+    psData = [
+      { rigId: "rig-1", name: "running-rig", nodeCount: 2, runningCount: 2, status: "running", lifecycleState: "running", uptime: "2h", latestSnapshot: null },
+      { rigId: "rig-2", name: "frozen-rig", nodeCount: 3, runningCount: 0, status: "not_answering", lifecycleState: "not_answering", uptime: null, latestSnapshot: null },
+    ];
+    const { logs } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "ps", "--include-archived"]);
+    });
+    const row = logs.join("\n").split("\n").find((line) => line.includes("frozen-rig"))!;
+    expect(row).toMatch(/\bnot answering\s+not answering\b/);
+    expect(row).not.toContain("…");
+    expect(row).not.toMatch(/\brunning\b/);
+    expect(logs.join("\n").split("\n").find((line) => line.includes("running-rig"))).toMatch(/\brunning\s+run\b/);
+  });
+
   it("ps --json includes lifecycleState in rig entries", async () => {
     psData = [
       { rigId: "rig-1", name: "test", nodeCount: 1, runningCount: 0, status: "stopped", lifecycleState: "recoverable", uptime: null, latestSnapshot: "5m ago" },

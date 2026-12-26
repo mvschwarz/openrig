@@ -1,7 +1,10 @@
 import { exec, execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { getDefaultOpenRigPath } from "../openrig-compat.js";
+import { FENCED_WRITE_COMMANDS, TMUX_DEADLINE_MARK, tmuxExecTimeoutMs } from "./tmux-diagnostics.js";
 import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import type { ArgvExecFn, ExecFn } from "./tmux.js";
 import { mayStartTmuxServer, reportTmuxServerLimit, startsServerOnly, TMUX_SERVER_LIMIT_PREFIX, TMUX_SERVER_NO_SESSION_BUS,
@@ -11,11 +14,7 @@ const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 // exec's 1 MiB default holds about a dozen 1000-line panes; a batched capture chains 24 (#161). A bound, not an allocation.
 export const TMUX_MAX_BUFFER = 64 * 1024 * 1024;
-export const TMUX_EXEC_TIMEOUT_MS = 30_000;
-// Read at each call, so a test can end a stalled client in a fraction of a second instead of waiting out the real deadline.
-let execTimeoutMs = TMUX_EXEC_TIMEOUT_MS;
-/** Test seam: replace the execution deadline, or restore the default with no argument. */
-export function setTmuxExecTimeoutMs(ms: number = TMUX_EXEC_TIMEOUT_MS): void { execTimeoutMs = ms; }
+export { setTmuxExecTimeoutMs, TMUX_ANSWER_CHECK_MS, TMUX_EXEC_TIMEOUT_MS, tmuxAnswerCheckMs } from "./tmux-diagnostics.js";
 
 // The first client seeds tmux's global environment. Seat credentials still arrive through
 // the explicit per-session config channel, never through the daemon's ambient credentials.
@@ -23,21 +22,83 @@ function tmuxClientEnvironment(): NodeJS.ProcessEnv {
   return withoutTmuxCredentialEnv(process.env);
 }
 
-const tmuxExecOptions = () => ({ windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: execTimeoutMs, killSignal: "SIGKILL" as const });
+const tmuxExecOptions = () => ({ windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: tmuxExecTimeoutMs(), killSignal: "SIGKILL" as const });
 
-function warnTmuxDeadline(err: unknown, started: number, argv: string[]): void {
-  const failure = err as { killed?: boolean; signal?: string } | null;
-  if (!failure?.killed || failure.signal !== "SIGKILL" || performance.now() - started < execTimeoutMs) return;
+/** Where the tmux command starts in a client's argv, past the binary and its server flags. */
+function commandIndex(argv: readonly string[]): number {
   let command = 1;
   while (argv[command]?.startsWith("-")) command += ["-L", "-S", "-f", "-c", "-T"].includes(argv[command]!) ? 2 : 1;
+  return command;
+}
+
+function warnTmuxDeadline(err: unknown, started: number, argv: string[], timeoutMs = tmuxExecTimeoutMs()): void {
+  const failure = err as { killed?: boolean; signal?: string } | null;
+  if (!failure?.killed || failure.signal !== "SIGKILL" || performance.now() - started < timeoutMs) return;
+  // Marked for callers (isTmuxDeadlineError): tmux didn't answer this client within its deadline.
+  if (err && typeof err === "object") Object.assign(err, { [TMUX_DEADLINE_MARK]: timeoutMs });
+  // A call with its own shorter deadline is a deliberate quick check; its caller reports what it found.
+  if (timeoutMs < tmuxExecTimeoutMs()) return;
+  const command = commandIndex(argv);
   const paneTarget = argv.indexOf("-t", command + 1);
   const sessionTarget = ["new-session", "detach-client"].includes(argv[command] ?? "") ? argv.indexOf("-s", command + 1) : -1;
   const target = paneTarget >= 0 ? paneTarget : sessionTarget;
   // Name the operation and target, never payloads, environment values or whole command lines.
   console.warn("[tmux] execution deadline exceeded; client killed", {
-    command: argv[command] ?? argv[0], target: target < 0 ? "(server)" : argv[target + 1] ?? "(unknown)", timeoutMs: execTimeoutMs,
+    command: argv[command] ?? argv[0], target: target < 0 ? "(server)" : argv[target + 1] ?? "(unknown)", timeoutMs: tmuxExecTimeoutMs(),
   });
-  if (err instanceof Error) err.message = `tmux did not answer within ${execTimeoutMs / 1000} s and its client was ended; the write may still have happened. Check with rig capture before resending.\n` + err.message;
+  if (err instanceof Error) err.message = `tmux did not answer within ${tmuxExecTimeoutMs() / 1000} s and its client was ended; the write may still have happened. Check with rig capture before resending.\n` + err.message;
+}
+
+const WRITE_FENCE_NAME = "openrig-write-fence";
+
+/** The small file a fenced write's client reads for tmux (in the OpenRig home's `run/tmux-staging`, mode 0600), made
+ *  when missing. Null when it can't be made: the write then goes unfenced, as it did before the fence. */
+function writeFenceFile(): string | null {
+  const path = resolve(getDefaultOpenRigPath(join("run", "tmux-staging", WRITE_FENCE_NAME)));
+  try {
+    if (statSync(path).isFile()) return path;
+  } catch { /* missing: made below */ }
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, "fence\n", { mode: 0o600 });
+    return path;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A paste or key write that runs only while the client sending it is alive. tmux (3.1 and later) has a command client
+ * read a load-buffer file for the server, so a chain that starts with one stops there when that client is gone. A
+ * client killed at its deadline while the server didn't answer has already written its command into the server's
+ * socket, and the server runs it whenever it answers again: a paste the send reported failed, without the Enter it
+ * never sent, or a key long after its moment. Fenced, the server stops that chain at the load-buffer once the client is
+ * gone, so the write doesn't run late (shown on Linux tmux 3.6). It isn't the only safeguard: a client that had already
+ * answered the server's read before it was ended may have left that answer queued, so for a typed Claude Code or Codex
+ * message the next send still reads the box before it types. Where tmux reads the file itself (before 3.1) the fence is
+ * a no-op, and a paste or key write that control mode (OPENRIG_TMUX_CONTROL=1) routes to its control client never comes
+ * here: those writes behave as they did without it. Windows (psmux) is unchanged.
+ */
+function fencedWrite(argv: string[]): string[] {
+  if (process.platform === "win32") return argv;
+  const at = commandIndex(argv);
+  if (!FENCED_WRITE_COMMANDS.has(argv[at] ?? "")) return argv;
+  const fence = writeFenceFile();
+  if (!fence) return argv;
+  const buffer = `openrig_fence_${process.pid}_${randomUUID().replace(/-/g, "")}`;
+  return [...argv.slice(0, at), "load-buffer", "-b", buffer, fence, ";", "delete-buffer", "-b", buffer, ";", ...argv.slice(at)];
+}
+
+/** A failed fenced write's error names the write it was asked for, as an unfenced or control-mode write's does: the fence's
+ *  buffer steps (its buffer name, the fence file's path) are OpenRig's own and say nothing to the caller. tmux's own
+ *  output (execStderr) is kept as it is. */
+function withoutFence(err: unknown, sent: readonly string[], asked: readonly string[]): void {
+  if (sent === asked || !(err instanceof Error)) return;
+  const at = commandIndex(asked);
+  const steps = `${sent.slice(at, at + sent.length - asked.length).join(" ")} `;
+  err.message = err.message.replace(steps, "");
+  const failed = err as { cmd?: unknown };
+  if (typeof failed.cmd === "string") failed.cmd = failed.cmd.replace(steps, "");
 }
 
 /**
@@ -87,6 +148,8 @@ function withExecOutput(err: unknown): unknown {
   if (!(err instanceof Error)) return err;
   const output = extractExecOutput(err);
   const thrown = output && !err.message.includes(output) ? new Error(`${err.message}\n${output}`) : err;
+  const deadline = (err as unknown as Record<string, unknown>)[TMUX_DEADLINE_MARK];
+  if (thrown !== err && deadline !== undefined) Object.assign(thrown, { [TMUX_DEADLINE_MARK]: deadline });
   const stderr = (err as { stderr?: unknown }).stderr;
   return typeof stderr === "string" ? Object.assign(thrown, { execStderr: stderr }) : thrown;
 }
@@ -138,7 +201,8 @@ export const execTmuxCommand: ExecFn = async (cmd: string): Promise<string> => {
  * unchanged argv. Other POSIX commands use a resolved path to avoid libuv's
  * repeated PATH spawns on the event loop. Windows keeps the psmux alias on PATH.
  */
-export const execArgvCommand: ArgvExecFn = async (argv, options): Promise<string> => {
+export const execArgvCommand: ArgvExecFn = async (asked, options): Promise<string> => {
+  const argv = fencedWrite(asked);
   const [bin, ...args] = argv;
   if (!bin) throw new Error("execArgvCommand: empty argv");
   const started = performance.now();
@@ -153,8 +217,10 @@ export const execArgvCommand: ArgvExecFn = async (argv, options): Promise<string
       if(value===undefined)delete env[key];else env[key]=value;
     }
   }
-  const opts = { ...tmuxExecOptions(), env };
+  const opts: ReturnType<typeof tmuxExecOptions> & { env: NodeJS.ProcessEnv; signal?: AbortSignal } = { ...tmuxExecOptions(), env };
   if (options?.timeoutMs !== undefined) opts.timeout = Math.max(1, Math.min(opts.timeout, options.timeoutMs));
+  // Ended early by its caller (the adapter's quick check got no answer): killed with the deadline's signal.
+  if (options?.signal) opts.signal = options.signal;
   const run = async (file: string | null) => {
     const command = process.platform === "win32" ? { file: file ?? bin, args } : tmuxServerStartCommand(mayStartTmuxServer(args) ? bin : file ?? bin, args);
     const result = command.file !== "/bin/sh" && !file
@@ -177,7 +243,8 @@ export const execArgvCommand: ArgvExecFn = async (argv, options): Promise<string
     }
   } catch (err) {
     reportTmuxServerLimit((err as { stderr?: unknown }).stderr);
-    warnTmuxDeadline(err, started, argv);
+    warnTmuxDeadline(err, started, asked, opts.timeout);
+    withoutFence(err, argv, asked);
     throw withExecOutput(err);
   }
 };

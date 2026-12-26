@@ -740,6 +740,17 @@ export class SeatDeliveryGuard {
     } catch { /* Enter already succeeded. */ }
   }
 
+  /** The sender withheld this delivery's Enter after its paste (a prompt opened over it): the paste stays OpenRig's, as
+   *  when the input can't be read before an Enter, so the next delivery recognizes it and submits it first (#2429). */
+  noteEnterWithheld(name: string): void {
+    try {
+      const target = this.maybeTarget(name);
+      const lease = target ? this.scope.getStore()?.get(target.nodeId) : undefined;
+      if (target && lease?.staged && !lease.staged.noAutomaticResubmit)
+        this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
+    } catch { /* No record: the next delivery holds behind the paste, as for a person's input. */ }
+  }
+
   /** Reconciliation is a synchronous DB transaction, not a nested input operation.
    * Refuse rather than waiting on a sender that could itself be awaiting this call.
    * Pending activation and explicit human input protect the same occupant boundary. */

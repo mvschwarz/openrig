@@ -3,7 +3,9 @@ import { Hono } from "hono";
 import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { TMUX_DEADLINE_MARK, TMUX_NOT_ANSWERING_MARK } from "../src/adapters/tmux-diagnostics.js";
 import nativePaste from "./fixtures/claude-paste-footer.json";
+import permissionFrames from "./fixtures/claude-permission-auto-mode.json";
 import { wrapPaneEnvelope } from "../src/lib/pane-envelope.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-enforcer.js";
@@ -739,6 +741,38 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(next).toMatchObject({ ownPasteSubmitted: true, warning: expect.stringContaining("earlier paste") });
     expect(next.sent).not.toBe(true);
     expect(f.submissions).toEqual(["one line"]);
+    expect(f.bodies.a).toBe("");
+  });
+
+  // A prompt that opens while a message is typed must not take its Enter (#5318), but the screen isn't read for it again
+  // on a seat the readiness check read idle. The guard's Enter on its own leftover starts a turn after that reading, and
+  // the turn can open a permission prompt: here Claude Code 2.1.316 draws one in place of the input box as this message
+  // is pasted. The send then says so, as for a busy seat, and its message stays the guard's own paste: once the prompt is
+  // gone, the next delivery submits it first, once, instead of being held behind it.
+  it("a prompt that opens as the next message is pasted, after the guard submitted its own leftover, gets no Enter, and the next delivery submits it (#2429)", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    await leaveOwnPaste(f, "one line");
+    let prompt = false;
+    f.hooks.paste = () => { prompt = true; };
+    const snapshot = vi.mocked(f.tmux.captureComposerSnapshot).getMockImplementation()!;
+    const pane = vi.mocked(f.tmux.capturePaneContent).getMockImplementation()!;
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async (...args) => prompt
+      ? { screen: permissionFrames["2.1.316"], cursor: { x: 0, y: 0, width: 240, height: 60 }, inMode: false } : snapshot(...args));
+    vi.mocked(f.tmux.capturePaneContent).mockImplementation(async (...args) => prompt ? permissionFrames["2.1.316"] : pane(...args));
+    const readiness = vi.spyOn(f.transport as never as { classifySendReadiness: () => Promise<{ state: string }> }, "classifySendReadiness");
+    const next = await f.send("next-wake", "next work", { verify: false });
+    expect(readiness).toHaveBeenCalled();
+    for (const reading of readiness.mock.results) expect(await reading.value).toMatchObject({ state: "idle" });
+    expect(f.submissions).toEqual(["one line"]);
+    expect(f.writes.filter(write => write.startsWith("keys:"))).toHaveLength(1);
+    expect(next).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "target_needs_input", ownPasteSubmitted: true,
+      activity: { state: "needs_input", reason: "permission_prompt" } });
+    readiness.mockRestore();
+    prompt = false; f.hooks.paste = undefined;
+    expect(f.bodies.a).toBe("next work");
+    const later = await f.send("later-wake", "later work", { verify: false });
+    expect(later).toMatchObject({ ok: true, sent: true, ownPasteSubmitted: true });
+    expect(f.submissions).toEqual(["one line", "next work", "later work"]);
     expect(f.bodies.a).toBe("");
   });
 
@@ -2840,6 +2874,25 @@ describe("plain messages held for a draft", () => {
     expect(order).toEqual([1, 2]);
     await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
     expect(f.submissions.filter(s => s.includes("first request") || s.includes("second request"))).toHaveLength(2);
+  });
+
+  // A freeze at the retry's buffer step (load-buffer, before any check or paste) types nothing: the message stays held
+  // and eligible, the pass ends as uncertain rather than as a draft seen, and it goes once tmux answers again, once.
+  it("keeps a held message held and eligible when tmux stops answering at its buffer step, then delivers it once", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    await f.transport.send("worker@test", "first request", { actorSession: "pm@test" });
+    f.bodies.a = "";
+    f.hooks.load = () => {
+      throw Object.assign(new Error("tmux did not answer this call, nor a quick check, so its client was ended after 10 s. The command may still run when tmux answers again."),
+        { [TMUX_DEADLINE_MARK]: 10_000, [TMUX_NOT_ANSWERING_MARK]: { since: "2026-12-25T06:00:00.000Z", cause: "tmux did not answer within 5 s" } });
+    };
+    expect(await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle")).toBe("unknown");
+    expect(held(f).map(r => [r.delivery_state, tagged(r)])).toEqual([["retained", true]]);
+    expect(f.writes).toEqual([]);
+    f.hooks.load = undefined;
+    expect(await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle")).toBe("done");
+    expect(held(f).map(r => r.delivery_state)).toEqual(["delivered"]);
+    expect(f.submissions.filter(s => s.includes("first request"))).toHaveLength(1);
   });
 
   it("keeps them held while the draft stays, typing nothing over it", async () => {

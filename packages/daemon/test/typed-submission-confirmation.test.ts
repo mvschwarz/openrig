@@ -6,6 +6,7 @@
 // hooks' UserPromptSubmit when they run. Before, the next message was pasted onto the leftover and both reached Codex as
 // one turn.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -13,8 +14,10 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, type SendOpts } from "../src/domain/session-transport.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { DeliveryGuardError, SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 
 const SEAT = "dev-impl@my-rig";
+const UNSETTLED_WARNING = "OpenRig's earlier message to 'dev-impl@my-rig' may still be in its input box, unsubmitted (OpenRig couldn't confirm it was submitted, and the box couldn't be read): this message may have joined it.";
 // Codex 0.171.0's footer in an 80-column pane with no client attached (captured on a TEST lane): the status line wraps.
 const CODEX_0171_STATUS = "  gpt-5.1-codex default · ~/project · OpenRig-generated identity context (not a\n  project task): d…";
 const CODEX_0171_HINT_EMPTY = "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view";
@@ -22,6 +25,9 @@ const CODEX_0171_HINT_TYPED = "                                                 
 // A seven-line message in OpenRig's envelope, as the #14 reports sent: Claude draws it as one collapsed label.
 const ENVELOPE = ["From: dev-lead@my-rig", "To: dev-impl@my-rig", "---", "line one of the message", "line two", "line three",
   "Reply with the single word DELTA.", "---", "↩ Reply: rig send dev-lead@my-rig \"...\""].join("\n");
+// Claude Code 2.1.316's permission dialog, drawn in place of the input box (as in claude-dialog-before-enter.test.ts).
+const PERMISSION_PROMPT = (JSON.parse(readFileSync(new URL("./fixtures/claude-permission-auto-mode.json", import.meta.url), "utf8")) as
+  Record<string, string>)["2.1.316"]!;
 
 type Seat = {
   runtime?: string;
@@ -35,6 +41,10 @@ type Seat = {
   draft?: string;
   /** When a writable tmux client was last active (epoch ms), or null when none is attached. */
   clientActivity?: () => number | null;
+  /** How many of the next Enters fail as a killed tmux client's does (nothing submitted). */
+  failedEnters?: number;
+  /** The transport's clock, when a test needs to place a person's activity between its reads. */
+  now?: () => Date;
 };
 
 describe("a typed message to a Claude seat counts as taken on Claude's own report (#14)", () => {
@@ -42,7 +52,8 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
   beforeEach(() => { db = createFullTestDb(); });
   afterEach(() => { db.close(); });
 
-  function seat({ runtime = "claude-code", lost = 0, reports = true, otherHook = false, draft = "", clientActivity = () => null }: Seat = {}) {
+  function seat({ runtime = "claude-code", lost = 0, reports = true, otherHook = false, draft = "", clientActivity = () => null,
+    failedEnters = 0, now }: Seat = {}) {
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
     const rig = rigRepo.createRig("my-rig");
     const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime });
@@ -51,7 +62,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     sessionRegistry.updateBinding(node.id, { tmuxSession: SEAT });
     const hook = (rawEvent: string) => eventBus.emit({ type: "agent.activity", rigId: rig.id, nodeId: node.id, sessionName: SEAT, runtime,
       activity: { state: "running", reason: rawEvent, evidenceSource: "runtime_hook", sampledAt: new Date().toISOString(), eventAt: new Date().toISOString(), rawEvent } } as never);
-    const state = { composer: draft, lost, pastes: 0, label: "" };
+    const state = { composer: draft, lost, pastes: 0, label: "", failedEnters };
     const submitted: string[] = [];
     const calls: string[] = [];
     // What happens at the seat meanwhile: a caller giving up, or a person at its terminal.
@@ -82,6 +93,11 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
         expect(keys).toEqual(["Enter"]);
         await at.adapterCheck?.();
         try { beforeInput?.(); } catch (error) { return { ok: false as const, code: (error as { code?: string }).code, message: String((error as Error).message) }; }
+        if (state.failedEnters > 0) {
+          state.failedEnters--;
+          calls.push("enter-failed");
+          return { ok: false as const, code: "unknown", message: "tmux did not answer within 30 s and its client was ended" };
+        }
         calls.push("enter");
         at.enter?.();
         if (otherHook) hook("Notification");
@@ -109,7 +125,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const setting: { deliver?: boolean } = {};
     const slept: number[] = [];
     const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, sleep: async (ms) => { slept.push(ms); },
-      deliverOverDraft: () => setting.deliver ?? true });
+      deliverOverDraft: () => setting.deliver ?? true, ...(now ? { now } : {}) });
     return { transport, setting, tmux, submitted, calls, state, hook, at, slept: () => slept.reduce((a, b) => a + b, 0) };
   }
   const send = (s: ReturnType<typeof seat>, text: string, opts?: SendOpts, deliverOverDraft?: () => boolean) => {
@@ -298,6 +314,20 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(s.calls).toEqual(["paste:hello there", "enter", "enter"]);
     expect(s.submitted).toEqual(["hello there"]);
   });
+  // A paste whose Enter failed (its tmux client ended at the deadline), or whose own write was unconfirmed and landed
+  // anyway, is OpenRig's own text in the box: the next send submits it on its own first, never joined to the next ask.
+  it.each([
+    ["an Enter that failed", { failedEnters: 1 }],
+  ] as const)("after %s, the next send submits OpenRig's earlier message on its own first", async (_label, failure) => {
+    const s = seat(failure);
+    const first = await send(s, "check 1: reply pong1v4");
+    expect(first).toMatchObject({ ok: false });
+    expect(s.submitted).toEqual([]);
+    const second = await send(s, "check 2: reply pong2v4");
+    expect(s.submitted).toEqual(["check 1: reply pong1v4", "check 2: reply pong2v4"]);
+    expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
   it("a lost Enter while submitting OpenRig's leftover uses the same confirmation and bounded retries", async () => {
     const s = seat({ lost: 4 });
     expect(await send(s, ENVELOPE, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
@@ -617,6 +647,326 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
     expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
     expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  // A frozen tmux server (a stopped or starved one): the paste's client is ended at its deadline, but a paste that reached
+  // the server before then shows up in the box once it answers. While it doesn't answer, the adapter's quick check says
+  // so (stillNotAnswering), and the box can't be read. Before, each later send was pasted after the first, and one Enter
+  // sent them all as one message.
+  const freeze = (s: ReturnType<typeof seat>) => {
+    const tmux = s.tmux as unknown as { sendText: ReturnType<typeof vi.fn>; capturePaneContent: ReturnType<typeof vi.fn>;
+      stillNotAnswering?: () => Promise<{ since: string; cause: string } | null> };
+    const original = tmux.capturePaneContent.getMockImplementation()!;
+    const f = { frozen: false, queued: "", unreadable: false };
+    tmux.sendText.mockImplementationOnce(async (_target: string, text: string) => {
+      s.calls.push(`paste-timeout:${text.split("\n")[0]}`);
+      f.frozen = true; f.queued = text;
+      return { ok: false as const, code: "send_failed", inputIssued: true,
+        message: "tmux did not answer within 30 s and its client was ended; the write may still have happened." };
+    });
+    tmux.capturePaneContent.mockImplementation(async (target: string, lines?: number) => {
+      if (f.frozen) throw new Error("tmux did not answer within 30 s");
+      if (f.unreadable) return "a screen with no input box on it\n";
+      return original(target, lines);
+    });
+    tmux.stillNotAnswering = async () => f.frozen ? { since: "2026-12-24T06:00:00.000Z", cause: "tmux did not answer within 5 s" } : null;
+    return { f, thaw: (landed: boolean) => { f.frozen = false; if (landed) { s.state.composer += f.queued; s.state.pastes++; } } };
+  };
+
+  it.each(["claude-code", "codex"])("%s: while a timed-out paste may still land, nothing more is typed; once it lands it is sent alone", async (runtime) => {
+    const s = seat({ runtime });
+    const { thaw } = freeze(s);
+    const first = await send(s, "check 1: reply pong1", undefined, () => true);
+    expect(first).toMatchObject({ ok: false, reason: "send_failed", inputPhase: "attempted" });
+    const during = await send(s, "check 2: reply pong2", undefined, () => true);
+    expect(during).toMatchObject({ ok: false, reason: "tmux_unavailable", sent: false, inputPhase: "not_reached" });
+    expect(during.error).toContain("is not answering");
+    expect(during.error).toContain("Nothing was typed into 'dev-impl@my-rig'");
+    expect(s.calls.filter((c) => c.startsWith("paste"))).toEqual(["paste-timeout:check 1: reply pong1"]);
+    thaw(true);
+    const after = await send(s, "check 3: reply pong3", undefined, () => true);
+    expect(s.submitted, JSON.stringify({ runtime, calls: s.calls, after })).toEqual(["check 1: reply pong1", "check 3: reply pong3"]);
+    expect(after).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  it.each(["claude-code", "codex"])("%s: a timed-out paste that never landed is dropped once the box reads clear; the next send goes alone", async (runtime) => {
+    const s = seat({ runtime });
+    const { thaw } = freeze(s);
+    await send(s, "check 4: reply pong4", undefined, () => true);
+    thaw(false);
+    const after = await send(s, "check 5: reply pong5", undefined, () => true);
+    expect(s.submitted, JSON.stringify({ runtime, calls: s.calls, after })).toEqual(["check 5: reply pong5"]);
+    expect(after).toMatchObject({ ok: true });
+    expect(after.ownPasteSubmitted).toBeUndefined();
+  });
+
+  it("a person's own draft after a timed-out paste that never landed still follows the draft rules", async () => {
+    const s = seat();
+    const { thaw } = freeze(s);
+    await send(s, "check 6: reply pong6", undefined, () => false);
+    thaw(false); s.state.composer = "I am typing";
+    const after = await send(s, "check 7: reply pong7", undefined, () => false);
+    expect(after).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(s.submitted).toEqual([]);
+  });
+
+  // A person's draft that is exactly the message's text, with drafts delivered: a freeze leaves the paste unconfirmed,
+  // but the box held text before it, so the text there isn't taken for OpenRig's. Switched to refuse, the next send is
+  // refused over it with no key pressed; back on deliver, a send joins it as a draft and says so.
+  it.each(["claude-code", "codex"])("%s: a person's draft that is exactly a timed-out paste's text gets no Enter as OpenRig's", async (runtime) => {
+    const draft = "check 15: reply pong15";
+    const s = seat({ runtime, draft });
+    const { thaw } = freeze(s);
+    expect(await send(s, draft, undefined, () => true)).toMatchObject({ ok: false, reason: "send_failed", inputPhase: "attempted" });
+    thaw(false);
+    const refused = await send(s, "check 16: reply pong16", undefined, () => false);
+    expect(refused, JSON.stringify({ runtime, calls: s.calls, refused })).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(s.submitted).toEqual([]);
+    expect(s.calls).toEqual([`paste-timeout:${draft}`]);
+    const joined = await send(s, "check 17: reply pong17", undefined, () => true);
+    expect(s.submitted).toEqual([`${draft}check 17: reply pong17`]);
+    expect(joined.ownPasteSubmitted).toBeUndefined();
+    expect(joined.warning).toContain("had a draft at its prompt and transport.draft_delivery is deliver");
+  });
+
+  // The box read clear, then, before the paste, a person typed the message's exact text; the paste timed out and never
+  // landed. Their activity came after that clear read, so the text isn't OpenRig's: no Enter is pressed on it, even when
+  // the activity was more than a second before the paste itself.
+  it("a person who types the exact text between the clear read and a paste that never lands gets no Enter as OpenRig's", async () => {
+    const text = "check 18: reply pong18";
+    const start = Date.parse("2026-12-25T12:00:00.000Z");
+    let clock = start;
+    const s = seat({ now: () => new Date(clock), clientActivity: () => start + 500 });
+    const tmux = s.tmux as unknown as { sendText: ReturnType<typeof vi.fn> };
+    let firstRead = true;
+    // The clear read happens at the start; the paste two seconds later.
+    // The input-box read is the full-screen capture (no line count); the readiness read before it takes the last rows.
+    s.at.capture = (lines) => { if (firstRead && !lines) { firstRead = false; clock += 2_000; } };
+    tmux.sendText.mockImplementationOnce(async () => {
+      s.calls.push(`paste-timeout:${text}`);
+      s.state.composer = text; // the person's own typing, not the paste
+      return { ok: false as const, code: "send_failed", inputIssued: true,
+        message: "tmux did not answer within 30 s and its client was ended; the write may still have happened." };
+    });
+    expect(await send(s, text, undefined, () => false)).toMatchObject({ ok: false, inputPhase: "attempted" });
+    const after = await send(s, "check 19: reply pong19", undefined, () => false);
+    expect(s.submitted, JSON.stringify({ calls: s.calls, after })).toEqual([]);
+    expect(after).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+  });
+
+  // A paste joined to a person's draft (drafts delivered), then a failed Enter: the box held text before the paste, so what's
+  // there isn't OpenRig's alone, and no leftover is recorded for the next send to take as its own.
+  it("a failed Enter after a paste joined to a person's draft records no leftover", async () => {
+    const s = seat({ draft: "my own note", failedEnters: 1 });
+    const first = await send(s, "check 20: reply pong20", undefined, () => true);
+    expect(first).toMatchObject({ ok: false });
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(0);
+  });
+
+  // Unknown, so deliver and report: a box that can't be read from a server that answers settles nothing, so the next
+  // message goes, and says it may have joined the earlier one, rather than being refused.
+  it("a timed-out paste whose box can't be read once tmux answers: the next message is delivered and says it may have joined", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 8: reply pong8", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    const after = await send(s, "check 9: reply pong9", undefined, () => true);
+    expect(after).toMatchObject({ ok: true });
+    expect(s.submitted).toEqual(["check 9: reply pong9"]);
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // The next message goes over an unreadable box with a warning that it may have joined the earlier one; if its own Enter
+  // then fails, the failure carries that warning too: someone deciding whether to submit or retry needs it.
+  it("a follow-up whose Enter fails after going over an unreadable leftover still says it may have joined it", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 21: reply pong21", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    s.state.failedEnters = 1;
+    const after = await send(s, "check 22: reply pong22", undefined, () => true);
+    expect(after).toMatchObject({ ok: false });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // I744j: the same when the Enter throws rather than returning a failure: the result still carries the warning.
+  it("a follow-up whose Enter throws after going over an unreadable leftover still says it may have joined it", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 23: reply pong23", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    (s.tmux as unknown as { sendKeys: ReturnType<typeof vi.fn> }).sendKeys.mockImplementationOnce(async () => { throw new Error("tmux client died"); });
+    // The daemon's sends go through the delivery guard (no protection set here), whose catch turns a throw after the write into a result.
+    const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.impl'").get() as { id: string }).id;
+    const occupant = (s.transport as unknown as { currentOccupant: (id: string) => string | null }).currentOccupant(nodeId);
+    Object.assign(s.tmux, { deliveryGuard: new SeatDeliveryGuard({ prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }) } as never, () => ({ nodeId, session: SEAT, pane: "%1", occupant })) });
+    const after = await send(s, "check 24: reply pong24", undefined, () => true);
+    expect(after).toMatchObject({ ok: false, inputPhase: "written" });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // I744l: a follow-up that goes over an unreadable leftover but ends before any input keeps the earlier record, so the
+  // send after it still reads the box and still says it may have joined it.
+  it("a follow-up cancelled while it reads an unreadable leftover's box keeps the earlier record", async () => {
+    const s = seat();
+    const { thaw } = freeze(s);
+    await send(s, "check 25: reply pong25", undefined, () => true);
+    thaw(false);
+    const caller = new AbortController();
+    const tmux = s.tmux as unknown as { capturePaneContent: ReturnType<typeof vi.fn> };
+    // The leftover's own box read (its long capture) is where the caller gives up.
+    tmux.capturePaneContent.mockImplementation(async (_t: string, lines?: number) => { if (lines === 200) caller.abort(); return "a screen with no input box on it\n"; });
+    const cancelled = await send(s, "check 26: reply pong26", { signal: caller.signal }, () => true);
+    expect(cancelled).toMatchObject({ ok: false, reason: "caller_cancelled", sent: false });
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(1);
+    tmux.capturePaneContent.mockImplementation(async () => "a screen with no input box on it\n");
+    const after = await send(s, "check 27: reply pong27", undefined, () => true);
+    expect(after).toMatchObject({ ok: true });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+  it("a follow-up whose paste is refused before any input keeps the earlier record", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 28: reply pong28", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    (s.tmux as unknown as { sendText: ReturnType<typeof vi.fn> }).sendText.mockImplementationOnce(async () =>
+      ({ ok: false as const, code: "send_failed", inputIssued: false, message: "the pane check failed; nothing was written" }));
+    const refused = await send(s, "check 29: reply pong29", undefined, () => true);
+    expect(refused).toMatchObject({ ok: false, inputPhase: "not_reached" });
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(1);
+    const after = await send(s, "check 30: reply pong30", undefined, () => true);
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // I744l, the sender's own check: a follow-up whose beforeWrite throws (a queue wake no longer applicable) typed nothing, so
+  // the earlier record stays and the send after it still says it may have joined.
+  it("a follow-up whose own check throws before its write keeps the earlier record", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 32: reply pong32", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    const superseded = () => { throw new DeliveryGuardError("draft_wake_superseded", "The queue notification is no longer applicable; no input written."); };
+    await send(s, "check 33: reply pong33", { beforeWrite: superseded }, () => true).catch(() => null);
+    expect(s.calls.filter((c) => c.startsWith("paste"))).toEqual(["paste-timeout:check 32: reply pong32"]);
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(1);
+    const after = await send(s, "check 34: reply pong34", undefined, () => true);
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // A paste whose write was issued and then threw, over an unreadable leftover: its "attempted" result keeps the join
+  // warning, as a returned "attempted" failure does.
+  it("a follow-up whose paste throws after its write was issued still says it may have joined it", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 35: reply pong35", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    (s.tmux as unknown as { sendText: ReturnType<typeof vi.fn> }).sendText.mockImplementationOnce(async () => { throw new Error("tmux client died"); });
+    const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.impl'").get() as { id: string }).id;
+    const occupant = (s.transport as unknown as { currentOccupant: (id: string) => string | null }).currentOccupant(nodeId);
+    Object.assign(s.tmux, { deliveryGuard: new SeatDeliveryGuard({ prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }) } as never, () => ({ nodeId, session: SEAT, pane: "%1", occupant })) });
+    const after = await send(s, "check 36: reply pong36", undefined, () => true);
+    expect(after).toMatchObject({ ok: false, inputPhase: "attempted" });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // I744m: a draft the readiness check already saw (drafts delivered) means the box wasn't read clear before the paste,
+  // so a failed Enter records no leftover, as when the box read itself saw the draft.
+  it("a failed Enter after a paste over a draft the readiness check saw records no leftover", async () => {
+    const s = seat({ draft: "my own note", failedEnters: 1 });
+    draftAtPrompt(s);
+    const first = await send(s, "check 31: reply pong31", undefined, () => true);
+    expect(first).toMatchObject({ ok: false });
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(0);
+  });
+
+  // A failed Enter leaves its text in the box for certain: over a box that can't be read once tmux answers, the next
+  // message is delivered with the same warning, not joined silently.
+  it("after a failed Enter, a box that can't be read once tmux answers: the next message is delivered and says it may have joined", async () => {
+    const s = seat({ failedEnters: 1 });
+    const tmux = s.tmux as unknown as { capturePaneContent: ReturnType<typeof vi.fn> };
+    const first = await send(s, "check 10: reply pong10", undefined, () => true);
+    expect(first).toMatchObject({ ok: false, inputPhase: "written" });
+    tmux.capturePaneContent.mockImplementation(async () => "a screen with no input box on it\n");
+    const after = await send(s, "check 11: reply pong11", undefined, () => true);
+    expect(after).toMatchObject({ ok: true });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // An Enter its own sender's check stopped (managed compaction cancelled meanwhile) is that sender's to deal with: it
+  // isn't recorded as OpenRig's leftover, so under transport.draft_delivery refuse the next send still refuses over it
+  // rather than submitting it.
+  it("an Enter stopped by the sender's own check leaves nothing that the next send submits", async () => {
+    const s = seat();
+    const tmux = s.tmux as unknown as { sendText: ReturnType<typeof vi.fn> };
+    const paste = tmux.sendText.getMockImplementation()!;
+    let pasted = false;
+    tmux.sendText.mockImplementationOnce(async (target: string, text: string) => { const result = await paste(target, text); pasted = true; return result; });
+    const stopped = await send(s, "check 13: reply pong13", { beforeWrite: () => {
+      if (pasted) throw new DeliveryGuardError("compaction_cancelled", "Managed compaction was cancelled or replaced; no further input is authorized.");
+    } }, () => false).catch((error: unknown) => ({ ok: false as const, error }));
+    expect(stopped).toMatchObject({ ok: false });
+    expect(s.state.composer).toBe("check 13: reply pong13");
+    const after = await send(s, "check 14: reply pong14", undefined, () => false);
+    expect(s.submitted).toEqual([]);
+    expect(after).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+  });
+
+  // Only a slash command is left unrecorded: a message that starts with a path is OpenRig's own text like any other.
+  it("a message that starts with a path, whose Enter failed, is submitted on its own before the next one", async () => {
+    const s = seat({ failedEnters: 1 });
+    await send(s, "/tmp/report.md is ready", undefined, () => true);
+    const after = await send(s, "check 12: reply pong12", undefined, () => true);
+    expect(s.submitted).toEqual(["/tmp/report.md is ready", "check 12: reply pong12"]);
+    expect(after).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  // A prompt that opens while a message is typed must not take its Enter (#5318), but the screen isn't read for it again
+  // on a seat the readiness check read idle. Submitting OpenRig's own earlier message first starts a turn after that
+  // reading, and the turn can open a permission prompt. Here Claude Code 2.1.316 draws one in place of the input box as
+  // the next message is pasted. `boxReadMissed`: the input-box reader's whole-screen read (0 lines) doesn't come back in
+  // time once, as on a slow server, so the earlier message is found by the read for its record instead.
+  const promptOnPaste = (s: ReturnType<typeof seat>, { boxReadMissed = false } = {}) => {
+    const tmux = s.tmux as unknown as { sendText: ReturnType<typeof vi.fn>; capturePaneContent: ReturnType<typeof vi.fn> };
+    const paste = tmux.sendText.getMockImplementation()!;
+    const read = tmux.capturePaneContent.getMockImplementation()!;
+    let prompt = false, missed = !boxReadMissed;
+    tmux.sendText.mockImplementation(async (target: string, text: string) => { const result = await paste(target, text); prompt = true; return result; });
+    tmux.capturePaneContent.mockImplementation(async (target: string, lines?: number) => {
+      if (lines === 0 && !missed) { missed = true; throw new Error("tmux did not answer within 0.5 s"); }
+      return prompt ? PERMISSION_PROMPT : read(target, lines);
+    });
+    return vi.spyOn(s.transport as never as { classifySendReadiness: () => Promise<{ state: string }> }, "classifySendReadiness");
+  };
+  const ownLeftovers = (s: ReturnType<typeof seat>) => (s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers;
+
+  it("after a failed Enter, a prompt that opens as the next message is typed, once OpenRig has submitted its earlier one, gets no Enter", async () => {
+    const s = seat({ failedEnters: 1 });
+    expect(await send(s, "check 1: reply pong1", undefined, () => true)).toMatchObject({ ok: false, inputPhase: "written" });
+    const readiness = promptOnPaste(s, { boxReadMissed: true });
+    const second = await send(s, "check 2: reply pong2", undefined, () => true);
+    expect(await readiness.mock.results[0]!.value).toMatchObject({ state: "idle" });
+    expect(s.calls).toEqual(["paste:check 1: reply pong1", "enter-failed", "enter", "paste:check 2: reply pong2"]);
+    expect(s.submitted).toEqual(["check 1: reply pong1"]);
+    expect(second).toMatchObject({ ok: false, reason: "target_needs_input", sent: true, inputPhase: "written",
+      activity: { state: "needs_input", reason: "permission_prompt" } });
+    expect(second.error).toMatch(/Enter was not sent: a prompt opened there while the message was being typed/);
+    // The withheld message isn't recorded as OpenRig's own, so no later send presses Enter on it.
+    expect(ownLeftovers(s).size).toBe(0);
+    readiness.mockRestore();
+  });
+
+  it("a prompt that opens as the next message is typed, once OpenRig has submitted its earlier one from the input box, gets no Enter", async () => {
+    const s = seat({ lost: 3 });
+    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    const readiness = promptOnPaste(s);
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(await readiness.mock.results[0]!.value).toMatchObject({ state: "idle" });
+    expect(s.calls.slice(4)).toEqual(["enter", "paste:Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([ENVELOPE]);
+    expect(second).toMatchObject({ ok: false, reason: "target_needs_input", sent: true, inputPhase: "written",
+      activity: { state: "needs_input", reason: "permission_prompt" } });
+    expect(ownLeftovers(s).size).toBe(0);
+    readiness.mockRestore();
   });
 
 });
