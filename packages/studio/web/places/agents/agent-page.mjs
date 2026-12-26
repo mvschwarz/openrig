@@ -231,9 +231,11 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
       moved = true;
     }
     if (moved) onState?.();
-    if (x.chat?.cursor) cursor = x.chat.cursor;
-    // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a read with only upkeep keeps the line.
-    if (x.chat?.changed && Array.isArray(x.chat.messages)) { const s = saysOf(x.chat.messages).says; if (s) said = s; }
+    const was = cursor; if (x.chat?.cursor) cursor = x.chat.cursor;
+    // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a later read with only upkeep keeps
+    // the line. The same messages sent again with their notices marked (the server's `<cursor>.m`) are a correction of that very read: what
+    // it now says replaces the line, even nothing (a reply the marked notice folds is no longer what the agent is doing).
+    if (x.chat?.changed && Array.isArray(x.chat.messages)) { const s = saysOf(x.chat.messages).says; if (s || cursor === `${was}.m`) said = s; }
     // Core's working summary is the agent's latest line, upkeep included (the one line OpenRig's
     // notices ask for), which would show before the real reply. An upkeep line keeps what it last said for the person (saysOf's rule).
     const w = x.working?.summary;
