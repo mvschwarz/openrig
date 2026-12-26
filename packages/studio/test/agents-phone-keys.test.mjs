@@ -18,6 +18,13 @@ test("a lone digit goes as a key (Core pastes text, and a menu ignores a paste);
   assert.deepEqual(frameFor("42"), { type: "text", text: "42" }, "a pasted number is still a paste");
   for (const c of ["y", "A", " ", ";", "-", "é", "\u{1F600}"]) assert.deepEqual(frameFor(c), { type: "keys", keys: [c] }, `a typed ${JSON.stringify(c)} is a key`);
   assert.deepEqual(frameFor("yes"), { type: "text", text: "yes" }, "a word a phone's keyboard hands on at once is text");
+  // Ctrl, Alt (Option) and Shift go by tmux's names, never as a paste of escape bytes.
+  const keys = (d) => frameFor(d).keys?.[0] ?? `text:${JSON.stringify(frameFor(d).text)}`;
+  assert.deepEqual(["\x01", "\x05", "\x0b", "\x15", "\x17", "\x12", "\x00", "\x1f"].map(keys), ["C-a", "C-e", "C-k", "C-u", "C-w", "C-r", "C-Space", "C-_"]);
+  assert.deepEqual(["\x1b[1;3D", "\x1b[1;3C", "\x1b[1;5D", "\x1b[1;5C", "\x1b[1;2A", "\x1b[1;6H", "\x1b[3;5~", "\x1b[5;2~"].map(keys),
+    ["M-b", "M-f", "C-Left", "C-Right", "S-Up", "C-S-Home", "C-DC", "S-PPage"], "modified arrows: Option jumps a word, Ctrl and Shift by name");
+  assert.deepEqual(["\x1b\x7f", "\x1bb", "\x1b.", "\x1b;"].map(keys), ["M-BSpace", "M-b", "M-.", "M-;"], "Option-Backspace and Alt with a character");
+  assert.deepEqual(["\x1b[200~", "\x1b[1;9D", "ab\x01"].map(keys), ['text:"\\u001b[200~"', 'text:"\\u001b[1;9D"', 'text:"ab\\u0001"'], "anything else stays text");
   assert.deepEqual(frameFor("1\r"), { type: "text", text: "1\r" });
   assert.deepEqual(frameFor("\x1b"), { type: "keys", keys: ["Escape"] }, "the named keys are as before");
 });

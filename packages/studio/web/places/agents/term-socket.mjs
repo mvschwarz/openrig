@@ -22,7 +22,38 @@ const NAMED = { "\r": "Enter", "\x7f": "BSpace", "\t": "Tab", "\x1b": "Escape", 
 // onData, so a typed character is always lone; a pasted word or number ("42") stays text, and so does what a phone's keyboard hands on at
 // once (an autocorrected word, dictation). A pasted lone character never comes here: a paste goes as text (pasted(), below).
 const ONE_KEY = /^[^\u0000-\u001f\u007f]$/u;
-export const frameFor = (data) => NAMED[data] ? { type: "keys", keys: [NAMED[data]] } : ONE_KEY.test(data) ? { type: "keys", keys: [data] } : { type: "text", text: data };
+// Keys with Ctrl, Alt (Option) or Shift, as xterm encodes them, go by tmux's name too; as text they'd arrive as a paste of escape bytes,
+// which an agent's input reads as literal text. Ctrl and a letter (C-a, C-e, C-k, C-u, C-w, C-r): the control byte. An arrow, Home, End,
+// Delete or Page key with modifiers: "ESC [ 1 ; <m> X" or "ESC [ <n> ; <m> ~", m - 1 being Shift 1 + Alt 2 + Ctrl 4. Alt (Option) and a
+// character: ESC then the character; Option-Backspace: ESC DEL (delete a word back). Option-Left/Right jump a word (M-b, M-f), as macOS
+// terminals send them, which shells, readline and agents' inputs understand.
+const CTRL_PUNCT = { "\x1c": "C-\\", "\x1d": "C-]", "\x1e": "C-^", "\x1f": "C-_" };
+const CSI_KEY = { A: "Up", B: "Down", C: "Right", D: "Left", H: "Home", F: "End" }, TILDE_KEY = { 3: "DC", 5: "PPage", 6: "NPage" };
+const withMods = (m, key) => {
+  const b = m - 1;
+  if (b === 2 && (key === "Left" || key === "Right")) return key === "Left" ? "M-b" : "M-f";
+  return `${b & 4 ? "C-" : ""}${b & 2 ? "M-" : ""}${b & 1 ? "S-" : ""}${key}`;
+};
+/** The tmux key name for one keystroke xterm handed on, or null when it's text. @param {string} d */
+export function keyFor(d) {
+  if (NAMED[d]) return NAMED[d];
+  if (ONE_KEY.test(d)) return d;
+  if (d.length === 1) {
+    const c = d.charCodeAt(0);
+    if (c === 0) return "C-Space";
+    if (c >= 1 && c <= 26) return `C-${String.fromCharCode(96 + c)}`;
+    if (CTRL_PUNCT[d]) return CTRL_PUNCT[d];
+    return null;
+  }
+  let m = /^\x1b\[1;([2-8])([ABCDHF])$/.exec(d);
+  if (m) return withMods(Number(m[1]), CSI_KEY[m[2]]);
+  m = /^\x1b\[([356]);([2-8])~$/.exec(d);
+  if (m) return withMods(Number(m[2]), TILDE_KEY[m[1]]);
+  if (d === "\x1b\x7f") return "M-BSpace";
+  if (d.length === 2 && d[0] === "\x1b" && ONE_KEY.test(d[1])) return `M-${d[1]}`;
+  return null;
+}
+export const frameFor = (data) => { const k = keyFor(data); return k ? { type: "keys", keys: [k] } : { type: "text", text: data }; };
 
 const OPEN = 1;
 
