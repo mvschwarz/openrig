@@ -9,6 +9,7 @@ import { waiting } from "../../kit/waiting.mjs";   // the kit's one waiting mark
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines } from "../../shell/paired.mjs";
 import { hereName } from "../agents/machines.mjs";
+import { networkSettings, networkSectionsTpl, changeOf, formValues } from "./network.mjs";   // the network's own settings, when this machine is on one
 
 export const SWORDS = Object.freeze({
   title: "Settings",
@@ -83,9 +84,9 @@ export const rowTpl = (e, ed = {}) => {
 };
 
 /** The page from an answer. @param {any} d @param {string} where @param {string} q @param {(q: string) => void} onFind
- *  @param {Parameters<typeof rowTpl>[1]} [ed] */
+ *  @param {Parameters<typeof rowTpl>[1] & { network?: unknown }} [ed] ed.network: the network's own sections (network.mjs), first, when this machine is on one */
 export function pageTpl(d, where, q, onFind, ed = {}) {
-  const head = html`<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${SWORDS.title}</h1><p class="v2-sub">${SWORDS.lede(where)}</p></div></header>`;
+  const head = html`<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${SWORDS.title}</h1><p class="v2-sub">${SWORDS.lede(where)}</p></div></header>${ed.network ?? nothing}`;
   if (!d || d.ok !== true) return html`<div class="v2-page" data-settings>${head}<p class="v2a-note" role="status" data-settings-why>${d?.why ?? "The settings couldn't be read just now."}</p></div>`;
   const groups = matching(d.groups, q), any = (d.groups ?? []).some((/** @type {any} */ g) => g.entries?.length);
   const at = d.observedAt && Number.isFinite(Date.parse(d.observedAt)) ? new Date(d.observedAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "";
@@ -123,7 +124,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const ms = route.machine ? await pairedMachines(ctx) : null; if (signal.aborted) return;
     const where = route.machine ? String((ms ?? []).find((m) => m.id === route.machine)?.name ?? route.machine) : hereName(ctx);
     render(html`<div class="v2-page">${trusted(waiting(SWORDS.reading(where)))}</div>`, root);
-    const d = await Promise.resolve(ctx.api(route.machine ? `/api/places/settings/m/${encodeURIComponent(route.machine)}` : "/api/places/settings/", { signal })).catch(() => null);
+    // The network's own settings, on this computer's page only (a paired machine's network is its own Studio's to show).
+    const net = route.machine ? null : networkSettings(ctx, signal);
+    const [d] = await Promise.all([Promise.resolve(ctx.api(route.machine ? `/api/places/settings/m/${encodeURIComponent(route.machine)}` : "/api/places/settings/", { signal })).catch(() => null), net?.load()]);
     if (signal.aborted) return;
     const name = d?.machine?.name ?? where;
     let q = "";
@@ -164,7 +167,18 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       draw();
     };
-    const draw = () => { if (!signal.aborted) render(pageTpl(d, name, q, (v) => { q = v; draw(); }, { ...st, on, can }), root); };
+    // The network's sections: a save reads them again (network.mjs networkSettings), and the front page's due times follow the time typed.
+    let editionTime = "";
+    const netSave = async (/** @type {"pickup" | "about" | "edition"} */ section, /** @type {any} */ form) => {
+      if (!net) return;
+      const change = changeOf(section, formValues(form), net.state.n);
+      const saving = net.save(section, change); draw();
+      await saving; if (signal.aborted) return;
+      if (section === "edition") editionTime = "";
+      draw();
+    };
+    const network = () => (net ? networkSectionsTpl(net.state.n, { busy: net.state.busy, said: net.state.said, editionTime }, (section, form) => void netSave(section, form), (t) => { editionTime = t; draw(); }) : nothing);
+    const draw = () => { if (!signal.aborted) render(pageTpl(d, name, q, (v) => { q = v; draw(); }, { ...st, on, can, network: network() }), root); };
     draw();
   },
 });

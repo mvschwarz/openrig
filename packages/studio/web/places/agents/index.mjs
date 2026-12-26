@@ -34,6 +34,7 @@ import { NWORDS } from "./network-words.mjs";   // the network through Core's bi
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
 import { addressLine, addressField } from "./address-view.mjs";   // its direct messages with other agents, in its Conversation
+import { networkSettings, agentPickupOf, pickupLineTpl } from "../settings/network.mjs";   // how fast a network agent picks up work, from the network's own settings
 export { splitRosterName };
 // A message's time as a person reads it: local time today, with the date otherwise.
 /** A moving wall reads relative times within the day ("just now", "14 min", "3 h"); older ones as when(). */
@@ -195,7 +196,9 @@ function netKind(a) {
 }
 
 // Network About: only what the network shares, verbatim. Never the roster's `kind` (nodeKind).
-export function networkAboutRows(a, { network = "" } = {}) {
+/** @param {any} a @param {{ network?: string, pickup?: unknown }} [o] pickup: how fast it picks up work, from the network's own settings
+ *  (settings/network.mjs pickupLineTpl), where the network says it */
+export function networkAboutRows(a, { network = "", pickup = null } = {}) {
   const last = a.lastCallAt || a.checkedInAt, W = AWORDS.about;   // the kit's labels, in the kit's order (agent-view.mjs ABOUT_KEYS)
   return [
     // What it is starts with its address (pod-seat@rig@location), byte-exact, with Copy.
@@ -209,7 +212,7 @@ export function networkAboutRows(a, { network = "" } = {}) {
     // Its age in the same words as Connected since and the network's own pane ("5 hours ago"), not a clock time.
     [W.lastCheckIn, last && agoWords(last) ? html`${agoWords(last)}${CONN[a.connection] ? withSub("", CONN[a.connection]) : ""}` : missing(NOT_KNOWN)],
     // One approved line, never the roster's own caveat/useWhen/capabilities text.
-    [W.picksUp, isTeamLead(a) ? "Straight away: OpenRig lets it know while its machine is running." : missing(NOT_KNOWN)],
+    [W.picksUp, pickup ? pickup : isTeamLead(a) ? "Straight away: OpenRig lets it know while its machine is running." : missing(NOT_KNOWN)],
     [W.model, missing(NOT_SHARED)],
     [W.hereYouCan, AWORDS.hereYouCanNetwork],
   ];
@@ -1687,6 +1690,28 @@ export function followAddress(el, address, { tabHref, refHref, backHref }) {
   const back = el.querySelector("[data-network-agent-link]"), href = back ? backHref() : "";
   if (back) { if (href) back.setAttribute("href", href); else back.remove(); }
 }
+/** A network agent's About: what the network records, and how fast it picks up work as the network's own settings say it (the step it
+ *  inherits, or its own, with "Change for this agent"). A Studio with no network, or settings that can't be read, keeps the row as before.
+ *  @param {any} body @param {any} a @param {string} id @param {string} name @param {string} networkName @param {any} ctx @param {AbortSignal} signal */
+async function networkAbout(body, a, id, name, networkName, ctx, signal) {
+  const draw = (/** @type {unknown} */ pickup = null) => { if (!signal.aborted) render(aboutTable(networkAboutRows(a, { network: networkName, pickup }), name), body); };
+  draw();
+  const net = networkSettings(ctx, signal);
+  await net.load(); if (signal.aborted) return;
+  const st = { open: false, busy: false, /** @type {any} */ said: null };
+  /** @param {"open" | "cancel" | "save" | "type"} what @param {any} [el] */
+  const on = async (what, el) => {
+    if (st.busy) return;
+    if (what === "open" || what === "cancel") { st.open = what === "open"; st.said = null; return void paint(); }
+    const step = what === "type" ? null : String(el?.querySelector?.("select")?.value ?? "");
+    st.busy = true; paint();
+    const done = await net.save("agent", { agent: id, step }); if (signal.aborted) return;
+    st.busy = false; st.said = done.said?.bad ? done.said : null; if (!done.said?.bad) st.open = false;
+    paint();
+  };
+  const paint = () => { const p = agentPickupOf(net.state.n, id); draw(p ? pickupLineTpl(net.state.n, p, { ...st, on: (w, el) => void on(w, el) }) : null); };
+  paint();
+}
 export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const tab = NET_TABS.some(([t]) => t === route.tab) ? route.tab : "conv";
   // The page's address names the agent by its address (net:<address>, what a person sees and copies): it's resolved to the agent's id
@@ -1776,7 +1801,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   let headTimer; const followHead = async () => { if (signal.aborted) return; await followRoster().catch(() => {}); if (!signal.aborted) headTimer = setTimeout(followHead, 2000); };
   headTimer = setTimeout(followHead, 2000); signal.addEventListener("abort", () => clearTimeout(headTimer), { once: true });
   const body = el.querySelector("#nb");
-  if (tab === "about") { render(aboutTable(networkAboutRows(a, { network: networkName }), name), body); return; }
+  if (tab === "about") { await networkAbout(body, a, id, name, networkName, ctx, signal); return; }
   if (tab === "work") {
     const rows = netReadOf(reqs).rows ? (reqs.requests ?? []).filter((q) => q.direction === "sent") : [];
     render(html`<div class="pad"><div class="card tblw"><table class="tbl qtbl"><thead><tr><th>Item</th><th>State</th><th class="hide-p">Sent</th></tr></thead><tbody>${

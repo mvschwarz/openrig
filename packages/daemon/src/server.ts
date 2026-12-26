@@ -103,6 +103,7 @@ import { configRoutes } from "./routes/config.js";
 import { hostsRoutes } from "./routes/hosts.js";
 import { networkRoutes } from "./routes/network.js";
 import { networkMessagesRoutes } from "./routes/network-messages.js";
+import { networkSettingsRoutes } from "./routes/network-settings.js";
 import { hostReadThrough } from "./domain/hosts/read-through.js";
 import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { jsonBodyErrorHandler, trackJsonBodyParseErrors } from "./middleware/json-body-error.js";
@@ -1168,6 +1169,8 @@ export function createApp(deps: AppDeps): Hono {
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.
   // One network agent's direct messages, read through an enrolled account for Studio's view of that agent.
   app.route("/api/network/messages", networkMessagesRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
+  // The network's own settings, read and changed through an enrolled account for Studio's Settings.
+  app.route("/api/network/settings", networkSettingsRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/network", networkRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   // Slice Story View v0 — slice indexer + per-tab payload routes.
   app.route("/api/slices", slicesRoutes());

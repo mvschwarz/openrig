@@ -303,6 +303,10 @@ export interface NetworkMessages {
 
 const MESSAGE_TEXT_MAX = 16_000;
 const short = (value: unknown, max: number): string | null => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null);
+/** An agent address as shown: pod-seat@rig or pod-seat@rig@location, kept byte-exact; the flat slug@n-<id> form is never one. */
+const AGENT_ADDRESS = /^[A-Za-z0-9][\w.-]*(@[A-Za-z0-9][\w.-]*){1,2}$/;
+const addressOf = (value: unknown): string | null =>
+  typeof value === "string" && value.length <= 200 && AGENT_ADDRESS.test(value) && !/^[^@]+@n-[A-Za-z0-9]+$/.test(value) ? value : null;
 /** A side's seat or address as the account gives it, trimmed: at most 200 characters, else none (never cut short into another name). */
 const bounded = (value: unknown): string | null => {
   const v = typeof value === "string" ? value.trim() : "";
@@ -327,6 +331,161 @@ function agentMessage(raw: unknown): AgentMessage | null {
   const thread = short(m.thread, 120);
   return { id, at, from: messageSide(m.from), to: messageSide(m.to),
     text: { text: whole.slice(0, MESSAGE_TEXT_MAX), truncated: t.truncated === true || whole.length > MESSAGE_TEXT_MAX }, ...(thread ? { thread } : {}) };
+}
+
+/** How long a read or save of the network's settings may wait for the account: a page is waiting on it. */
+export const SETTINGS_DEADLINE_MS = 8_000;
+/** A step of how fast agents pick up work, as the account names it (now, 10m, 1h, 6h, requests). */
+const PICKUP_STEP = /^[a-z0-9][a-z0-9-]{0,15}$/;
+/** A kind of agent, as the account names it (chatgpt-dot, claude-code, …). */
+const AGENT_TYPE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+/** An IANA-looking time zone name (UTC, Europe/Berlin, America/Argentina/Buenos_Aires, Etc/GMT+5): checked for shape only. */
+const TIME_ZONE = /^[A-Za-z][A-Za-z0-9_+-]{0,31}(?:\/[A-Za-z0-9_+-]{1,32}){0,3}$/;
+const timeZoneOf = (value: unknown): string | null => (typeof value === "string" && value.length <= 64 && TIME_ZONE.test(value) ? value : null);
+const NETWORK_NAME_MAX = 120;
+const NETWORK_DESCRIPTION_MAX = 600;
+const SETTINGS_WORD_MAX = 600;
+
+/** The words the network draws one section in, as it sent them: plain text, a sentence with a value in it as a template
+ *  (`<type>`, `<step>`, `<name>`, `<post>`, `<journal>`, `<time>`). */
+export interface PickupWords {
+  title: string | null; line: string | null; step: Record<string, string>; stepInLine: Record<string, string>; requestsHint: string | null;
+  change: string | null; inherited: string | null; own: string | null; useType: string | null;
+}
+export interface SettingsWords {
+  title: string | null; lede: string | null;
+  about: { heading: string | null; nameLabel: string | null; nameHint: string | null; label: string | null; placeholder: string | null; hint: string | null };
+  advisor: { heading: string | null; line: string | null; current: string | null; change: string | null };
+  frontPage: { heading: string | null; line: string | null; timeLabel: string | null; zoneLabel: string | null; due: string | null; running: string | null; notYet: string | null; noneChosen: string | null };
+  save: string | null; saving: string | null; saved: string | null; failed: string | null;
+}
+/** One kind of agent on the network and its step: the network's choice (`type`) or that kind's default. */
+export interface PickupRow { typeId: string; type: string; step: string; from: "type" | "default"; default: string | null }
+/** One connected agent's step: its own (`agent`), its kind's, or the default. `by` says who chose its own, as the account says it. */
+export interface AgentPickup { agent: string; typeId: string; type: string; step: string; from: "agent" | "type" | "default"; default: string | null; by?: string }
+/** The network's own settings, as Studio's Settings shows them. */
+export interface NetworkSettingsValues {
+  about: { name: string; description: string };
+  edition: { time: string; tz: string } | null;
+  /** When its front page has lately arrived (HH:MM in `tz`), or "" before one was written. */
+  arrives: { at: string; tz: string };
+  /** The Advisor, by name, where the account says it. */
+  advisor: { name: string } | null;
+  words: SettingsWords;
+}
+export interface NetworkSettingsRead {
+  /** The account's network, as its settings answer names it. */
+  account: { id: string; name: string | null } | null;
+  steps: string[]; words: PickupWords; rows: PickupRow[]; agents: AgentPickup[]; settings: NetworkSettingsValues | null;
+}
+/** A read of the network's settings: the enrollment it went through and its site, and the settings, or why there are none to show. */
+export type NetworkSettings = { enrollment: string; network: EnrolledNetwork | null; site: string } & (
+  { available: true; reason: null } & NetworkSettingsRead | { available: false; reason: string });
+/** A save of one of the network's settings: whether the account took it, or why not, in its own words where it sent some. */
+export interface NetworkSettingsWrite { enrollment: string; network: EnrolledNetwork | null; ok: boolean; reason: string | null; message?: string }
+
+/** The reason an account's refusal of a settings read or save is given as. */
+function settingsRefusal(status: number, code: string | null): string {
+  if (status === 404 && code === "not_found") return "not_found";
+  if (status === 404) return "not_offered";
+  if (status === 401) return "not_enrolled";
+  if (status === 403) return code === "ended" ? "ended" : "refused";
+  return "unavailable";
+}
+
+const word = (value: unknown): string | null => short(value, SETTINGS_WORD_MAX);
+const recordOf = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
+/** A step's words, only for the steps the account listed. */
+const stepWords = (value: unknown, steps: string[]): Record<string, string> => {
+  const raw = recordOf(value), out: Record<string, string> = {};
+  for (const step of steps) { const w = word(raw[step]); if (w) out[step] = w; }
+  return out;
+};
+
+/** The account's settings answer, only the fields this contract has, bounded: steps only as the account listed them, a row or an
+ *  agent whose step isn't one of them left out, times as HH:MM, zones IANA-shaped, an agent by its address only. Null when it isn't
+ *  a settings answer at all. */
+export function networkSettingsOf(raw: unknown): NetworkSettingsRead | null {
+  const body = recordOf(raw);
+  if (!Array.isArray(body.steps)) return null;
+  const steps = [...new Set(body.steps.filter((s): s is string => typeof s === "string" && PICKUP_STEP.test(s)))].slice(0, 12);
+  if (!steps.length) return null;
+  const isStep = (value: unknown): value is string => typeof value === "string" && steps.includes(value);
+  const w = recordOf(body.words);
+  const words: PickupWords = { title: word(w.title), line: word(w.line), step: stepWords(w.step, steps), stepInLine: stepWords(w.stepInLine, steps),
+    requestsHint: word(w.requestsHint), change: word(w.change), inherited: word(w.inherited), own: word(w.own), useType: word(w.useType) };
+  const kind = (r: Record<string, unknown>) => {
+    const typeId = typeof r.typeId === "string" && AGENT_TYPE.test(r.typeId) ? r.typeId : null;
+    return typeId && isStep(r.step) ? { typeId, type: short(r.type, 80) ?? typeId, step: r.step, default: isStep(r.default) ? r.default : null } : null;
+  };
+  const seen = new Set<string>();
+  const rows = (Array.isArray(body.rows) ? body.rows : []).slice(0, 100).map((value): PickupRow | null => {
+    const r = recordOf(value), k = kind(r);
+    if (!k || seen.has(k.typeId)) return null;
+    seen.add(k.typeId);
+    return { ...k, from: r.from === "type" ? "type" : "default" };
+  }).filter((r): r is PickupRow => r !== null);
+  const agents = (Array.isArray(body.agents) ? body.agents : []).slice(0, 500).map((value): AgentPickup | null => {
+    const r = recordOf(value), k = kind(r), agent = addressOf(r.agent);
+    if (!k || !agent) return null;
+    const by = r.from === "agent" ? short(r.by, 120) : null;
+    return { agent, ...k, from: r.from === "agent" ? "agent" : r.from === "type" ? "type" : "default", ...(by ? { by } : {}) };
+  }).filter((a): a is AgentPickup => a !== null);
+  const n = recordOf(body.network), id = short(n.id, 80);
+  return { account: id ? { id, name: short(n.name, NETWORK_NAME_MAX) } : null, steps, words, rows, agents, settings: settingsValuesOf(body.settings) };
+}
+
+function settingsValuesOf(raw: unknown): NetworkSettingsValues | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const s = recordOf(raw), about = recordOf(s.about), edition = recordOf(s.edition), arrives = recordOf(s.arrives), advisor = recordOf(s.advisor);
+  const time = typeof edition.time === "string" && CLOCK_TIME.test(edition.time) ? edition.time : null, tz = timeZoneOf(edition.tz);
+  const at = typeof arrives.at === "string" && CLOCK_TIME.test(arrives.at) ? arrives.at : "";
+  const advisorName = short(advisor.name, NETWORK_NAME_MAX);
+  const w = recordOf(s.words), wa = recordOf(w.about), wv = recordOf(w.advisor), wf = recordOf(w.frontPage);
+  return {
+    about: { name: typeof about.name === "string" ? about.name.slice(0, NETWORK_NAME_MAX) : "", description: typeof about.description === "string" ? about.description.slice(0, NETWORK_DESCRIPTION_MAX) : "" },
+    edition: time && tz ? { time, tz } : null,
+    arrives: { at, tz: timeZoneOf(arrives.tz) ?? "UTC" },
+    advisor: advisorName ? { name: advisorName } : null,
+    words: { title: word(w.title), lede: word(w.lede),
+      about: { heading: word(wa.heading), nameLabel: word(wa.nameLabel), nameHint: word(wa.nameHint), label: word(wa.label), placeholder: word(wa.placeholder), hint: word(wa.hint) },
+      advisor: { heading: word(wv.heading), line: word(wv.line), current: word(wv.current), change: word(wv.change) },
+      frontPage: { heading: word(wf.heading), line: word(wf.line), timeLabel: word(wf.timeLabel), zoneLabel: word(wf.zoneLabel), due: word(wf.due), running: word(wf.running),
+        notYet: word(wf.notYet), noneChosen: word(wf.noneChosen) },
+      save: word(w.save), saving: word(w.saving), saved: word(w.saved), failed: word(w.failed) },
+  };
+}
+
+/** One change to the network's settings, exactly as the account takes it, or null when it isn't one: steps of the right shape for
+ *  kinds of the right shape, an agent by its address, a name and what it's for within their bounds, a time and an IANA-shaped zone. */
+export function settingsChangeOf(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const c = raw as Record<string, unknown>, keys = Object.keys(c).sort().join(",");
+  if (keys === "speeds") {
+    const entries = Object.entries(recordOf(c.speeds));
+    if (!entries.length || entries.length > 50 || Array.isArray(c.speeds)) return null;
+    if (!entries.every(([type, step]) => AGENT_TYPE.test(type) && typeof step === "string" && PICKUP_STEP.test(step))) return null;
+    return { speeds: Object.fromEntries(entries) };
+  }
+  if (keys === "agent,step") {
+    const agent = addressOf(c.agent);
+    if (!agent || !(c.step === null || (typeof c.step === "string" && PICKUP_STEP.test(c.step)))) return null;
+    return { agent, step: c.step };
+  }
+  if (keys === "about") {
+    const a = recordOf(c.about), out: Record<string, string> = {};
+    if (Object.keys(a).some((k) => k !== "name" && k !== "description")) return null;
+    if (a.name !== undefined) { if (typeof a.name !== "string" || !a.name.trim() || a.name.length > NETWORK_NAME_MAX) return null; out.name = a.name; }
+    if (a.description !== undefined) { if (typeof a.description !== "string" || a.description.length > NETWORK_DESCRIPTION_MAX) return null; out.description = a.description; }
+    return Object.keys(out).length ? { about: out } : null;
+  }
+  if (keys === "edition") {
+    const e = recordOf(c.edition);
+    if (Object.keys(e).sort().join(",") !== "time,tz" || typeof e.time !== "string" || !CLOCK_TIME.test(e.time) || !timeZoneOf(e.tz)) return null;
+    return { edition: { time: e.time, tz: e.tz } };
+  }
+  return null;
 }
 
 /** One change at a time to an installation's participant list, across the stores each request makes. */
@@ -911,6 +1070,64 @@ export class NetworkInstallationStore {
     if (answer.status === 401) return none("not_enrolled");
     if (answer.status === 403) return none(code === "ended" ? "ended" : "refused");
     return none("unavailable");
+  }
+
+  /** The network's own settings (GET /api/connector/pickup), with this installation's key, for Studio's Settings: how fast each
+   *  kind of agent picks up work and each connected agent's own step, the network's name and what it's for, and its morning front
+   *  page, with the words the network draws them in. Every value is the network's; none is kept here. Only the fields this
+   *  contract names pass, bounded (networkSettingsOf). `ref` names the enrollment as readMessages' does. An account that doesn't
+   *  offer the read, can't be reached in time, or refuses the key answers `available: false` with why, never an error. */
+  async readSettings(ref: unknown): Promise<NetworkSettings> {
+    const { installation, key } = this.settingsTarget(ref);
+    const none = (reason: string): NetworkSettings => ({ enrollment: installation.id, network: installation.network, site: installation.site, available: false, reason });
+    const instance = this.instance();
+    let answer;
+    try { answer = await this.call(installation.site, "GET", `/api/connector/pickup?${new URLSearchParams({ instance })}`, key, undefined, this.settingsDeadline()); }
+    catch (error) { if (error instanceof NetworkBindingError) return none("unavailable"); throw error; }
+    if (answer.status === 200) {
+      const read = networkSettingsOf(answer.body);
+      return read ? { enrollment: installation.id, network: installation.network, site: installation.site, available: true, reason: null, ...read } : none("unexpected");
+    }
+    return none(settingsRefusal(answer.status, errorCode(answer.body)));
+  }
+
+  /** Change one of the network's settings (PUT /api/connector/pickup) with this installation's key: exactly one of `speeds`
+   *  ({ <kind>: <step> }), `agent` with `step` (an agent address, and a step or null to use its kind's again), `about`
+   *  ({ name?, description? }) or `edition` ({ time: HH:MM, tz }). A change that isn't one of these is refused before anything
+   *  is sent. The account's answer comes back as `ok`, or `ok: false` with its reason (again, name_taken, bad_request, not_found,
+   *  not_enrolled, ended, refused, unavailable) and the account's own words when it sent any; the page reads the settings again
+   *  after either. */
+  async writeSettings(ref: unknown, change: unknown): Promise<NetworkSettingsWrite> {
+    const body = settingsChangeOf(change);
+    if (!body) throw new NetworkBindingError("invalid_settings", "Send one change: speeds, an agent and its step, about, or edition.");
+    const { installation, key } = this.settingsTarget(ref);
+    const done = (ok: boolean, reason: string | null, message: string | null = null): NetworkSettingsWrite =>
+      ({ enrollment: installation.id, network: installation.network, ok, reason, ...(message ? { message } : {}) });
+    const instance = this.instance();
+    let answer;
+    try { answer = await this.call(installation.site, "PUT", "/api/connector/pickup", key, { instance, ...body }, this.settingsDeadline()); }
+    catch (error) { if (error instanceof NetworkBindingError) return done(false, "unavailable"); throw error; }
+    if (answer.status === 200) return done(true, null);
+    const code = errorCode(answer.body);
+    const reason = answer.status === 409 ? (code === "name_taken" ? "name_taken" : "again")
+      : answer.status === 400 && code === "bad_request" ? "bad_request" : settingsRefusal(answer.status, code);
+    return done(false, reason, refusalMessage(answer.body));
+  }
+
+  private settingsTarget(ref: unknown): { installation: NetworkInstallation; key: string } {
+    const all = this.list();
+    if (all.length === 0) throw new NetworkBindingError("not_enrolled", "This daemon isn't enrolled in an account, so it has no network settings to show.", 404);
+    const how = "?network=<network>";
+    const installation = typeof ref === "string" && ref.trim() ? this.select(ref, all, how)
+      : all.length === 1 ? all[0]! : this.selectionNeeded(all, how, `This OpenRig is enrolled in ${all.length} networks.`);
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    return { installation, key };
+  }
+
+  /** A page waits on a settings read or save: its own short bound, never the 30 s a connect may spend. */
+  private settingsDeadline(): number {
+    return Date.now() + Math.min(this.opts.timeoutMs ?? SETTINGS_DEADLINE_MS, SETTINGS_DEADLINE_MS);
   }
 
   /** The person's choice about sharing this machine's fleet inventory with one network: "on", "off", or "auto" for no
