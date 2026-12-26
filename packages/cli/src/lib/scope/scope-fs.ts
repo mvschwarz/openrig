@@ -783,11 +783,12 @@ export { tryClaimSliceNN } from "./slice-claims.js";
 /** Find the next available NN for a mission's slices/ folder. Scans
  *  BOTH slices/ AND closed/, including ordinal claims, so numbers are never reused (§3.2).
  *  A sibling's recorded ID need not end in its folder number, and the new slice's ID ends in
- *  the number returned here, so the number at the end of each recorded ID counts too. */
+ *  the number returned here, so the number at the end of each recorded ID counts too.
+ *  An ID ending in ten or more digits is not counted: a long enough one cannot be incremented. */
 export function nextSliceNN(missionAbsPath: string): number {
   let max = 0;
   for (const { id } of listSlices({ name: path.basename(missionAbsPath), absPath: missionAbsPath }, "all")) {
-    const tail = id === null ? null : /\.(\d+)$/.exec(id);
+    const tail = id === null ? null : /\.(\d{1,9})$/.exec(id);
     if (tail) max = Math.max(max, Number(tail[1]));
   }
   for (const subdir of ["slices", "closed"]) {

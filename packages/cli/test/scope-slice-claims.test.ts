@@ -471,6 +471,16 @@ describe("public slice creation ordinal claims", () => {
     expect(slice).toMatchObject({ name: "41-next", id: "OPR.0.3.2.41" });
   });
 
+  it.each([
+    ["ten digits", "1234567890"],
+    ["past the safe integers", "9007199254740992"],
+    ["too long for a number", "9".repeat(400)],
+  ])("an ID ending in %s is not counted as a slice number", async (_length, tail) => {
+    sibling("slices/02-long", `OPR.0.3.2.${tail}`);
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "03-next", id: "OPR.0.3.2.3" });
+  });
+
   function cli(args: string[]) {
     return JSON.parse(execFileSync(process.execPath, [
       fileURLToPath(new URL("../dist/index.js", import.meta.url)),
