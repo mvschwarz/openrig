@@ -55,7 +55,8 @@ export const FWORDS = Object.freeze({
   cantEdit: "This file can't be edited here: open it again, or change it on its own machine.",
   mixedEnds: (/** @type {string} */ m) => `This file mixes line endings, so a change here would rewrite them all. Change it on ${m} itself.`,
   loneCr: (/** @type {string} */ m) => `This file has a line break this page can't keep (a lone carriage return), so a change here would rewrite it. Change it on ${m} itself.`,
-  theirsCut: (/** @type {string} */ m) => `It's changed on ${m}, and it's now too large to show here whole, so it can't be saved over from here. Your words are still in the box. Download has what's there now.`,
+  theirsCut: (/** @type {string} */ m) => `It's changed on ${m}, and it's now too large to show here whole, so it can't be saved over from here. Your words are still in the box.`,
+  downloadTheirs: "Download what's there now",
   theirs: (/** @type {string} */ m) => `What's on ${m} now. Your words are still in the box.`,
   saveOver: "Save mine over it",
   noMachineFolders: (/** @type {string} */ m) => `${m} shares no folders.`,
@@ -407,7 +408,8 @@ async function mainOf(el, route, ctx, signal, show, again) {
         const slot = fv()?.querySelector("[data-file-conflict]");
         // What's there now came cut short (it grew past the read limit): never offered to be saved over, since that would replace a part
         // the person never saw. Said; their words stay in the box.
-        if (slot && now && now.ok !== false && now.truncated) { draw(slot, html`<p class="sub" data-file-theirs-cut>${FWORDS.theirsCut(there)}</p>`); return; }
+        // The whole file is a click away here: the page's own Download is hidden while the box is open, and Cancel would drop the words.
+        if (slot && now && now.ok !== false && now.truncated) { draw(slot, html`<p class="sub" data-file-theirs-cut>${FWORDS.theirsCut(there)} <a class="or-link" href=${rawUrl(root, path)} download=${name}>${FWORDS.downloadTheirs}</a></p>`); return; }
         if (slot && now && now.ok !== false && typeof now.text === "string" && Number.isFinite(now.mtime) && now.mtime !== base) {
           const theirsAt = /** @type {number} */ (now.mtime);
           draw(slot, html`<p class="sub">${FWORDS.theirs(there)}</p><pre class="term" data-file-theirs style="white-space:pre-wrap;box-shadow:none;max-height:40vh;overflow:auto">${now.text}</pre>

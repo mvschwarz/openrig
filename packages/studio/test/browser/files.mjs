@@ -234,6 +234,10 @@ window.harness.run = async () => {
   await until(() => /too large to show here whole/.test(pv.textContent), 1500); A.cut = false;
   check("a conflict with the file grown past the read limit: no Save mine over it, said, the person's words kept", !pv.querySelector("[data-file-over]") && !pv.querySelector("[data-file-theirs]")
     && /too large to show here whole/.test(pv.textContent) && pv.querySelector("textarea[data-file-text]")?.value === "mine\n", pv.textContent.slice(0, 300));
+  // …and the whole file is a click away there, without leaving the box (the page's own Download is hidden while editing).
+  const dl = pv.querySelector("[data-file-conflict] a[download]");
+  check("…with a Download of what's there now beside it, the person's words kept", /^\/api\/studio\/files\/raw\?/.test(dl?.getAttribute("href") ?? "") && /plan\.md/.test(dl.getAttribute("href"))
+    && dl.getAttribute("download") === "plan.md" && pv.querySelector("textarea[data-file-text]")?.value === "mine\n", pv.querySelector("[data-file-conflict]")?.innerHTML);
   A.text = "first line\n";
   // A save that may have gone through: said, and Save stays off (a second press would read the person's own words as someone else's).
   pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
