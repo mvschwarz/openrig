@@ -22,7 +22,7 @@ describe("Codex pending permission requests", () => {
     let visible: boolean | null = false;
     let sequence = 0;
     const changes: boolean[] = [];
-    const reader = vi.fn(options.reader ?? (async () => visible));
+    const reader = vi.fn(options.reader ?? (async (_session?: string, _runtime?: string, _opts?: { enlarge: boolean }) => visible));
     const service = new SeatActivityService({
       tmux: { readPaneLastActivity: async () => null },
       defaultWindowSeconds: 3,
@@ -59,6 +59,52 @@ describe("Codex pending permission requests", () => {
     await fixture.service.pollSeat("session");
     expect(fixture.count()).toBe(0);
     expect(fixture.changes).toEqual([]);
+  });
+
+  it("a read that found no prompt isn't undone by later unreadable reads of the same request", async () => {
+    const fixture = setup();
+    fixture.request("turn");
+    fixture.advance(3_000);
+    await fixture.service.pollSeat("session");
+    fixture.visible(null);
+    for (const nowMs of [4_000, 20_000, 120_000]) {
+      fixture.advance(nowMs);
+      await fixture.service.pollSeat("session");
+      expect(fixture.count()).toBe(0);
+    }
+    expect(fixture.changes).toEqual([]);
+    // An unreadable read saw nothing, so it can't clear a refusal made after the last read that did.
+    expect(fixture.service.codexPermissionState("seat", new Date(0).toISOString(), new Date(60_000).toISOString())).toBe("unknown");
+  });
+
+  it("a new request after a clear read is judged afresh, and fails safe if the pane can't be read", async () => {
+    const fixture = setup();
+    fixture.request("turn");
+    fixture.advance(3_000);
+    await fixture.service.pollSeat("session");
+    fixture.advance(81_000);
+    fixture.request("turn");
+    fixture.visible(null);
+    fixture.advance(83_999);
+    await fixture.service.pollSeat("session");
+    expect(fixture.count()).toBe(0);
+    fixture.advance(84_000);
+    await fixture.service.pollSeat("session");
+    expect(fixture.service.getSeatState("seat")!.needsInput).toEqual({ count: 1, reason: "permission_request_unverified" });
+  });
+
+  it("asks for an enlarged read once per request, then at most once a minute", async () => {
+    const fixture = setup();
+    fixture.request("turn");
+    for (const nowMs of [3_000, 8_000, 30_000, 63_000]) {
+      fixture.advance(nowMs);
+      await fixture.service.pollSeat("session");
+    }
+    fixture.request("turn");
+    fixture.advance(70_000);
+    await fixture.service.pollSeat("session");
+    expect(fixture.reader.mock.calls.map(call => call[2])).toEqual(
+      [true, false, false, true, true].map(enlarge => ({ enlarge })));
   });
 
   it("waits for grace, then confirms and clears a visible prompt mid-turn", async () => {

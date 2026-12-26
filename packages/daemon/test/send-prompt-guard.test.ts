@@ -854,6 +854,229 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendKeys).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["PermissionRequest", "a working screen", true],
+    ["PermissionRequest", "an approval", false],
+    ["PermissionPromptConfirmed", "a working screen", true],
+    ["PermissionPromptConfirmed", "an approval", false],
+  ])("a 59x2 Codex pane behind a %s hook is read enlarged: %s", async (hook, shows, delivered) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, hook, 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "";
+    const full = shows === "an approval" ? CODEX_APPROVAL : "› \n\n  test-model · ~/code";
+    const tmux = Object.assign(mockTmux({ capturePaneContent: async () => height < 24 ? "\n\n" : full, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: async () => full,
+    });
+    const transport = makeTransport(tmux, { now: () => fixedNow });
+    const result = await transport.send(seat, "follow up", { force: true });
+    expect(result.ok).toBe(delivered);
+    if (!delivered) expect(sendText).not.toHaveBeenCalled();
+    expect({ height, own, recorded }).toEqual({ height: 2, own: null, recorded: "" });
+  });
+
+  it.each([
+    ["codex", "a pending permission", { force: true }],
+    ["claude-code", "a managed compaction", { readinessFromPaneOnly: true, waitForIdleMs: 1_000 }],
+  ])("enlarges the window holding the %s seat's pane, not the session's current one, for %s", async (runtime, _why, options) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = "dev-qa@my-rig";
+    const node = rigRepo.addNode(rigId, "dev.qa", { role: "worker", runtime });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, seat).id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+    if (runtime === "codex") seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    // The seat's pane %42 is in window @5; the session is showing @2.
+    const windowOf = (target: string) => target === "%42" || target === "@5" ? "@5" : "@2";
+    const windows: Record<string, { height: number; own: string | null; recorded: string }> = {
+      "@2": { height: 2, own: null, recorded: "" }, "@5": { height: 2, own: null, recorded: "" },
+    };
+    const resized: string[] = [];
+    const read = async (target: string) =>
+      windows[windowOf(target)]!.height < 24 ? "\n\n" : "› \n\n  test-model · ~/code";
+    const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+      readWindow: async (t: string) => ({ id: windowOf(t), userOption: windows[windowOf(t)]!.recorded }),
+      listPanes: async (t: string) => [{ id: windowOf(t) === "@5" ? "%42" : "%1", index: 0, cwd: "/", width: 59, height: windows[windowOf(t)]!.height, active: true }],
+      getWindowLocalOption: async (t: string) => windows[windowOf(t)]!.own,
+      setWindowOption: async (t: string, _o: string, value: string) => { windows[windowOf(t)]!.recorded = value; return { ok: true as const }; },
+      resizeWindow: async (t: string, _w: number, h: number) => {
+        resized.push(windowOf(t));
+        Object.assign(windows[windowOf(t)]!, { height: h, own: "manual" });
+        return { ok: true as const };
+      },
+      restoreWindowOption: async (t: string, option: string, value: string | null) => {
+        if (option === "window-size") windows[windowOf(t)]!.own = value; else windows[windowOf(t)]!.recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: read,
+    });
+    const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", options);
+    expect(new Set(resized)).toEqual(new Set(["@5"]));
+    if (runtime === "codex") expect(result.ok).toBe(true);
+    expect(windows["@5"]).toEqual({ height: 2, own: null, recorded: "" });
+  });
+
+  it.each(["during the enlarged read", "while the window is given back"])(
+    "holds the message when an approval request arrives %s", async (when) => {
+      const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+      const seat = seedCodexSeat();
+      seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+      const { sendText, sendKeys } = spies();
+      let height = 2, own: string | null = null, recorded = "", asked = false;
+      const ask = () => {
+        if (asked) return;
+        asked = true;
+        seedCodexHook(fixedNow, "PermissionRequest", 0, seat);
+      };
+      const read = async () => {
+        if (height < 24) return "\n\n";
+        if (when === "during the enlarged read") ask();
+        return "› \n\n  test-model · ~/code";
+      };
+      const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+        readWindow: async () => ({ id: "@2", userOption: recorded }),
+        listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+        getWindowLocalOption: async () => own,
+        setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+        resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+        restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+          if (option === "window-size") { own = value; if (when === "while the window is given back") ask(); }
+          else recorded = value ?? "";
+          return { ok: true as const };
+        },
+        capturePaneScreen: read,
+      });
+      const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", { force: true });
+      expect(asked).toBe(true);
+      expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    });
+
+  it.each([
+    ["codex", { waitForIdleMs: 1_000 }],
+    ["claude-code", { readinessFromPaneOnly: true, waitForIdleMs: 1_000 }],
+  ])("a %s turn that starts during the enlarged read means the seat isn't idle", async (runtime, options) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = "dev-qa@my-rig";
+    const node = rigRepo.addNode(rigId, "dev.qa", { role: "worker", runtime });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, seat).id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%1" });
+    if (runtime === "codex") seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "", started = false;
+    const read = async () => {
+      if (height < 24) return "\n\n";
+      if (!started) {
+        started = true;
+        agentActivityStore.recordHookEvent({ runtime, sessionName: seat, hookEvent: "UserPromptSubmit",
+          occurredAt: fixedNow.toISOString(), now: fixedNow });
+      }
+      return "› \n\n  test-model · ~/code";
+    };
+    const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: read,
+    });
+    const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", options);
+    expect(started).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  // A screen read takes time. A request recorded while it runs isn't on the frame that was read.
+  it.each([
+    ["codex", "Stop", 0],
+    ["codex", "Stop", 60_000],
+    ["codex", "Stop", 600_000],
+    ["codex", "UserPromptSubmit", 0],
+    ["codex", "SessionStart", 0],
+    ["claude-code", "Stop", 0],
+    ["claude-code", "Stop", 60_000],
+  ])("a %s permission request that arrives during the screen read holds the send (%s, %d ms old)", async (runtime, hookEvent, age) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = "dev-qa@my-rig";
+    const node = rigRepo.addNode(rigId, "dev.qa", { role: "worker", runtime });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, seat).id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat });
+    const record = (event: string, ageMs: number) => {
+      const at = new Date(fixedNow.getTime() - ageMs);
+      agentActivityStore.recordHookEvent({ runtime, sessionName: seat, hookEvent: event, occurredAt: at.toISOString(), now: at });
+    };
+    record(hookEvent, age);
+    const { sendText, sendKeys } = spies();
+    let asked = false;
+    const read = async () => {
+      if (!asked) {
+        asked = true;
+        record("PermissionRequest", 0);
+      }
+      return "\n\n";
+    };
+    const result = await makeTransport(mockTmux({ capturePaneContent: read, sendText, sendKeys }), { now: () => fixedNow })
+      .send(seat, "follow up", { force: true });
+    expect(asked).toBe(true);
+    expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an approval on screen", CODEX_APPROVAL],
+    ["a pending request the screen can't settle", "\n\n"],
+  ])("a turn that starts during the enlarged read doesn't lift %s", async (_case, screen) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "", started = false;
+    const read = async () => {
+      if (height < 24) return "\n\n";
+      if (!started) {
+        started = true;
+        agentActivityStore.recordHookEvent({ runtime: "codex", sessionName: seat, hookEvent: "UserPromptSubmit",
+          occurredAt: fixedNow.toISOString(), now: fixedNow });
+      }
+      return screen;
+    };
+    const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: read,
+    });
+    const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", { force: true });
+    expect(started).toBe(true);
+    expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
   it("a clock-stale pending permission still fails safe on an unreadable pane", async () => {
     const fixedNow = new Date("2026-10-11T05:00:00.000Z");
     const seat = seedCodexSeat();

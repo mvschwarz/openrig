@@ -145,7 +145,7 @@ import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
 import { observeCodexPaneProcess, observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
 import { TranscriptStore } from "./domain/transcript-store.js";
 import { resumeRunningTranscriptCaptures, wireTranscriptCaptureStops } from "./domain/transcript-capture.js";
-import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting } from "./domain/session-transport.js";
+import { makeLivePermissionPromptReader, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting } from "./domain/session-transport.js";
 import { AgentActivityStore, seatSignedOut } from "./domain/agent-activity-store.js";
 import { nodeExecutorConfirmedStopped, readCurrentSeatActivity, readSeatActivityAsRigPs } from "./domain/node-inventory.js";
 import { HistoryQuery } from "./domain/history-query.js";
@@ -762,23 +762,25 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // global default; per-seat windows are not wired to the live poll).
   const seatStructuralActivityService = new SeatStructuralActivityService(tmuxAdapter);
   const selfReportIdentities = new SeatIdentityStore(db);
+  // Built further down; the permission reader uses it to enlarge a pane too small to read.
+  let permissionReadTransport: SessionTransport | undefined;
   const seatActivityService = new SeatActivityService({
     tmux: tmuxAdapter,
     structuralActivity: seatStructuralActivityService,
     defaultWindowSeconds: 3,
-    permissionPromptReader: async (sessionName, runtime) => {
-      if (runtime === "claude-code") {
+    permissionPromptReader: makeLivePermissionPromptReader({
+      tmuxAdapter,
+      claudeInTmux: (sessionName) => {
         const context = sessionRegistry.findResumeContextByName(sessionName);
-        if (!context || context.runtime !== runtime
-            || sessionRegistry.getBindingForNode(context.nodeId)?.attachmentType !== "tmux") return null;
-      }
-      const activity = await probeSessionActivity({ sessionName, runtime, attachmentType: "tmux", tmuxAdapter,
-        visibleScreenOnly: runtime === "claude-code" });
-      if (activity.state === "unknown") return null;
-      if (runtime === "claude-code" && activity.state === "needs_input"
-          && !["permission_prompt", "selection_prompt"].includes(activity.reason)) return null;
-      return activity.state === "needs_input" && ["permission_prompt", "selection_prompt", "hook_trust_gate"].includes(activity.reason);
-    },
+        return context?.runtime === "claude-code"
+          && sessionRegistry.getBindingForNode(context.nodeId)?.attachmentType === "tmux";
+      },
+      binding: (sessionName) => {
+        const context = sessionRegistry.findResumeContextByName(sessionName);
+        return context ? sessionRegistry.getBindingForNode(context.nodeId) : null;
+      },
+      transport: () => permissionReadTransport,
+    }),
     permissionPromptChanged: (sessionName, confirmed, runtime, verified) => {
       const latest = agentActivityStore.getLatestForNode({ sessionName });
       // The record keeps whether the prompt was seen: an unverified confirmation still holds input as needs_input, and isn't a
@@ -2162,6 +2164,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       });
       // PL-004 Phase A revision (R1): wire QueueRepository's wake-path so
       // create / handoff / handoff-and-complete nudge by default.
+      permissionReadTransport = t;
       queueRepoInstance.attachTransport(t);
       // PL-004 Phase B: wire classifier-lease-manager liveness check from
       // the sessions table. Lease holder is "alive" iff there is at least

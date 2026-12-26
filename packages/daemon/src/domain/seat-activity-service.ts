@@ -85,6 +85,8 @@ export function startSeatPollers(
 }
 /** Allow automatic review to settle before checking the visible human prompt. */
 export const PERMISSION_REQUEST_GRACE_MS = 3_000;
+/** How often a pending Codex request may have its pane enlarged to be read: each time resizes the seat's window. */
+export const PERMISSION_ENLARGE_INTERVAL_MS = 60_000;
 
 /**
  * Slice 15 — daemon owner of the `terminal-active` primitive.
@@ -109,7 +111,7 @@ export interface SeatActivityServiceDeps {
   eventBus?: EventBus;
   now?: () => Date;
   /** Visible prompt observation: null means capture could not establish a state. */
-  permissionPromptReader?: (sessionName: string, runtime: string) => Promise<boolean | null>;
+  permissionPromptReader?: (sessionName: string, runtime: string, opts?: { enlarge: boolean }) => Promise<boolean | null>;
   /** `verified`: a confirmed prompt was seen on the pane, or the runtime's own request is its prompt (Claude). A Codex request
    *  confirmed only because its pane couldn't be read (permission_request_unverified) is unverified. */
   permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean) => void;
@@ -360,10 +362,12 @@ export class SeatActivityService {
     const permissionRevision = seat.permissionRevision;
     const occupant = seat.arbitrated.lastSwap;
     const readStartedAt = this.now().toISOString();
+    // A Codex pane too small to read may be enlarged for a new request, then at most once a minute.
+    const enlarge = !claude && snapshot.some(([, request]) => nowMs >= request.enlargeAfterMs);
     seat.permissionPolling = true;
     try {
       const visible = canCapture && this.permissionPromptReader
-        ? await this.permissionPromptReader(sessionName, runtime).catch(() => null)
+        ? await this.permissionPromptReader(sessionName, runtime, ...(claude ? [] : [{ enlarge }])).catch(() => null)
         : null;
       if (seat.retired || seat.sessionName !== sessionName || seat.arbitrated.lastSwap !== occupant) return;
       if (visible === false && seat.permissionRevision !== permissionRevision) return;
@@ -374,11 +378,16 @@ export class SeatActivityService {
         // scoped batch or turn boundary can settle their unseen notifications.
         request.seen ||= visible === true && (!claude || seat.permissions.size === 1);
         request.showing = visible === true;
-        request.confirmed = visible !== false || (claude && !request.seen);
+        // A Codex hook fires whether or not a person is asked. When this request's pane never showed a prompt and the last
+        // readable look found none, an unreadable read says nothing new: it neither raises the request nor counts as a look.
+        const sawNothing = !claude && visible === null && request.readAbsent && !request.seen;
+        if (!claude && visible !== null) request.readAbsent = !visible;
+        request.confirmed = !sawNothing && (visible !== false || (claude && !request.seen));
         request.nextCheckMs = this.now().getTime()
-          + (visible === false && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
+          + ((visible === false || sawNothing) && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
+        if (enlarge) request.enlargeAfterMs = nowMs + PERMISSION_ENLARGE_INTERVAL_MS;
         if (claude && !request.confirmed) seat.permissions.delete(id);
-        updated = true;
+        updated ||= !sawNothing;
       }
       if (!updated) return;
       seat.permissionReadStartedAt = readStartedAt;
@@ -678,9 +687,11 @@ export class SeatActivityService {
       // Relay posts can arrive out of order. Keep the newer actor request so an older batch cannot settle it.
       if (claude && previousRequest && Date.parse(evidence.observedAt) < Date.parse(previousRequest.observedAt)) return;
       seat.permissionRevision++;
-      if (claude || !seat.permissions.has(request.id)) {
+      // Codex names requests by turn. A later one after a clear read is a new question, so it starts over.
+      if (claude || !seat.permissions.has(request.id) || previousRequest?.readAbsent) {
         seat.permissions.set(request.id, { sinceMs: this.now().getTime(), observedAt: evidence.observedAt,
-          hookAgentId: request.hookAgentId, confirmed: claude, seen: false, showing: false, nextCheckMs: 0 });
+          hookAgentId: request.hookAgentId, confirmed: claude, seen: false, showing: false,
+          readAbsent: false, enlargeAfterMs: 0, nextCheckMs: 0 });
       }
     } else if ((evidence.rung === "lifecycle-hooks" && (evidence.activity === "idle-at-prompt" || evidence.permissionResolved
         || (claude && evidence.needsInput?.count && evidence.needsInput.reason !== "permission_prompt")))
@@ -1346,7 +1357,7 @@ interface SeatLadderState {
   /** `seen`: the pane has shown this request's prompt at some read (the tracker's latch). `showing`: the latest read showed it,
    *  which is what makes a confirmation verified now (permissionVerified). */
   permissions: Map<string, { sinceMs: number; observedAt: string; hookAgentId?: string | null;
-    confirmed: boolean; seen: boolean; showing: boolean; nextCheckMs: number }>;
+    confirmed: boolean; seen: boolean; showing: boolean; readAbsent: boolean; enlargeAfterMs: number; nextCheckMs: number }>;
   /** The `verified` last recorded with a held prompt (permissionPromptChanged); undefined while none is held. */
   permissionVerifiedRecorded?: boolean;
   claudeToolBatches: Map<string | null, number>;
