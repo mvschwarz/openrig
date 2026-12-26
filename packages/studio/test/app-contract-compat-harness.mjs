@@ -95,7 +95,7 @@ export async function startRuntime(rt, { apps = APPS } = {}) {
       contract = await r.json();
       if (r.ok) break;
     } catch { /* not up yet */ }
-    if (proc.exitCode !== null || Date.now() > deadline) {
+    if (proc.exitCode !== null || proc.signalCode !== null || Date.now() > deadline) {
       proc.kill();
       throw new Error(`the SDK runtime never came up (node ${args.map((a) => JSON.stringify(a)).join(" ")}):\n${log}`);
     }
@@ -104,7 +104,8 @@ export async function startRuntime(rt, { apps = APPS } = {}) {
   return {
     base, args, contract, log: () => log,
     stop: async () => {
-      if (proc.exitCode === null) { proc.kill(); await once(proc, "exit").catch(() => {}); }
+      // A runtime that already exited, from a signal too (exitCode stays null then), has no exit left to wait for.
+      if (proc.exitCode === null && proc.signalCode === null) { proc.kill(); await once(proc, "exit").catch(() => {}); }
       fs.rmSync(tmp, { recursive: true, force: true });
     },
   };

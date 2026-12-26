@@ -616,3 +616,17 @@ test("the kept frames follow each app's lifecycle as the catalog says now: unmou
   st.show({ ...board, unmountOnBlur: true }); st.show({ id: "other", frame: "/surfaces/other.html" });
   assert.equal(st.frameOf("board"), null, "switched away: an unmountOnBlur app's frame goes"); assert.ok(removed.some((s) => s.includes("board")));
 });
+
+// Saves of one board go one after another: each carries the baseline the save before it left, so an add and then a removal, made while
+// the first is still on its way, never leaves the removed mark on the board.
+test("saves of one board go one at a time, each from the last save's baseline: an add then a removal never brings the mark back", async () => {
+  const { annotationStore } = await host();
+  const a = api({ holdWrites: true }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
+  a.setBoard("board", []); await store.load("board");
+  const H1 = { id: "h1", source: "human", note: "Bigger" };
+  const first = store.save("board", [H1]);           // still on its way (held)
+  const second = store.save("board", []);            // the person removed it again
+  await new Promise((r) => setImmediate(r));
+  a.release(); await first; await second;
+  assert.deepEqual(a.board("board"), [], "the removed mark stays removed");
+});

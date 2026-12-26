@@ -3795,6 +3795,8 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   // So a runtime that stalls after its headers on an ordinary answer holds this request open until the page leaves; that's the cost
   // of carrying streams, and the page's own request timeout still applies.
   const answer = new AbortController(), late = setTimeout(() => answer.abort(), cfg.sdkAnswerMs ?? 30000);
+  // The page going ends the runtime's request, while its answer is still being read (a stalled body too, which no time limit covers here).
+  res.once("close", () => { if (!res.writableEnded) answer.abort(); });
   let r; try {
     r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: answer.signal });
   } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); } finally { clearTimeout(late); }

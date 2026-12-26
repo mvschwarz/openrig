@@ -113,6 +113,7 @@ export function mergeBoard(board, base, mine) {
  */
 export function annotationStore(ctx, signal) {
   /** @type {Map<string, unknown[]>} */ const held = new Map();
+  /** @type {Map<string, Promise<void>>} */ const saves = new Map();
   let saving = 0;
   /** The stored board, or null when it couldn't be read. */
   const read = async (/** @type {string} */ scope, /** @type {AbortSignal} */ sig = signal) => {
@@ -128,13 +129,17 @@ export function annotationStore(ctx, signal) {
       held.set(scope, copy(records));
       return records;
     },
-    save: async (/** @type {string} */ scope, /** @type {unknown[]} */ records) => {
+    // One board's saves go one after another, so each carries the baseline the save before it left: two at once from the same base would
+    // bring back a mark the second removed after the first added it.
+    save: (/** @type {string} */ scope, /** @type {unknown[]} */ records) => {
       saving++;
-      try {
+      const run = (saves.get(scope) ?? Promise.resolve()).then(async () => {
         const r = await ctx.api("/api/annotations", { method: "POST", body: { scope, base: held.get(scope) ?? [], records } });
         if (r?.ok !== true) throw new Error(r?.why || r?.error || "annotations save failed");
         held.set(scope, copy(records));
-      } finally { saving--; }
+      }).finally(() => { saving--; });
+      const tail = run.catch(() => {}); saves.set(scope, tail); void tail.then(() => { if (saves.get(scope) === tail) saves.delete(scope); });
+      return run;
     },
     held: (/** @type {string} */ scope) => held.get(scope) ?? null,
     busy: () => saving > 0,

@@ -25,18 +25,20 @@ test("an app's event stream outlives the host's answer time limit", async (t) =>
     res.writeHead(200, { "content-type": "text/event-stream" }); res.write(": connected\n\n");
     const late = setTimeout(() => res.write("event: change\ndata: {}\n\n"), 600); res.on("close", () => clearTimeout(late));
   }, 200);
-  const r = await fetch(`http://127.0.0.1:${cfg.port}/api/events`);
+  // The deadline interrupts a read that's waiting (a stream left open with nothing sent), not only the loop between reads.
+  const deadline = AbortSignal.timeout(3000);
+  const r = await fetch(`http://127.0.0.1:${cfg.port}/api/events`, { signal: deadline });
   assert.equal(r.status, 200);
   const rd = r.body.getReader(); let got = "";
-  const until = Date.now() + 3000;
-  while (!got.includes("event: change") && Date.now() < until) { const { done, value } = await rd.read(); if (done) break; got += Buffer.from(value).toString(); }
-  await rd.cancel();
+  try {
+    while (!got.includes("event: change")) { const { done, value } = await rd.read(); if (done) break; got += Buffer.from(value).toString(); }
+  } catch { /* the deadline ended the read: what arrived is checked below */ } finally { await rd.cancel().catch(() => {}); }
   assert.match(got, /event: change/, `the event sent after the time limit arrives; got ${JSON.stringify(got)}`);
 });
 
 test("a runtime that doesn't answer within the limit is still 502, not a hung request", async (t) => {
   const cfg = await host(t, () => { /* never answers */ }, 200);
-  const at = Date.now(); const r = await fetch(`http://127.0.0.1:${cfg.port}/api/events`);
+  const at = Date.now(); const r = await fetch(`http://127.0.0.1:${cfg.port}/api/events`, { signal: AbortSignal.timeout(2500) });
   assert.equal(r.status, 502); assert.ok(Date.now() - at < 2500, "answered in time");
   assert.deepEqual(await r.json(), { ok: false, why: "The apps runtime isn't answering." });
 });
