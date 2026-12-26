@@ -536,6 +536,32 @@ describe("long human asks (#897)", () => {
     expect(posts.map((p) => p.text).join("\n")).not.toContain("&&&&");
   });
 
+  it("on a brief that spans several messages, the thens never take brief text out of the message with the buttons", async () => {
+    const questions = ["q1", "q2"].map((id) => ({ id, question: `${id}?`,
+      options: ["a", "b"].map((o) => ({ id: o, label: `${id}${o}`, then: `${id}${o} `.padEnd(200, "t") })) }));
+    const bare = questions.map((q) => ({ ...q, options: q.options.map(({ then: _then, ...o }) => o) }));
+    const body = paragraph(1).repeat(8);
+    const postsOf = async (name: string, qs: unknown) => {
+      const posts: Post[] = [];
+      expect(await subsystemSlackDeliver({ ...stores(name), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(posts) })(
+        decision("moved", { body, humanQuestions: qs }))).toEqual({ ok: true });
+      return posts;
+    };
+    const labelsOnly = await postsOf("moved-bare", bare);
+    expect(labelsOnly.length).toBeGreaterThan(1);
+    const withThens = await postsOf("moved-then", questions);
+    // The message with the buttons carries as much of the brief as it would without any thens, so the thens give way.
+    expect(withThens[0]!.blocks[2]!.text!.text).toBe(labelsOnly[0]!.blocks[2]!.text!.text);
+    expect(withThens.map((p) => p.text).join("\n")).not.toContain("tttt");
+    // A brief that fits in one message keeps its thens.
+    const one: Post[] = [];
+    const short = await subsystemSlackDeliver({ ...stores("moved-short"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(one) })(
+      decision("moved", { body: "Short brief.", humanQuestions: questions }));
+    expect(short).toEqual({ ok: true });
+    expect(one).toHaveLength(1);
+    expect(one[0]!.text).toContain("tttt");
+  });
+
   it("still refuses what can't fit, with no post and a visible reason", async () => {
     const fetchImpl = vi.fn();
     const failed = vi.fn();
