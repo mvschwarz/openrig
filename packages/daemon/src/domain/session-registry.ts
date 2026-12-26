@@ -275,16 +275,22 @@ export function isStoppedSeatPredecessor(
 /** Stopped/archived generations of the same rig/logical seat are its own history;
  * every other saved owner still reserves the spelling, including archived ones. */
 export function hasOtherSeatHistory(db: Database.Database, address: string, nodeId: string): boolean {
-  const owners = reusedStatement(db, `SELECT r.*, n.logical_id AS logicalId,
+  const owners = reusedStatement(db, `SELECT r.*, n.id AS ownerNodeId, n.logical_id AS logicalId,
       target.logical_id AS targetLogicalId, target_rig.name AS targetRigName,
       (SELECT status FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1) AS latestStatus
     FROM sessions s JOIN nodes n ON n.id=s.node_id JOIN rigs r ON r.id=n.rig_id
     JOIN nodes target ON target.id=? JOIN rigs target_rig ON target_rig.id=target.rig_id
     WHERE s.session_name=? AND s.node_id<>?`)
-    .all(nodeId, address, nodeId) as Array<{ name: string; archived_at?: string | null; logicalId: string; targetLogicalId: string; targetRigName: string; latestStatus: string }>;
-  return owners.some(owner => !isStoppedSeatPredecessor(
+    .all(nodeId, address, nodeId) as Array<{ ownerNodeId: string; name: string; archived_at?: string | null; logicalId: string; targetLogicalId: string; targetRigName: string; latestStatus: string }>;
+  return owners.some(owner => !seatReleasedAddress(db, owner.ownerNodeId, address) && !isStoppedSeatPredecessor(
     { rigName: owner.name, logicalId: owner.logicalId, archivedAt: owner.archived_at, latestStatus: owner.latestStatus },
     { rigName: owner.targetRigName, logicalId: owner.targetLogicalId }));
+}
+
+/** An explicit rename releases only this node's old spelling. It is not a route or an alias. */
+export function seatReleasedAddress(db: Database.Database, nodeId: string, address: string): boolean {
+  return reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_address_releases'").get() !== undefined
+    && reusedStatement(db, "SELECT 1 FROM seat_address_releases WHERE node_id=? AND address=?").get(nodeId, address) !== undefined;
 }
 
 /** Saved transcript/native context keeps an exact session spelling, even when
@@ -322,8 +328,9 @@ export class SessionRegistry {
     if (sender.split("@").length === 3) return true;
     try {
       if (this.resolveAddress(sender)) return true;
-      return this.db.prepare(`SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
-        WHERE s.session_name = ? LIMIT 1`).get(sender) !== undefined;
+      const rows = this.db.prepare(`SELECT s.node_id FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
+        WHERE s.session_name = ?`).all(sender) as Array<{ node_id: string }>;
+      return rows.some(row => !seatReleasedAddress(this.db, row.node_id, sender));
     } catch {
       return true;
     }
@@ -733,7 +740,7 @@ export class SessionRegistry {
       const row = this.db
         .prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
         .get(sessionName) as { node_id: string } | undefined;
-      if (!row) return null;
+      if (!row || seatReleasedAddress(this.db, row.node_id, sessionName)) return null;
       return this.currentOccupantTenure(row.node_id)?.generationUuid ?? null;
     } catch {
       return null; // UNKNOWN on any lookup failure (e.g. a db without the tenure ledger)
@@ -742,11 +749,12 @@ export class SessionRegistry {
 
   /** Name existence is independent of best-effort tenure recording. */
   carriesSessionName(sessionName: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM nodes n JOIN rigs r ON r.id = n.rig_id
+    const rows = this.db.prepare(`SELECT n.id FROM nodes n JOIN rigs r ON r.id = n.rig_id
       WHERE r.archived_at IS NULL AND (
         EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = n.id AND s.session_name = ?)
         OR EXISTS (SELECT 1 FROM bindings b WHERE b.node_id = n.id AND (b.tmux_session = ? OR b.external_session_name = ?))
-      ) LIMIT 1`).get(sessionName, sessionName, sessionName);
+      )`).all(sessionName, sessionName, sessionName) as Array<{ id: string }>;
+    return rows.some(row => !seatReleasedAddress(this.db, row.id, sessionName));
   }
 
   private rowToTenure(row: OccupantTenureRow): OccupantTenure {
@@ -1330,7 +1338,7 @@ export class SessionRegistry {
       runtime: string | null;
       resume_provenance: string | null;
     } | undefined;
-    if (!row) return null;
+    if (!row || seatReleasedAddress(this.db, row.node_id, sessionName)) return null;
     return {
       sessionId: row.session_id,
       nodeId: row.node_id,

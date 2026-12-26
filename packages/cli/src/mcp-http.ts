@@ -48,6 +48,9 @@ export type McpGrant = {
   /** Further seats beside `seat` this caller may choose to act as, one conversation at a time (rig_join). Absent: one seat,
    *  exactly as before. */
   seats?: string[];
+  /** Local seat references pinned before a rename. The strings remain the grant's authored scope; the node decides
+   * their current names. A later holder of an old string never acquires this grant. */
+  seatNodes?: Record<string, string>;
   createdAt: string;
 };
 
@@ -67,7 +70,9 @@ function isGrant(entry: unknown): entry is StoredMcpGrant {
   const list = (value: unknown) => Array.isArray(value) && value.every((item) => typeof item === "string");
   const flag = (value: unknown) => typeof value === "boolean";
   return text(grant.name) && typeof grant.tokenSha256 === "string" && text(grant.seat)
-    && list(grant.rigs) && list(grant.roots) && flag(grant.workspace) && flag(grant.owner);
+    && list(grant.rigs) && list(grant.roots) && flag(grant.workspace) && flag(grant.owner)
+    && (grant.seatNodes === undefined || (grant.seatNodes !== null && typeof grant.seatNodes === "object"
+      && !Array.isArray(grant.seatNodes) && Object.entries(grant.seatNodes).every(([name, node]) => text(name) && text(node))));
 }
 
 /** The configured grants, or null when there is no token file (auth not configured). A file that can't be read or parsed,
@@ -133,6 +138,76 @@ function writeGrants(file: string, grants: StoredMcpGrant[]): void {
   fs.writeFileSync(temp, `${JSON.stringify({ principals: grants }, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(temp, file);
   fs.chmodSync(file, 0o600);
+}
+
+/** Pin a preview's local names before its database cutover, under the normal grant writer lock. This changes no
+ * credential or capability. If the later cutover fails, the pins still name the same seats and are safe to retry.
+ * Only explicit seat fields are considered; roots, rigs, object ids and arbitrary text are never rewritten. */
+export function pinGrantSeatIdentities(file: string, identities: Readonly<Record<string, string>>, expectedCheck?: string): Promise<void> {
+  return withGrantsLock(file, () => {
+    const grants = readStoredGrants(file);
+    if (expectedCheck !== undefined && grantSeatPinCheck(grants, identities) !== expectedCheck) throw new Error("The token grants changed since preview");
+    if (!grants) return;
+    let changed = false;
+    for (const grant of grants) {
+      const references = [grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])];
+      for (const name of references) {
+        if (!Object.hasOwn(identities, name)) continue;
+        const node = identities[name]!;
+        if (!node) throw new Error("A grant's seat identity must not be empty");
+        const known = grant.seatNodes?.[name];
+        // A spelling can belong to a later seat; an earlier holder's token stays pinned to its own identity.
+        if (known !== undefined) continue;
+        grant.seatNodes = { ...grant.seatNodes, [name]: node };
+        changed = true;
+      }
+    }
+    if (changed) writeGrants(file, grants);
+  });
+}
+
+/** Read-only rename inventory, with no credential hashes or grant secrets in the returned view. */
+export function previewGrantSeatIdentities(file: string, identities: Readonly<Record<string, string>>): {
+  check: string; grants: Array<{ name: string; references: Array<{ address: string; nodeId: string }> }>;
+} {
+  const grants = readStoredGrants(file);
+  return { check: grantSeatPinCheck(grants, identities), grants: (grants ?? []).flatMap(grant => {
+    const references = [...new Set([grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])])]
+      .filter(name => Object.hasOwn(identities, name)
+        && (grant.seatNodes?.[name] === undefined || grant.seatNodes[name] === identities[name]))
+      .map(address => ({ address, nodeId: identities[address]! }));
+    return references.length ? [{ name: grant.name, references }] : [];
+  }) };
+}
+
+/** The requested pins are a convergent effect, so their already-written form has the same check. A crash after the
+ * file publish but before its caller records progress can retry. Every other stored grant field stays in the check. */
+function grantSeatPinCheck(grants: StoredMcpGrant[] | null, identities: Readonly<Record<string, string>>): string {
+  const facts = grants?.map(({ seatNodes, ...grant }) => {
+    const kept = Object.fromEntries(Object.entries(seatNodes ?? {}).filter(([name, node]) => !Object.hasOwn(identities, name) || identities[name] !== node));
+    return { ...grant, ...(Object.keys(kept).length ? { seatNodes: kept } : {}) };
+  }) ?? null;
+  return sha256(JSON.stringify(facts));
+}
+
+/** Resolve every pinned acting/peer seat together. A missing node refuses the request; it cannot fall back to its
+ * former address or silently drop a restriction. Used on every HTTP request, including an initialized conversation. */
+export async function resolveGrantSeatIdentities(grant: McpGrant, resolve: (nodeId: string) => Promise<string | null>): Promise<McpGrant> {
+  if (!grant.seatNodes) return grant;
+  const references = [...new Set([grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])])];
+  const resolved = new Map<string, string>();
+  const nodes = new Map<string, string>();
+  for (const name of references) {
+    const nodeId = Object.hasOwn(grant.seatNodes, name) ? grant.seatNodes[name] : undefined;
+    if (nodeId === undefined) { resolved.set(name, name); continue; }
+    const address = nodes.get(nodeId) ?? await resolve(nodeId);
+    if (!address) throw new Error(`Grant ${JSON.stringify(grant.name)} names an unavailable seat identity`);
+    nodes.set(nodeId, address);
+    resolved.set(name, address);
+  }
+  return { ...grant, seat: resolved.get(grant.seat)!,
+    ...(grant.seats ? { seats: grant.seats.map(s => resolved.get(s)!) } : {}),
+    ...(grant.peerSeats ? { peerSeats: grant.peerSeats.map(s => resolved.get(s)!) } : {}) };
 }
 
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -818,6 +893,10 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       reply(res, 404, { error: "not_found", message: "The MCP endpoint is /mcp." });
       return;
     }
+    const controller = new AbortController();
+    const disconnect = () => { if (!res.writableFinished) controller.abort(); };
+    res.once("close", disconnect);
+    res.once("finish", () => res.off("close", disconnect));
     let access: McpAccess | undefined;
     let seat: string | undefined;
     let seats: readonly string[] | undefined;
@@ -893,11 +972,36 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       if (grants !== null) authSeen = true;
       if (grants !== null) {
         const token = bearer(req);
-        const grant = token ? grantFor(grants, token) : null;
-        if (!grant) {
+        const heldGrant = token ? grantFor(grants, token) : null;
+        if (!heldGrant) {
           refuse(res, unauthenticated(token ? NOT_VALID_HERE : NO_BEARER));
           return;
         }
+        let grant: McpGrant;
+        const lookupTimer = setTimeout(() => controller.abort(), resolverTimeout);
+        lookupTimer.unref?.();
+        try {
+          grant = await resolveGrantSeatIdentities(heldGrant, async (nodeId) => {
+            const response = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ nodeId, compact: "1" })}`,
+              { signal: controller.signal });
+            if (!response.ok) return null;
+            const value: unknown = await response.json();
+            if (!value || typeof value !== "object" || !("identity" in value) || !value.identity || typeof value.identity !== "object") return null;
+            const identity = value.identity;
+            if (!("nodeId" in identity) || identity.nodeId !== nodeId || !("sessionName" in identity)
+              || typeof identity.sessionName !== "string" || !identity.sessionName) return null;
+            // A removed/archived node may still have a saved name. It must not borrow that name's later holder.
+            const named = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ sessionName: identity.sessionName, compact: "1" })}`,
+              { signal: controller.signal });
+            if (!named.ok) return null;
+            const current: unknown = await named.json();
+            return current && typeof current === "object" && "identity" in current && current.identity && typeof current.identity === "object"
+              && "nodeId" in current.identity && current.identity.nodeId === nodeId ? identity.sessionName : null;
+          });
+        } catch {
+          refuse(res, { status: 503, error: "seat_unavailable", message: "This grant's seat identity is unavailable.", log: "A pinned token-file seat could not be resolved" });
+          return;
+        } finally { clearTimeout(lookupTimer); }
         access = { principal: grant.name, owner: grant.owner === true, rigs: grant.rigs ?? [], roots: grant.roots ?? [], workspace: grant.workspace === true,
           ...(grant.person !== undefined ? { person: grant.person } : {}) };
         const profile = localCallerProfile(grant, (field, repair) => {
@@ -932,10 +1036,6 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       reply(res, 403, { jsonrpc: "2.0", error: { code: -32000, message: `Invalid Host header: ${req.headers.host}` }, id: null });
       return;
     }
-    const controller = new AbortController();
-    const disconnect = () => { if (!res.writableFinished) controller.abort(); };
-    res.once("close", disconnect);
-    res.once("finish", () => res.off("close", disconnect));
     const credential = createHash("sha256").update(bearer(req) ?? "local-owner").digest("hex");
     const keyFor = (id: string | number) => JSON.stringify([credential, id]);
     const cancel = cancelCall.safeParse(body);

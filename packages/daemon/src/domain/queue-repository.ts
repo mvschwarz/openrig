@@ -11,6 +11,7 @@ import type Database from "better-sqlite3";
 import { cooperativeReadFile, readRowsCooperatively } from "./execution-candidate-reader.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
+import { addressOfSeatNode, pinQueueSeatOwners } from "./seat-address-identity.js";
 import { constants } from "node:os";
 import type { EventBus, NotifyRegister } from "./event-bus.js";
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, slackSubscriptionFor, withHumanAlertTag, type HumanFragment, type LoadResult } from "./gateway/human-registry.js";
@@ -4595,7 +4596,7 @@ export class QueueRepository {
       this.db.prepare("UPDATE queue_items SET human_questions = ? WHERE qitem_id = ?").run(JSON.stringify(humanQuestions), id);
     }
     const replaced = input.returnRoute == null && handedOffFrom ? this.getById(handedOffFrom) : null;
-    this.persistReturnRoute(id, input.returnRoute ?? replaced?.returnRoute ?? null,
+    this.persistReturnRoute(id, input.returnRoute ?? (replaced ? this.inheritedReturnRoute(replaced) : null),
       input.returnRoute ? input.returnRouteBasis ?? null : replaced?.returnRouteBasis ?? null);
     if (input.lateAnswerRecipient !== undefined) this.registerLateAnswer(id, input, input.lateAnswerRecipient);
     registerAnswerQuestion(this.db, id, input);
@@ -5255,7 +5256,7 @@ export class QueueRepository {
       this.persistSummary(newId, input.summary ?? null);
       this.persistEvidenceRef(newId, input.evidenceRef ?? null, this.namedEvidenceRoots(source, input.evidenceRef, input.evidenceRefRoots));
       // The goal's return route goes with the work, as its body does.
-      this.persistReturnRoute(newId, source.returnRoute ?? null, source.returnRouteBasis ?? null);
+      this.persistReturnRoute(newId, this.inheritedReturnRoute(source), source.returnRouteBasis ?? null);
       this.persistMintingGeneration(newId, input.fromSession);
       const carried = this.carryPermissionQuestion(source, newId, input.toSession);
 
@@ -5462,7 +5463,7 @@ export class QueueRepository {
       this.persistSummary(newId, input.summary ?? null);
       this.persistEvidenceRef(newId, input.evidenceRef ?? null, this.namedEvidenceRoots(source, input.evidenceRef, input.evidenceRefRoots));
       // The goal's return route goes with the work, as its body does.
-      this.persistReturnRoute(newId, source.returnRoute ?? null, source.returnRouteBasis ?? null);
+      this.persistReturnRoute(newId, this.inheritedReturnRoute(source), source.returnRouteBasis ?? null);
       this.persistMintingGeneration(newId, input.fromSession);
       const carried = this.carryPermissionQuestion(source, newId, input.toSession);
 
@@ -6585,6 +6586,8 @@ export class QueueRepository {
         validReasons: "validReasons" in validation ? validation.validReasons : undefined,
       });
     }
+
+    if (!isBlockerLive(qitem.state) && isBlockerLive(input.state)) this.reactivateSeatOwners(qitem);
 
     // OPR.0.4.6.WF3 FR-6 — the frontier close-path guard (pm ruling:
     // PREVENTION over detection). A TERMINAL closure (done/handed-off)
@@ -9841,6 +9844,7 @@ export class QueueRepository {
            WHERE qitem_id = ?`
         )
         .run(fallbackDestination, ts, newChain, nextResolution, qitemId);
+      pinQueueSeatOwners(this.db, qitemId);
       // A park timer targets the owner that parked the row. Once the row belongs to someone else it must not keep
       // waking the old owner, so it ends here like any other exit from the park. A repeating wait is left running:
       // it resolves its recipient from the row's current owner at delivery (evaluateQueueWait).
@@ -10835,6 +10839,66 @@ export class QueueRepository {
     });
   }
 
+  /** Rename's identity writer. The caller holds the transaction that changes the same node's address. Neither a
+   * claim nor a park is released, and the old source/actor text remains its historical spelling. */
+  carrySeatIdentity(qitemId: string, nodeId: string, address: string, renameId: string,
+    fields: { destination: boolean; returns: boolean }): void {
+    const row = this.getById(qitemId);
+    if (!row || !["pending", "in-progress", "blocked"].includes(row.state)) throw new Error("seat rename row changed");
+    this.db.prepare(`UPDATE queue_items SET destination_session=CASE WHEN ? THEN ? ELSE destination_session END,
+      return_route=CASE WHEN ? THEN ? ELSE return_route END WHERE qitem_id=?`)
+      .run(Number(fields.destination), address, Number(fields.returns), address, qitemId);
+    this.db.prepare(`INSERT INTO queue_seat_owners(qitem_id,destination_node_id,return_node_id) VALUES (?,?,?)
+      ON CONFLICT(qitem_id) DO UPDATE SET
+        destination_node_id=CASE WHEN ? THEN excluded.destination_node_id ELSE destination_node_id END,
+        return_node_id=CASE WHEN ? THEN excluded.return_node_id ELSE return_node_id END`)
+      .run(qitemId, fields.destination ? nodeId : null, fields.returns ? nodeId : null, Number(fields.destination), Number(fields.returns));
+    this.transitionLog.append({ qitemId, state: row.state, actorSession: "system:seat-rename",
+      transitionNote: `seat-renamed: ${nodeId} ${row.destinationSession} -> ${address} (rename ${renameId}; destination=${fields.destination}; return=${fields.returns})`,
+      closureTarget: row.state === "in-progress" ? this.retainedClaimBlocker(qitemId) : undefined });
+  }
+
+  /** Resolve only an explicit rename. Closed records stay historical until work becomes live again; an ordinary
+   * rig replacement keeps main's route behavior. A present null pin is new unbound intent, not unknown legacy. */
+  private retainedSeatAddress(qitemId: string, address: string, owner: { nodeId: string | null } | undefined,
+    kind: "destination" | "return_route"): string {
+    const recovery = ` Create a successor with rig queue create --destination <seat> --return-route <address> --body-file <file>; `
+      + `verify its id, then if the old row is open supersede it with rig queue update ${qitemId} --state canceled --closure-reason superseded --closure-target <new-id>.`;
+    if (owner?.nodeId) {
+      if (!this.db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(owner.nodeId)) return address;
+      const current = addressOfSeatNode(this.db, owner.nodeId);
+      if (!current) throw new QueueRepositoryError(`${kind}_seat_unavailable`, `The recorded ${kind === "destination" ? "destination" : "return"} seat has no current address.` + recovery);
+      return current;
+    }
+    if (!owner && this.db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(address)) {
+      throw new QueueRepositoryError(`${kind}_identity_unknown`, "This legacy name was released and its owner is unknown." + recovery);
+    }
+    return address;
+  }
+
+  /** A historical source keeps its display spelling; its successor inherits the recorded identity. */
+  private inheritedReturnRoute(source: QueueItem): string | null {
+    const route = source.returnRoute ?? null;
+    if (!route || !detectTable(this.db, "queue_seat_owners")) return route;
+    const owner = this.db.prepare("SELECT return_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?")
+      .get(source.qitemId) as { nodeId: string | null } | undefined;
+    return this.retainedSeatAddress(source.qitemId, route, owner, "return_route");
+  }
+
+  /** Reopening is the point where a historical row becomes owed again. Rebind before timers, claims or notifications
+   * use its destination, in the same transaction as its state change; never borrow a later holder's generation. */
+  private reactivateSeatOwners(qitem: QueueItem): void {
+    if (!detectTable(this.db, "queue_seat_owners")) return;
+    const owner = this.db.prepare("SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?")
+      .get(qitem.qitemId) as { nodeId: string | null } | undefined;
+    const destination = this.retainedSeatAddress(qitem.qitemId, qitem.destinationSession, owner, "destination");
+    const returns = this.inheritedReturnRoute(qitem);
+    this.db.prepare("UPDATE queue_items SET destination_session=?,return_route=? WHERE qitem_id=?")
+      .run(destination, returns, qitem.qitemId);
+    qitem.destinationSession = destination;
+    qitem.returnRoute = returns ?? undefined;
+  }
+
   /** A row's return route (return-route.ts), when it has one; a schema without the column keeps the row without it. */
   private persistReturnRoute(qitemId: string, route: string | null, basis: string | null): void {
     if (!this.hasReturnRouteColumn || !route) return;
@@ -10845,6 +10909,7 @@ export class QueueRepository {
    *  contract as persistSummary; NULL when unresolved/pre-063). Forensic provenance of the creator;
    *  the RELEASE discriminator is claimed_by_generation_uuid (stamped at claim), not this. */
   private persistMintingGeneration(qitemId: string, sourceSession: string): void {
+    pinQueueSeatOwners(this.db, qitemId);
     if (!this.hasMintingGenColumn) return;
     const gen = this.resolveOccupantGeneration?.(sourceSession) ?? null;
     if (gen === null) return;

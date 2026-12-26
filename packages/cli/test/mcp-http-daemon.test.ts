@@ -32,7 +32,8 @@ import { toPayload } from "../../daemon/src/domain/gateway/slack/outbound-driver
 import { SeenStore } from "../../daemon/src/domain/gateway/slack/state-store.js";
 import type { FetchImpl } from "../../daemon/src/domain/gateway/slack/slack-api.js";
 import { mcpCommand } from "../src/commands/mcp.js";
-import { addGrant, McpHttpConfigError, revokeGrant, startMcpHttpServer, withGrantsLock, rotateGrant, type McpHttpOptions } from "../src/mcp-http.js";
+import { addGrant, McpHttpConfigError, revokeGrant, startMcpHttpServer, withGrantsLock, rotateGrant, pinGrantSeatIdentities,
+  readGrants, resolveGrantSeatIdentities, previewGrantSeatIdentities, type McpHttpOptions } from "../src/mcp-http.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 import { DaemonClient } from "../src/client.js";
 
@@ -136,6 +137,73 @@ describe("rig mcp serve --http on the daemon's routes", () => {
   const rows = () => (db.prepare("SELECT COUNT(*) AS n FROM queue_items").get() as { n: number }).n;
   const grant = (name: string, extra: Partial<{ rigs: string[]; roots: string[]; workspace: boolean; owner: boolean }> = {}) =>
     addGrant(tokenFile, { name, seat: `${name}@team`, rigs: ["team"], roots: [], workspace: false, owner: false, ...extra });
+
+  it("keeps a token's acting seat and exact scope when another seat takes its former name", async () => {
+    const original = seat("team", "worker");
+    seat("team", "peer");
+    const token = await addGrant(tokenFile, { name: "pinned", seat: "worker@team", seats: ["peer@team"],
+      rigs: ["team"], roots: [shared], workspace: false, owner: false, readOnly: true });
+    const before = readGrants(tokenFile)![0]!;
+    const previewBytes = fs.readFileSync(tokenFile, "utf8");
+    const plan = previewGrantSeatIdentities(tokenFile, { "worker@team": original.id });
+    expect(fs.readFileSync(tokenFile, "utf8")).toBe(previewBytes);
+    expect(plan.grants).toEqual([{ name: "pinned", references: [{ address: "worker@team", nodeId: original.id }] }]);
+    await pinGrantSeatIdentities(tokenFile, { "worker@team": original.id }, plan.check);
+    const pinnedBytes = fs.readFileSync(tokenFile, "utf8");
+    await pinGrantSeatIdentities(tokenFile, { "worker@team": original.id }, plan.check);
+    expect(fs.readFileSync(tokenFile, "utf8")).toBe(pinnedBytes);
+    const stored = readGrants(tokenFile)![0]!;
+    expect(stored).toEqual({ ...before, seatNodes: { "worker@team": original.id } });
+    const call = await connect((await listen()).url, token);
+    expect((await call("rig_whoami")).text).toContain("worker@team");
+    db.prepare("UPDATE nodes SET logical_id='pod.renamed' WHERE id=?").run(original.id);
+    db.prepare("UPDATE sessions SET session_name='renamed@team' WHERE node_id=?").run(original.id);
+    const next = seat("team", "worker");
+    expect(next.id).not.toBe(original.id);
+    const who = await call("rig_whoami");
+    expect(who.structured.identity).toMatchObject({ nodeId: original.id, sessionName: "renamed@team" });
+    expect((await call.client.listTools()).tools.map(t => t.name)).not.toContain("rig_queue_create");
+    expect(readGrants(tokenFile)![0]).toEqual(stored);
+    const later = previewGrantSeatIdentities(tokenFile, { "worker@team": next.id });
+    expect(later.grants).toEqual([]);
+    await pinGrantSeatIdentities(tokenFile, { "worker@team": next.id }, later.check);
+    expect(readGrants(tokenFile)![0]).toEqual(stored);
+    await expect(resolveGrantSeatIdentities(stored, async () => null)).rejects.toThrow(/unavailable/);
+    const drift = JSON.parse(pinnedBytes);
+    drift.principals[0].workspace = true;
+    fs.writeFileSync(tokenFile, JSON.stringify(drift));
+    await expect(pinGrantSeatIdentities(tokenFile, { "worker@team": original.id }, plan.check)).rejects.toThrow(/changed since preview/);
+    const invalid = JSON.parse(pinnedBytes);
+    invalid.principals[0].seatNodes = { "worker@team": null };
+    fs.writeFileSync(tokenFile, JSON.stringify(invalid));
+    expect(() => readGrants(tokenFile)).toThrow(/malformed/);
+    await expect(call("rig_whoami")).rejects.toThrow();
+  });
+
+  it("pins a later holder's grant without adopting the earlier holder's token or breaking replay", async () => {
+    await addGrant(tokenFile, { name: "first", seat: "worker@team", rigs: ["team"], roots: [], workspace: false, owner: false });
+    await pinGrantSeatIdentities(tokenFile, { "worker@team": "first-node" });
+    await addGrant(tokenFile, { name: "later", seat: "worker@team", rigs: ["team"], roots: [], workspace: false, owner: false });
+    const plan = previewGrantSeatIdentities(tokenFile, { "worker@team": "later-node" });
+    expect(plan.grants).toEqual([{ name: "later", references: [{ address: "worker@team", nodeId: "later-node" }] }]);
+    await pinGrantSeatIdentities(tokenFile, { "worker@team": "later-node" }, plan.check);
+    const bytes = fs.readFileSync(tokenFile, "utf8");
+    await pinGrantSeatIdentities(tokenFile, { "worker@team": "later-node" }, plan.check);
+    expect(fs.readFileSync(tokenFile, "utf8")).toBe(bytes);
+    const grants = readGrants(tokenFile)!;
+    expect(grants.map(g => g.seatNodes)).toEqual([{ "worker@team": "first-node" }, { "worker@team": "later-node" }]);
+    expect((await resolveGrantSeatIdentities(grants[0]!, async id => id === "first-node" ? "first-new@team" : "later-new@team")).seat).toBe("first-new@team");
+    expect((await resolveGrantSeatIdentities(grants[1]!, async id => id === "first-node" ? "first-new@team" : "later-new@team")).seat).toBe("later-new@team");
+  });
+
+  it("maps only pinned acting and peer references, never roots, rigs, object ids or other restrictions", async () => {
+    const value = { name: "scope", seat: "old@team", seats: ["second@team"], peerSeats: ["old@team", "peer@team"],
+      tokenSha256: "synthetic-hash", rigs: ["team"], roots: [shared], workspace: false, owner: false,
+      objects: { queue: ["create"] }, readOnly: true, newWorkRetryAfterSeconds: 3, createdAt: "synthetic",
+      seatNodes: { "old@team": "original-node", "second@team": "second-node" } };
+    expect(await resolveGrantSeatIdentities(value, async node => node === "original-node" ? "new@team" : "other@team"))
+      .toEqual({ ...value, seat: "new@team", seats: ["other@team"], peerSeats: ["new@team", "peer@team"] });
+  });
 
   it("records only the grant seat's current proof without marking startup ready", async () => {
     const own = seat("team", "worker");

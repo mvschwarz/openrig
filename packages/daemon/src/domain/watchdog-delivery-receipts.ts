@@ -293,8 +293,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         }
         if (!["pending", "failed"].includes(outbox.getById(member.id)!.deliveryState)) continue;
         // An owed receipt from an earlier no-input attempt at another seat follows the delivery, as a claim's does.
-        outbox.db.prepare("UPDATE outbox_entries SET destination_session = ? WHERE outbox_id = ?")
-          .run(delivery.targetSession ?? activeRequest.targetSession, member.id);
+        outbox.retargetUnstarted(member.id, delivery.targetSession ?? activeRequest.targetSession);
         const receipt = read(member.id);
         outbox.claimForDelivery(member.id);
         outbox.finalizeDelivery(member.id, "delivered");
@@ -338,8 +337,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         } else if (["pending", "failed"].includes(existing.deliveryState) && existing.destinationSession !== activeRequest.targetSession) {
           // No input started for this receipt. Carry the same owed occurrence to the current recipient before claiming it;
           // an in-flight or uncertain row is never redirected or replayed here.
-          outbox.db.prepare("UPDATE outbox_entries SET destination_session = ? WHERE outbox_id = ? AND delivery_state IN ('pending', 'failed')")
-            .run(activeRequest.targetSession, member.id);
+          outbox.retargetUnstarted(member.id, activeRequest.targetSession);
         }
       }
       // Synchronous transaction: no other drainer can claim a subset between the check and these writes.
