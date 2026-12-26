@@ -73,7 +73,10 @@ test("a turn that closes a row and also says something to the person stays on th
   // News in the very sentence that closes the row is news too.
   const fail = "I closed qitem-parked-unclaimed-0000abcd, but your deployment failed.";
   assert.equal(saysOf([said("Your deployment succeeded."), said(fail)]).says, sayOf(fail), "the failure is the line, not the earlier success");
-  // Queue chatter that says nothing more is passed over, whatever its verb.
+  // A sentence that names an id but isn't recognisably a row action shows: when the card can't tell, it shows.
+  const due = "The payment for qitem-parked-unclaimed-0000abcd is due today.";
+  assert.equal(saysOf([said("Nothing is due today."), said(due)]).says, sayOf(due), "the deadline is the line");
+  // Queue chatter that's recognisably a row action and says nothing more is passed over.
   for (const t of ["Sent qitem-parked-unclaimed-0000abcd to the lead.", "Created qitem-parked-unclaimed-0000abcd for QA."])
     assert.equal(saysOf([work, said(t)]).says, "The label page is built: four cards on one Letter page.", t);
 });
