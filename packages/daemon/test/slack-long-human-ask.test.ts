@@ -511,6 +511,31 @@ describe("long human asks (#897)", () => {
     expect(posts.map((p) => p.text).join("\n")).not.toContain("tttt");
   });
 
+  it("a brief whose first message has no room for any body with its thens is delivered labels-only, and a retry replays that plan", async () => {
+    // One long question with four long thens: with them, the first message's frame leaves no room for the body at all.
+    const questions = [{ id: "q", question: "q".repeat(450), options: ["A", "B", "C", "D"].map((label) => ({ id: label.toLowerCase(), label, then: "&".repeat(160) })) }];
+    const body = "x".repeat(4000);
+    const posts: Post[] = [];
+    let calls = 0;
+    const fetchImpl: FetchImpl = async (url, init) => {
+      if (!url.endsWith("chat.postMessage")) return reply({ ok: true, messages: posts });
+      calls++;
+      if (calls === 2) throw new Error("synthetic 429");
+      const msg = { ...JSON.parse(String(init?.body)), ts: `${calls}.1` };
+      posts.push(msg);
+      return reply({ ok: true, ts: msg.ts });
+    };
+    const opts = { ...stores("no-room"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl };
+    const ask = decision("no-room", { summary: "Pick", body, humanQuestions: questions });
+    expect((await subsystemSlackDeliver(opts)(ask)).ok).toBe(false);
+    expect(await subsystemSlackDeliver(opts)(ask)).toEqual({ ok: true });
+    expect(posts.length).toBeGreaterThan(1);
+    const bodies = posts.map((p) => unescape(p.blocks[2]!.text!.text));
+    expect([bodies[0]!.slice(0, -NOTE.length), ...bodies.slice(1)].join("")).toBe(body);
+    expect(posts[0]!.blocks.filter((b) => b.type === "actions")).toHaveLength(1);
+    expect(posts.map((p) => p.text).join("\n")).not.toContain("&&&&");
+  });
+
   it("still refuses what can't fit, with no post and a visible reason", async () => {
     const fetchImpl = vi.fn();
     const failed = vi.fn();
