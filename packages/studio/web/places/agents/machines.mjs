@@ -424,10 +424,11 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     return o;
   }));
   // The network's machines this Core has no route to yet (the server's unrouted list): each a machine with nothing read from it, so Agents
-  // shows it with what the network knows, never as unreachable (nothing tried to reach it). No read is made for them.
+  // shows it with what the network knows, never as unreachable (nothing tried to reach it). No read is made for them. Their ids live under
+  // directory: (Core's prefix for directory-only entries), which no paired machine's alias can be, so the two never share a location.
   for (const m of !failed && Array.isArray(list.unrouted) ? list.unrouted : []) {
     if (!m || typeof m.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(m.id) || typeof m.name !== "string" || !m.name) continue;
-    out.push({ machine: { id: `net-${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}) }, agents: [], unrouted: true });
+    out.push({ machine: { id: `directory:${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}) }, agents: [], unrouted: true });
   }
   return failed ? Object.assign(out, { listWhy }) : out;
 }
