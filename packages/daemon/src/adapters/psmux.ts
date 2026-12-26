@@ -8,6 +8,7 @@ import { readPlatformEnv } from "../domain/platform-env.js";
 import { createPrivateTextFileAsync } from "../domain/private-text-file.js";
 import { bindNativeSessionName, isEncodedNativeSessionName, logicalNameFromNativeBinding, nativeSessionNameMayBeLegacy, resolveNativeSessionName, NATIVE_LOGICAL_SESSION_OPTION } from "../domain/terminal/native-session-name.js";
 import { parentSessionEnvKeys } from "../domain/parent-session-env.js";
+import { ADD_TYPE_IN_MEMORY_OPTIONS } from "../domain/windows-add-type-temp.js";
 import { windowsCmdBridgeInvocation, windowsPosixBridgeInvocation } from "../domain/windows-cmd-bridge.js";
 import { windowsPowerShell } from "../domain/windows-executables.js";
 import { isTmuxCredentialEnvKey } from "./tmux-credential-env.js";
@@ -19,6 +20,7 @@ import {
   isTmuxTransportAbsentError, PANE_FORMAT, parseLines, parsePaneLine, shellQuote, TmuxAdapter,
   type ArgvExecFn, type ExecFn, type SessionProbe, type StopPhase, type TmuxFileOps, type TmuxPane, type TmuxResult,
   type TmuxShellCommandOptions,
+  type ClosingPane,
 } from "./tmux.js";
 import { hasOnlyWindowsTerminalResponseDraft, powershellQuote } from "./windows-launch.js";
 import { isWindowsPrivateEnvironmentName, psmuxPrivateEnvironmentLine, writeWindowsPrivateConfig, type PrivateConfig } from "./windows-private-config.js";
@@ -47,6 +49,7 @@ export function defaultPsmuxFileOps(): PsmuxFileOps {
 
 const SCOPED_TARGET = /^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/;
 const CONSOLE_INPUT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-input.ps1");
+const CONSOLE_INTERRUPT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-interrupt.ps1");
 
 /**
  * The native Windows multiplexer (psmux). It speaks tmux's commands, but runs one server per session, so
@@ -211,7 +214,7 @@ export class PsmuxAdapter extends TmuxAdapter {
     return pane.startsWith("psmux:") ? pane.slice(pane.lastIndexOf(":") + 1) : pane;
   }
 
-  protected override sessionIdAddress(pane: string, sessionId: string): string {
+  override sessionIdAddress(pane: string, sessionId: string): string {
     return pane.startsWith("psmux:") ? `${pane.slice(0, pane.lastIndexOf(":") + 1)}${sessionId}` : sessionId;
   }
 
@@ -527,10 +530,31 @@ export class PsmuxAdapter extends TmuxAdapter {
     } catch (error) { return classifyWriteError(error); }
   }
 
-  /** Windows has no signals: TERM asks the process tree to close, KILL forces it. */
-  override async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL"): Promise<TmuxResult> {
+  /** Windows has no signals: TERM asks the process tree to close unless `closing` opts into Ctrl+Break, KILL forces it. */
+  override async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL", closing?: ClosingPane): Promise<TmuxResult> {
     if (!this.isNativeWindows) return super.signalPid(pid, signal);
     if (!Number.isInteger(pid) || pid <= 1) return { ok: false, code: "invalid_pid", message: `Refusing to signal pid ${pid}.` };
+    if (signal === "TERM" && closing) {
+      if (!Number.isInteger(closing.panePid) || closing.panePid <= 1) {
+        return { ok: false, code: "invalid_pid", message: `Refusing to signal pid ${pid} in pane pid ${closing.panePid}.` };
+      }
+      const script = `$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'\ntry {\n${ADD_TYPE_IN_MEMORY_OPTIONS}\n`
+        + `& ${powershellQuote(CONSOLE_INTERRUPT())} -AddTypeArgs $openrigAddTypeArgs -PanePid ${closing.panePid} -TargetPid ${pid} -CallerPid ${process.pid} `
+        + `-PaneStartedAt ${powershellQuote(closing.paneStartedAt)} -TargetStartedAt ${powershellQuote(closing.targetStartedAt)}\nexit $LASTEXITCODE\n`
+        // The helper reports its own failures, so this one means it never ran, e.g. a policy blocks scripts.
+        + "} catch { [Console]::Error.WriteLine('Windows console interrupt refused: its helper did not start.'); exit 2 }";
+      try {
+        await execFileAsync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+          Buffer.from(script, "utf16le").toString("base64")], { windowsHide: true, timeout: 15000 });
+        return { ok: true };
+      } catch (err) {
+        const failure = err as { code?: number | string; syscall?: string; stderr?: string };
+        // Exit 2 means the helper refused before sending.
+        return failure.code === 2 || failure.syscall?.startsWith("spawn")
+          ? { ok: false, code: "console_interrupt_refused", message: failure.stderr?.trim() || "Console interrupt refused." }
+          : { ok: false, code: "signal_unknown", message: "Ctrl+Break delivery was not confirmed." };
+      }
+    }
     try {
       await this.exec(`taskkill /PID ${pid} /T${signal === "KILL" ? " /F" : ""}`);
       return { ok: true };

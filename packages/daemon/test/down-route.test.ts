@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { createFullTestDb, createTestApp, mockTmuxAdapter } from "./helpers/test-app.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { createApp } from "../src/server.js";
-import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { Pane, bash, claude, claudePane, timing } from "./fixtures/runtime-exit-pane.js";
 
 describe("POST /api/down route", () => {
@@ -179,7 +179,7 @@ describe("POST /api/down route", () => {
     pane.session = "dev@exit-rig";
     const base = mockTmuxAdapter();
     const tmux = { ...base, ...pane.tmux(),
-      getSessionEnv: vi.fn(async () => node.id),
+      getSessionEnv: vi.fn(async () => node.id), sessionIdAddress: TmuxAdapter.prototype.sessionIdAddress,
       killSession: vi.fn(async () => { pane.effects.push("kill-session"); return kill.ok ? { ok: true } : { ok: false, code: "unknown", message: kill.message }; }) } as unknown as TmuxAdapter;
     const db = createFullTestDb();
     const testApp = createTestApp(db, { tmux });
@@ -212,7 +212,7 @@ describe("POST /api/down route", () => {
     pane.session = "dev@exit-rig";
     const base = mockTmuxAdapter();
     const tmux = { ...base, ...pane.tmux(),
-      getSessionEnv: vi.fn(async () => node.id),
+      getSessionEnv: vi.fn(async () => node.id), sessionIdAddress: TmuxAdapter.prototype.sessionIdAddress,
       killSession: vi.fn(async () => { pane.effects.push("kill-session"); return { ok: true }; }) } as unknown as TmuxAdapter;
     const db = createFullTestDb();
     const testApp = createTestApp(db, { tmux });

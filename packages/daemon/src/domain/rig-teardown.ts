@@ -53,10 +53,10 @@ export interface TeardownResult {
    *  here too while it keeps the seat's skills for it. Present only when there was one. */
   released?: string[];
   /** #3901: what the step before the terminals close saw of each Claude Code or Codex seat's agent: `graceful`, it exited
-   *  through its own shutdown (Claude Code on TERM, Codex through /exit) or no agent was left running; `forced`, it was
+   *  through its own shutdown (Claude Code on TERM or Ctrl+Break, Codex through /exit) or no agent was left running; `forced`, it was
    *  seen to end on a signal it doesn't handle or on KILL after the window; `unverified`, its end wasn't seen (it couldn't
    *  be identified, its exit couldn't be checked, KILL wasn't sent, it was still running after KILL, or its pane's
-   *  terminal had changed). `detail` says which, in a sentence. Each says only what this step saw: whether a terminal then
+   *  terminal had changed) or delivery was uncertain. `detail` says which. Each says only what this step saw: whether a terminal then
    *  closed is the stop's own result (`sessionsKilled`, `errors`). Absent with --force (the terminals close at once) and
    *  when no such seat was stopped. */
   runtimeExits?: Array<{ session: string; path: "graceful" | "forced" | "unverified"; detail: string }>;
@@ -601,15 +601,22 @@ export class RigTeardownOrchestrator {
         // An unreadable terminal or marker (a session already gone, say) leaves the seat to the stop below, which reports it.
         const terminal = await tmux.paneTerminal(binding.tmuxPane);
         if (!terminal || terminal.sessionName !== session.sessionName) return null;
-        const marker = await tmux.getSessionEnv(terminal.sessionId, "OPENRIG_NODE_ID").catch(() => null);
+        const sessionAddress = tmux.sessionIdAddress(binding.tmuxPane, terminal.sessionId);
+        const marker = await tmux.getSessionEnv(sessionAddress, "OPENRIG_NODE_ID").catch(() => null);
         if (marker !== session.nodeId) return null;
+        // On psmux (the scoped address), close the terminal directly when the typing guard checks its input first: an agent
+        // that exits leaves a shell prompt, which that check can't read, so the close would be refused.
+        if (sessionAddress !== terminal.sessionId && tmux.deliveryGuard?.needsInputCheck(session.nodeId)) {
+          return { session: session.sessionName, path: "unverified",
+            detail: "Its typing protection checks its input before the terminal closes, so OpenRig didn't ask its agent to exit first." };
+        }
         const outcome = await exitPaneRuntime(tmux, { pane: binding.tmuxPane, inputTarget: tmux.deliveryGuard ? session.nodeId : binding.tmuxPane,
-          runtime: session.runtime, pin: pinTerminal(tmux, terminal) }, timing, this.deps.listProcesses);
+          runtime: session.runtime, paneCloses: true, pin: pinTerminal(tmux, terminal) }, timing, this.deps.listProcesses);
         if (!outcome) return null;
         const at = { session: session.sessionName };
         if (outcome.state === "exited") return { ...at, path: outcome.path, detail: outcome.detail };
         if (outcome.state === "no_runtime") return { ...at, path: "graceful", detail: outcome.detail };
-        // Not identified, not verified, still running after KILL, or its terminal changed: this step didn't see it end.
+        // Not identified, not verified, still running after KILL, or its terminal changed: this step couldn't confirm shutdown.
         return { ...at, path: "unverified", detail: outcome.detail };
       } catch (err) {
         return { session: session.sessionName, path: "unverified", detail: `Its agent's own exit couldn't be run: ${(err as Error).message}` };

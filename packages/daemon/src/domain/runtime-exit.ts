@@ -23,15 +23,15 @@ import { classifyPaneActivity, inspectComposerInput } from "./session-transport.
  * that is reported as forced: TERM doesn't run its shutdown.
  *
  * The checks before each effect, and their limits. Before each signal, and at the typed `/exit` and at its Enter, the
- * process is read again: the same pid and start time (to the second, as the process table gives it), the pane's one
+ * process is read again: the same pid and start time (to the second, as the Unix process table gives it), the pane's one
  * foreground agent of that runtime, in the same pane (whose root process hasn't changed), and, with a `pin`, that pane
  * still in the tmux session and on the server it was first read in (a replaced server reuses session names and pane ids
  * for other terminals). The input box is read again at the input boundary itself (sendText's `beforePaste`, after the
  * buffer is loaded; sendKeys' `beforeKeys`): empty with no prompt before the paste, exactly the typed `/exit` with no
  * prompt before Enter. Each check is a read followed by a separate write, so a change in the moment between the last read
  * and the signal or keys isn't caught (the OS offers no way to make them one step), and a pid reused within the same
- * second isn't told apart by its start time. A check that can't be made isn't a refusal to stop the agent: the agent's
- * own exit step isn't sent, and the caller falls back to the pane-level stop, reported as forced. Only a pane seen in
+ * second isn't told apart by its start time on Unix. A check that can't be made isn't a refusal to stop the agent: the agent's
+ * own exit step isn't sent, and the caller falls back to the pane-level stop, reported as forced on cutover. Only a pane seen in
  * another session or on another server is left alone (`terminal_changed`); a terminal read that comes back unreadable
  * is never taken for that.
  */
@@ -98,6 +98,8 @@ export interface RuntimeExitInput {
   /** Where effects go: the seat's node id under the delivery guard (which resolves it to the seat's pane), else the pane. */
   inputTarget: string;
   runtime: string | null;
+  /** Ctrl+Break can stop PowerShell in its debugger, so the caller must close the terminal without waiting for the pane to die. */
+  paneCloses?: boolean;
   /** The terminal the pane was first read in (with the seat's marker, for `rig down`), which each signal and typed input is held to.
    *  Null when it couldn't be read: nothing is sent, and the caller stops the pane as before. */
   pin?: TerminalPin | null;
@@ -113,7 +115,8 @@ export type RuntimeExitOutcome =
    *  was signalled; the caller stops the pane as it did before. */
   | { state: "not_identified"; detail: string }
   /** Its exit step was sent, but its end wasn't established: the process table couldn't be read, or KILL wasn't sent
-   *  because the check before it didn't hold. Unknown, not running: the caller stops the pane as it did before. */
+   *  because the check before it didn't hold. Unknown, not running: the caller stops the pane as it did before.
+   *  Also covers uncertain Ctrl+Break delivery, even when the process is gone. */
   | { state: "unverified"; detail: string }
   /** The pane is no longer in the session or on the server it was first read in: nothing more is sent to it. */
   | { state: "terminal_changed"; detail: string }
@@ -176,22 +179,30 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
     if (pin?.changed) return changed();
     if (!typed.ok) forcedBecause = typed.why;
   }
-  // What was sent as its exit step: TERM (Claude Code's own exit, or Codex's forced end), or /exit.
-  const sent = step === "term" || forcedBecause !== null ? "TERM" : "/exit";
+  // Windows translates Claude Code's TERM to Ctrl+Break when closing the pane.
+  let sent = step === "term" || forcedBecause !== null ? "TERM" : "/exit";
   const because = forcedBecause === null ? "" : ` /exit couldn't be used: ${forcedBecause}.`;
   if (sent === "TERM") {
     failure = null;
-    const term = await tmux.signalPaneRuntime(input.inputTarget, observed.pid, "TERM", still);
+    const closing = input.paneCloses && step === "term" && verified.paneStartedAt
+      ? { panePid: observed.panePid, paneStartedAt: verified.paneStartedAt, targetStartedAt: observed.startedAt } : undefined;
+    const term = await tmux.signalPaneRuntime(input.inputTarget, observed.pid, "TERM", still, undefined, closing);
     if (!term.ok) {
       if (pin?.changed) return changed();
+      if (term.code === "signal_unknown") {
+        const ended = await waitGone(listProcesses, observed, timing);
+        const status = ended === null ? "couldn't be checked" : ended ? "is gone" : "was still running after the exit window";
+        return { state: "unverified", detail: `${term.message} The ${name} process ${status}.` };
+      }
       if (await gone(listProcesses, observed) === true) return { state: "exited", path: "graceful", detail: `${name} exited by itself before it was signalled.` };
       return { state: "not_identified", detail: lastFailure() === "terminal_unread"
         ? `${name} wasn't signalled: ${notSent(term)}.${because}` : `${name} wasn't signalled: ${term.message}${because}` };
     }
+    if (closing && verified.process.platform === "win32") sent = "Ctrl+Break";
   }
   if (await waitGone(listProcesses, observed, timing) === true) {
     return forcedBecause === null
-      ? { state: "exited", path: "graceful", detail: step === "term" ? `${name} exited on TERM in ${seconds()}.` : `${name} exited through /exit in ${seconds()}.` }
+      ? { state: "exited", path: "graceful", detail: step === "term" ? `${name} exited on ${sent} in ${seconds()}.` : `${name} exited through /exit in ${seconds()}.` }
       : { state: "exited", path: "forced", detail: `${name} was ended with TERM, which doesn't run its own shutdown, because /exit couldn't be used: ${forcedBecause}.` };
   }
   const window = `${(timing.timeoutMs / 1000).toFixed(1)} s`;

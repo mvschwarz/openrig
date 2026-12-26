@@ -5,6 +5,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
+import { PsmuxAdapter } from "../src/adapters/psmux.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
@@ -578,6 +579,7 @@ describe("RigTeardownOrchestrator", () => {
     }
     function teardownWith(pane: Pane, marker: string | undefined, opts: { kill?: { ok: boolean; code?: string; message?: string } } = {}) {
       const tmux = { ...mockTmux(), ...pane.tmux(), getSessionEnv: vi.fn(async () => marker),
+        sessionIdAddress: TmuxAdapter.prototype.sessionIdAddress,
         killSession: vi.fn(async () => { pane.effects.push("kill-session"); return opts.kill ?? { ok: true }; }) } as unknown as TmuxAdapter;
       // As the daemon wires it: a claimed session is released, as rig unclaim does.
       const releaseClaimedSession = vi.fn(async () => ({ ok: true as const }));
@@ -585,12 +587,62 @@ describe("RigTeardownOrchestrator", () => {
         eventBus, listProcesses: pane.list, runtimeExitTiming: exitTiming, releaseClaimedSession }) };
     }
 
-    it("TERMs a Claude Code seat's agent, then closes its terminal, and reports it graceful", async () => {
+    it("reads the marker on the pane's psmux server when session ids repeat", async () => {
       const { rigId, nodeId } = seedSeat("claude-code");
       const pane = claudePane();
-      const { td } = teardownWith(pane, nodeId);
+      sessionRegistry.updateBinding(nodeId, { tmuxSession: pane.session, tmuxPane: "psmux:cjAxLWRldg:%1" });
+      const psmux = new PsmuxAdapter(async () => "", undefined, async argv => {
+        const seat = argv.join(" ") === "tmux -t =r01-dev show-environment -t $1 OPENRIG_NODE_ID";
+        return `OPENRIG_NODE_ID=${seat ? nodeId : "other-node"}\n`;
+      });
+      const td = new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, tmuxAdapter: Object.assign(psmux, mockTmux(), pane.tmux()),
+        snapshotCapture: mockSnapshotCapture(db), eventBus, listProcesses: pane.list, runtimeExitTiming: exitTiming });
+      await td.teardown(rigId);
+      expect(pane.effects).toEqual(["TERM 200"]);
+    });
+
+    it.each([["claude-code", "queue-only", false], ["codex", "queue-only", false], ["claude-code", "off", true], ["codex", "off", true]] as const)(
+      "on psmux, a %s seat with typing protection %s exits before its terminal closes: %s", async (runtime, mode, exits) => {
+      const { rigId, nodeId } = seedSeat(runtime);
+      const pane = runtime === "codex" ? codexPane() : claudePane();
+      const { td, tmux } = teardownWith(pane, nodeId);
+      tmux.sessionIdAddress = (_pane, id) => `psmux:cjAxLWRldg:${id}`;
+      const guard = tmux.deliveryGuard = new SeatDeliveryGuard(db, name => [nodeId, "r01-dev", "%1"].includes(name) ? { nodeId, session: "r01-dev", occupant: "g1", pane: "%1" } : null);
+      guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
+      await guard.set(nodeId, { mode }, "person@test-rig", "a person types here");
       const result = await td.teardown(rigId);
-      expect(result.runtimeExits).toEqual([{ session: "r01-dev", path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in /) }]);
+      expect(result).toMatchObject({ sessionsKilled: 1, errors: [] });
+      expect(pane.effects.length > 1, pane.effects.join(", ")).toBe(exits);
+      expect(result.runtimeExits).toEqual([{ session: "r01-dev", path: exits ? "graceful" : "unverified", detail: exits ? expect.any(String)
+        : "Its typing protection checks its input before the terminal closes, so OpenRig didn't ask its agent to exit first." }]);
+      expect(pane.effects.at(-1)).toBe("kill-session");
+    });
+
+    it.each(["claude-code", "codex"])("on psmux, a %s seat with draft-aware typing protection refuses rig down before anything is sent or closed", async (runtime) => {
+      const { rigId, nodeId } = seedSeat(runtime);
+      const pane = runtime === "codex" ? codexPane() : claudePane();
+      const { td, tmux } = teardownWith(pane, nodeId);
+      tmux.sessionIdAddress = (_pane, id) => `psmux:cjAxLWRldg:${id}`;
+      const guard = tmux.deliveryGuard = new SeatDeliveryGuard(db, name => [nodeId, "r01-dev", "%1"].includes(name) ? { nodeId, session: "r01-dev", occupant: "g1", pane: "%1" } : null);
+      guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
+      await guard.set(nodeId, { mode: "draft-aware" }, "person@test-rig", "a person types here");
+      await expect(td.teardown(rigId)).rejects.toMatchObject({ code: "draft_aware_lifecycle" });
+      expect(pane.effects).toEqual([]);
+      expect(sessionRegistry.getSessionsForRig(rigId)[0]?.status).toBe("running");
+    });
+
+    it("reports Ctrl+Break before closing a Windows Claude Code seat", async () => {
+      const { rigId, nodeId } = seedSeat("claude-code");
+      const paneStartedAt = "2026-12-01T10:00:00.1234560Z", targetStartedAt = "2026-12-01T10:00:01.1234560Z";
+      const pane = new Pane([
+        { platform: "win32", pid: 100, ppid: 1, command: "powershell.exe", startedAt: paneStartedAt },
+        { platform: "win32", pid: 200, ppid: 100, command: "C:\\claude.exe", executablePath: "C:\\claude.exe", executableName: "claude.exe", startedAt: targetStartedAt },
+      ]);
+      const { td, tmux } = teardownWith(pane, nodeId);
+      const result = await td.teardown(rigId);
+      expect(tmux.signalPaneRuntime).toHaveBeenCalledWith("%1", 200, "TERM", expect.any(Function), undefined,
+        { panePid: 100, paneStartedAt, targetStartedAt });
+      expect(result.runtimeExits).toEqual([{ session: "r01-dev", path: "graceful", detail: expect.stringMatching(/^Claude Code exited on Ctrl\+Break in /) }]);
       expect(pane.effects).toEqual(["TERM 200", "kill-session"]);
       expect(result).toMatchObject({ sessionsKilled: 1, errors: [] });
     });

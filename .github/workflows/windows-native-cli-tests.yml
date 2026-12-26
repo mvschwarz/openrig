@@ -48,6 +48,7 @@ on:
       - packages/daemon/package.json
       - packages/daemon/vitest.config.ts
       - packages/daemon/assets/plugins/openrig/hooks/scripts/windows-runtime.cjs
+      - packages/daemon/assets/windows-console-interrupt.ps1
       - packages/daemon/src/adapters/pi-community-runtime-adapter.ts
       - packages/daemon/src/domain/community-harness-presets.ts
       - packages/daemon/src/adapters/pi-recovery-rpc.ts
@@ -65,12 +66,15 @@ on:
       - packages/daemon/src/adapters/psmux.ts
       - packages/daemon/src/adapters/tmux.ts
       - packages/daemon/src/domain/native-process-lineage.ts
+      - packages/daemon/src/domain/runtime-exit.ts
       - packages/daemon/src/domain/seat-launch-environment.ts
       - packages/daemon/test/omp-runner-native-dispatch.test.ts
       - packages/daemon/test/omp-tui-native-launch.test.ts
       - packages/daemon/test/pi-runner-native-dispatch.test.ts
       - packages/daemon/test/pi-community-native-dispatch.test.ts
       - packages/daemon/test/pi-community-native-runner.test.ts
+      - packages/daemon/test/psmux-console-interrupt-native.test.ts
+      - packages/daemon/test/runtime-exit.test.ts
       - packages/daemon/test/windows-owned-text-temp.test.ts
       - packages/daemon/test/windows-scoped-launch-cwd.test.ts
       - packages/daemon/test/windows-in-memory-add-type-temp.test.ts
@@ -127,6 +131,8 @@ jobs:
           test/pi-runner-native-dispatch.test.ts
           test/omp-runner-native-dispatch.test.ts
           test/omp-tui-native-launch.test.ts
+      - name: Test console interrupts in private Windows consoles and an agent's own exit
+        run: npm run test -w packages/daemon -- test/psmux-console-interrupt-native.test.ts test/runtime-exit.test.ts
       - name: Test in-memory PowerShell compilation with a Unicode TEMP
         run: npm run test -w packages/daemon -- test/windows-in-memory-add-type-temp.test.ts
       - name: Test community Pi RPC launch and npm command resolution
