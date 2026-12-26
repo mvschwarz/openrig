@@ -613,6 +613,10 @@ export const SEARCH_WORDS = Object.freeze({
   waiting: "Opening it once the conversation has loaded…",
   // The agent started a new conversation: hits found in the old one no longer lead anywhere.
   ended: "This conversation started again since that search. Search again to look through it.",
+  // A hit in tool output, which the thread doesn't show: the message nearest before it is outlined instead.
+  toolNear: "Tool output isn't shown in the thread; this is the message just before it.",
+  toolAfter: "Tool output isn't shown in the thread; this is the message just after it.",
+  toolOnly: "Tool output isn't shown in the thread.",
 });
 /** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
 export const SEARCH_ON_MS = 30_000;
@@ -1013,7 +1017,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // actually sent stays one click away behind it, so a line can never hide words.
   const eventLine = (m) => html`${m.text}${m.at ? ` · ${time(m)}` : ""}`;
   const row = (m) => m.skipped === "too_long" ? html`<p class="msg sub" role="status" data-skipped-message>${skippedMessageWords(a.capabilities?.terminal === true)}</p>`
-    : m.event ? html`<div class="msg other event" data-event>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
+    : m.event ? html`<div class="msg other event" data-event data-mid=${typeof m.id === "string" ? m.id : nothing}>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
     : html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" data-mid=${typeof m.id === "string" ? m.id : nothing} title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? time(m) : nothing}>${label(m)}${aboutLink(m)}${
     lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
   // The asks this agent has open with you sit in the thread where they came up (an ask with no time: at the end). A day line ("Today",
@@ -1147,7 +1151,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const search = { open: false, q: "", tools: false, asked: "", hits: /** @type {any[]} */ ([]), gen: "", until: /** @type {number | undefined} */ (undefined),
     done: false, busy: false, err: "", hitId: "", saved: /** @type {any} */ (null),
     // Going on by itself while nothing has matched (until SEARCH_ON_MS from the first scan); where it has got to, and the record's size.
-    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined), folded: false };
+    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined), folded: false, note: "" };
   const searchEl = /** @type {HTMLElement | null} */ (root.querySelector("#csearch"));
   function searchEnded() {
     if (!search.asked && !search.saved) return;
@@ -1189,7 +1193,26 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     for (const el of cv.querySelectorAll("mark[data-hit]")) el.replaceWith(...el.childNodes);
     const page = older.pages.find((p) => hit.offset >= p.from && hit.offset < p.to);
     // A message shown in parts carries its id with a part suffix (id:0, id:1, ...): the first such row.
-    const el = /** @type {HTMLElement | null} */ ((hit.id && cv.querySelector(`[data-mid="${CSS.escape(hit.id)}"], [data-mid^="${CSS.escape(hit.id)}:"]`)) || (page ? blocks.get(page.id)?.el.firstElementChild : null));
+    // A hit with no row of its own (tool output): a page opened at the hit starts just after it; otherwise the last shown message written at
+    // or before it, by time, within what holds it (its page, or the newest window).
+    const opened = !!page && page.from === hit.offset, newest = !page && (older.frontier === undefined || hit.offset >= older.frontier);
+    // A row that shows: a message's own row (or its first part), not one inside a closed fold.
+    const rowOf = (/** @type {string} */ mid) => {
+      const r = /** @type {HTMLElement | null} */ (cv.querySelector(`[data-mid="${CSS.escape(mid)}"], [data-mid^="${CSS.escape(mid)}:"]`));
+      return r && !r.closest("details:not([open])") ? r : null;
+    };
+    let near = /** @type {HTMLElement | null} */ (null);
+    if (!hit.id && !opened && typeof hit.at === "string") {
+      // The last message written at or before the hit, within what holds it, that has a row of its own: walk back past events and folds.
+      const t = Date.parse(hit.at), list = page ? page.messages : newest ? shown : [];
+      for (const m of list.filter((x) => typeof x?.id === "string" && Date.parse(x.at ?? "") <= t).reverse()) if ((near = rowOf(m.id))) break;
+    }
+    // The first message row of what holds the hit (never a day line): only where the hit is known to sit before it.
+    const firstOf = (/** @type {HTMLElement | null | undefined} */ box) => /** @type {HTMLElement | null} */ (box?.querySelector(".msg[data-mid]") ?? null);
+    const after = !hit.id && !near && (opened ? firstOf(blocks.get(page.id)?.el) : newest && typeof hit.at === "string" && shown.length && Date.parse(shown[0]?.at ?? "") > Date.parse(hit.at) ? firstOf(frame?.newest) : null);
+    const el = hit.id ? rowOf(hit.id) ?? (page ? firstOf(blocks.get(page.id)?.el) : null) : near ?? after;
+    search.note = hit.id ? "" : near ? SEARCH_WORDS.toolNear : after ? SEARCH_WORDS.toolAfter : SEARCH_WORDS.toolOnly;
+    renderSearch();
     if (!el) return;
     el.classList.add("v2a-hit");
     const needle = search.asked.toLowerCase(), walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), found = [];
@@ -1261,7 +1284,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!search.open) { render(html`<p class="sub v2a-search-open"><button class="or-link" type="button" data-search-open @click=${() => { search.open = true; renderSearch(); /** @type {HTMLInputElement | null} */ (searchEl.querySelector("[data-search-q]"))?.focus(); }}>${SEARCH_WORDS.open}</button></p>`, searchEl); return; }
     if (search.folded) {
       // Folded after a hit opened: one line, so the thread around the hit has the room.
-      render(html`<p class="sub v2a-search-bar" data-search-folded>${SEARCH_WORDS.count(search.hits.length, search.done)} · <button class="or-link" type="button" data-search-show @click=${() => { search.folded = false; renderSearch(); }}>${SEARCH_WORDS.show}</button>${search.saved ? html` · <button class="or-link" type="button" data-search-back ?disabled=${!!older.busy} @click=${backFromJump}>${SEARCH_WORDS.back}</button>` : nothing} · <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; search.folded = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></p>`, searchEl);
+      render(html`${search.note ? html`<p class="sub" role="status" data-search-note>${search.note}</p>` : nothing}<p class="sub v2a-search-bar" data-search-folded>${SEARCH_WORDS.count(search.hits.length, search.done)} · <button class="or-link" type="button" data-search-show @click=${() => { search.folded = false; renderSearch(); }}>${SEARCH_WORDS.show}</button>${search.saved ? html` · <button class="or-link" type="button" data-search-back ?disabled=${!!older.busy} @click=${backFromJump}>${SEARCH_WORDS.back}</button>` : nothing} · <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; search.folded = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></p>`, searchEl);
       return;
     }
     const list = search.hits.map((h) => html`<li><button class="or-link v2a-search-hit" type="button" data-search-hit=${h.offset} @click=${() => jumpTo(h)}><span class="sub">${who(h)}${h.at ? ` · ${when(h.at)}` : ""}</span> ${h.skipped === "too_long" ? SEARCH_WORDS.tooLong : h.snippet}</button></li>`);

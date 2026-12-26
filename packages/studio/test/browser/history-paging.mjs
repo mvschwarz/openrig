@@ -170,6 +170,49 @@ window.harness = { run: async () => {
   await until(() => reads > r6 + 1); await wait(150);
   check("a new conversation ends the search: no hits, no Back, its words say so, only the new record shows", !document.querySelector("[data-search-hit]") && !document.querySelector("[data-search-back]") && /started again/.test(document.querySelector("#csearch")?.textContent ?? "") && numbers().join() === "1002,1003", `${numbers().join()} | ${document.querySelector("#csearch")?.textContent}`);
   readGen = GEN; start = 100; end = 120;
+  // A hit in tool output already on the page: the message just before it (by time) is outlined, and the page says why.
+  const read3 = api.read;
+  api.read = async () => ({ ok: true, canSend: true, generation: "0123456789abcdef", messages: [
+    { ...m(1), at: "2026-12-19T10:01:00.000Z" }, { ...m(2), at: "2026-12-19T10:02:00.000Z" }, { ...m(3), at: "2026-12-19T10:04:00.000Z" }] });
+  api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 250, from: "tool", at: "2026-12-19T10:03:00.000Z", snippet: "wombat.txt" }], done: true });
+  await open(); await until(() => numbers().length === 3);
+  document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q7 = document.querySelector("[data-search-q]"); q7.value = "wombat"; q7.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector(".v2a-hit"));
+  check("a tool-output hit on the page outlines the message just before it, and says so", document.querySelector(".v2a-hit")?.getAttribute("data-mid") === "qa-2" && /isn't shown in the thread/.test(document.querySelector("[data-search-note]")?.textContent ?? ""), document.querySelector(".v2a-hit")?.getAttribute("data-mid"));
+  api.read = read3;
+  // A wake event and an early hit: a wake event just before a tool hit is the row outlined; a hit before every shown message outlines the first one,
+  // "just after it"; a hit with no time outlines nothing and says only that tool output isn't shown.
+  const readBefore = api.read;
+  const toolCase = async (messages, hit) => {
+    api.read = async () => ({ ok: true, canSend: true, generation: "0123456789abcdef", messages });
+    api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [hit], done: true });
+    await open(); await until(() => document.querySelectorAll("#cv .msg").length >= messages.length);
+    document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+    const q = document.querySelector("[data-search-q]"); q.value = "wombat"; q.dispatchEvent(new Event("input"));
+    document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+    document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector("[data-search-note]"));
+    return { mid: document.querySelector(".v2a-hit")?.getAttribute("data-mid") ?? null, note: document.querySelector("[data-search-note]")?.textContent ?? "" };
+  };
+  const wake = { id: "qa-wake", from: "other", event: true, text: "Woken by a queue handoff", at: "2026-12-19T10:02:00.000Z" };
+  let r = await toolCase([{ ...m(1), at: "2026-12-19T10:01:00.000Z" }, wake, { ...m(3), at: "2026-12-19T10:04:00.000Z" }], { offset: 250, from: "tool", at: "2026-12-19T10:03:00.000Z", snippet: "wombat" });
+  check("a wake event just before a tool hit is the row outlined, 'just before it'", r.mid === "qa-wake" && /just before it/.test(r.note), JSON.stringify(r));
+  r = await toolCase([{ ...m(1), at: "2026-12-19T10:01:00.000Z" }, { ...m(2), at: "2026-12-19T10:02:00.000Z" }], { offset: 0, from: "tool", at: "2026-12-19T10:00:00.000Z", snippet: "wombat" });
+  check("a tool hit before every shown message outlines the first one, 'just after it'", r.mid === "qa-1" && /just after it/.test(r.note), JSON.stringify(r));
+  r = await toolCase([{ ...m(1), at: "2026-12-19T10:01:00.000Z" }, { ...m(2), at: "2026-12-19T10:02:00.000Z" }], { offset: 150, from: "tool", snippet: "wombat" });
+  check("a tool hit with no time outlines nothing and says only that tool output isn't shown", r.mid === null && r.note === "Tool output isn't shown in the thread.", JSON.stringify(r));
+  api.read = readBefore;
+  // A tool-output hit far back: the page opens at it, and its first message (never a day line) is outlined, "just after it".
+  mode = "paging"; start = 100; end = 120;
+  api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 3500, from: "tool", at: "2026-12-19T09:00:00.000Z", snippet: "wombat.txt" }], done: true });
+  await open(); await until(() => numbers().length === 20);
+  document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q8 = document.querySelector("[data-search-q]"); q8.value = "wombat"; q8.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector(".v2a-hit"));
+  const out8 = document.querySelector(".v2a-hit");
+  check("a far tool-output hit outlines the opened page's first message, not a day line, 'just after it'", out8?.classList.contains("msg") && out8?.getAttribute("data-mid") === "qa-35" && /just after it/.test(document.querySelector("[data-search-note]")?.textContent ?? ""), `${out8?.className} ${out8?.getAttribute("data-mid")}`);
   // A short conversation (its newest window is all of it: no olderFrom): a hit is marked in place, a message shown in parts by its first part.
   const read2 = api.read;
   api.read = async () => ({ ok: true, canSend: true, generation: "0123456789abcdef", messages: [m(1), m(2), { ...m(3), id: "qa-3:0" }, { ...m(3), id: "qa-3:1", text: "the second part" }, m(4)] });
