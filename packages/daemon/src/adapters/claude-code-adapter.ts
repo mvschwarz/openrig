@@ -33,6 +33,7 @@ import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/m
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
 import { shellQuote, shellWord } from "./shell-quote.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
+import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { isGitMetadataPath } from "../domain/resource-file-path.js";
 import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
@@ -1577,6 +1578,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const record = seatSkillsRoot && entry.category === "skill"
       ? (dest: string, src: string, content: Buffer) => recordSeatSkillWrite(seatSkillsRoot, dest, src, content)
       : () => {};
+    // The plugin files this projection newly creates: OpenRig's own plugin's are kept out of git status (excludeNewGeneratedFiles),
+    // as the Codex projection does.
+    const createdFiles: string[] = [];
+    try {
     if (isDir && this.fs.listFiles) {
       // Directory-shaped: recursive copy
       let skippedPluginSkills = 0;
@@ -1599,8 +1604,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           record(dest, src, content);
           continue;
         }
+        const existed = this.fs.exists(dest);
         this.fs.mkdirp(nodePath.dirname(dest));
         this.fs.copyFile(src, dest);
+        if (!existed) createdFiles.push(dest);
         this.preserveMode(src, dest);
         record(dest, src, content);
       }
@@ -1617,10 +1624,15 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         record(destFile, entry.absolutePath, content);
         return true;
       }
+      const existed = this.fs.exists(destFile);
       if (subagentContent === undefined) this.fs.copyFile(entry.absolutePath, destFile);
       else this.fs.writeFile(destFile, subagentContent);
+      if (!existed) createdFiles.push(destFile);
       this.preserveMode(entry.absolutePath, destFile);
       record(destFile, entry.absolutePath, content);
+    }
+    } finally {
+      if (entry.category === "plugin") warnings.push(...excludeNewGeneratedFiles(cwd, createdFiles));
     }
     const complete = seatProjectionComplete(entry.effectiveId, notProjected, warnings);
     // A skill whose resource says `on_restore: follow_source` is recorded as following its source, so a restore that
