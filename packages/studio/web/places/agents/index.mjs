@@ -619,7 +619,7 @@ export const SEARCH_WORDS = Object.freeze({
   toolOnly: "Tool output isn't shown in the thread.",
 });
 /** About this many exchanges make the first page: a newest window with fewer fills itself with page backs, at most FIRST_FILL_PRESSES. */
-export const FIRST_PAGE_EXCHANGES = 20, FIRST_FILL_PRESSES = 3;
+export const FIRST_PAGE_EXCHANGES = 20, FIRST_FILL_PRESSES = 3, FIRST_FILL_QUICK_MS = 4000;
 /** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
 export const SEARCH_ON_MS = 30_000;
 /** A size as a person reads it: 1.2 GB, 340 MB. @param {number} n */
@@ -1076,11 +1076,15 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // A search hit clicked before the first read set where the newest window starts: opened once it has (jumpTo).
   let waitingHit = /** @type {any} */ (null), firstFill = false;
   // The first page's fill: a press, and again while the page still holds fewer than ~FIRST_PAGE_EXCHANGES (a press can stop at its time
-  // cap over a slow link), at most `left` presses, and never once the person has paged or searched themselves.
+  // cap), at most `left` presses, only while each press was quick (FIRST_FILL_QUICK_MS), and never once a jump is active.
   const fillFirst = async (/** @type {number} */ left) => {
-    const epoch = older.epoch;
+    const epoch = older.epoch, t0 = Date.now();
     await olderMore();
-    if (signal.aborted || left <= 1 || epoch !== older.epoch || older.busy || older.from === undefined || search.saved) return;
+    if (signal.aborted) return;
+    // A fill read the person didn't ask for that fails (a slow link past its deadline) stops the fill quietly: Show earlier messages stays.
+    if (older.err && epoch === older.epoch) { older.err = ""; older.retry = false; older.v++; draw({ local: true }); return; }
+    // Another press only when this one was quick: on a slow link (a press near its deadline) the next, deeper read would cost more still.
+    if (left <= 1 || epoch !== older.epoch || older.busy || older.from === undefined || search.saved || Date.now() - t0 > FIRST_FILL_QUICK_MS) return;
     const people = [...older.pages.flatMap((p) => p.messages), ...shown].filter((m) => m?.from === "me").length;
     if (people < (api.firstPage ?? FIRST_PAGE_EXCHANGES)) fillFirst(left - 1);
   };
