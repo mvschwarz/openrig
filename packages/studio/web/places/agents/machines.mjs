@@ -202,7 +202,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   // The page paints at once, whatever the reads below cost (a paired machine's list crosses to that machine): the seat's name and the one
   // waiting line, until the list answers and the page draws over it. A page already showing (a redraw) keeps what it shows meanwhile.
   if (typeof el?.querySelector === "function" && !el.querySelector(".agentview"))
-    render(html`<div class="agentview" data-machine-reading><div class="ahead2"><div class="row sb"><span class="who"><span><b style="font-size:20px">${seat.split("@")[0]}</b></span></span></div></div>${trusted(waiting(MWORDS.reading(seat.split("@")[0])))}</div>`, mount(el));
+    render(html`<div class="agentview" data-machine-reading><div class="ahead2"><div class="row sb"><span class="who"><span><b style="font-size:var(--or-agent-title-size)">${seat.split("@")[0]}</b></span></span></div></div>${trusted(waiting(MWORDS.reading(seat.split("@")[0])))}</div>`, mount(el));
   // The Conversation's first question to that machine (can it serve the conversation here?) needs only the machine and the seat, so it
   // goes with the list read, not after it: on a paired machine each is a read that crosses to it.
   const convFirst = !["term", "work", "knows", "about"].includes(route.tab)
