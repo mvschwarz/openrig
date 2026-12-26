@@ -17,7 +17,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, isBlockerLive, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -537,12 +537,31 @@ export function queueRoutes(opts: {
         : `${item.blockedOn} is parked on, but its state is unknown: host '${blockerHost}' gave no answer about it (${failureClass}: ${detail}). This daemon checks ${blockerHost} again every ${resolveStuckSweepIntervalSeconds()}s and resumes ${item.qitemId} when that item closes; backstop: ${backstopArmed(repo, item.qitemId) ? "armed" : "none"}.`,
     };
   }
-  /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
+  /** A closed row's note stays in history without notifying anyone; name the recorded close and successor without
+   *  resolving them or claiming current custody. On an open row, another seat's note doesn't wake its owner. When the
    *  owner needs it now, a message or a row of its own reaches them, so the reply says so to whoever wrote the note. It
    *  speaks only about the row's owner: a wait another seat has parked on this row still wakes that seat. Context, not a
-   *  refusal: the note stands, and since it's already written, a read that fails here leaves the reply without the advice
-   *  rather than reporting the note as failed. */
+   *  refusal: the note stands. Unreadable closing history is explicit unknown; an unreadable open-owner check omits its
+   *  advice rather than reporting the already-written note as failed. */
   function noteWithoutWakeAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string) {
+    if (!isBlockerLive(item.state)) {
+      let closing: ReturnType<QueueRepository["closingTransition"]>;
+      try { closing = repo.closingTransition(item.qitemId, item.state); } catch { closing = null; }
+      const successor = ["handed_off_to", "escalation", "superseded"].includes(item.closureReason ?? "")
+        ? item.closureTarget ?? item.handedOffTo : item.state === "handed-off" ? item.handedOffTo : null;
+      return {
+        code: "note_without_wake",
+        qitemId: item.qitemId,
+        closedState: item.state,
+        closedBy: closing?.actorSession ?? null,
+        closedAt: closing?.ts ?? null,
+        ...(successor ? { successor } : {}),
+        message: `${item.qitemId} is closed (${item.state}). ${closing ? `Closed by ${closing.actorSession} at ${closing.ts}.` : "Closing actor and time are unknown."} `
+          + `The note was recorded in its history only; this update notified no one. `
+          + (successor ? `Recorded successor: ${successor} (not checked for reachability or current ownership). ` : "")
+          + 'To reach the closer or successor, check their current address and host, then use rig send <session> "<message>", or rig queue create --destination <session> --summary "<what they need>" --body-file <file>.',
+      };
+    }
     let owner: string | null;
     try { owner = repo.noteLeavesOwnerUnwoken(item.qitemId, actorSession); } catch { return null; }
     if (!owner) return null;

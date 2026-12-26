@@ -191,6 +191,24 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     expect(own.data.advisories).toBeUndefined();
   });
 
+  it("a late MCP note on closed work is saved and returns the closed-work advisory in text and structured output", async () => {
+    const desk = await connectAs(DESK);
+    const impl = await connectAs(IMPL);
+    const created = await desk("rig_queue_create", { destination: IMPL, body: "Name the stale fixture.", nudge: false });
+    const qitemId = created.data.qitemId as string;
+    expect((await impl("rig_queue_update", { qitemId, state: "done", closureReason: "no-follow-on" })).isError).toBe(false);
+    const before = db.prepare("SELECT COUNT(*) AS n FROM queue_items").get();
+    const late = await desk("rig_queue_update", { qitemId, note: "Late finding: fixtures/new.json." });
+    expect(late.isError).toBe(false);
+    const advisory = expect.objectContaining({ code: "note_without_wake", closedState: "done", closedBy: IMPL,
+      message: expect.stringContaining("this update notified no one") });
+    expect(late.data).toMatchObject({ qitemId, state: "done", advisories: [advisory] });
+    expect(late.structured).toMatchObject({ qitemId, state: "done", advisories: [advisory] });
+    const shown = await desk("rig_queue_show", { qitemId });
+    expect(shown.data.transitions.at(-1)).toMatchObject({ state: "done", transitionNote: "Late finding: fixtures/new.json." });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM queue_items").get()).toEqual(before);
+  });
+
   it("keeps the assignee's answer as the item's resolution, reopens the item only deliberately, and names queue errors by their code", async () => {
     const desk = await connectAs(DESK);
     const impl = await connectAs(IMPL);
