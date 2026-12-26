@@ -17,6 +17,7 @@ import {
 } from "./daemon-lifecycle.js";
 import {
   environmentFileHolds,
+  PROBE_TIMEOUT_MS,
   ranWith,
   readEarlierHomeUnknown,
   readEarlierRegistration,
@@ -79,10 +80,11 @@ function bootedOut(run: ProbeRun): boolean {
  *  stop whose shutdown runs past its budget exits 1, which launchd restarts; a booted-out agent stays in LaunchAgents and
  *  loads again at the next login. A job being booted out stays in the domain until its process exits, and bootstrap
  *  meanwhile answers "in progress" (or 5), so start retries for a few seconds. */
-export function launchdManager(exec: StartupProbeDeps["exec"], uid: number, label: string, plist: string, wait: (ms: number) => Promise<void> = sleep): DaemonManager {
+export function launchdManager(exec: StartupProbeDeps["exec"], uid: number, label: string, plist: string, wait: (ms: number) => Promise<void> = sleep,
+  clock: () => number = Date.now): DaemonManager {
   const domain = `gui/${uid}`;
   const target = `${domain}/${label}`;
-  const print = async () => readLaunchctlPrint(await exec("launchctl", ["print", target]), target);
+  const print = async (timeoutMs?: number) => readLaunchctlPrint(await exec("launchctl", ["print", target], timeoutMs === undefined ? undefined : { timeoutMs }), target);
   const said = (run: ProbeRun) => `${run.stdout}\n${run.stderr}`;
   const start = async (): Promise<void> => {
     const deadline = Date.now() + 10_000;
@@ -131,13 +133,16 @@ export function launchdManager(exec: StartupProbeDeps["exec"], uid: number, labe
       if (old) {
         const term = await exec("launchctl", ["kill", "SIGTERM", target], { timeoutMs: 30_000 });
         if (term.failure || term.code !== 0) throw new Error(`${ranWith(term, `launchctl kill SIGTERM ${target}`)}. See: launchctl print ${target}`);
-        for (let waited = 0; ; waited += 250) {
-          const now = await print();
+        // The budget is time since the SIGTERM, the looks included: each look is bounded by what's left of it, so a print that's
+        // slow or times out can't stretch the wait past the budget and one look.
+        const deadline = clock() + DAEMON_STOP_WAIT_MS;
+        for (;;) {
+          const now = await print(Math.max(1, Math.min(PROBE_TIMEOUT_MS, deadline - clock())));
           // An answer that can't be read proves nothing either way: the daemon may have exited 0, which launchd doesn't
           // start again, or still be shutting down. So it counts as still there, and kickstart -k at the budget starts it.
           const unread = now.loaded === "unknown" ? now.reason ?? "launchctl print couldn't be read" : undefined;
           if (!unread && (now.loaded === "no" || now.pid !== old)) break;
-          if (waited >= DAEMON_STOP_WAIT_MS) {
+          if (clock() >= deadline) {
             const killed = await exec("launchctl", ["kickstart", "-k", target], { timeoutMs: 30_000 });
             if (killed.failure || killed.code !== 0) {
               const down = unread ? ` After SIGTERM, launchctl print ${target} couldn't be read (${unread}), so the daemon may have stopped: start it with rig daemon start.` : "";
@@ -145,7 +150,7 @@ export function launchdManager(exec: StartupProbeDeps["exec"], uid: number, labe
             }
             return;
           }
-          await wait(250);
+          await wait(Math.min(250, deadline - clock()));
         }
       }
       return start();

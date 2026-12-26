@@ -28,7 +28,7 @@ import {
 } from "../src/daemon-startup.js";
 import { buildDaemonEnv, restartDaemon, startDaemon, STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import * as lifecycleModule from "../src/daemon-lifecycle.js";
-import { DAEMON_SUPERVISOR_ENV } from "@openrig/daemon/daemon-shutdown";
+import { DAEMON_STOP_WAIT_MS, DAEMON_SUPERVISOR_ENV } from "@openrig/daemon/daemon-shutdown";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -84,6 +84,8 @@ const NOT_LOADED = ok("", 113, `Bad request.\nCould not find service "${LABEL}" 
 
 describe("the launchd agent as the daemon's manager", () => {
   const noWait = async () => {};
+  // A clock that the waits, and a slow print below, move: a budget measured in the test's own time.
+  const ticking = () => { let t = 0; return { wait: async (ms: number) => { t += ms; }, clock: () => t, pass: (ms: number) => { t += ms; } }; };
 
   it("reads the PID it runs: running, loaded but not running, not loaded, unreadable", async () => {
     for (const [answer, expected] of [[printed("running"), 4242], [printed("not running"), null], [NOT_LOADED, null], [ok("", 1, "Operation not permitted\n"), { unknown: "launchctl print exited 1: Operation not permitted" }]] as Array<[ProbeRun, unknown]>) {
@@ -135,7 +137,8 @@ describe("the launchd agent as the daemon's manager", () => {
     await launchdManager(replaced.exec, 501, LABEL, PLIST, noWait).restart();
     expect(replaced.keys()).toEqual([`launchctl print ${TARGET}`, `launchctl kill SIGTERM ${TARGET}`, `launchctl print ${TARGET}`, `launchctl print ${TARGET}`]);
     const stuck = recording((key) => key.startsWith("launchctl print") ? printed("running") : ok());
-    await launchdManager(stuck.exec, 501, LABEL, PLIST, noWait).restart();
+    const t1 = ticking();
+    await launchdManager(stuck.exec, 501, LABEL, PLIST, t1.wait, t1.clock).restart();
     expect(stuck.keys()[1]).toBe(`launchctl kill SIGTERM ${TARGET}`);
     expect(stuck.keys().at(-1)).toBe(`launchctl kickstart -k ${TARGET}`);
     await expect(launchdManager(recording((key) => key.startsWith("launchctl print") ? printed("running") : ok("", 1, "Operation not permitted\n")).exec, 501, LABEL, PLIST, noWait).restart())
@@ -152,7 +155,8 @@ describe("the launchd agent as the daemon's manager", () => {
     // None can be read until the budget: kickstart -k starts it, whether it exited or is still there.
     let first = true;
     const never = recording((key) => key.startsWith("launchctl print") ? (first ? (first = false, printed("running")) : unreadable) : ok());
-    await launchdManager(never.exec, 501, LABEL, PLIST, noWait).restart();
+    const t2 = ticking();
+    await launchdManager(never.exec, 501, LABEL, PLIST, t2.wait, t2.clock).restart();
     expect(never.keys()[1]).toBe(`launchctl kill SIGTERM ${TARGET}`);
     expect(never.keys().at(-1)).toBe(`launchctl kickstart -k ${TARGET}`);
   });
@@ -161,8 +165,37 @@ describe("the launchd agent as the daemon's manager", () => {
     let first = true;
     const broken = recording((key) => key.startsWith("launchctl print") ? (first ? (first = false, printed("running")) : ok("", 1, "Operation not permitted\n"))
       : key.startsWith("launchctl kickstart") ? ok("", 1, "Operation not permitted\n") : ok());
-    await expect(launchdManager(broken.exec, 501, LABEL, PLIST, noWait).restart()).rejects.toThrow(
+    const t3 = ticking();
+    await expect(launchdManager(broken.exec, 501, LABEL, PLIST, t3.wait, t3.clock).restart()).rejects.toThrow(
       `launchctl kickstart -k ${TARGET} exited 1: Operation not permitted. After SIGTERM, launchctl print ${TARGET} couldn't be read (launchctl print exited 1: Operation not permitted), so the daemon may have stopped: start it with rig daemon start. See: launchctl print ${TARGET}`);
+  });
+
+  it("restart: the budget counts the looks too, so a slow print, or one that times out, reaches kickstart -k within the budget and one look", async () => {
+    // A print that answers in 4 s, and one that never answers before its limit; the SIGTERM is sent at the test's time 0. A look
+    // with no limit of its own gets the probes' usual 5 s.
+    const PROBE_MS = 5_000;
+    for (const slow of [4_000, Infinity]) {
+      const t = ticking();
+      const keys: string[] = [];
+      const looks: Array<{ timeoutMs: number | undefined; left: number }> = [];
+      let termed = false;
+      const exec: StartupProbeDeps["exec"] = async (file, args, opts) => {
+        const key = [file, ...args].join(" ");
+        keys.push(key);
+        if (key === `launchctl kill SIGTERM ${TARGET}`) { termed = true; return ok(); }
+        if (!key.startsWith("launchctl print") || !termed) return key.startsWith("launchctl print") ? printed("running") : ok();
+        looks.push({ timeoutMs: opts?.timeoutMs, left: DAEMON_STOP_WAIT_MS - t.clock() });
+        const limit = opts?.timeoutMs ?? PROBE_MS;
+        if (slow <= limit) { t.pass(slow); return printed("running"); }
+        t.pass(limit);
+        return { code: null, stdout: "", stderr: "", failure: `launchctl timed out after ${limit / 1000} s` };
+      };
+      await launchdManager(exec, 501, LABEL, PLIST, t.wait, t.clock).restart();
+      expect(keys.at(-1), String(slow)).toBe(`launchctl kickstart -k ${TARGET}`);
+      expect(t.clock(), String(slow)).toBeGreaterThanOrEqual(DAEMON_STOP_WAIT_MS);
+      expect(t.clock(), String(slow)).toBeLessThanOrEqual(DAEMON_STOP_WAIT_MS + PROBE_MS);
+      for (const look of looks) expect(look.timeoutMs, String(slow)).toBeLessThanOrEqual(Math.max(1, look.left));
+    }
   });
 });
 

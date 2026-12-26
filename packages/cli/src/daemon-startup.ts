@@ -973,7 +973,8 @@ export function startupStatusLines(registration: StartupRegistration, user?: str
 
 // ── Production probes ────────────────────────────────────────────────────────────────────────────────────────────────
 
-const PROBE_TIMEOUT_MS = 5_000;
+/** How long one probe command may run when its caller names no other limit. */
+export const PROBE_TIMEOUT_MS = 5_000;
 
 export function realStartupProbeDeps(install: StartupInstall): StartupProbeDeps {
   let user: string | undefined;
