@@ -39,29 +39,30 @@ function sandbox(prefix: string) {
   return { root, p, command, start, close };
 }
 
-it.runIf(native)(
-  "exchanges detached psmux sessions and restores both processes after a refused commit", async () => {
+// A seat is bound to member@rig, a legacy r00- name or a kept one (session-name.ts).
+it.runIf(native).each([canonical, "r00-demo-worker", "dev.impl@demo"])(
+  "exchanges detached psmux sessions with the seat named %s and restores both processes after a refused commit", async seat => {
     const { p, command, start, close } = sandbox("openrig-native-switch-");
     const identity = (name: string) => command("-t", "=" + name, "display-message", "-p",
       "#{session_id}:#{pid}:#{pane_pid}");
     try {
-      await start([[canonical, "old"], [staging, "new"]]);
-      const oldPane = (await p.listPanes(canonical))[0]!.id;
+      await start([[seat, "old"], [staging, "new"]]);
+      const oldPane = (await p.listPanes(seat))[0]!.id;
       const nextPane = (await p.listPanes(staging))[0]!.id;
-      const before = await identity(canonical), next = await identity(staging);
+      const before = await identity(seat), next = await identity(staging);
       expect(before).not.toEqual(next);
       expect((await p.adoptRuntimeSwitchStaging({ nodeId: "test", stagingSession: staging, pane: nextPane,
         generations: ["new"] })).ok).toBe(true);
-      const pair = { node: "test", canonical, staging, oldGeneration: "old", nextGeneration: "new", oldPane, nextPane };
-      expect(await p.arrangeSwitch(pair, "commit")).toEqual({ ok: true, pane: (await p.listPanes(canonical))[0]!.id });
-      expect(await identity(canonical)).toBe(next);
+      const pair = { node: "test", canonical: seat, staging, oldGeneration: "old", nextGeneration: "new", oldPane, nextPane };
+      expect(await p.arrangeSwitch(pair, "commit")).toEqual({ ok: true, pane: (await p.listPanes(seat))[0]!.id });
+      expect(await identity(seat)).toBe(next);
       expect(await identity(staging)).toBe(before);
-      expect(await p.getSessionEnv(canonical, "OPENRIG_OCCUPANT_GENERATION")).toBe("new");
+      expect(await p.getSessionEnv(seat, "OPENRIG_OCCUPANT_GENERATION")).toBe("new");
       expect(await p.arrangeSwitch(pair, "rollback")).toEqual({ ok: true, pane: oldPane });
-      expect(await identity(canonical)).toBe(before);
+      expect(await identity(seat)).toBe(before);
       expect(await identity(staging)).toBe(next);
     } finally {
-      await close([canonical, staging, staging + "-hold"]);
+      await close([seat, staging, staging + "-hold"]);
     }
   }, 30000);
 

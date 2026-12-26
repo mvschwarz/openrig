@@ -27,8 +27,8 @@ const bothClaimed = { "101": "101:" + born, "102": "102:" + born };
 const registries: string[] = [];
 afterEach(() => { for (const dir of registries.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-function fixture() {
-  const entries = new Map([[canonical, { gen: "first", id: 1 }], [staging, { gen: "second", id: 2 }]]);
+function fixture(seat = canonical) {
+  const entries = new Map([[seat, { gen: "first", id: 1 }], [staging, { gen: "second", id: 2 }]]);
   // psmux's data folder: per session, <namespace>__<session>.pid names its server and .port its port, and
   // servers\<pid> claims the server for this folder (psmux writes it at start and again every 5 s).
   const registry = mkdtempSync(join(tmpdir(), "openrig-psmux-registry-"));
@@ -281,6 +281,22 @@ describe("Windows session exchange", () => {
     const commit = arrangeSessions(pair, "commit", io);
     await expect(commit).rejects.toThrow("psmux's data folder");
     await expect(commit).rejects.toMatchObject({ renamed: false });
+    expect(flags.count).toBe(0);
+  });
+  // A seat is bound to a legacy flat-rig name or a kept, adopted one as well as to member@rig (session-name.ts).
+  it.each(["r00-demo-worker", "build-box", "dev.impl@demo"])("exchanges a seat whose session is named %s", async seat => {
+    const { entries, io } = fixture(seat);
+    const named = { ...pair, canonical: seat, oldPane: address(seat, "%1") };
+    expect(await arrangeSessions(named, "commit", io)).toEqual({ current: named.oldPane, retiring: pair.nextPane });
+    expect(entries.get(seat)!.gen).toBe("second");
+    await arrangeSessions(named, "rollback", io);
+    expect(entries.get(seat)!.gen).toBe("first");
+  });
+  // The seat's name goes into psmux's command line and its formats as it is.
+  it.each(["my seat", "a;b", "-lead", "x'y", "a|b", "a}b", "#{pid}"])("refuses before renaming a seat named %j", async seat => {
+    const { io, flags } = fixture();
+    const commit = arrangeSessions({ ...pair, canonical: seat, oldPane: address(seat, "%1") }, "commit", io);
+    await expect(commit).rejects.toMatchObject({ renamed: false, message: expect.stringMatching(/Unrecognized native switch names/) });
     expect(flags.count).toBe(0);
   });
   it("recovers the parked predecessor if the successor exited after confirmation", async () => {

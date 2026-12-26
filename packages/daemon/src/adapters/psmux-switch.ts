@@ -163,7 +163,9 @@ export async function dropLeakedHolds(registry: string, alive: (pid: number) => 
  * including a lost reply. No removal is safe until the final state is proved. */
 export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | "rollback" | "finish", io: Transport) {
   const { canonical, staging, node, oldGeneration, nextGeneration } = pair;
-  if (!/^[a-zA-Z0-9_-]+@[a-zA-Z0-9_-]+$/.test(canonical) || !/^openrig-switch-[a-z0-9]{26}$/.test(staging)
+  // The seat's name goes into psmux's command line and formats as it is. A seat can be bound to member@rig, a legacy
+  // r00- name or a kept one (session-name.ts).
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/.test(canonical) || !/^openrig-switch-[a-z0-9]{26}$/.test(staging)
       || !oldGeneration || !nextGeneration || oldGeneration === nextGeneration)
     throw new NativeSwitchError("Unrecognized native switch names or generations.", false);
   const parking = parkingName(staging);
