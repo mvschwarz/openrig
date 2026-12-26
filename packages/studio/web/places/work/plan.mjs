@@ -883,8 +883,9 @@ export function missionProgress(d) {
   const slices = (d?.slices ?? []).filter((/** @type {any} */ s) => !s.proposed);
   if (!slices.length) return null;
   // A slice whose plan can't be read is Not known, never Planned, and so is one whose proof can't be read when Core has no scope to
-  // say where it is (one with no plan or proof written yet is still counted).
-  const unreadable = (/** @type {any} */ s) => (s.specWhy && s.specWhy !== "missing") || (!s.scope && s.proofWhy && s.proofWhy !== "missing");
+  // say where it is (one with no plan or proof written yet is still counted). A past moment's slices are where the log put them then:
+  // today's reads don't change that.
+  const unreadable = (/** @type {any} */ s) => !d.past && ((s.specWhy && s.specWhy !== "missing") || (!s.scope && s.proofWhy && s.proofWhy !== "missing"));
   const words = slices.map((/** @type {any} */ s) => (unreadable(s) ? "Not known" : whereWords(s))), tally = new Map();
   for (const w of words) tally.set(w, (tally.get(w) ?? 0) + 1);
   const line = [...tally].map(([w, n]) => `${n} ${w}`).join(" · ");

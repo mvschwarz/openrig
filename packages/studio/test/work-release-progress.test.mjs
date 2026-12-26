@@ -85,3 +85,10 @@ test('a slice whose proof can\'t be read (and no Core scope or execution view) i
   // Core's scope decides when there is one; a missing proof is a slice not proven yet, counted.
   assert.equal(missionProgress(rel([{...unreadable,scope:{total:2,paired:2}}])).done,1);
   assert.equal(missionProgress(rel([{...unreadable,proofWhy:'missing'}])).known,true);});
+
+test('a past moment counts each slice where the log put it then, whatever today\'s plan or proof read says',()=>{
+  const then=(past,extra={})=>({key:past,title:past,column:0,stage:{key:'unknown'},past,proofWhy:'EACCES',specWhy:'EACCES',deps:[],...extra});
+  const p=missionProgress({...rel([then('building'),then('proven')]),past:true});
+  assert.deepEqual({done:p.done,total:p.total,known:p.known,line:p.line},{done:1,total:2,known:true,line:'1 Building · 1 Proven'});
+  // A slice the log had nothing for then stays Not known.
+  assert.equal(missionProgress({...rel([then('unknown')]),past:true}).known,false);});

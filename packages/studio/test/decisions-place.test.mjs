@@ -880,3 +880,25 @@ test("words sent with a pick are saved at their own question, as Core holds them
   const alone = await recordFromAnswer(core.d, { it: { ...it, id: "q-alone" }, choices: { who: "team" }, text: "Only weekdays", textFor: "when", person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
   assert.equal(alone.decision.decision, "Only weekdays; The team");
 });
+
+test("words alone that close an ask after an earlier part in words are in the Decision line, after it", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  const held = { when: { kind: "typed-reply", text: "Change: Only weekdays" } };
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer", ask: { intent: "decision", questions: qs, answers: held } };
+  const r = await recordFromAnswer(core.d, { it, text: "Whoever is on call", person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.decision.decision, "Change: Only weekdays; Whoever is on call");
+  assert.equal(r.decision.words, "Change: Only weekdays\nWhoever is on call");
+});
+test("a re-send carrying the words Core already holds for their question, with the pick that completes the set, saves the words once", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  const held = { when: { kind: "typed-reply", text: "Change: Only weekdays" } };
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer", ask: { intent: "decision", questions: qs, answers: held } };
+  const again = await recordFromAnswer(core.d, { it, choices: { when: "change", who: "team" }, text: "Only weekdays", textFor: "when", person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(again.decision.decision, "Change: Only weekdays; The team");
+  assert.equal(again.decision.words, "Change: Only weekdays");
+});

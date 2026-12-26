@@ -499,9 +499,12 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
   : typeof body?.textFor === "string" && typeof body?.text === "string" && body.text.trim() ? `${pickLabels(i, body).join(", ")}. ${DECIDED_WORDS.yourAnswer(body.text.trim())}`
   : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
   : pickLabels(i, body).join(", ") + ".";
+/** Words a person's earlier answer took without (an older server, or it can't tell): said, kept to copy, on the open card and its receipt.
+ *  @param {Array<{ text: string, sure: boolean }> | undefined} off */
+const wordsOffHtml = (off) => (off ?? []).map((w) => html`<p class="warn" role="status" data-words-dropped>${w.sure ? ANSWER_WORDS.wordsDropped : ANSWER_WORDS.wordsUnknown}</p><blockquote class="nd-unsent">${w.text}</blockquote><button class="or-link" type="button" data-copy=${w.text}>${NWORDS.copyAnswer}</button>`);
 // "Answered · just now" (the card turns in place the moment the answer is in).
 const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${
-  n.wordsDropped ? html`<p class="warn" role="status" data-words-dropped>${ANSWER_WORDS.wordsDropped}</p><blockquote class="nd-unsent">${n.wordsDropped}</blockquote><button class="or-link" type="button" data-copy=${n.wordsDropped}>${NWORDS.copyAnswer}</button>` : nothing}${
+  n.wordsDropped ? html`<p class="warn" role="status" data-words-dropped>${ANSWER_WORDS.wordsDropped}</p><blockquote class="nd-unsent">${n.wordsDropped}</blockquote><button class="or-link" type="button" data-copy=${n.wordsDropped}>${NWORDS.copyAnswer}</button>` : nothing}${wordsOffHtml(n.wordsOff)}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
   n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
@@ -790,7 +793,7 @@ const conversationAnswerHtml = (i, named = pageNamed) => { const a = i.answeredI
  *  the person wrote here, when it differs, stays readable with Copy (it wasn't sent). */
 const elsewhereCard = (n) => html`<article class="ask-card" data-answered-elsewhere><div class="hd"><div><div class="meta"><span class="chip ok">Answered</span></div><b>${n.title ?? "(no summary)"}</b><p class="sub" role="status">${
   NWORDS.already(NWORDS.place(n.place, n.asker), n.at ? ago(n.at) : "")}</p>${n.words ? html`<div class="nd-words">${n.words}</div>` : nothing}${
-  n.typed && n.typed !== n.words ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}</div></div></article>`;
+  n.typed && n.typed !== n.words ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}${wordsOffHtml(n.wordsOff)}</div></div></article>`;
 export const RECOVERY_WORDS = Object.freeze({ signin: "Sign-in", stopped: "Stopped", prompt: "At a prompt", cleared: "Cleared", since: (/** @type {string} */ t) => `Since ${t}`,
   // A card nobody can act on (an agent idle at its normal prompt, still reported as waiting) is dismissed, for everyone, until
   // its cause changes.
@@ -889,8 +892,9 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const verb = kindOf(i) === "Decide" ? "Decide" : "Send";
   // A pick that reached the prompt after it ended: said, with its terminal as the way that may still work (never a silent no-op).
   const note = n?.outcome === "ended" ? endedLine(n, ctx)
-    : n && n.outcome !== "recorded" ? html`<p class=${n.outcome === "unknown" || n.outcome === "refused" || n.outcome === "unread" ? "warn" : "muted"} role="status">${n.why ?? ""}${n.outcome === "unknown" ? html` <button class="or-link" type="button" data-check=${keyOf(i)}>Check</button>` : nothing}</p>${
-      n.wordsOff ? html`<p class="warn" role="status" data-words-dropped>${n.wordsSure ? ANSWER_WORDS.wordsDropped : ANSWER_WORDS.wordsUnknown}</p><blockquote class="nd-unsent">${n.wordsOff}</blockquote><button class="or-link" type="button" data-copy=${n.wordsOff}>${NWORDS.copyAnswer}</button>` : nothing}` : nothing;
+    : n && n.outcome !== "recorded" ? html`<p class=${n.outcome === "unknown" || n.outcome === "refused" || n.outcome === "unread" ? "warn" : "muted"} role="status">${n.why ?? ""}${n.outcome === "unknown" ? html` <button class="or-link" type="button" data-check=${keyOf(i)}>Check</button>` : nothing}</p>` : nothing;
+  // Words an earlier part's answer went without: kept apart from the status, which the next answer replaces, until the card closes.
+  const offNote = wordsOffHtml(notes.get(`off:${keyOf(i)}`));
   const long = why && isLong(sp ? sp.mainText : why), full = showAll.has(keyOf(i));
   const noNetwork = !!ctx.has && !ctx.has("network");
   // A Studio-in-Core has no `network` module, yet Core serves its agents' conversations, so
@@ -912,7 +916,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
       : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${onePress ? pressOpts : html`${opts}${ownBox}`}${
       promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(nameIn(i.assignee, named, whoWords(i.assignee)), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
       : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(nameIn(i.assignee, named, whoWords(i.assignee)))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(nameIn(i.assignee, named, whoWords(i.assignee)))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${nameIn(from, named, whoWords(from))} about it instead.</p>`}${
-    note}${
+    note}${offNote}${
     // Picks and words on a card with several questions: which question the words answer. A press sends.
     answerable && notes.get(`askFor:${keyOf(i)}`) && !held ? html`<div class="row nd-wordsfor" role="group" data-words-for=${keyOf(i)}><p class="sub">${ANSWER_WORDS.wordsFor}</p>${
       openQuestions(i).map((q) => html`<button class="btn sec sm" type="button" data-decide=${keyOf(i)} data-wq=${q.id}>${q.question}</button>`)}</div>` : nothing}${
@@ -1362,7 +1366,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         held.size ? html`<div class="nd-heldbar"><button class="nd-held" type="button" data-showheld>${trusted(icon("move-up", { size: 13 }))}${NWORDS.held(held.size)}</button></div>` : nothing}<div class="feed${opened && shown.includes(opened) ? " focus" : ""}">${
         keyed(unconfirmed, ([id]) => id, ([id, n]) => html`<article class="ask-card"><div class="hd"><div><b>${n.title ?? "(no summary)"}</b><p class="warn" role="status">${n.why} <button class="or-link" type="button" data-check=${id}>Check</button></p></div></div></article>`)}${
         keyed(elsewhere, ([id]) => id, ([, n]) => elsewhereCard(n))}${
-        keyed(notSent, ([id]) => id, ([, n]) => html`<article class="ask-card" data-not-sent><div class="hd"><div><b>${n.title ?? "(no summary)"}</b>${n.outcome === "ended" ? endedLine(n, ctx) : html`<p class="warn" role="status">${n.why}</p>`}${n.typed ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}</div></div></article>`)}${
+        keyed(notSent, ([id]) => id, ([, n]) => html`<article class="ask-card" data-not-sent><div class="hd"><div><b>${n.title ?? "(no summary)"}</b>${n.outcome === "ended" ? endedLine(n, ctx) : html`<p class="warn" role="status">${n.why}</p>`}${n.typed ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}${wordsOffHtml(n.wordsOff)}</div></div></article>`)}${
         trusted(windowLine(d.window))}${   // the shared words; a [data-window] click keeps the window in the URL
         page.length ? (r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]]).map(([head, xs]) => html`${head ? html`<h3 class="nd-grouph" data-needs-group>${head} · ${xs.length}</h3>` : nothing}${
           keyed(xs, (i) => keyOf(i), (i) => itemCard(i, r, ctx, d, { ...state, named }, i === opened ? rendered : null, i === opened ? evidenceHtml : ""))}`)
@@ -1679,8 +1683,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         : notSent ? { outcome: "notsent", answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, why: res.why ?? "This is closed now, so your answer wasn't sent.",
             typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
         : res.ok && !res.item ? { outcome: "unknown", answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream, why: again ? NOT_SAVED : CHECKING }
-        : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you." : "Recorded. The rest still waits on you.",
-            ...(sentWithPick && !wordsLanded ? { wordsOff: sentWithPick, wordsSure: !!dropped } : {}) }
+        : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you." : "Recorded. The rest still waits on you." }
         : (() => { const outcome = res.outcome ?? (res.status === 0 || res.status >= 500 ? "unknown" : res.status === 409 ? "changed" : res.status === 404 ? "gone" : "refused");
           // An unconfirmed answer (unknown, or a timeout) keeps its receipt too, so if Core closed the item, the warning
           // and Check stay after the next list read drops it.
@@ -1691,6 +1694,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
             ...(outcome === "unknown" ? { answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream } : {}) }; })());
       // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id), for Check to send it again.
       { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick } }); }
+      // Words a part's answer went without stay apart from its status (the next answer replaces that), until the card closes; then
+      // they go on its receipt. Words that land later (sent again) leave the list.
+      { const k = keyOf(i), n = notes.get(k);
+        const off = [...(notes.get(`off:${k}`) ?? [])].filter((w) => !(wordsLanded && w.text === sentWithPick));
+        if (n?.outcome === "partial" && sentWithPick && !wordsLanded && !off.some((w) => w.text === sentWithPick)) off.push({ text: sentWithPick, sure: !!dropped });
+        const receipt = closed || n?.answerNotSent === true || n?.outcome === "elsewhere";
+        if (receipt && off.length && n) notes.set(k, { ...n, wordsOff: off });
+        if (receipt || !off.length) notes.delete(`off:${k}`); else notes.set(`off:${k}`, off); }
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
       // A partial answer that carried the person's words leaves the box, so they're never sent again as another question's answer: gone
       // with the answer when Core holds them, else to the card's note with Copy (didn't go, or can't tell). The picks that went leave too,

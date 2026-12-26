@@ -452,7 +452,7 @@ test("the receipt names each pick by its own question's option, when two questio
 
 // A pick with words on a card with more questions open: the reply is partial (the item stays open). What Core holds for the words'
 // question says whether the words landed (a current server keeps "Label: words"), and the box is cleared only for words that went.
-async function partialWithWords(viewKey, reply, { typedMeanwhile = null } = {}) {
+async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAnswer = null } = {}) {
   const it = itemOf(viewKey, { ask: { intent: "decision", questions: [q1, q2], answers: {} } });
   const box = { value: "Only after the review.", focus() {} };
   const e = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
@@ -463,8 +463,9 @@ async function partialWithWords(viewKey, reply, { typedMeanwhile = null } = {}) 
   // The box's text is a DOM property, so the test reads what the card keeps for it: its draft (what a redraw or a reload puts back).
   const kept = new Map(), was = globalThis.localStorage;
   globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  let listed = [it];
   const ctx = { ...ctxOf(viewKey, [it], null), api: async (_u, o) => (o?.method === "POST" ? (posts.push(o.body), new Promise((r) => { land = r; }))
-    : { ...body(viewKey, [it]), wordsWithPicks: true }) };
+    : { ...body(viewKey, listed), wordsWithPicks: true }) };
   await needs.main(e, route, ctx, signal);
   await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "yes" } }) } });
   const sent = e.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: it.id, wq: "q1" } }) } });
@@ -472,6 +473,15 @@ async function partialWithWords(viewKey, reply, { typedMeanwhile = null } = {}) 
   if (typedMeanwhile !== null) { box.value = typedMeanwhile; e.listeners.input({ target: { closest: (s) => (s === "textarea[data-own]" ? Object.assign(box, { dataset: { own: it.id } }) : null) } }); }
   land(reply(it)); await sent;
   await needs.main(e, route, ctx, signal);
+  // Then the next question's answer, which may close the ask (thenAnswer: Core's reply to it).
+  if (thenAnswer) {
+    await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q2", o: "now" } }) } });
+    const next = e.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: it.id } }) } });
+    for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r));
+    const res = thenAnswer(it); if (res.item?.open === false) listed = [];
+    land(res); await next;
+    await needs.main(e, route, ctx, signal);
+  }
   const draft = readDraft(it);
   if (was === undefined) delete globalThis.localStorage; else globalThis.localStorage = was;
   return { html: e.innerHTML, posts, it, box: draft?.text ?? "" };
@@ -502,6 +512,18 @@ test("words that landed leave the box; words typed while the answer was on its w
   assert.ok(!went.html.includes(ANSWER_WORDS.wordsDropped));
   const newer = await partialWithWords("ask-partial-newer", landed, { typedMeanwhile: "And tell the team on Monday." });
   assert.equal(newer.box, "And tell the team on Monday.", "newer words are kept");
+});
+
+test("words that didn't go stay on the card, with Copy, after the next answer, and on its receipt when that answer closes the ask", async () => {
+  const dropped = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
+  const open = await partialWithWords("ask-partial-then", dropped, { thenAnswer: (it) => ({ ok: false, outcome: "refused", why: "OpenRig didn't take that answer." }) });
+  assert.equal(open.posts.length, 2);
+  assert.ok(open.html.includes(ANSWER_WORDS.wordsDropped), "still said on the open card");
+  assert.match(open.html, /data-copy="Only after the review\.">/, "still with Copy");
+  const closed = await partialWithWords("ask-partial-closed", dropped, { thenAnswer: (it) => ({ ok: true, outcome: "recorded", item: { ...it, open: false, ask: { ...it.ask, answers: { q1: "yes", q2: "now" } } } }) });
+  assert.match(closed.html, /data-answered-line/);
+  assert.ok(closed.html.includes(ANSWER_WORDS.wordsDropped), "on the receipt");
+  assert.match(closed.html, /data-copy="Only after the review\.">/, "with Copy");
 });
 
 test("the Saves as line shows words with a pick at their question, as the Decision saves them; with more open questions, the picks until Decide asks", () => {

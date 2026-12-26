@@ -60,8 +60,13 @@ export async function recordFromAnswer(daemon, { it, choices, text, textFor, edi
     if (typeof v === "string") { const label = q.options?.find((x) => x.id === v)?.label; return label ? { pick: label } : null; }
     return v && typeof v === "object" && typeof v.text === "string" && v.text.trim() ? { said: v.text.trim() } : null; })
     .filter((x) => x !== null);
+  // Words for a question Core already held are those very words (the server sends none that differ), so they're in parts once.
+  const scoped = typeof textFor === "string" && qs.some((q) => q.id === textFor);
+  // Words alone that close the ask after earlier parts are the answer to the rest: a part of the line, after them.
+  const sentPicks = choices && typeof choices === "object" && Object.keys(choices).length > 0;
+  if (!scoped && !sentPicks && typed.trim() && parts.length) parts.push({ said: typed.trim() });
   const chosen = parts.map((x) => x.pick ?? x.said);
-  const loose = wordsAt ? "" : typed;
+  const loose = scoped || (!sentPicks && parts.length) ? "" : typed;
   // The Decision line holds 600 characters. When the answer is longer, every pick stays whole and only the person's words are
   // shortened, marked with "…"; the record's words keep all of them up to its 4,000 (fitWords), and the ask keeps every one.
   const decision = fitDecision(parts, loose);
