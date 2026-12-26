@@ -11,7 +11,80 @@ import { shellWords } from "../adapters/shell-quote.js";
 export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[];
   /** What the running launch had that isn't carried: each unmapped option by name (never its value), and "positional
    *  startup input" for a prompt. */
-  dropped?: string[] }
+  dropped?: string[];
+  /** A model the operation gave this launch only (a restore's `keepModel`): carried in place of the captured --model. */
+  keepModel?: string }
+
+/** Which evidence decided the --model a Claude continuation carries: the operation's own model for this launch
+ *  (`keep`), the running launch's own --model (`captured`), the seat's saved model when the running launch had none
+ *  (`saved`), or none of them (`none`: no --model, so Claude's own resume choice applies). */
+export type ContinuationModelSource = "keep" | "captured" | "saved" | "none";
+export interface ContinuationModel {
+  /** The model the continuation carries; null when it carries no --model. */
+  model: string | null;
+  source: ContinuationModelSource;
+  /** The running launch's own --model, or null when it had none. */
+  running: string | null;
+  /** The seat's saved model, or null when none is saved. */
+  saved: string | null;
+}
+
+/** The --model a captured argv runs with, as Claude reads it (the last one, in either spelling); null when it has none. */
+export function capturedClaudeModel(args: readonly string[]): string | null {
+  let model: string | null = null;
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at]!;
+    if (arg.startsWith("--model=")) model = arg.slice("--model=".length);
+    else if (arg === "--model" && at + 1 < args.length) model = args[++at]!;
+  }
+  return model;
+}
+
+/** The one rule for the model a Claude continuation carries, in this order: the operation's own model for this launch
+ *  (`keep`, #4797); the running launch's own --model, kept as it runs; the seat's saved model, when the running launch
+ *  had no --model, so a shared default can't choose instead; else none. A string such as `default` or `inherit` is a
+ *  model name like any other, never an unset. */
+export function resolveContinuationModel(input: { captured: readonly string[]; keep?: string | null; saved?: string | null }): ContinuationModel {
+  const running = capturedClaudeModel(input.captured);
+  const keep = input.keep?.trim() || null, saved = input.saved?.trim() || null;
+  if (keep) return { model: keep, source: "keep", running, saved };
+  if (running !== null) return { model: running, source: "captured", running, saved };
+  if (saved) return { model: saved, source: "saved", running, saved };
+  return { model: null, source: "none", running, saved };
+}
+
+/** Captured arguments with the resolved model: `--model <model>` replaces the running one (or is added after the
+ *  arguments when it had none) for `keep` and `saved`; `captured` and `none` leave them as they are. */
+export function withContinuationModel(args: readonly string[], choice: ContinuationModel): string[] {
+  if ((choice.source !== "keep" && choice.source !== "saved") || !choice.model) return [...args];
+  const result: string[] = [];
+  let placed = false;
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at]!;
+    if (arg !== "--model" && !arg.startsWith("--model=")) { result.push(arg); continue; }
+    if (!placed) { result.push("--model", choice.model); placed = true; }
+    if (arg === "--model") at++; // its value
+  }
+  return placed ? result : [...result, "--model", choice.model];
+}
+
+/** What a continuation's --model is, and which evidence decided it, for the launch's notes. */
+export function continuationModelNote(choice: ContinuationModel): string {
+  switch (choice.source) {
+    case "keep":
+      return `Carries the model ${choice.model} kept for this launch${choice.running === null ? " (the running launch had no --model)"
+        : choice.running === choice.model ? ", as the running launch had it" : `, in place of the running --model ${choice.running}`}.`;
+    case "captured":
+      return choice.saved && choice.saved !== choice.running
+        ? `The running --model ${choice.running} is kept; the saved model ${choice.saved} isn't applied.`
+        : `The running --model ${choice.running} is kept.`;
+    case "saved":
+      return `Carries the saved model ${choice.model} (the running launch had no --model).`;
+    case "none":
+      return "No --model is carried: no model is saved, so Claude's own resume choice applies.";
+  }
+}
+
 const exec = promisify(execFile);
 const identity = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--fork-session", "--from-pr"]);
 
@@ -58,7 +131,9 @@ export async function captureClaudeContinuation(pid: number, executable: string,
     if (!stdout.includes("--settings") || !stdout.includes("--resume")) throw new Error("unmapped help");
     const mapped = continuationArguments(launch.argv, stdout);
     if (mapped.args.some(a => a === "--settings" || a.startsWith("--settings="))) warnings.push("Custom --settings is retained; its credential precedence is not verified by this switch. Check Claude /status for the active billing source.");
-    return { ...mapped, configDir, warnings: [...warnings, "Kept mapped running Claude options (including settings/model); the startup prompt is not replayed.", ...mapped.warnings] };
+    // What was read, not yet what is carried: the launch's model note says which model it carries and why.
+    const model = capturedClaudeModel(mapped.args);
+    return { ...mapped, configDir, warnings: [...warnings, `Kept mapped running Claude options, including settings; the running launch had ${model === null ? "no --model" : `--model ${model}`}; the startup prompt is not replayed.`, ...mapped.warnings] };
   } catch { return { configDir, warnings: [...warnings, "The running Claude options could not be mapped from its help; using the seat's ordinary arguments."] }; }
 }
 
@@ -260,13 +335,17 @@ function withoutAllowRules(args: string[], rules: readonly string[], seat?: Clau
 /** `autoMode` is the block this launch sends (null: none); undefined leaves captured settings as they are.
  *  `policy` is the composed policy of a seat that records Claude rules (SeatPermissionPolicy): it replaces the running
  *  rule lists and permission hook, and the running process keeps everything else. Undefined (a seat without rules)
- *  leaves captured settings as they are, except for the automatic rules named by `replacedAllows`. */
+ *  leaves captured settings as they are, except for the automatic rules named by `replacedAllows`.
+ *  `model` is resolveContinuationModel's choice for these captured arguments: a kept or saved model replaces or adds
+ *  --model; the running --model, or none, leaves them as they are. Undefined changes no model option. */
 export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefined, fallback: string[], conversation: string, effort?: string | null, posture?: string,
-  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = [], replacedAllows: readonly string[] = []): string[] {
+  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = [], replacedAllows: readonly string[] = [],
+  model?: ContinuationModel): string[] {
   if (!launch?.args) return fallback;
   const captured = withoutAllowRules(launch.args, replacedAllows, seat);
   const ruled = policy === undefined ? captured : withPermissions(captured, policy, seat) ?? captured;
-  const args = autoMode === undefined ? ruled : withAutoMode(ruled, autoMode, seat) ?? ruled;
+  const settled = autoMode === undefined ? ruled : withAutoMode(ruled, autoMode, seat) ?? ruled;
+  const args = model ? withContinuationModel(settled, model) : settled;
   // Keep restore's existing explicit seat-effort precedence.
   if (effort) {
     const at = args.findIndex(a => a === "--effort" || a.startsWith("--effort="));
@@ -301,14 +380,15 @@ export function continuationPermission(launch: ClaudeContinuationLaunch): string
   return mode ? `--permission-mode ${mode}` : "";
 }
 
-export function continuationChoiceNotes(launch: ClaudeContinuationLaunch | undefined, posture: string, model?: string | null,
+/** The notes of a continuation whose captured arguments were sent: callers pass the launch only then, since a launch
+ *  that sent its ordinary arguments carried none of these choices. `model` is the continuation's model choice
+ *  (resolveContinuationModel), named with the evidence that decided it. */
+export function continuationChoiceNotes(launch: ClaudeContinuationLaunch | undefined, posture: string, model?: ContinuationModel,
   roster?: { rules: readonly string[]; sentArgs: string[]; seat?: ClaudeSettingsSeat }): string[] {
   if (!launch?.args) return [];
   const notes: string[] = [], running = continuationPermission(launch);
   if (running !== posture) notes.push(`The saved permission posture ${posture} replaces the running ${running || "(no explicit posture)"}.`);
-  const at = launch.args.lastIndexOf("--model"), inline = [...launch.args].reverse().find(a => a.startsWith("--model="));
-  const runningModel = inline?.slice("--model=".length) ?? (at >= 0 ? launch.args[at + 1] : undefined);
-  if (model && model !== runningModel) notes.push(`The running model ${runningModel ?? "(no --model flag)"} is kept instead of the saved model ${model}.`);
+  if (model) notes.push(continuationModelNote(model));
   // Inspect the effective last settings plus native allow flags, using the launch's rule reconciliation. Ignored
   // earlier settings cannot prove a prior or retained allowance; an unreadable file alone cannot prove one either.
   if (roster?.rules.length

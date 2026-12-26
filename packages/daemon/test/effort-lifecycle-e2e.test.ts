@@ -9,6 +9,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { resolveNodeConfig, type ResolutionContext } from "../src/domain/profile-resolver.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
@@ -726,7 +727,9 @@ describe("A model saved with rig seat set-model after the snapshot wins on resto
     { runtime: "codex", resumeType: "codex_id", before: "gpt-6.1-terra", after: "gpt-6.1-sol", modelArg: 6 },
   ] as const;
 
-  async function restoreAfter(c: (typeof cases)[number], saved: string | null) {
+  /** `after`: what happens to the seat after the snapshot, before the restore. */
+  async function restoreAfter(c: (typeof cases)[number], saved: string | null,
+    after?: (ctx: ReturnType<typeof setup>, nodeId: string) => Promise<void> | void) {
     const ctx = setup();
     const rig = ctx.rigRepo.createRig(`model-${c.runtime}`);
     const node = ctx.rigRepo.addNode(rig.id, "analyst", { runtime: c.runtime, model: c.before, cwd: "/workspace" });
@@ -737,6 +740,7 @@ describe("A model saved with rig seat set-model after the snapshot wins on resto
     const snapshot = ctx.snapshotCapture.captureSnapshot(rig.id, "manual");
     expect(snapshot.data.nodes[0]!.model).toBe(c.before);
     if (saved) ctx.rigRepo.setNodeModel(node.id, saved);
+    await after?.(ctx, node.id);
 
     const resume = vi.fn(async () => ({ ok: true, code: "resumed" }));
     const mockTmux = {
@@ -773,5 +777,42 @@ describe("A model saved with rig seat set-model after the snapshot wins on resto
       expect(restored.launched).toBe(c.before);
       expect(restored.text).not.toContain("saved model");
     });
+
+    // `rig seat set-model --clear` after the snapshot: the older snapshot's model doesn't come back.
+    it(`${c.runtime}: a model cleared after the snapshot isn't brought back from it, and the restore says so`, async () => {
+      const restored = await restoreAfter(c, null, async (ctx, nodeId) => {
+        const service = new SeatLifecycleService({ db: ctx.db, rigRepo: ctx.rigRepo, sessionRegistry: ctx.sessionRegistry, eventBus: ctx.eventBus,
+          tmuxAdapter: {} as unknown as TmuxAdapter });
+        expect(await service.setModel({ nodeId, model: null, reason: "follow the spec's model again" }))
+          .toMatchObject({ ok: true, from: c.before, to: null, changed: true });
+      });
+      expect(restored.ok).toBe(true);
+      expect(restored.launched ?? null).toBeNull();
+      expect(restored.text).toContain(`the seat's saved model was cleared after the snapshot, so this restore doesn't bring back ${c.before} from it`);
+      expect(restored.text).not.toContain("launched the seat's saved model");
+    });
+
+    // A seat with no model on its row but no clear on record (one recreated from its spec, say) keeps the snapshot's.
+    it(`${c.runtime}: a seat whose row has no model, with no clear on record, still takes the snapshot's`, async () => {
+      const restored = await restoreAfter(c, null, (ctx, nodeId) => { ctx.db.prepare("UPDATE nodes SET model = NULL WHERE id = ?").run(nodeId); });
+      expect(restored.ok).toBe(true);
+      expect(restored.launched).toBe(c.before);
+      expect(restored.text).not.toContain("cleared after the snapshot");
+    });
   }
+
+  it("a snapshot whose time can't be read keeps today's fallback to its model, and says why", () => {
+    const ctx = setup();
+    const rig = ctx.rigRepo.createRig("model-unknown");
+    const node = ctx.rigRepo.addNode(rig.id, "analyst", { runtime: "claude-code", model: null, cwd: "/workspace" });
+    const restoreOrch = new RestoreOrchestrator({ db: ctx.db, rigRepo: ctx.rigRepo, sessionRegistry: ctx.sessionRegistry, eventBus: ctx.eventBus,
+      snapshotRepo: ctx.snapshotRepo, snapshotCapture: ctx.snapshotCapture, checkpointStore: ctx.checkpointStore,
+      nodeLauncher: { db: ctx.db } as never, tmuxAdapter: {} as never, claudeResume: {} as never, codexResume: {} as never });
+    const warnings: string[] = [];
+    const liveModel = (restoreOrch as unknown as { liveModel(rigId: string, node: { logicalId: string; model?: string | null }, selectedNodeId?: string,
+      snapshotId?: string, warnings?: string[]): string | null }).liveModel.bind(restoreOrch);
+    expect(liveModel(rig.id, { logicalId: "analyst", model: "claude-fable-5-1" }, node.id, "no-such-snapshot", warnings)).toBe("claude-fable-5-1");
+    expect(warnings).toEqual(["Restore: analyst: couldn't tell whether the seat's saved model was cleared after the snapshot (the snapshot's time isn't recorded), so it uses claude-fable-5-1 from the snapshot."]);
+    ctx.db.close();
+  });
 });

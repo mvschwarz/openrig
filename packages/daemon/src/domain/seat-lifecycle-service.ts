@@ -282,8 +282,14 @@ export interface SeatDescriptor {
 }
 
 export type SetModelResult =
-  | { ok: true; seat: SeatDescriptor; from: string | null; to: string; changed: boolean }
+  /** `to: null`: the saved model was cleared, and `effect` says what the seat uses instead. */
+  | { ok: true; seat: SeatDescriptor; from: string | null; to: string | null; changed: boolean; effect?: string }
   | SeatRefusal;
+
+/** What a cleared model means for the seat's next launches. */
+const MODEL_CLEARED_EFFECT = "Cleared: the seat has no saved model now. Its next fresh launch takes its spec's model, if it names one, "
+  + "else the runtime's default. A managed resume, restore or restart passes no saved model: a running launch's own --model "
+  + "that it carries is kept, otherwise the runtime's own resume choice applies. The running process is unchanged; nothing was restarted.";
 
 export type SetPermissionsToResult =
   | { ok: true; seat: SeatDescriptor; from: string | null; to: string | null; changed: boolean }
@@ -589,21 +595,24 @@ export class SeatLifecycleService {
     return { ok: true as const, seat, runtime, saved, catalog: { status: "available" as const, models } };
   }
 
-  async setModel(input: SeatSettingTarget & { model: string; reason: string; operator?: string | null }): Promise<SetModelResult> {
+  /** Save one seat's model id, or, with `model: null`, clear it (`rig seat set-model --clear`), as set-effort clears its
+   *  choice: nodes.model and one audited node.model_changed event in one transaction. It never restarts the seat or
+   *  touches any other field. A string such as `default` or `inherit` is saved as a model name like any other. */
+  async setModel(input: SeatSettingTarget & { model: string | null; reason: string; operator?: string | null }): Promise<SetModelResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
-    if (!input.model?.trim()) {
-      return { ok: false, code: "missing_model", message: "A target model id is required (--model)." };
+    if (input.model !== null && !input.model?.trim()) {
+      return { ok: false, code: "missing_model", message: "A target model id is required (--model), or pass --clear." };
     }
     const resolved = this.resolveSettingTarget(input);
     if ("code" in resolved) return resolved;
 
-    const model = input.model.trim();
+    const model = input.model === null ? null : input.model.trim();
     const seat = this.describe(resolved);
     const from = resolved.entry.model ?? null;
     if (from === model) {
-      // Honest no-op: the persisted value already IS the target; no event is minted.
-      return { ok: true, seat, from, to: model, changed: false };
+      // Honest no-op: the persisted value already IS the target (none, for a clear); no event is minted.
+      return { ok: true, seat, from, to: model, changed: false, ...(model === null ? { effect: MODEL_CLEARED_EFFECT } : {}) };
     }
 
     let persisted: PersistedEvent | null = null;
@@ -627,7 +636,7 @@ export class SeatLifecycleService {
     if (refused) return refused;
     if (persisted) this.eventBus.notifySubscribers(persisted);
 
-    return { ok: true, seat, from, to: model, changed: true };
+    return { ok: true, seat, from, to: model, changed: true, ...(model === null ? { effect: MODEL_CLEARED_EFFECT } : {}) };
   }
 
   /**
@@ -2862,7 +2871,8 @@ export class SeatLifecycleService {
   }
 
   /** #3766: a Claude seat's target: the shared refusals, then its binding with the seat's own permission selection (which
-   *  decides the managed or classic launch shape, as for any launch of it). Saved choices are carried to be shown only. */
+   *  decides the managed or classic launch shape, as for any launch of it). Saved choices are carried to be shown, and the
+   *  saved model to be carried when the running launch has no --model. */
   private async claudeInPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<ClaudeRestartTarget | SeatRefusal> {
     const shared = await this.inPlaceSeat(resolved, seatRef, "claude-code");
     if ("code" in shared) return shared;

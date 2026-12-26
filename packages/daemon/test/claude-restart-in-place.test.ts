@@ -527,9 +527,37 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
   it("names a saved model that differs from the running one, and doesn't apply it", async () => {
     const w = world({ savedModel: "sonnet" });
     const result = await planThenRun(w);
-    expect(result).toMatchObject({ outcome: "restarted" });
-    expect(result.savedNotApplied).toContainEqual(expect.stringContaining("saved model sonnet isn't applied"));
+    expect(result).toMatchObject({ outcome: "restarted", launch: { model: "opus", modelSource: "captured",
+      modelNote: "The running --model opus is kept; the saved model sonnet isn't applied." } });
+    expect(result.savedNotApplied).toContainEqual("The running --model opus is kept; the saved model sonnet isn't applied.");
     expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
+  });
+
+  it("carries the saved model when the running launch had no --model, and says so", async () => {
+    const w = world({ savedModel: "sonnet", runningOptions: ["--permission-mode", "auto"] });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "restarted", launch: { model: "sonnet", modelSource: "saved",
+      modelNote: "Carries the saved model sonnet (the running launch had no --model).", options: ["--permission-mode", "--model"] } });
+    expect(result.savedNotApplied.join(" ")).not.toMatch(/saved model/);
+    expect(w.builds[0]!.args).toEqual(["--permission-mode", "auto", "--model", "sonnet"]);
+  });
+
+  it("sends no --model when the running launch had none and none is saved, and doesn't call that kept", async () => {
+    const w = world({ runningOptions: ["--permission-mode", "auto"] });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "restarted", launch: { model: null, modelSource: "none",
+      modelNote: "No --model is carried: no model is saved, so Claude's own resume choice applies." } });
+    expect(w.builds[0]!.args).toEqual(["--permission-mode", "auto"]);
+    expect(JSON.stringify(result)).not.toMatch(/no --model flag/);
+  });
+
+  it("carrying the saved model isn't a reason to restart on its own", async () => {
+    const w = world({ launchRecord: {}, savedModel: "sonnet", runningOptions: ["--permission-mode", "auto"] });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ ok: true, outcome: "nothing_to_change", change: { applies: false, reasons: [], unknown: [] },
+      launch: { model: "sonnet", modelSource: "saved" } });
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.builds).toEqual([]);
   });
 
   it("names a saved permission selection that differs from the launch-time mode, and doesn't apply it", async () => {
