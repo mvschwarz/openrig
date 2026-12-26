@@ -799,6 +799,71 @@ describe("GET /api/sessions/:sessionName/generation-record — the consumption-b
     });
   });
 
+  describe("find: the lines that hold a literal, newest first, in bounded scans", () => {
+    const seat = "dev-find@r";
+    const url = (query: string) => `/api/sessions/${encodeURIComponent(seat)}/generation-record${query}`;
+    const say = (n: number, t: string) => JSON.stringify({ type: "user", sessionId: "gen-find", message: { role: "user", content: `${n}: ${t} — 🦊` } }) + "\n";
+    type Found = { find: string; hits: { offset: number; bytes: number; line?: string; head?: string; long?: true }[]; scannedFrom: number; done: boolean; totalBytes: number };
+
+    it("answers each line holding it, either case, newest first, whole, with its offset; echoes find", async () => {
+      const lines = [say(0, "a Zebra here"), say(1, "nothing"), say(2, "zebra twice zEBRA"), say(3, "zeb"), say(4, "ra")];
+      const record = lines.join(""), at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+      seedSidecar(seat, "gen-find", record);
+      const res = await app.request(url(`?sinceBytes=0&find=zebra`));
+      expect(res.status).toBe(200);
+      const body = await res.json() as Found;
+      expect(body).toMatchObject({ find: "zebra", scannedFrom: 0, done: true, totalBytes: at(5) });
+      expect(body.hits).toEqual([
+        { offset: at(2), bytes: Buffer.byteLength(lines[2]) - 1, line: lines[2].trimEnd() },
+        { offset: at(0), bytes: Buffer.byteLength(lines[0]) - 1, line: lines[0].trimEnd() },
+      ]);
+    });
+
+    it("scans only below untilBytes (a resumed search), and stops at 60 lines with where to go on", async () => {
+      const lines = Array.from({ length: 65 }, (_, i) => say(i, "zebra"));
+      const at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const first = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found;
+      expect(first.hits.map((h) => h.offset)).toEqual(Array.from({ length: 60 }, (_, k) => at(64 - k)));
+      expect(first).toMatchObject({ done: false, scannedFrom: at(5) });
+      const rest = await (await app.request(url(`?sinceBytes=0&untilBytes=${first.scannedFrom}&find=zebra`))).json() as Found;
+      expect(rest.hits.map((h) => h.offset)).toEqual([at(4), at(3), at(2), at(1), at(0)]);
+      expect(rest).toMatchObject({ done: true, scannedFrom: 0 });
+    });
+
+    it("answers a line too long to send by its offset, size and head, never skipping it", async () => {
+      const long = JSON.stringify({ type: "assistant", sessionId: "gen-find", message: { role: "assistant", content: [{ type: "text", text: "x".repeat(300 * 1024) + " zebra" }] } }) + "\n";
+      const lines = [say(0, "zebra"), long, say(2, "horse")];
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const body = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found;
+      expect(body.hits[0]).toMatchObject({ offset: Buffer.byteLength(lines[0]), bytes: Buffer.byteLength(long) - 1, long: true });
+      expect(body.hits[0].line).toBeUndefined();
+      expect(body.hits[0].head).toBe(long.slice(0, 4096));
+      expect(body.hits[1]).toMatchObject({ offset: 0, line: lines[0].trimEnd() });
+    });
+
+    it("matches the literal's bytes, multi-byte and JSON-escaped text included", async () => {
+      const lines = [say(0, 'a "quoted" word'), say(1, "ünï 🦊")];
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const quoted = await (await app.request(url(`?sinceBytes=0&find=${encodeURIComponent('\\"quoted\\"')}`))).json() as Found;
+      expect(quoted.hits.map((h) => h.offset)).toEqual([0]);
+      const accents = await (await app.request(url(`?sinceBytes=0&find=${encodeURIComponent("ÜNÏ")}`))).json() as Found;
+      expect(accents.hits).toEqual([]);   // ASCII letters fold; others match as written
+    });
+
+    it.each([
+      ["without sinceBytes", "?find=zebra"],
+      ["empty", "?sinceBytes=0&find="],
+      ["too long", `?sinceBytes=0&find=${"z".repeat(257)}`],
+      ["with omit", "?sinceBytes=0&omit=attachment&find=zebra"],
+    ])("refuses a find %s with 400 invalid_find", async (_label, query) => {
+      seedSidecar(seat, "gen-find", say(0, "zebra"));
+      const res = await app.request(url(query));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_find" });
+    });
+  });
+
   // ROUND-2 (r2 R1 HIGH-2, row 66e74676): the raw generation-record read is a TERMINAL-CLASS
   // surface (raw conversation bytes, no transcript redaction) and must sit behind the same
   // bearer gate as its neighbors. 401 / 401 / 200 for missing / wrong / correct bearer; a
