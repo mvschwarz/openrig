@@ -38,11 +38,11 @@ test("a mission's slices: a table, stuck/needs-you first, moving next, proven la
   const h = toHtml(plan.sliceTable({ mission, slices }, ctx)), t = text(h);
   assert.deepEqual([...h.matchAll(/data-slice="([^"]+)"/g)].map((m) => m[1]), ["04-stuck", "03-moving", "02-idle", "01-done"]);
   // The next step sits under the slice's name (six columns crushed every cell at a laptop's width); then where, owner, proof, moved.
-  assert.match(t, /Stuck one\s*Next\s*Pick the font\s*· waits on you\s*Stuck.*0 of 1/);
-  assert.match(t, /Moving one\s*Next\s*Build the menu page\s*· waits on dev-build\s*Building\s*dev-build\s*0 of 2/);
+  assert.match(t, /Stuck one\s*Next\s*Pick the font\s*· waits on you\s*Stuck.*Not yet/);
+  assert.match(t, /Moving one\s*Next\s*Build the menu page\s*· waits on dev-build\s*Building\s*dev-build\s*Not yet/);
   assert.match(t, /Idle one\s*Paused\s*No one on this/, "moved, then quiet: the drift pair");
-  assert.match(t, /Done one.*Proven.*2 of 2/);
-  for (const w of ["Slice", "Where", "Owner", "Proof", "Moved"]) assert.match(h, new RegExp(`<th[^>]*>${w}</th>`), w);
+  assert.match(t, /Done one.*Proven.*Proven/);
+  for (const w of ["Slice", "Where", "Owner", "Proven", "Moved"]) assert.match(h, new RegExp(`<th[^>]*>${w}</th>`), w);
   assert.match(h, /<td class="wk-c-where bad">Stuck<\/td>/, "stuck in the danger tone");
 });
 
