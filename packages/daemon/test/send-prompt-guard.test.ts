@@ -1003,6 +1003,43 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendKeys).not.toHaveBeenCalled();
   });
 
+  // A screen read takes time. A request recorded while it runs isn't on the frame that was read.
+  it.each([
+    ["codex", "Stop", 0],
+    ["codex", "Stop", 60_000],
+    ["codex", "Stop", 600_000],
+    ["codex", "UserPromptSubmit", 0],
+    ["codex", "SessionStart", 0],
+    ["claude-code", "Stop", 0],
+    ["claude-code", "Stop", 60_000],
+  ])("a %s permission request that arrives during the screen read holds the send (%s, %d ms old)", async (runtime, hookEvent, age) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = "dev-qa@my-rig";
+    const node = rigRepo.addNode(rigId, "dev.qa", { role: "worker", runtime });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, seat).id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat });
+    const record = (event: string, ageMs: number) => {
+      const at = new Date(fixedNow.getTime() - ageMs);
+      agentActivityStore.recordHookEvent({ runtime, sessionName: seat, hookEvent: event, occurredAt: at.toISOString(), now: at });
+    };
+    record(hookEvent, age);
+    const { sendText, sendKeys } = spies();
+    let asked = false;
+    const read = async () => {
+      if (!asked) {
+        asked = true;
+        record("PermissionRequest", 0);
+      }
+      return "\n\n";
+    };
+    const result = await makeTransport(mockTmux({ capturePaneContent: read, sendText, sendKeys }), { now: () => fixedNow })
+      .send(seat, "follow up", { force: true });
+    expect(asked).toBe(true);
+    expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["an approval on screen", CODEX_APPROVAL],
     ["a pending request the screen can't settle", "\n\n"],

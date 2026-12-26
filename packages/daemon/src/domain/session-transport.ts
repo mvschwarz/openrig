@@ -5603,6 +5603,17 @@ export class SessionTransport {
     ) {
       return hookActivity;
     }
+    // A screen read takes time, and enlarging takes seconds: a request recorded meanwhile isn't on what was read.
+    // Every return after a read asks the store again, so an older report never lets a send past that request.
+    const latestHook = () => this.agentActivityStore?.getLatestForNode({
+      sessionName: input.sessionName,
+      now: this.now(),
+      order: input.runtime === "claude-code" ? "source" : "arrival",
+    });
+    const requestSince = (latest: ReturnType<typeof latestHook>): AgentActivity | null =>
+      latest && latest.eventSeq !== hookActivity?.eventSeq
+        && (latestHookPermissionPending(latest, input.runtime) || latestHookWaitsOnPerson(latest, input.runtime))
+        ? { ...latest, state: "needs_input" } : null;
     // Use the fresh runtime-hook as the authoritative signal ONLY within the tight send-readiness
     // window. Beyond it (but still inside the looser display freshness) the hook is too old to prove
     // "safe to send now" — fall through to the real-time capture-pane probe (also Codex's sole guard).
@@ -5676,7 +5687,7 @@ export class SessionTransport {
           });
           if (paneVeto.state === "needs_input" && (paneVeto.reason === "selection_prompt" || paneVeto.reason === "permission_prompt")) return paneVeto;
         }
-        return hookActivity;
+        return requestSince(latestHook()) ?? hookActivity;
       }
       // OPR.0.4.3.28 Part A — a stale-but-latest `idle` hook (older than the 15s
       // send window but still within the 5-min store window, so stale!==true) is
@@ -5707,7 +5718,7 @@ export class SessionTransport {
         if (paneVeto.state === "needs_input") {
           return paneVeto;
         }
-        return hookActivity;
+        return requestSince(latestHook()) ?? hookActivity;
       }
     }
 
@@ -5737,17 +5748,10 @@ export class SessionTransport {
       probe = await this.readEnlarged(enlargeTarget, readPane);
       enlarged = true;
     }
-    // Enlarging and giving back takes seconds, and a request that arrives meanwhile isn't on the screen that was read.
+    const latest = latestHook();
+    const arrived = requestSince(latest);
+    if (arrived) return arrived;
     if (enlarged) {
-      const latest = this.agentActivityStore?.getLatestForNode({
-        sessionName: input.sessionName,
-        now: this.now(),
-        order: input.runtime === "claude-code" ? "source" : "arrival",
-      });
-      if (latest && latest.eventSeq !== hookActivity?.eventSeq
-          && (latestHookPermissionPending(latest, input.runtime) || latestHookWaitsOnPerson(latest, input.runtime))) {
-        return { ...latest, state: "needs_input" };
-      }
       // Nor is a turn that started meanwhile. It lifts no hold: a prompt on screen, or a request the screen can't settle.
       const held = probe.state === "needs_input" || (probe.state === "unknown"
         && (permissionPending || (hookActivity != null && latestHookWaitsOnPerson(hookActivity, input.runtime))));
