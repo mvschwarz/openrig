@@ -641,7 +641,7 @@ export class ClaudeInPlaceRestart {
             + `that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). `
             + `Just before the stop, check that rig seat status ${target.sessionName} still says its agent exited; if an agent is running there again, don't stop it. `
             + `Then rig seat stop ${target.sessionName} --reason "<why>", then rig launch ${rigName} ${logicalId} --snapshot-id <that id> `
-            + `(the stop closes the pane; the launch resumes the conversation that snapshot records, or says what it would do instead).` };
+            + `(the stop closes the pane; the launch resumes the conversation that snapshot records where the seat's restore policy allows, or says what it would do instead).` };
       }
       return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line couldn't be read as a Claude resume of that conversation: an option OpenRig doesn't recognise, another id, or none, with no recorded rotation covering it). Nothing was stopped." };
     }

@@ -9,7 +9,7 @@ export function exitedRecoveryText(input: { seat: string; rig: string; logicalId
     + `To bring it back on its conversation: run rig snapshot ${rig} now, while this seat is still recorded running, and use the id it prints: `
     + `that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). `
     + `Just before the stop, check that rig seat status ${seat} still says its agent exited; if an agent is running there again, don't stop it. `
-    + `Then rig seat stop ${seat} --reason "<why>", and rig launch ${rig} ${logicalId} --snapshot-id <that id> brings back the conversation it records.`;
+    + `Then rig seat stop ${seat} --reason "<why>", and rig launch ${rig} ${logicalId} --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows (a seat set to relaunch_fresh starts a new one).`;
 }
 
 /** An adopted seat (origin=claimed): OpenRig didn't launch it, so rig seat stop refuses it, and rig unclaim releases it. */

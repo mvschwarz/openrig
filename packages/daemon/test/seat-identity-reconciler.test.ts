@@ -563,6 +563,24 @@ describe("SeatIdentityReconciler.reconcileAll", () => {
     db.close();
   });
 
+  // A launch marks the session running on its default shell while startup is pending, before the agent starts there: that
+  // idle shell passes the empty-shell proof, but the agent hasn't exited, so the mismatch keeps its own reason.
+  it("doesn't call a seat whose startup is pending exited, though its idle shell passes the proof", async () => {
+    const db = createFullTestDb();
+    seedSeat(db, { nodeId: "n1", sessionName: "s1@rig", pane: "%1", runtime: "claude-code" });
+    db.prepare("UPDATE sessions SET startup_status = 'pending' WHERE id = 'sess-n1'").run();
+    const tmux = makeTmux({ sessions: ["s1@rig"], panePid: { "%1": 9999 }, paneCommand: { "%1": "bash" } });
+    const rows = [{ pid: 9999, ppid: 1, pgid: 9999, tpgid: 9999, executableName: "bash", command: "-bash", startedAt: "start" }];
+    const rec = new SeatIdentityReconciler({ db, tmux, listProcesses: async () => rows as never, now: NOW });
+    await rec.reconcileAll();
+    expect(new SeatIdentityStore(db).getForNode("n1")).toMatchObject({ verdict: "mismatch", reason: "process_identity_mismatch" });
+    // Once startup is ready, the same pane reads exited.
+    db.prepare("UPDATE sessions SET startup_status = 'ready' WHERE id = 'sess-n1'").run();
+    await rec.reconcileAll();
+    expect(new SeatIdentityStore(db).getForNode("n1")).toMatchObject({ verdict: "mismatch", reason: "agent_exited_to_shell" });
+    db.close();
+  });
+
   it("PANE_MISSING (pane gone, session alive) → pane_pid_gone", async () => {
     const db = createFullTestDb();
     seedSeat(db, { nodeId: "n1", sessionName: "s1@rig", pane: "%1", runtime: "claude-code" });

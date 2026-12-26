@@ -520,8 +520,10 @@ export class SeatIdentityReconciler {
         // A shell where the agent should be: the two-sample idle-shell proof a launch uses, with no child of the shell at all
         // (verifyPaneEmptyShell), says the agent exited into it (a crash). A Claude suspended to its shell (Ctrl+Z) is still
         // its child, so it isn't called exited: `fg` resumes it. Only that proof marks it; anything else (a proof that fails or can't read) leaves the mismatch as it was.
-        // A community runner's bare shell keeps its own detection (above), so it isn't marked here.
+        // A community runner's bare shell keeps its own detection (above), so it isn't marked here. Nor is a seat whose startup is
+        // pending: a launch marks it running on its default shell before the agent starts there, and that shell is idle and empty.
         if (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && seat.tmux_pane
+          && seat.startup_status !== "pending"
           && !communityHarnessOf(seat.community_harness, seat.runtime)
           && isShellForeground(verdict.evidence.observedCommand?.trim().toLowerCase() ?? "")) {
           const exited = await verifyPaneEmptyShell({ target: seat.tmux_pane, tmux: this.tmux,

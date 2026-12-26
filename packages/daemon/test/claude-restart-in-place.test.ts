@@ -1607,7 +1607,7 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
       + "that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). "
       + `Just before the stop, check that rig seat status ${SEAT} still says its agent exited; if an agent is running there again, don't stop it. `
       + `Then rig seat stop ${SEAT} --reason "<why>", then rig launch r dev.claude --snapshot-id <that id> `
-      + "(the stop closes the pane; the launch resumes the conversation that snapshot records, or says what it would do instead).");
+      + "(the stop closes the pane; the launch resumes the conversation that snapshot records where the seat's restore policy allows, or says what it would do instead).");
     expect(snapshotId === "" || !result.guidance!.includes(snapshotId)).toBe(true);
     // The machine the steps act on, when this daemon knows its id: a restart relayed from another machine names it.
     setSelfHostId("host-5e6f7a8b");
@@ -1623,6 +1623,9 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     const w = world({ shape: "shell_backed", agentSuspended: true });
     const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as { ok: boolean; message?: string };
     expect(result.message ?? "").not.toContain("agent isn't running");
+    // The generic refusal: no recovery steps for a seat whose agent is still there.
+    expect(result).toMatchObject({ ok: false, code: "resume_binding_unverified" });
+    expect((result as { guidance?: string }).guidance).toBeUndefined();
     expect(effects(w.calls)).toEqual([]);
   });
 
