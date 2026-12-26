@@ -16,6 +16,7 @@ import { findQueueRecovery, isUntouchedGeneratedTitle, recoveryTag, withRecovery
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
 import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
+import { retireRelayTask } from "./relay-retirement.js";
 import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
 import { HELD_SENDER_NOTICE_PREFIX } from "./outbox-handler.js";
@@ -2346,11 +2347,7 @@ async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: strin
       // The current prompt's own relay stays: a repeat after an interrupted tick reuses it.
       if (keepOccurrence && key.endsWith(`|${keepOccurrence}`)) continue;
       const note = `${RETURN_ROUTE_NOTE_PREFIX}superseded: ${why}, so don't send an answer for that prompt. A new prompt gets a new task.`;
-      if (deps.queueRepo.listTransitions(qitem_id).some(t => t.transitionNote === note)) continue;
-      if (relay.state === "pending") {
-        await deps.queueRepo.update({ qitemId: qitem_id, actorSession: relay.sourceSession, state: "done", closureReason: "canceled",
-          closureTarget: "prompt-cleared", transitionNote: note });
-      } else appendDisposition(deps.queueRepo, relay, note);
+      retireRelayTask(deps.queueRepo, relay, note, { closureReason: "canceled", closureTarget: "prompt-cleared" }, LADDER_ACTOR);
     } catch (err) {
       (deps.log ?? console.error)(`[wake-ladder] relay ${qitem_id} not superseded: ${err instanceof Error ? err.message : String(err)}`);
     }

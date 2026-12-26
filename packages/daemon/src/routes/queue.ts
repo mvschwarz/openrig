@@ -35,7 +35,7 @@ import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
-import { CUSTODY_VERIFIED_PREFIX, resolveStuckSweepIntervalSeconds } from "../domain/queue-stuck-sweep.js";
+import { CUSTODY_VERIFIED_PREFIX, resolveStuckSweepIntervalSeconds, sinceLastReopen } from "../domain/queue-stuck-sweep.js";
 import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
@@ -1403,8 +1403,10 @@ export function queueRoutes(opts: {
         // A successor kept under the target's own id is confirmed by the target's answer: recorded with the close, in its
         // transaction (once), so the custody checks, which derive the successor id, don't call the close dangling.
         const custodyNote = `${CUSTODY_VERIFIED_PREFIX} ${answeredTarget} (the successor ${hostId} answered with, under its own id there)`;
-        // A legacy close toward the seat's address keeps that target, which no answer verifies: no note for it.
-        const needsCustodyNote = answeredTarget !== legacyClosureTarget && answeredId !== successorId && !repo.listTransitions(source.qitemId).some((t) => t.transitionNote === custodyNote);
+        // A legacy close toward the seat's address keeps that target, which no answer verifies: no note for it. Once per
+        // closure: a note from before the row was last reopened confirmed an earlier close, as the relay retirement reads it.
+        const needsCustodyNote = answeredTarget !== legacyClosureTarget && answeredId !== successorId
+          && !sinceLastReopen(repo.listTransitions(source.qitemId)).some((t) => t.transitionNote === custodyNote);
         closed = repo.closeCrossHostHandoffSource({
           ...(needsCustodyNote ? { preCloseNote: custodyNote } : {}),
           qitemId: source.qitemId,

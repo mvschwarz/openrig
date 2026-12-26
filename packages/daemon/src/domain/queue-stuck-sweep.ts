@@ -36,11 +36,14 @@ import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { retireUnclaimedReminder, unclaimedReminderRecipient } from "./parked-owner-escalation.js";
 import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
 import type Database from "better-sqlite3";
-import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, isHandoffKeptState, isTerminalState, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
+import { genuineRelayOf, RELAY_TAG } from "./return-route.js";
+import { retireEndedRelay } from "./relay-retirement.js";
+import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { allRegistryEntries, loadHostRegistry, resolvePullReceiver } from "./hosts/hosts-registry-reader.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
@@ -552,8 +555,11 @@ interface TransitionNoteRow {
  *  union is the complete audit history. */
 export const CUSTODY_VERIFIED_PREFIX = "custody-verified:";
 
-function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets: readonly string[]): Set<string> {
-  const notes = db
+/** `sinceLastReopen` reads only the notes of the row's current closure: those since it was last reopened (a transition to
+ *  an open state right after a closed one). A note that verified an earlier close then doesn't verify a later close toward
+ *  the same target. The cross-host close's own note, written in its transaction just before the close, counts. */
+function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets: readonly string[], { sinceLastReopen = false } = {}): Set<string> {
+  const notes = sinceLastReopen ? custodyNotesSinceLastReopen(db, qitemId) : db
     .prepare(
       `SELECT transition_note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE ?
        UNION ALL
@@ -573,6 +579,30 @@ function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets:
     }
   }
   return verified;
+}
+
+/** A row's history since it was last reopened (a transition to an open state right after a closed one), from history in
+ *  transition order: the current closure's part, for a row that's closed now. Shared by the retirement's custody read and the
+ *  cross-host close that writes the custody note (routes/queue.ts), so both take the same closure as current. */
+export function sinceLastReopen<T extends { state: string }>(rows: readonly T[]): T[] {
+  const closed = (state: string) => isTerminalState(state) || isHandoffKeptState(state);
+  let from = 0;
+  for (let i = 1; i < rows.length; i++) if (!closed(rows[i]!.state) && closed(rows[i - 1]!.state)) from = i;
+  return rows.slice(from);
+}
+
+/** The row's custody notes since its last reopen, from the active and archived history in order (the LIKE above matches
+ *  the prefix in any ASCII case, and so does this). */
+function custodyNotesSinceLastReopen(db: Database.Database, qitemId: string): TransitionNoteRow[] {
+  const rows = db
+    .prepare(
+      `SELECT transition_id, state, transition_note FROM queue_transitions WHERE qitem_id = ?
+       UNION ALL
+       SELECT transition_id, state, transition_note FROM queue_transitions_archive WHERE qitem_id = ?
+       ORDER BY transition_id`,
+    )
+    .all(qitemId, qitemId) as Array<TransitionNoteRow & { state: string }>;
+  return sinceLastReopen(rows).filter((row) => row.transition_note?.toLowerCase().startsWith(CUSTODY_VERIFIED_PREFIX));
 }
 
 /** Default registry view for the proof-at-write arm: the operator's hosts.yaml, read
@@ -813,11 +843,18 @@ function isNetworkNotice(item: QueueItem): boolean {
   return isNetworkInstructionsNotice({ qitem_id: item.qitemId, source_session: item.sourceSession });
 }
 
+/** #5310: OpenRig's relay to a person's conversation, telling it that work it handed over is stuck at a seat. The
+ *  conversation reads it on the person's next turn; the stuck work itself keeps its own findings. */
+function isRelayNotice(item: QueueItem): boolean {
+  return genuineRelayOf(item, OPENRIG_SENDER) !== null;
+}
+
 /** Rows no finding is filed about: the sweep's own findings, which self-exclude by their stamp tag, and OpenRig's own
- *  notices that are information, not work: the roster-ready notice, about the team, and a network's standing instructions,
- *  given when a seat joins a network and again when its guidance changes. Any already-owed wake keeps its recovery path. */
+ *  notices that are information, not work: the roster-ready notice, about the team; a network's standing instructions,
+ *  given when a seat joins a network and again when its guidance changes; and a relay to a person's conversation about
+ *  work it handed over. Any already-owed wake keeps its recovery path. */
 function isSweepExempt(item: QueueItem): boolean {
-  return isFindingRow(item) || isRosterNotice(item) || isNetworkNotice(item);
+  return isFindingRow(item) || isRosterNotice(item) || isNetworkNotice(item) || isRelayNotice(item);
 }
 
 /** Without OWNER history a receipt has no recipient/episode key. A simple
@@ -857,6 +894,7 @@ function deliveryResolutionEvidence(
   }
   if (isRosterNotice(row)) return "source is OpenRig's roster-ready notice: information about the team, not work";
   if (isNetworkNotice(row)) return "source is OpenRig's standing instructions for a network: information to read, not work";
+  if (isRelayNotice(row)) return "source is OpenRig's relay to a person's conversation: read on their next turn, not work";
   // An agent's claim/park resolves its failed wake or unclaimed work, not the
   // separate notification owed to a person while that agent is waiting on them.
   if (kind !== "undelivered-human-notice") {
@@ -1299,6 +1337,18 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (dueToYield()) await yieldLoop();
       try { retireUnclaimedReminder(deps.queueRepo, notice.qitem_id); }
       catch (error) { deps.log?.(`Parked-owner reminder ${notice.qitem_id} kept: source reconciliation failed: ${String(error)}`); }
+    }
+    // #5310: and OpenRig's relays to a person's conversation whose work has ended, by the escalation each one records. The
+    // note on a held relay is a same-state daemon note: bookkeeping, not the holder's response, so its park and wake stand.
+    const openRelays = deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
+      AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`).all(RELAY_TAG) as Array<{ qitem_id: string }>;
+    for (const relay of openRelays) {
+      if (dueToYield()) await yieldLoop();
+      try {
+        retireEndedRelay(deps.queueRepo, relay.qitem_id, "daemon@system",
+          (workId, target) => custodyVerifiedTargets(deps.db, workId, [target], { sinceLastReopen: true }).has(target));
+      }
+      catch (error) { deps.log?.(`Relay ${relay.qitem_id} kept: its work couldn't be reconciled: ${String(error)}`); }
     }
     const suppressionMinutes = deps.ladderSuppressionMinutes ?? resolveLadderSuppressionMinutes();
     /** The dedup tags of the candidates the LADDER suppressed in this pass, and only those:
