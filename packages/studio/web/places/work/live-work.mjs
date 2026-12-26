@@ -661,6 +661,9 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     partial = !unread && !!open?.more; count = partial || unread ? null : inScope(); top(); draw(); return;
   }
   if (!f.bar) return;
+  // Live keeps itself current (its log, its stuck reads, reread): the shell doesn't redraw it, so a feed scrolled back with the wheel keeps its place.
+  // Calm, above, still takes the shell's redraw.
+  ctx.live?.();
   render(html`<div class="lw-tm"><span class="sub">${LW_WORDS.reading}</span></div>`, f.bar);
   /** @type {any} */ let bar = null; let connection = "reading";
   const shown = throttle(() => { requests = requestsAt(steps, t); reqAt = t; draw(); }, 200);
