@@ -171,6 +171,55 @@ describe("reading the environment file", () => {
     await refused(write({ door: doorFile, account: { url: "javascript:alert(1)" } }), "account");
     await refused(write({ door: doorFile, network: { module: "../x.mjs" } }), "network");
   });
+
+  it("signOut and invite: a same-origin path or an https URL, read into the env and on into the UI's config", async () => {
+    const { doorFile, write } = setup();
+    const env = await readStudioEnvironment(write({ door: doorFile, signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" }), quiet);
+    expect(env).toMatchObject({ signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" });
+    const { uiConfig } = localStudioComposition({ ...options(), environmentFile: env });
+    expect(uiConfig).toMatchObject({ signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" });
+    // The other way round is fine too: an https sign-out, a path to invite.
+    expect(await readStudioEnvironment(write({ door: doorFile, signOut: "https://studio.example.test/out", invite: "/people" }), quiet))
+      .toMatchObject({ signOut: "https://studio.example.test/out", invite: "/people" });
+    // Unset: neither is read, and the UI's config carries neither.
+    const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
+    expect(plain.signOut).toBeUndefined(); expect(plain.invite).toBeUndefined();
+    const base = localStudioComposition({ ...options(), environmentFile: plain }).uiConfig as Record<string, unknown>;
+    expect(base).not.toHaveProperty("signOut"); expect(base).not.toHaveProperty("invite");
+    for (const key of ["signOut", "invite"]) {
+      for (const bad of ["", "//elsewhere.example.test/out", "http://studio.example.test/out", "javascript:alert(1)", "relative/out", "/a b",
+        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`])
+        await refused(write({ door: doorFile, [key]: bad }), `a ${key} that isn't a path`);
+    }
+  });
+
+  it("doorTimeoutMs: a whole number of milliseconds from 500 to 30000, read into the env and on into the UI's config", async () => {
+    const { doorFile, write } = setup();
+    for (const ms of [500, 8000, 30000]) {
+      const env = await readStudioEnvironment(write({ door: doorFile, doorTimeoutMs: ms }), quiet);
+      expect(env.doorTimeoutMs).toBe(ms);
+      expect(localStudioComposition({ ...options(), environmentFile: env }).uiConfig).toMatchObject({ doorTimeoutMs: ms });
+    }
+    // Unset: the UI's config carries none, so the UI keeps its own bound.
+    const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
+    expect(plain.doorTimeoutMs).toBeUndefined();
+    expect(localStudioComposition({ ...options(), environmentFile: plain }).uiConfig).not.toHaveProperty("doorTimeoutMs");
+    for (const bad of [0, 499, 30001, 1500.5, -1, "2000", null, true, [2000]])
+      await refused(write({ door: doorFile, doorTimeoutMs: bad }), "a doorTimeoutMs that isn't a whole number of milliseconds from 500 to 30000");
+  });
+
+  it("pressDuties: true or false, read into the env and on into the UI's config; unset, the UI's default", async () => {
+    const { doorFile, write } = setup();
+    for (const on of [false, true]) {
+      const env = await readStudioEnvironment(write({ door: doorFile, pressDuties: on }), quiet);
+      expect(env.pressDuties).toBe(on);
+      expect(localStudioComposition({ ...options(), environmentFile: env }).uiConfig).toMatchObject({ pressDuties: on });
+    }
+    const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
+    expect(plain.pressDuties).toBeUndefined();
+    expect(localStudioComposition({ ...options(), environmentFile: plain }).uiConfig).not.toHaveProperty("pressDuties");
+    for (const bad of ["false", 0, null, {}, []]) await refused(write({ door: doorFile, pressDuties: bad }), "a pressDuties that isn't true or false");
+  });
 });
 
 describe("a declared port", () => {

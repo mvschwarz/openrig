@@ -6,6 +6,7 @@ import { backOf, backWords } from "./back.mjs";
 import { PLACES } from "./registry.mjs";
 import { esc } from "./html.mjs";
 import { api } from "./api.mjs";
+import { keepSignedOutBand, signIn, signOut, setBehindDoor } from "./session.mjs";
 import { peopleOutcome } from "./people.mjs";
 import { swrCache, busyTyping } from "./cache.mjs";
 import { updateWatch, onReach, UPDATE_WORDS, reloadKeepingTyped, resumeCarry } from "./update.mjs";
@@ -96,8 +97,8 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     askAbout: ({ item, agent, ref, title }) => go(href({ agent: agent || S.info.lead || "everything", tab: "conv", about: item }) + (ref ? `&ref=${encodeURIComponent(ref)}` : "") + (title ? `&title=${encodeURIComponent(title)}` : "")),
     peek: (target) => go(withPeek(target)),
     get me() { return S.info.me; },
-    // Who signed in, as the account menu shows them ({ email, name? }; null on a Studio with no sign-in): People's "(you)" card.
-    get viewer() { return S.info.viewer ?? null; },
+    // Who signed in, as the account menu shows them ({ email, name? }; null on a Studio with no door): People's "(you)" card.
+    get viewer() { return viewerNow(); },
     // The chosen person's id (the You menu; null until one is chosen). Anything kept per person keys on this, never on the owner's name.
     get person() { return S.info.person?.id ?? null; },
     get lead() { return S.info.lead; },
@@ -131,7 +132,9 @@ const hereName = () => (S.info.machinePage?.studio ? MACHINE.name(workspaceName(
 // Your mode: At my desk, the one that's live; Away is coming soon.
 // Nothing is stored. Its home is the account menu.
 /** Who is reading, as the account menu names them: the verified sign-in's address (the host reads it), else the registered person. */
-const viewerEmail = () => S.info.viewer?.email ?? "";
+// Behind a door the host's me is the admitted person ({ name, email }); with no door it's this computer's owner ({ name }, no email).
+const viewerEmail = () => (typeof S.info.me?.email === "string" ? S.info.me.email : "");
+const viewerNow = () => (viewerEmail() ? { email: viewerEmail(), ...(S.info.me?.name ? { name: String(S.info.me.name) } : {}) } : null);
 // "Viewing as" names only the person Studio resolved for Needs you (the pick, else this browser's default). With none, it names nobody, so
 // it can never disagree with Needs you's "Choose who you're viewing as…".
 const viewingName = () => S.info.person?.name ?? "";
@@ -202,7 +205,7 @@ function headerNodes() {
   const shown = mp ? { ...links, account: "" } : links;
   return placesNodes() + helpHtml(links.help)
     + accountHtml({ email: viewerEmail(), name: S.info.me?.name ?? "", links: shown,
-      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp });
+      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp, invite: typeof S.info.invite === "string" ? S.info.invite : "", signOut: !!S.info.signOut });
 }
 /** Replace the shell's children that carry one of these slots; the rest (tools, sidebar, page, drawer) are left as they are. */
 function setSlots(slots, html) {
@@ -321,7 +324,7 @@ function shell() {
   const tip = (/** @type {Event} */ e) => { const a = /** @type {HTMLElement | null} */ (/** @type {Element} */ (e.target)?.closest?.("[slot=tools]") ?? null); if (!a) return;
     const r = a.getBoundingClientRect(); a.style.setProperty("--tip-x", `${Math.round(r.right + 8)}px`); a.style.setProperty("--tip-y", `${Math.round(r.top + r.height / 2)}px`); };
   sh.addEventListener("pointerover", tip); sh.addEventListener("focusin", tip);
-  drawHeader(); drawExposed();   // an exposure read before the shell existed is drawn now
+  drawHeader(); drawExposed(); drawSignedOut();   // an exposure, or being signed out, before the shell existed is drawn now
   return sh;
 }
 
@@ -332,6 +335,10 @@ function drawExposed() {
   sh.querySelector(":scope > .exb")?.remove();
   if (S.info?.exposed?.why) sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", exposedBand());
 }
+
+// Signed out behind a door (session.mjs): a band on every page, with Sign in, until a good answer comes back. A Studio with no door never
+// shows it.
+const drawSignedOut = keepSignedOutBand(() => app.querySelector(":scope > openrig-shell"));
 
 // Studio updating under the open page (update.mjs: running boxes update themselves, and the reload must be gentle). The
 // same band, in place, never a remount: "isn't answering ... may be updating" while this Studio's server is away, then "has been updated"
@@ -467,6 +474,10 @@ document.addEventListener("click", (e) => {
   }
   if (t.dataset.sidebar) { toggleSidebar(t); return; }
   if (t.id === "vx") { go(withPeek(null), { replace: true }); return; }
+  if (t.dataset.signin !== undefined) { signIn(); return; }   // the band's, and any place's "Sign in" / "Sign in to send"
+  if (t.dataset.signout !== undefined && S.info.signOut) {
+    signOut(/** @type {HTMLButtonElement} */ (t), { to: S.info.signOut, say: (w) => { const m = app.querySelector("#youmsg"); if (m) m.textContent = w; } }); return;
+  }
   if (t.dataset.peopleRetry) { loadPeople(); drawYouMenu(); return; }
   if (t.dataset.person || t.dataset.personDefault) {
     api("/api/studio/person", { method: "POST", body: { person: t.dataset.personDefault ? null : t.dataset.person } }).then(async (r) => {
@@ -499,6 +510,7 @@ addEventListener("pagehide", saveScroll);
 
 // Who and where: the host's own answer (workspace name, the lead, the resolved person). Missing: neutral words, never invented.
 S.info = await api("/api/studio/info").then((r) => (r.ok === false ? S.info : r)).catch(() => S.info); drawExposed();
+setBehindDoor(S.info.door === true);   // only behind a door is a sign-in refusal read as signed out
 upd.start(S.info);   // the version this page's code came with
 // Studio opens on Home. /?s=<app> is the SDK project-app server's return from its sign-in round trip: Apps,
 // with that app open.

@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, holdSession, holdResponse, registeredApps, principalPerson, signinCurrent, DOOR_CREDENTIALS, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
+import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, doorLinkOf, doorTimeoutOf, viewerOf, holdSession, holdResponse, registeredApps, principalPerson, signinCurrent, DOOR_CREDENTIALS, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
 import { loadServerHooks } from "@openrig/studio/tools/server-hooks.mjs";
 
 const HOST = fileURLToPath(new URL("../server/host.mjs", import.meta.url));
@@ -518,6 +518,72 @@ test("loadConfig reads door and noShell; without them, nothing changes", () => {
   assert.deepEqual([at({}).door, at({}).noShell], [null, false]);
   assert.deepEqual([at({ door, noShell: true }).door, at({ door, noShell: true }).noShell], [door, true]);
   assert.throws(() => at({ door: "relative.mjs" }), /absolute path/);
+});
+
+test("loadConfig reads doorTimeoutMs (a whole number of ms from 500 to 30000) and pressDuties: false; otherwise the defaults", () => {
+  for (const ok of [500, 2000, 30000]) assert.equal(doorTimeoutOf(ok), ok);
+  for (const bad of [undefined, null, 0, 499, 30001, 1500.5, "2000", -1, Infinity]) assert.equal(doorTimeoutOf(bad), null, String(bad));
+  const d = tmp();
+  const at = (c) => { const f = path.join(d, "c.json"); fs.writeFileSync(f, JSON.stringify({ port: 0, ...c })); return loadConfig(f, { HOME: d }); };
+  assert.equal(at({}).doorTimeoutMs, null);
+  assert.equal(at({ doorTimeoutMs: 8000 }).doorTimeoutMs, 8000);
+  assert.equal(at({ doorTimeoutMs: 100 }).doorTimeoutMs, null);
+  assert.equal(at({}).pressDuties, undefined);
+  assert.equal(at({ pressDuties: false }).pressDuties, false);
+  assert.equal(at({ pressDuties: true }).pressDuties, undefined);
+});
+
+test("behind a door, who is viewing is the admitted person: their email, and Core's name for the person the door named; never the owner", async (t) => {
+  globalThis.__door = {};
+  const s = await studio(t, { door: doorFile("cookie") });
+  const info = await (await s.get("/api/studio/info", SIGNED_IN)).json();
+  assert.deepEqual(info.me, { name: "Ada", email: "ada@example.test" });
+  assert.equal(info.door, true);
+  assert.equal(info.signOut, undefined, "no sign-out offered unless configured");
+  assert.equal(info.invite, undefined, "no invite offered unless configured");
+  // An email alone (Core's people carry none here): the email, and no name; never the owner's.
+  globalThis.__door = { principal: { person: undefined } };
+  const s2 = await studio(t, { door: doorFile("cookie") });
+  assert.deepEqual((await (await s2.get("/api/studio/info", SIGNED_IN)).json()).me, { name: null, email: "ada@example.test" });
+  // Neither a registered person nor an email: no one named.
+  globalThis.__door = { principal: { person: "stranger", email: undefined } };
+  const s3 = await studio(t, { door: doorFile("cookie") });
+  assert.deepEqual((await (await s3.get("/api/studio/info", SIGNED_IN)).json()).me, { name: null, email: null });
+  globalThis.__door = {};
+});
+
+test("behind a door, signOut and invite reach the info answer when configured and usable; without a door, never", async (t) => {
+  globalThis.__door = {};
+  const s = await studio(t, { door: doorFile("cookie"), signOut: "/door/sign-out", invite: "https://people.example.test/invite" });
+  const info = await (await s.get("/api/studio/info", SIGNED_IN)).json();
+  assert.equal(info.signOut, "/door/sign-out");
+  assert.equal(info.invite, "https://people.example.test/invite");
+  const bad = await studio(t, { door: doorFile("cookie"), signOut: "//elsewhere.example.test/out", invite: "http://people.example.test/invite" });
+  const b = await (await bad.get("/api/studio/info", SIGNED_IN)).json();
+  assert.equal(b.signOut, undefined); assert.equal(b.invite, undefined);
+  const plain = await studio(t, { signOut: "/door/sign-out", invite: "/people" });
+  const p = await (await plain.get("/api/studio/info")).json();
+  assert.deepEqual(p.me, { name: "Owner" }, "no door: this computer's owner, as before");
+  assert.equal(p.door, undefined); assert.equal(p.signOut, undefined); assert.equal(p.invite, undefined);
+});
+
+test("viewerOf: behind a door the principal's email and no owner name; with no door, the owner", () => {
+  const cfg = { owner: { name: "Owner" } };
+  assert.deepEqual(viewerOf({}, cfg), { admitted: true, owner: true, name: "Owner" });
+  assert.deepEqual(viewerOf({ openrigPrincipal: { person: "ada", email: " Ada@Example.test " } }, cfg), { admitted: true, owner: true, name: null, admittedEmail: "ada@example.test" });
+  assert.deepEqual(viewerOf({ openrigPrincipal: { person: "ada" } }, cfg), { admitted: true, owner: true, name: null });
+  assert.deepEqual(viewerOf({ openrigPrincipal: null }, cfg), { admitted: true, owner: true, name: "Owner" });
+});
+
+test("doorLinkOf and loadConfig: signOut and invite are a same-origin path or an https URL, else nothing", () => {
+  for (const ok of ["/out", "/door/sign-out?next=%2F", "https://studio.example.test/out", "https://people.example.test/i#x"]) assert.equal(doorLinkOf(ok), ok);
+  for (const bad of [undefined, null, "", 42, "//elsewhere.example.test", "/\\elsewhere", "/a b", "http://studio.example.test/out", "javascript:alert(1)",
+    "https://user:pw@studio.example.test/", "out", "/x\u0000", `/${"x".repeat(2048)}`]) assert.equal(doorLinkOf(bad), null, JSON.stringify(bad));
+  const d = tmp();
+  const at = (c) => { const f = path.join(d, "c.json"); fs.writeFileSync(f, JSON.stringify({ port: 0, ...c })); return loadConfig(f, { HOME: d }); };
+  assert.deepEqual([at({}).signOut, at({}).invite], [null, null]);
+  assert.deepEqual([at({ signOut: "/out", invite: "https://people.example.test/i" }).signOut, at({ signOut: "/out", invite: "https://people.example.test/i" }).invite], ["/out", "https://people.example.test/i"]);
+  assert.deepEqual([at({ signOut: "//x.example.test", invite: "http://x.example.test" }).signOut, at({ signOut: "//x.example.test", invite: "http://x.example.test" }).invite], [null, null]);
 });
 
 test("without a door: served as before, to the configured person, and the apps get no credentials", async (t) => {
