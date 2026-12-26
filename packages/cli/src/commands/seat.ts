@@ -1108,7 +1108,7 @@ identity remains unverified; a version number alone cannot clear it.
     let res;
     try {
       const route = `/api/seat/${path}/${encodeURIComponent(seat)}`;
-      // set-model waits for a restart already holding the seat (it's saved after that restart's command is sent).
+      // set-model waits for any operation already holding the seat, such as a restart (it's saved after it).
       res = path === "launch" || path === "continue" || path === "restart" || path === "restart-verify" || path === "set-model"
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
@@ -1146,7 +1146,7 @@ identity remains unverified; a version number alone cannot clear it.
       // response that couldn't be read. Each may follow a recorded home, so each keeps the operation id.
       const recordAnswerLost = (path === "record-runtime-home" || path === "set-startup-text") && (err instanceof DaemonConnectionError || err instanceof DaemonResponseError);
       if ((path !== "launch" && path !== "launch-plan" && path !== "continue" && path !== "restart" && path !== "set-cwd" && path !== "set-startup-text"
-        && path !== "record-runtime-home") || !(err instanceof DaemonTimeoutError || recordAnswerLost)) throw err;
+        && path !== "record-runtime-home" && path !== "set-model") || !(err instanceof DaemonTimeoutError || recordAnswerLost)) throw err;
       const lost = err instanceof DaemonTimeoutError ? "The CLI timed out waiting for the daemon"
         : err instanceof DaemonResponseError ? "The daemon's answer couldn't be read" : "The connection to the daemon was lost";
       const error = path === "set-startup-text" ? {
@@ -1159,6 +1159,12 @@ identity remains unverified; a version number alone cannot clear it.
         status: "unknown",
         message: `${lost}; the runtime home may or may not have been recorded.`,
         guidance: `Run the same command again with --operation-id ${String(body["operationId"])}: it returns what was recorded, or records it once.`,
+      } : path === "set-model" ? {
+        ok: false as const,
+        code: "set_model_outcome_unknown",
+        status: "unknown",
+        message: `${lost}. A model change waits for any operation holding the seat, such as a restart, so it may still be saved.`,
+        guidance: "Running the same command again is safe: it waits its turn, then says whether the change was already saved.",
       } : path === "restart" ? {
         ok: false as const,
         code: "restart_outcome_unknown",
@@ -1910,8 +1916,9 @@ switch) keeps its own --model; with none, it carries the saved model.
 the spec's model, else the runtime's default; rig seat launch --fresh
 passes no model, so the runtime's default applies there. A restore doesn't
 bring back an older snapshot's model. Words such as default are saved as model names,
-not as a clear. A change asked while a restart holds the seat waits for it: that
-restart launches with the model it read, and the change is saved after it. Examples:
+not as a clear. A change asked while another operation holds the seat, such as a
+restart, waits for it and is saved after it; a restart launches with the model it
+read. Past the CLI's 120 s, it says the change may still be saved. Examples:
   rig seat set-model dev-impl@my-rig --model claude-fable-5 --reason "alias fable -> canonical"
   rig seat set-model dev.impl --model claude-fable-5 --reason "canonical migration" --json
   rig seat set-model dev.impl --clear --reason "stop pinning a model"`)

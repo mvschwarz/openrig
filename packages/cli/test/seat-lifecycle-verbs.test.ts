@@ -540,6 +540,17 @@ describe("rig seat set-model", () => {
     expect(post.mock.calls[0]?.[2]).toEqual({ timeoutMs: 120_000 });
   });
 
+  it("a set still waiting past that deadline reads as an unknown outcome: it may still be saved, and asking again is safe", async () => {
+    const post = vi.fn(async () => { throw new DaemonTimeoutError("timed out after 120000ms"); });
+    const deps = { ...makeDeps({ status: 200, data: {} }, []), clientFactory: () => ({ post }) as never };
+    const { logs, exitCode } = await captureLogs(() => makeCommand(deps).parseAsync([
+      "node", "rig", "seat", "set-model", "dev.impl", "--model", "m", "--reason", "x", "--json",
+    ]).then(() => {}));
+    expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "set_model_outcome_unknown", status: "unknown",
+      message: expect.stringContaining("may still be saved"), guidance: expect.stringContaining("safe") });
+    expect(exitCode).toBe(1);
+  });
+
   it("requires --reason (commander rejects before any request)", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 200, data: {} }, calls);
