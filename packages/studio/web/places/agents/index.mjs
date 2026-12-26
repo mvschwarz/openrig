@@ -1206,6 +1206,8 @@ export const TERM_DOWN = Object.freeze({
   down: (/** @type {string} */ name) => `Disconnected from ${name}'s terminal. Anything you type now won't reach it.`,
   never: (/** @type {string} */ name) => `Couldn't connect to ${name}'s terminal.`,
   connecting: (/** @type {string} */ name) => `Connecting to ${name}'s terminal…`,
+  // What was typed while it connected and never reached it (term-socket.mjs 'down' info `dropped`).
+  unsent: "What you typed while it was connecting wasn't sent.",
   reconnect: "Reconnect",
 });
 
@@ -1575,7 +1577,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
           render(html`<span>${relay.words}</span>${relay.retry ? html`<button class="or-btn small" type="button" data-relay-retry @click=${retryPaired}>${TERM_DOWN.reconnect}</button>` : nothing}`, tdown);
           tdown.style.display = "flex"; return;
         }
-        const said = info?.everOpened ? TERM_DOWN.down(a.name) : TERM_DOWN.never(a.name);
+        const said = `${info?.everOpened ? TERM_DOWN.down(a.name) : TERM_DOWN.never(a.name)}${info?.dropped ? ` ${TERM_DOWN.unsent}` : ""}`;
         const reload = !info?.everOpened;
         render(html`<span>${said}</span><button class="or-btn small" type="button" @click=${() => (reload ? location.reload() : conn.reconnect())}>${TERM_DOWN.reconnect}</button>`, tdown);
         tdown.style.display = "flex";

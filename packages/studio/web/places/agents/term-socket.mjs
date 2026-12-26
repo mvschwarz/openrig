@@ -3,9 +3,11 @@
 // paste and drop them silently (sending only while readyState is 1), so a person pasting a Claude or Codex sign-in code into the lead's
 // terminal, often their first action on a new machine, would see nothing happen.
 //
-// Now input is accepted ONLY while this socket is open. Until it opens, and from the moment it closes, errors or never opens, the terminal's
-// stdin is disabled and it loses focus, and the page is told 'down' so it can say so with a way to reconnect. Nothing typed while it's down
-// is kept or replayed: a sign-in code typed into a dead socket must never arrive late.
+// Input goes only to a live socket. While THIS attempt is connecting (choosing Type reconnects, a second or so), what's typed is kept in
+// order and sent the moment it opens, so a line started as the terminal appears isn't cut short. From the moment it closes, errors or
+// never opens, the terminal's stdin is disabled and it loses focus, what was kept is dropped (counted in 'down''s info as `dropped`, so the
+// page can say it wasn't sent), and the page is told 'down' with a way to reconnect. Nothing typed while it's down is kept or replayed: a
+// sign-in code typed into a dead socket must never arrive late.
 //
 // Why sockets close: a network drop, a host restart or Core can close it any time; every close is 'down'.
 
@@ -18,6 +20,12 @@ const ctrlKey = (/** @type {string} */ d) => { const c = d.length === 1 ? d.char
 export const frameFor = (data) => NAMED[data] ? { type: "keys", keys: [NAMED[data]] } : ctrlKey(data) ? { type: "keys", keys: [/** @type {string} */ (ctrlKey(data))] } : { type: "text", text: data };
 
 const OPEN = 1;
+/** This terminal's own answers to a program's "what terminal are you" queries (Device Attributes: ESC[?…c and ESC[>…c). tmux already
+ *  answers them for the pane; this viewer's xterm answering too put "1;2c" into the agent's input, or the shell it left behind, as typed
+ *  text (seen when Codex quit with the page in Type). No key a person presses makes these. */
+const TERMINAL_REPLY = /\x1b\[[?>][0-9;]*c/g;
+/** At most this much typed while a socket connects is kept for it (a line or a pasted code, not a session's worth). */
+const EARLY_MAX_CHARS = 4096;
 
 /**
  * One terminal connection. `connect()` makes a WebSocket; `term` is the xterm instance; `typing` is Type mode. onState(state, info) hears
@@ -30,21 +38,35 @@ const OPEN = 1;
  */
 export function termConnection({ connect, term, typing, onState, onGeometry = null, onTalk = null }) {
   let ws = null, gen = 0, state = "", opened = false;
+  /** What was typed while this attempt connects, in order (frames), sent when it opens. @type {string[]} */
+  let early = [], earlyChars = 0;
   const set = (s, info) => {
     state = s;
     if (typing) {
-      term.options.disableStdin = s !== "open";
-      if (s === "open") term.focus?.(); else term.blur?.();
+      // Typing is taken while open, and kept while connecting; never while down.
+      term.options.disableStdin = s === "down";
+      if (s === "down") term.blur?.(); else term.focus?.();
     }
     onState(s, info);
   };
-  const down = (info) => { if (state !== "down") set("down", { everOpened: opened, ...info }); };
+  const down = (info) => {
+    if (state === "down") return;
+    const dropped = earlyChars; early = []; earlyChars = 0;
+    set("down", { everOpened: opened, ...info, ...(dropped ? { dropped } : {}) });
+  };
   const open = () => {
     const my = ++gen; opened = false;
     set("connecting");
     ws = connect();
     if (onGeometry || onTalk) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
-    ws.onopen = () => { if (my === gen) { opened = true; set("open"); } };
+    ws.onopen = () => {
+      if (my !== gen) return;
+      opened = true;
+      // What was typed while it connected goes first, in order, then typing goes straight through.
+      const kept = early; early = []; earlyChars = 0;
+      for (const f of kept) { try { ws.send(f); } catch { break; } }
+      set("open");
+    };
     ws.onmessage = (m) => {
       if (my !== gen) return;
       if (typeof m.data === "string") { term.write(m.data); return; }
@@ -60,12 +82,18 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     // An error is followed by a close; say 'down' now (a socket that never opened may only ever error).
     ws.onerror = () => { if (my === gen) down({ error: true, code: 0, reason: "" }); };
   };
-  // Input only while THIS socket is open; never buffered (xterm doesn't fire onData while stdin is disabled, and this checks again).
-  if (typing) term.onData((d) => { if (state === "open" && ws?.readyState === OPEN) ws.send(JSON.stringify(frameFor(d))); });
+  // Input to THIS socket while it's open; kept (bounded) while it connects; never while it's down (xterm doesn't fire onData while stdin is
+  // disabled, and this checks again).
+  if (typing) term.onData((raw) => {
+    const d = raw.replace(TERMINAL_REPLY, "");
+    if (!d) return;
+    if (state === "open" && ws?.readyState === OPEN) { ws.send(JSON.stringify(frameFor(d))); return; }
+    if (state === "connecting" && earlyChars + d.length <= EARLY_MAX_CHARS) { early.push(JSON.stringify(frameFor(d))); earlyChars += d.length; }
+  });
   open();
   return {
     /** A new socket (the old one, if any, is let go first and can't change the state any more). */
-    reconnect() { const old = ws; gen++; try { old?.close(); } catch { /* closed */ } open(); },
+    reconnect() { const old = ws; gen++; early = []; earlyChars = 0; try { old?.close(); } catch { /* closed */ } open(); },
     /** The tab is going away: let the socket go quietly. */
     close() { gen++; try { ws?.close(); } catch { /* closed */ } },
     get state() { return state; },

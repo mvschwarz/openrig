@@ -351,3 +351,74 @@ describe("terminal mode", () => {
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 });
+
+describe("TalkGate: Codex's own shell mode (Codex CLI 0.171, walked 12-26)", () => {
+  // Codex's shell mode, as tmux captures it: the "›" glyph becomes a bold red "!" with the line after it, and a right-aligned "Shell mode"
+  // under the status row. Above it, the history still holds earlier "›" rows.
+  const history = ["› Reply with just the word second, nothing else.", "", "• second", "", "  Worked for 6s • 09:28", ""];
+  const status = "  model-x default · ~/project · Confirm identity";
+  const codexScreen = (row: string, label = true) => [...history, row, "", status, ...(label ? [`${" ".repeat(52)}Shell mode`] : [])].join("\n");
+
+  it("composerShellMode reads Codex's shell mode: its ! prompt row, or its Shell mode label", () => {
+    expect(composerShellMode(codexScreen("! touch /tmp/cx-p2a"))).toBe(true);
+    expect(composerShellMode(codexScreen("! touch /tmp/cx-p2a", false))).toBe(true);   // the row alone
+    expect(composerShellMode(codexScreen("› touch /tmp/cx-p2a", true))).toBe(true);    // the label alone
+    expect(composerShellMode(codexScreen("› touch /tmp/cx-p2a", false))).toBe(false);
+    // Agent output that starts with "!" above Codex's composer row isn't the input.
+    expect(composerShellMode(["• done", "! not the input", "", "› hello", "", status].join("\n"))).toBe(false);
+    // Words that merely contain "Shell mode" in a sentence aren't Codex's label.
+    expect(composerShellMode(["• Shell mode runs a command directly.", "", "› hello", "", status].join("\n"))).toBe(false);
+  });
+
+  it("P2 on Codex: a line, Ctrl-A (or Home), then !, then Enter is refused; the composer reader can't read the ! row", async () => {
+    let screen = codexScreen("› ", false);
+    const g = new TalkGate({ foreground: async () => "codex", screen: async () => screen, composer: async () => null });
+    for (const ch of "touch /tmp/cx-p2a") expect(await g.admit({ type: "text", text: ch })).toEqual({ ok: true });
+    screen = codexScreen("› touch /tmp/cx-p2a", false);
+    for (const move of ["C-a", "Home"]) {
+      const h = new TalkGate({ foreground: async () => "codex", screen: async () => screen, composer: async () => null });
+      for (const ch of "touch /tmp/cx-p2a") await h.admit({ type: "text", text: ch });
+      screen = codexScreen("› touch /tmp/cx-p2a", false);
+      expect(await h.admit({ type: "keys", keys: [move] })).toEqual({ ok: true });
+      expect(await h.admit({ type: "text", text: "!" })).toEqual({ ok: true });
+      screen = codexScreen("! touch /tmp/cx-p2a");
+      expect(await h.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "bang" });
+    }
+    // An ordinary line on Codex still goes: the history's "›" rows above don't make it a ! line.
+    const ok = new TalkGate({ foreground: async () => "codex", screen: async () => codexScreen("› hello", false), composer: async () => null });
+    expect(await ok.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await ok.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+  });
+});
+
+describe("TalkGate: Codex pass 2 (history ! line, one Ctrl-C quits an idle Codex)", () => {
+  const status = "  model-x default · ~/project";
+  const codexScreen = (row: string, extra: string[] = []) => ["• Ran it", "", row, "", status, ...extra].join("\n");
+
+  it("P1 on Codex: a ! line brought back from history (Up) shows Codex's shell mode, and Enter is refused", async () => {
+    let screen = codexScreen("› ");
+    const g = new TalkGate({ foreground: async () => "codex", screen: async () => screen, composer: async () => null });
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    screen = codexScreen("! touch /tmp/cx-hist", [`${" ".repeat(40)}Shell mode`]);
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "bang" });
+  });
+
+  it("one Ctrl-C at Codex's idle, empty composer is refused (it quits Codex); while it works, or with a draft, Ctrl-C passes", async () => {
+    let shown: string | null = "", screen = codexScreen("› ");
+    const g = new TalkGate({ foreground: async () => "codex", screen: async () => screen, composer: async () => shown });
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+    expect(talkLine({ why: "leave", key: "Ctrl-C" }, "this machine")).toBe(TALK_WORDS.leave("Ctrl-C"));
+    // The prompt row says empty when the reader can't read it.
+    shown = null;
+    expect(await g.admit({ type: "text", text: "\x03" })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+    // A draft: Ctrl-C clears it (Codex doesn't quit).
+    shown = "half a thought";
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    // Working: Ctrl-C stops the work.
+    shown = ""; screen = codexScreen("› ", ["  esc to interrupt"]);
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    // Claude Code's first Ctrl-C at an idle prompt still passes (its quit takes a second one).
+    const c = new TalkGate({ foreground: async () => "claude", screen: async () => ["─".repeat(40), "❯ ", "─".repeat(40)].join("\n"), composer: async () => "" });
+    expect(await c.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+  });
+});

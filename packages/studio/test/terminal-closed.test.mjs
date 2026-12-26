@@ -2,7 +2,8 @@
 // socket closed, Studio's terminal kept taking keystrokes and pastes and silently dropped them, so a Hosted buyer's first action, pasting a
 // sign-in code into the lead's terminal, did nothing. Now no input is ever accepted into a socket that isn't open: input is disabled the
 // moment it isn't (never opened, closed, errored), the view says it's disconnected, and Reconnect opens a new one. Nothing typed while it
-// was down is kept or sent later (a sign-in code must never arrive late).
+// was down is kept or sent later (a sign-in code must never arrive late). What's typed while a socket is still connecting (choosing Type
+// reconnects) is kept in order and sent the moment it opens, so a line started as the terminal appears isn't cut short.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -31,20 +32,21 @@ function fakeSockets() {
   return { all, connect };
 }
 
-test("typing: input waits for the socket to open, goes out while it's open, and is refused the moment it closes (nothing kept or sent late)", () => {
+test("typing: what's typed while connecting goes out first when it opens, then typing goes straight out; the moment it closes input is refused (nothing kept or sent late)", () => {
   const term = fakeTerm(), { all, connect } = fakeSockets(), states = [];
   termConnection({ connect, term, typing: true, onState: (s, i) => states.push([s, i?.everOpened ?? null]) });
   assert.equal(all.length, 1);
-  assert.equal(term.options.disableStdin, true, "no input before the socket opens");
-  term.type("x");
+  assert.equal(term.options.disableStdin, false, "typing is taken while it connects"); assert.equal(term.focused, true);
+  term.type("Re"); term.type("ply");
+  assert.deepEqual(all[0].sent, [], "nothing into a socket that isn't open");
   all[0].open();
-  assert.equal(term.options.disableStdin, false); assert.equal(term.focused, true);
+  assert.deepEqual(all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "Re" }, { type: "text", text: "ply" }], "kept keys first, in order");
   term.type("ab"); term.type("\r");
-  assert.deepEqual(all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "ab" }, { type: "keys", keys: ["Enter"] }], "only what was typed while open");
+  assert.deepEqual(all[0].sent.map((x) => JSON.parse(x)).slice(2), [{ type: "text", text: "ab" }, { type: "keys", keys: ["Enter"] }], "then typing goes straight out");
   all[0].drop(4001, "Sign-in expired");
   assert.equal(term.options.disableStdin, true, "a closed socket refuses input"); assert.equal(term.focused, false, "and drops focus");
   term.type("sk-ant-oat01-SECRET-CODE");
-  assert.equal(all[0].sent.length, 2, "nothing sent into the dead socket");
+  assert.equal(all[0].sent.length, 4, "nothing sent into the dead socket");
   assert.deepEqual(states.at(-1), ["down", true]);
   assert.deepEqual(states.map((s) => s[0]), ["connecting", "open", "down"]);
 });
@@ -56,9 +58,9 @@ test("Reconnect opens a NEW socket; what was typed while down never reaches it; 
   term.type("typed while down");
   c.reconnect();
   assert.equal(all.length, 2, "a new socket");
-  assert.equal(term.options.disableStdin, true, "still no input until the new one opens");
+  term.type("x");   // typed while the new one connects: kept for it
   all[1].open(); term.type("y");
-  assert.deepEqual(all[1].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "y" }], "nothing from while it was down");
+  assert.deepEqual(all[1].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "x" }, { type: "text", text: "y" }], "nothing from while it was down");
   // The new socket's old twin can't move the state any more.
   all[0].onclose?.({ code: 1006, reason: "" });
   assert.equal(c.state, "open");
@@ -70,6 +72,33 @@ test("Reconnect opens a NEW socket; what was typed while down never reaches it; 
   const t2 = fakeTerm(), s2 = fakeSockets(), c2 = termConnection({ connect: s2.connect, term: t2, typing: true, onState: () => {} });
   s2.all[0].drop(1011, "Core closed");
   assert.equal(c2.state, "down"); assert.deepEqual(t2.written, []); assert.equal(t2.options.disableStdin, true);
+});
+
+test("what was kept while connecting is dropped, and counted, if that socket never opens; it never reaches the next one", () => {
+  const term = fakeTerm(), { all, connect } = fakeSockets(), states = [];
+  const c = termConnection({ connect, term, typing: true, onState: (s, i) => states.push([s, i]) });
+  term.type("sk-ant-oat01-CODE");
+  all[0].fail();
+  assert.equal(states.at(-1)[0], "down"); assert.equal(states.at(-1)[1].dropped, "sk-ant-oat01-CODE".length, "the page can say it wasn't sent");
+  assert.equal(term.options.disableStdin, true);
+  c.reconnect(); all[1].open();
+  assert.deepEqual(all[1].sent, [], "the dropped keys never reach the new socket");
+  // A bounded amount: a line or a pasted code, not a session's worth.
+  const t2 = fakeTerm(), s2 = fakeSockets();
+  termConnection({ connect: s2.connect, term: t2, typing: true, onState: () => {} });
+  t2.type("a".repeat(5000)); t2.type("b");
+  s2.all[0].open();
+  assert.deepEqual(s2.all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "b" }]);
+});
+
+test("the terminal's own Device Attributes replies (ESC[?1;2c) are never sent as typing, alone or inside other input", () => {
+  const term = fakeTerm(), { all, connect } = fakeSockets();
+  termConnection({ connect, term, typing: true, onState: () => {} });
+  term.type("\x1b[?1;2c");   // kept nothing while connecting
+  all[0].open();
+  term.type("\x1b[?1;2c"); term.type("\x1b[>0;276;0c");
+  term.type("ok\x1b[?1;2c");
+  assert.deepEqual(all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "ok" }]);
 });
 
 test("watching: no input path at all; output is written while open; a close still says it's down", () => {

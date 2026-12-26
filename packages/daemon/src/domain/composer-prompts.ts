@@ -92,6 +92,13 @@ export function findComposerInputLineIndex(lines: string[], promptClass: string 
 export function composerShellMode(screen: string): boolean {
   const lines = screen.replace(/\s+$/, "").split("\n").slice(-12);
   if (lines.some((l) => /^\s*! for shell mode\b/.test(l))) return true;
+  // Codex (CLI 0.171): its prompt glyph "›" becomes "!" on the input row, and "Shell mode" is drawn right-aligned under its status row. No
+  // rules around its composer, and its history above still holds earlier "›" rows. So: the label set apart at a row's end, or the
+  // composer's own row (the last prompt-looking row near the bottom) starting with "!" instead of a glyph.
+  if (lines.some((l) => /(^|\S)\s{4,}Shell mode\s*$/.test(l))) return true;
+  const promptRow = (l: string) => new RegExp(`^\\s*[${COMPOSER_PROMPT_CLASS}!](\\s|$)`).test(l);
+  const last = [...lines].reverse().find(promptRow);
+  if (last !== undefined && /^\s*!(\s|$)/.test(last)) return true;
   const rule = (l: string | undefined) => /^\s*─{8,}\s*$/.test(l ?? "");
   for (let i = lines.length - 1; i > 0; i--) {
     if (!rule(lines[i])) continue;

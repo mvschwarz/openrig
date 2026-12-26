@@ -7,8 +7,8 @@ import type { TerminalInputMessage } from "./TerminalSessionBroker.js";
 // So in Talk, before a key reaches the pane:
 //   - a "!" that would start a line is refused, so shell mode never opens; and Enter is refused while the screen shows shell mode (a
 //     "!" line brought back from history);
-//   - keys that leave or suspend the agent (Ctrl-D, Ctrl-Z, Ctrl-\, a "/exit" or "/quit" line) are refused; Ctrl-C and Esc pass, they
-//     stop the agent's work;
+//   - keys that leave or suspend the agent (Ctrl-D, Ctrl-Z, Ctrl-\, a "/exit" or "/quit" line, a Ctrl-C that would quit it) are refused;
+//     Ctrl-C and Esc pass otherwise, they stop the agent's work;
 //   - when the pane's foreground program is a shell (a plain terminal, or an agent that has quit), nothing is typed: view-only.
 // Each refusal is one line to this viewer, never silent. Full terminal passes everything, as before.
 
@@ -114,6 +114,8 @@ export class TalkGate {
   private ctrlCAt = 0;
   /** What was last read in front of the pane: a read that fails (tmux stalled under load) keeps it, so a shell in front stays view-only. */
   private lastFront: { shell: true; why: "quit" | "plain" } | { shell: false } | null = null;
+  /** The agent in front is Codex (its pane command): one Ctrl-C at its idle, empty composer quits it, with no "again to quit" step. */
+  private codex = false;
 
   constructor(private readonly probe: TalkProbe, private readonly now: () => number = Date.now) {}
 
@@ -124,6 +126,7 @@ export class TalkGate {
     if (!fg) return this.lastFront ?? { shell: true, why: "unread" };
     if (SHELL.test(fg.trim())) return (this.lastFront = { shell: true, why: this.sawAgent ? "quit" : "plain" });
     this.sawAgent = true;
+    this.codex = /(^|\/)codex(\.exe)?$/i.test(fg.trim());
     return (this.lastFront = { shell: false });
   }
 
@@ -144,6 +147,8 @@ export class TalkGate {
     const typed = line === null ? null : leaveCommand(line);
     if (typed) return { ok: false, why: "leave", key: typed };
     // What this viewer typed isn't the whole composer (history, another viewer, a line edited with the cursor): read it from the screen.
+    // Shell mode as either harness draws it: Claude Code's "!" in its box, Codex's "!" prompt row and its "Shell mode" label (a "!" put at
+    // the start of a line with Ctrl-A or Home switches Codex into it, and its composer reader can't read that row).
     const screen = await this.screen();
     if (screen && composerShellMode(screen)) return { ok: false, why: "bang" };
     // The composer as Core's reader sees it, else its prompt row as the screen shows it (history, the slash menu open).
@@ -166,16 +171,23 @@ export class TalkGate {
 
   /** The next Ctrl-C would quit the agent: the screen says so, or one passed under a second ago at an idle prompt (an empty composer, no
    *  work running). Otherwise this Ctrl-C passes, and its time is kept. */
-  private async ctrlCQuits(): Promise<boolean> {
+  private async ctrlCQuits(): Promise<string | null> {
     const screen = await this.screen();
     // Trimmed first: a fresh session (or one after /clear) draws its box high, with blank rows under it.
     const tail = screen ? screen.replace(/\s+$/, "").split("\n").slice(-8).join("\n") : "";
-    if (tail && EXIT_ARMED.test(tail)) return true;
+    if (tail && EXIT_ARMED.test(tail)) return SECOND_CTRL_C;
+    const working = !!tail && WORKING.test(tail);
+    // Codex (CLI 0.171): the FIRST Ctrl-C at an idle, empty composer quits it. Only when the composer reads empty (the reader, else its prompt
+    // row): a draft is cleared by that Ctrl-C, and a composer that can't be read passes as before.
+    if (this.codex && !working) {
+      const shown = (await this.composer()) ?? promptRowText(screen);
+      if (shown !== null && shown.trim() === "") return "Ctrl-C";
+    }
     const soon = this.now() - this.ctrlCAt < SECOND_CTRL_C_MS;
     // Idle: nothing typed, or the composer can't be read (after a first Ctrl-C Claude Code's footer changes, and the reader says unknown).
-    if (soon && !(tail && WORKING.test(tail)) && ((await this.composer()) ?? "") === "") return true;
+    if (soon && !working && ((await this.composer()) ?? "") === "") return SECOND_CTRL_C;
     this.ctrlCAt = this.now();
-    return false;
+    return null;
   }
 
   private async keys(keys: string[]): Promise<TalkDecision> {
@@ -222,7 +234,7 @@ export class TalkGate {
       }
       const k = "k" in t ? t.k : null;
       const ch = "c" in t ? t.c : null;
-      if ((k === "C-c" || ch === "\x03") && await this.ctrlCQuits()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
+      if (k === "C-c" || ch === "\x03") { const quits = await this.ctrlCQuits(); if (quits) return { ok: false, why: "leave", key: quits }; }
       if ((k !== null && CLEAR_KEYS.has(k)) || (ch !== null && CLEAR_CHARS.has(ch))) { line = ""; held = false; continue; }
       // Esc: the Escape key, or a lone ESC as text. An escape sequence (an arrow, Home) moves through the line.
       if (k === "Escape" || (ch === "\x1b" && i === tokens.length - 1)) { held = false; unknown(); continue; }
