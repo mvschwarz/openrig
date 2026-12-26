@@ -360,15 +360,28 @@ lifecycle/queue records. Add `--json` for structured output. `--fresh` is still 
 `--reason` is optional for the preview and required when executing. Pass `--stop` to preview the
 intended replacement of a live managed occupant. Adopted and unmanaged occupants remain blocked.
 
-The plan identifies the target, current occupant, stop requirements, blockers, startup counts,
+The plan identifies the target, current occupant, stop requirements, blockers, startup file checks and counts,
 and each sibling seat's unchanged effect. Siblings stay attached and untouched. Launch composes
 a new command through the runtime adapter using current settings; it does not replay a stored
 wrapper command. The seat's launch environment and managed executable selection still apply.
 The plan does not construct or display the launch command.
 
-A preview is a snapshot, not a reservation or a native-readiness check. Unreadable tmux produces
-`complete: false` and `launchable: null` (unknown), unless a known blocker already proves
-`launchable: false`. A successful preview exits 0, including blocked or incomplete plans; scripts
+A required startup file that would be delivered on a fresh start is checked for readability,
+including saved inherited rig, pod, member and culture files. A missing required file is a named
+blocker, as is a directory; an unreadable or non-regular source is named as unknown. Execution warns
+and proceeds for unknown sources; only a missing file or directory blocks it. Restore the file, or
+start the team from its current spec. Optional and inapplicable files retain delivery's
+existing rules. Execution repeats this check before stopping the current occupant, including
+at the guarded stop's effects; a later delivery failure is still possible if a file changes afterward.
+This does not recreate or migrate the stored startup recipe.
+The warning does not fix the existing delivery hang on a FIFO with no writer.
+The check inspects a source's type first and leaves known special sources unopened, so a preview does not
+release a pipe's waiting writer before delivery. An opened regular-file target is checked again for races.
+
+A preview is a snapshot, not a reservation or a native-readiness check. Unverifiable files produce
+`complete: false` and a warning but do not change launch eligibility: execution also warns and proceeds.
+Unknown tmux state produces `launchable: null` and `wouldStop: null`, unless a known blocker already proves
+`launchable: false` and `wouldStop: false`. A successful preview exits 0, including blocked or incomplete plans; scripts
 must inspect `launchable === true` before deciding to execute. Request failures still exit nonzero.
 Execution always resolves and checks the current state again. An older daemon without the preview
 endpoint refuses the request; the CLI never falls back to executing a launch.

@@ -126,6 +126,33 @@ describe("#729 startup warnings", () => {
   });
 });
 
+describe("startup-file refusal after a partial stop", () => {
+  it.each(["none", "detach_attempted", "detached", "kill_attempted"])("prints stop progress %s in plain words and preserves JSON", async stopPhase => {
+    const partialEffect = stopPhase !== "none";
+    const data = { ok: false, code: "startup_file_missing", message: "The required startup file is missing.", partialEffect, stopPhase };
+    for (const json of [false, true]) {
+      const calls: Array<{ path: string; body: unknown }> = [];
+      const { logs, errors, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, calls)).parseAsync([
+        "node", "rig", "seat", "launch", "dev@fixture", "--fresh", "--stop", "--reason", "requested", ...(json ? ["--json"] : []),
+      ]));
+      expect(exitCode).toBe(1);
+      expect(calls).toHaveLength(1);
+      if (json) {
+        expect(JSON.parse(logs.join("\n"))).toEqual(data);
+        expect(errors).toEqual([]);
+      } else {
+        const text = errors.join("\n");
+        expect(text).toContain(data.message);
+        if (partialEffect) expect(text).toContain(`Stop progress: ${stopPhase.replaceAll("_", " ")}; terminal changes may have occurred.`);
+        else expect(text).not.toMatch(/Stop phase:|Stop progress:/);
+        expect(text).not.toContain("partial effect:");
+        if (partialEffect) expect(text).toContain("Detached clients may need their terminal view reopened");
+        else expect(text).not.toContain("terminal view reopened");
+      }
+    }
+  });
+});
+
 describe("default-path rig seat continue", () => {
   it.each([false, true])("names CLI inspection for an ambiguous continuation refusal (json=%s)", async json => {
     const data = { ok: false, code: "continuation_unavailable", message: "No verified pending startup-context delivery exists for this occupant. Refresh to inspect its actual state." };
