@@ -1859,6 +1859,40 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return { before: Number(b), ...(af !== null ? { after: Number(af) } : {}), ...(g !== null ? { generation: g } : {}) };
   };
   const PLACE_UNREADABLE = "That place in the conversation isn't one this Studio can read.";
+  const offsetText = (/** @type {string} */ x) => /^\d{1,16}$/.test(x) && Number.isSafeInteger(Number(x));
+  /** A search in one conversation: ?find=<words, 1-100 characters>, optionally &findUntil=<where the last scan stopped>, &generation=<the
+   *  first answer's token> and &tools=1 (tool output too). -> the conversation provider's options, undefined when there's no search, or null
+   *  when any isn't well formed. @param {URLSearchParams} q */
+  const searchAsk = (q) => {
+    const f = q.get("find"), u = q.get("findUntil"), g = q.get("generation"), t = q.get("tools");
+    if (f === null) return undefined;
+    if (!f.trim() || f.length > 100 || (u !== null && !(offsetText(u) && Number(u) > 0)) || (g !== null && !/^[0-9a-f]{16}$/.test(g)) || (t !== null && t !== "1")) return null;
+    return { find: f, ...(u !== null ? { findUntil: Number(u) } : {}), ...(g !== null ? { generation: g } : {}), ...(t === "1" ? { tools: true } : {}) };
+  };
+  /** A page forward from a place (a search hit opened in place, then Show later messages): ?forward=<a line start>, optionally
+   *  &forwardUntil=<where the newest window begins> and &generation. -> options, undefined, or null as searchAsk. @param {URLSearchParams} q */
+  const forwardAsk = (q) => {
+    const f = q.get("forward"), u = q.get("forwardUntil"), g = q.get("generation");
+    if (f === null) return undefined;
+    if (!offsetText(f) || (u !== null && !(offsetText(u) && Number(u) >= Number(f))) || (g !== null && !/^[0-9a-f]{16}$/.test(g))) return null;
+    return { forward: Number(f), ...(u !== null ? { forwardUntil: Number(u) } : {}), ...(g !== null ? { generation: g } : {}) };
+  };
+  /** A search's answer as the page reads it: each hit's place, id, who, when and a line of context (or that it's too long to show), where
+   *  the scan stopped and whether it reached the start. Only known-shaped values pass. @param {number} code @param {any} c */
+  const searchAnswer = (code, c) => {
+    if (code !== 200) return { ok: false, why: c?.reason ?? "This conversation couldn't be searched just now.", ...codeOf(c) };
+    if (c?.search?.supported !== true) return { ok: false, supported: false, why: "Searching this conversation needs a newer OpenRig on its machine." };
+    const hits = (Array.isArray(c.search.hits) ? c.search.hits : []).slice(0, 100).filter((h) => Number.isSafeInteger(h?.offset) && h.offset >= 0).map((h) => ({
+      offset: h.offset, from: ["user", "agent", "tool"].includes(h.from) ? h.from : "agent",
+      ...(typeof h.id === "string" && /^m-[0-9a-f]{1,64}$/.test(h.id) ? { id: h.id } : {}),
+      ...(typeof h.at === "string" && Number.isFinite(Date.parse(h.at)) ? { at: h.at } : {}),
+      ...(h.skipped === "too_long" ? { skipped: "too_long" } : { snippet: String(h.snippet ?? "").slice(0, 400) }) }));
+    return { ok: true, ...windowFacts(c), hits, ...(Number.isSafeInteger(c.search.scannedFrom) && c.search.scannedFrom >= 0 ? { scannedFrom: c.search.scannedFrom } : {}), done: c.search.done === true };
+  };
+  /** A page forward's answer: its messages, and where the next page forward begins (none: it reached the newest window). */
+  const forwardAnswer = (/** @type {number} */ code, /** @type {any} */ c, /** @type {any} */ labels = null) => (code !== 200
+    ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
+    : { ok: true, ...windowFacts(c), messages: chatMessages(c.messages, labels), ...(Number.isSafeInteger(c.laterFrom) && c.laterFrom >= 0 ? { laterFrom: c.laterFrom } : {}) });
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
     return typeof mp?.terminalSeat === "function" ? mp.terminalSeat(daemon, id, seat) : { ok: false, status: 404 };
@@ -1918,10 +1952,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   }
   /** The runtimes whose conversation box-chat reads from Core's record. */
   const CHAT_RUNTIMES = new Set(["claude-code", "codex"]);
-  const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup, before, after, generation } = {}) => {
+  const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup, before, after, generation, find, findUntil, tools, forward, forwardUntil } = {}) => {
     if (!chat) return [503, { reason: "Conversations aren't set up on this machine." }];
     return chat.handle({ method, headers, viewer, socket: {} }, verb, body, { ...(rosterLookup ? { rosterLookup } : {}),
-      ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}), ...(generation !== undefined ? { generation } : {}) });
+      ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}), ...(generation !== undefined ? { generation } : {}),
+      // A search (find, findUntil, tools) and a page forward (forward, forwardUntil): searchAsk / forwardAsk checked them.
+      ...(find !== undefined ? { find } : {}), ...(findUntil !== undefined ? { findUntil } : {}), ...(tools === true ? { tools } : {}),
+      ...(forward !== undefined ? { forward } : {}), ...(forwardUntil !== undefined ? { forwardUntil } : {}) });
   };
   const roster = async (viewer, rosterLookup) => {
     const [code, r] = await call(viewer, "roster", { rosterLookup });
@@ -3198,7 +3235,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return ss;
         };
         if (ph[3] === "sessions") return json(res, 200, await sessionsOf());
-        const back = pageBack(url.searchParams);
+        // A search, or a page forward from a hit: the same record reads with the provider's find / forward.
+        const look = searchAsk(url.searchParams), fwd = look === undefined ? forwardAsk(url.searchParams) : undefined;
+        if (look === null || fwd === null) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+        const shape = look ? searchAnswer : forwardAnswer;
+        const back = look || fwd || pageBack(url.searchParams);
         if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
         if (ph[3] === "current") {
           const ss = await sessionsOf();
@@ -3210,6 +3251,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             ...(Array.isArray(ss.earlier) && ss.earlier.length ? { earlier: true } : {}) });
           const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`, back);
           mark("record");
+          if (look || fwd) return json(res, 200, { ...shape(code, c), current: true });
           const ea = earlierAnswer(code, c);
           // Its own words: box-chat's reason names an earlier session (a paired Core refusing the read: 401).
           if (ea.ok === false && ea.why) ea.why = "This agent's conversation couldn't be read.";
@@ -3217,7 +3259,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         }
         const sid = url.searchParams.get("session") ?? "";
         if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-        return json(res, 200, earlierAnswer(...await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`, back)));
+        const [ecode, ec] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`, back);
+        return json(res, 200, look || fwd ? shape(ecode, ec) : earlierAnswer(ecode, ec));
       }
       // A paired machine's agent's Terminal (Core's relay): the same answer as a local agent's, with that machine's socket. It
       // carries no screen text and no size: the screen comes only through the socket, and no pane size is read for a seat on another machine.
@@ -3296,12 +3339,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           viewer.email = null;
           viewer.localPrimary = true;
           // A page back through the current conversation (?before, ?after, ?generation): the window ending at before, as the earlier routes.
-          const back = pageBack(url.searchParams);
+          const look = searchAsk(url.searchParams), fwd = look === undefined ? forwardAsk(url.searchParams) : undefined;
+          if (look === null || fwd === null) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+          const back = look || fwd || pageBack(url.searchParams);
           if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
           let [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a), ...back });
           const b = await fresher(code); if (b) { a = b; [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a), ...back }); }
           // A page back's answer is the earlier routes' shape: its refusal keeps the code (the page tells a change from a passing failure),
           // and it carries no Send facts (the thread's own read does).
+          if (look) return json(res, 200, searchAnswer(code, c));
+          if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req))));
           if (back.before !== undefined) return json(res, 200, code !== 200 ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
             : { ok: true, ...windowFacts(c), messages: chatMessages(c.messages, await labelsFor(await viewerKey(req))) });
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
@@ -3322,9 +3369,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (what === "earlier") {
           const sid = url.searchParams.get("session") ?? "";
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-          const back = pageBack(url.searchParams);
+          const look = searchAsk(url.searchParams), fwd = look === undefined ? forwardAsk(url.searchParams) : undefined;
+          if (look === null || fwd === null) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+          const back = look || fwd || pageBack(url.searchParams);
           if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
-          return json(res, 200, earlierAnswer(...await call(viewer, `${a.key}/earlier/${sid}`, { ...named(a), ...back })));
+          const [code, c] = await call(viewer, `${a.key}/earlier/${sid}`, { ...named(a), ...back });
+          return json(res, 200, look ? searchAnswer(code, c) : fwd ? forwardAnswer(code, c) : earlierAnswer(code, c));
         }
         if (what === "send" && req.method === "POST") {
           // Attribution: this computer's owner on its own page (the configured customer caller); the browser's person pick is a view.

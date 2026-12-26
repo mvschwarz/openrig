@@ -3,7 +3,7 @@
 // exactly. A record here is one line per message, 100 bytes each: message i is the line at 100 * i.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead } from "../web/places/agents/history-pages.mjs";
+import { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead, forwardPage, jumpHistory } from "../web/places/agents/history-pages.mjs";
 import * as index from "../web/places/agents/index.mjs";
 import { gapPages } from "../web/places/agents/index.mjs";
 
@@ -155,4 +155,27 @@ test("each read of the newest window: a new record resets, a moved window reads 
   const none = { pages: [], above: [], below: [], from: 600000, frontier: 600000, gen: "g1" };
   assert.deepEqual(syncStep(none, { from: 600000, gen: "g1" }), { kind: "none" });
   assert.deepEqual(syncStep(none, { from: 600100, gen: "g1" }), { kind: "reset" });
+});
+
+test("a search hit opened in place: its page is the loaded run, the stretch to the newest window is one open window, read forward", () => {
+  const mintP = (from, to, n) => ({ id: from, from, to, messages: Array.from({ length: n }, (_, i) => ({ id: `${from}-${i}` })), v: 0 });
+  const j = jumpHistory(9000, mintP(2000, 3000, 40));
+  assert.deepEqual([j.pages.length, j.above, j.below, j.from], [1, [], [{ from: 3000, to: 9000, n: 0, open: true }], 2000]);
+  assert.deepEqual(jumpHistory(9000, mintP(0, 9000, 5)).below, [], "a page that reaches the newest window leaves nothing between");
+  assert.equal(jumpHistory(9000, mintP(0, 100, 5)).from, undefined, "a hit at the record's start: nothing further back");
+  // Show later messages reads an open window forward, from its start, stopped at its end.
+  const s = { pages: j.pages, above: [], below: j.below, from: 2000, frontier: 9000, gen: "0123456789abcdef" };
+  assert.deepEqual(laterRead(s), { window: j.below[0], page: { forward: 3000, forwardUntil: 9000, generation: "0123456789abcdef" }, forward: true });
+  assert.deepEqual(forwardPage({ from: 5, to: 6, n: 0, open: true }, ""), { forward: 5, forwardUntil: 6 });
+  // An exact window below still reads back exactly.
+  assert.equal(laterRead({ ...s, below: [{ from: 3000, to: 4000, n: 9 }] }).forward, undefined);
+});
+
+test("open windows: what meets an open window's end joins it (still open); exact windows never join one; a widening newest window trims it", () => {
+  const open = { from: 3000, to: 9000, n: 0, open: true };
+  assert.deepEqual(joinWindows([open], [{ from: 9000, to: 9500, n: 7 }]), [{ from: 3000, to: 9500, n: 0, open: true }], "the newest window moved on: still unread");
+  assert.deepEqual(joinWindows([{ from: 1000, to: 3000, n: 4 }], [open]), [{ from: 1000, to: 3000, n: 4 }, open], "an exact window never takes in an open one");
+  assert.deepEqual(joinWindows([open], [{ from: 9000, to: 9500, n: 7 }], open), [open, { from: 9000, to: 9500, n: 7 }], "not while it's being read");
+  const t = trimToWindow({ pages: [], below: [open] }, 8000, "x");
+  assert.deepEqual(t, { pages: [], below: [{ from: 3000, to: 8000, n: 0, open: true }] }, "cut at the window's new start, still open");
 });

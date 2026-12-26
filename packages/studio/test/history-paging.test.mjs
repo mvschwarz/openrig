@@ -212,9 +212,10 @@ test("the page: Show earlier messages above the earlier session and the paired t
   assert.match(more, /if \(epoch !== older\.epoch \|\| \(w \? older\.above\.at\(-1\) !== w : older\.from !== before\)\) \{ draw\(\{ local: true \}\); return; \}/, "a press that no longer fits is dropped");
   assert.match(more, /keepCapped\(capPages\(\[page, \.\.\.older\.pages\], \{ end: "bottom", reader: 0 \}\)\);/, "past the cap, the bottom pages go");
   const later = src.slice(src.indexOf("const laterMore = async () => {"), src.indexOf("const olderBar = () =>"));
-  assert.match(later, /const p = await gapPages\(readOlder, next\.page\);/);
+  assert.match(later, /const p = next\.forward \? await Promise\.resolve\(api\.later\?\.\(next\.page, \{ signal \}\)\)[^\n]*\n\s*: await gapPages\(readOlder, /, "an exact window read again; an open one read forward");
   assert.match(later, /if \(!p\.ok\) \{ older\.laterErr = SESSION_WORDS\.laterCant; draw\(\{ local: true \}\); return; \}/);
-  assert.match(later, /keepCapped\(capPages\(\[\.\.\.older\.pages, mint\(w\.from, w\.to, p\.messages\)\], \{ end: "top", reader: older\.pages\.length \}\)\);/, "past the cap, the top pages go");
+  assert.match(later, /const to = next\.forward && Number\.isSafeInteger\(p\.laterFrom\) && p\.laterFrom > w\.from && p\.laterFrom < w\.to \? p\.laterFrom : w\.to;\s*older\.below = to < w\.to \? \[\{ \.\.\.w, from: to \}, \.\.\.older\.below\.slice\(1\)\] : older\.below\.slice\(1\);/, "an open window keeps what's left of it, open");
+  assert.match(later, /keepCapped\(capPages\(\[\.\.\.older\.pages, mint\(w\.from, to, p\.messages \?\? \[\]\)\], \{ end: "top", reader: older\.pages\.length \}\)\);/, "past the cap, the top pages go");
   // What the newest window leaves behind as it moves on is read again, stopped at frontier, and joins the pages above (or the windows let
   // go below them): no hole.
   const sync = src.slice(src.indexOf("const olderSync = (r) => {"), src.indexOf("const olderMore = async () => {"));
@@ -306,4 +307,49 @@ test("foldThread: OpenRig's checks on either side of an unread stretch never fol
   assert.deepEqual(stuck(foldThread(msgs, keys)), [["c2", "c3", "c4"]], "no gap: one fold");
   assert.deepEqual(stuck(foldThread(msgs, keys, 3)), [["c2", "c3"], ["c4"]], "a gap before c4: the newest window's check stays below it");
   assert.equal(foldThread(msgs, keys, 3).flatMap((e) => e.stuck ?? (e.m ? [e.m] : e.run ?? [])).length, msgs.length, "every message once");
+});
+
+test("search and a page forward: the routes take find / forward to box-chat, and pass back only known-shaped hits and places", async (t) => {
+  forgetPairedSessions?.();
+  const { calls, get } = await serve(t, (verb, o) => {
+    if (o?.find !== undefined) return [200, { generation: "0123456789abcdef", search: { supported: true, scannedFrom: o.findUntil ? 0 : 900, done: !!o.findUntil, hits: [
+      { offset: 4000, id: "m-abc123", from: "user", at: "2026-12-26T09:00:00.000Z", snippet: "where is the zebra" },
+      { offset: 3000, from: "agent", skipped: "too_long", bytes: 2000000 },
+      { offset: -1, from: "agent", snippet: "bad" }, { offset: 2000, id: "not an id", from: "robot", at: "never", snippet: "x".repeat(900) }] } }];
+    if (o?.forward !== undefined) return [200, { generation: "0123456789abcdef", laterFrom: o.forward + 100, messages: [{ id: "m-def", from: "agent", text: "after the hit", at: "2026-12-26T09:00:00.000Z" }] }];
+    return /\/earlier\//.test(verb) || verb === "agent-aaa" ? [200, { generation: "0123456789abcdef", olderFrom: 5000, messages: [] }] : null;
+  });
+  const conv = (q) => get(`/api/studio/agents/${encodeURIComponent("lead@team")}/conversation?${q}`);
+  let r = await conv("find=zebra");
+  assert.equal(r.body.ok, true, JSON.stringify([r.status, r.body, calls.at(-1)]));
+  assert.deepEqual(calls.at(-1).options.find, "zebra");
+  assert.deepEqual(r.body.hits, [
+    { offset: 4000, from: "user", id: "m-abc123", at: "2026-12-26T09:00:00.000Z", snippet: "where is the zebra" },
+    { offset: 3000, from: "agent", skipped: "too_long" },
+    { offset: 2000, from: "agent", snippet: "x".repeat(400) },
+  ]);
+  assert.deepEqual([r.body.scannedFrom, r.body.done, r.body.generation], [900, false, "0123456789abcdef"]);
+  r = await conv("find=zebra&findUntil=900&generation=0123456789abcdef&tools=1");
+  assert.deepEqual(calls.at(-1).options.find, "zebra");
+  assert.deepEqual([calls.at(-1).options.findUntil, calls.at(-1).options.generation, calls.at(-1).options.tools], [900, "0123456789abcdef", true]);
+  assert.equal(r.body.done, true);
+  r = await conv("forward=1200&forwardUntil=5000&generation=0123456789abcdef");
+  assert.deepEqual([calls.at(-1).options.forward, calls.at(-1).options.forwardUntil, calls.at(-1).options.generation], [1200, 5000, "0123456789abcdef"]);
+  assert.deepEqual([r.body.ok, r.body.laterFrom, r.body.messages.map((m) => m.text)], [true, 1300, ["after the hit"]]);
+  // Nothing malformed reaches box-chat.
+  const asked = () => calls.filter((c) => c.verb === "agent-aaa").length, n = asked();
+  for (const q of ["find=", "find=%20%20", `find=${"z".repeat(101)}`, "find=z&findUntil=0", "find=z&findUntil=-3", "find=z&tools=yes", "find=z&generation=XYZ", "forward=-1", "forward=1.5", "forward=10&forwardUntil=5"]) {
+    const bad = await conv(q);
+    assert.deepEqual([bad.status, bad.body.ok], [400, false], q);
+  }
+  assert.equal(asked(), n, "nothing malformed was passed on");
+  // A paired agent's current session searches and pages forward the same way.
+  r = await get(`/api/studio/machines/peer/agents/${SEAT}/current?find=zebra`);
+  assert.deepEqual([calls.at(-1).verb, calls.at(-1).options.find, r.body.ok, r.body.current], ["remote/peer/work-builder@peerwork/earlier/01PCUR", "zebra", true, true]);
+  r = await get(`/api/studio/machines/peer/agents/${SEAT}/current?forward=10&forwardUntil=5000`);
+  assert.deepEqual([calls.at(-1).options.forward, r.body.laterFrom], [10, 110]);
+  // A conversation provider that can't search: said as that.
+  const old = await serve(t, (verb) => (verb === "agent-aaa" ? [200, { generation: "0123456789abcdef", search: { supported: false } }] : null));
+  const o = await old.get(`/api/studio/agents/${encodeURIComponent("lead@team")}/conversation?find=zebra`);
+  assert.deepEqual([o.body.ok, o.body.supported], [false, false]);
 });

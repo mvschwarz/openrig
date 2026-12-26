@@ -11,7 +11,9 @@ export const HISTORY_CAP = 2000;
 export const PAGE_MESSAGES = 200;
 
 /** @typedef {{ id: number, from: number, to: number, messages: any[], v: number }} Page */
-/** @typedef {{ from: number, to: number, n: number }} Window */
+/** @typedef {{ from: number, to: number, n: number, open?: boolean }} Window */
+// An open window is a stretch below the loaded run that was never read (a search hit opened in place: everything between it and the newest
+// window). It is read forward, a page at a time (forwardPage), never back; what's left of it stays open below the page that was read.
 
 /** How many messages the pages hold. @param {Page[]} pages */
 export const loadedCount = (pages) => pages.reduce((n, p) => n + p.messages.length, 0);
@@ -20,6 +22,9 @@ export const windowOf = (p) => ({ from: p.from, to: p.to, n: p.messages.length }
 /** The read that gets a kept window back exactly: from its end back to its start, never past it. A window that starts at the record's
  *  start (0) needs no stop. @param {{ from: number, to: number }} w @param {string} gen */
 export const windowPage = (w, gen) => ({ before: w.to, ...(w.from > 0 ? { after: w.from } : {}), ...(gen ? { generation: gen } : {}) });
+
+/** The read that gets the next page of an open window: forward from its start, stopped where it ends. @param {Window} w @param {string} gen */
+export const forwardPage = (w, gen) => ({ forward: w.from, forwardUntil: w.to, ...(gen ? { generation: gen } : {}) });
 
 /** Drop whole pages until the loaded messages are within cap (or one page is left). reader: where the reader is, as a page index
  *  (pages.length: the newest window, below every page); its page is never dropped. end: "top" or "bottom" drops only from that end
@@ -48,8 +53,10 @@ export function joinWindows(list, add, busy = null) {
   const out = list.slice();
   for (const w of add) {
     const last = out.at(-1);
-    if (last && last !== busy && last.to === w.from && last.n + w.n <= PAGE_MESSAGES) out[out.length - 1] = { from: last.from, to: w.to, n: last.n + w.n };
-    else out.push({ from: w.from, to: w.to, n: w.n });
+    // An open window takes in what meets its end (still unread, still open); nothing else joins it.
+    if (last?.open && last !== busy && last.to === w.from) out[out.length - 1] = { ...last, to: w.to };
+    else if (last && !last.open && !w.open && last !== busy && last.to === w.from && last.n + w.n <= PAGE_MESSAGES) out[out.length - 1] = { from: last.from, to: w.to, n: last.n + w.n };
+    else out.push({ from: w.from, to: w.to, n: w.n, ...(w.open ? { open: true } : {}) });
   }
   return out;
 }
@@ -76,7 +83,7 @@ export function addGap(s, gap, mint, busy = null) {
  *  @param {{ pages: Page[], below: Window[] }} s @param {number} from @param {any} firstId */
 export function trimToWindow(s, from, firstId) {
   if (s.below.length && from >= s.below[0].from) {
-    const below = s.below.filter((w) => w.from < from).map((w) => (w.to > from ? { from: w.from, to: from, n: w.n } : w));
+    const below = s.below.filter((w) => w.from < from).map((w) => (w.to > from ? { ...w, to: from } : w));
     return { pages: s.pages, below };
   }
   if (firstId === undefined || firstId === null) return null;
@@ -111,5 +118,18 @@ export function earlierRead(s) {
   if (w) return { window: w, page: windowPage(w, s.gen) };
   return s.from === undefined ? null : { window: null, page: { before: s.from, ...(s.gen ? { generation: s.gen } : {}) } };
 }
-/** Show later messages' read: the page let go nearest below the loaded run, again with its own window; null when none was. @param {History} s */
-export const laterRead = (s) => (s.below.length ? { window: s.below[0], page: windowPage(s.below[0], s.gen) } : null);
+/** Show later messages' read: the page let go nearest below the loaded run, again with its own window (an open one: its next page forward,
+ *  forward: true); null when none was. @param {History} s */
+export const laterRead = (s) => {
+  const w = s.below[0];
+  if (!w) return null;
+  return w.open ? { window: w, page: forwardPage(w, s.gen), forward: true } : { window: w, page: windowPage(w, s.gen) };
+};
+/** A search hit opened in place: the page read forward from it (from, to, its messages) is the whole loaded run, the newest window (from
+ *  frontier) stays, what lies between them is one open window, and Show earlier messages pages back from the hit. -> the new pages, above,
+ *  below and from. @param {number} frontier @param {Page} page */
+export const jumpHistory = (frontier, page) => ({
+  pages: [page], above: /** @type {Window[]} */ ([]),
+  below: page.to < frontier ? [{ from: page.to, to: frontier, n: 0, open: true }] : /** @type {Window[]} */ ([]),
+  from: page.from > 0 ? page.from : undefined,
+});

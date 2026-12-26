@@ -24,14 +24,14 @@ import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
 import { termConnection, frameFor } from "./term-socket.mjs";
-import { pageQuery } from "./machine-seat.mjs";   // a page back's query, the same for this machine's agents and another's
+import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
-export { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead } from "./history-pages.mjs";
-import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
+export { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead, forwardPage, jumpHistory } from "./history-pages.mjs";
+import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
 /** @typedef {import("./history-pages.mjs").Page} HistoryPage @typedef {import("./history-pages.mjs").Window} HistoryWindow */
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
@@ -595,6 +595,16 @@ export function convWhyTpl(a, ctx) {
  *  provider's own, for a page back: record_changed (the record was replaced since the first page) and invalid_before (a place in it that can't be read). */
 export const EARLIER_FOR_GOOD = new Set(["session_not_for_node", "record_identity_mismatch", "record_truncated", "unsupported_runtime", "invalid_session_ref", "invalid_since_bytes",
   "record_changed", "invalid_before"]);
+/** Search in one conversation: its words. */
+export const SEARCH_WORDS = Object.freeze({
+  open: "Search", label: "Search this conversation", go: "Search", searching: "Searching…", close: "Close search",
+  tools: "Include tool output", none: "No matches.", noneSoFar: "No matches so far.",
+  count: (/** @type {number} */ n, /** @type {boolean} */ done) => `${n} ${n === 1 ? "match" : "matches"}${done ? "" : " so far"}`,
+  more: "More results, keep going?", moreBusy: "Searching further back…",
+  cant: "Couldn't search this conversation just now.", openCant: "Couldn't open that place in the conversation just now.",
+  tooLong: "A message too long to show here matches.", tool: "Tool output",
+  back: "Back to where you were",
+});
 export const SESSION_WORDS = Object.freeze({
   boundary: (/** @type {string} */ n, /** @type {string} */ t) => `${n} started a new session at ${t}.`,
   noMemory: "It doesn't remember anything above this line.",
@@ -851,10 +861,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // A page back through the current conversation: its read is the newest window of the agent's native record, and olderFrom says where
     // it goes further back (another machine's agent's comes from machine-seat.mjs). With a provider that sends no olderFrom, nothing pages.
     older: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${pageQuery(page)}`, o)),
+    // Search in the current conversation, and a page forward from a place (a hit opened in place, then Show later messages below it).
+    search: /** @type {null | ((ask: any, o: any) => Promise<any>)} */ ((ask, o) => ctx.api(`${base}/conversation?${searchQuery(ask)}`, o)),
+    later: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${forwardQuery(page)}`, o)),
     latest: /** @type {null | ((cursor: string, o: any) => Promise<any>)} */ ((cursor, o) => ctx.api(`/api/studio/agents/latest?ids=${encA(a.id)}&c=${encA(cursor)}`, o)),
     pathLinks: true, localFiles: true, appLinks: true, maxText: /** @type {number | undefined} */ (undefined), oneDelivery: true,
     plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
-  render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
+  render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
     // The chat box: one rounded box, its bar inside: the request option where there is one, how to send, then Send.
     v2 ? html`<div class="v2a-cbar">${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
     : html`<button class="btn pri" type="submit" disabled>Send</button>`}</form>${about ? html`<span class="sub">Your message carries ${about.folder ? "the proposal's folder" : what}, so ${a.name} can look it up and answer here.</span>` : nothing}<span class="sub" id="read-status" role="status"></span><span class="sub" id="sent" role="status"></span></div>`, root);
@@ -988,7 +1001,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const eventLine = (m) => html`${m.text}${m.at ? ` · ${time(m)}` : ""}`;
   const row = (m) => m.skipped === "too_long" ? html`<p class="msg sub" role="status" data-skipped-message>${skippedMessageWords(a.capabilities?.terminal === true)}</p>`
     : m.event ? html`<div class="msg other event" data-event>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
-    : html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? time(m) : nothing}>${label(m)}${aboutLink(m)}${
+    : html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" data-mid=${typeof m.id === "string" ? m.id : nothing} title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? time(m) : nothing}>${label(m)}${aboutLink(m)}${
     lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
   // The asks this agent has open with you sit in the thread where they came up (an ask with no time: at the end). A day line ("Today",
   // "Yesterday", "3 Dec") starts each day.
@@ -1090,15 +1103,117 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const next = paging && !older.busy ? laterRead(older) : null; if (!next) return;
     const epoch = older.epoch, w = next.window;
     older.busy = "later"; older.reading = w; older.laterErr = ""; older.v++; draw({ local: true });
-    const p = await gapPages(readOlder, next.page);
+    // An open window (never read: below a search hit opened in place) is read forward, a page at a time; the rest of it stays open.
+    const p = next.forward ? await Promise.resolve(api.later?.(next.page, { signal })).catch(() => ({ ok: false })) ?? { ok: false }
+      : await gapPages(readOlder, /** @type {{ before: number, after?: number, generation?: string }} */ (next.page));
     if (signal.aborted) return;
     older.busy = ""; older.reading = null; older.v++;
     if (epoch !== older.epoch || older.below[0] !== w) { draw({ local: true }); return; }
     if (!p.ok) { older.laterErr = SESSION_WORDS.laterCant; draw({ local: true }); return; }
-    older.below = older.below.slice(1);
-    keepCapped(capPages([...older.pages, mint(w.from, w.to, p.messages)], { end: "top", reader: older.pages.length }));
+    const to = next.forward && Number.isSafeInteger(p.laterFrom) && p.laterFrom > w.from && p.laterFrom < w.to ? p.laterFrom : w.to;
+    older.below = to < w.to ? [{ ...w, from: to }, ...older.below.slice(1)] : older.below.slice(1);
+    keepCapped(capPages([...older.pages, mint(w.from, to, p.messages ?? [])], { end: "top", reader: older.pages.length }));
     await draw({ local: true });
   };
+  // Search in this conversation: nothing runs until the person searches. Each search is one bounded scan of the record (newest first);
+  // "keep going" scans on from where it stopped. A hit opens in place (jumpTo): the page forward from it, the newest window kept, and
+  // the stretch between them read forward on Show later messages; Show earlier messages pages back from the hit. Back returns to the
+  // loaded history and the place the person left.
+  const searching = paging && typeof api.search === "function" && typeof api.later === "function";
+  const search = { open: false, q: "", tools: false, asked: "", hits: /** @type {any[]} */ ([]), gen: "", until: /** @type {number | undefined} */ (undefined),
+    done: false, busy: false, err: "", hitId: "", saved: /** @type {any} */ (null) };
+  const searchEl = /** @type {HTMLElement | null} */ (root.querySelector("#csearch"));
+  const searchRun = async (/** @type {boolean} */ more) => {
+    if (!searching || search.busy) return;
+    if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false }); }
+    search.busy = true; search.err = ""; renderSearch();
+    const ask = { find: search.asked, ...(more && search.until !== undefined ? { findUntil: search.until } : {}), ...(more && search.gen ? { generation: search.gen } : {}), ...(search.tools ? { tools: true } : {}) };
+    const r = await Promise.resolve(api.search?.(ask, { signal })).catch(() => null);
+    if (signal.aborted) return;
+    search.busy = false;
+    if (!r?.ok) { search.err = r?.why ?? SEARCH_WORDS.cant; renderSearch(); return; }
+    if (more && search.gen && r.generation !== search.gen) { Object.assign(search, { hits: [], until: undefined, done: false }); search.err = SEARCH_WORDS.cant; renderSearch(); return; }
+    search.gen = typeof r.generation === "string" ? r.generation : "";
+    search.hits = [...search.hits, ...(Array.isArray(r.hits) ? r.hits : [])];
+    search.until = Number.isSafeInteger(r.scannedFrom) && r.scannedFrom > 0 ? r.scannedFrom : undefined;
+    search.done = r.done === true || search.until === undefined;
+    renderSearch();
+  };
+  /** The hit's row, marked: scrolled to the middle, its matches highlighted. A hit with no row of its own (too long, tool output) shows
+   *  the top of the page that opens at it. @param {any} hit */
+  let marked = /** @type {any} */ (null);
+  const markHit = (/** @type {any} */ hit, scroll = true) => {
+    marked = hit;
+    for (const el of cv.querySelectorAll(".v2a-hit")) el.classList.remove("v2a-hit");
+    for (const el of cv.querySelectorAll("mark[data-hit]")) el.replaceWith(...el.childNodes);
+    const page = older.pages.find((p) => hit.offset >= p.from && hit.offset < p.to);
+    const el = /** @type {HTMLElement | null} */ ((hit.id && cv.querySelector(`[data-mid="${CSS.escape(hit.id)}"]`)) || (page ? blocks.get(page.id)?.el.firstElementChild : null));
+    if (!el) return;
+    el.classList.add("v2a-hit");
+    const needle = search.asked.toLowerCase(), walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), found = [];
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) if (needle && n.textContent?.toLowerCase().includes(needle)) found.push(n);
+    for (const n of found) {
+      const t = n.textContent ?? "", frag = document.createDocumentFragment();
+      let at = 0;
+      for (let k = t.toLowerCase().indexOf(needle); k >= 0; k = t.toLowerCase().indexOf(needle, at)) {
+        frag.append(t.slice(at, k)); const m = document.createElement("mark"); m.dataset.hit = ""; m.textContent = t.slice(k, k + needle.length); frag.append(m); at = k + needle.length;
+      }
+      frag.append(t.slice(at)); n.parentNode?.replaceChild(frag, n);
+    }
+    if (scroll) el.scrollIntoView({ block: "center" });
+  };
+  // A redraw (the row's Markdown arriving, a poll) replaces its text: the mark is put back, where the row still is, without moving the reader.
+  const remark = () => { if (marked && search.hitId === (marked.id ?? "") && cv.querySelector(".v2a-hit mark[data-hit]") === null) markHit(marked, false); };
+  const jumpTo = async (/** @type {any} */ hit) => {
+    if (!searching || older.busy || older.frontier === undefined) return;
+    search.err = ""; search.hitId = hit.id ?? "";
+    // Already on the page: the newest window, or a loaded page that holds it.
+    if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { renderSearch(); markHit(hit); return; }
+    const epoch = older.epoch, frontier = older.frontier;
+    older.busy = "later"; older.v++; renderSearch(); draw({ local: true });
+    const p = await Promise.resolve(api.later?.({ forward: hit.offset, forwardUntil: frontier, ...(older.gen ? { generation: older.gen } : {}) }, { signal })).catch(() => null);
+    if (signal.aborted) return;
+    older.busy = ""; older.v++;
+    if (epoch !== older.epoch || frontier !== older.frontier || !p?.ok) { if (!p?.ok) search.err = SEARCH_WORDS.openCant; renderSearch(); draw({ local: true }); return; }
+    // The history the person had, kept once per run of jumps, so Back returns to it.
+    if (!search.saved) search.saved = { pages: older.pages, above: older.above, below: older.below, from: older.from, frontier, top: scrollViewport().scrollTop };
+    const to = Number.isSafeInteger(p.laterFrom) && p.laterFrom > hit.offset && p.laterFrom < frontier ? p.laterFrom : frontier;
+    const gone = older.pages.filter((x) => !search.saved.pages.includes(x));
+    Object.assign(older, jumpHistory(frontier, mint(hit.offset, to, p.messages ?? [])), { err: "", retry: false, laterErr: "", reading: null, epoch: older.epoch + 1, v: older.v + 1 });
+    forget(gone);
+    renderSearch();
+    await draw({ local: true });
+    markHit(hit);
+  };
+  const backFromJump = async () => {
+    const was = search.saved; if (!was || older.busy) return;
+    search.saved = null; search.hitId = ""; marked = null;
+    const gone = older.pages;
+    // What the newest window moved on over while the person was away stays to be read (Show later messages), never a silent hole.
+    const below = older.frontier !== undefined && was.frontier < older.frontier ? joinWindows(was.below, [{ from: was.frontier, to: older.frontier, n: 0, open: true }]) : was.below;
+    Object.assign(older, { pages: was.pages, above: was.above, below, from: was.from, err: "", laterErr: "", epoch: older.epoch + 1, v: older.v + 1 });
+    forget(gone.filter((x) => !was.pages.includes(x)));
+    renderSearch();
+    await draw({ local: true });
+    scrollViewport().scrollTop = was.top;
+  };
+  const who = (/** @type {any} */ h) => (h.from === "user" ? "You" : h.from === "tool" ? SEARCH_WORDS.tool : a.name);
+  function renderSearch() {
+    if (!searchEl || !searching) return;
+    if (!search.open) { render(html`<p class="sub v2a-search-open"><button class="or-link" type="button" data-search-open @click=${() => { search.open = true; renderSearch(); /** @type {HTMLInputElement | null} */ (searchEl.querySelector("[data-search-q]"))?.focus(); }}>${SEARCH_WORDS.open}</button></p>`, searchEl); return; }
+    const list = search.hits.map((h) => html`<li><button class="or-link v2a-search-hit" type="button" data-search-hit=${h.offset} @click=${() => jumpTo(h)}><span class="sub">${who(h)}${h.at ? ` · ${when(h.at)}` : ""}</span> ${h.skipped === "too_long" ? SEARCH_WORDS.tooLong : h.snippet}</button></li>`);
+    render(html`<form class="v2a-search-form" role="search" @submit=${(/** @type {Event} */ e) => { e.preventDefault(); searchRun(false); }}>
+      <input type="search" data-search-q maxlength="100" aria-label=${SEARCH_WORDS.label} placeholder=${SEARCH_WORDS.label} .value=${search.q} @input=${(/** @type {any} */ e) => { search.q = e.target.value; }}>
+      <button class="or-btn small" type="submit" ?disabled=${search.busy}>${search.busy && !search.hits.length ? SEARCH_WORDS.searching : SEARCH_WORDS.go}</button>
+      <label class="sub"><input type="checkbox" data-search-tools .checked=${search.tools} @change=${(/** @type {any} */ e) => { search.tools = e.target.checked; }}> ${SEARCH_WORDS.tools}</label>
+      <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></form>
+      ${search.saved ? html`<p class="sub"><button class="or-link" type="button" data-search-back ?disabled=${!!older.busy} @click=${backFromJump}>${SEARCH_WORDS.back}</button></p>` : nothing}
+      ${search.err ? html`<p class="sub" role="status" data-search-cant>${search.err}</p>` : nothing}
+      ${search.asked && !search.err ? html`<p class="sub" role="status" data-search-count>${search.hits.length ? SEARCH_WORDS.count(search.hits.length, search.done) : search.done ? SEARCH_WORDS.none : search.busy ? SEARCH_WORDS.searching : SEARCH_WORDS.noneSoFar}</p>` : nothing}
+      ${search.hits.length ? html`<ul class="v2a-search-hits" data-search-hits>${list}</ul>` : nothing}
+      ${search.asked && !search.done && !search.err ? html`<p class="sub"><button class="or-link" type="button" data-search-more ?disabled=${search.busy} @click=${() => searchRun(true)}>${search.busy ? SEARCH_WORDS.moreBusy : SEARCH_WORDS.more}</button></p>` : nothing}`, searchEl);
+  }
+  renderSearch();
   const olderBar = () => (!paging ? nothing : older.err
     ? html`<p class="sub" role="status" data-older-cant>${older.err}${older.retry ? html` <button class="or-link" type="button" @click=${olderMore}>${SESSION_WORDS.again}</button>` : nothing}</p>`
     : older.from !== undefined || older.above.length ? html`<p class="sub" data-older><button class="or-link" type="button" data-older-show ?disabled=${!!older.busy} @click=${olderMore}>${older.busy === "earlier" ? SESSION_WORDS.olderReading : SESSION_WORDS.older}</button></p>` : nothing);
@@ -1326,6 +1441,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const nsig = `${today}|${JSON.stringify(messages)}|${sigOf(parts[ends.length])}`;
     if (nsig !== newestSig) { drawBlock(f.newest, parts[ends.length]); newestSig = nsig; }
     render(olderBar(), f.earlier); render(hello, f.hello); render(laterBar(), f.later);
+    remark();
     render(view.length || state.echoes.length || flow.some((e) => e.ask) ? html`${echo}${working}`
       : hello === nothing && !(paging && (older.from !== undefined || older.above.length)) ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing, f.tail);
     previous = next;

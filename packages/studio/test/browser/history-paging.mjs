@@ -87,6 +87,32 @@ window.harness = { run: async () => {
     check(`the too-long notice ${terminal ? "with" : "without"} a terminal`, notice?.textContent.trim() === "One message here is too long to show in Studio." + (terminal ? " Open this agent's terminal to read it." : ""), notice?.textContent);
     api.read = read;
   }
+
+  // Search: nothing runs until the person searches; a hit opens in place, pages both ways from there, and Back returns.
+  mode = "paging"; start = 100; end = 120; fail = false; single = false;
+  let searches = 0;
+  api.search = async (ask) => { searches++; const k = Number(/message (\d+)/.exec(ask.find)?.[1]);
+    return { ok: true, generation: GEN, hits: Number.isFinite(k) ? [{ offset: k * 100, id: "qa-" + k, from: k % 2 ? "agent" : "user", at: "2026-12-19T10:00:00.000Z", snippet: `History message ${k}: …` }] : [], done: true }; };
+  api.later = async (p) => { const lo = p.forward / 100, until = (p.forwardUntil ?? end * 100) / 100, hi = Math.min(until, lo + 10);
+    return { ok: true, messages: Array.from({ length: hi - lo }, (_, i) => m(lo + i)), ...(hi < until ? { laterFrom: hi * 100 } : {}) }; };
+  await open(); await until(() => document.querySelector("[data-search-open]"));
+  check("Search is offered above the thread, and nothing ran", !!document.querySelector("[data-search-open]") && searches === 0);
+  document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q = document.querySelector("[data-search-q]"); q.value = "message 37"; q.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  check("a search lists its hit with who said it", searches === 1 && document.querySelectorAll("[data-search-hit]").length === 1 && document.querySelector("[data-search-count]")?.textContent === "1 match", document.querySelector("[data-search-count]")?.textContent);
+  document.querySelector("[data-search-hit]").click(); await until(() => numbers().includes(37));
+  check("the hit opens in place: its page forward, then the newest window", numbers().join() === [37, 38, 39, 40, 41, 42, 43, 44, 45, 46, ...Array.from({ length: 20 }, (_, i) => 100 + i)].join(), numbers().join());
+  const hitRow = document.querySelector('[data-mid="qa-37"]');
+  check("the hit is marked", hitRow?.classList.contains("v2a-hit") && !!hitRow.querySelector("mark[data-hit]"), hitRow?.outerHTML.slice(0, 200));
+  check("Show later messages and Show earlier messages are both offered", !!document.querySelector("[data-later-show]") && !!document.querySelector("[data-older-show]"));
+  document.querySelector("[data-later-show]").click(); await until(() => numbers().includes(56));
+  check("Show later messages reads on forward from the page", numbers().slice(0, 20).join() === Array.from({ length: 20 }, (_, i) => 37 + i).join(), numbers().slice(0, 20).join());
+  document.querySelector("[data-older-show]").click(); await until(() => numbers()[0] < 37);
+  check("Show earlier messages pages back from the hit", numbers()[0] === 27 && numbers().indexOf(37) === 10, numbers().slice(0, 12).join());
+  document.querySelector("[data-search-back]").click(); await until(() => !numbers().includes(37));
+  check("Back returns to where the person was: the newest window, no stretch to read", numbers().join() === Array.from({ length: 20 }, (_, i) => 100 + i).join() && !document.querySelector("[data-later-show]") && !document.querySelector("[data-search-back]"), numbers().join());
+  delete api.search; delete api.later;
   ctrl.abort();
   return out;
 } };

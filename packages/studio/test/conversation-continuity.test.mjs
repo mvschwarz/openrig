@@ -51,7 +51,7 @@ test("the boundary says only what Core reports: resumed none; summary only when 
 });
 
 test("the earlier session is its own list above the thread, read once per open; the send matching never sees it", () => {
-  assert.match(src, /\$\{v2 && !about \? html`<div class="v2a-earlier" id="earlier"><\/div>` : nothing\}<div class=\$\{`conv-b/, "a slot before the thread, not inside it");
+  assert.match(src, /\$\{v2 && !about \? html`<div class="v2a-earlier" id="earlier"><\/div><div class="v2a-search" id="csearch"><\/div>` : nothing\}<div class=\$\{`conv-b/, "a slot before the thread, not inside it (then the search box)");
   const fn = src.slice(src.indexOf("const earlierEl = "), src.indexOf("const draw = async ({ local = false } = {}) => {"));
   assert.doesNotMatch(fn, /s\.current\.continuity === "resumed"/, "earlier sessions show whenever Core lists them; a resume only adds no line");
   assert.match(fn, /if \(!s \|\| s\.ok === false\) \{ render\(html`<p class="sub" role="status" data-earlier-cant>\$\{SESSION_WORDS\.cant\(a\.name\)\}/, "a failed sessions read is said, with Try again");
