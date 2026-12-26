@@ -229,3 +229,26 @@ test("the bridge sends a UTF-16 page, and a page with nothing inlined, as its or
   assert.ok((await get("w.html")).equals(utf16), "UTF-16: byte for byte, nothing rewritten");
   assert.ok((await get("p.html")).equals(plainBom), "nothing inlined: byte for byte, its BOM kept");
 });
+
+test("a viewer who leaves stops the assembly: no file read starts after their connection closes", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-gone-"));
+  const links = Array.from({ length: 20 }, (_, i) => `<link rel="stylesheet" href="s${i}.css">`).join("");
+  fs.writeFileSync(path.join(root, "p.html"), links);
+  for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(root, `s${i}.css`), `a${i}{}`);
+  let left = 0; const started = [];
+  const fetchImpl = async (u) => {
+    const p = new URL(u).searchParams.get("path"), b = fs.readFileSync(p);
+    if (p.endsWith(".css")) { started.push(Date.now()); await new Promise((r) => setTimeout(r, 50)); }
+    return new Response(b, { status: 200, headers: { "content-type": p.endsWith(".html") ? "text/html" : "text/css", "content-length": String(b.length) } });
+  };
+  const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl);
+  const http = (await import("node:http")).default;
+  const srv = http.createServer((req, res) => bridge(req, res, new URL(req.url, "http://x")));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close());
+  const ac = new AbortController();
+  setTimeout(() => { left = Date.now(); ac.abort(); }, 180);
+  await fetch(`http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/p.html`, { signal: ac.signal }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 1200));   // let anything still running finish
+  assert.ok(left > 0 && started.length > 0, "it was assembling when the viewer left");
+  assert.equal(started.filter((at) => at > left + 5).length, 0, `reads started after the viewer left: ${started.filter((at) => at > left + 5).length} of ${started.length}`);
+});
