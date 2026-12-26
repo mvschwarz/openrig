@@ -116,3 +116,15 @@ test("on this computer's own page the host acts as its configured person (actorS
   assert.equal((await run("POST", "/notes/save", { viewer: local("rosa"), body: { person: "rosa", text: "x", expect: "" } })).code, 403);
   assert.equal((await run("GET", "/notes", { viewer: local("maya", "human@host") })).body.canEdit, false, "Core's unattributed person is nobody's notes");
 });
+
+test("a save longer than notes can be says so, not that it isn't a person's notes", async () => {
+  const r = await run("POST", "/notes/save", { body: { person: "maya", text: "x".repeat(6145), expect: "abc123" } });
+  assert.equal(r.code, 413); assert.equal(r.body.why, NOTES_WORDS.tooLong);
+  assert.equal(r.calls.filter((c) => c[0] === "PUT").length, 0);
+});
+
+test("a change from outside any seat (a CLI with no sender) reads as someone outside a seat, never a raw placeholder", () => {
+  const h = toHtml(bringTpl(page({ notes: { ...mayaNotes, last: { ...mayaNotes.last, by: "<unknown sender>", kind: "distill" } } }), st())).replace(/&#39;/g, "'");
+  assert.match(h, /by someone outside a seat \(an update from what you did\)/);
+  assert.doesNotMatch(h, /unknown sender/);
+});

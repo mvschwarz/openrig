@@ -36,7 +36,10 @@ describe("/api/gateway/human/:id/notes", () => {
     const r = await app.request("/human/maya/notes");
     expect(r.status).toBe(200);
     expect(await r.json()).toMatchObject({ ok: true, personId: "maya", text: "", revision: "", history: [] });
-    expect((await app.request("/human/nobody/notes")).status).toBe(404);
+    const nobody = await app.request("/human/nobody/notes");
+    expect(nobody.status).toBe(404);
+    // Said in words the CLI prints as they are (it prints a route's message), never a bare code.
+    expect((await nobody.json()).message).toBe(`"nobody" isn't a person here. See who is with: rig gateway human list`);
   });
 
   it("a distill writes the notes and tells the person once, as an update in Needs you that names the change", async () => {
@@ -108,7 +111,8 @@ describe("/api/gateway/human/:id/notes", () => {
       expect((await (await withDb.request("/human/maya/signals")).json()).cards).toEqual([]);
       expect((await (await withDb.request(`/human/maya/signals?since=${encodeURIComponent(old)}`)).json()).cards).toHaveLength(2);
       expect((await withDb.request("/human/maya/signals?since=yesterday")).status).toBe(400);
-      expect((await withDb.request("/human/nobody/signals")).status).toBe(404);
+      const none = await withDb.request("/human/nobody/signals");
+      expect(none.status).toBe(404); expect((await none.json()).message).toMatch(/^"nobody" isn't a person here/);
     } finally { db.close(); }
   });
 });

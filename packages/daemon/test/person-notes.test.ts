@@ -113,3 +113,13 @@ describe("person notes", () => {
     }
   });
 });
+
+describe("undo with nothing to undo", () => {
+  it("says there's nothing to undo, not that the change isn't the current one", () => {
+    const home = mkdtempSync(join(tmpdir(), "notes-undo-empty-"));
+    try {
+      const r = undoPersonNotes("maya", { of: "abc123", by: "maya@external" }, home);
+      expect(r).toMatchObject({ ok: false, code: "nothing_to_undo" });
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+});

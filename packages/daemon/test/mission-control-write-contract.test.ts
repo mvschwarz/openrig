@@ -172,6 +172,17 @@ describe("MissionControlWriteContract (PL-005 Phase A; atomic 7-verb)", () => {
     expect(list.map((a) => [a.auditNotes?.signal, a.annotation ?? null]).sort()).toEqual([["already-done", null], ["fewer", "routine PR edits don't need me"]]);
   });
 
+  // A second tap of the same signal on the same card (a reload shows the pair again) is the same signal, not twice the evidence.
+  it("feedback records one signal of a kind per person and card; another kind, or another person, is its own", async () => {
+    const qitemId = await seedQitem();
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "fewer" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "fewer", annotation: "again" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "more" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "rosa@external", signal: "fewer" });
+    const list = actionLog.listForQitem(qitemId).filter((a) => a.actionVerb === "feedback");
+    expect(list.map((a) => [a.actorSession, a.auditNotes?.signal]).sort()).toEqual([["maya@external", "fewer"], ["maya@external", "more"], ["rosa@external", "fewer"]]);
+  });
+
   it("feedback takes only a known signal, and never a card that doesn't exist", async () => {
     const qitemId = await seedQitem();
     for (const signal of [undefined, "loud", ""]) {
