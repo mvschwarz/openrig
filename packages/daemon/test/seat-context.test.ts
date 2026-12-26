@@ -327,6 +327,13 @@ describe("readSeatContext for a taken-down seat", () => {
       const empty = readSeatContext(db, rigId, "dev.build")!;
       expect(empty.pieces.filter((p) => p.channel === "skills" && p.title === "openrig:systematic-debugging")).toEqual([]);
       expect(empty.notes.some((n) => /isn't running/.test(n))).toBe(false);
+      // A seat that's running with its skills folder gone isn't taken down: no skills from the record, and no "isn't running" (#5439).
+      fs.rmSync(paths.skillsRoot, { recursive: true, force: true });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status, startup_status) VALUES ('s1', ?, 'dev-build@acme', 'running', 'ready')").run(node.id);
+      const live = readSeatContext(db, rigId, "dev.build")!;
+      expect(live.pieces.filter((p) => p.channel === "skills" && p.title === "openrig:systematic-debugging")).toEqual([]);
+      expect(live.notes.some((n) => /isn't running/.test(n))).toBe(false);
+      expect(live.notes.some((n) => /skills folder isn't there/.test(n))).toBe(true);
       db.close();
     } finally {
       if (saved === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved;
