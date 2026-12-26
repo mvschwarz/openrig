@@ -540,7 +540,7 @@ details.orig pre{white-space:pre-wrap;font-size:12px}
 #studio > openrig-shell{display:flex;flex-direction:column;height:100%;--ors-side:var(--or-sidebar);--ors-wrap:100%;--ors-gutter:16px;--ors-head:var(--or-topbar)}
 #studio > openrig-shell::part(header){flex:none;padding-inline:16px}
 #studio > openrig-shell::part(frame){flex:1;min-height:0;align-items:stretch;padding-top:0;padding-bottom:0;gap:0;padding-inline:0}
-#studio > openrig-shell:not([narrow])::part(tools){padding:12px 4px;box-shadow:inset -1px 0 0 var(--edge)}
+#studio > openrig-shell:not([narrow])::part(tools){padding:8px 4px;box-shadow:inset -1px 0 0 var(--edge)}
 #studio > openrig-shell::part(side){min-height:0;overflow:auto;padding:0;gap:0;background:var(--panel)}
 #studio > openrig-shell::part(main){min-height:0;display:flex;flex-direction:column;overflow:hidden}
 #studio > openrig-shell > .vside{width:auto;overflow:visible;box-shadow:none;background:none;display:block}
@@ -573,15 +573,8 @@ openrig-shell:not([narrow]) .ors-narrow-only{display:none}
 /* A section's badge in the tool strip and the bottom bar (the shell styles the item; Studio only adds its count). */
 [slot=tools]{position:relative}
 [slot=tools] .g{display:flex;align-items:center;height:20px}
-/* A wide screen's tool strip is icons only, 44px (at 72px with labels it read 1.7-2x a normal strip). The label is still the
-   link's name, shown beside the icon on hover or keyboard focus: fixed, so the strip's own scrolling doesn't clip it (app.mjs sets
-   --tip-x/--tip-y from the link). A phone's bottom bar keeps its labels. */
-#studio > openrig-shell:not([narrow]){--or-toolstrip:44px}
-#studio > openrig-shell:not([narrow])::part(tools){padding:8px 4px;z-index:20}   /* above the sidebar, so a label shown beside an icon is on top */
-#studio > openrig-shell:not([narrow]) > [slot=tools]{min-height:36px;padding:8px 0}
-#studio > openrig-shell:not([narrow]) > [slot=tools] .t{position:fixed;left:var(--tip-x,-999px);top:var(--tip-y,0);z-index:60;transform:translateY(-50%);padding:4px 8px;border-radius:var(--r4);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge),0 6px 16px rgba(0,0,0,.35);color:var(--ink);font:500 var(--or-meta-size)/var(--or-meta-lh) var(--sans);white-space:nowrap;pointer-events:none;opacity:0;transition:opacity .12s ease .15s}
-#studio > openrig-shell:not([narrow]) > [slot=tools]:hover .t,#studio > openrig-shell:not([narrow]) > [slot=tools]:focus-visible .t{opacity:1}
-@media (prefers-reduced-motion: reduce){ #studio > openrig-shell > [slot=tools] .t{transition:none} }
+/* A wide screen's tool strip is icons only, 44px, its label beside the icon on hover or focus: the kit's own since 1.33.0 (openrig-shell.mjs,
+   components.css), so Studio and the network share one strip. */
 [slot=tools] .badge{position:absolute;top:4px;right:4px;min-width:16px;height:16px;border-radius:var(--r4);background:var(--wait);color:var(--on-accent);font:600 12px/16px var(--sans);text-align:center;padding:0 4px}
 #studio > openrig-shell:not([narrow]) > [slot=tools] .badge{top:1px;right:1px}   /* on the 36px icon-only item */
 /* At desk width the beside drawer starts under the header, so the switcher and the account menu stay reachable while it's open. */
@@ -976,6 +969,7 @@ openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
 .ad-card .sub{margin:0;color:var(--or-text-2)}
 .ad-ic{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;margin-bottom:6px;border-radius:var(--or-radius-card,8px);background:var(--or-bg);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-text)}
 .ad-act{margin-top:auto;padding-top:var(--or-space-3);color:var(--or-signal);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.ad-act .or-wait-long{display:none}   /* the card has room for one line: the 15 s line would spill out of it (the moving mark still says it's checking) */
 .ad-act .or-wait{margin:0}
 .ad-dis{background:none;box-shadow:inset 0 0 0 1px var(--or-line);cursor:default}
 .ad-dis b,.ad-dis .ad-ic{color:var(--or-muted)}

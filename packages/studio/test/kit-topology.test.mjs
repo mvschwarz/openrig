@@ -225,3 +225,11 @@ test("kit 1.22.1: Mistral and Grok are chat apps; their kind is Chat agent", asy
   assert.deepEqual([APPS.mistral, APPS.grok], ["Mistral", "Grok"]);
   assert.equal(placeOf("hermes"), "personal", "Hermes is a personal agent"); assert.equal(placeOf("openclaw"), "personal"); assert.equal(placeOf("cursor"), "coding"); assert.equal(placeOf("mistral"), "chat"); assert.equal(placeOf("nobody-knows"), "internet", "an unknown app is Other agents")
 });
+
+// Kit 1.36.3: a Gemini CLI agent on a named computer read "on the internet".
+test("Gemini CLI is a coding agent, grouped with Claude Code and Codex; the Gemini chat app stays a chat app", async () => {
+  const { placeOf, CODING } = await import("../web/kit/topology.mjs");
+  assert.ok(CODING.has("gemini-cli"));
+  assert.equal(placeOf("gemini-cli"), "coding");
+  assert.equal(placeOf("gemini"), "chat");
+});

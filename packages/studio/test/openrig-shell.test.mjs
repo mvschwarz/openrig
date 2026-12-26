@@ -26,6 +26,8 @@ class ShimNode {
   get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
   append(...kids) { for (let k of kids) { if (typeof k === "string") k = new ShimText(k); k.parentNode?.removeChild(k); k.parentNode = this; this.childNodes.push(k); if (this.isConnected) connectTree(k); } }
   appendChild(k) { this.append(k); return k; }
+  insertBefore(k, ref) { if (!ref) return this.append(k), k; k.parentNode?.removeChild(k); const i = this.childNodes.indexOf(ref); k.parentNode = this; this.childNodes.splice(i, 0, k); if (this.isConnected) connectTree(k); return k; }
+  prepend(k) { return this.insertBefore(k, this.childNodes[0] ?? null); }
   removeChild(k) { const i = this.childNodes.indexOf(k); if (i >= 0) this.childNodes.splice(i, 1); k.parentNode = null; disconnectTree(k); return k; }
   remove() { this.parentNode?.removeChild(this); }
   get textContent() { return this.childNodes.map((n) => n.textContent).join(""); }
@@ -46,7 +48,8 @@ class ShimNode {
 }
 class ShimText extends ShimNode { constructor(d) { super(); this.nodeType = 3; this.data = d; } get textContent() { return this.data; } set textContent(v) { this.data = String(v); } }
 class ShimElement extends ShimNode {
-  constructor(tag) { super(); this.nodeType = 1; this.tagName = (tag || "").toUpperCase(); this._attrs = new Map(); this.shadowRoot = null; }
+  constructor(tag) { super(); this.nodeType = 1; this.tagName = (tag || "").toUpperCase(); this._attrs = new Map(); this.shadowRoot = null;
+    const props = (this._props = new Map()); this.style = { setProperty: (k, v) => props.set(k, v), getPropertyValue: (k) => props.get(k) ?? "" }; }
   get localName() { return this.tagName.toLowerCase(); }
   getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
   hasAttribute(k) { return this._attrs.has(k); }
@@ -485,11 +488,147 @@ test("1.15.0: a sidebar-foot slot pinned to the sidebar's bottom with a line abo
   add.dispatchEvent(e);
   assert.deepEqual(seen.map((d) => d.from), ["rail"]);
   const src = fs.readFileSync(new URL("../web/kit/openrig-shell.mjs", import.meta.url), "utf8");
-  assert.match(src, /\.ors-side-foot \{ position: sticky; bottom: -12px; margin: auto [^}]*box-shadow: inset 0 1px 0 var\(--_line\); \}/, "pinned to the bottom, a line above");
+  assert.match(src, /\.ors-side-foot \{ position: relative; z-index: 2; flex: none; margin: auto [^}]*background: var\(--_bg\); box-shadow: inset 0 1px 0 var\(--_line\); \}/, "at the bottom, a line above, solid and above the list");
 });
 
 test("1.16.1: place-state='idle' (a network shown as last known) greys the chooser's name too, in the muted ink; the others keep its ink", () => {
   const src = fs.readFileSync(new URL("../web/kit/openrig-shell.mjs", import.meta.url), "utf8");
   assert.match(src, /:host\(\[place-state="idle"\]\) \.ors-label \{ color: var\(--_muted\); \}/);
   assert.doesNotMatch(src, /:host\(\[place-state="(ok|wait|bad|off|none)"\]\) \.ors-label/, "only idle greys the name");
+});
+test("1.36.4: a long sidebar's list scrolls above its foot, never under it; folded, it's part of the page", () => {
+  const src = fs.readFileSync(new URL("../web/kit/openrig-shell.mjs", import.meta.url), "utf8");
+  assert.match(src, /\.ors-side > \.ors-rail \{ flex: 0 1 auto; min-height: 0; overflow-y: auto;/, "the list is the scroller, and shrinks to leave the foot room");
+  assert.doesNotMatch(src, /\.ors-side-foot \{[^}]*position: sticky/, "the foot isn't sticky over the list any more");
+  // Folded (a phone), the rail keeps its own height (flex: none): the open menu is capped, and a shrinking rail let a long list spill over the foot.
+  assert.match(src, /:host\(\[narrow\]\) \.ors-side > \.ors-rail \{ flex: none; overflow: visible; \}/);
+});
+
+test("a focused tool's label is placed when the strip becomes icon-only, and never in a phone's bar or with labels on", () => {
+  const P = mod.OpenRigShell.prototype, set = {}, on = new Set(["narrow"]);
+  const shell = { hasAttribute: (n) => on.has(n), toggleAttribute: (n, v) => { if (v) on.add(n); else on.delete(n); }, removeAttribute: (n) => on.delete(n), getAttribute: () => null,
+    _syncMenu() {}, _syncRegions() {}, _placeSwitch() {}, _viewport() {}, _placeTip: P._placeTip, _focusedTip: P._focusedTip, getRootNode: () => ({ activeElement: tool }) };
+  const tool = { parentElement: shell, style: { setProperty: (k, v) => { set[k] = v; } }, getBoundingClientRect: () => ({ right: 40, top: 100, height: 36 }), closest: () => tool };
+  P._focusedTip.call(shell); assert.deepEqual(set, {}, "a phone's bar has no label to place");
+  P._measure.call(shell, 1280); assert.deepEqual(set, { "--tip-x": "48px", "--tip-y": "118px" }, "wide again: beside its icon");
+  delete set["--tip-x"]; delete set["--tip-y"]; on.add("tool-labels"); P._focusedTip.call(shell); assert.deepEqual(set, {}, "labels already on");
+});
+
+// ---------- 1.36.0: phone keyboard, the visual viewport, narrow-headless ----------
+class ShimViewport { constructor() { this.height = 844; this.scale = 1; this._l = []; } addEventListener(t, fn) { if (t === "resize") this._l.push(fn); }
+  removeEventListener(t, fn) { this._l = this._l.filter((f) => f !== fn); } set(h, scale = 1) { this.height = h; this.scale = scale; for (const fn of this._l) fn(); } }
+
+test("focus moving into an app's frame closes the list, as a click outside it does", () => {
+  const listeners = {}, had = { add: globalThis.addEventListener, remove: globalThis.removeEventListener };
+  globalThis.addEventListener = (t, f) => { (listeners[t] ??= []).push(f); };
+  globalThis.removeEventListener = (t, f) => { listeners[t] = (listeners[t] ?? []).filter((x) => x !== f); };
+  try {
+    const { s, sw } = mount(); const log = events(s);
+    const frame = el("iframe", { title: "Writing" }); s.append(frame);
+    const blur = () => (listeners.blur ?? []).forEach((f) => f(new ShimEvent("blur")));
+    sw.click(); document.activeElement = document.body; blur();
+    assert.equal(sw.getAttribute("aria-expanded"), "true", "a blur with focus not in a frame keeps it open");
+    document.activeElement = frame; blur();
+    assert.equal(sw.getAttribute("aria-expanded"), "false", "focus in the app's frame closes it");
+    assert.deepEqual(log.filter(([t]) => t === "place-close").map(([, d]) => d.reason), ["outside"]);
+    s.remove?.(); disconnectTree(s);
+    assert.equal((listeners.blur ?? []).length, 0, "the listener goes with the shell");
+  } finally { globalThis.addEventListener = had.add; globalThis.removeEventListener = had.remove; document.activeElement = document.body; }
+});
+
+test("narrow on a touch screen, a focused text field of the page hides the bottom bar though the viewport didn't shrink; leaving it brings the bar back", () => {
+  const vv = new ShimViewport(); globalThis.visualViewport = vv; globalThis.innerHeight = 844;
+  let coarse = true, fine = false; globalThis.matchMedia = (q) => ({ matches: (q === "(pointer: coarse)" && coarse) || (q === "(any-pointer: fine)" && fine) });
+  const fire = (type, target, relatedTarget = null) => { const e = new ShimEvent(type, { bubbles: true }); e.relatedTarget = relatedTarget; e._path = [target, document]; for (const fn of document._listeners?.[type] ?? []) fn(e); return e; };
+  try {
+    const { s } = mount();
+    const box = el("textarea", {}), check = el("input", { type: "checkbox" }), text = el("input", { type: "text" }), send = el("button", { type: "button" }, "Send");
+    s.append(box, check, text, send);
+    resize(s, 390);
+    const focus = (n) => { const was = document.activeElement; if (was && was !== document.body) fire("focusout", was, n); document.activeElement = n; fire("focusin", n); };
+    focus(box); assert.equal(s.hasAttribute("keyboard"), true, "the conversation's box: the keyboard is up");
+    focus(send); assert.equal(s.hasAttribute("keyboard"), false, "Send: no keyboard");
+    focus(text); assert.equal(s.hasAttribute("keyboard"), true, "a text input too");
+    focus(check); assert.equal(s.hasAttribute("keyboard"), false, "a checkbox brings none up");
+    focus(box); fire("focusout", box, null); document.activeElement = document.body; assert.equal(s.hasAttribute("keyboard"), false, "focus left the page's fields");
+    coarse = false; focus(box); assert.equal(s.hasAttribute("keyboard"), false, "a mouse: a narrow desktop window keeps its bar");
+    coarse = true; fine = true; focus(text); focus(box); assert.equal(s.hasAttribute("keyboard"), false, "a touch screen with a trackpad or mouse too (an iPad with its keyboard): no on-screen keyboard");
+    fine = false;
+    coarse = true; focus(box); resize(s, 1024); focus(text); assert.equal(s.hasAttribute("keyboard"), false, "wide: never");
+    s.remove();
+  } finally { delete globalThis.visualViewport; delete globalThis.innerHeight; delete globalThis.matchMedia; document.activeElement = document.body; }
+});
+
+test("narrow, an on-screen keyboard (the visual viewport well short of the window) hides the bottom bar; it comes back when the keyboard goes", () => {
+  const vv = new ShimViewport(); globalThis.visualViewport = vv; globalThis.innerHeight = 844;
+  try {
+    const { s, r } = mount();
+    resize(s, 390);
+    assert.equal(s.style.getPropertyValue("--ors-vvh"), "844px", "the visual viewport's height, for the page to size a frame from");
+    assert.equal(s.hasAttribute("keyboard"), false);
+    vv.set(520); assert.equal(s.hasAttribute("keyboard"), true, "a keyboard took ~320px"); assert.equal(s.style.getPropertyValue("--ors-vvh"), "520px");
+    vv.set(760); assert.equal(s.hasAttribute("keyboard"), false, "a browser toolbar's ~80px is no keyboard");
+    vv.set(422, 2); assert.equal(s.hasAttribute("keyboard"), false, "zoomed in, the viewport is short too: not a keyboard");
+    vv.set(520); resize(s, 1024); assert.equal(s.hasAttribute("keyboard"), false, "wide: never");
+    const css = [...r.querySelectorAll("style")].map((x) => x.textContent).join("\n");
+    assert.match(css, /:host\(\[narrow\]\[keyboard\]\) \.ors-tools \{ display: none; \}/);
+    s.remove(); vv.set(300); assert.equal(vv._l.length, 0, "a removed shell stops listening");
+  } finally { delete globalThis.visualViewport; delete globalThis.innerHeight; }
+});
+
+
+test("narrow-headless: narrow, no header; the menu opens the folded sidebar with the network chooser at its top; wide, it's back in the header", () => {
+  const { s, r, q, sw } = mount({ "narrow-headless": "" });
+  const chooser = q("[part=switcher]"), header = q("[part=header]"), side = q("[part=side]");
+  assert.equal(chooser.parentNode, header, "wide: the chooser is in the header as always");
+  resize(s, 390);
+  assert.equal(chooser.parentNode, side, "narrow: it moves to the top of the sidebar"); assert.equal(side.childNodes[0], chooser);
+  s.toggleRail(true); assert.equal(s.hasAttribute("rail-open"), true, "the consumer's own button opens the sidebar without narrow-menu");
+  sw.click(); assert.equal(s.hasAttribute("places-open"), true, "and the chooser works from there");
+  s.toggleRail(false); assert.equal(s.hasAttribute("places-open"), false, "folding the sidebar folds its list too");
+  s.removeAttribute("narrow-headless"); assert.equal(chooser.parentNode, header, "turned off: back in the header");
+  s.setAttribute("narrow-headless", ""); assert.equal(chooser.parentNode, side);
+  resize(s, 1024); assert.equal(chooser.parentNode, header, "wide again: back in the header");
+  const css = [...r.querySelectorAll("style")].map((x) => x.textContent).join("\n");
+  assert.match(css, /:host\(\[narrow\]\[narrow-headless\]\) \.ors-head \{ display: none; \}/);
+  s.remove();
+});
+
+test("on a phone, a tap below the open folded sidebar (the clear layer over the page) folds it; the layer is there only while it's open", () => {
+  const { s, q, menu } = mount({ "narrow-menu": "" }); const log = events(s);
+  const scrim = q(".ors-scrim");
+  assert.ok(scrim, "the layer exists"); assert.equal(scrim.getAttribute("aria-hidden"), "true", "never read out");
+  resize(s, 390); menu.click(); assert.equal(s.hasAttribute("rail-open"), true);
+  scrim.click(); assert.equal(s.hasAttribute("rail-open"), false, "folded by a tap below it");
+  scrim.click(); assert.equal(s.hasAttribute("rail-open"), false, "closed already: nothing");
+  resize(s, 1024); scrim.click(); assert.equal(s.hasAttribute("rail-open"), false, "wide: nothing");
+  assert.deepEqual(log.filter(([t]) => t === "rail-toggle").map(([, d]) => d.open), [true, false]);
+  const css = String(s.shadowRoot.adoptedStyleSheets?.[0]?.cssText ?? s.shadowRoot.querySelector("style")?.textContent ?? "");
+  if (css) { assert.match(css, /\.ors-scrim \{ display: none; \}/); assert.match(css, /:host\(\[narrow\]\[rail-open\]\) \.ors-scrim \{ display: block; position: absolute; inset: 0;/); }
+  s.remove();
+});
+
+
+test("on a phone, a tap on a page row above the clear layer folds the open sidebar, except on a control (the row's ☰ and ⋯ do their own thing)", () => {
+  const { s } = mount({ "narrow-headless": "" }); const log = events(s);
+  const title = el("span", {}, "Writing"), more = el("button", { type: "button" }, "⋯"), field = el("input", {});
+  const burger = el("button", { type: "button" }, "☰"); burger.addEventListener("click", () => s.toggleRail());
+  const bar = el("div", { class: "ap-head" }); bar.append(burger, title, more, field); s.append(bar);
+  resize(s, 390);
+  burger.click(); assert.equal(s.hasAttribute("rail-open"), true, "☰ opens it");
+  more.click(); assert.equal(s.hasAttribute("rail-open"), true, "⋯ is a control: it stays open");
+  field.click(); assert.equal(s.hasAttribute("rail-open"), true, "a field too");
+  title.click(); assert.equal(s.hasAttribute("rail-open"), false, "the title folds it");
+  title.click(); assert.equal(s.hasAttribute("rail-open"), false, "closed already: nothing");
+  burger.click(); burger.click(); assert.equal(s.hasAttribute("rail-open"), false, "☰ again closes it once, never twice over");
+  resize(s, 1024); s.toggleRail(true); title.click(); assert.equal(s.hasAttribute("rail-open"), false, "wide: no folded sidebar to fold");
+  assert.deepEqual(log.filter(([t]) => t === "rail-toggle").map(([, d]) => d.open), [true, false, true, false]);
+  s.remove();
+});
+
+test("Studio's header with no network reads Studio's words, not the shell's default", async () => {
+  const { WORDS } = await import("../web/shell/frame.mjs");
+  const { s, q } = mount({ "no-network": "", "no-network-label": WORDS.noNetwork, "place-name": "" }, { places: false });
+  assert.equal(q(".ors-name").textContent, "Not on a network yet");
+  s.remove();
 });

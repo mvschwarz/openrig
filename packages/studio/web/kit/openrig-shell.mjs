@@ -7,7 +7,8 @@
 //   header:  [O mark + product name (slot "brand" replaces both)] [the network chooser] ............ [slot "help"] [slot "header-actions"]
 //   frame:   <nav> tool strip (slot "tools")  |  sidebar: <nav> holding slots "sidebar" and "rail"  |  <main> (default slot)
 //   drawer:  slot "drawer", after the frame: the consumer's own drawer element (e.g. the kit's <or-drawer>), which places itself.
-// The header is 52px, the tool strip 72 (an icon over an 11px label), the sidebar 256 (--or-topbar, --or-toolstrip, --or-sidebar). A
+// The header is 52px, the tool strip 44 (icons only; each label shows beside its icon on hover or focus; [tool-labels]: 72, an icon over an
+// 11px label), the sidebar 256 (--or-topbar, --or-toolstrip, --or-sidebar). A
 // region with nothing in it isn't drawn: no tools, no strip; nothing in the sidebar, no sidebar. The frame is full width; --ors-wrap caps it.
 //
 // ## Layout (narrow: below 760px of the element's own width; attribute `breakpoint` changes it)
@@ -44,6 +45,11 @@
 //   more-open        Reflected state: present while the narrow bar's More sheet is open. Setting or removing it opens or closes it.
 //   sidebar-collapsed  Present: the sidebar is hidden at wide widths (the consumer's own collapse control sets it, or toggleSidebar()).
 //   narrow           Reflected state, set by the element from its measured width. Read it; don't set it.
+//   narrow-headless  Present (1.36.0): narrow, the shell draws no header. The consumer draws its own one row (an open app's bar, say), with a
+//                    button that calls toggleRail(); the folded sidebar then opens with the network chooser at its top. Wide, no effect.
+//   keyboard         Reflected state (1.36.0): narrow, while an on-screen keyboard is up (the visual viewport is more than 150px short of
+//                    the window at normal zoom), or (1.36.2) while a text field of this page has focus on a touch screen. The bottom bar
+//                    isn't drawn meanwhile. Read it; don't set it.
 //   has-tools, has-sidebar  Reflected state: whether those regions have anything in them. Read them; don't set them.
 //
 // ## Slots
@@ -73,6 +79,10 @@
 //   openrig-shell-navigate      A plain click on the O mark or a slotted places, tools, sidebar or rail link. detail: { href, from: "home" |
 //                               "places" | "tools" | "rail" } ("rail" for the sidebar's and its foot's links too). Cancelable: a page with its own router
 //                               calls preventDefault() and navigates itself; otherwise the link navigates.
+//
+// ## Custom property it sets (1.36.0)
+//   --ors-vvh        On the element itself: the visual viewport's height in px, kept current. A page sizes a full-height area (an app's
+//                    frame) from it, so an iPhone keyboard doesn't cover the area's lower part (100dvh doesn't shrink for the keyboard).
 //
 // ## What the shell is not
 // Presentation only: it draws the frame and reports intent. It holds no daemon, auth, router or iframe logic, and never fetches.
@@ -105,9 +115,9 @@
 //     <a slot="places" href="/" aria-current="page">Example network</a>
 //     <hr slot="places">
 //     <a slot="places" href="https://network.example/">All networks</a>
-//     <a slot="tools" href="/" ><or-icon name="home" size="20"></or-icon>Home</a>
-//     <a slot="tools" href="/agents" aria-current="page"><or-icon name="agents" size="20"></or-icon>Agents</a>
-//     <a slot="tools" href="/needs"><or-icon name="needs-you" size="20"></or-icon>Needs you<span class="or-badge">2</span></a>
+//     <a slot="tools" href="/" ><or-icon name="home" size="20"></or-icon><span>Home</span></a>
+//     <a slot="tools" href="/agents" aria-current="page"><or-icon name="agents" size="20"></or-icon><span>Agents</span></a>
+//     <a slot="tools" href="/needs"><or-icon name="needs-you" size="20"></or-icon><span>Needs you</span><span class="or-badge">2</span></a>
 //     <div slot="sidebar">…a search field and the kit's .or-tree…</div>
 //     <or-drawer slot="drawer" mode="beside" …></or-drawer>
 //     <div id="studio">…the place's own content…</div>
@@ -127,6 +137,12 @@ const TAG = "openrig-shell";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const KINDS = new Set(["network", "studio", "rig"]);
 const DEFAULT_BREAKPOINT = 760;
+// How far the visual viewport must fall short of the window before it's taken for an on-screen keyboard: more than a browser's own
+// toolbar ever takes (about 100px), less than any phone keyboard (about 260px and up).
+const KEYBOARD_PX = 150;
+// A field that brings up an on-screen keyboard (1.36.2): text inputs, text areas and editable text, not a checkbox, a button or a picker.
+const TYPES_TEXT = (n) => !!n && n.nodeType === 1 && ((n.localName === "textarea" && !n.disabled && !n.readOnly) || n.isContentEditable === true
+  || (n.localName === "input" && !n.disabled && !n.readOnly && /^(?:text|search|email|url|tel|password|number|)$/.test(String(n.getAttribute?.("type") ?? "").toLowerCase())));
 let uid = 0;
 
 // Lucide paths (ISC): chevron-down and menu, stroked in the text colour.
@@ -145,7 +161,7 @@ const CSS = `
   --_cring: var(--or-control-ring, #34342f); --_cring-open: var(--or-control-ring-open, #4a4a42); --_ph: var(--or-placeholder, #8d8a82);
   --_pop: var(--or-popover, #1d1d1a); --_selected: var(--or-selected, #262622); --_sring: var(--or-selected-ring, #3d3d36);
   --_mark: var(--or-mark, #ffb84d);
-  --_sans: var(--or-sans, "Helvetica Neue", Helvetica, Arial, sans-serif);
+  --_sans: var(--or-sans, "Helvetica Neue", Helvetica, Arial, -apple-system, sans-serif);
   --_mono: var(--or-mono, "SF Mono", Menlo, monospace);
   --_s1: var(--or-space-1, 4px); --_s2: var(--or-space-2, 8px); --_s3: var(--or-space-3, 12px); --_s4: var(--or-space-4, 16px);
   --_s5: var(--or-space-5, 24px); --_s6: var(--or-space-6, 32px);
@@ -223,6 +239,11 @@ const CSS = `
 .ors-tools ::slotted(a:hover), .ors-tools ::slotted(button:hover) { background: var(--_nav); color: var(--_ink); }
 .ors-tools ::slotted([aria-current="page"]), .ors-tools ::slotted([aria-current="true"]) { background: var(--_nav); color: var(--_ink); }
 .ors-tools ::slotted([hidden]) { display: none !important; }
+/* 1.33.0 (one strip for Studio and the network): a wide screen's strip is icons only, 44px; each section's name shows beside
+   its icon on hover or keyboard focus (the link's label, a span after its icon, styled by components.css), placed by this element.
+   [tool-labels] keeps the 72px icon-over-label strip. A phone's bottom bar is unchanged. */
+:host(:not([narrow]):not([tool-labels])) .ors-tools { width: var(--or-toolstrip-compact, 44px); padding: 8px 4px; z-index: 20; }
+:host(:not([narrow]):not([tool-labels])) .ors-tools ::slotted(a), :host(:not([narrow]):not([tool-labels])) .ors-tools ::slotted(button) { min-height: 36px; padding: 8px 0; gap: 0; }
 .ors-more { display: none; }
 /* Narrow: the bottom bar: 64px on the page colour under a 1px line; each section an icon over its label, muted; the open
    one ink with a 2px bar above it. */
@@ -243,19 +264,31 @@ const CSS = `
 :host([narrow]) .ors-more[aria-expanded="true"] { color: var(--_ink); }
 .ors-side { position: sticky; top: 0; max-height: calc(100vh - var(--_head)); overflow-y: auto; display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 12px 10px; box-shadow: inset -1px 0 0 var(--_line); }
 :host([narrow]) .ors-side { position: static; max-height: none; overflow: visible; padding: 0 var(--_gutter); box-shadow: none; }
-/* The sidebar's foot (1.15.0): after the list, at the bottom of the sidebar, a line above; it stays in view while the sidebar scrolls. */
+/* The sidebar's foot (1.15.0): after the list, at the bottom of the sidebar, a line above; it stays in view while the list scrolls. A long
+   list scrolls inside itself and ends above the foot, so nothing scrolls under it: the foot is outside that scroll, on a solid background and
+   above the list's own layers (a tree's labels and toggles sit at z-index 1, and printed over a sticky foot on Work, a mission, Agents and
+   Apps). */
 /* The sidebar and tool strip start under the header, so they're one header shorter than the window: the sidebar's foot (Add a location) stays
    on screen before the page scrolls, not 52px under it. */
-.ors-side-foot { position: sticky; bottom: -12px; margin: auto -10px -12px; padding: 8px 10px 12px; background: var(--_bg); box-shadow: inset 0 1px 0 var(--_line); }
+.ors-side > .ors-rail { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.ors-side-foot { position: relative; z-index: 2; flex: none; margin: auto -10px -12px; padding: 8px 10px 12px; background: var(--_bg); box-shadow: inset 0 1px 0 var(--_line); }
 .ors-side-foot[hidden] { display: none; }
 /* Folded behind the menu button (narrow-menu, closed), the foot folds with the list: it showed alone above the page with its line. */
 :host([narrow]:not([rail-open])) .ors-side-foot { display: none; }
 :host([narrow]) .ors-side-foot { position: static; margin: var(--_s3) 0 0; padding: var(--_s3) 0 0; background: none; }
+:host([narrow]) .ors-side > .ors-rail { flex: none; overflow: visible; }   /* narrow, the folded sidebar is part of the page and scrolls with it */
 .ors-main { min-width: 0; display: block; padding: 22px 26px; }
+.ors-scrim { display: none; }
+:host([narrow][rail-open]) .ors-main { position: relative; }
+:host([narrow][rail-open]) .ors-scrim { display: block; position: absolute; inset: 0; z-index: 4; background: transparent; cursor: default; }
 :host([narrow]) .ors-main { padding: 0 var(--_gutter); }
 .ors-switch { position: relative; min-width: 0; }
 /* Narrow: the list hangs from the header, not the chooser, inside the gutters, so it never runs off the screen at phone width. */
 :host([narrow]) .ors-head { position: relative; }
+/* 1.35.4: an iPhone held upright reports no top safe-area inset, so Safari draws the page under the status bar and text runs behind the clock.
+   A header that stays at the top is what Safari colours the status bar from (seen on iOS 27.3), so on a narrow, upright screen it sticks, in
+   the page's colour. Sticky also anchors the places list, as relative did. Not sideways: 52px would take a sixth of the view there. */
+@media (orientation: portrait) { :host([narrow]) .ors-head { position: sticky; top: 0; z-index: 25; background: var(--_bg); } }
 :host([narrow]) .ors-switch { position: static; }
 :host([narrow]) .ors-places { left: var(--_gutter); right: var(--_gutter); width: auto; max-width: none; }
 /* The network chooser: 34px, 0 10px, 4px corners, the control ring and no fill; the status dot, the name (15px) and a muted
@@ -282,6 +315,15 @@ const CSS = `
 .ors-band .ors-dot { margin-top: 6px; }
 .ors-rail { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 :host([narrow]:not([rail-open])) .ors-rail { display: none; }
+/* 1.36.0, narrow-headless: no header; the chooser sits at the top of the folded sidebar, shown only while it's open. */
+:host([narrow][narrow-headless]) .ors-head { display: none; }
+:host([narrow][narrow-headless][rail-open]) .ors-side { display: block; }
+:host([narrow]) .ors-side > .ors-switch { position: relative; margin: 0 0 var(--_s3); }   /* the list hangs from the chooser here */
+:host([narrow]:not([rail-open])) .ors-side > .ors-switch { display: none; }
+:host([narrow]) .ors-side > .ors-switch .ors-places { left: 0; right: 0; }
+/* 1.36.0: while an on-screen keyboard is up, the bottom bar goes, and so does the room kept for it. */
+:host([narrow][keyboard]) .ors-tools { display: none; }
+:host([narrow][keyboard]) .ors-frame { padding-bottom: var(--_s4); }
 :host([narrow][rail-open]) .ors-rail { padding-bottom: var(--_s3); box-shadow: inset 0 -1px 0 var(--_line); }
 .ors-list ::slotted(a), .ors-list ::slotted(button) {
   box-sizing: border-box; display: flex; align-items: center; gap: var(--_s2); width: 100%; min-height: 40px; margin: 0; padding: var(--_s2);
@@ -333,13 +375,15 @@ function mark() {
   return s;
 }
 const ACTIVATES = (n) => n && n.nodeType === 1 && (n.matches?.("a[href], button, [role='menuitem'], [role='link']") ?? false);
+// A control in the page (1.36.2): a tap on one does its own thing, never also folds the open sidebar.
+const CONTROL = (n) => n && n.nodeType === 1 && (n.matches?.("a[href], button, input, textarea, select, label, summary, iframe, [role='button'], [role='menuitem'], [role='link'], [role='tab'], [contenteditable='true'], [contenteditable='']") ?? false);
 
 const Base = globalThis.HTMLElement ?? class {};
 
 export class OpenRigShell extends Base {
   static get observedAttributes() {
     return ["place-name", "place-kind", "place-label", "place-state", "no-network", "no-network-label", "product", "home-href", "home-label",
-      "rail-label", "tools-label", "more-label", "switcher-label", "places-label", "menu-label", "breakpoint", "narrow-menu", "places-open", "rail-open", "more-open"];
+      "rail-label", "tools-label", "more-label", "switcher-label", "places-label", "menu-label", "breakpoint", "narrow-menu", "narrow-headless", "places-open", "rail-open", "more-open", "tool-labels"];
   }
 
   constructor() {
@@ -368,7 +412,7 @@ export class OpenRigShell extends Base {
       $.menu,
       h("div", { class: "ors-brand", part: "brand" }, h("slot", { name: "brand" }, $.home)),
       $.switch,
-      h("div", { class: "ors-actions", part: "actions" }, h("div", { class: "ors-help", part: "help" }, h("slot", { name: "help" })), h("slot", { name: "header-actions" })));
+      ($.actions = h("div", { class: "ors-actions", part: "actions" }, h("div", { class: "ors-help", part: "help" }, h("slot", { name: "help" })), h("slot", { name: "header-actions" }))));
     $.bandText = h("span", {});
     $.band = h("p", { class: "ors-band", part: "band", hidden: true }, h("span", { class: "ors-dot", "aria-hidden": "true" }), $.bandText);
     // The tool strip: the place's sections; narrow, the bottom bar with More for the rest.
@@ -383,7 +427,10 @@ export class OpenRigShell extends Base {
     $.footSlot = h("slot", { name: "sidebar-foot" });
     $.foot = h("div", { class: "ors-side-foot ors-list", part: "side-foot", hidden: true }, $.footSlot);
     $.side = h("div", { class: "ors-side", part: "side" }, $.band, $.rail, $.foot);
-    $.main = h("main", { class: "ors-main", part: "main" }, h("slot", {}));
+    // On a phone with the folded sidebar open, a tap anywhere in the page below it folds it. A clear layer over the main area takes that
+    // tap: a tap inside an app's frame never reaches this page, on iOS Safari not even as a blur.
+    $.scrim = h("div", { class: "ors-scrim", "aria-hidden": "true" });
+    $.main = h("main", { class: "ors-main", part: "main" }, h("slot", {}), $.scrim);
     $.frame = h("div", { class: "ors-frame ors-wrap", part: "frame" }, $.tools, $.side, $.main);
     $.drawer = h("div", { class: "ors-drawer", part: "drawer" }, h("slot", { name: "drawer" }));
     root.append(style, $.header, $.frame, $.drawer);
@@ -397,10 +444,21 @@ export class OpenRigShell extends Base {
     };
     $.sw.addEventListener("click", () => (this.placesOpen ? this.closePlaces("toggle") : this.openPlaces()));
     $.menu.addEventListener("click", () => this.toggleRail());
+    $.scrim.addEventListener("click", () => { if (this.hasAttribute("narrow") && this.hasAttribute("rail-open")) this.toggleRail(false); });
+    // 1.36.2: a page row drawn above the clear layer (an open app's own sticky bar) takes the tap itself; anywhere on it but a control
+    // (its ☰, its ⋯) folds the sidebar too (a tap on the app's title left it open).
+    $.main.addEventListener("click", (e) => {
+      if (!this.hasAttribute("narrow") || !this.hasAttribute("rail-open")) return;
+      const p = e.composedPath(); if (p.includes($.scrim) || p.some(CONTROL)) return;
+      this.toggleRail(false);
+    });
     $.more.addEventListener("click", () => this.toggleMore());
     $.home.addEventListener("click", (e) => this._intent(e, "home"));
     $.tools.addEventListener("click", (e) => { if (e.composedPath().some((n) => n !== $.more && ACTIVATES(n))) { this._intent(e, "tools"); if (this.hasAttribute("more-open")) this.toggleMore(false); } });
     for (const slot of [$.toolsSlot, $.railSlot, $.sidebarSlot, $.footSlot]) slot.addEventListener("slotchange", () => this._syncRegions());
+    // The icon-only strip's label is fixed beside its icon (so the strip's own scroll never clips it): placed from the link on hover or focus.
+    const tip = (/** @type {Event} */ e) => this._placeTip(/** @type {Element} */ (e.target));
+    this.addEventListener("pointerover", tip); this.addEventListener("focusin", tip);
     $.places.addEventListener("click", (e) => { if (e.composedPath().some(ACTIVATES)) { this._intent(e, "places"); this.closePlaces("activate"); } });
     $.rail.addEventListener("click", (e) => { if (e.composedPath().some(ACTIVATES)) { this._intent(e, "rail"); if (this.hasAttribute("narrow") && this.hasAttribute("rail-open")) this.toggleRail(false); } });
     $.foot.addEventListener("click", (e) => { if (e.composedPath().some(ACTIVATES)) { this._intent(e, "rail"); if (this.hasAttribute("narrow") && this.hasAttribute("rail-open")) this.toggleRail(false); } });
@@ -420,13 +478,25 @@ export class OpenRigShell extends Base {
       globalThis.addEventListener?.("resize", this._onResize);
     }
     this._measure(this.getBoundingClientRect?.().width || globalThis.innerWidth);
+    this._onViewport = (e) => this._viewport(e);
+    globalThis.visualViewport?.addEventListener("resize", this._onViewport);
+    // A page's own field: on iOS Safari the window shrinks with the visual viewport there, so the gap never shows (Home's
+    // Advisor conversation, for one). Its focus says the keyboard is up instead; a field in an app's frame keeps the viewport's rule.
+    document.addEventListener("focusin", this._onViewport); document.addEventListener("focusout", this._onViewport);
+    this._viewport();
+    // A tap inside an app's frame never reaches this document's click, so the open list stayed over the sheet on a phone: the page loses
+    // focus to the frame instead, and that closes it as an outside click would.
+    this._onWinBlur = () => { if (this.placesOpen && document.activeElement?.localName === "iframe") this.closePlaces("outside"); };
+    globalThis.addEventListener?.("blur", this._onWinBlur);
   }
 
   disconnectedCallback() {
     document.removeEventListener("click", this._onDocClick);
     document.removeEventListener("keydown", this._onDocKey);
+    if (this._onWinBlur) globalThis.removeEventListener?.("blur", this._onWinBlur);
     this._ro?.disconnect(); this._ro = null;
     if (this._onResize) globalThis.removeEventListener?.("resize", this._onResize);
+    if (this._onViewport) { globalThis.visualViewport?.removeEventListener("resize", this._onViewport); document.removeEventListener("focusin", this._onViewport); document.removeEventListener("focusout", this._onViewport); }
   }
 
   attributeChangedCallback(name, was, now) {
@@ -435,7 +505,12 @@ export class OpenRigShell extends Base {
     if (name === "rail-open") return this._applyRail();
     if (name === "more-open") return this._applyMore();
     if (name === "breakpoint") return this._measure(this._width);
-    if (name === "narrow-menu") { this._syncMenu(); if (now === null && this.hasAttribute("rail-open")) this.removeAttribute("rail-open"); return; }
+    if (name === "tool-labels") this._focusedTip();
+    if (name === "narrow-menu" || name === "narrow-headless") {
+      this._syncMenu(); this._placeSwitch();
+      if (now === null && this.hasAttribute("rail-open") && !this._railFolds()) this.removeAttribute("rail-open");
+      return;
+    }
     this._syncAll();
   }
 
@@ -457,7 +532,27 @@ export class OpenRigShell extends Base {
   // The sidebar at wide widths (the consumer's collapse control calls this, or sets sidebar-collapsed itself).
   toggleSidebar(force) { return this.toggleAttribute("sidebar-collapsed", force === undefined ? !this.hasAttribute("sidebar-collapsed") : !!force); }
 
-  _railFolds() { return this.hasAttribute("narrow") && this.hasAttribute("narrow-menu"); }
+  _railFolds() { return this.hasAttribute("narrow") && (this.hasAttribute("narrow-menu") || this.hasAttribute("narrow-headless")); }
+  // narrow-headless: the chooser lives at the top of the folded sidebar while the header isn't drawn, and back in the header otherwise.
+  _placeSwitch() {
+    const $ = this._el, inSide = this.hasAttribute("narrow") && this.hasAttribute("narrow-headless");
+    if (inSide && $.switch.parentNode !== $.side) $.side.prepend($.switch);
+    else if (!inSide && $.switch.parentNode !== $.header) $.header.insertBefore($.switch, $.actions);
+  }
+  // The visual viewport: its height for the page (--ors-vvh), and whether a keyboard is up (keyboard). Zoomed in, the viewport is short
+  // too, so only a normal zoom counts.
+  _viewport(e) {
+    const vv = globalThis.visualViewport;
+    if (vv) this.style.setProperty("--ors-vvh", `${Math.round(vv.height)}px`);
+    const short = !!vv && Math.abs((vv.scale ?? 1) - 1) < 0.01 && (globalThis.innerHeight || 0) - vv.height > KEYBOARD_PX;
+    // focusout's own target is still the active element: the field being left is never counted, what takes focus next (relatedTarget) is.
+    const field = e?.type === "focusout" ? e.relatedTarget : document.activeElement;
+    // A touch screen with no mouse or trackpad attached: an iPad with a keyboard and trackpad brings up no on-screen keyboard.
+    const mm = (/** @type {string} */ q) => globalThis.matchMedia?.(q)?.matches === true;
+    const typing = TYPES_TEXT(field) && mm("(pointer: coarse)") && !mm("(any-pointer: fine)");
+    const kb = this.hasAttribute("narrow") && (short || typing);
+    if (kb !== this.hasAttribute("keyboard")) this.toggleAttribute("keyboard", kb);
+  }
 
   _syncAll() {
     const $ = this._el, a = (n) => this.getAttribute(n) ?? "";
@@ -530,9 +625,21 @@ export class OpenRigShell extends Base {
   _applyRail() {
     const open = this.hasAttribute("rail-open");
     if (open && !this._railFolds()) { this.removeAttribute("rail-open"); return; }
+    // narrow-headless keeps the chooser in the folded sidebar: its list folds with it, so reopening never shows it still open.
+    if (!open && this._el.switch.parentNode === this._el.side) this.closePlaces("toggle");
     this._el.menu.setAttribute("aria-expanded", String(open));
     this._fire("openrig-shell-rail-toggle", { open });
   }
+
+  // The icon-only strip's label goes beside its icon. Also called when the strip becomes icon-only, for a tool that already has focus (1.35.3: its
+  // label stayed off screen until focus moved).
+  _placeTip(/** @type {Element | null | undefined} */ from) {
+    if (this.hasAttribute("narrow") || this.hasAttribute("tool-labels")) return;
+    const a = /** @type {HTMLElement | null} */ (from?.closest?.('[slot="tools"]') ?? null);
+    if (!a || a.parentElement !== this) return;
+    const r = a.getBoundingClientRect(); a.style.setProperty("--tip-x", `${Math.round(r.right + 8)}px`); a.style.setProperty("--tip-y", `${Math.round(r.top + r.height / 2)}px`);
+  }
+  _focusedTip() { this._placeTip(/** @type {any} */ (this.getRootNode?.())?.activeElement); }
 
   _measure(width) {
     if (!(width > 0)) return;
@@ -541,10 +648,11 @@ export class OpenRigShell extends Base {
     const narrow = width < bp;
     if (narrow === this.hasAttribute("narrow")) return;
     this.toggleAttribute("narrow", narrow);
-    this._syncMenu();
+    this._syncMenu(); this._placeSwitch(); this._viewport();
     if (!narrow && this.hasAttribute("rail-open")) this.removeAttribute("rail-open");
     if (!narrow && this.hasAttribute("more-open")) this.removeAttribute("more-open");
     this._syncRegions();
+    if (!narrow) this._focusedTip();
   }
 
   // Inside the switcher: its own shadow parts, or a light-DOM node slotted into "places".
