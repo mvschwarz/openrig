@@ -961,8 +961,9 @@ If the project has no work tree, start with `rig workspace doctor` and
 the actual intended outcome before creating work. `rig scope` retains what is
 being built. When repeated coordination warrants a workflow, discover with
 `rig workflow specs`, inspect its owners and inputs, and instantiate the
-selected name with `rig workflow instantiate --help`. A workflow is not needed
-merely to make the first local change.
+selected name with `rig workflow instantiate --help`. To write your own, see
+[Workflow specs](workflow-specs.md). A workflow is not needed merely to make the
+first local change.
 
 For a continuing team, [OpenRig Software Factory](../../packages/daemon/specs/agents/shared/skills/core/openrig-software-factory/SKILL.md)
 offers manual/team work, queue-supported orchestration without Workflow, and an
@@ -1536,6 +1537,7 @@ retain who acts next. Creating or editing a mission does not start work. You can
 instantiate a named workflow with `rig workflow instantiate <name> --root-objective <text> --created-by <session>` (both options are needed), or explicitly
 inspect an authored lifecycle with `rig workflow compile` and create its runtime
 with `rig workflow instantiate-lifecycle`. Compilation alone does not start work.
+[Workflow specs](workflow-specs.md) describes the spec format and how a run moves.
 [OpenRig Software Factory](../../packages/daemon/specs/agents/shared/skills/core/openrig-software-factory/SKILL.md)
 shows a small reviewed example and how to retain custody through a genuine wait.
 
