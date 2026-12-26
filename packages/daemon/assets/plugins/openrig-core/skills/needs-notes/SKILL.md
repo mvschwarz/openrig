@@ -49,8 +49,9 @@ Write the whole new notes to a file, in about one screen (3 KB at most; the daem
 - **Weak signals stay weak.** One untouched card, or one Later, is an observation for the archive, not a principle. Wait for a pattern.
 - **Never decide for them.** Notes say what to bring and how; they never make a decision theirs or not theirs, never grant or take a
   permission, and never overrule their own policy or Project World.
-- **Their own edits stand.** A line the person wrote or changed themselves (their change shows as `person` in the history) stays as
-  they wrote it unless their own later actions clearly contradict it.
+- **Their own edits always win.** A line the person wrote or changed themselves (their change shows as `person` in the history) stays
+  exactly as they wrote it. If their later actions seem to go against it, leave the line and say so in your reason, so they can
+  change it themselves.
 
 Put the observations you didn't turn into principles, and any retired lines with their story, in a second file for the archive.
 

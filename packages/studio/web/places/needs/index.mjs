@@ -339,8 +339,8 @@ const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageN
  *  bring you). Words: program-ux. */
 export const TEACH_WORDS = {
   fewer: "Fewer like this", more: "More like this",
-  noted: (/** @type {string} */ signal) => signal === "more" ? "Noted: you'll be brought more like this." : "Noted: you'll be brought fewer like this.",
-  title: "Teaches what OpenRig brings you (Settings › What I bring you)",
+  noted: (/** @type {string} */ signal) => signal === "more" ? "Noted. OpenRig will bring you more like this." : "Noted. OpenRig will bring you fewer like this.",
+  title: "Teaches what OpenRig brings you (see What I bring you)",
 };
 /** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request. */
 /** On an update saying an agent changed the person's notes: Undo it, and where to see them. Words: program-ux. */

@@ -8,10 +8,10 @@ import { waiting } from "../../kit/waiting.mjs";
 
 export const BRING_WORDS = Object.freeze({
   title: "What I bring you", titleOf: (/** @type {string} */ name) => `What OpenRig brings ${name}`, side: "What I bring you", you: "You",
-  lede: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything, and your own policy always wins. Change anything here; every change can be undone.",
+  lede: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything, and what you write here yourself always wins. Change anything; every change can be undone.",
   ledeOf: (/** @type {string} */ name) => `What OpenRig learned from what ${name} did with their cards. Agents read this before asking ${name} anything. Only ${name} can change it.`,
   reading: "Reading the notes…",
-  empty: "Nothing yet. As you answer, set aside or decline cards, or say \"Fewer like this\" or \"More like this\", OpenRig writes down what it learns here, and tells you each time.",
+  empty: "Nothing yet. OpenRig learns from what you do with your cards: answering, setting aside, declining, or \"Fewer like this\" and \"More like this\". It writes down what it learns here, and tells you each time.",
   emptyOf: (/** @type {string} */ name) => `Nothing yet for ${name}.`,
   noPerson: "Choose who you are in the account menu to see your own notes.",
   last: (/** @type {string} */ when, /** @type {string} */ who, /** @type {string} */ kind) => `Last changed ${when} by ${who}${kind ? ` (${kind})` : ""}.`,

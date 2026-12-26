@@ -322,7 +322,7 @@ export function gatewayRoutes(opts: {
         const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.replace(/\s+/g, " ").trim().slice(0, 300) : "What I bring you changed.";
         try {
           const row = await queue?.create({ sourceSession: actor, destinationSession: person, humanIntent: "update", summary: reason,
-            body: `${reason}\n\nUndo it, or change it yourself, in Studio: Settings › What I bring you.`,
+            body: `${reason}\n\nUndo it here, or change it yourself in What I bring you.`,
             tags: ["person-notes", `person-notes-revision:${result.revision}`] });
           told = row?.qitemId ?? null;
         } catch { told = null; }
