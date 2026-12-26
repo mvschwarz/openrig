@@ -213,6 +213,78 @@ commit. Evidence capture (`proof add`), policy acceptance, higher outcome
 judgment and publication are distinct. This optional component does not select
 Part B or add a mandatory review gate.
 
+For an artifact subject, `rig proof judge --subject artifact:artifacts/page.html`
+captures a SHA-256 of that whole file under the selected project root. Absolute
+paths inside that root also work. The receipt's optional `subjectHash` records
+the project-relative file and digest; callers do not supply it. Every
+new capture leaves an explicit or inherited subject pathname with a literal `..`
+segment unhashed. Evidence keeps its normal relative-path resolution; a stored
+subject ref inferred from evidence uses that evidence's canonical pathname.
+When a correction supplies no subject and the preceding receipt has no subject
+hash, it also records no hash; an explicit subject can establish a new baseline.
+Every proof read recomputes `subjectCoverage` for the item's and each judge's latest
+receipt: `covered`, `changed`, `missing`, `unknown` (unreadable or recorded for a different scope), or `not-recorded`
+(no baseline, including older receipts and non-file subjects). A subject outside
+the project is not read. Failure to hash a subject never prevents recording a
+verdict. Coverage is advisory and preserves the original verdict and readiness
+rules. Whole-file evidence and subject hashes use bounded chunks; addressed
+Markdown evidence still binds only its selected section, while its subject hash
+describes the whole file.
+A receipt recorded for a different scope reports unknown for both item and judge
+coverage before its subject is read, including when no hash was recorded. Same-scope
+item or policy changes retain their existing file coverage.
+The same whole-file coverage applies when that subject was inferred from a
+section reference: edits elsewhere in the file keep the section's acceptance
+but change coverage and its readiness revision. Without a recorded subject
+hash on a same-scope receipt, the earlier readiness revision basis stays unchanged.
+
+A workflow step can opt into this advisory read beside its acceptance fields:
+
+```yaml
+acceptance:
+  candidate: page-v1
+  verdicts: [CLEAR]
+  evidence_ref: proof/review.md
+  proof_subject:
+    ref: ../artifacts/page.html
+    scope: ../missions/release/slices/01-build
+```
+
+Both paths are relative to the file that authors the step: the standalone
+workflow file, `project.yaml` for a project profile, `mission.yaml` for mission
+steps (extend, override or legacy), or `slice.yaml` for slice execution steps.
+Compilation resolves each step's paths at that boundary; inherited profile
+steps retain their project base when a mission extends them.
+All authored acceptance contracts share the required candidate, verdicts and
+evidence_ref check. The same check validates `proof_subject` when declared.
+Slice contracts without `proof_subject` keep extra keys allowed; standalone,
+project-profile, mission workflow and opted-in slice contracts reject them.
+
+The instance's `scope.stepSlices` selects the slice under its recorded mission
+source first; `proof_subject.scope` is only a fallback for steps without that
+binding, including ordinary workflows. The subject must resolve within that
+slice's owning project. A non-slice directory, missing readable proof contract,
+unresolved ref, missing scope binding, unreadable ledger or invalid slice read
+reports `unknown`, never a positive result or an assertion that no judgments exist.
+A bound member's real directory and `slice.yaml` must still match their recorded
+paths; a missing or linked manifest, or a changed location, reports unknown even
+when it remains within the mission.
+
+The existing workflow projection response and frontier inspection add
+`proofSubject` only for an opted-in step. The read reuses that slice's readiness:
+it shows the newest current item judgment naming the file, its original verdict,
+item readiness and current file coverage separately. It does not use a superseded
+item receipt or scan other slice ledgers. A readable file without a current
+matching judgment is `not-recorded`; an older matching receipt without a hash
+also reports `not-recorded`. A previously hashed file that is deleted reports
+`missing`. Inspection and replay refresh the view without recording a decision.
+This is the selected latest judgment's coverage, not an aggregate of all judges'
+coverage when `everyJudge` is enabled.
+Coverage never holds advancement or changes a verdict. Existing acceptance
+candidate/verdict/evidence checks remain in force, and steps without the opt-in
+keep their existing behavior. No maker exclusion or reviewer-independence rule
+is enforced by this read.
+
 A judgment binds the slice's path, the item's text and the policy. A policy edit
 that keeps the judging actor listed and `everyJudge` unchanged, such as adding a
 judge, leaves the judgment current; removing its actor or toggling `everyJudge`

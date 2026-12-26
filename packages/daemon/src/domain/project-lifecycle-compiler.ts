@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml, stringify } from "yaml";
-import type { WorkflowSpec, WorkflowStepSpec } from "./workflow-types.js";
+import type { WorkflowAcceptanceSpec, WorkflowSpec, WorkflowStepSpec } from "./workflow-types.js";
 import { WorkflowSpecError, assertAcceptanceFields, parseWorkflowSpec } from "./workflow-spec-cache.js";
 import { WorkflowValidator } from "./workflow-validator.js";
 import { isNodeId, lifecycleScopeAdvisories } from "./workflow-scope.js";
@@ -109,16 +109,21 @@ export function compileProjectLifecycle(input: {
   }
   const projectRefs = stringList(asMapping(project.install, `${projectPath}: install`, true)?.context, `${projectPath}: install.context`, true);
   const commonRefs = [projectPath, missionPath, ...projectRefs.map((ref) => address(workspaceRoot, ref))];
-  const parseBoundary = (workflow: Mapping, path: string, root: string): WorkflowSpec => parseWorkflowSpec(stringify({ workflow: {
-    id: `lifecycle-${projectId}-${missionName}`, version: "1", ...workflow,
-    steps: Array.isArray(workflow.steps) ? workflow.steps.map((step: Mapping) => {
-      if (!step || !Array.isArray(step.allowed_exits) || !step.allowed_exits.includes("waiting")) return step;
-      const initial = step.re_present_after_seconds ?? 300;
-      return { ...step, re_present_after_seconds: initial,
-        re_present_max_seconds: step.re_present_max_seconds ?? Math.max(3600, typeof initial === "number" ? initial : 300) };
-    }) : workflow.steps,
-    context_refs: [...new Set([...commonRefs, ...stringList(workflow.context_refs, `${path}.context_refs`, true).map((ref) => address(root, ref))])],
-  } }), path);
+  const parseBoundary = (workflow: Mapping, path: string, root: string): WorkflowSpec => {
+    const spec = parseWorkflowSpec(stringify({ workflow: {
+      id: `lifecycle-${projectId}-${missionName}`, version: "1", ...workflow,
+      steps: Array.isArray(workflow.steps) ? workflow.steps.map((step: Mapping) => {
+        if (!step || !Array.isArray(step.allowed_exits) || !step.allowed_exits.includes("waiting")) return step;
+        const initial = step.re_present_after_seconds ?? 300;
+        return { ...step, re_present_after_seconds: initial,
+          re_present_max_seconds: step.re_present_max_seconds ?? Math.max(3600, typeof initial === "number" ? initial : 300) };
+      }) : workflow.steps,
+      context_refs: [...new Set([...commonRefs, ...stringList(workflow.context_refs, `${path}.context_refs`, true).map((ref) => address(root, ref))])],
+    } }), path);
+    return { ...spec, steps: spec.steps.map(step => ({ ...step,
+      ...(step.acceptance ? { acceptance: resolveAcceptanceSubject(step.acceptance, root) } : {}),
+    })) };
+  };
 
   const graphSource: LifecycleGraphSource = {
     mode: "legacy-slices", profileSource: null, missionSource: null, requiredSteps: [],
@@ -209,6 +214,12 @@ export function compileProjectLifecycle(input: {
     roles[actorRole] ??= preferredTargets.length > 0 ? { preferred_targets: preferredTargets } : {};
     const dependsOn = stringList(execution.depends_on, `${slicePath}: execution.depends_on`, true);
     const allowedExits = stringList(execution.allowed_exits, `${slicePath}: execution.allowed_exits`, true);
+    let acceptance: WorkflowAcceptanceSpec | undefined;
+    if (execution.acceptance) {
+      const value = asMapping(execution.acceptance, `${slicePath}: execution.acceptance`);
+      assertAcceptanceFields(value, "execution.acceptance", slicePath, { allowExtraKeys: value.proof_subject === undefined });
+      acceptance = resolveAcceptanceSubject(value, dirname(slicePath));
+    }
     const step: WorkflowStepSpec = {
       id: stepId,
       actor_role: actorRole,
@@ -218,9 +229,8 @@ export function compileProjectLifecycle(input: {
       ...(optionalString(execution.harness, `${slicePath}: execution.harness`) ? { harness: execution.harness as WorkflowStepSpec["harness"] } : {}),
       ...(optionalString(execution.host, `${slicePath}: execution.host`) ? { host: String(execution.host) } : {}),
       ...(execution.gate ? { gate: asMapping(execution.gate, `${slicePath}: execution.gate`) as unknown as WorkflowStepSpec["gate"] } : {}),
-      ...(execution.acceptance ? { acceptance: asMapping(execution.acceptance, `${slicePath}: execution.acceptance`) as unknown as WorkflowStepSpec["acceptance"] } : {}),
+      ...(acceptance !== undefined ? { acceptance } : {}),
     };
-    if (step.acceptance) assertAcceptanceFields(step.acceptance as unknown as Mapping, "execution.acceptance", slicePath);
     steps.push(step);
     stepSliceDir.set(step, dirname(slicePath));
     // A compiled step keeps its own slice, whatever another slice is named.
@@ -337,6 +347,14 @@ function readSliceIdLeniently(slice: Mapping, slicePath: string, advisories: str
     return null;
   }
   return id;
+}
+
+/** Resolve at the authoring boundary; absolute inherited profile paths survive mission extension unchanged. */
+function resolveAcceptanceSubject(acceptance: WorkflowAcceptanceSpec, root: string): WorkflowAcceptanceSpec {
+  const subject = acceptance.proof_subject;
+  return subject ? { ...acceptance, proof_subject: { ref: resolve(root, subject.ref),
+    ...(subject.scope !== undefined ? { scope: resolve(root, subject.scope) } : {}),
+  } } : acceptance;
 }
 
 function address(root: string, ref: string): string {

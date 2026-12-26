@@ -78,9 +78,9 @@ describe("#2765 everyJudge: every listed judge must accept", () => {
     const f = fixture(every);
     f.judge(R2, "reject");
     f.judge(R1, "accept");
-    expect(f.read().items[0]!.judges).toEqual([
-      { actor: R1, state: "accepted", reason: `${R1} accept`, sequence: 2, decides: true },
-      { actor: R2, state: "rejected", reason: `${R2} reject`, sequence: 1, decides: true },
+    expect(f.read().items[0]!.judges).toMatchObject([
+      { actor: R1, state: "accepted", reason: `${R1} accept`, sequence: 2, decides: true, subjectCoverage: { state: "covered" } },
+      { actor: R2, state: "rejected", reason: `${R2} reject`, sequence: 1, decides: true, subjectCoverage: { state: "covered" } },
     ]);
     // `judgment` stays the item's latest receipt, which corrections chain on.
     expect(f.read().items[0]!.judgment!.actor).toBe(R1);
@@ -102,20 +102,24 @@ describe("#2765 the default: the item's latest judgment from any listed judge de
     const f = fixture();
     f.judge(R2, "reject");
     f.judge(R1, "accept");
-    expect(f.read().items[0]!.judges).toEqual([
-      { actor: R1, state: "accepted", reason: `${R1} accept`, sequence: 2, decides: true },
-      { actor: R2, state: "rejected", reason: `${R2} reject`, sequence: 1, decides: false },
+    expect(f.read().items[0]!.judges).toMatchObject([
+      { actor: R1, state: "accepted", reason: `${R1} accept`, sequence: 2, decides: true, subjectCoverage: { state: "covered" } },
+      { actor: R2, state: "rejected", reason: `${R2} reject`, sequence: 1, decides: false, subjectCoverage: { state: "covered" } },
     ]);
     const fresh = fixture();
-    expect(fresh.read().items[0]!.judges).toEqual([
-      { actor: R1, state: "pending", reason: "No judgment from this judge", sequence: null, decides: false },
-      { actor: R2, state: "pending", reason: "No judgment from this judge", sequence: null, decides: false },
+    expect(fresh.read().items[0]!.judges).toMatchObject([
+      { actor: R1, state: "pending", reason: "No judgment from this judge", sequence: null, decides: false, subjectCoverage: { state: "not-recorded" } },
+      { actor: R2, state: "pending", reason: "No judgment from this judge", sequence: null, decides: false, subjectCoverage: { state: "not-recorded" } },
     ]);
   });
 
   it("keeps the revisions earlier judgments were bound to: policy, item and readiness hash as they did before", () => {
     const f = fixture();
     f.judge(R1, "accept");
+    // Retained pre-feature receipts have no subject hash. Their readiness revision must remain byte-for-byte stable.
+    const receipt = join(f.slice, "proof", "judgments", "00000001.md");
+    const { id: _id, subjectHash: _subjectHash, ...payload } = YAML.parse(/^---\n([\s\S]*?)\n---/.exec(fs.readFileSync(receipt, "utf8"))![1]!);
+    f.write(receipt, `---\n${YAML.stringify({ ...payload, id: sha(payload) })}---\n\n${payload.reason}\n`);
     const read = f.read(), item = read.items[0]!;
     const policyRevision = sha([R1, R2].sort());
     expect(read.policy).toMatchObject({ judges: [R1, R2], everyJudge: false, revision: policyRevision });
@@ -123,8 +127,11 @@ describe("#2765 the default: the item's latest judgment from any listed judge de
     expect(item.revision).toBe(sha(["missions/trial/slices/01-alpha", item.id, item.text, policyRevision]));
     expect(item.judgment).toMatchObject({ policyRevision, itemRevision: item.revision });
     // The readiness revision hashes what it always did: the per-judge view is left out.
-    const { judges: _judges, ...asBefore } = item;
+    const { judges: _judges, subjectCoverage: _subjectCoverage, ...asBefore } = item;
     expect(read.revision).toBe(sha([policyRevision, [asBefore], []]));
+    const fresh = fixture(), freshRead = fresh.read();
+    const { judges: _freshJudges, subjectCoverage: _freshCoverage, ...freshBefore } = freshRead.items[0]!;
+    expect(freshRead.revision).toBe(sha([policyRevision, [freshBefore], []]));
     // An explicit `everyJudge: false` is the default, with the same revisions.
     f.project({ judges: [R1, R2], everyJudge: false });
     expect(f.read().policy!.revision).toBe(policyRevision);

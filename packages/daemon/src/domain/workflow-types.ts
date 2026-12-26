@@ -55,6 +55,9 @@ export interface WorkflowAcceptanceSpec {
   candidate: string;
   verdicts: string[];
   evidence_ref: string;
+  /** Advisory proof read. Paths are relative to the step's authoring manifest (resolved by lifecycle compilation).
+   * The instance's stepSlices wins over scope. */
+  proof_subject?: { ref: string; scope?: string };
 }
 
 export interface WorkflowRoleSpec {
