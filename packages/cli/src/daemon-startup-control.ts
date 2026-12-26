@@ -121,9 +121,29 @@ export function launchdManager(exec: StartupProbeDeps["exec"], uid: number, labe
       throw new Error(ranWith(result, `launchctl bootout ${target}`));
     },
     async restart() {
-      if ((await print()).loaded !== "yes") return start();
-      const result = await exec("launchctl", ["kickstart", "-k", target], { timeoutMs: 30_000 });
-      if (result.failure || result.code !== 0) throw new Error(`${ranWith(result, `launchctl kickstart -k ${target}`)}. See: launchctl print ${target}`);
+      const loaded = await print();
+      if (loaded.loaded !== "yes") return start();
+      // SIGTERM first, so the daemon runs its own shutdown and records its receipt (`kickstart -k` kills it without that). A
+      // clean exit (0) isn't restarted under KeepAlive's SuccessfulExit false, so the start below brings up the new one; one
+      // launchd restarted itself (an exit 1 past the shutdown budget) is left running. One still there after the budget is
+      // killed and restarted with `kickstart -k`, as before.
+      const old = loaded.pid;
+      if (old) {
+        const term = await exec("launchctl", ["kill", "SIGTERM", target], { timeoutMs: 30_000 });
+        if (term.failure || term.code !== 0) throw new Error(`${ranWith(term, `launchctl kill SIGTERM ${target}`)}. See: launchctl print ${target}`);
+        for (let waited = 0; ; waited += 250) {
+          const now = await print();
+          if (now.loaded === "unknown") throw new Error(`launchctl print ${target} couldn't be read (${now.reason})`);
+          if (now.loaded === "no" || now.pid !== old) break;
+          if (waited >= DAEMON_STOP_WAIT_MS) {
+            const killed = await exec("launchctl", ["kickstart", "-k", target], { timeoutMs: 30_000 });
+            if (killed.failure || killed.code !== 0) throw new Error(`${ranWith(killed, `launchctl kickstart -k ${target}`)}. See: launchctl print ${target}`);
+            return;
+          }
+          await wait(250);
+        }
+      }
+      return start();
     },
   };
 }
@@ -543,16 +563,18 @@ async function stopThroughManager(ctx: StartupControlDeps, manager: DaemonManage
 }
 
 /** Unloads this home's registration and removes its file and the private environment file, then turns off one under the
- *  earlier samples' name: the part of `off` that leaves any daemon alone, which `rig destroy` uses too. Throws at the first
- *  step that fails, with what it ran. */
+ *  earlier samples' name: the part of `off` that leaves any daemon alone, which `rig destroy` uses too. `stopUnit` (destroy):
+ *  systemd's disable also stops the unit, so a daemon it runs or is starting again doesn't outlive the state (launchd's
+ *  bootout already stops its job). Throws at the first step that fails, with what it ran. */
 async function unregister(ctx: Pick<StartupControlDeps, "probe" | "files" | "out">, placed: { manager: "launchd" | "systemd"; name: string; path: string },
-  envFile: string, ours: boolean, earlier: StartupRegistration | undefined): Promise<void> {
+  envFile: string, ours: boolean, earlier: StartupRegistration | undefined, stopUnit = false): Promise<void> {
   const { probe, files } = ctx;
   if (placed.manager === "systemd") {
     if (ours) {
-      const disabled = await probe.exec("systemctl", ["--user", "disable", placed.name], { timeoutMs: 30_000 });
+      const args = ["--user", "disable", ...(stopUnit ? ["--now"] : []), placed.name];
+      const disabled = await probe.exec("systemctl", args, { timeoutMs: 30_000 });
       if (disabled.failure || (disabled.code !== 0 && !/not loaded|does not exist|No such file/i.test(`${disabled.stdout}\n${disabled.stderr}`))) {
-        throw new Error(ranWith(disabled, `systemctl --user disable ${placed.name}`));
+        throw new Error(ranWith(disabled, `systemctl ${args.join(" ")}`));
       }
     }
     files.remove(placed.path);
@@ -656,7 +678,7 @@ export async function retireStartupRegistration(input: { probe: StartupProbeDeps
     catch (error) { lines.push(`${file} couldn't be removed (${words(error)})`); remaining.push(`rm -f ${shellWord(file)}`); left.push(file); return false; }
   };
   const stepsFor = (name: string) => placed.manager === "systemd"
-    ? [`systemctl --user disable ${name}`, "systemctl --user daemon-reload"]
+    ? [`systemctl --user disable --now ${name}`, "systemctl --user daemon-reload"]
     : [`launchctl bootout gui/${probe.uid ?? "$(id -u)"}/${name}`];
   const managerSteps = stepsFor(placed.name);
   try {
@@ -675,13 +697,15 @@ export async function retireStartupRegistration(input: { probe: StartupProbeDeps
       // Its file at least goes, so nothing loads it at the next login; unloading it is the manager's.
       const removedUnit = remove(placed.path);
       const removedEnv = remove(envFile);
-      lines.push(`The ${kind} ${placed.name} that starts this home's daemon couldn't be unregistered: ${unreachable}.${removedUnit || removedEnv ? ` Removed ${[removedUnit && placed.path, removedEnv && envFile].filter(Boolean).join(" and ")}, so it doesn't start a daemon at the next login.` : ""} Finish from a login of this user with the commands below.`);
+      // Only its own file going stops a start at the next login; the private file alone leaves the job to start without it.
+      lines.push(`The ${kind} ${placed.name} that starts this home's daemon couldn't be unregistered: ${unreachable}.${removedUnit || removedEnv ? ` Removed ${[removedUnit && placed.path, removedEnv && envFile].filter(Boolean).join(" and ")}${removedUnit ? ", so it doesn't start a daemon at the next login" : ""}.` : ""} Finish from a login of this user with the commands below.`);
       remaining.push(...managerSteps);
       if (earlier) remaining.push(earlier.manager === "systemd" ? `systemctl --user disable --now ${earlier.name}` : `launchctl bootout gui/${probe.uid ?? "$(id -u)"}/${earlier.name}`);
       return { lines, remaining, ...(left.length ? { left } : {}) };
     }
     try {
-      await unregister({ probe, files, out: (line) => lines.push(line) }, placed, envFile, ours || registration.startsAtLogin === "unknown", earlier);
+      // The unit is stopped too: systemd may be starting it again (Restart=on-failure) though destroy's stop found none running.
+      await unregister({ probe, files, out: (line) => lines.push(line) }, placed, envFile, ours || registration.startsAtLogin === "unknown", earlier, true);
       if (ours || fileThere) lines.push(`Removed the ${kind} ${placed.name} that started this home's daemon at login, and its private environment file.`);
     } catch (error) {
       lines.push(`Couldn't unregister the ${kind} ${placed.name}: ${words(error)}`);

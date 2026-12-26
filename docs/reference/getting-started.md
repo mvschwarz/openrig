@@ -1370,8 +1370,10 @@ not the environment of the shell you run a later command in.
   behind your back: `systemctl --user stop`, or `launchctl bootout`, after which the
   agent stays in LaunchAgents and loads again at the next login. The stop checks the
   daemon's shutdown receipt as before.
-- **`rig daemon restart`** is `systemctl --user restart` or
-  `launchctl kickstart -k`, and waits for the new daemon. With no manager running the
+- **`rig daemon restart`** is `systemctl --user restart`, or under launchd
+  `launchctl kill SIGTERM` and then `launchctl kickstart` once that daemon has shut
+  down (`kickstart -k` only if it's still there after its shutdown budget), and waits
+  for the new daemon. With no manager running the
   daemon, it's `rig daemon stop` then `rig daemon start`. The seats keep running.
 - **A daemon started by hand beside the registration** is stopped and restarted
   directly, as before. `rig daemon status` names it, and `rig daemon restart` hands it
@@ -1400,8 +1402,11 @@ throughout.
 - **When a step fails,** it says which registration is still there, beside the
   daemon it starts by hand.
 - **`rig destroy`** does the same removal, starting no daemon, before it removes this
-  home's state, so no daemon starts for the destroyed home at the next login. It
-  does this even when this home's config can't be read. When the manager can't be
+  home's state, so no daemon starts for the destroyed home at the next login. Under
+  systemd it also stops the unit (`systemctl --user disable --now`), so a daemon
+  systemd is starting again after destroy's own stop doesn't outlive the state;
+  launchd's `bootout` already stops its job. It does this even when this home's
+  config can't be read. When the manager can't be
   reached, it removes the files and prints the commands left. Whatever it couldn't
   remove, it says so and still goes on: until you run those commands, a
   registration left behind starts a daemon for the new, empty home at the next

@@ -1156,7 +1156,7 @@ describe("a relative db.path: the manager's daemon opens the file a start from t
       { realpath: (file) => file, userHome, install: here });
     const homeDb = path.join(userHome, "data", "openrig.sqlite");
     expect(fs.readFileSync(homeDb, "utf8")).not.toBe(fs.readFileSync(projectDb, "utf8"));
-    expect(registered("data/openrig.sqlite")).toEqual({ verdict: "no", differences: [`database: it uses data/openrig.sqlite (${homeDb}, from the user's home, where the manager starts it); this home's db.path is ${projectDb}`] });
+    expect(registered("data/openrig.sqlite")).toEqual({ verdict: "no", differences: [`database: it uses data/openrig.sqlite (it opens ${homeDb}, from the user's home, where the manager starts it); this home's db.path is ${projectDb}`] });
     expect(registered(projectDb)).toEqual({ verdict: "yes", differences: [] });
   });
 
@@ -1217,11 +1217,12 @@ describe("the database a registration opens, as the system resolves its path", (
   const compare = (db: string, realpath: (file: string) => string) => compareToInstall({ program: here.node, entry: here.entry, env: new Map([["OPENRIG_HOME", here.home], ["OPENRIG_DB", db]]) },
     { realpath, userHome: "/home/you", install: here });
 
-  it("a '..' after a symbolic link goes up from where the link points: another file, so no match", () => {
+  it("a '..' after a symbolic link goes up from where the link points: another file, so no match, and the message names that file", () => {
     // /project/link points to /other/child, so /project/link/../db.sqlite opens /other/db.sqlite.
     const real: Record<string, string> = { "/project/link/../db.sqlite": "/other/db.sqlite", "/project/db.sqlite": "/project/db.sqlite" };
     const realpath = (file: string) => real[file] ?? file;
-    expect(compare("/project/link/../db.sqlite", realpath)).toEqual({ verdict: "no", differences: ["database: it uses /project/link/../db.sqlite (/project/db.sqlite, from the user's home, where the manager starts it); this home's db.path is /project/db.sqlite"] });
+    // This home's db.path is shown as the install holds it, which is native on each platform.
+    expect(compare("/project/link/../db.sqlite", realpath)).toEqual({ verdict: "no", differences: [`database: it uses /project/link/../db.sqlite (it opens /other/db.sqlite); this home's db.path is ${here.db}`] });
     expect(compare("/project/db.sqlite", realpath)).toEqual({ verdict: "yes", differences: [] });
   });
 

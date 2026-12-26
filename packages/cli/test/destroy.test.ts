@@ -17,6 +17,7 @@ import { startupInstallForRetirement } from "../src/commands/daemon.js";
 import { OPENRIG_DIR } from "../src/daemon-lifecycle.js";
 import type { StartupInstall } from "../src/daemon-startup.js";
 import { readRecordedTmuxServerArgs } from "../src/tmux-attachment.js";
+import { shellWord } from "../src/cross-host-executor.js";
 
 function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCode: number | undefined }> {
   return new Promise(async (resolve) => {
@@ -564,9 +565,11 @@ describe("a private file the retirement couldn't remove is named where it is onc
   it("with --backup: it went into the backup, and the command that removes it names it there", async () => {
     const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup: retired() });
     const result = await executeDestroy(plan(true), deps);
+    // Where it is now, joined as destroy joins it: native separators on each platform.
+    const inBackup = join("/home/you/.openrig.backup", "daemon-startup.env");
     expect(result.startup).toEqual({
-      lines: [`${env} couldn't be removed (EACCES: permission denied)`, `${env} went into the backup with the rest, at /home/you/.openrig.backup/daemon-startup.env: it can hold secrets, so remove it there.`],
-      remaining: ["rm -f /home/you/.openrig.backup/daemon-startup.env"],
+      lines: [`${env} couldn't be removed (EACCES: permission denied)`, `${env} went into the backup with the rest, at ${inBackup}: it can hold secrets, so remove it there.`],
+      remaining: [`rm -f ${shellWord(inBackup)}`],
     });
   });
 

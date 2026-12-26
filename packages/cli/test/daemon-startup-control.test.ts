@@ -26,7 +26,7 @@ import {
   type StartupProbeDeps,
   type StartupRegistration,
 } from "../src/daemon-startup.js";
-import { buildDaemonEnv, startDaemon, STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { buildDaemonEnv, restartDaemon, startDaemon, STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import * as lifecycleModule from "../src/daemon-lifecycle.js";
 import { DAEMON_SUPERVISOR_ENV } from "@openrig/daemon/daemon-shutdown";
 
@@ -118,13 +118,28 @@ describe("the launchd agent as the daemon's manager", () => {
       .rejects.toThrow(`launchctl bootout ${TARGET} exited 5: Boot-out failed: 5: Input/output error`);
   });
 
-  it("restart is kickstart -k on a loaded agent, and a start on one that isn't", async () => {
-    const loaded = recording((key) => key.startsWith("launchctl print") ? printed("running") : ok());
+  it("restart sends the running daemon SIGTERM, so its own shutdown runs, and starts the agent once it's gone; a start on one that isn't loaded", async () => {
+    const prints = [printed("running"), printed("not running"), printed("not running")];
+    const loaded = recording((key) => key.startsWith("launchctl print") ? prints.shift()! : ok());
     await launchdManager(loaded.exec, 501, LABEL, PLIST, noWait).restart();
-    expect(loaded.keys()).toEqual([`launchctl print ${TARGET}`, `launchctl kickstart -k ${TARGET}`]);
+    expect(loaded.keys()).toEqual([`launchctl print ${TARGET}`, `launchctl kill SIGTERM ${TARGET}`, `launchctl print ${TARGET}`, `launchctl print ${TARGET}`, `launchctl kickstart ${TARGET}`]);
     const unloaded = recording((key) => key.startsWith("launchctl print") ? NOT_LOADED : ok());
     await launchdManager(unloaded.exec, 501, LABEL, PLIST, noWait).restart();
     expect(unloaded.keys()).toContain(`launchctl bootstrap gui/501 ${PLIST}`);
+  });
+
+  it("restart: a daemon launchd already started again is left running; one still there after its shutdown budget is killed with kickstart -k", async () => {
+    const runningAs = (pid: number) => ok([`${TARGET} = {`, `\tpath = ${PLIST}`, "\tstate = running", `\tpid = ${pid}`, "}", ""].join("\n"));
+    const prints = [printed("running"), runningAs(4343), runningAs(4343)];
+    const replaced = recording((key) => key.startsWith("launchctl print") ? prints.shift()! : ok());
+    await launchdManager(replaced.exec, 501, LABEL, PLIST, noWait).restart();
+    expect(replaced.keys()).toEqual([`launchctl print ${TARGET}`, `launchctl kill SIGTERM ${TARGET}`, `launchctl print ${TARGET}`, `launchctl print ${TARGET}`]);
+    const stuck = recording((key) => key.startsWith("launchctl print") ? printed("running") : ok());
+    await launchdManager(stuck.exec, 501, LABEL, PLIST, noWait).restart();
+    expect(stuck.keys()[1]).toBe(`launchctl kill SIGTERM ${TARGET}`);
+    expect(stuck.keys().at(-1)).toBe(`launchctl kickstart -k ${TARGET}`);
+    await expect(launchdManager(recording((key) => key.startsWith("launchctl print") ? printed("running") : ok("", 1, "Operation not permitted\n")).exec, 501, LABEL, PLIST, noWait).restart())
+      .rejects.toThrow(`launchctl kill SIGTERM ${TARGET} exited 1: Operation not permitted`);
   });
 });
 
@@ -234,6 +249,7 @@ function linuxWorld(over: { userManager?: boolean; startFails?: boolean; handDae
     if (key === "systemctl --user daemon-reload" || key === `systemctl --user reset-failed ${unit}`) return ok();
     if (key === `systemctl --user enable ${unit}`) { enabled = true; return ok(); }
     if (key === `systemctl --user disable ${unit}`) { enabled = false; return ok(); }
+    if (key === `systemctl --user disable --now ${unit}`) { enabled = false; if (unitPid) end(unitPid); unitPid = 0; return ok(); }
     if (key === `systemctl --user start ${unit}`) {
       if (over.startFails) return ok("", 1, `Job for ${unit} failed because the control process exited with error code.\n`);
       if (over.anyPort) boundPort = nextPort++;
@@ -506,6 +522,15 @@ function macWorld(over: { legacyStuck?: boolean; spawnWindow?: boolean } = {}) {
       if (key === `launchctl disable ${target(name)}`) { disabled.add(name); return ok(); }
       if (key === `launchctl enable ${target(name)}`) { disabled.delete(name); return ok(); }
       if (key === `launchctl kickstart ${target(name)}`) { launch(name); return ok(); }
+      // SIGTERM: the daemon's own shutdown records its receipt and exits 0, which KeepAlive's SuccessfulExit false doesn't restart.
+      if (key === `launchctl kill SIGTERM ${target(name)}`) { const pid = jobs.get(name); if (pid) { end(pid); jobs.set(name, 0); } return ok(); }
+      // kickstart -k kills the running instance (no shutdown runs, so no receipt), then starts it.
+      if (key === `launchctl kickstart -k ${target(name)}`) {
+        const pid = jobs.get(name);
+        if (pid) { alive.delete(pid); if (listening === pid) listening = undefined; }
+        launch(name);
+        return ok();
+      }
     }
     if (key === `launchctl bootstrap gui/501 ${plistPath}`) { launch(label); return ok(); }
     const converted = key.match(/^plutil -convert json -o - (.*)$/);
@@ -572,6 +597,19 @@ function macWorld(over: { legacyStuck?: boolean; spawnWindow?: boolean } = {}) {
 }
 
 // ── controls: each case fails before its fix ────────────────────────────────────────────────────────────────────────
+
+describe("rig daemon restart through launchd: the daemon it replaces shuts down on its own first", () => {
+  it("SIGTERM runs its shutdown, which records its receipt, and the agent starts the new one: the restart reads as a clean drain", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = macWorld();
+    const first = world.registered();
+    const restarted = await restartDaemon({ port: 7433 }, world.ctx.lifecycle);
+    expect(restarted).toMatchObject({ how: "manager", previousPid: first, drain: { clean: true } });
+    expect(restarted.started.pid).not.toBe(first);
+    expect(world.manager.keys()).toContain(`launchctl kill SIGTERM gui/501/${world.label}`);
+    expect(world.manager.keys()).not.toContain(`launchctl kickstart -k gui/501/${world.label}`);
+  });
+});
 
 describe("rig daemon startup on with daemon.port 0: readiness is checked where the manager's daemon listens", () => {
   it("the daemon picks its own port; on waits for it there, never on the default port", async () => {
@@ -768,7 +806,7 @@ describe("rig destroy retires this home's registration with off's own steps, and
     const before = world.manager.keys().length;
     const retired = await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined });
     const ran = world.manager.keys().slice(before);
-    expect(ran).toContain(`systemctl --user disable ${world.unit}`);
+    expect(ran).toContain(`systemctl --user disable --now ${world.unit}`);
     expect(ran).toContain("systemctl --user daemon-reload");
     expect(ran.filter((key) => /^systemctl --user (start|restart)\b/.test(key))).toEqual([]);
     expect(world.spawn.mock.calls.length).toBe(spawned);
@@ -787,7 +825,38 @@ describe("rig destroy retires this home's registration with off's own steps, and
     expect(world.files.has(world.unitPath)).toBe(false);
     expect(world.files.has(world.envFile)).toBe(false);
     expect(retired.lines).toEqual([`The systemd user unit ${world.unit} that starts this home's daemon couldn't be unregistered: the systemd user manager can't be reached from this shell (systemctl --user show exited 1: Failed to connect to bus: No medium found). Run it from a login shell of this user, where XDG_RUNTIME_DIR is set. Removed ${world.unitPath} and ${world.envFile}, so it doesn't start a daemon at the next login. Finish from a login of this user with the commands below.`]);
-    expect(retired.remaining).toEqual([`systemctl --user disable ${world.unit}`, "systemctl --user daemon-reload"]);
+    expect(retired.remaining).toEqual([`systemctl --user disable --now ${world.unit}`, "systemctl --user daemon-reload"]);
+  });
+
+  it("Linux, no user manager from this shell and the unit's file can't be removed: removing only the private file never claims nothing starts at the next login", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld();
+    await turnStartupOn(world.ctx);
+    await stopForDestroy(world);
+    world.answer("systemctl --user show -p Version", ok("", 1, "Failed to connect to bus: No medium found\n"));
+    world.refuseRemove.add(world.unitPath);
+    const retired = await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined });
+    expect(world.files.has(world.unitPath)).toBe(true);
+    expect(world.files.has(world.envFile)).toBe(false);
+    expect(retired.lines.join("\n")).not.toContain("doesn't start a daemon at the next login");
+    expect(retired.lines.at(-1)).toContain(`Removed ${world.envFile}. Finish from a login of this user with the commands below.`);
+    expect(retired.remaining).toContain(`rm -f ${world.unitPath}`);
+  });
+
+  it("Linux, systemd starting the daemon again after destroy's stop: the unit is stopped with its retirement, so no daemon outlives the state", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld();
+    await turnStartupOn(world.ctx);
+    await stopForDestroy(world);
+    // Restart=on-failure brings up a replacement after destroy's stop, which found none running.
+    await world.ctx.probe.exec("systemctl", ["--user", "start", world.unit]);
+    const replacement = world.pid();
+    expect(replacement).not.toBe(0);
+    const retired = await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined });
+    expect(world.manager.keys()).toContain(`systemctl --user disable --now ${world.unit}`);
+    expect(world.pid()).toBe(0);
+    expect(world.alive.has(replacement)).toBe(false);
+    expect(retired.remaining).toEqual([]);
   });
 
   it("macOS: booted out, the agent's file and the private file removed", async () => {
@@ -842,7 +911,7 @@ describe("rig destroy retires this home's registration with off's own steps, and
     const before = world.manager.keys().length;
     const retired = await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined });
     const ran = world.manager.keys().slice(before);
-    expect(ran).toContain(`systemctl --user disable ${world.unit}`);
+    expect(ran).toContain(`systemctl --user disable --now ${world.unit}`);
     expect(ran.filter((key) => key.includes("openrig-daemon.service") && /\b(disable|stop|mask)\b/.test(key))).toEqual([]);
     expect(retired).toEqual({ lines: [`Removed the systemd user unit ${world.unit} that started this home's daemon at login, and its private environment file.`, EARLIER_UNKNOWN_WORDS], remaining: [] });
   });

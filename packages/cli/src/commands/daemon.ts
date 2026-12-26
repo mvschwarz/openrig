@@ -699,7 +699,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
   cmd
     .command("restart")
     .description("Restart the daemon: through the OS manager when it runs the daemon (rig daemon startup on), else stop then start. Seats keep running")
-    .addHelpText("after", "\nUnder systemd: systemctl --user restart <unit>; under launchd: launchctl kickstart -k gui/<uid>/<label>.\nThe manager's daemon starts with the environment rig daemon startup on recorded, not this shell's; run\nrig daemon startup on again to record this shell's. With no manager: rig daemon stop (its checks and shutdown receipt),\nthen rig daemon start with no flags, which goes through the manager when one is on. A daemon that isn't running is started.\n")
+    .addHelpText("after", "\nUnder systemd: systemctl --user restart <unit>; under launchd: launchctl kill SIGTERM gui/<uid>/<label>, then\nlaunchctl kickstart once that daemon has gone (kickstart -k if it's still there after its shutdown budget).\nThe manager's daemon starts with the environment rig daemon startup on recorded, not this shell's; run\nrig daemon startup on again to record this shell's. With no manager: rig daemon stop (its checks and shutdown receipt),\nthen rig daemon start with no flags, which goes through the manager when one is on. A daemon that isn't running is started.\n")
     .action(async () => {
       try {
         const { configStartOptions } = await import("../daemon-auto-start.js");

@@ -111,7 +111,8 @@ export interface DaemonManager {
   start(): Promise<void>;
   /** A stop it won't undo: systemctl --user stop, not waiting; launchctl bootout. Throws with words. */
   stop(): Promise<void>;
-  /** systemctl --user restart, not waiting; launchctl kickstart -k. Throws with words. */
+  /** systemctl --user restart, not waiting; launchctl kill SIGTERM, then a start once that daemon has gone (kickstart -k
+   *  if it outlives its shutdown budget). Throws with words. */
   restart(): Promise<void>;
   /** When a daemon stopped through it comes back, in words. */
   afterStop: string;
@@ -2122,8 +2123,8 @@ export interface RestartedDaemon {
   stop?: StopReport;
 }
 
-/** `rig daemon restart`: through the OS manager when it runs the daemon (systemctl --user restart, launchctl kickstart -k),
- *  else `rig daemon stop` then `rig daemon start`. The tmux server and its seats keep running either way. */
+/** `rig daemon restart`: through the OS manager when it runs the daemon (systemctl --user restart; under launchd SIGTERM,
+ *  then a start), else `rig daemon stop` then `rig daemon start`. The tmux server and its seats keep running either way. */
 export async function restartDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<RestartedDaemon> {
   const status = await getDaemonStatus(deps);
   if (status.state === "stopped" || status.state === "stale") return { started: await startDaemon(opts, deps), how: "start" };

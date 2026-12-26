@@ -563,7 +563,6 @@ export function compareToInstall(run: RegisteredRun, deps: Pick<StartupProbeDeps
   // The daemon opens a relative path from its working directory: under either manager that's the user's home (the agent's
   // WorkingDirectory, a user unit's default), not the directory this command runs in. This install's is already anchored
   // where `rig daemon startup on` runs.
-  const resolveDb = (file: string, base: string) => (file.trim() === "" || file.trim() === ":memory:" ? file : path.resolve(base, file));
   // The file each one opens, as the system resolves the path: a ".." after a symbolic link goes up from where the link
   // points, which path.resolve (collapsing it first) doesn't follow. A file not there yet is its folder's, plus its name.
   const opens = (file: string, base: string): string => {
@@ -576,9 +575,13 @@ export function compareToInstall(run: RegisteredRun, deps: Pick<StartupProbeDeps
     return folder !== path.dirname(joined) ? path.join(folder, path.basename(joined)) : path.resolve(joined);
   };
   if (db === undefined) unread.push("OPENRIG_DB");
-  else if (opens(db, deps.userHome) !== opens(install.db, process.cwd())) {
-    const opened = resolveDb(db, deps.userHome);
-    differences.push(`database: it uses ${db}${opened !== db ? ` (${opened}, from the user's home, where the manager starts it)` : ""}; this home's db.path is ${install.db}`);
+  else {
+    // The message names the file it opens, the one compared: a relative path opens from the user's home.
+    const opened = opens(db, deps.userHome);
+    if (opened !== opens(install.db, process.cwd())) {
+      const from = path.isAbsolute(db.trim()) ? "" : ", from the user's home, where the manager starts it";
+      differences.push(`database: it uses ${db}${opened !== db ? ` (it opens ${opened}${from})` : ""}; this home's db.path is ${install.db}`);
+    }
   }
   // The bind host, as the daemon reads OPENRIG_BIND_HOST (blank is unset): a start through the manager checks the daemon's
   // listeners where this home's config says they are.
