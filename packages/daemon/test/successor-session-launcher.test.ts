@@ -1062,7 +1062,7 @@ describe("SuccessorSessionLauncher", () => {
       onPaneCreated: () => {}, staged: { prepare: async () => [] } });
 
     it("an idle pwsh is blank, so a runtime switch's successor starts", async () => {
-      getPaneCommand.mockResolvedValue("pwsh");
+      // The pane reads as the loader's name, so only the process read can say it's blank.
       const res = await stage();
       expect(res.ok).toBe(true);
       expect(launchHarness).toHaveBeenCalledTimes(1);
@@ -1091,10 +1091,9 @@ describe("SuccessorSessionLauncher", () => {
 
     it("a process under the shell isn't blank, even outside its console: refused, and nothing is started there", async () => {
       tables = [[pwsh, row(600, 500, String.raw`C:\tools\node.exe`, 2, " x.js")]];
-      getPaneCommand.mockResolvedValue("pwsh");
       const res = await stage();
       expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
-      expect((res as { message: string }).message).toContain("running pwsh, not a blank shell");
+      expect((res as { message: string }).message).toContain("running powershell, not a blank shell");
       expect(launchHarness).not.toHaveBeenCalled();
     });
 
