@@ -49,6 +49,8 @@ export const WHY = Object.freeze({
   held: "This agent is held on the network: its name doesn't fit the network's naming rule (pod-seat, one dash, lowercase letters and digits), so it takes no network work until it's renamed in its rig.",
   // A binding that hasn't learned the hub's ids for its agent yet (its connection and network): nothing to rename.
   waiting: "This agent is still waiting for the network's ids for it (its connection and network), so it takes no network work yet. OpenRig keeps checking.",
+  // A pinned network with no binding of its own here, while another binding hasn't learned its network yet: it may or may not be this one.
+  unverified: "This machine is still setting up a network connection, and it isn't confirmed yet whether it's this network. OpenRig keeps checking.",
 });
 
 const text = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
@@ -159,8 +161,15 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const list = r?.status === 200 ? (Array.isArray(r.body) ? r.body : r.body?.bindings) : null;
     if (!Array.isArray(list)) return { why: WHY.unreachable, unread: true };
     const valid = list.filter((b) => b && typeof b.id === "string");
-    const usable = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned)) : valid;
+    // A pinned network: its own bindings, as confirmed. Only when it has none here, an active binding still waiting for its ids (no
+    // network yet) stands in, so it reads as waiting, never as "not on this machine"; it never displaces the pin's own (an ended one
+    // included), and another network's known binding is never shown.
+    const own = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned)) : valid;
+    const usable = pinned && !own.length && !/^netb-/.test(pinned) ? valid.filter((b) => networkOf(b) === null && b.state === "active") : own;
     if (pinned && !usable.length) return { why: WHY.pinnedMissing, none: true };
+    // Standing in for a pin with none of its own: the waiting state, said as unverified, with none of that binding's own diagnostics (its
+    // held reason or last error, which can name a local file) until it's confirmed as the pinned network's.
+    if (pinned && !own.length) return { why: WHY.unverified, held: true, unverified: true };
     // An active binding that isn't a network to show is shown as it is, and never reads as no network:
     // - held: Core marks it (`held`: its seat's name breaks the network's naming rule), in Core's words;
     // - waiting: it hasn't learned the hub's ids for its agent yet (its connection and network), whatever its seat looks like (a seat
@@ -194,7 +203,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
     if (held) return { why: heldWords(held), held: true };
     if (kept.length > 1) return { why: kept.some((b) => keptOf(b).held) ? WHY.held : WHY.waiting, held: true };
     // An ended binding (revoked or disconnected): the supported unavailable state, naming its network so the page stays on it.
-    const ended = usable.find((b) => lead && b.localSession === lead) ?? (usable.length === 1 ? usable[0] : null);
+    // The newest one that knows its network, never the oldest by list order (a revoked pre-0.8.2 binding beside a newer one).
+    const newest = (list) => [...list].sort((x, y) => (networkOf(y) ? 1 : 0) - (networkOf(x) ? 1 : 0) || String(y.updatedAt ?? "").localeCompare(String(x.updatedAt ?? "")))[0] ?? null;
+    const leads = usable.filter((b) => lead && b.localSession === lead);
+    const ended = leads.length ? newest(leads) : (usable.length === 1 ? usable[0] : null);
     return ended ? { why: WHY.notActive, ended: { state: text(ended.state, 20), network: { id: networkOf(ended) }, at: iso(ended.updatedAt) } } : { why: WHY.none, none: true };
   }
 
