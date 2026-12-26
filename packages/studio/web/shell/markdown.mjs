@@ -73,29 +73,47 @@ export const BARE_TITLE = "\uE000";
 // prose around it still links.
 const BARE_PATH = /(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/gm;
 /**
- * Where Marked's code is in `src`: { spans: [start, end) for each line of each code, codespan and html token, found in document order (the
- * lexer's walk), each from where the last one ended; inside a blockquote or list item a token's lines lose their prefix, so each line is
- * found on its own), whole: the raw text of any token a line of which couldn't be found, whose paths then stay as written everywhere (never
- * a link inside code) }. null when it can't be lexed. @param {string} src
+ * Where Marked's code is in `src`, from the lexer's tokens themselves: every token, prose included, takes its own place in the text in
+ * document order, so a code line is found only after everything before it (never the same words earlier in prose). A token's lines are
+ * looked for one by one from where its earlier sibling ended, within its parent's place (inside a blockquote or list item a child's lines
+ * lose their prefix, so each line is found on its own). -> { spans: [start, end) for each line of each code, codespan and html token,
+ * whole: the raw text of a code token that couldn't be placed, whose paths then stay as written everywhere }, or null when it can't be lexed.
+ * @param {string} src
  */
 const codeSpans = (src) => {
-  try {
-    const p = new M.Marked({ gfm: true }), spans = /** @type {[number, number][]} */ ([]), whole = /** @type {string[]} */ ([]);
-    let at = 0;
-    p.walkTokens(p.lexer(src), (t) => {
-      if (t.type !== "code" && t.type !== "codespan" && t.type !== "html") return;
-      const raw = String(t.raw ?? ""), found = /** @type {[number, number][]} */ ([]);
-      let from = at;
-      for (const line of raw.split("\n")) {
-        if (!line.trim()) continue;
-        const j = src.indexOf(line, from);
-        if (j < 0) { whole.push(raw); return; }
-        found.push([j, j + line.length]); from = j + line.length;
+  const spans = /** @type {[number, number][]} */ ([]), whole = /** @type {string[]} */ ([]);
+  const CODE = new Set(["code", "codespan", "html"]);
+  /** The token's lines placed from `from` within [from, hi): their spans, or null when one isn't there. */
+  const place = (/** @type {string} */ raw, /** @type {number} */ from, /** @type {number} */ hi) => {
+    const out = /** @type {[number, number][]} */ ([]);
+    let at = from;
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      const j = src.indexOf(line, at);
+      if (j < 0 || j + line.length > hi) return null;
+      out.push([j, j + line.length]); at = j + line.length;
+    }
+    return out;
+  };
+  /** Each token's children: its inline or block tokens, a list's items, a table's cells. */
+  const kids = (/** @type {any} */ t) => [...(Array.isArray(t?.tokens) ? t.tokens : []), ...(Array.isArray(t?.items) ? t.items : []),
+    ...(Array.isArray(t?.header) ? t.header.flatMap((/** @type {any} */ c) => c?.tokens ?? []) : []),
+    ...(Array.isArray(t?.rows) ? t.rows.flatMap((/** @type {any} */ r) => (r ?? []).flatMap((/** @type {any} */ c) => c?.tokens ?? [])) : [])];
+  const walk = (/** @type {any[]} */ tokens, /** @type {number} */ lo, /** @type {number} */ hi) => {
+    let at = lo;
+    for (const t of tokens) {
+      const raw = String(t?.raw ?? ""), got = raw ? place(raw, at, hi) : [];
+      if (!got) {   // not placed: a code token's paths stay as written everywhere; any other's children are looked for from here
+        if (CODE.has(t?.type)) whole.push(raw); else walk(kids(t), at, hi);
+        continue;
       }
-      spans.push(...found); at = from;
-    });
-    return { spans, whole };
-  } catch { return null; }
+      if (CODE.has(t.type)) spans.push(...got);
+      if (got.length) { walk(kids(t), got[0][0], got[got.length - 1][1]); at = got[got.length - 1][1]; }
+      else walk(kids(t), at, hi);
+    }
+  };
+  try { const p = new M.Marked({ gfm: true }); walk(p.lexer(src), 0, src.length); return { spans, whole }; }
+  catch { return null; }
 };
 export const withPaths = (text, found, keep = () => false) => {
   const src = String(text ?? ""), code = codeSpans(src);

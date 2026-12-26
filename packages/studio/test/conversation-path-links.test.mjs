@@ -174,3 +174,12 @@ test("the same path in code and in the sentence after it: the command stays lite
   });
 });
 
+// Code is placed by where its token is in the text, never by the first matching words: the same text in earlier prose isn't the code.
+test("an indented code line whose text also appears in the prose before it: the prose links, the code stays literal", async () => {
+  const P = "/home/ana/seed-swap/index.html";
+  const out = await markdown(`Your page is    ${P}\n\n    ${P}\n`, { ctx, pathLinks: true });
+  assert.match(out, /<p>Your page is\s+<a class="lnkin" href="\/files\/seed-swap\/index\.html">index\.html in Seed swap<\/a><\/p>/, out);
+  assert.match(out, /<pre><code>\/home\/ana\/seed-swap\/index\.html\n?<\/code><\/pre>/, out);
+  assert.doesNotMatch(out, /<code>[^<]*\]\(/, "nothing made a link inside the code");
+});
+
