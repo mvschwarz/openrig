@@ -76,6 +76,12 @@ test("a turn that closes a row and also says something to the person stays on th
   // A sentence that names an id but isn't recognisably a row action shows: when the card can't tell, it shows.
   const due = "The payment for qitem-parked-unclaimed-0000abcd is due today.";
   assert.equal(saysOf([said("Nothing is due today."), said(due)]).says, sayOf(due), "the deadline is the line");
+  // A row action with anything else in the sentence shows: only an exact bare row action is passed over.
+  for (const t of ["I closed qitem-parked-unclaimed-0000abcd, but the server crashed.", "I closed qitem-parked-unclaimed-0000abcd, should we deploy",
+    "I closed qitem-parked-unclaimed-0000abcd and the site is ready.", "Marked qitem-parked-unclaimed-0000abcd done after the deploy crashed.",
+    "Sent qitem-parked-unclaimed-0000abcd to accounting, due Friday.", "Closed qitem-parked-unclaimed-0000abcd: the site is live.",
+    "Sent qitem-parked-unclaimed-0000abcd to the lead, should I wait"])
+    assert.equal(saysOf([work, said(t)]).says, sayOf(t), t);
   // Queue chatter that's recognisably a row action and says nothing more is passed over.
   for (const t of ["Sent qitem-parked-unclaimed-0000abcd to the lead.", "Created qitem-parked-unclaimed-0000abcd for QA."])
     assert.equal(saysOf([work, said(t)]).says, "The label page is built: four cards on one Letter page.", t);
