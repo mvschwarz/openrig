@@ -41,7 +41,7 @@ const NAME = /(?:^|; )name ([^;\x00-\x1f\x7f]{1,60})(?=$|;)/;
 export const UNNAMED_MACHINE = "Unnamed machine";
 export const nameOf = (notes) => { const m = NAME.exec(String(notes ?? "")); const n = m ? m[1].trim() : ""; return n || null; };
 // The directory's Hosted records and every network Core holds a directory for, kept on the list's value under symbols (JSON never sends them).
-const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks");
+const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), UNROUTED_NETS = Symbol("each unrouted machine's networks");
 /** The network's Hosted machines by name. When Core holds directories for several networks and the one this Studio shows is among them,
  *  only that network's (a Mac in network A, with a Hosted machine, and B, without, named A's on B too); otherwise all of them.
  *  @param {{ net: string | null, name: string }[]} recs @param {Set<string>} nets @param {string | null} desk */
@@ -49,6 +49,10 @@ export const hostedNames = (recs, nets, desk) => {
   const pick = desk && nets.size > 1 && nets.has(desk) ? recs.filter((x) => x.net === desk) : recs;
   return [...new Set(pick.map((x) => x.name))].slice(0, 10);
 };
+/** The unrouted machines of the shown network, by the same rule as hostedNames: with several networks and the shown one among them, only
+ *  those one of whose directory entries names it; otherwise all. */
+export const unroutedIn = (/** @type {any[]} */ list, /** @type {Map<string, Set<string>> | undefined} */ netsOf, /** @type {Set<string>} */ nets, /** @type {string | null} */ desk) =>
+  desk && nets.size > 1 && nets.has(desk) ? list.filter((m) => netsOf?.get(m.id)?.has(desk)) : list;
 export const LIST_MS = 15_000;          // home's list is reused this long (Core probes each machine on every list read)
 export const AGENTS_MS = 15_000;        // a machine's agents are reused this long (5 s missed on every tab switch; the list is 15 s too)
 export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
@@ -308,17 +312,21 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       // The network's other machines this Core has no route to yet (Core's unrouted directory entries: a Hosted machine, a member's computer):
       // listed apart from the machines, so readers of a machine's agents never ask for theirs, and only Agents shows them, with what the
       // network knows (any Studio shows the whole team). One per machine: a routed entry for the same machine already claimed its record.
+      // Each one's networks (every directory entry for it), so a Studio showing one network lists only that network's machines (handle, below).
       const routedIds = new Set(out.map((m) => m.machineId).filter(Boolean));
-      const unrouted = [];
+      const unrouted = [], netsOf = new Map();
       for (const h of r.body.hosts) {
-        if (!h || h.status !== "unrouted" || h.self === true || typeof h.machineId !== "string" || !HOST_ID.test(h.machineId) || routedIds.has(h.machineId)) continue;
+        if (!h || h.status !== "unrouted" || h.self === true || typeof h.machineId !== "string" || !HOST_ID.test(h.machineId)) continue;
         const recsOf = Array.isArray(h.directory) ? h.directory.filter((d) => d && typeof d === "object") : [];
+        const its = recsOf.map((d) => d.networkId).filter((n) => typeof n === "string" && n);
+        if (netsOf.has(h.machineId)) { for (const n of its) netsOf.get(h.machineId).add(n); continue; }
+        if (routedIds.has(h.machineId)) continue;
         const name = (typeof h.name === "string" ? h.name : "").replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60);
-        routedIds.add(h.machineId);
+        routedIds.add(h.machineId); netsOf.set(h.machineId, new Set(its));
         unrouted.push({ id: h.machineId, machineId: h.machineId, name: name || UNNAMED_MACHINE, ...(name ? {} : { unnamed: true }), kind: recsOf.some((d) => d.kind === "hosted") ? "hosted" : "own" });
         if (unrouted.length >= MAX_MACHINES) break;
       }
-      const value = { machines: out, ...(unrouted.length ? { unrouted } : {}), ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
+      const value = { machines: out, ...(unrouted.length ? { unrouted } : {}), ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [UNROUTED_NETS]: netsOf };
       list = { at: now(), value };
       return value;
     })().finally(() => { listFlight = null; }));
@@ -377,10 +385,12 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     if (sub === "") {
       const v = await machines(get);
       // The Hosted names of the network this Studio shows (host.mjs: its network binding's id; unknown is null, and then every network's).
+      // The network's unrouted machines likewise: only the shown network's (a machine none of whose entries names it is left out then).
       const desk = typeof deskNetwork === "function" && v?.[NETS]?.size > 1 ? await Promise.resolve().then(deskNetwork).catch(() => null) : null;
       if (!desk || !v?.[HOSTED]) return json(200, v), true;
-      const { hostedInNetwork: _all, ...rest } = v, names = hostedNames(v[HOSTED], v[NETS], typeof desk === "string" ? desk : null);
-      return json(200, { ...rest, ...(names.length ? { hostedInNetwork: names } : {}) }), true;
+      const { hostedInNetwork: _all, unrouted: _u, ...rest } = v, names = hostedNames(v[HOSTED], v[NETS], typeof desk === "string" ? desk : null);
+      const unrouted = unroutedIn(v.unrouted ?? [], v[UNROUTED_NETS], v[NETS], typeof desk === "string" ? desk : null);
+      return json(200, { ...rest, ...(unrouted.length ? { unrouted } : {}), ...(names.length ? { hostedInNetwork: names } : {}) }), true;
     }
     if (!HOST_ID.test(am[1])) return json(404, { ok: false, why: WORDS.unknown }), true;
     const r = await agents(get, am[1]);
