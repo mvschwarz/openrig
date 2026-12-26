@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { arrangeSessions, dropLeakedHolds, type NativeSwitch } from "./psmux-switch.js";
+import { arrangeSessions, dropLeakedHolds, NativeSwitchError, type NativeSwitch } from "./psmux-switch.js";
 import { mkdir as fsMkdir } from "node:fs/promises";
 import { basename as pathBaseName, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path";
 import { promisify } from "node:util";
@@ -114,7 +114,8 @@ export class PsmuxAdapter extends TmuxAdapter {
       if (result.retiring) this.freshManaged.set(pair.staging, { nodeId: pair.node, pane: result.retiring });
       return { ok: true as const, pane: result.current };
     } catch (error) {
-      return { ok: false as const, message: (error as Error).message };
+      // Only the exchange sends renames; a refusal before it changed nothing.
+      return { ok: false as const, message: (error as Error).message, renamed: error instanceof NativeSwitchError && error.renamed };
     }
   }
 

@@ -37,7 +37,8 @@ function fixture() {
   mkdirSync(servers);
   const file = (name: string, extension: string) => join(registry, `test__${name}.${extension}`);
   type Markers = Record<string, string | Record<string, string>>;
-  const flags = { fail: 0, count: 0, attached: 0, wrong: false, badPid: false, refuse: 0,
+  const flags = { fail: 0, late: 0, count: 0, attached: 0, wrong: false, badPid: false, refuse: 0,
+    landing: undefined as (() => void) | undefined,
     gaps: [] as Markers[], readHeld: [] as Markers[], settled: [] as Markers[] };
   const publish = (name: string, id: number) => {
     writeFileSync(file(name, "pid"), `${100 + id}:${born}`);
@@ -54,7 +55,7 @@ function fixture() {
   }));
   const io = {
     registry: registry as string | null, owner: "home-a", check() {}, address,
-    settle: async () => { flags.settled.push(markers()); },
+    settle: async () => { flags.settled.push(markers()); flags.landing?.(); flags.landing = undefined; },
     exists: async (name: string) => {
       if (flags.count) flags.readHeld.push(markers());
       return entries.has(name);
@@ -74,15 +75,20 @@ function fixture() {
       if (++flags.count === flags.refuse) return "switch-refused";
       const dest = args[5]!.split(" ")[1]!;
       if (entries.has(dest)) throw new Error("occupied");
-      // psmux deletes the old .port before it writes the new one. In that gap its reaper kills a server older than
-      // 10 s that servers\ claims, and the server may rewrite its claim at any moment.
-      rmSync(file(name, "port"), { force: true });
-      rmSync(file(name, "pid"), { force: true });
-      claim(100 + entry.id);
-      flags.gaps.push(markers());
-      publish(dest, entry.id);
-      entries.set(dest, entry);
-      entries.delete(name);
+      const land = () => {
+        // psmux deletes the old .port before it writes the new one. In that gap its reaper kills a server older than
+        // 10 s that servers\ claims, and the server may rewrite its claim at any moment.
+        rmSync(file(name, "port"), { force: true });
+        rmSync(file(name, "pid"), { force: true });
+        claim(100 + entry.id);
+        flags.gaps.push(markers());
+        publish(dest, entry.id);
+        entries.set(dest, entry);
+        entries.delete(name);
+      };
+      // psmux answered this rename before making it, and the reply was lost: it lands during the next wait.
+      if (flags.count === flags.late) { flags.landing = land; throw new Error("reply lost"); }
+      land();
       if (flags.count === flags.fail) throw new Error("reply lost");
       return "";
     },
@@ -103,12 +109,42 @@ describe("Windows session exchange", () => {
   it.each([1, 2, 3])("recovers after losing reply %i without a second exchange", async fail => {
     const { entries, io, flags } = fixture();
     flags.fail = fail;
-    await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("reply lost");
+    const commit = arrangeSessions(pair, "commit", io);
+    await expect(commit).rejects.toThrow("reply lost");
+    // The caller must undo it: a rename was sent.
+    await expect(commit).rejects.toMatchObject({ renamed: true });
     await arrangeSessions(pair, "rollback", io);
     await arrangeSessions(pair, "rollback", io);
     expect(entries.get(canonical)!.gen).toBe("first");
     expect(entries.get(staging)!.gen).toBe("second");
     expect(entries.size).toBe(2);
+  });
+  it("reads again after its wait, and undoes a rename psmux answered before making it that landed meanwhile", async () => {
+    const { entries, io, flags } = fixture();
+    flags.late = 1;
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("reply lost");
+    // Not landed yet: the rollback finds the original order first.
+    expect(entries.get(canonical)!.gen).toBe("first");
+    expect(await arrangeSessions(pair, "rollback", io)).toEqual({ current: pair.oldPane, retiring: pair.nextPane });
+    expect(entries.get(canonical)?.gen).toBe("first");
+    expect(entries.get(staging)?.gen).toBe("second");
+    expect(entries.size).toBe(2);
+  });
+  it("puts the predecessor back when the successor exited after the last rename", async () => {
+    const { entries, io } = fixture();
+    await arrangeSessions(pair, "commit", io);
+    entries.delete(canonical);
+    expect(await arrangeSessions(pair, "rollback", io)).toEqual({ current: pair.oldPane, retiring: null });
+    expect([...entries.keys()]).toEqual([canonical]);
+    expect(entries.get(canonical)!.gen).toBe("first");
+  });
+  it.each(["rollback", "finish"] as const)("accepts an attached seat when its %s has nothing to rename", async direction => {
+    const { io, flags } = fixture();
+    if (direction === "finish") await arrangeSessions(pair, "commit", io);
+    const renames = flags.count;
+    flags.attached = 1;
+    expect(await arrangeSessions(pair, direction, io)).toEqual({ current: pair.oldPane, retiring: pair.nextPane });
+    expect(flags.count).toBe(renames);
   });
   it("finishes forward after commit, including a predecessor already retired", async () => {
     const { entries, io } = fixture();
@@ -125,14 +161,18 @@ describe("Windows session exchange", () => {
     if (fault === "node") flags.wrong = true;
     if (fault === "temporary") entries.set(staging + "-hold", { gen: "third", id: 3 });
     if (fault === "guard") io.check = () => { throw new Error("lost lease"); };
-    await expect(arrangeSessions(fault === "pane" ? { ...pair, oldPane: pair.nextPane } : pair, "commit", io)).rejects.toThrow();
+    const commit = arrangeSessions(fault === "pane" ? { ...pair, oldPane: pair.nextPane } : pair, "commit", io);
+    // Nothing was renamed, so the caller has nothing to undo.
+    await expect(commit).rejects.toMatchObject({ renamed: false });
     expect(flags.count).toBe(0);
     expect(markers()).toEqual(bothClaimed);
   });
   it("refuses before renaming when psmux's data folder isn't known", async () => {
     const { io, flags } = fixture();
     io.registry = null;
-    await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("psmux's data folder");
+    const commit = arrangeSessions(pair, "commit", io);
+    await expect(commit).rejects.toThrow("psmux's data folder");
+    await expect(commit).rejects.toMatchObject({ renamed: false });
     expect(flags.count).toBe(0);
   });
   it("recovers the parked predecessor if the successor exited after confirmation", async () => {
@@ -159,7 +199,8 @@ describe("psmux reaping during the exchange", () => {
     const { io, flags, markers } = fixture();
     await arrangeSessions(pair, "commit", io);
     expect(flags.gaps).toEqual(Array(3).fill(bothHeld));
-    expect(flags.readHeld).toEqual(Array(9).fill(bothHeld));
+    // Three reads after each rename, and three more after the wait: all held.
+    expect(flags.readHeld).toEqual(Array(12).fill(bothHeld));
     expect(flags.settled).toEqual([bothHeld]);
     // Each server writes its own claim again within 5 s of its folder going.
     expect(markers()).toEqual({});

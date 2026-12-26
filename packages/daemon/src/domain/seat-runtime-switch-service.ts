@@ -24,6 +24,7 @@ import type { DiscoveryRepository } from "./discovery-repository.js";
 import type { QueueRepository } from "./queue-repository.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { PsmuxAdapter } from "../adapters/psmux.js";
+import { parkingName } from "../adapters/psmux-switch.js";
 import type { RuntimeAdapter, PreparedInput } from "./runtime-adapter.js";
 import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
@@ -763,7 +764,8 @@ export class SeatRuntimeSwitchService {
       : await tmux.swapRuntimeSwitchPanes({ nodeId: node.id, stagingSession: row.staging_session, canonicalSession: sessionName,
       canonicalPane: ctx.predecessorPane, stagedPane: successorPane! });
     if (!swapped.ok) {
-      if (native) {
+      // Refused before any rename (an attached seat, say), the sessions are as they were: the switch just stops.
+      if (native && "renamed" in swapped && swapped.renamed) {
         // A rename can succeed before its reply is lost. Never retire an
         // occupant by the staging name until the original order is proved.
         const restored = await native.arrangeSwitch(pair, "rollback");
@@ -796,6 +798,9 @@ export class SeatRuntimeSwitchService {
       return abandon(`The commit failed: ${(error as Error).message}.`);
     }
     tmux.deliveryGuard?.rebindLifecycle(node.id);
+    // psmux addresses a pane by its session's name: the renamed successor is still the fresh pane its launch noted, as a
+    // swapped tmux pane keeps its id.
+    if (native) tmux.deliveryGuard?.noteFreshLifecyclePane(node.id, boundPane);
     for (const step of committed.afterCommit) { try { step(); } catch { /* the committed record is authoritative */ } }
     try { this.deps.activityOracle?.declareOccupantSwap(node.id, successorGeneration); } catch { /* the committed record is authoritative */ }
     for (const event of [...committed.notifications, committed.event]) this.deps.eventBus.notifySubscribers(event);
@@ -1104,8 +1109,13 @@ export class SeatRuntimeSwitchService {
       const settled = await native.arrangeSwitch({ node: nodeId, canonical: row.canonical_session, staging: row.staging_session,
         oldGeneration: row.predecessor_generation, nextGeneration: row.successor_generation,
         oldPane: row.predecessor_pane, nextPane: row.successor_pane }, row.committed_at ? "finish" : "rollback");
-      if (!settled.ok) return stuck(settled.message);
-      if (row.committed_at) committedPane = settled.pane;
+      if (!settled.ok) {
+        // Before commit, with neither of the switch's own sessions left (a restart took them, say), there is no rename to
+        // undo: the checks below decide, as on any other platform.
+        const left = row.committed_at ? [] : await Promise.all([row.staging_session, parkingName(row.staging_session)]
+          .map((name) => tmux.probeSession(name).then((probe) => probe.state, () => "unknown")));
+        if (row.committed_at || left.some((state) => state !== "absent")) return stuck(settled.message);
+      } else if (row.committed_at) committedPane = settled.pane;
     }
     let canonicalPane: string | null = null;
     let currentPanes: string[] | null = null;

@@ -13,6 +13,14 @@ export interface NativeSwitch {
   nextPane: string;
 }
 
+/** The temporary name the predecessor's session takes during the exchange. */
+export const parkingName = (staging: string) => staging + "-hold";
+
+/** An exchange that stopped. `renamed`: whether this call sent any rename, which can land even when its reply is lost. */
+export class NativeSwitchError extends Error {
+  constructor(message: string, readonly renamed: boolean) { super(message); }
+}
+
 interface Transport {
   check(temporary: string): void;
   exists(name: string): Promise<boolean>;
@@ -130,8 +138,8 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
   const { canonical, staging, node, oldGeneration, nextGeneration } = pair;
   if (!/^[a-zA-Z0-9_-]+@[a-zA-Z0-9_-]+$/.test(canonical) || !/^openrig-switch-[a-z0-9]{26}$/.test(staging)
       || !oldGeneration || !nextGeneration || oldGeneration === nextGeneration)
-    throw new Error("Unrecognized native switch names or generations.");
-  const parking = staging + "-hold";
+    throw new NativeSwitchError("Unrecognized native switch names or generations.", false);
+  const parking = parkingName(staging);
   const names = [canonical, staging, parking];
   const seen = new Map<string, string>();
   async function read(name: string) {
@@ -142,25 +150,26 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
     ]);
     const values = line.trim().split("|");
     if (values[0] !== name || owner !== node || !/^\$\d+$/.test(values[1] ?? "")
-        || !/^%\d+$/.test(values[4] ?? "") || ![2, 3, 5].every(i => /^[1-9]\d*$/.test(values[i] ?? ""))
-        || values.slice(6).join("|") !== "0|1|1")
-      throw new Error("Expected the exact detached single-pane session " + name);
+        || !/^%\d+$/.test(values[4] ?? "") || ![2, 3, 5].every(i => /^[1-9]\d*$/.test(values[i] ?? "")))
+      throw new Error("Unexpected native session " + name);
     const role = generation === oldGeneration ? "O" : generation === nextGeneration ? "N" : null;
     const pane = values[4]!;
     if (!role || (role === "O" ? io.address(canonical, pane) !== pair.oldPane : io.address(staging, pane) !== pair.nextPane))
       throw new Error("Unexpected native pane or generation for " + name);
-    const identity = values.slice(1).join("|");
+    // The server and its pane: a client attaching changes neither.
+    const identity = values.slice(1, 6).join("|");
     if (seen.has(role) && seen.get(role) !== identity) throw new Error("The server or pane changed during exchange.");
     seen.set(role, identity);
     return { role, pane, values };
   }
   const want = direction === "rollback" ? 0 : 3;
   let expected = direction === "commit" ? 0 : undefined;
-  if (!io.registry) throw new Error("psmux's data folder isn't an absolute path, so its servers couldn't be kept through the exchange.");
+  if (!io.registry) throw new NativeSwitchError("psmux's data folder isn't an absolute path, so its servers couldn't be kept through the exchange.", false);
   const registry = io.registry, servers = join(registry, "servers"), owner = staging + "." + io.owner;
-  let final = false;
+  let final = false, renamed = false, settled = false;
   try {
-    for (let step = 0; step <= moves.length; ++step) {
+    // Each rename, and a read after each wait, with room to undo a rename that lands during one.
+    for (let pass = 0; pass < 2 * (moves.length + 1); ++pass) {
       io.check(parking);
       final = false;
       const slots = await Promise.all(names.map(read));
@@ -170,17 +179,22 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
       final = ["ON-", "NO-", "O--", "N--"].includes(state);
       if (expected !== undefined && expected !== index) throw new Error("Unexpected runtime switch state " + state);
       if (index === want || (direction !== "commit" && state === states[want]![0] + "--")) {
+        // A rename psmux answered before making it may still land, sent here or for an earlier call: while this pair
+        // holds a server, wait, then read again.
+        if (!settled && (await heldBy(servers, owner)).length) { await io.settle(); settled = true; continue; }
         return { current: io.address(canonical, slots[0]!.pane),
           retiring: slots[1] ? io.address(staging, slots[1].pane) : null };
       }
-      // The staged process can exit between the two renames. If the exact
+      // The staged process can exit at any point of the exchange. If the exact
       // predecessor is the only survivor, put it back under its own name.
-      const loneOld = direction === "rollback" && state === "--O";
+      const loneOld = direction === "rollback" && (state === "--O" || state === "-O-");
       if ((!loneOld && index < 0) || direction === "finish") throw new Error("Cannot reconcile native sessions in state " + state);
       const forward = !loneOld && index < want;
-      const [a, b] = moves[loneOld ? 0 : forward ? index : index - 1]!;
-      const [from, to] = forward ? [a, b] : [b, a];
+      const [a, b] = loneOld ? [state.indexOf("O"), 0] as const : moves[forward ? index : index - 1]!;
+      const [from, to] = forward || loneOld ? [a, b] : [b, a];
       const values = slots[from]!.values;
+      // Only a detached session with one pane is renamed.
+      if (values.slice(6).join("|") !== "0|1|1") throw new Error("Expected the exact detached single-pane session " + names[from]);
       const condition = fields.map((f, i) => "#{==:#{" + f + "}," + values[i] + "}")
         .reduceRight((right, left) => "#{&&:" + left + "," + right + "}");
       const bodies = await pidBodies(registry);
@@ -188,19 +202,24 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
         await hold(servers, pid, owner, recordFor(bodies, pid));
       io.check(parking);
       final = false;
+      const before = renamed;
+      renamed = true;
+      settled = false;
       const result = await io.run(["-t", "=" + names[from], "if-shell", "-F", condition,
         "rename-session " + names[to], "display-message -p switch-refused"]);
-      if (result.includes("switch-refused")) throw new Error("The native session changed before rename.");
+      if (result.includes("switch-refused")) { renamed = before; throw new Error("The native session changed before rename."); }
       expected = loneOld ? undefined : index + (forward ? 1 : -1);
     }
     throw new Error("Incomplete native session exchange.");
+  } catch (error) {
+    throw new NativeSwitchError((error as Error).message, renamed);
   } finally {
     // In any other order a rename may still land: the holds stay until this pair's recovery reads a final one. In a
     // final order they go, including any this call placed before a hold or the lease failed.
     if (final) {
       const held = await heldBy(servers, owner);
       // Even with no rename sent here: one psmux queued for an earlier call may still be landing.
-      if (held.length) await io.settle();
+      if (held.length && !settled) await io.settle();
       for (const pid of held) await unhold(servers, pid, owner).catch(() => {});
     }
   }
