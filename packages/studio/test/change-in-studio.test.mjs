@@ -155,12 +155,17 @@ test("when it can't tell, it says so and keeps the forge link: a commit check th
   assert.deepEqual([b.ok, b.why, !!b.forge], [false, "This change couldn't be read just now.", true]);
 });
 
-test("git runs with lazy fetching off, so a partial clone can't fetch a missing object (git 2.45 and newer honour it)", async () => {
+test("git runs with lazy fetching off, so a partial clone can't fetch a missing object (git 2.45 and newer honour it)", async (t) => {
   const src = (await import("node:fs")).readFileSync(new URL("../server/places/lib/change.mjs", import.meta.url), "utf8");
   assert.match(src, /GIT_NO_LAZY_FETCH: "1"/);
   const { git: run } = await import("../server/places/lib/change.mjs");
-  const late = await run("/", ["--version"], { ms: 0 });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = run("/", ["--version"], { ms: 100 });
+  // Advance before yielding to child-process events; Git's speed is irrelevant.
+  t.mock.timers.tick(100);
+  const late = await pending;
   assert.equal(late.ok, false, "a git call past its time comes back not ok");
+  assert.equal(late.timedOut, true);
 });
 
 test("numstat: renames, binaries and plain files, NUL-separated", () => {
