@@ -212,6 +212,11 @@ export function createMachineFiles({ machines = machinesDefault } = {}) {
         }
       }
       if (!r) return json(503, { ok: false, why: MWORDS.unreachable(name) }), true;
+      // A missing file is that machine's own no. The media player's retry read needs these words too, not an empty byte response.
+      if (r.status === 404) {
+        await r.body?.cancel().catch(() => {});
+        return json(404, { ok: false, why: MWORDS.notHere(name) }), true;
+      }
       // Any other failure but its own 404 is not reached.
       if (!r.ok && r.status !== 206 && r.status !== 404) return json(503, { ok: false, why: MWORDS.unreachable(name) }), true;
       if ((!r.ok && r.status !== 206) || typeof bytes !== "function") { if (typeof noBytes === "function") noBytes(404); else { res.writeHead(404); res.end(); } return true; }

@@ -211,7 +211,7 @@ test("another machine's bytes: an open-ended range is one bounded chunk; a slow,
   answer = failed(403, { error: "read_through_path_not_allowed" });
   assert.deepEqual(await call("bytes=0-"), { status: 409, body: { ok: false, why: "Rosa's laptop's files need a newer OpenRig on this machine or on Rosa's laptop." } });
   answer = failed(404, { error: "not_found" });
-  assert.deepEqual(await call("bytes=0-"), { status: 404 }, "really not there: as before");
+  assert.deepEqual(await call("bytes=0-"), { status: 404, body: { ok: false, why: "This file isn't available on Rosa's laptop." } }, "really not there: still 404, with the reason the media retry read can show");
   // That machine answered, and said no: in its own words, as its other reads say them, never "couldn't be reached".
   answer = failed(400, { error: "path_escape" });
   assert.deepEqual(await call("bytes=0-"), { status: 404, body: { ok: false, why: "This file isn't available on Rosa's laptop." } });
