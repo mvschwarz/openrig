@@ -203,7 +203,9 @@ window.harness.run = async () => {
   check("agents as last seen aren't counted as working", sub() === LWORDS.allSub(5, 3, 0) && $('#main [data-filter="working"] .or-chip-count')?.textContent === "0", sub());
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("m:hosted-2") })), fresh(), again());
   await until(() => !!$("#main [data-location]"));
-  check("its Location page says it couldn't be read, and since when", /^Last seen \S/.test($("#main .v2-head .v2-sub")?.textContent ?? "") && !!$("#main .or-notice.stale")?.textContent.startsWith("Couldn't read hosted-2 at the last check. Showing what it had at "),
+  // The page's own words up to the time, so the check follows a rewording and never depends on the clock or locale.
+  const staleLead = LWORDS.staleNote("hosted-2", "\u0000").split("\u0000")[0];
+  check("its Location page says it can't be reached, and since when", /^Last seen \S/.test($("#main .v2-head .v2-sub")?.textContent ?? "") && !!$("#main .or-notice.stale")?.textContent.startsWith(staleLead),
     `${$("#main .v2-head .v2-sub")?.textContent} / ${$("#main .or-notice")?.textContent}`);
   H.agents["hosted-2"] = live;   // not forgotten: a last-seen answer was never kept, so the next page reads it again
   await place.main(main(), R(agentsLink({ view: "table" })), fresh(), again());
@@ -213,7 +215,8 @@ window.harness.run = async () => {
   H.agents["hosted-2"] = { machine: { id: "hosted-2", name: "hosted-2" }, agents: [], why: "hosted-2 couldn't be reached just now." }; reset();
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("m:hosted-2") })), fresh(), again());
   await until(() => !!$("#main [data-location]"));
-  check("an unreachable machine's Location page says so", !!$("#main .or-notice.warn")?.textContent.includes("hosted-2 couldn't be reached just now."), main().textContent.slice(0, 300));
+  await until(() => !!$("#main .or-notice.warn")?.textContent.includes(LWORDS.cantReach("hosted-2")), 6000);
+  check("an unreachable machine's Location page says so", !!$("#main .or-notice.warn")?.textContent.includes(LWORDS.cantReach("hosted-2")), main().textContent.slice(0, 300));
   // A machine whose rigs couldn't be read (the server's unreadRigs, with no why) and a home list that failed are said.
   const laptop = H.agents.laptop;
   H.agents.laptop = { machine: { id: "laptop", name: "laptop" }, agents: [], unreadRigs: ["research", "ops"] }; reset();

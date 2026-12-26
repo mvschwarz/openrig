@@ -23,7 +23,7 @@ import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf
 import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
 import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
-import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
+import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, READ_TIME } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
 import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
@@ -184,6 +184,27 @@ if (globalThis.window?.addEventListener) {
   globalThis.window.addEventListener("focus", () => rereadAll(false));
   globalThis.document?.addEventListener?.("visibilitychange", () => { if (globalThis.document.visibilityState === "visible") rereadAll(false); });
 }
+/** How long a refresh of the other machines waits on any one read (the server bounds each by Core's own wait, well under this). */
+export const OTHERS_READ_MS = 45_000;
+/** How long a failed read keeps a machine's last good agents: as long as the server keeps them (server machines.mjs KEEP_MS). */
+export const KEEP_GOOD_MS = 10 * 60_000;
+/** Whether two entries are the same machine: a paired alias can be pointed at another machine, so where both know their directory id
+ *  (machineId), it must match; where either doesn't, the alias is all there is to go by. @param {any} a @param {any} b */
+const sameMachine = (a, b) => typeof a?.machineId !== "string" || typeof b?.machineId !== "string" || a.machineId === b.machineId;
+/** A machine's fresh read, or the last good one kept: a refresh that failed (a why and no agents) over agents read before keeps those
+ *  agents and services, with when they were read (lastSeen, so the page says "Showing what it had at"); a good read, empty or not, stands.
+ *  Only the same machine's (sameMachine), and only for KEEP_GOOD_MS after they were read.
+ *  @param {any} prev @param {any} o @param {string | undefined} goodAt */
+export function keepGood(prev, o, goodAt) {
+  if (!o?.why || o.unrouted || (Array.isArray(o.agents) && o.agents.length) || !Array.isArray(prev?.agents) || !prev.agents.length || prev.pending) return o;
+  if (!sameMachine(prev.machine, o.machine)) return o;
+  const at = typeof prev.lastSeen === "string" ? prev.lastSeen : goodAt;
+  if (!at || !(Date.now() - Date.parse(at) <= KEEP_GOOD_MS)) return o;
+  return { ...o, agents: prev.agents, ...(Array.isArray(prev.services) ? { services: prev.services } : {}), lastSeen: at };
+}
+/** When a good machine read was read: the server's read time (machines.mjs READ_TIME; a read served again from a cache keeps it), else now.
+ *  @param {any} o */
+export const goodTimeOf = (o) => typeof o?.[READ_TIME] === "string" ? o[READ_TIME] : new Date(Date.now()).toISOString();
 /** What has answered so far (null: not yet), the latest-read words, and the reads in flight. @param {any} ctx */
 function dataOf(ctx) {
   let d = shared.get(ctx.api);
@@ -203,25 +224,83 @@ function dataOf(ctx) {
     // unreachable, because only a stale one was read again).
     if (!noNetwork(ctx) && (force || d.net?.ok === false || d.net?.stale === true || (d.net && d.net.why && !d.net.notSetUp)))
       Promise.resolve(networkList(ctx)).then((v) => { if (v && typeof v === "object" && v.ok !== false) { d.net = v; bumpAll(); } }, () => {});
+    othersAgain();
+  };
+  // The other machines too, on the same visible-tab tick (any Studio shows the whole team, read live): an agent started or stopped on another
+  // machine shows without a reload. The reads are the kept ones (machines.mjs KEEP_MS), so this asks each machine at most once per KEEP_MS.
+  // Each machine is replaced as its read lands; a list that failed keeps the machines shown (never blanks them), and nothing that didn't change
+  // redraws.
+  // A refresh that fails for one machine keeps its last good agents (keepGood), said as of when they were read: goodAt is when each machine
+  // last read well here.
+  let othersFlight = /** @type {Promise<void> | null} */ (null);
+  /** @type {Map<string, string>} */ const goodAt = new Map();
+  const noteGood = (/** @type {any} */ o) => { if (o?.machine?.id && !o.why && !o.pending && !o.unrouted) goodAt.set(o.machine.id, goodTimeOf(o)); };
+  const prevOf = (/** @type {string} */ id) => (Array.isArray(d.others) ? d.others.find((/** @type {any} */ x) => x?.machine?.id === id) : undefined);
+  // How many refreshes have read the machine list well, whether or not it changed: once one has, its reads are newer than the first read's,
+  // whose final answer then never replaces them.
+  let listSets = 0;
+  // The machines the first read started from the last page's read (below); a refresh's own read of one ends that.
+  const seeded = new Set();
+  const othersAgain = () => {
+    if (othersFlight || !Array.isArray(d.others)) return;
+    const put = (/** @type {any} */ fresh) => {
+      if (!Array.isArray(d.others) || !fresh?.machine?.id) return;
+      const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === fresh.machine.id);
+      if (i < 0) return;
+      const o = keepGood(d.others[i], fresh, goodAt.get(fresh.machine.id)); noteGood(fresh); seeded.delete(fresh.machine.id);
+      if (JSON.stringify(d.others[i]) === JSON.stringify(o)) return;
+      const next = Object.assign([...d.others], d.others.listWhy ? { listWhy: d.others.listWhy } : {}); next[i] = o; d.others = next; bumpAll();
+    };
+    // Bounded: a read Studio never answers ends after OTHERS_READ_MS (its machine keeps its last good agents), so the next tick reads again.
+    // A list that read well is shown as soon as it lands: the machines it no longer lists go, and new ones come in as still reading, while
+    // the machines' own reads are out (one stalled read never holds another network's machines on the page). A failed list changes nothing.
+    const listed = (/** @type {any[]} */ ms, /** @type {string} */ why, /** @type {any[]} */ unrouted) => {
+      if (why || !Array.isArray(d.others)) return;
+      listSets++;
+      const next = ms.filter((m) => typeof m?.id === "string").map((m) => {
+        const p = prevOf(m.id);
+        return p && !p.unrouted && sameMachine(p.machine, m) ? p : { machine: { id: m.id, name: m.name }, agents: [], pending: true };
+      }).concat(unrouted);
+      if (!d.others.listWhy && JSON.stringify(next) === JSON.stringify(d.others)) return;
+      d.others = next; bumpAll();
+    };
+    const bound = new AbortController(), timer = setTimeout(() => bound.abort(), OTHERS_READ_MS);
+    othersFlight = otherMachinesAgents(ctx, bound.signal, put, listed).then((got) => {
+      if (!Array.isArray(got) || !Array.isArray(d.others)) return;
+      // The list's failure (listWhy) is compared on its own: JSON leaves an array's own properties out, so "[]" failing and "[]" read
+      // would look alike. A failed list keeps the machines shown and says so; a list read again clears it.
+      const why = String(/** @type {any} */ (got).listWhy ?? ""), was = String(/** @type {any} */ (d.others).listWhy ?? "");
+      if (why && d.others.length) { if (why !== was) { d.others = Object.assign([...d.others], { listWhy: why }); bumpAll(); } return; }
+      const o = Object.assign(got.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), why ? { listWhy: why } : {});
+      for (const x of got) noteGood(x);
+      if (why !== was || JSON.stringify(o) !== JSON.stringify(d.others)) { d.others = o; listSets++; bumpAll(); }
+    }, () => {}).finally(() => { clearTimeout(timer); othersFlight = null; });
   };
   // Each machine as its own read lands (one frozen machine held the whole page in Loading): the list first, each machine
   // "still reading" until it answers, then its agents. The final answer replaces them all.
   // A machine the last page already read starts from that read, never "still reading" again (every route change dropped
   // and rebuilt the other machines' rows while their reads were cached); its fresh answer replaces it when it lands.
-  const seeded = new Set();
   otherMachinesAgents(ctx, undefined, (o) => {
     if (!Array.isArray(d.others) || !o?.machine?.id) return;
     const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === o.machine.id);
-    if (i >= 0 && (d.others[i]?.pending || seeded.has(o.machine.id))) { seeded.delete(o.machine.id); const next = [...d.others]; next[i] = o; d.others = next; bumpAll(); }
-  }, (ms) => {
-    if (d.others !== null || !Array.isArray(ms) || !ms.length) return;
+    noteGood(o);
+    // A failed first read over a machine seeded from the last page keeps those agents (keepGood), as of their read.
+    if (i >= 0 && (d.others[i]?.pending || seeded.has(o.machine.id))) { seeded.delete(o.machine.id); const next = [...d.others]; next[i] = keepGood(d.others[i], o, goodAt.get(o.machine.id)); d.others = next; bumpAll(); }
+  }, (ms, _why, unrouted = []) => {
+    if (d.others !== null || !Array.isArray(ms) || (!ms.length && !unrouted.length)) return;
     const cached = new Map((Array.isArray(last.others) ? last.others : []).filter((/** @type {any} */ o) => typeof o?.machine?.id === "string").map((/** @type {any} */ o) => [o.machine.id, o]));
     d.others = ms.filter((m) => typeof m?.id === "string").map((m) => {
-      const was = cached.get(m.id);
-      if (was) { seeded.add(m.id); return was; }
+      // The same machine only (its alias may reach another now).
+      const c = cached.get(m.id), was = c && sameMachine(c.machine, m) ? c : undefined;
+      if (was) { seeded.add(m.id); if (!was.why && !was.pending && !goodAt.has(m.id)) goodAt.set(m.id, goodTimeOf(was)); return was; }
       return { machine: { id: m.id, name: m.name }, agents: [], pending: true };
-    }); bumpAll();
-  }).then((o) => { d.others = o; bumpAll(); }, () => { d.others = []; bumpAll(); });
+    }).concat(unrouted); bumpAll();
+  }).then((o) => {
+    // A refresh read the list since: what it read is newer than this answer, whose machines have already come in one by one above.
+    if (listSets) return;
+    const kept = Object.assign(o.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), /** @type {any} */ (o).listWhy ? { listWhy: /** @type {any} */ (o).listWhy } : {});
+    for (const x of o) noteGood(x); d.others = kept; bumpAll();
+  }, () => { if (!listSets) { d.others = []; bumpAll(); } });
   if (!noNetwork(ctx)) Promise.resolve(networkList(ctx)).then((v) => { d.net = v; bumpAll(); }, () => { d.net = { ok: false }; bumpAll(); });
   Promise.resolve(ctx.api("/api/places/needs/items")).then((v) => { d.needs = v; bumpAll(); }, () => {});
   // No "<N> waiting for it" on Studio's chat-agent cards in v1: Studio can count only its own requests, and a number
@@ -245,6 +324,8 @@ export function modelOf(ctx, d) {
 /** @type {{ roster: any, others: any, net: any }} */
 const last = { roster: null, others: null, net: null };
 /** Tests: forget the last answers, as a reload does. */
+/** Tests: the machine list's failure as the page holds it now ("" when none). @param {any} ctx */
+export const _othersListWhy = (ctx) => String(shared.get(ctx.api)?.others?.listWhy ?? "");
 export const _forgetLast = () => { last.roster = last.others = last.net = null; };
 
 // ---- the sidebar: the kit's tree ---------------------------------------------------------------------------------------------------------
@@ -665,8 +746,9 @@ export function sizeWords(/** @type {number} */ b) {
 const whenWords = (/** @type {string} */ iso) => { const d = new Date(iso); return d.toDateString() === new Date().toDateString() ? hhmm(iso) : dayMonth(d); };
 const tile = (/** @type {string} */ label, /** @type {any} */ value, /** @type {any} */ sub = nothing, /** @type {any} */ extra = nothing, /** @type {string} */ span = VWORDS.live) =>
   html`<div class="or-metric plain" data-metric=${label}><div class="or-metric-head">${label}<span class="or-metric-span">${span}</span></div><div class="or-metric-figure"><span class="or-metric-value">${value}</span>${sub === nothing ? nothing : html`<span class="or-metric-sub">${sub}</span>`}</div>${extra}</div>`;
-const noFigure = (/** @type {string} */ label, /** @type {string} */ words, /** @type {string} */ span = VWORDS.live) =>
-  html`<div class="or-metric unreported" data-metric=${label} data-reported="false"><div class="or-metric-head">${label}<span class="or-metric-span">${span}</span></div><div class="or-metric-figure"><span class="or-metric-none">${words}</span></div></div>`;
+// No figure, so nothing is live: no "live" over "Not reported" (a kept read, a machine that didn't answer, one still reading).
+const noFigure = (/** @type {string} */ label, /** @type {string} */ words, /** @type {string} */ span = "") =>
+  html`<div class="or-metric unreported" data-metric=${label} data-reported="false"><div class="or-metric-head">${label}${span ? html`<span class="or-metric-span">${span}</span>` : nothing}</div><div class="or-metric-figure"><span class="or-metric-none">${words}</span></div></div>`;
 /**
  * The three tiles for a machine location, from the page's read (undefined: reading; { ok: false }: it didn't answer; { ok, resources }).
  * Null is never shown as 0. samples: the CPU percents Studio kept while this page was open (the sparkline, only with two or more).
@@ -736,12 +818,17 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
       : html`<div class="or-notice band" role="status"><p>${notReachablePanel(l.name)}</p></div>${addresses.length ? html`<p class="v2-sub">${ADDRESSES_LINE} ${addresses.map((/** @type {any} */ a) => html`<button class="or-ref" type="button" data-copy=${a.url} aria-label=${`Copy ${a.url}`}>${a.url} ${trusted(icon("copy", { size: 11 }))}</button> `)}</p>` : nothing}`;
     return html`<div class="v2-page" data-location=${l.key}>${headTpl({ crumbs: up, kicker: LWORDS.location, ic: locIcon(l), title: html`${l.name}<span class="v2-titlesub"> · ${reachWords(r && r.state !== "reachable" ? r : null, l.theirs === true)}</span>` })}${panel}</div>`;
   }
-  if (l.kind === "hosted") return html`<div class="v2-page" data-location=${l.key}>${head(LWORDS.elsewhere(l.name))}${l.page ? html`<p><a class="or-btn" href=${l.page}>${LWORDS.openIt}</a></p>` : nothing}</div>`;
+  // A machine of the network this Studio can't read yet: what the network knows of its agents, said plainly, and its agents to talk to through
+  // the network (never its terminals, resources or a count from a read that didn't happen).
+  if (l.unrouted) return html`<div class="v2-page" data-location=${l.key} data-network-only>${head(html`<span class="or-status v2-state"><span class="or-dot unknown"></span>${LWORDS.seenThrough}</span>`)}<p class="v2-sub">${
+    l.rows.length ? LWORDS.networkOnly(l.name) : LWORDS.networkOnlyNone(l.name)}</p>${l.rows.length ? html`<section class="v2-section">${secHead(html`<b>${VWORDS.agentsHere}</b>`, LWORDS.agents(l.rows.length))}${gridTpl(l.rows, ctx, () => l.name, "default")}</section>` : nothing}</div>`;
   const machine = l.kind === "here" || l.kind === "machine";
   const status = l.kind === "here" ? html`<span class="or-status v2-state working"><span class="or-dot working"></span>${VWORDS.running}</span> · ${LWORDS.agents(l.rows.length)}`
     : l.readAt ? html`<span class="or-status v2-state"><span class="or-dot unknown"></span>${VWORDS.lastSeenAt(hhmm(l.readAt))}</span>`
     // A machine that dials in and isn't connected (refused, or never connected) isn't "Running" (the header used to say both).
-    : l.link === "refused" || l.link === "never-connected" || l.link === "down" ? html`<span class="or-status v2-state" data-link-state=${l.link}><span class="or-dot idle"></span>${VWORDS.notConnected}</span>` : machine ? html`<span class="or-status v2-state working"><span class="or-dot working"></span>${VWORDS.running}</span> · ${LWORDS.agents(l.rows.length)}` : LWORDS.agents(l.rows.length);
+    : l.link === "refused" || l.link === "never-connected" || l.link === "down" ? html`<span class="or-status v2-state" data-link-state=${l.link}><span class="or-dot idle"></span>${VWORDS.notConnected}</span>`
+    // Its read failed with nothing read before: not "Running · 0 agents" (a count from a failed read); the notice below says the rest.
+    : l.unreachable ? html`<span class="or-status v2-state" data-unreachable><span class="or-dot unknown"></span>${LWORDS.notReachable}</span>` : machine ? html`<span class="or-status v2-state working"><span class="or-dot working"></span>${VWORDS.running}</span> · ${LWORDS.agents(l.rows.length)}` : LWORDS.agents(l.rows.length);
   const rigs = machine ? rigsOf(l.rows, ctx.lead) : [];
   const rigTable = rigs.length ? html`<section class="v2-panel v2-rigs"><h2 class="v2-panelh">${VWORDS.rigs}</h2><div class="or-table-wrap"><table class="or-table dense"><tbody>${rigs.map((g) => {
     const c = stateCounts(g.rows), lead = g.rows.find((r) => r.id === ctx.lead) ?? g.rows.find((r) => r.pod === "lead");
@@ -750,7 +837,7 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
   const byKey = new Map(model.locations.map((/** @type {any} */ x) => [x.key, x]));
   const sched = l.kind === "here" ? scheduleLine({ zone: ctx.teamZone ?? null, hosted: hereSubOf(ctx) === LWORDS.hosted, change: ctx.cloud?.addHosted ?? "" }) : null;
   return html`<div class="v2-page" data-location=${l.key}>${head(status, o.herdr ?? nothing)}${sched ? html`<p class="v2-sub" data-team-tz>${sched.text}${sched.change ? html` <a class="or-link" href=${sched.change}>Change</a>` : nothing}</p>` : nothing}${l.readAt ? html`<div class="or-notice stale band" role="status"><p>${LWORDS.staleNote(l.name, hhmm(l.readAt))}</p></div>` : l.why ? html`<div class="or-notice warn band" role="status"><p>${l.why}</p></div>` : nothing}${
-    machine ? html`<div class="or-metrics v2-metrics">${l.readAt ? [VWORDS.cpu, VWORDS.memory, VWORDS.storage].map((x) => noFigure(x, RWORDS.notReported)) : resourceTiles(o.resources?.read, o.resources?.samples)}${agentsTile(l.rows)}</div>` : nothing}${
+    machine && !(l.unreachable && !l.readAt) ? html`<div class="or-metrics v2-metrics">${l.readAt ? [VWORDS.cpu, VWORDS.memory, VWORDS.storage].map((x) => noFigure(x, RWORDS.notReported)) : resourceTiles(o.resources?.read, o.resources?.samples)}${agentsTile(l.rows)}</div>` : nothing}${
     rigTable}${l.rows.length ? html`<section class="v2-section">${secHead(html`<b>${VWORDS.agentsHere}</b>`, LWORDS.agents(l.rows.length))}${gridTpl(l.rows, ctx, (r) => byKey.get(r.loc)?.name ?? "", "default")}</section>` : l.why ? nothing : html`<p class="v2-none">${VWORDS.none}</p>`}${
     // Forget (link.mjs forgetSlot): a linked machine only, filled once after the draw.
     l.kind === "machine" ? html`<div data-forget-machine></div>` : nothing}</div>`;
@@ -835,8 +922,9 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
     if (scope.kind === "loc") {
       const l = model.locations.find((x) => x.key === scope.loc);
       if (!l) { render(loading ? trusted(waiting(VWORDS.reading)) : html`<div class="v2-page"><p class="v2-none">${LWORDS.noMatch}</p><p><a class="or-link" href=${agentsLink()}>${LWORDS.allAgents}</a></p></div>`, root); return; }
-      // Its live CPU, memory and storage: read while this page is open (a machine Studio reaches now; one only last seen isn't read).
-      if ((l.kind === "here" || l.kind === "machine") && !l.readAt && !watching.has(l.key)) watching.set(l.key, watchResources(l, ctx, signal, draw));
+      // Its live CPU, memory and storage: read while this page is open (a machine Studio reaches now; one only last seen isn't read, nor a
+      // network-only one, which has no route and shows no tiles).
+      if ((l.kind === "here" || l.kind === "machine") && !l.readAt && !l.unrouted && !watching.has(l.key)) watching.set(l.key, watchResources(l, ctx, signal, draw));
       render(locationTpl(model, l, ctx, { herdr: l.kind === "here" ? herdrButton(ctx, herdr.at, "", herdr.st, draw, signal) : nothing, onRetry: () => openComputer(l, { signal }), resources: watching.get(l.key) }), root);
       if (l.kind === "machine" && typeof el.querySelector === "function") forgetSlot(/** @type {HTMLElement | null} */ (el.querySelector("[data-forget-machine]")), l.key.replace(/^m:/, ""), l.name, ctx, signal, () => { forgetMachines(); setTimeout(() => { if (!signal.aborted) ctx.go(agentsLink()); }, 1500); }, typeof l.link === "string").catch(() => {});
       if (l.reach && !enteredComputer) {

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 import { buildModel, networkLocationOf, parseScope, rowsIn, LWORDS, inFilter, stateCounts, needsLook, quietOffline, LOST_RECENT_MS, asksFrom, pairedName } from "../web/places/agents/locations.mjs";
-import { treeTpl, tableTpl, cardsTpl, graphTpl, locationTpl, agentsMain, agentsLink, reachWords, reachHref, openComputer, VWORDS, scheduleLine, zoneWords, drillTop, drillTpl } from "../web/places/agents/views.mjs";
+import { treeTpl, tableTpl, cardsTpl, graphTpl, locationTpl, agentsMain, keepGood, _othersListWhy, _forgetLast, agentsLink, reachWords, reachHref, openComputer, VWORDS, scheduleLine, zoneWords, drillTop, drillTpl } from "../web/places/agents/views.mjs";
 import { forgetMachines } from "../web/places/agents/machines.mjs";
 import { reachState, NOT_REACHABLE, BLOCKED, OPEN_TO_CHECK } from "../web/shell/reach.mjs";
 import agentsPlace from "../web/places/agents/index.mjs";
@@ -382,7 +382,7 @@ test("'On' and 'Last seen' count only under All; a machine Studio can't reach is
   const far = m.locations.find((l) => l.key === "m:far");
   assert.equal(far.sub, "not reachable");
   assert.match(toHtml(treeTpl(m, { scope: "", agent: "" }, ctxOf(), {})), /title="far-box · [^"]*not reachable[^"]*"[^>]*>[\s\S]*?<b>far-box<\/b><\/span>[\s\S]*?<span class="or-dot offline"/, "a dot, and the words on hover");
-  assert.match(toHtml(locationTpl(m, far, ctxOf())), /<div class="or-notice stale band" role="status"><p>Couldn(&#39;|')t read far-box at the last check\. Showing what it had at [^<]+\.<\/p><\/div>/);
+  assert.match(toHtml(locationTpl(m, far, ctxOf())), /<div class="or-notice stale band" role="status"><p>Can(&#39;|')t reach far-box right now\. Showing what it had at [^<]+\.<\/p><\/div>/);
   const chips = toHtml(cardsTpl(m, m.rows, parseScope(""), ctxOf(), "default"));
   assert.doesNotMatch(chips, /or-agent-card-state working[^"]*"><span class="or-dot working"><\/span>Last seen/, "a stale agent is never green");
 });
@@ -672,6 +672,176 @@ test("the open Agents page reads the roster again on its tick, so a newly launch
   } finally { Date.now = realNow; globalThis.setTimeout = realSet; }
 });
 
+// Any Studio shows the whole team, live: an agent started on another machine shows without a reload, on the same tick (no second timer).
+test("the open Agents page reads the other machines again on its tick, so an agent started on another machine appears without a reload", async () => {
+  forgetMachines();
+  let clock = 0, started = false, machineReads = 0;
+  const realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+  try {
+    const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }] }
+      : p === "/api/places/machines/box-1/agents" ? (machineReads++, { agents: [box("box-lead"), ...(started ? [box("box-newcomer")] : [])] })
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({}), ac = new AbortController();
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/box-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /box-lead/); assert.doesNotMatch(el.innerHTML, /box-newcomer/);
+    started = true;
+    for (let i = 0; i < 200 && !/box-newcomer/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    ac.abort(); await p.catch(() => {});
+    assert.match(el.innerHTML, /box-newcomer/, "the new agent on the other machine is drawn without a reload");
+    assert.ok(machineReads >= 2 && machineReads < 10, `read again on the tick, at most once per kept read (${machineReads})`);
+  } finally { Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+});
+
+// A network-only machine's page shows no resource tiles, so nothing reads them: its id routes nowhere.
+test("a network-only machine's page reads no resources", async () => {
+  forgetMachines();
+  const asked = /** @type {string[]} */ ([]);
+  const ctx = ctxOf({ api: async (p) => { asked.push(p); return p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+    : p === "/api/places/machines/" ? { machines: [], unrouted: [{ id: "h1", machineId: "h1", name: "Hosted machine 1", kind: "hosted" }] }
+    : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {}; } });
+  const el = fakeEl({}), ac = new AbortController();
+  const p = agentsMain(el, { in: "loc:m:directory:h1", view: "cards", size: "" }, ctx, ac.signal);
+  for (let i = 0; i < 100 && !/data-network-only/.test(el.innerHTML); i++) await new Promise((r) => setTimeout(r, 5));
+  await new Promise((r) => setTimeout(r, 20));
+  ac.abort(); await p.catch(() => {});
+  assert.match(el.innerHTML, /data-network-only/, "its page is drawn");
+  assert.deepEqual(asked.filter((x) => x.startsWith("/api/places/resources/")), [], "no resource read for it");
+  forgetMachines();
+});
+
+// The network-only machines come with the list: they need no read, so a paired machine whose read never answers doesn't hold them back.
+test("a network-only machine shows while a paired machine's read is still out", async () => {
+  forgetMachines();
+  const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+    : p === "/api/places/machines/" ? { machines: [{ id: "slow-box", name: "Slow box" }], unrouted: [{ id: "h1", machineId: "h1", name: "Hosted machine 1", kind: "hosted" }] }
+    : p === "/api/places/machines/slow-box/agents" ? new Promise(() => {})
+    : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+  const el = fakeEl({}), ac = new AbortController();
+  const p = agentsMain(el, { in: "loc:m:directory:h1", view: "cards", size: "" }, ctx, ac.signal);
+  for (let i = 0; i < 100 && !/data-network-only/.test(el.innerHTML); i++) await new Promise((r) => setTimeout(r, 5));
+  ac.abort(); await p.catch(() => {});
+  assert.match(el.innerHTML, /data-network-only/, "its page is drawn without waiting for Slow box");
+  forgetMachines();
+});
+
+// A refresh that fails (Studio didn't answer for that machine) keeps the machine's last good agents, said as of when, never blanks them;
+// a good read with no agents still clears them.
+test("a failed refresh of another machine keeps its last good agents; a good empty read clears them", async () => {
+  forgetMachines(); _forgetLast();
+  let clock = 0, mode = "good", failedReads = 0;
+  const ac = new AbortController();
+  const realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+  try {
+    const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }] }
+      : p === "/api/places/machines/box-1/agents" ? (mode === "good" ? { agents: [box("box-lead")] } : mode === "empty" ? { agents: [] } : (failedReads++, { ok: false, why: "Studio didn't answer." }))
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({});
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/box-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /box-lead/);
+    mode = "failing";
+    for (let i = 0; i < 300 && failedReads < 3; i++) await new Promise((r) => realSet(r, 5));
+    await new Promise((r) => realSet(r, 20));
+    assert.ok(failedReads >= 3, `the failing reads happened (${failedReads})`);
+    assert.match(el.innerHTML, /box-lead/, "its last good agents stay after failed refreshes");
+    mode = "empty";
+    for (let i = 0; i < 300 && /box-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    ac.abort(); await p.catch(() => {});
+    assert.doesNotMatch(el.innerHTML, /box-lead/, "a good read with no agents clears them");
+  } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+});
+
+// Back on Agents, each machine starts from the last page's read; a first read that fails keeps those agents (as of their read), never
+// blanking them until a later read succeeds.
+test("returning to Agents with a machine whose read now fails keeps its agents from before", async () => {
+  forgetMachines(); _forgetLast();
+  let mode = "good";
+  const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+  const api = async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+    : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }] }
+    : p === "/api/places/machines/box-1/agents" ? (mode === "good" ? { agents: [box("box-lead")], readTime: new Date().toISOString() } : { ok: false, why: "Studio didn't answer." })
+    : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {};
+  const first = new AbortController(), el1 = fakeEl({});
+  const p1 = agentsMain(el1, { in: "", view: "cards", size: "" }, ctxOf({ api }), first.signal);
+  for (let i = 0; i < 100 && !/box-lead/.test(el1.innerHTML); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.match(el1.innerHTML, /box-lead/);
+  await new Promise((r) => setTimeout(r, 30));
+  first.abort(); await p1.catch(() => {});
+  forgetMachines(); mode = "failing";
+  let reads = 0;
+  const api2 = async (p) => { if (p === "/api/places/machines/box-1/agents") reads++; return api(p); };
+  const again = new AbortController(), el2 = fakeEl({});
+  const p2 = agentsMain(el2, { in: "", view: "cards", size: "" }, ctxOf({ api: api2 }), again.signal);
+  for (let i = 0; i < 100 && reads < 1; i++) await new Promise((r) => setTimeout(r, 5));
+  await new Promise((r) => setTimeout(r, 60));
+  try { assert.ok(reads >= 1, "the machine was read again"); assert.match(el2.innerHTML, /box-lead/, "its agents from before stay after a failed first read"); }
+  finally { again.abort(); await p2.catch(() => {}); forgetMachines(); _forgetLast(); }
+});
+
+// The machine list's failure is held apart from the machines (the tree says it): it's there when the list fails (the machines shown stay),
+// and goes once the list reads again, even when it then lists no machines.
+test("a machine list that fails, then reads again, says so and then stops saying so, whatever the machines", async () => {
+  for (const [before, after, want] of [["failing", "none", [true, false]], ["one", "failing", [false, true]]]) {
+    forgetMachines(); _forgetLast();
+    let clock = 0, mode = before, listReads = 0;
+    const ac = new AbortController(), realNow = Date.now, realSet = globalThis.setTimeout;
+    Date.now = () => realNow() + clock;
+    globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+    const WHY = "The machine list is out right now.";
+    try {
+      const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+        : p === "/api/places/machines/" ? (listReads++, mode === "failing" ? { ok: false, why: WHY } : mode === "none" ? { machines: [] } : { machines: [{ id: "box-1", name: "Rosa's box" }] })
+        : p === "/api/places/machines/box-1/agents" ? { agents: [{ id: "box-lead@box", seat: "box-lead@box", name: "box-lead", rig: "box", pod: "box", app: "claude-code", state: "running" }] }
+        : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+      const el = fakeEl({});
+      const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+      const says = () => _othersListWhy(ctx) === WHY;
+      for (let i = 0; i < 100 && says() !== want[0]; i++) await new Promise((r) => realSet(r, 5));
+      assert.equal(says(), want[0], `${before}: said ${want[0]}`);
+      const at = listReads; mode = after;
+      for (let i = 0; i < 400 && (listReads < at + 2 || says() !== want[1]); i++) await new Promise((r) => realSet(r, 5));
+      assert.equal(says(), want[1], `${before} then ${after}: said ${want[1]}`);
+      if (after === "failing") assert.match(el.innerHTML, /box-lead/, "the machines shown stay");
+      ac.abort(); await p.catch(() => {});
+    } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+  }
+});
+
+// One machine whose read never answers doesn't hold the others' refresh: the reads of a refresh are bounded (OTHERS_READ_MS), so the next
+// tick reads the rest again.
+test("a machine whose read never answers doesn't stop the other machines from refreshing", async () => {
+  forgetMachines(); _forgetLast();
+  let clock = 0, started = false, boxReads = 0;
+  const ac = new AbortController(), realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : ms === 45_000 ? realSet(() => { clock += 46_000; fn(...a); }, 30) : realSet(fn, ms, ...a);
+  try {
+    const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }, { id: "stuck", name: "Stuck box" }] }
+      : p === "/api/places/machines/box-1/agents" ? (boxReads++, { agents: [box("box-lead"), ...(started ? [box("box-newcomer")] : [])] })
+      : p === "/api/places/machines/stuck/agents" ? new Promise(() => {})
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({});
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !(boxReads && /box-lead/.test(el.innerHTML)); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /box-lead/); assert.equal(boxReads, 1, "drawn from its first read");
+    started = true;
+    for (let i = 0; i < 400 && !/box-newcomer/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    ac.abort(); await p.catch(() => {});
+    assert.match(el.innerHTML, /box-newcomer/, "Rosa's box refreshed though Stuck box never answered");
+  } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+});
+
 test("multi-machine regressions: an added machine's page adds no location; another machine's unread rigs are named; a failed machine list is said", async () => {
   const { buildModel } = await import("../web/places/agents/locations.mjs");
   const m = buildModel({ hereName: "desk", agents: [], others: [{ machine: { id: "m2", name: "box two" }, agents: [], unreadRigs: ["research", "ops"] }] });
@@ -684,7 +854,7 @@ test("multi-machine regressions: an added machine's page adds no location; anoth
   assert.match(toHtml(drillTpl(drillTop(model(), []))), /data-key="add"/);
   const v = fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8");
   assert.match(v, /onMachinePage\(ctx\) \? nothing : row\(0, \{ key: "add"/);
-  assert.match(v, /if \(was\) \{ seeded\.add\(m\.id\); return was; \}/, "a machine the last page read starts from that read, not 'still reading'");
+  assert.match(v, /if \(was\) \{ seeded\.add\(m\.id\);[^}]*return was; \}/, "a machine the last page read starts from that read, not 'still reading'");
   assert.match(v, /: l\.why \? nothing : html`<p class="v2-none">\$\{VWORDS\.none\}<\/p>`/);
 });
 
@@ -716,4 +886,112 @@ test("everyone admitted gets Restart and Remove on an agent's About", async () =
     assert.match(el.innerHTML, /data-restart/, access); assert.match(el.innerHTML, /data-remove/, access);
     ac.abort();
   }
+});
+
+// A failed read keeps the last good agents only for the same machine (its alias may now reach another), and for at most the time the
+// server keeps them too.
+test("a failed read keeps the last good agents only for the same directory machine, and not past ten minutes", () => {
+  const agents = [{ id: "lead@box", seat: "lead@box", name: "lead" }];
+  const prev = { machine: { id: "box", name: "Box", machineId: "m-old" }, agents, lastSeen: new Date(Date.now() - 60_000).toISOString() };
+  const failed = (/** @type {string | undefined} */ machineId) => ({ machine: { id: "box", name: "Box", ...(machineId ? { machineId } : {}) }, agents: [], why: "Studio didn't answer." });
+  assert.equal(keepGood(prev, failed("m-old"), undefined).agents, agents, "the same machine keeps them");
+  assert.equal(keepGood(prev, failed(undefined), undefined).agents, agents, "an unknown machine id keeps them (no identity to compare)");
+  assert.deepEqual(keepGood(prev, failed("m-new"), undefined).agents, [], "the alias now reaches another machine: none of the old ones");
+  const old = { ...prev, lastSeen: new Date(Date.now() - 11 * 60_000).toISOString() };
+  assert.deepEqual(keepGood(old, failed("m-old"), undefined).agents, [], "read over ten minutes ago: not kept");
+});
+
+// The first read's final answer never replaces a newer refresh's list (a machine the refresh no longer lists doesn't come back).
+test("a slow first read never brings back a machine a newer refresh removed", async () => {
+  forgetMachines(); _forgetLast();
+  let clock = 0, release = () => {};
+  /** @type {string[] | null} */ let listed = ["box-1", "box-2"];
+  const ac = new AbortController();
+  const realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+  const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+  const slow = new Promise((r) => { release = () => r({ agents: [box("two-lead")] }); });
+  let firstTwo = true;
+  try {
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? (listed ? { machines: listed.map((id) => ({ id, name: id === "box-1" ? "Rosa's box" : "June's box" })) } : new Promise(() => {}))
+      : p === "/api/places/machines/box-1/agents" ? { agents: [box("one-lead")] }
+      : p === "/api/places/machines/box-2/agents" ? (firstTwo ? (firstTwo = false, slow) : { agents: [box("two-lead")] })
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({});
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/one-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /one-lead/);
+    listed = ["box-1"]; forgetMachines();
+    for (let i = 0; i < 300 && /June&#39;s box|June's box/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.doesNotMatch(el.innerHTML, /June&#39;s box|June's box/, "the refresh removed June's box");
+    // No later refresh lands (the next list read never answers), so only the first read's answer could change the list now.
+    listed = null; forgetMachines(); await new Promise((r) => realSet(r, 30));
+    release();
+    await new Promise((r) => realSet(r, 60));
+    ac.abort(); await p.catch(() => {});
+    assert.doesNotMatch(el.innerHTML, /two-lead|June&#39;s box|June's box/, "the first read's late answer doesn't bring it back");
+  } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); _forgetLast(); }
+});
+
+// A refresh whose list reads well shows that list's machines as soon as it lands: a machine it no longer lists goes, and a new network-only
+// machine comes, while another machine's read is still out.
+test("a refresh's new list shows before a stalled machine read finishes", async () => {
+  forgetMachines(); _forgetLast();
+  let clock = 0, phase = 1;
+  const ac = new AbortController();
+  const realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+  const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+  try {
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? (phase === 1 ? { machines: [{ id: "box-1", name: "Rosa's box" }], unrouted: [{ id: "old-1", machineId: "old-1", name: "Old network box", kind: "own" }] }
+        : { machines: [{ id: "box-1", name: "Rosa's box" }], unrouted: [{ id: "new-1", machineId: "new-1", name: "New network box", kind: "own" }] })
+      : p === "/api/places/machines/box-1/agents" ? (phase === 1 ? { agents: [box("one-lead")] } : new Promise(() => {}))
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({});
+    const p = agentsMain(el, { in: "", view: "tree", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/Old network box/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /Old network box/);
+    phase = 2; forgetMachines();
+    for (let i = 0; i < 300 && !/New network box/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    ac.abort(); await p.catch(() => {});
+    assert.match(el.innerHTML, /New network box/, "the new list's machine shows");
+    assert.doesNotMatch(el.innerHTML, /Old network box/, "the machine it no longer lists goes");
+    assert.match(el.innerHTML, /one-lead/, "the machine still being read keeps its agents");
+  } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); _forgetLast(); }
+});
+
+// The same, when the refresh lists the same machines: its newer read of one machine stands over the first read's older answer.
+test("a slow first read never replaces a newer refresh's read of a machine, when the list is unchanged", async () => {
+  forgetMachines(); _forgetLast();
+  let clock = 0, gen = "old", release = () => {}, twoReads = 0;
+  const ac = new AbortController();
+  const realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+  const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+  const slow = new Promise((r) => { release = () => r({ agents: [box("two-lead")] }); });
+  try {
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }, { id: "box-2", name: "June's box" }] }
+      : p === "/api/places/machines/box-1/agents" ? { agents: [box(gen === "old" ? "old-lead" : "new-lead")] }
+      // The first read of box-2 is held; every later one never answers, so the refresh's own final answer never lands.
+      : p === "/api/places/machines/box-2/agents" ? (twoReads++ === 0 ? slow : new Promise(() => {}))
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({});
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/old-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /old-lead/);
+    gen = "new"; forgetMachines();
+    for (let i = 0; i < 300 && !/new-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /new-lead/, "the refresh read box-1 again");
+    release();
+    await new Promise((r) => realSet(r, 60));
+    ac.abort(); await p.catch(() => {});
+    assert.match(el.innerHTML, /new-lead/, "the newer read stands");
+    assert.doesNotMatch(el.innerHTML, /old-lead/, "the first read's older answer doesn't come back");
+  } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); _forgetLast(); }
 });
