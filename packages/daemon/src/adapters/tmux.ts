@@ -3973,6 +3973,27 @@ export class TmuxAdapter {
     }
   }
 
+  /** The session's clients as sizing sees them: name, whether it has focus (tmux's own flag; a client counts as focused until a
+   *  focus event says otherwise), its last activity (seconds), its size, and whether it's a control-mode, read-only or ignore-size client,
+   *  none of which sizes a window. Null when tmux can't be read. */
+  async listSizingClients(session: string): Promise<Array<{ name: string; focused: boolean; activity: number; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }> | null> {
+    const exact = exactTarget(session);
+    const S = TMUX_FIELD_SEPARATOR;
+    const format = `#{client_name}${S}#{client_flags}${S}#{client_activity}${S}#{client_width}${S}#{client_height}${S}#{client_control_mode}${S}#{client_readonly}`;
+    try {
+      const output = await this.run(["tmux", "list-clients", "-t", exact, "-F", format], `tmux list-clients -t ${shellQuote(exact)} -F "${format}"`);
+      return output.split("\n").filter(Boolean).flatMap((line) => {
+        const [name, flags = "", activity, width, height, control, readonly] = line.split(S);
+        const f = flags.split(",");
+        const n = (v: string | undefined) => Number(v);
+        return name ? [{ name, focused: f.includes("focused"), activity: n(activity) || 0, width: n(width) || 0, height: n(height) || 0,
+          control: control === "1" || f.includes("control-mode"), readonly: readonly === "1" || f.includes("read-only"), ignoreSize: f.includes("ignore-size") }] : [];
+      });
+    } catch (err) {
+      return isServerMissingError(err) || isSessionAbsenceError(tmuxReportedError(err)) ? [] : null;
+    }
+  }
+
   /** The clients attached to a session: each one's terminal device and the terminal type it reported (XTVERSION,
    *  "" when it reported none). Empty when the session has no clients, or when the session or the server is gone;
    *  null when tmux can't be read. */

@@ -197,6 +197,49 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
     } finally { await b.dispose(); }
   });
 
+  // A real terminal client (a Herdr tile, a person's own tmux attach) on a pty: util-linux script, so Linux only.
+  const ptyClient = (name: string) => {
+    // tmux won't attach inside script without a TERM; the window is the client's 45 rows less tmux's status line.
+    const c = spawn("script", ["-qfc", `stty cols 150 rows 45; exec tmux -L ${SOCK} attach -t ${name}`, "/dev/null"], { env: { ...env, TERM: "xterm-256color" }, stdio: ["pipe", "ignore", "ignore"] });
+    clients.push(c);
+    return c;
+  };
+  const linuxScript = process.platform === "linux" && (() => { try { execFileSync("sh", ["-c", "command -v script"], { stdio: "ignore" }); return true; } catch { return false; } })();
+
+  it.skipIf(!linuxScript)("under the lease, a native client typing after a fit takes the size and viewers are told; typing in Studio takes it back", async () => {
+    await tmux("new-session", "-d", "-s", "fit-take", "-x", "120", "-y", "40");
+    const tty = ptyClient("fit-take");
+    await until(async () => (await size("fit-take")) === "150x44");
+    const b = broker("fit-take", { livenessMs: 150 }), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
+      expect(await size("fit-take")).toBe("46x30");
+      await sleep(1100);   // tmux counts a client's activity in whole seconds
+      tty.stdin!.write("x");
+      await until(async () => phone.last()?.holder === "a terminal on this computer");
+      expect(phone.last()).toEqual({ holder: "a terminal on this computer", you: false });
+      await until(async () => (await size("fit-take")) === "150x44");
+      expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
+      expect(await size("fit-take")).toBe("46x30");
+      expect(phone.last()).toEqual({ holder: "an iPhone", you: true });
+    } finally { await b.dispose(); }
+  });
+
+  it.skipIf(!linuxScript)("under \"latest\" (tmux's own rule for native clients), a native client's typing never takes a held fit", async () => {
+    await tmux("new-session", "-d", "-s", "fit-latest", "-x", "120", "-y", "40");
+    const tty = ptyClient("fit-latest");
+    await until(async () => (await size("fit-latest")) === "150x44");
+    const b = broker("fit-latest", { livenessMs: 150, sizing: "latest" }), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
+      await sleep(1100); tty.stdin!.write("x"); await sleep(600);
+      expect(await size("fit-latest")).toBe("46x30");
+      expect(phone.last()).toEqual({ holder: "an iPhone", you: true });
+    } finally { await b.dispose(); }
+  });
+
   it("a page whose lease lapsed can't give back the fit another viewer took since; only \"Give the size back\" releases someone else's", async () => {
     // The case: A fits, locks the phone (the lease lapses), B fits, A comes back and leaves Type. A's leave must not undo B's width.
     await tmux("new-session", "-d", "-s", "fit-lapsed", "-x", "120", "-y", "40");

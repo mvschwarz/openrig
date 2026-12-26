@@ -89,6 +89,8 @@ export interface BrokerTmux {
   /** Capture the last `lines` lines INCLUDING scrollback history (tmux
    *  capture-pane -S -lines). Used for the per-subscriber scroll-back window. */
   capturePaneContent(name: string, lines: number, opts?: { escapeSequences?: boolean }): Promise<string | null>;
+  /** The session's clients as sizing sees them (TmuxAdapter listSizingClients). Without it, a fit is never handed to a native client. */
+  listSizingClients?(session: string): Promise<Array<{ name: string; focused: boolean; activity: number; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }> | null>;
 }
 
 export interface BrokerOptions {
@@ -98,6 +100,9 @@ export interface BrokerOptions {
   pollMs?: number;
   /** Session-liveness probe interval (ms). Default 2000. */
   livenessMs?: number;
+  /** Who sizes the agent: "lease" (default): every resize goes through the fit lease, a native client (a Herdr tile, a person's own
+   *  attach) taking it by focus or typing; "latest": tmux's own latest-client rule for native clients, the lease for Studio only. */
+  sizing?: "lease" | "latest" | (() => "lease" | "latest");
   /** Canonical pane width. Default CANONICAL_COLS (90). */
   cols?: number;
   /** Canonical pane height. Default CANONICAL_ROWS (27). */
@@ -194,6 +199,12 @@ export class TerminalSessionBroker {
   private readonly tmux: BrokerTmux;
   private readonly pollMs: number;
   private readonly livenessMs: number;
+  private readonly sizingOpt: "lease" | "latest" | (() => "lease" | "latest");
+  /** When the current fit began (seconds, as tmux counts client activity) and which native clients had focus then. */
+  private fitSeen: { at: number; focused: Set<string> } | null = null;
+  /** A native client the fit was handed to, named to viewers until it lets go (loses focus or leaves). */
+  private external: { label: string; client: string } | null = null;
+  private sizingBusy = false;
   private readonly cols: number;
   private readonly rows: number;
   private readonly maxHistoryBytes: number;
@@ -272,6 +283,7 @@ export class TerminalSessionBroker {
     this.tmux = tmux;
     this.pollMs = opts.pollMs ?? PIPE_PANE_POLL_MS;
     this.livenessMs = opts.livenessMs ?? DEFAULT_LIVENESS_MS;
+    this.sizingOpt = opts.sizing ?? "lease";
     this.cols = opts.cols ?? CANONICAL_COLS;
     this.rows = opts.rows ?? CANONICAL_ROWS;
     this.fixedGeometry = typeof opts.fixedGeometry === "function" ? opts.fixedGeometry() : opts.fixedGeometry === true;
@@ -371,7 +383,7 @@ export class TerminalSessionBroker {
     this.subscribers.add(sub);
     // A viewer joining is told who holds "Fit to my phone", or that nobody does: a page that reconnected after its fit was
     // given back must hear it, or it would keep saying "Fitted" and renewing a lease nobody holds.
-    if (sub.fit) { try { sub.fit(this.fit ? this.fit.label : null, false); } catch { /* closed */ } }
+    if (sub.fit) { try { sub.fit(this.fitHolder(), false); } catch { /* closed */ } }
     if (!this.tailStarted) {
       this.tailStarted = true;
       this.startTail();
@@ -722,7 +734,7 @@ export class TerminalSessionBroker {
         .hasSession(this.sessionName)
         .then((alive) => {
           if (!alive) void this.handleSessionDeath();
-          else void this.refreshGeometry();
+          else { void this.refreshGeometry(); void this.watchSizing(); }
         })
         .catch(() => {
           void this.handleSessionDeath();
@@ -806,7 +818,7 @@ export class TerminalSessionBroker {
   private notifyFit(): void {
     for (const sub of this.subscribers) {
       if (!sub.fit) continue;
-      try { sub.fit(this.fit ? this.fit.label : null, this.fit?.sub === sub); } catch { /* closed */ }
+      try { sub.fit(this.fitHolder(), this.fit?.sub === sub); } catch { /* closed */ }
     }
   }
 
@@ -869,8 +881,58 @@ export class TerminalSessionBroker {
       if (gen === this.fitGen && !this.fit) throw Object.assign(new Error("This terminal's size is fixed here, so it can't be fitted."), { code: "fit_unavailable" });
       return false;
     }
+    this.external = null;
+    void this.noteFitStart();
     this.notifyFit();
     return true;
+  }
+
+  private sizingMode(): "lease" | "latest" { return typeof this.sizingOpt === "function" ? this.sizingOpt() : this.sizingOpt; }
+
+  /** A fit just began: when (in tmux's seconds) and which native clients had focus then, so only a client that gains focus or types
+   *  after it takes the size (a desktop tile still focused from before isn't a new driver). */
+  private async noteFitStart(): Promise<void> {
+    const at = Math.floor(Date.now() / 1000);
+    const clients = await this.tmux.listSizingClients?.(this.sessionName).catch(() => null);
+    this.fitSeen = { at, focused: new Set((clients ?? []).filter((c) => c.focused).map((c) => c.name)) };
+  }
+
+  /** On the liveness tick, under "lease": a native client (a Herdr tile, a person's own attach) that gains focus or types after the
+   *  current fit began takes the size: the fit is given back and the window fitted to that client, and viewers are told who has it.
+   *  A client the size was handed to is named until it loses focus or leaves. */
+  private async watchSizing(): Promise<void> {
+    if (this.sizingBusy || this.torndown || this.sizingMode() !== "lease" || !this.tmux.listSizingClients || (!this.fit && !this.external)) return;
+    this.sizingBusy = true;
+    try {
+      const clients = await this.tmux.listSizingClients(this.sessionName).catch(() => null);
+      if (!clients || this.torndown) return;
+      const drivers = clients.filter((c) => !c.control && !c.readonly && !c.ignoreSize && c.width > 0 && c.height > 0);
+      if (this.fit && this.fitSeen) {
+        const seen = this.fitSeen;
+        for (const name of [...seen.focused]) if (!drivers.some((c) => c.name === name && c.focused)) seen.focused.delete(name);
+        const taker = drivers.find((c) => (c.focused && !seen.focused.has(c.name)) || c.activity > seen.at);
+        if (taker) await this.handTo(taker);
+      } else if (this.external && !this.fit) {
+        const c = drivers.find((x) => x.name === this.external?.client);
+        if (!c || !c.focused) { this.external = null; this.notifyFit(); }
+      }
+    } finally { this.sizingBusy = false; }
+  }
+
+  private async handTo(c: { name: string; width: number; height: number }): Promise<void> {
+    const f = this.fit;
+    if (!f) return;
+    this.external = { label: "a terminal on this computer", client: c.name };
+    if (!(await this.releaseFit(f.sub, "taken"))) { this.external = null; return; }
+    // A Herdr tile's own pin was put back with the size it recorded: fit it to the client that took over, as the tile's focus does, and
+    // name that client as the one focused, so its blur gives the recorded size back.
+    if (f.tilePinned) {
+      await withWindowPin(f.window, async () => {
+        if (this.fit) return;
+        await this.tmux.resizeWindow(f.window, c.width, c.height).catch(() => {});
+        await this.tmux.setWindowOption(f.window, "@openrig-pin-focused-client", c.name).catch(() => {});
+      });
+    }
   }
 
   /** The holder renews its lease while it types. A renewal from anyone else, or for an earlier fit, does nothing. */
@@ -892,7 +954,7 @@ export class TerminalSessionBroker {
   }
 
   /** Who holds a fit now (its label), or null. */
-  fitHolder(): string | null { return this.fit ? this.fit.label : null; }
+  fitHolder(): string | null { return this.fit ? this.fit.label : this.external?.label ?? null; }
 
   /**
    * Give a fit's size back. `by`: the holder (leaving Type, a missed lease, idle, disconnect), or any viewer that chose
@@ -900,7 +962,7 @@ export class TerminalSessionBroker {
    * someone else is never undone. The fit's pin record is let go through releasePin, so a newer pin (a readable capture, a
    * fixed-geometry broker) keeps the window; with this broker's own fixed geometry, the window goes back to that size.
    */
-  async releaseFit(by: TerminalSubscriber, reason: "given-back" | "released" | "lease" | "idle" | "disconnected" = "released"): Promise<boolean> {
+  async releaseFit(by: TerminalSubscriber, reason: "given-back" | "released" | "lease" | "idle" | "disconnected" | "taken" = "released"): Promise<boolean> {
     const f = this.fit;
     if (!f) return false;
     // Only "Give the size back" (a person's explicit act, from any viewer) releases someone else's fit. Everything automatic,
