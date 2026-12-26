@@ -67,14 +67,44 @@ export interface LocalStudioCompositionOptions {
   onError: (error: Error) => void;
 }
 
+/** The shipped apps every Studio has kept since it was first created: Files, Writing ("content", with its writing folder from Core:
+ *  studio-startup.ts) and Terminal. */
+export const BASE_STUDIO_APPS: readonly string[] = Object.freeze(["files", "content", "terminal"]);
+/** First-party apps added after that: a new Studio keeps them from the start, and an existing Studio is offered each one once
+ *  (offerFirstPartyApps). Add a new first-party app here, and only here. Observatory shows a running team live: who's working,
+ *  coordination overhead, what's finished; it reads, never changes the team. Rig Architect designs a team with you and starts it. */
+export const ADDED_STUDIO_APPS: readonly string[] = Object.freeze(["observatory", "rig-architect", "herdr"]);
+
 /** Shipped apps need the catalog's explicit keep selection as well as SDK activation. This is a new Studio's
- *  configuration only: an existing Studio keeps its own app list. */
+ *  configuration only: an existing Studio keeps its own app list, and gets later first-party apps from offerFirstPartyApps. */
 export function localStudioInitialConfig(roots: Record<string, string>) {
-  // A new Studio lists Files, Writing ("content", with its writing folder from Core: studio-startup.ts) and Terminal. It also
-  // enables "accounts", an app with no page of its own whose required calls make the Studio SDK start the Sign-ins and 1Password
-  // providers for Studio's own Sign-ins page. It's a shipped app the profile doesn't keep, so Studio's catalog doesn't list it.
-  const kept = ["files", "content", "terminal"];
+  // It also enables "accounts", an app with no page of its own whose required calls make the Studio SDK start the Sign-ins and
+  // 1Password providers for Studio's own Sign-ins page. It's a shipped app the profile doesn't keep, so Studio's catalog doesn't list it.
+  const kept = [...BASE_STUDIO_APPS, ...ADDED_STUDIO_APPS];
   return { apps: [...kept, "accounts"], profileKeep: kept, roots, chatSeats: [] };
+}
+
+/**
+ * An existing Studio gets each first-party app added after it was created, once. `offered` is Core's record of the apps it has
+ * already offered this Studio (null: no record yet, a Studio from before the record, which had the base apps from the start).
+ * An app is offered only when the installed release has it (`installed`); it's then enabled and kept, and recorded, so a person
+ * who later removes it never gets it back. Nothing else in the configuration changes.
+ */
+export function offerFirstPartyApps(config: { apps?: unknown; profileKeep?: unknown }, offered: readonly string[] | null,
+  installed: (id: string) => boolean): { apps: string[]; profileKeep: string[]; offered: string[]; added: string[] } {
+  const apps = Array.isArray(config.apps) ? config.apps.map(String) : [];
+  const profileKeep = Array.isArray(config.profileKeep) ? config.profileKeep.map(String) : [];
+  const record = new Set(offered ?? BASE_STUDIO_APPS);
+  const added: string[] = [];
+  for (const id of ADDED_STUDIO_APPS) {
+    if (record.has(id) || !installed(id)) continue;
+    record.add(id);
+    if (apps.includes(id) && profileKeep.includes(id)) continue; // already there: a new Studio, or the person added it themselves
+    if (!apps.includes(id)) apps.push(id);
+    if (!profileKeep.includes(id)) profileKeep.push(id);
+    added.push(id);
+  }
+  return { apps, profileKeep, offered: [...record], added };
 }
 
 /** A folder one of the person's teams works in, and that team's name. */

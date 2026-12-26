@@ -3,8 +3,9 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import net from "node:net";
-import { localStudioComposition, localStudioInitialConfig, type LocalStudioCompositionOptions } from "./studio-local-composition.js";
+import { ADDED_STUDIO_APPS, localStudioComposition, localStudioInitialConfig, offerFirstPartyApps, type LocalStudioCompositionOptions } from "./studio-local-composition.js";
 import { prepareStudioWorkspace, type StudioWorkspaceExplanation } from "./studio-workspace.js";
 import { startStudioRuntime, type StudioRuntime } from "./studio-runtime.js";
 import { studioTeamPlan } from "./studio-team-terminal.js";
@@ -303,6 +304,9 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
     // A server hooks module named in studio.json is a sign-in door this release doesn't include: never start this Studio without it.
     const hooksRefusal = serverHooksRefusal(studioJson, config.serverHooks);
     if (hooksRefusal) throw hooksRefusal;
+    // First-party apps added since this Studio was created are offered once (studio-local-composition.ts), before the SDK reads the list.
+    const offer = await applyFirstPartyApps(options.studioDir, studioJson, config.appsRoot, runtimeDir);
+    if (offer.added.length) console.log(`[studio] added ${offer.added.join(", ")} to this Studio's apps (new first-party apps; offered once)`);
     const sdkRoot = await fs.realpath(path.join(options.studioDir, ".studio-release/current/studioSdk"));
     // A read that fails here starts Studio on loopback alone; Core's later check adds the Serve addresses once it can read them.
     const served = options.servedOrigins ? await options.servedOrigins(ports.ui).catch(() => NO_SERVED_ORIGINS) : NO_SERVED_ORIGINS;
@@ -346,4 +350,46 @@ export function studioEntryLocation(requestUrl: string, uiUrl: string): string |
   const target = new URL(uiUrl);
   target.pathname = request.pathname; target.search = request.search;
   return target.href;
+}
+
+/** Core's record of the first-party apps it has offered this Studio, beside its other runtime files. */
+const FIRST_PARTY_RECORD = "first-party-apps.json";
+
+/** Replace a file whole, so a reader (or a crash) never sees half of it: written beside its real target with the target's own mode,
+ *  then renamed onto it. A symlinked file stays a link (the file it points to is replaced), and an owner's 0600 stays 0600. */
+async function replaceFile(file: string, text: string): Promise<void> {
+  let target = file, mode = 0o644;
+  try { target = await fs.realpath(file); mode = (await fs.stat(target)).mode & 0o7777; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const tmp = `${target}.core-${process.pid}.tmp`;
+  try {
+    await fs.writeFile(tmp, text, { mode });
+    await fs.chmod(tmp, mode); // writeFile's mode is masked by the umask
+    await fs.rename(tmp, target);
+  } catch (error) { await fs.rm(tmp, { force: true }); throw error; }
+}
+
+/** Offer this Studio the first-party apps added since it was created, once each (offerFirstPartyApps). studio.json is the person's: only
+ *  its apps and profileKeep change, and only when an app is added; the file is replaced whole so a reader never sees half of it. A read
+ *  or write that fails leaves the Studio as it was and is said in the log: the apps can be offered on a later start. */
+export async function applyFirstPartyApps(studioDir: string, studioJson: string, appsRoot: string, runtimeDir: string): Promise<{ added: string[] }> {
+  const recordFile = path.join(runtimeDir, FIRST_PARTY_RECORD);
+  try {
+    let offered: string[] | null = null;
+    try {
+      const saved = JSON.parse(await fs.readFile(recordFile, "utf8")) as { offered?: unknown };
+      if (Array.isArray(saved.offered)) offered = saved.offered.map(String);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const config = JSON.parse(await fs.readFile(studioJson, "utf8")) as Record<string, unknown>;
+    const root = path.isAbsolute(appsRoot) ? appsRoot : path.resolve(studioDir, appsRoot);
+    const installed = new Set<string>();
+    for (const id of ADDED_STUDIO_APPS) if (await exists(path.join(root, "apps", id, "app.json"))) installed.add(id);
+    const next = offerFirstPartyApps(config, offered, (id) => installed.has(id));
+    if (next.added.length) await replaceFile(studioJson, JSON.stringify({ ...config, apps: next.apps, profileKeep: next.profileKeep }, null, 2) + "\n");
+    if (!isDeepStrictEqual(next.offered, offered)) await replaceFile(recordFile, JSON.stringify({ offered: next.offered }) + "\n");
+    return { added: next.added };
+  } catch (error) {
+    console.warn(`[studio] couldn't offer new first-party apps this time: ${(error as Error).message}`);
+    return { added: [] };
+  }
 }
