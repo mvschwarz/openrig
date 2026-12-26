@@ -860,8 +860,9 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
     if (scope.kind === "loc") {
       const l = model.locations.find((x) => x.key === scope.loc);
       if (!l) { render(loading ? trusted(waiting(VWORDS.reading)) : html`<div class="v2-page"><p class="v2-none">${LWORDS.noMatch}</p><p><a class="or-link" href=${agentsLink()}>${LWORDS.allAgents}</a></p></div>`, root); return; }
-      // Its live CPU, memory and storage: read while this page is open (a machine Studio reaches now; one only last seen isn't read).
-      if ((l.kind === "here" || l.kind === "machine") && !l.readAt && !watching.has(l.key)) watching.set(l.key, watchResources(l, ctx, signal, draw));
+      // Its live CPU, memory and storage: read while this page is open (a machine Studio reaches now; one only last seen isn't read, nor a
+      // network-only one, which has no route and shows no tiles).
+      if ((l.kind === "here" || l.kind === "machine") && !l.readAt && !l.unrouted && !watching.has(l.key)) watching.set(l.key, watchResources(l, ctx, signal, draw));
       render(locationTpl(model, l, ctx, { herdr: l.kind === "here" ? herdrButton(ctx, herdr.at, "", herdr.st, draw, signal) : nothing, onRetry: () => openComputer(l, { signal }), resources: watching.get(l.key) }), root);
       if (l.kind === "machine" && typeof el.querySelector === "function") forgetSlot(/** @type {HTMLElement | null} */ (el.querySelector("[data-forget-machine]")), l.key.replace(/^m:/, ""), l.name, ctx, signal, () => { forgetMachines(); setTimeout(() => { if (!signal.aborted) ctx.go(agentsLink()); }, 1500); }, typeof l.link === "string").catch(() => {});
       if (l.reach && !enteredComputer) {
