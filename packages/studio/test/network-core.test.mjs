@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import createCoreNetwork, { WHY } from "../modules/network/core.mjs";
+import createCoreNetwork, { WHY, PERSON_SEAT } from "../modules/network/core.mjs";
 import { createHost, loadConfig } from "../server/host.mjs";
 
 // 0.8.2's address: <pod-seat>@<rig>@<location>, a computer seat's Core session name and its machine's id; the binding carries its network.
@@ -1024,7 +1024,7 @@ test("the pinned send and a person notice: the host's request check takes person
   const { OWNER_NOTICE, ADDRESS } = await import("../modules/network/core.mjs");
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
-  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS);
+  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
   const p = "/api/network/bindings/netb-0001/requests", notice = { requestId: "qitem-20261220000000-0123456789abcdef", body: "https://studio.example.test/needs", summary: "asker=build" };
   // Red before: only person:owner passed, so every named person's notice (needs-notify's person:<name>) was refused by the host.
   assert.equal(networkRequest(p, { ...notice, peer: "person:Blair" }), true);

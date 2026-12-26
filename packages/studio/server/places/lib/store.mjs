@@ -17,9 +17,9 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-export const FILES = Object.freeze({ attention: "attention.json", workstreams: "workstreams.json", references: "references.json", sent: "sent.json", notify: "notify.json" });   // sent: Needs you's replies; notify: who was emailed about which card
-const SCHEMA = { attention: "openrig.studio-attention.v1", workstreams: "openrig.studio-workstreams.v1", references: "openrig.studio-references.v1", sent: "openrig.studio-sent.v1", notify: "openrig.studio-notify.v1" };
-const EMPTY = { attention: { byPerson: {} }, workstreams: { streams: [] }, references: { counters: {}, byItem: {} }, sent: { byPerson: {} }, notify: { cards: {} } };
+export const FILES = Object.freeze({ attention: "attention.json", workstreams: "workstreams.json", references: "references.json", sent: "sent.json", notify: "notify.json", mirror: "mirror.json" });   // sent: Needs you's replies; notify: who was emailed about which card
+const SCHEMA = { attention: "openrig.studio-attention.v1", workstreams: "openrig.studio-workstreams.v1", references: "openrig.studio-references.v1", sent: "openrig.studio-sent.v1", notify: "openrig.studio-notify.v1", mirror: "openrig.studio-mirror.v1" };
+const EMPTY = { attention: { byPerson: {} }, workstreams: { streams: [] }, references: { counters: {}, byItem: {} }, sent: { byPerson: {} }, notify: { cards: {} }, mirror: { cards: {} } };
 
 export const STALE_MS = 10 * 60_000, BEAT_MS = 60_000;
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };

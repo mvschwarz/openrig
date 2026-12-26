@@ -7,11 +7,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import createCoreNetwork, { OWNER_NOTICE, ADDRESS } from "../modules/network/core.mjs";
+import createCoreNetwork, { OWNER_NOTICE, ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 
 const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
 const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
-const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS);
+const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
 
 const NET = "netexample0000000000000000a1", HUB = "lead-agent@my-rig@host-abcd1234";
 const entry = (session, label, app) => ({ logicalId: "x.y", session, pod: "x", role: null, runtime: app, kind: "agent", sessionStatus: "remote", activity: "unknown",

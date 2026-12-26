@@ -154,6 +154,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
   // while the Studio shows the team's): a binding id ("netb-…") is exactly that binding; any other value is a network id (the binding's
   // networkId), and the usual rules then choose among that network's bindings. Nothing matching is said, never another network shown.
   const pinned = typeof cfg?.networkBinding === "string" && cfg.networkBinding.trim() ? cfg.networkBinding.trim() : null;
+  /** Not on the network yet, as a new machine is for its first minutes: its team hasn't joined (no binding), or joined and is still waiting
+   *  for the network's ids for its agent. A send then isn't refused by anyone; it goes once the join finishes (needs-notify.mjs's mirror). */
+  const notYet = (/** @type {any} */ b) => !b?.binding && (b?.none === true || b?.waiting === true);
   async function binding() {
     const r = await get("/api/network/bindings");
     const list = r?.status === 200 ? (Array.isArray(r.body) ? r.body : r.body?.bindings) : null;
@@ -191,8 +194,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
     if (pick) return { binding: pick, network: { id: networkOf(pick), ...(hubHost ? { hub: hubHost } : {}) } };
     if (active.length > 1) return { why: WHY.several };
     const held = (kept.find((b) => lead && b.localSession === lead)) ?? (kept.length === 1 ? kept[0] : null);
-    if (held) return { why: heldWords(held), held: true };
-    if (kept.length > 1) return { why: kept.some((b) => keptOf(b).held) ? WHY.held : WHY.waiting, held: true };
+    // waiting: joined, but not yet given the network's ids for its agent (whatever words its last pass left), as a new machine is for its
+    // first minutes (notYet).
+    if (held) return { why: heldWords(held), held: true, ...(keptOf(held)?.held === false ? { waiting: true } : {}) };
+    if (kept.length > 1) return { why: kept.some((b) => keptOf(b).held) ? WHY.held : WHY.waiting, held: true, ...(kept.every((b) => keptOf(b)?.held === false) ? { waiting: true } : {}) };
     // An ended binding (revoked or disconnected): the supported unavailable state, naming its network so the page stays on it.
     const ended = usable.find((b) => lead && b.localSession === lead) ?? (usable.length === 1 ? usable[0] : null);
     return ended ? { why: WHY.notActive, ended: { state: text(ended.state, 20), network: { id: networkOf(ended) }, at: iso(ended.updatedAt) } } : { why: WHY.none, none: true };
@@ -243,7 +248,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // Core's bindings couldn't be read: after a good read it's the network that can't be reached (the last view kept, as of then); with none
     // yet, nothing claims a network (the same "not set up" a Core without a binding gives).
     if (b.unread) return roster ? { why: WHY.unreachable, network: roster.network, asOf: roster.at } : { why: WHY.none, none: true };
-    if (b.why) return { why: b.why, ...(b.ended ? { ended: b.ended } : {}), ...(b.none ? { none: true } : {}), asOf: roster?.at ?? null };
+    if (b.why) return { why: b.why, ...(b.ended ? { ended: b.ended } : {}), ...(b.none ? { none: true } : {}), ...(b.waiting ? { waiting: true } : {}), asOf: roster?.at ?? null };
     const r = await get(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/peers`);
     const team = r?.status === 200 ? r.body?.team : null;
     if (!team || typeof team !== "object") return { why: r?.status === 200 ? WHY.answer : WHY.unreachable, network: b.network, asOf: roster?.at ?? null };
@@ -501,7 +506,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
         // and the tab kept (text() turns control characters to spaces, and the hub then read every whole line as a name).
         : /^count=/.test(raw) ? raw.split("\n").slice(0, 11).map((l, i) => (i ? l.split("\t").slice(0, 2).map((x, k) => text(x, k ? 120 : 60)).filter(Boolean).join("\t") : text(l, 66))).filter(Boolean).join("\n") : text(summary, 120);
       if (!line) return { ok: false, why: "Say who is waiting first." };
-      const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}) };
+      const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
       const path = `/api/network/bindings/${encodeURIComponent(b.binding.id)}/requests`;
       // to: a named person (the hub's person:<x>, matched on the team's person seat by its shown name); none is person:owner, as before.
       const named = text(to, 120);
@@ -516,6 +521,35 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (r?.status === 409 && r.body?.error === "binding_not_active") return { ok: false, why: WHY.notActive };
       if (r?.status >= 400 && r?.status < 500) return { ok: false, refused: true, why: `Core refused it (${r.status} ${text(r.body?.error, 60)}).` };
       return { unknown: true, id: requestId };   // Core wrote the row first and delivers it under this id; or no answer: the next pass asks again
+    },
+    /** The network's person seat of this machine's owner: the one person seat (PERSON_SEAT) the hub reads as the bound seat's own person
+     *  (whose role "yours", or a person seat whose whose is the owner's). None, or more than one, is null: never guessed. persons: how many
+     *  person seats the network lists (anyone of them can answer in the network's Needs you). */
+    async ownerPersonSeat() {
+      const t = await team();
+      // Not on the network yet (no binding, or joined and still waiting for its ids): notYet, as askPerson says it.
+      if (t.why || !t.team) return { seat: null, why: t.why ?? WHY.none, ...(t.none || t.waiting ? { notYet: true } : {}) };
+      const persons = membersOf(t.team).filter((m) => PERSON_SEAT.test(m.session));
+      const own = persons.filter((m) => m?.whose?.role === "yours");
+      const mine = own.length ? own : persons.filter((m) => m?.whose?.id === "owner");
+      return mine.length === 1 ? { seat: mine[0].session, persons: persons.length } : { seat: null, persons: persons.length, why: mine.length ? "More than one person seat reads as the owner's." : "The network lists no person seat for this machine's owner." };
+    },
+    /** This machine's bound seat (the binding's local session): who a relayed answer is recorded by. null when there's no binding. */
+    async boundSeat() { const b = await binding(); return b.binding && typeof b.binding.localSession === "string" ? b.binding.localSession : null; },
+    /** One request to a person's own network seat (a person-<16>@… address from the team read): it waits in their Needs you on the network
+     *  (web and phone), and its answer comes back on Core's own row (the same requestId). The same requestId again is Core's "already sent". */
+    async askPerson({ requestId, seat, summary, body } = {}) {
+      if (!QITEM.test(String(requestId ?? ""))) return { ok: false, why: "That request id isn't one Core takes." };
+      if (!PERSON_SEAT.test(String(seat ?? ""))) return { ok: false, why: "That isn't a person's network seat." };
+      const words = String(body ?? "").trim().slice(0, 3800), line = text(summary, 120);
+      if (!words || !line) return { ok: false, why: "Say what's being asked first." };
+      const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
+      const r = await post(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/requests`, { peer: seat, requestId, body: words, summary: line });
+      if (r?.status === 201 && r.body?.state === "sent") return { ok: true, id: requestId };
+      if (r?.status === 201 && r.body?.state === "refused") return { ok: false, refused: true, why: text(r.body?.message, 200) || "The network didn't accept it." };
+      if (r?.status === 409 && r.body?.error === "binding_not_active") return { ok: false, why: WHY.notActive };
+      if (r?.status >= 400 && r?.status < 500) return { ok: false, refused: true, why: `Core refused it (${r.status} ${text(r.body?.error, 60)}).` };
+      return { unknown: true, id: requestId };
     },
     // The one send: to the agent an opaque id names (its page's composer).
     async send(agentId, { text: body, about } = {}) {

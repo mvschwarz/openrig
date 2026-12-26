@@ -65,7 +65,7 @@ test("host.mjs lets a queue create through only in exactly the Ask row's shape",
   ]) assert.equal(studioAsk("/api/queue/create", b), false, name);
   assert.equal(studioAsk("/api/queue/update", row), false);
   // The guard refuses everything else (studioTalk, the paired machines' one other narrow shape, sits beside it).
-  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
+  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\) && !relayedAnswer\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
 });
 
 // An Ask's answer stayed in the agent's terminal and the request stayed pending (it tried a reply row a one-way

@@ -372,6 +372,9 @@ export const systemRow = (row) => {
     // title named both: "Stuck sweep: unclaimed-backlog on <seat>, for its delegation parent <parent> (<n> row…)".
     || (backlog[1].includes("=>") && summary.startsWith(`Stuck sweep: unclaimed-backlog on ${backlog[1].split("=>")[0]}, for its delegation parent ${backlog[1].split("=>").slice(1).join("=>")} (`));
 };
+/** A relay this Studio's mirror wrote from a network copy's answer (needs-notify mirrorPass, channel "network-request"): given on the network,
+ *  by the one person the network lists (the mirror files there only then). @param {any} a */
+const mirrorRelay = (a) => a?.kind === "relayed-answer" && a.channel === "network-request";
 /**
  * @param {any} row a Core queue row
  * @param {{ who?: Parameters<typeof classify>[1], refs?: (id: string, tags: string[]) => any, layer?: (id: string, row: any) => string }} [opts]
@@ -447,6 +450,8 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
         text: lastAnswer.text, at: typeof lastAnswer.at === "string" ? lastAnswer.at : null,
         by: classify(lastAnswer.by, who), provenance: lastAnswer.recordedIdentity?.provenance ?? null,
         reply: typeof lastAnswer.qitemId === "string" && ID.test(lastAnswer.qitemId) ? lastAnswer.qitemId : null,   // its own reply row
+        // An answer this Studio's mirror brought back from the network's Needs you (channel "network-request"): said as given on the network.
+        ...(mirrorRelay(lastAnswer) ? { via: "network" } : {}),
       } : null,
     },
     delegatedDecision: delegated && typeof delegated.decidedBy === "string" ? {

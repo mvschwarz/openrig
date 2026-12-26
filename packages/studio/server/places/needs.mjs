@@ -10,7 +10,7 @@ import nodePath from "node:path";
 import { windowOf } from "./lib/window.mjs";
 import machinesPlace, { UNNAMED_MACHINE } from "./machines.mjs";
 import { askedAlready, signinAskFolded } from "./recovery.mjs";
-import { mailsOf } from "./needs-notify.mjs";
+import { answerOfRow, mailsOf, seatCopies } from "./needs-notify.mjs";
 import { coversOf, fieldsOf, LIMITS as WS_LIMITS, SEAT as WS_SEAT } from "./lib/workstreams.mjs";
 import { keptOn, readStreams, publishStreams } from "./lib/press-streams.mjs";
 import { pressDir } from "./lib/press.mjs";
@@ -36,6 +36,59 @@ const forOf = (it, p) => { if (it && p?.entityId) it.for = { id: p.entityId, nam
 // Multi-machine: a machine home's Core steers, by its registry id (Core's own id rule). 'local' is home itself.
 const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const OPEN_STATES = ["pending", "in-progress", "blocked"];
+/** Whether a done row (by daemon, id and update time) is one of History's own cards, as last worked out: the count's cache. */
+const decidedKnown = new Map();
+const DECIDED_KEEP = 4000;
+/** History's own cards, the one rule its list and its sidebar count both use: the done rows addressed to the person that carry a decision.
+ *  That's an answer Core recorded (a click, words, a relay), a delegated decision, or, for a box card this Studio copied to the network the
+ *  "seat" way (an older Core) that closed with none recorded (an agent here closed it first, say), the person's
+ *  answer on Core's own row for that copy (answerOfRow), said as given on the network and naming no one. A row merely closed without an
+ *  answer (a task closed "Signed in.") is in neither. Core's list omits answers[], so rows are read in full, at most HISTORY_MAX, eight at a
+ *  time; for the count, only rows whose verdict isn't known since they last changed. -> { items, count, recordedUnread }
+ *  @param {any} c @param {any} daemon @param {any} cfg @param {any[]} rows @param {boolean} countOnly */
+async function ownDecided(c, daemon, cfg, rows, countOnly) {
+  const me = personAddress(c.person);
+  const keyOf = (/** @type {any} */ r) => [cfg?.daemon, c.daemonId, r?.qitemId, r?.tsUpdated].map((x) => x ?? "").join("\n");
+  const selected = rows.slice(0, HISTORY_MAX).filter((r) => r?.humanIntent !== "update");
+  const toRead = countOnly ? selected.filter((r) => !decidedKnown.has(keyOf(r))) : selected;
+  /** @type {any[]} */ const items = [];
+  let next = 0, recordedUnread = 0;
+  const copies = seatCopies(cfg);   // the mirror's record, read once for the pass
+  const decided = (/** @type {any} */ i) => i && (i.ask?.recorded || i.delegatedDecision || (i.ask?.answers && Object.keys(i.ask.answers).length));
+  await Promise.all(Array.from({ length: Math.min(8, toRead.length) }, async () => {
+    for (;;) {
+      const at = next++; if (at >= toRead.length) return;
+      const row = toRead[at];
+      if (!ID.test(row?.qitemId ?? "")) { recordedUnread++; continue; }
+      let detail = Array.isArray(row.answers) ? row : null, unread = false;
+      if (!detail) {
+        let one; try { one = await daemon(`/api/queue/${encodeURIComponent(row.qitemId)}`); } catch { /* partial read below */ }
+        if (one?.status === 200 && one.body?.qitemId === row.qitemId) { if (one.body.state === "done" && one.body.destinationSession === me) detail = one.body; }
+        else { recordedUnread++; unread = true; detail = row; }   // known choices kept if a detail read fails
+      }
+      if (!detail) { decidedKnown.set(keyOf(row), false); continue; }
+      let it = c.item(detail), waiting = false;
+      if (it && !decided(it) && !unread) {
+        const req = copies.get(row.qitemId);
+        let copy = null; if (req) { try { copy = await daemon(`/api/queue/${encodeURIComponent(req)}`); } catch { copy = null; } }
+        const shown = copy?.status === 200 && copy.body?.qitemId === req ? copy.body : null;
+        const words = shown ? answerOfRow(shown) : "";
+        if (words) it = { ...it, ask: { ...it.ask, recorded: { text: words, at: typeof shown.tsUpdated === "string" ? shown.tsUpdated : null, by: null, provenance: null, reply: null, via: "network" } } };
+        // Its copy still open (or unread): the answer can land there without this card changing, so its verdict isn't kept.
+        else if (req && (!shown || shown.state !== "done")) waiting = true;
+      }
+      const yes = !!decided(it);
+      if (!unread && !waiting) { decidedKnown.delete(keyOf(row)); decidedKnown.set(keyOf(row), yes); if (decidedKnown.size > DECIDED_KEEP) decidedKnown.delete(decidedKnown.keys().next().value); }
+      if (yes) items.push({ ...it, stream: c.stream(it.workstream) });
+    }
+  }));
+  // Rows read in this pass, and (for the count) the rest from what's known.
+  const count = countOnly ? toRead.filter((r) => decidedKnown.get(keyOf(r)) === true).length + selected.filter((r) => !toRead.includes(r) && decidedKnown.get(keyOf(r)) === true).length : items.length;
+  // The read keeps Core's order (newest first), as the list showed it.
+  const order = new Map(selected.map((r, i) => [r.qitemId, i]));
+  items.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+  return { items, count, recordedUnread };
+}
 /** The most answered cards History reads (and counts) in its window; past it, the count reads "200+". */
 export const HISTORY_MAX = 200;
 // A machine is said by its name, never its raw id : unnamed ones are counted ("One of your machines", "2 of your
@@ -314,7 +367,7 @@ export const needsClock = {
 };
 const kept = new Map();   // key -> { good: { at, w, ms } | null, failedAt, inflight, gen, viewedAt, stop, last: { c, daemon } | null }
 const keyOf = (c, cfg) => [cfg?.dataDir, cfg?.daemon, c.daemonId].map((x) => x ?? "").join("\n");   // one Studio and daemon: the team's list
-export function _resetNeedsCache() { for (const e of kept.values()) e.stop?.(); kept.clear(); noted.clear(); followed.clear(); convOpened.clear(); convRows.clear(); }
+export function _resetNeedsCache() { for (const e of kept.values()) e.stop?.(); kept.clear(); noted.clear(); followed.clear(); convOpened.clear(); convRows.clear(); decidedKnown.clear(); }
 // Most of a person's answer rows answer their OWN asks, and on a busy Core those sit outside Decided's
 // newest 50, so every Decided read spent its 20 item reads on them (on one real Core: 31 such asks, 0 kept). A DONE ask's facts are
 // kept for an hour (viewer-free: the row as Core gave it), so each is read about once an hour and the 20 reads reach further back.
@@ -845,30 +898,20 @@ export async function handle(req, res, args) {
       const done = await daemon(`/api/queue/list?${new URLSearchParams({ destinationSession: personAddress(c.person), state: "done", sort: "updated", limit: String(HISTORY_MAX), ...since })}`);
       const rows = done.status === 200 && Array.isArray(done.body) ? done.body : null;
       if (!rows) return json(res, 200, { known: false, viewKey: c.person?.entityId ?? null, layer, items: [], why: "What you decided couldn’t be read.", canWrite: false });
-      // History's count (the sidebar): from this one list read, never hydrated, so it's one read even where every read crosses a relay.
-      // A full list is a floor ("200+"). The rows are read in full only when History itself is opened.
-      // Closed updates aren't History's (they're FYI's), so they aren't counted.
-      const counted = rows.filter((r) => r?.humanIntent !== "update").length;
-      if (url.searchParams.get("count") === "1") return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, count: counted, bounded: rows.length >= HISTORY_MAX, items: [] });
-      extra = { ...extra, count: counted };
-      // Core's list omits answers[]: hydrate at most HISTORY_MAX exact rows, eight at a time, through the existing single-item GET.
-      // Without this join a free-text answer (humanAnswers=null) disappears from Decided, although Work can read it.
-      const selected = rows.slice(0, HISTORY_MAX), detailed = new Array(selected.length);
-      let next = 0, recordedUnread = 0;
-      await Promise.all(Array.from({ length: Math.min(8, selected.length) }, async () => {
-        for (;;) {
-          const at = next++; if (at >= selected.length) return;
-          const row = selected[at];
-          if (!ID.test(row?.qitemId ?? "")) { recordedUnread++; continue; }
-          if (Array.isArray(row.answers)) { detailed[at] = row; continue; }
-          let one; try { one = await daemon(`/api/queue/${encodeURIComponent(row.qitemId)}`); } catch { /* partial read below */ }
-          if (one?.status === 200 && one.body?.qitemId === row.qitemId) {
-            if (one.body.state === "done" && one.body.destinationSession === personAddress(c.person)) detailed[at] = one.body;
-          } else { recordedUnread++; detailed[at] = row; }
-        }
-      }));
-      // Keep recorded decisions, never rows merely closed without an answer. Preserve known choices if one detail read fails.
-      items = detailed.map((r) => c.item(r)).filter((i) => i && (i.ask?.recorded || i.delegatedDecision || (i.ask?.answers && Object.keys(i.ask.answers).length))).map((i) => ({ ...i, stream: c.stream(i.workstream) }));
+      // History's count (the sidebar). Where the Needs-you mirror is on (needsMirror: true), it counts exactly the person's own cards
+      // History lists (ownDecided, the one rule both use): a card closed here with no answer can carry the answer its network copy brought
+      // back. Each row's verdict is kept by its id and update time (decidedKnown), so it reads in full only rows it hasn't seen since they
+      // last changed. Elsewhere it's this one list read, never hydrated, so it's one read even where every read crosses a relay; closed
+      // updates aren't History's (they're FYI's). A full list is a floor ("200+").
+      if (url.searchParams.get("count") === "1") {
+        const count = cfg?.needsMirror === true ? (await ownDecided(c, daemon, cfg, rows, true)).count : rows.filter((r) => r?.humanIntent !== "update").length;
+        return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, count, bounded: rows.length >= HISTORY_MAX, items: [] });
+      }
+      const decidedOwn = await ownDecided(c, daemon, cfg, rows, false);
+      const recordedUnread = decidedOwn.recordedUnread;
+      // The list's count is the sidebar's count, by the same rule (the web refreshes the sidebar from either read).
+      extra = { ...extra, count: cfg?.needsMirror === true ? decidedOwn.count : rows.filter((r) => r?.humanIntent !== "update").length };
+      items = decidedOwn.items;
       // Decided is what was decided BY you or FOR you. In a shared workspace a person may answer an ask addressed to
       // someone else (Core accepts it as theirs), and should find that decision where they'd look. Found from this person's own answer
       // rows (each names the ask it answers), each ask read once, bounded; kept only when Core's recorded answer is this person's.
@@ -876,8 +919,7 @@ export async function handle(req, res, args) {
       let own; try { own = await daemon(`/api/queue/list?${new URLSearchParams({ sourceSession: me, tag: "human-answer", sort: "updated", limit: String(HISTORY_MAX), ...since })}`); } catch { own = null; }
       const ownRows = own?.status === 200 && Array.isArray(own.body) ? own.body.filter((r) => r?.sourceSession === me && Array.isArray(r.tags) && r.tags.includes("human-answer")) : [];
       if (own && own.status !== 200) extra = { ...extra, answeredForUnread: true };
-      const cands = [...new Set(ownRows.map((r) => (typeof r.replyTo === "string" && r.replyTo) || (r.tags.find((t) => typeof t === "string" && t.startsWith("reply-to:")) ?? "").slice(9)))]
-        .filter((id) => ID.test(id) && !seen.has(id));
+      const cands = [...new Set([...ownRows.map((r) => (typeof r.replyTo === "string" && r.replyTo) || (r.tags.find((t) => typeof t === "string" && t.startsWith("reply-to:")) ?? "").slice(9))])].filter((id) => ID.test(id) && !seen.has(id));
       const fkey = (id) => [cfg?.dataDir, cfg?.daemon, c.daemonId, id].map((x) => x ?? "").join("\n");
       const known = (id) => { const e = followed.get(fkey(id)); return e && Date.now() - e.at < FOLLOW_TTL ? e.row : null; };
       const forOthers = [];
