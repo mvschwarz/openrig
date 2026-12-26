@@ -368,6 +368,22 @@ describe("which tiles pin their seat", () => {
     expect(argv).toEqual(pins ? pinnedTileAttachArgv(argv[5]!, argv.slice(6), "a@r") : tileAttachArgv(argv[5]!, argv.slice(6), "a@r", false));
   });
 
+  it.each([["lease", true], ["latest", false]] as const)("under terminal.sizing %s, a pinning provider's writable tiles pin: %s", async (sizing, pins) => {
+    const provider = new Recording("herdr", true);
+    const rows = [{ canonicalSessionName: "a@r", attachmentType: "tmux" as const, tmuxSession: "a@r", rigName: "r", logicalId: "pod.a" }];
+    const svc = new TerminalService({
+      tileSizing: () => sizing,
+      resolveProvider: (n: string) => (n === "herdr" ? provider : null), viewsStore: { get: () => null, list: () => [] },
+      listRigSeats: (r: string) => (r === "r" ? rows : null), listPodSeats: () => null, listRigNames: () => ["r"],
+      resolveHost: () => null, hasSession: () => true, resolveLocalTmux: () => "/usr/bin/tmux",
+    } as TerminalServiceDeps);
+    const preview = await svc.previewView({ view: "rig:r", provider: "herdr" }) as { planId: string };
+    const res = await svc.openView({ view: "rig:r", provider: "herdr", expectedPlan: preview.planId });
+    expect(res.code).toBeUndefined();
+    const argv = provider.last!.opened[0]!.attachArgv!;
+    expect(argv).toEqual(pins ? pinnedTileAttachArgv(argv[5]!, argv.slice(6), "a@r") : tileAttachArgv(argv[5]!, argv.slice(6), "a@r", false));
+  });
+
   it("pinnedTileAttachArgv waits for a missing session to appear at start before attaching (#3873)", async () => {
     const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-tile-wait-"));
     try {

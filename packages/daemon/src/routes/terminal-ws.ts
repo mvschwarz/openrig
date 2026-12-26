@@ -162,12 +162,12 @@ export function terminalAuthMiddleware(opts: { bearerToken: string | null }) {
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: Parameters<typeof import("@hono/node-ws").createNodeWebSocket>[0] extends { app: infer _A } ? never : never,
-  opts: { bearerToken: string | null; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
+  opts: { bearerToken: string | null; fixedGeometry?: () => boolean; sizing?: () => "lease" | "latest"; remoteOpenTimeoutMs?: number },
 ): () => Promise<void>;
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: (createHandler: (c: unknown) => unknown) => unknown,
-  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
+  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; sizing?: () => "lease" | "latest"; remoteOpenTimeoutMs?: number },
 ): () => Promise<void> {
   const terminalAuth = terminalAuthMiddleware(opts);
   let shuttingDown = false;
@@ -179,7 +179,7 @@ export function registerTerminalWs(
   let registry: TerminalBrokerRegistry | null = null;
   const getRegistry = (tmux: BrokerTmux): TerminalBrokerRegistry => {
     if (!registry) {
-      registry = new TerminalBrokerRegistry(tmux, { livenessMs: opts.livenessIntervalMs, fixedGeometry: opts.fixedGeometry });
+      registry = new TerminalBrokerRegistry(tmux, { livenessMs: opts.livenessIntervalMs, fixedGeometry: opts.fixedGeometry, ...(opts.sizing ? { sizing: opts.sizing } : {}) });
     }
     return registry;
   };

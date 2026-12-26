@@ -219,6 +219,9 @@ export interface CloseAllResult {
 export type BulkSeatRow = LiveSeatRow & { host?: string | null };
 
 export interface TerminalServiceDeps {
+  /** terminal.sizing: "lease" (default) pins a Herdr view's writable tiles for the terminal service; "latest" attaches them as plain
+   *  tmux clients under tmux's own latest-client rule (kept so the two can be compared). */
+  tileSizing?: () => "lease" | "latest";
   eventBus?: Pick<EventBus, "subscribe">;
   followingStatePath?: string;
   /** Resolve a provider name to its adapter, or null for an unknown name. */
@@ -397,6 +400,11 @@ export class TerminalService {
   private readonly rigViewers: RigViewerLedger;
 
   private unsubscribeScope?: () => void;
+  /** Whether this provider's writable tiles pin their seat for the terminal service: only under terminal.sizing "lease" (the default). */
+  private pinsTiles(provider?: { pinsWritableSeats?: boolean } | null): boolean {
+    return !!provider?.pinsWritableSeats && (this.deps.tileSizing?.() ?? "lease") === "lease";
+  }
+
   constructor(private readonly deps: TerminalServiceDeps) {
     this.rigViewers = new RigViewerLedger(deps.rigViewersDir);
     if (deps.invalidateScopeView) this.unsubscribeScope = deps.eventBus?.subscribe(event => {
@@ -614,7 +622,7 @@ export class TerminalService {
       localTmux: await this.resolveLocalTmux(),
       localTmuxServer: this.getTmuxServerArgs(),
       localTmuxServerMode: daemonTmuxServerInfo()?.mode,
-      ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}),
+      ...(this.pinsTiles(provider) ? { pinWritableSeats: true } : {}),
       ...(viewportColumns !== undefined ? { viewportColumns } : {}),
     });
     composed.rigName = identity.name;
@@ -633,7 +641,7 @@ export class TerminalService {
     const resolved = await this.resolveView(view);
     if ("code" in resolved) return resolved;
     const rigViewer = resolved.rigViewer === true;
-    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}) });
+    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(this.pinsTiles(provider) ? { pinWritableSeats: true } : {}) });
     if (resolved.rigName !== undefined) composed.rigName = resolved.rigName;
     const saved = view.startsWith("saved:") ? this.deps.viewsStore.get(view.slice(6))
       : !/^(qitem|mission|slice|pod|seat|rig):/.test(view) ? this.deps.viewsStore.get(view) : null;
@@ -1048,7 +1056,7 @@ export class TerminalService {
   private viewerPane(pane: import("./terminal-provider.js").ComposedPane, provider: TileProvider) {
     const original = pane.attachArgv;
     if (!original) return pane;
-    const attachArgv = provider.pinsWritableSeats ? pinnedTileAttachArgv(original[5]!, original.slice(6), original[4]!)
+    const attachArgv = this.pinsTiles(provider) ? pinnedTileAttachArgv(original[5]!, original.slice(6), original[4]!)
       : tileAttachArgv(original[5]!, original.slice(6), original[4]!, false);
     return { ...pane, readOnly: false, attachArgv, paneCommand: attachArgv.map(shellQuote).join(" ") };
   }

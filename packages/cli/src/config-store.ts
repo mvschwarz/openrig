@@ -189,6 +189,8 @@ export interface RiggedConfig {
     /** Rows of tmux scrollback per pane; `rig setup` writes it into the managed `~/.tmux.conf` block. */
     historyLimit: number;
     fixedGeometry: boolean;
+    /** Who sizes an agent's terminal: "lease" (the terminal service, one holder) or "latest" (tmux's own rule for native clients). */
+    sizing: "lease" | "latest";
     inheritTmuxEnvironment: boolean;
   };
   // Slice 15 (OPR.0.7.0.15) — the ONE switch for compact command-output
@@ -411,6 +413,7 @@ const DEFAULTS = {
     tmuxServer: "inherit",
     historyLimit: 10000,
     fixedGeometry: false,
+    sizing: "lease",
     inheritTmuxEnvironment: false,
   },
   // Slice 15 — compact command-output defaults OFF until the switch is on.
@@ -616,6 +619,8 @@ export const VALID_KEYS = [
   // The managed ~/.tmux.conf block's history-limit, written by `rig setup`; lockstep with the daemon twin.
   "terminal.history_limit",
   "terminal.fixed_geometry",
+  // Who sizes an agent's terminal; lockstep with the daemon twin.
+  "terminal.sizing",
   "terminal.inherit_tmux_environment",
   // Slice 15 — compact command-output defaults; lockstep with the daemon twin.
   "output.compact",
@@ -782,6 +787,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "terminal.tmux_server": { primary: "OPENRIG_TMUX_SERVER" },
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
+  "terminal.sizing": { primary: "OPENRIG_TERMINAL_SIZING" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
@@ -918,6 +924,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "terminal.tmux_server": ["terminal", "tmuxServer"],
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
+  "terminal.sizing": ["terminal", "sizing"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
@@ -1245,6 +1252,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "terminal.tmux_server": (raw) => {
     if (raw !== "inherit" && raw !== "isolated") {
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
+    }
+  },
+  "terminal.sizing": (raw) => {
+    if (raw !== "lease" && raw !== "latest") {
+      throw new Error(`Invalid value for terminal.sizing: must be "lease" or "latest", got "${raw}"`);
     }
   },
   "daemon.db_conflict": (raw) => {
@@ -1761,6 +1773,7 @@ export class ConfigStore {
         tmuxServer: v("terminal.tmux_server") as "inherit" | "isolated",
         historyLimit: v("terminal.history_limit") as number,
         fixedGeometry: v("terminal.fixed_geometry") as boolean,
+        sizing: v("terminal.sizing") as "lease" | "latest",
         inheritTmuxEnvironment: v("terminal.inherit_tmux_environment") as boolean,
       },
       output: {

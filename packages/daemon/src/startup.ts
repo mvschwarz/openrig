@@ -2782,6 +2782,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       () => deps.proofSourceWatch?.observation().state === "watching") : null;
     deps.terminalService = new TerminalService({
       eventBus,
+      tileSizing: () => (new ContextPackSettingsStore().resolveOne("terminal.sizing").value === "latest" ? "latest" : "lease"),
       resolveProvider: (name) => providerMap[name] ?? null,
       resolveSessionProvider: (name, session) => name === "herdr" ? herdrSessionProvider(session) : null,
       resolveHerdrAppProvider,

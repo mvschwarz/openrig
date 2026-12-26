@@ -178,18 +178,25 @@ lines back.)
   the holder disconnecting, and ten minutes without input from it. The lease is 12 seconds against a
   3-second renewal, so a lossy network can drop a few renewals without the width changing. A page whose lease lapsed doesn't ask again
   by itself; Studio asks again when its person types again. A terminal that isn't a Studio page (a desktop Herdr tile, a person's own
-  `tmux attach`) doesn't take the size back by typing while a fit is held: its person chooses "Give the size back" in Studio.
+  `tmux attach`) takes the size when it gains focus or its person types in it after the fit began: the fit is given back, the window is
+  sized to that terminal, and other viewers hear the holder as "a terminal on this computer". Focus needs tmux's `focus-events on`;
+  typing counts either way.
 - **Shown:** viewers that connected with `?geometry=1` get a binary frame `{"type":"fit","holder":"<label>"|null,"you":bool}` on every
   change and when they join, nobody holding included (a page that reconnected after its fit was given back hears it). A refused fit
   comes back to the asker as the same frame with `"why":"fit_unavailable"` or `"why":"fit_bad_size"`. Every other viewer can say who holds the size.
 - **Given back safely:** each fit has a generation, so a stale holder's lease, renewal or release never undoes a newer one. The
   give-back goes through the pin record, so a newer pin keeps the window. With `terminal.fixed_geometry` on, the window returns to its
-  90 by 27. A window fixed by a person, or pinned by a Herdr tile (a `manual` window with no OpenRig pin record), isn't fitted:
-  the request answers `fit_unavailable`.
+  90 by 27. A window fixed by a person (a `manual` window with no OpenRig pin record) isn't fitted: the request answers
+  `fit_unavailable`. A window a Herdr tile pinned is fitted, and its give-back puts the tile's pin and size back.
 - **Size range:** 20 to 300 columns and 5 to 200 rows (`fit_bad_size` otherwise).
 - **The size given back** is the pane's size from when the fit began. It's also written beside the pin record
   (`@openrig-fit-before`), so after a daemon crash mid-fit the next fit on that window gives back the real size, not the phone's. A fit
   that moves to another window (the session's current window changed) gives the first window back first.
+
+**Who sizes: `terminal.sizing`.** `lease`, the default, lets the terminal service decide as above, and writable Herdr tiles pin their
+seat and hand the size over through the same lease. `latest` attaches writable Herdr tiles as plain tmux clients under tmux's own
+`window-size latest` rule, and a terminal on this computer no longer takes a held fit by focus or typing; Studio's fit works as above.
+It's there to compare the two on one machine: `rig config set terminal.sizing latest`, then open the Herdr view again.
 
 A `{"type":"text","text":"…","submit":true}` frame writes the words and then presses Enter in the same guarded write, never Enter
 alone when the words didn't land. Studio's terminal composer sends its words this way.

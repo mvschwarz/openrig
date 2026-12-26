@@ -119,7 +119,9 @@ describe("config routes (User Settings v0)", () => {
     // + 1 usage.pi_cost_facts (slice 02 Pi cost from persisted entries; default off).
     // + 1 usage.pi_openrouter_charge (slice 02 K4 OpenRouter charge beside the Pi estimate; default off).
     // + 1 terminal.fixed_geometry (web pin opt-in; default off).
+    // + 1 terminal.sizing (who sizes an agent's terminal; default "lease").
     expect(body.settings["terminal.fixed_geometry"]).toMatchObject({ value: false, source: "default" });
+    expect(body.settings["terminal.sizing"]).toMatchObject({ value: "lease", source: "default" });
     // + 1 terminal.tmux_server (per-instance server selection; default inherit).
     expect(body.settings["terminal.tmux_server"]).toMatchObject({ value: "inherit", source: "default" });
     // + 1 transport.verify_input_box (input-box evidence for verified Claude Code and Codex sends; default off).
@@ -161,7 +163,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 policies.claude_compaction.live_conversation_max_delay_minutes (#4839 opt-in live-conversation delay; default 0, off).
     // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
     // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
-    expect(Object.keys(body.settings).length).toBe(128); // + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.send_log_text_days
+    expect(Object.keys(body.settings).length).toBe(129); // + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.send_log_text_days + terminal.sizing
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });
