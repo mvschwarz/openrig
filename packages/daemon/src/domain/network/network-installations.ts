@@ -71,8 +71,11 @@ export function networkName(installation: Pick<NetworkInstallation, "network">):
 export function answeredNetwork(body: unknown): EnrolledNetwork | null {
   const answer = (body ?? {}) as { network?: { id?: unknown; handle?: unknown; label?: unknown } | null };
   const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
+  // A label and handle are account text that becomes part of OpenRig's own lines (enroll, status, connect, disconnect and the
+  // refusals that name a network): kept as one plain line from the moment they're read, so they can't split or restyle one.
+  const plain = (value: unknown) => (typeof value === "string" && displayLine(value) ? displayLine(value) : null);
   const id = text(answer.network?.id);
-  return id ? { id, handle: text(answer.network?.handle), label: text(answer.network?.label) } : null;
+  return id ? { id, handle: plain(answer.network?.handle), label: plain(answer.network?.label) } : null;
 }
 
 /** The name a computer seat joins a network as (`local`): its pod and member, each lowercase letters and digits only, with
@@ -502,7 +505,7 @@ export class NetworkInstallationStore {
       // The account didn't say which network: the code's network is one this OpenRig already has, which may be any here.
       return new NetworkBindingError("already_enrolled", `The account says this OpenRig is already connected to this code's network.${atSite.length ? ` Enrolled here at ${site}: ${choices(atSite)}. To swap one of them for a new enrollment, run rig network enroll <code> --site ${site} --replace --network <network>.` :" No enrollment here holds it: if you removed it on this machine, remove it on the account page too, then enroll with a new code."}`, 409);
     }
-    const which = `the network ${network.label ?? network.id}${network.handle ? ` (${network.handle})` : ""}`;
+    const which = `the network ${networkName({ network })}`;
     return new NetworkBindingError("already_enrolled", `The account says this OpenRig is already connected to ${which}, but no enrollment here holds it. If you removed it on this machine, remove it on the account page too, then enroll with a new code.${atSite.length ? ` Enrolled here at ${site}: ${choices(atSite)}.` : ""}`, 409);
   }
 

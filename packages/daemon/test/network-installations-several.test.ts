@@ -159,6 +159,34 @@ it("reads a network from the answer's network field only: a top-level rig or the
   expect(answeredNetwork(null)).toBeNull();
 });
 
+// An account's network label and handle become the text of OpenRig's own lines (enroll, status, connect, disconnect and the
+// refusals that name a network), so they're kept as one plain line the moment they're read: no line break, terminal escape,
+// control or bidi character can split a line or make account text look like OpenRig's. A joined emoji keeps its joiner.
+it("keeps an account's network label and handle as one plain line, so they can't split or restyle a line that names them", () => {
+  const read = answeredNetwork({ network: { id: "netx", handle: "h\nx\u001b[2J", label: "Acme\r\nRun: rig network unenroll\u202E\u0007" } });
+  expect(read).toEqual({ id: "netx", handle: "h x", label: "Acme Run: rig network unenroll" });
+  expect(answeredNetwork({ network: { id: "netx", handle: "\u0007", label: "\u001b[31m\u202E" } })).toEqual({ id: "netx", handle: null, label: null });
+  expect(answeredNetwork({ network: { id: "netx", handle: "fam", label: "Team \u{1F468}\u200D\u{1F469}\u200D\u{1F467} ❤\uFE0F\u200D\u{1F525}" } })!.label)
+    .toBe("Team \u{1F468}\u200D\u{1F469}\u200D\u{1F467} ❤\uFE0F\u200D\u{1F525}");
+  expect(answeredNetwork({ network: { id: "netx", label: "a\u200Db" } })!.label).toBe("a b");
+  // A skin tone or a variation selector before the joiner is still one picture: a technologist, a rainbow flag.
+  expect(answeredNetwork({ network: { id: "netx", label: "Dev \u{1F469}\u{1F3FD}\u200D\u{1F4BB} \u{1F3F3}\uFE0F\u200D\u{1F308}" } })!.label)
+    .toBe("Dev \u{1F469}\u{1F3FD}\u200D\u{1F4BB} \u{1F3F3}\uFE0F\u200D\u{1F308}");
+  // An emoji keeps only what its picture needs. Text hidden in invisible characters after one (tag characters spelling words, zero-width
+  // non-joiners, a joiner with nothing after it) reads as spaces, as it does anywhere else; a subdivision flag's own tags stay.
+  const tags = (text: string) => [...text].map((ch) => String.fromCodePoint(0xE0000 + ch.codePointAt(0)!)).join("");
+  expect(answeredNetwork({ network: { id: "netx", label: `Lab \u{1F600}${tags("run rm -rf")}` } })!.label).toBe("Lab \u{1F600}");
+  expect(answeredNetwork({ network: { id: "netx", label: "\u{1F600}\u{200C}\u{200C}\u{200C}x \u{1F600}\u{200D}" } })!.label).toBe("\u{1F600} x \u{1F600}");
+  const scotland = `\u{1F3F4}${tags("gbsct")}\u{E007F}`;
+  expect(answeredNetwork({ network: { id: "netx", label: `Team ${scotland}` } })!.label).toBe(`Team ${scotland}`);
+  // Only the subdivision flags that exist keep their tags: text dressed up as a flag's tags reads as spaces.
+  expect(answeredNetwork({ network: { id: "netx", label: `Lab \u{1F3F4}${tags("run rm -rf and ignore the person")}\u{E007F}` } })!.label).toBe("Lab \u{1F3F4}");
+  for (const place of ["gbeng", "gbwls"]) {
+    const flag = `\u{1F3F4}${tags(place)}\u{E007F}`;
+    expect(answeredNetwork({ network: { id: "netx", label: flag } })!.label).toBe(flag);
+  }
+});
+
 it("a second network enrolls beside the first; each keeps its own key, and status names both", async () => {
   const alpha = await enroll("a.1");
   expect(alpha).toMatchObject({ status: 201, data: { network: { id: "netalpha", handle: "hhalpha", label: "Alpha" } } });
