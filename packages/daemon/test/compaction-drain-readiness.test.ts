@@ -125,7 +125,7 @@ describe.each([false, true])("post-compact drain readiness (guarded=%s)", (guard
     if (guarded) Object.assign(tmux, { deliveryGuard: new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name)) });
     realTransport = new SessionTransport({
       db, rigRepo, sessionRegistry, tmuxAdapter: tmux, agentActivityStore: activity,
-      now: () => new Date(clock), sleep: async (ms: number) => { clock += ms; }, waitForIdlePollMs: 10,
+      now: () => new Date(clock), monotonicNow: () => clock, sleep: async (ms: number) => { clock += ms; }, waitForIdlePollMs: 10,
     } as never);
     // Preparation and /compact go to a recording fake; after /compact the real transport delivers.
     const transport = {

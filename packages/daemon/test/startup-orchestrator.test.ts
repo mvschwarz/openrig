@@ -41,6 +41,7 @@ import { Hono } from "hono";
 import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
+import { stepWallClock } from "./helpers/wall-step.js";
 import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
 // -- Mocks --
@@ -691,6 +692,17 @@ describe("StartupOrchestrator", () => {
     expect(served[0]).toMatchObject({ startupStatus: "attention_required", needsAttention: true,
       latestError: expect.stringMatching(/logs in/) });
     expect(compactNodeProjection(served)[0]).toMatchObject({ needsAttention: true, latestError: expect.stringMatching(/logs in/) });
+  });
+
+  it("a wall-clock step doesn't time out a seat that is still starting", async () => {
+    const wall = stepWallClock();
+    try {
+      const seed = seedSession();
+      const adapter = mockAdapter({ checkReady: vi.fn().mockImplementationOnce(async () => { wall.step(); return { ready: false }; })
+        .mockResolvedValue({ ready: true }) });
+      const result = await createOrchestrator().startNode(makeInput(seed, { adapter, readinessTimeoutMs: 2_000 }));
+      expect(result.ok).toBe(true);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   // Claude's prompt for one new project MCP server (a folder with its own .mcp.json) waits on the person: startup stops at

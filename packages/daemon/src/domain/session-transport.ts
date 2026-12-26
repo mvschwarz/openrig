@@ -2620,6 +2620,9 @@ interface SessionTransportDeps {
   /** Slice 13: an opted-in Claude seat's hook bridge. Absent, every seat gets typed delivery as before. */
   hookBridge?: HookBridge;
   now?: () => Date;
+  /** Milliseconds for send, idle-wait and capture-read budgets. Defaults to the monotonic clock: a wall-clock step must
+   *  not end a wait early or stretch it. Times that are shown or stored use `now`. */
+  monotonicNow?: () => number;
   sleep?: (ms: number) => Promise<void>;
   waitForIdlePollMs?: number;
   // OPR.0.4.1.10 — send-readiness freshness override (default SEND_READINESS_FRESHNESS_MS). Test seam.
@@ -2687,6 +2690,7 @@ export class SessionTransport {
   private hookBridgeSweep: Promise<Array<{ outboxId: string; result: SendResult }>> | null = null;
   private hookBridgeSweepAgain = false;
   private now: () => Date;
+  private monotonicNow: () => number;
   private sleep: (ms: number) => Promise<void>;
   private waitForIdlePollMs: number;
   private sendReadinessFreshnessMs: number;
@@ -2716,6 +2720,7 @@ export class SessionTransport {
     this.eventBus = deps.eventBus;
     this.hookBridge = deps.hookBridge;
     this.now = deps.now ?? (() => new Date());
+    this.monotonicNow = deps.monotonicNow ?? (() => performance.now());
     this.sleep = deps.sleep ?? delay;
     this.waitForIdlePollMs = deps.waitForIdlePollMs ?? 500;
     this.sendReadinessFreshnessMs = deps.sendReadinessFreshnessMs ?? SEND_READINESS_FRESHNESS_MS;
@@ -3982,7 +3987,7 @@ export class SessionTransport {
         sent: false, inputPhase: "not_reached",
       } };
     }
-    const deadlineAt = Date.now() + timeoutMs;
+    const deadlineAt = this.monotonicNow() + timeoutMs;
     const preWait = await this.waitForIdle({
       sessionName,
       runtime: meta.runtime,
@@ -4447,7 +4452,7 @@ export class SessionTransport {
       // an idle seat at a dead budget still sends instead of losing a race
       // against a zero timer.
       const preEvidence = opts.preWaitedIdle;
-      const deadlineRemainingMs = preEvidence.deadlineAt - Date.now();
+      const deadlineRemainingMs = Math.round(preEvidence.deadlineAt - this.monotonicNow());
       if (deadlineRemainingMs > this.waitForIdlePollMs) {
         const rewait = await this.waitForIdle({
           sessionName,
@@ -5337,7 +5342,7 @@ export class SessionTransport {
     // against the time left, and one that completes after the deadline is discarded, so a late idle
     // can never lead to input. At expiry the result names the last observation that completed in
     // time; waitedMs is the wait itself.
-    const deadline = Date.now() + input.timeoutMs;
+    const deadline = this.monotonicNow() + input.timeoutMs;
     let attempts = 0;
     let last: AgentActivity | null = null;
     const labelMs = input.timeoutLabelMs ?? input.timeoutMs;
@@ -5376,26 +5381,26 @@ export class SessionTransport {
         state: "unknown" as const, reason: cancelReason, evidenceSource: "pane_heuristic" as const,
         sampledAt: this.now().toISOString(), evidence: null,
       },
-      waitedMs: Math.max(0, Math.min(input.timeoutMs, input.timeoutMs - (deadline - Date.now()))),
+      waitedMs: Math.max(0, Math.min(input.timeoutMs, Math.round(input.timeoutMs - (deadline - this.monotonicNow())))),
       attempts,
     });
 
     while (true) {
       if (input.signal?.aborted) return cancelled();
-      if (attempts > 0 && Date.now() > deadline) return expire();
+      if (attempts > 0 && this.monotonicNow() > deadline) return expire();
       attempts++;
       // A caller's cancellation also ends a pending observation (the abandoned read is ignored, never delivered on).
       // Managed preparation's wait keeps its own behaviour: it doesn't race the read against its signal.
-      const activity = await this.observeReadinessWithin(input, deadline - Date.now(), input.cancelledBy === "caller" ? input.signal : undefined);
+      const activity = await this.observeReadinessWithin(input, deadline - this.monotonicNow(), input.cancelledBy === "caller" ? input.signal : undefined);
       if (input.signal?.aborted) return cancelled();
-      if (activity === null || Date.now() > deadline) {
+      if (activity === null || this.monotonicNow() > deadline) {
         // A late positive observation still vetoes the explicit unknown-only restore fallback.
         if (input.allowUnknown && activity) last = activity;
         return expire();
       }
       last = activity;
       input.onObservation?.(activity);
-      const waitedMs = input.timeoutMs - (deadline - Date.now());
+      const waitedMs = Math.max(0, Math.round(input.timeoutMs - (deadline - this.monotonicNow())));
 
       if (activity.state === "idle" || (input.allowUnknown && activity.state === "unknown") || (input.allowDraft && this.deliversOverDraft(activity))) {
         return { ok: true, activity, waitedMs, attempts };
@@ -5415,7 +5420,7 @@ export class SessionTransport {
       if (input.deliverNowOrNotAtAll) return { ok: false,
         reason: activity.state === "unknown" ? "target_activity_unknown" : "mid_work",
         error: `Delivery would have to wait for idle (${activity.reason}). No text was sent or retained.`, activity, waitedMs, attempts };
-      const remainingMs = deadline - Date.now();
+      const remainingMs = deadline - this.monotonicNow();
       if (remainingMs <= 0 || input.singleObservation) return expire();
       await this.sleep(Math.min(this.waitForIdlePollMs, remainingMs));
     }
@@ -5994,11 +5999,11 @@ export class SessionTransport {
    */
   private async readAtReadableSize<T>(sessionName: string, size: { width: number; height: number }, budget: ReadableBudget,
     read: () => Promise<T>): Promise<{ value: T; readable: NonNullable<CaptureResult["readable"]> }> {
-    const started = this.now().getTime();
+    const started = this.monotonicNow();
     const deadline = started + budget.remainingMs;
     const asItIs = async (reason: string) => ({ value: await read(), readable: { resized: false as const, reason } });
     const spent = `this capture's ${CAPTURE_READABLE_BUDGET_MS / 1000} s for readable reads ran out`;
-    const late = () => deadline - this.now().getTime() < READABLE_MIN_REMAINING_MS;
+    const late = () => deadline - this.monotonicNow() < READABLE_MIN_REMAINING_MS;
     try {
       // Spent: no readable setup at all (no queue wait or sizing reads), so a long fan-out still returns in time.
       if (late()) return await asItIs(spent);
@@ -6067,7 +6072,7 @@ export class SessionTransport {
       }
       return { value, readable: readable! };
     } finally {
-      budget.remainingMs = Math.max(0, budget.remainingMs - (this.now().getTime() - started));
+      budget.remainingMs = Math.max(0, budget.remainingMs - (this.monotonicNow() - started));
     }
   }
 
@@ -6075,7 +6080,7 @@ export class SessionTransport {
    *  past `deadline`. */
   private async settleRedraw(sessionName: string, deadline: number): Promise<void> {
     let last: string | null = null;
-    for (let look = 0; look < 12 && this.now().getTime() + 150 <= deadline; look++) {
+    for (let look = 0; look < 12 && this.monotonicNow() + 150 <= deadline; look++) {
       await this.sleep(150);
       const screen = await captureNamedSessionScreen(this.tmuxAdapter, sessionName).catch(() => null);
       if (screen !== null && screen === last) return;
@@ -6100,7 +6105,7 @@ export class SessionTransport {
    *  still pending then settles on its own, unused. */
   private async captureInputBox(target: string, runtime: "claude-code" | "codex", budget: InputBoxBudget, bound = false): Promise<InputBoxAnnotation> {
     if (budget.remainingMs <= 0) return annotateInputBox(null, null, runtime, { budgetSpent: true });
-    const started = this.now().getTime();
+    const started = this.monotonicNow();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<InputBoxAnnotation>((resolve) => {
       timer = setTimeout(() => resolve(annotateInputBox(null, null, runtime, { timedOut: true })), budget.remainingMs);
@@ -6109,7 +6114,7 @@ export class SessionTransport {
       return await Promise.race([this.readInputBoxAnnotation(target, runtime, bound), late]);
     } finally {
       clearTimeout(timer);
-      budget.remainingMs -= this.now().getTime() - started;
+      budget.remainingMs -= this.monotonicNow() - started;
     }
   }
 

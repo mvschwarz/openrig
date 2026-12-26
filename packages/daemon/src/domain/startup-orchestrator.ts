@@ -1516,7 +1516,7 @@ export class StartupOrchestrator {
     input: StartupInput,
     timeoutMs: number,
   ): Promise<import("./runtime-adapter.js").ReadinessResult> {
-    const startTime = Date.now();
+    const startTime = performance.now();
     let delay = 1000; // Start at 1s
     const maxDelay = 16_000;
 
@@ -1527,7 +1527,7 @@ export class StartupOrchestrator {
         return result;
       }
 
-      const remaining = timeoutMs - (Date.now() - startTime);
+      const remaining = timeoutMs - (performance.now() - startTime);
       if (remaining <= 0) {
         // The last check's code says what the pane was doing when time ran out (a harness that returned to a shell).
         return { ready: false, reason: result.reason ?? "readiness timeout", ...(result.code ? { code: result.code } : {}) };

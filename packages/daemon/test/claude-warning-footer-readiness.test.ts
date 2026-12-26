@@ -425,7 +425,7 @@ describe("first guarded Claude send with retained warning-shaped composer", () =
       sendText, sendKeys,
     } as unknown as TmuxAdapter;
     const transport = new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry,
-      tmuxAdapter: tmux, agentActivityStore: store, now: () => now, sleep: async ms => { await vi.advanceTimersByTimeAsync(ms); }, waitForIdlePollMs: 1 });
+      tmuxAdapter: tmux, agentActivityStore: store, now: () => now, monotonicNow: () => Date.now(), sleep: async ms => { await vi.advanceTimersByTimeAsync(ms); }, waitForIdlePollMs: 1 });
     return { transport, store, name, sendText, sendKeys };
   }
 
