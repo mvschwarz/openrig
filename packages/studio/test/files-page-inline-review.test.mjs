@@ -254,25 +254,27 @@ test("a viewer who leaves stops the assembly: no file read starts after their co
   assert.equal(started.filter((at) => at > left + 5).length, 0, `reads started after the viewer left: ${started.filter((at) => at > left + 5).length} of ${started.length}`);
 });
 
-const servePage = async (t, files, { delay = {}, headers = {} } = {}) => {
+const servePage = async (t, files, { delay = {}, headers = {}, timeoutMs = 300 } = {}) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-r6-"));
   for (const [f, b] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true }); fs.writeFileSync(path.join(root, f), b); }
-  const started = [];
+  const started = [], aborted = [];
   const fetchImpl = async (u, init = {}) => {
     const p = new URL(u).searchParams.get("path"), b = fs.readFileSync(p), name = path.relative(root, p);
     started.push([name, Date.now()]);
-    if (delay[name]) await new Promise((r) => setTimeout(r, delay[name]));
+    // A header wait that ends early when the asker's signal aborts, as fetch's does.
+    if (delay[name]) await new Promise((r, j) => { const tm = setTimeout(r, delay[name]);
+      init.signal?.addEventListener("abort", () => { clearTimeout(tm); aborted.push(name); j(new Error("aborted")); }, { once: true }); });
     const type = p.endsWith(".html") ? "text/html" : p.endsWith(".css") ? "text/css" : "application/octet-stream";
     const h = { "content-type": type, "content-length": String(b.length), ...(p.endsWith(".html") ? headers : {}) };
     // A body that stalls after its headers: it never ends, unless the reader gives up.
     if (delay[`${name}:body`]) return new Response(new ReadableStream({ start(c) { c.enqueue(b.subarray(0, 1)); } }), { status: 200, headers: h });
     return new Response(b, { status: 200, headers: h });
   };
-  const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl, { timeoutMs: 300 });
+  const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl, { timeoutMs });
   const http = (await import("node:http")).default;
   const srv = http.createServer((req, res) => bridge(req, res, new URL(req.url, "http://x")));
   await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => { srv.closeAllConnections?.(); srv.close(); });
-  return { started, url: (f) => `http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/${f}` };
+  return { started, aborted, url: (f) => `http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/${f}` };
 };
 
 test("a page under its own Content Security Policy is left as it is: a meta policy, or a policy the file server sent", async (t) => {
@@ -326,4 +328,23 @@ test("a body that stalls is given up at the page's deadline: a stylesheet stays 
   const q = await servePage(t, { "p.html": `<p>x</p>` }, { delay: { "p.html:body": 1 } });
   const res2 = await fetch(q.url("p.html"), { signal: AbortSignal.timeout(3000) });
   assert.equal(res2.status, 503);
+});
+
+test("a meta whose http-equiv has a reference this file doesn't decode (&#99 with no semicolon) is taken as a policy: the page is left as it is", async () => {
+  const page = `<meta http-equiv="&#99ontent-security-policy" content="script-src 'unsafe-inline'"><script src="a.js"></script>`;
+  assert.deepEqual(await inlinePage(page, reader({ "a.js": "go()" })), { html: page, inlined: 0 });
+});
+
+test("a file's header wait is bounded by what's left of the page's deadline, and ends when the viewer leaves", async (t) => {
+  const page = `<link rel="stylesheet" href="s0.css"><link rel="stylesheet" href="s1.css">`;
+  const s = await servePage(t, { "p.html": page, "s0.css": "a{}", "s1.css": "b{}" }, { delay: { "s0.css": 200, "s1.css": 200 } });
+  const t0 = Date.now(); const got = await (await fetch(s.url("p.html"))).text(); const ms = Date.now() - t0;
+  assert.equal(got, `<style>a{}</style><link rel="stylesheet" href="s1.css">`, "the second file's wait passed the deadline: it stays a link");
+  assert.ok(ms < 380, `answered by the deadline: ${ms} ms`);
+  assert.deepEqual(s.aborted, ["s1.css"], "the late wait was ended, not left running");
+  const v = await servePage(t, { "p.html": `<link rel="stylesheet" href="s0.css">`, "s0.css": "a{}" }, { delay: { "s0.css": 2000 }, timeoutMs: 5000 });
+  const ac = new AbortController(); setTimeout(() => ac.abort(), 100);
+  await fetch(v.url("p.html"), { signal: ac.signal }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(v.aborted, ["s0.css"], "the viewer left: the wait for the file was ended");
 });
