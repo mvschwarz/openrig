@@ -1339,9 +1339,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         // that never reaches "Yes") gets no confirmation; in the longer wait it ends at once, as without the auto-drive.
         const focus = claudeTrustPromptFocus(screen);
         const key = focus === "yes" && !trustEntered ? "Enter" : focus === "no" && !trustMoved ? "Down" : null;
-        // The occupant check can take seconds (a console read, up to 15 s). A screen that changed meanwhile gets its key
-        // from the next poll, not from the one read before it.
-        if (key && slowStart && ((await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "") !== paneContent) {
+        // On native Windows the occupant check can take seconds (a console read, up to 15 s). A screen that changed meanwhile
+        // gets its key from the next poll, not from the one read before it.
+        if (key && slowStart && this.tmux.isNativeWindows
+          && ((await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "") !== paneContent) {
           await this.sleep(200);
           continue;
         }

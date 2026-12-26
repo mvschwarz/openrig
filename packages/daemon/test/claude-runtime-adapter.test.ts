@@ -1585,9 +1585,9 @@ describe("Claude Code runtime adapter", () => {
     // `launchScript.readAt`, when given: the launch goes as a staged script (sendShellCommand, as in production), which the
     // pane's shell reads before the nth capture (never, when undefined); the tmux adapter says whether it's still unread,
     // and gives the exact line it typed to run the script (`typed`), which the pane shows once the shell reads it.
-    const run = async (opts: { screen?: (read: number) => string; rows?: (read: number) => typeof occupied; paneCommand?: string; command?: (read: number) => string; readinessTimeoutMs?: number; autoDrive?: boolean; launchScript?: { readAt?: number } } = {}) => {
+    const run = async (opts: { screen?: (read: number) => string; rows?: (read: number) => typeof occupied; paneCommand?: string; command?: (read: number) => string; readinessTimeoutMs?: number; autoDrive?: boolean; launchScript?: { readAt?: number }; windows?: boolean } = {}) => {
       let reads = 0;
-      const tmux = mockTmux();
+      const tmux = Object.assign(mockTmux(), opts.windows ? { isNativeWindows: true } : {});
       const staged = opts.launchScript;
       if (staged) {
         tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
@@ -2205,16 +2205,25 @@ describe("Claude Code runtime adapter", () => {
           expect(driven.tmux.sendKeys).toHaveBeenCalledTimes(1);
         });
 
-        // The occupant check can take seconds (a Windows console read, up to 15 s). Red when the key comes from the screen read
-        // before it: here Enter, sent to a prompt whose focus has moved to "No, exit".
-        it("takes no key from a screen that changed while the occupant was checked", async () => {
+        // The occupant check can take seconds on native Windows (a console read, up to 15 s). Red when the key comes from the
+        // screen read before it: here Enter, sent to a prompt whose focus has moved to "No, exit".
+        const focusMoves = (windows: boolean) => {
           const onNo = "Accessing workspace:\n/fixture\n  1. Yes, I trust this folder\n❯ 2. No, exit";
           let moved = false;
-          const { result, tmux } = await run({ autoDrive: true, rows: (read) => { if (read === 21) moved = true; return occupied; },
+          return run({ autoDrive: true, windows, rows: (read) => { if (read === 21) moved = true; return occupied; },
             screen: (read) => (read < 20 ? "" : !moved ? trust : read < 25 ? onNo : tui) });
+        };
+        it("on native Windows, takes no key from a screen that changed while the occupant was checked", async () => {
+          const { result, tmux } = await focusMoves(true);
           expect(result).toMatchObject({ ok: true });
           // After the launch command's own Enter: only the fresh screen's Down.
           expect((tmux.sendKeys as ReturnType<typeof vi.fn>).mock.calls.slice(1).map(call => call[1][0])).toEqual(["Down"]);
+        });
+        // Red when macOS and Linux read the screen again too: they send keys as on main, from the screen read before the check.
+        it("on macOS and Linux, takes the key from the screen read before the occupant check, as on main", async () => {
+          const { result, tmux } = await focusMoves(false);
+          expect(result).toMatchObject({ ok: true });
+          expect((tmux.sendKeys as ReturnType<typeof vi.fn>).mock.calls.slice(1).map(call => call[1][0])).toEqual(["Enter", "Down"]);
         });
 
         it("in the quick window is answered as before, whoever holds the pane", async () => {
