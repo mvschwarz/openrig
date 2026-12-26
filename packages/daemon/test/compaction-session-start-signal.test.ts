@@ -698,6 +698,10 @@ it('an unconfirmed attempt names its kept restore map and the manual way back, a
     recovery: expect.stringContaining(`naming this restore map: ${mapPath}`)});
   expect(first.getUnconfirmedCompaction(seat)?.recovery).toContain('If it didn\'t compact, nothing is owed.');
   expect(first.getPreparationState(seat)).toBeNull();
+  // #5231: what is owed is the one notice that the compaction wasn't confirmed, no restore step; sent, nothing is owed.
+  expect(first.getOwedRestore(seat)).toMatchObject({stage: 'unconfirmed_continuation', mapPath});
+  expect(first.getUnconfirmedCompaction(seat)?.detail).toContain('it tells the seat, once, that the compaction wasn\'t confirmed');
+  await tick(first);
   expect(first.getOwedRestore(seat)).toBeNull();
   expect(readFileSync(mapPath, 'utf8')).toContain('Current work and next step.');
   expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
