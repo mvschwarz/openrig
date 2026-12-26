@@ -1696,7 +1696,7 @@ async function giveFeedback(c, body, { daemon, json, res }) {
   return json(res, 200, { ok: true, id, signal });
 }
 
-/** The pair's refusals (program-ux owns the words; the pair's own words are the page's, TEACH_WORDS). */
+/** The pair's refusals (the pair's own words are the page's, TEACH_WORDS). */
 export const FEEDBACK_WORDS = {
   noView: "Choose who you are in the account menu, so this goes into your own notes.",
   notYours: (/** @type {string} */ name) => `Only ${name} can say what to bring them.`,

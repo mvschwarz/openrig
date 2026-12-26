@@ -336,14 +336,14 @@ export const needsNames = (page) => namesFor(page.flatMap((/** @type {any} */ i)
 const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : plain; };
 const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed) => WITHDRAW.tell(nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from)));
 /** Under a card of the person's own: "Fewer like this · More like this", which teaches their notes (what agents bring them; Settings › What I
- *  bring you). Words: program-ux. */
+ *  bring you). */
 export const TEACH_WORDS = {
   fewer: "Fewer like this", more: "More like this",
   noted: (/** @type {string} */ signal) => signal === "more" ? "Noted. OpenRig will bring you more like this." : "Noted. OpenRig will bring you fewer like this.",
   title: "Teaches what OpenRig brings you (see What I bring you)",
 };
 /** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request. */
-/** On an update saying an agent changed the person's notes: Undo it, and where to see them. Words: program-ux. */
+/** On an update saying an agent changed the person's notes: Undo it, and where to see them. */
 export const NOTES_CHANGE_WORDS = { undo: "Undo it", see: "See what I bring you", undone: "Undone. Your notes are back as they were." };
 /** The update's Undo and its link, or what came of the Undo. @param {any} i @param {Map<string, any>} notes @param {any} ctx */
 export const notesChangeRow = (i, notes, ctx) => {
