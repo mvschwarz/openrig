@@ -976,7 +976,7 @@ openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
 .ad-card .sub{margin:0;color:var(--or-text-2)}
 .ad-ic{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;margin-bottom:6px;border-radius:var(--or-radius-card,8px);background:var(--or-bg);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-text)}
 .ad-act{margin-top:auto;padding-top:var(--or-space-3);color:var(--or-signal);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
-.ad-act .or-wait{margin:0}
+.ad-act .or-wait{margin:0;padding:0;min-height:0;height:var(--or-meta-lh)}   /* one line tall, as the words it becomes: the cards jumped when the check ended */
 .ad-dis{background:none;box-shadow:inset 0 0 0 1px var(--or-line);cursor:default}
 .ad-dis b,.ad-dis .ad-ic{color:var(--or-muted)}
 .ad-dis .sub{color:var(--or-muted)}
@@ -984,6 +984,9 @@ openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
 /* Narrow (a laptop's pane): one card a row, laid across: icon, name over its line, the action at the end. */
 @container ad (max-width: 720px){ .ad-cards{grid-template-columns:minmax(0,1fr)} .ad-card{display:grid;grid-template-columns:36px minmax(0,1fr) auto;grid-template-areas:"ic name act" "ic what act";column-gap:var(--or-space-3);row-gap:2px;align-items:center}
   .ad-card .ad-ic{grid-area:ic;margin:0} .ad-card > b,.ad-card > a.or-row-link{grid-area:name} .ad-card .sub{grid-area:what} .ad-card .ad-act{grid-area:act;margin:0;padding:0;text-align:right;white-space:nowrap} }
+/* A phone: the action goes under the words, which it squeezed to two or three a line. */
+@container ad (max-width: 480px){ .ad-card{grid-template-columns:36px minmax(0,1fr);grid-template-areas:"ic name" "ic what" "ic act";align-items:start}
+  .ad-card .ad-act{margin-top:6px;text-align:left;white-space:normal} }
 @media (prefers-reduced-motion: reduce){ .ad-card{transition:none} }
 /* The shell's waiting mark beside a slow page or sidebar (app.mjs untilDrawn): the kit's mark, placed where the page will draw. */
 .shell-wait{padding-top:var(--or-space-6)}
