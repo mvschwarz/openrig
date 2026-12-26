@@ -1,5 +1,6 @@
 // #3766 — in-place restart of one Claude Code seat, driven through the public SeatLifecycleService surface against a fake
 // tmux, process table, Claude launcher and OS reads. The real pane identity and resume-rotation checks run on those fakes.
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import fs from "node:fs";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
@@ -1600,12 +1601,20 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as { ok: false; code: string; message: string; guidance?: string };
     expect(result).toMatchObject({ ok: false, code: "resume_binding_unverified" });
     expect(result.message).toBe(`${SEAT}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`);
-    const tail = "(the stop closes the pane; the launch resumes the conversation the snapshot records, or says what it would do instead).";
-    // With no usable snapshot, one is taken before the stop: a snapshot taken after it records the seat absent.
-    expect(result.guidance).toBe(withSnapshot
-      ? `To bring it back on its conversation: rig seat stop ${SEAT} --reason "<why>", then rig launch r dev.claude --snapshot-id ${snapshotId} ${tail}`
-      : "To bring it back on its conversation: rig snapshot r now, before the stop, and use the id it prints (a snapshot taken after the stop records "
-        + `this seat absent, and its launch asks instead of resuming); then rig seat stop ${SEAT} --reason "<why>", then rig launch r dev.claude --snapshot-id <snapshot> ${tail}`);
+    // With or without a usable snapshot, a snapshot is taken now: one taken after the stop records the seat absent, and an
+    // older one can hold an earlier conversation. The stop is re-checked just before, since a replacement could have started.
+    expect(result.guidance).toBe("To bring it back on its conversation: run rig snapshot r now, while this seat is still recorded running, and use the id it prints: "
+      + "that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). "
+      + `Just before the stop, check that rig seat status ${SEAT} still says its agent exited; if an agent is running there again, don't stop it. `
+      + `Then rig seat stop ${SEAT} --reason "<why>", then rig launch r dev.claude --snapshot-id <that id> `
+      + "(the stop closes the pane; the launch resumes the conversation that snapshot records, or says what it would do instead).");
+    expect(snapshotId === "" || !result.guidance!.includes(snapshotId)).toBe(true);
+    // The machine the steps act on, when this daemon knows its id: a restart relayed from another machine names it.
+    setSelfHostId("host-5e6f7a8b");
+    try {
+      const named = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as { guidance?: string };
+      expect(named.guidance).toMatch(/^These steps act on the daemon they run on: run them on host-5e6f7a8b, where this seat is\. To bring it back/);
+    } finally { setSelfHostId(null); }
     expect(effects(w.calls)).toEqual([]);
   });
 

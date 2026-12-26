@@ -1,15 +1,15 @@
-/** The steps that bring back a seat whose agent exited to its shell: see the snapshot a launch would use; with none usable, take
- *  one now, before the stop, since a snapshot records a seat's occupant only while its session is recorded running (one taken
- *  after the stop records the seat absent, and its launch asks for a decision instead of resuming); then stop the seat and
- *  launch that snapshot, which resumes the conversation it records (a plain launch of a seat outside a pod starts a new one).
- *  A seat read from another machine names it: rig seat stop and rig snapshot act on the daemon they run on. */
+/** The steps that bring back a seat whose agent exited to its shell. A snapshot is taken now, while the seat is still recorded
+ *  running, so it records this seat's current conversation: one taken after the stop records the seat absent, and an earlier one
+ *  can hold an older conversation. The idle shell was seen at one moment and the stop acts on the seat as it is then, so the
+ *  check that justified it is named for just before the stop. That snapshot's launch resumes the conversation it records. A seat
+ *  read from another machine names it: rig seat stop and rig snapshot act on the daemon they run on. */
 export function exitedRecoveryText(input: { seat: string; rig: string; logicalId: string; host?: string }): string {
   const { seat, rig, logicalId, host } = input;
   return `${host ? `This seat is on ${host}: run these steps there (rig seat stop and rig snapshot act on the daemon they run on). ` : ""}`
-    + `To bring it back: rig launch ${rig} ${logicalId} --plan shows the snapshot a launch would use. `
-    + `If it shows none usable, run rig snapshot ${rig} now, before the stop, and use the id it prints `
-    + `(a snapshot taken after the stop records this seat absent, and its launch asks instead of resuming). `
-    + `Then rig seat stop ${seat} --reason "<why>", and rig launch ${rig} ${logicalId} --snapshot-id <snapshot> brings back the conversation that snapshot records.`;
+    + `To bring it back on its conversation: run rig snapshot ${rig} now, while this seat is still recorded running, and use the id it prints: `
+    + `that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). `
+    + `Just before the stop, check that rig seat status ${seat} still says its agent exited; if an agent is running there again, don't stop it. `
+    + `Then rig seat stop ${seat} --reason "<why>", and rig launch ${rig} ${logicalId} --snapshot-id <that id> brings back the conversation it records.`;
 }
 
 /** An adopted seat (origin=claimed): OpenRig didn't launch it, so rig seat stop refuses it, and rig unclaim releases it. */

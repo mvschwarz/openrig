@@ -2007,12 +2007,15 @@ export function attachTerminalActivityAndWork(
     }
     // S19 — the arbitrated taxonomy state from the ONE oracle, display pre-derived
     // through the single bridge (consumers render, never re-arbitrate).
-    let activityState: NodeInventoryEntry["activityState"] = sessionMissing ? null : undefined;
+    // An agent proven exited to its shell has no activity to serve: its last hook state (working, a pending prompt) would
+    // read beside "exited" as current, so neither its state nor its needs-input count is served.
+    const agentExited = entry.agentLiveness?.state === "exited";
+    let activityState: NodeInventoryEntry["activityState"] = sessionMissing || agentExited ? null : undefined;
     // Capability-checked: a partial injected double without the S19 surface keeps the
     // pre-taxonomy shape (undefined) rather than faking a null oracle answer.
-    const arb = !sessionMissing && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
+    const arb = !sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
       ? seatActivity.getSeatStateBySession(entry.canonicalSessionName) : null;
-    if (!sessionMissing && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
+    if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {
             activity: arb.activity,
