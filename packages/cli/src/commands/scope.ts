@@ -48,6 +48,10 @@ import {
   enclosingMissionsRoot,
   projectIdPrefix,
   findMission,
+  missionNotFoundError,
+  missionsNamedElsewhere,
+  showMissionIn,
+  uncheckedProjectsSentence,
   indexerReadsStatusIn,
   readIndexerSliceStatus,
   resolveNodeFile,
@@ -339,7 +343,8 @@ function buildSliceLsCommand(): Command {
       }
       const withQueue = Boolean(opts.withQueue) || derivedFilter !== null;
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace,
+          quietOtherProjects: typeof opts.mission === "string" && path.isAbsolute(opts.mission) });
         const missions = opts.mission
           ? [findMission(missionsRoot, opts.mission)]
           : listMissions(missionsRoot);
@@ -470,7 +475,7 @@ function buildSliceCreateCommand(): Command {
   return new Command("create")
     .description("Create a new slice with SPEC.md, slice.yaml, PROGRESS.md, PROOF.md, and proof/. Conventions SSOT: docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md).")
     .argument("<mission>", "Mission name")
-    .argument("<slug>", "Short slug (becomes the folder name's suffix)")
+    .argument("<slug>", "Short slug; the folder is <NN>-<slug>, NN being the mission's next slice number. A leading two-digit number, as in 01-build-cli, is read as that number, not kept in the slug")
     .option("--template <kind>", `Template: ${SLICE_TEMPLATE_KINDS.join(" | ")}`, "placeholder")
     .option("--title <text>", "Display title (defaults to titlecased slug)")
     .option("--intent <text>", "Authored intent stored in SPEC.md frontmatter (defaults to title)")
@@ -490,15 +495,19 @@ function buildSliceCreateCommand(): Command {
             action: `Pick one of: ${SLICE_TEMPLATE_KINDS.join(", ")}.`,
           });
         }
-        const slug = slugify(rawSlug);
-        if (!slug) {
+        const given = slugify(rawSlug);
+        if (!given) {
           throw new ScopeCliError({
             fact: `Slug "${rawSlug}" reduces to empty after slugification.`,
             consequence: "Slice not created.",
             action: "Pick a slug containing letters or digits.",
           });
         }
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true });
+        // A name in the folder's own shape (01-build-cli) carries a slice number, not a longer slug. The number is
+        // still assigned in order below, so the folder is never numbered twice (01-01-build-cli).
+        const numbered = /^(\d{2})-(.+)$/.exec(given);
+        const slug = numbered ? numbered[2]! : given;
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName), strictOverride: true });
         const mission = findMission(missionsRoot, missionName);
         let nn = nextSliceNN(mission.absPath);
         const title = opts.title ?? titleFromSlug(slug);
@@ -536,6 +545,16 @@ function buildSliceCreateCommand(): Command {
           if (tryClaimSliceNN(mission.absPath, nn, `slices/${sliceFolder}/slice.yaml`)) break;
           nn++;
           id = sliceIdFromMission(missionId, nn);
+        }
+        const advisories: string[] = [];
+        if (numbered && Number(numbered[1]) !== nn) {
+          // Advisory only: the number is claimed, so a failed read falls back to the plain advisory.
+          let holder: SliceInfo | undefined;
+          try { holder = listSlices(mission, "all").find((slice) => slice.nn === Number(numbered[1])); }
+          catch { holder = undefined; }
+          advisories.push(holder
+            ? `Slice number ${numbered[1]} is taken by ${holder.name} (${holder.absPath}), so this slice is ${pad2(nn)}; the ${numbered[1]}- was dropped from its name.`
+            : `Slices are numbered in order, so this slice is ${pad2(nn)}; the ${numbered[1]}- was dropped from its name.`);
         }
         const createdDate = todayDateISO();
         const body = renderSliceTemplate(kind, {
@@ -597,6 +616,7 @@ function buildSliceCreateCommand(): Command {
             path: sliceAbs,
             readmePath,
             template: kind,
+            advisories,
           },
         };
         emit(out, payload, json, [
@@ -604,6 +624,7 @@ function buildSliceCreateCommand(): Command {
           `  id: ${payload.slice.id}`,
           `  template: ${kind}`,
           `  path: ${payload.slice.path}`,
+          ...advisories.map((advisory) => `  advisory: ${advisory}`),
         ]);
       } catch (err) {
         fail(err, json, out);
@@ -741,7 +762,7 @@ function buildMissionSetCommand(): Command {
         if (status === "" || (status && /[\r\n]/.test(status))) {
           throw new ScopeCliError({ fact: "--status must be one non-empty word or line.", consequence: "Nothing was written.", action: "Pass --status <word>, for example --status active." });
         }
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName), strictOverride: true });
         const mission = findMission(missionsRoot, missionName);
         const manifestPath = path.join(mission.absPath, "mission.yaml");
         const editor = await scopeManifest();
@@ -1306,7 +1327,7 @@ function buildMissionShowCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const mission = findMission(missionsRoot, missionName);
         const readme = mission.readmePath ? fs.readFileSync(mission.readmePath, "utf8") : null;
         const slices = listSlices(mission, "all").map((s) => ({
@@ -1391,7 +1412,9 @@ function resolveMissionCreateRoot(override: string | null | undefined, advisorie
   const childMissionsRoot = path.join(candidate, "missions");
   const hasChildMissionsRoot =
     fs.existsSync(childMissionsRoot) && fs.statSync(childMissionsRoot).isDirectory();
-  const directMissionsRoot = path.basename(candidate) === "missions" && !hasChildMissionsRoot;
+  // A folder named missions with a project.yaml is a project, as mission show reads it (resolveMissionsRoot), so create
+  // writes where show and slice create look.
+  const directMissionsRoot = path.basename(candidate) === "missions" && !hasChildMissionsRoot && !fs.existsSync(path.join(candidate, "project.yaml"));
   const workspaceRoot = directMissionsRoot ? path.dirname(candidate) : candidate;
   // A named workspace that doesn't exist is refused, not created: a mistyped path would otherwise start a new tree
   // there. The configured root is never used in its place (#70).
@@ -1508,6 +1531,16 @@ function buildMissionCreateCommand(): Command {
         } catch (error) {
           rootAdvisories.push(`The enclosing project's mission IDs couldn't be checked for ${id}: ${(error as Error).message}`);
         }
+        // Another catalogued project's mission of the same name is named, not refused: it may be the one meant.
+        const elsewhere = missionsNamedElsewhere(missionsRoot, name);
+        for (const project of elsewhere.found) {
+          rootAdvisories.push(`Catalogued project ${project.id} already has a mission named ${name} (${project.missionPath}). If that is the one you meant, work in it with ${showMissionIn(project, name)} and remove this new one.`);
+        }
+        if (elsewhere.problem) {
+          rootAdvisories.push(`Other catalogued projects couldn't be checked for a mission named ${name}: the project catalog (${elsewhere.catalogPath}) could not be read: ${elsewhere.problem}`);
+        }
+        // A project that couldn't be checked may have one too: a create here isn't a check that the name is unique.
+        if (elsewhere.unchecked.length > 0) rootAdvisories.push(uncheckedProjectsSentence(elsewhere.unchecked));
         // Resolve titles + render templates before any filesystem side
         // effects. A stale current or legacy notes-template override must
         // fail before mkdir, or it leaks a half-created mission directory.
@@ -1644,7 +1677,7 @@ function buildMissionParentCommand(): Command {
       const out = makeStdout(), json = Boolean(opts.json);
       try {
         if (Boolean(parent) === Boolean(opts.clear)) throw new ScopeCliError({ fact: "Choose a parent ID or --clear.", consequence: "No parent was changed.", action: "Pass exactly one parent ID or --clear." });
-        const root = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true });
+        const root = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(name), strictOverride: true });
         const mission = findMission(root, name);
         const realRoot = fs.realpathSync(root);
         const realMission = fs.realpathSync(mission.absPath);
@@ -1691,7 +1724,7 @@ function buildMissionGraphCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const graph = buildMissionDependencyGraph(findMission(missionsRoot, missionName));
         emit(out, { ok: true, graph }, json, [
           `Ready: ${graph.ready.join(", ") || "(none)"}`,
@@ -1745,13 +1778,14 @@ function buildAuditCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace,
+          quietOtherProjects: typeof opts.mission === "string" && path.isAbsolute(opts.mission) });
         const { classifyScopeItem, SLICE_DIRECTORY_NAME } = await import("../lib/scope/scope-audit.js");
         const missionName = opts.mission as string;
 
         const missionDir = path.join(missionsRoot, missionName);
         if (!fs.existsSync(missionDir)) {
-          throw new ScopeCliError({ fact: `Mission "${missionName}" not found at ${missionDir}.`, consequence: "Cannot audit.", action: "Check the mission name." });
+          throw missionNotFoundError(missionsRoot, missionName, { fact: `Mission "${missionName}" not found at ${missionDir}.`, consequence: "Cannot audit.", action: "Check the mission name." });
         }
 
         const missionReadme = resolveNodeFile(missionDir) ?? path.join(missionDir, "SPEC.md");
@@ -2185,7 +2219,7 @@ function buildMissionProgressCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const mission = findMission(missionsRoot, missionName);
         runProgressUpdate(mission.absPath, "mission", mission.name, opts, out, json);
       } catch (err) {
@@ -2343,7 +2377,7 @@ function buildMissionStageCommand(): Command {
       const json = Boolean(opts.json);
       try {
         const stage = validateStage(newStage);
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const mission = findMission(missionsRoot, missionName);
         if (!mission.readmePath) {
           throw new ScopeCliError({
@@ -2408,7 +2442,7 @@ function buildMissionVerifiedCommand(): Command {
       const json = Boolean(opts.json);
       try {
         const source = validateAgainst(opts.against);
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const mission = findMission(missionsRoot, missionName);
         if (!mission.readmePath) {
           throw new ScopeCliError({
@@ -2574,7 +2608,7 @@ function buildMissionRepairCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const legacyMission = findMission(missionsRoot, missionName);
         const missionSpec = ensureCurrentSpec(legacyMission.absPath, legacyMission.readmePath, legacyMission.name);
         const mission = findMission(missionsRoot, missionName);
@@ -2775,7 +2809,7 @@ function buildApproveCommand(tier: "slice" | "mission"): Command {
         const missionsRoot = resolveMissionsRoot({
           override: getOpts(command).workspace,
           strictOverride: true,
-          ...(tier === "slice" ? { targetPath: target } : {}),
+          ...(tier === "slice" ? { targetPath: target } : { quietOtherProjects: path.isAbsolute(target) }),
         });
         let scopeAbsPath: string;
         if (tier === "slice") {
@@ -2892,13 +2926,17 @@ Workspace: the parent option --workspace selects the missions root this command 
 A project root uses its project.yaml missions.root, else its missions/ folder; a
 folder named missions is used as is. Use it for a catalog project, for example
 $(rig config get workspace.projects_root)/<project>. Without --workspace,
-OPENRIG_WORK_ROOT applies, then the configured workspace.slices_root.`;
+OPENRIG_WORK_ROOT applies, then the project whose workspace.yaml entry lists
+this seat's rig, then the configured workspace.slices_root (and the other
+catalogued projects are named, with the --workspace value for each). A mission
+missing here is looked up by name in the other catalogued projects; scope never
+switches project by itself.`;
 }
 
 export function scopeCommand(): Command {
   const cmd = new Command("scope")
     .description("Scope tree primitive: missions, slices, sub-slices (per conventions/scope-and-versioning)")
-    .option("--workspace <path>", "Workspace root; use its project.yaml missions.root, else missions/. A directory named missions without its own missions/ child is used directly. If the tree is missing, fall back to configured workspace.slices_root, except slice create and approve, which refuse, and mission create, which refuses a path that isn't an existing directory and otherwise creates the missions tree inside it. Without this flag, OPENRIG_WORK_ROOT is tried first with the same exceptions.");
+    .option("--workspace <path>", "Workspace root; use its project.yaml missions.root, else missions/. A directory named missions without its own missions/ child is used directly. If the tree is missing, fall back to configured workspace.slices_root, except slice create and approve, which refuse, and mission create, which refuses a path that isn't an existing directory and otherwise creates the missions tree inside it. Without this flag, OPENRIG_WORK_ROOT is tried first with the same exceptions, then the catalogued project that lists this seat's rig; on the configured root, the other catalogued projects are named with the value of this flag for each.");
 
   const slice = new Command("slice").description("Slice-tier commands");
   slice.addCommand(buildSliceLsCommand());
