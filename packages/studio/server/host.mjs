@@ -26,6 +26,7 @@ import { displaySummary } from "./places/lib/items.mjs";
 import { workBookkeeping } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
+import { needsNotesReminder } from "./needs-notes-reminder.mjs";
 import { startNotify, promptsOf } from "./places/needs-notify.mjs";
 import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mjs";
 /** Core's person at the terminal, unattributed (human@host), and the view Studio reads Needs you under when no one is registered. */
@@ -261,6 +262,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     shipped: c.shipped === true,
     // The Press's standing duties (press-duties.mjs) are made sure of by this host unless the config says pressDuties: false.
     ...(c.pressDuties === false ? { pressDuties: false } : {}),
+    // The daily reminder that keeps each person's Needs you notes up to date (needs-notes-reminder.mjs), unless needsNotes: false.
+    ...(c.needsNotes === false ? { needsNotes: false } : {}),
     // Needs you's mail to the network owner (needs-notify.mjs) runs unless the config says needsNotify: false.
     ...(c.needsNotify === false ? { needsNotify: false } : {}),
     // Desk all-rigs: "all" lists every rig this Studio's Core serves (box-chat's agentRigs, Apps 0.2.58+); off by default.
@@ -1669,6 +1672,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     keepFile: cfg.dataDir ? path.join(cfg.dataDir, "networks.json") : null });   // the chooser's last answer, kept across restarts
   // The Press's standing duties (press-duties.mjs): each team's daily post and the location's front page, made sure of from Core's roster at
   // start and every 10 min. Like the reporter it starts with the listening server (handler.pressDuties.start()), never in a test's host.
+  const notesReminder = needsNotesReminder({ cfg, log: (l) => console.error(`studio-ui: ${l}`) });
   const duties = pressDuties({ readRoster: () => coreRoster(daemon, cfg), cfg, studioDir: path.resolve(HERE, ".."), configFile: configFile ? path.resolve(configFile) : null });
   // The runtimes this computer can run now, so "Add a rig" pre-selects a configuration that will start: those an agent
   // here is running on, plus a runtime whose own login is on disk (Codex: $CODEX_HOME or ~/.codex/auth.json; Claude Code:
@@ -3576,7 +3580,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   let stopNotify = () => {};
   const needsNotify = { start: () => { if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
     stopNotify = startNotify({ cfg, get: (p) => daemon(p), net, prompts: () => promptsOf((p) => daemon(p)) }); }, stop: () => stopNotify() };
-  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); };
+  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.notesReminder = notesReminder; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); notesReminder.stop(); };
   return handler;
 }
 
@@ -4219,5 +4223,5 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   // Outlive the edge's idle keep-alive (cloudflared keeps origin connections ~90 s), so it never reuses a socket Node just closed
   // (Node's 5 s default): that race gave rare one-off 502s. headersTimeout must exceed keepAliveTimeout.
   server.keepAliveTimeout = 95_000; server.headersTimeout = 96_000;
-  server.listen(cfg.port, "127.0.0.1", () => { console.log(`studio-ui: http://127.0.0.1:${cfg.port}/  daemon ${cfg.daemon}  lead ${cfg.lead ?? "-"}  files ${Object.keys(cfg.roots).join(",") || "-"}  writes ${cfg.writes}`); warmNeeds(cfg).catch(() => {}); warmAgents(cfg).catch(() => {}); handler.reach.start(); handler.pressDuties.start(); handler.needsNotify.start(); publishStreams(cfg, storeFor(cfg)); });
+  server.listen(cfg.port, "127.0.0.1", () => { console.log(`studio-ui: http://127.0.0.1:${cfg.port}/  daemon ${cfg.daemon}  lead ${cfg.lead ?? "-"}  files ${Object.keys(cfg.roots).join(",") || "-"}  writes ${cfg.writes}`); warmNeeds(cfg).catch(() => {}); warmAgents(cfg).catch(() => {}); handler.reach.start(); handler.pressDuties.start(); handler.needsNotify.start(); handler.notesReminder.start(); publishStreams(cfg, storeFor(cfg)); });
 }
