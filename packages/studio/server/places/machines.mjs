@@ -17,6 +17,8 @@ import path from "node:path";
 import { pairedNameOf } from "../../web/places/agents/names.mjs";   // one name per machine, as the Agents tree shows it
 import { promptCommandOf, promptProgramOf } from "./lib/prompt-command.mjs";
 const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// A machine's id in its network's directory (Core's machine-directory contract): up to 128 characters. Never a route alias (HOST_ID).
+const DIRECTORY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
 // The machine's own page (an added machine has its own page, with Accounts, behind the same OpenRig sign-in), as
 // it's written into home's host entry notes ('page https://<host>'). An https origin only; anything else is no page.
@@ -49,10 +51,10 @@ export const hostedNames = (recs, nets, desk) => {
   const pick = desk && nets.size > 1 && nets.has(desk) ? recs.filter((x) => x.net === desk) : recs;
   return [...new Set(pick.map((x) => x.name))].slice(0, 10);
 };
-/** The unrouted machines of the shown network, by the same rule as hostedNames: with several networks and the shown one among them, only
- *  those one of whose directory entries names it; otherwise all. */
+/** The unrouted machines of the shown network. With one network, all of them. With several, only when the shown network is known and among
+ *  them, and then those one of whose directory entries names it; otherwise none (unlike the Hosted names, never every network's machines). */
 export const unroutedIn = (/** @type {any[]} */ list, /** @type {Map<string, Set<string>> | undefined} */ netsOf, /** @type {Set<string>} */ nets, /** @type {string | null} */ desk) =>
-  desk && nets.size > 1 && nets.has(desk) ? list.filter((m) => netsOf?.get(m.id)?.has(desk)) : list;
+  nets.size <= 1 ? list : desk && nets.has(desk) ? list.filter((m) => netsOf?.get(m.id)?.has(desk)) : [];
 export const LIST_MS = 15_000;          // home's list is reused this long (Core probes each machine on every list read)
 export const AGENTS_MS = 15_000;        // a machine's agents are reused this long (5 s missed on every tab switch; the list is 15 s too)
 export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
@@ -296,7 +298,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         seen.add(h.id); out.push({ id: h.id, name: named ? shown : UNNAMED_MACHINE, ...(named ? {} : { unnamed: true }), reach: h.status === "reachable" || h.status === "unreachable" ? h.status : "unknown", ...(page ? { page } : {}), ...(ssh ? { ssh } : {}), ...terminalOf(h), ...link,
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
           // link), so the network's entry for the same computer joins this one and it's listed once (web locations.mjs).
-          ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}) });
+          ...(typeof h.machineId === "string" && DIRECTORY_ID.test(h.machineId) ? { machineId: h.machineId } : {}) });
         if (out.length >= MAX_MACHINES) break;
       }
       // Two machines that would read alike (two Cores on one box, both named by its hostname) are told apart by their entry ids.
@@ -306,7 +308,11 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       // The network's Hosted machines, as Core's machine directory lists them on /api/hosts (directory records of kind "hosted"; Core keeps
       // no route addresses, so names only): a self-hosted Studio's add page points to the Hosted route with them.
       const dirs = r.body.hosts.flatMap((h) => (Array.isArray(h?.directory) ? h.directory.filter((d) => d && typeof d === "object").map((d) => ({ h, d })) : []));
-      const nets = new Set(dirs.map(({ d }) => d.networkId).filter((n) => typeof n === "string" && n));
+      // Every network Core holds a directory for: its top-level list, and the records of this machine's own (a network that holds only
+      // this machine shows in neither hosts list), as well as the hosts'.
+      const selfDirs = Array.isArray(r.body.self?.directory) ? r.body.self.directory.filter((d) => d && typeof d === "object") : [];
+      const nets = new Set([...dirs.map(({ d }) => d.networkId), ...selfDirs.map((d) => d.networkId), ...(Array.isArray(r.body.networks) ? r.body.networks.map((n) => n?.id) : [])]
+        .filter((n) => typeof n === "string" && n));
       const recs = dirs.filter(({ d }) => d.kind === "hosted").map(({ h, d }) => ({ net: typeof d.networkId === "string" ? d.networkId : null, name: String(d.displayName || h.name || "").trim() })).filter((x) => x.name);
       const hostedInNetwork = hostedNames(recs, nets, null);
       // The network's other machines this Core has no route to yet (Core's unrouted directory entries: a Hosted machine, a member's computer):
@@ -316,7 +322,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const routedIds = new Set(out.map((m) => m.machineId).filter(Boolean));
       const unrouted = [], netsOf = new Map();
       for (const h of r.body.hosts) {
-        if (!h || h.status !== "unrouted" || h.self === true || typeof h.machineId !== "string" || !HOST_ID.test(h.machineId)) continue;
+        if (!h || h.status !== "unrouted" || h.self === true || typeof h.machineId !== "string" || !DIRECTORY_ID.test(h.machineId)) continue;
         const recsOf = Array.isArray(h.directory) ? h.directory.filter((d) => d && typeof d === "object") : [];
         const its = recsOf.map((d) => d.networkId).filter((n) => typeof n === "string" && n);
         if (netsOf.has(h.machineId)) { for (const n of its) netsOf.get(h.machineId).add(n); continue; }
@@ -365,11 +371,12 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // its outage line and its terminal's words name it as the tree does, never "Unnamed machine" or "That machine".
     // Its shell connection too (ssh, from the entry's notes): the agent page's exact step reads this machine object, never the list's.
     const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: nameFor(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
-    if (kept && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
+    // A good read says when it was read (readTime), also served again from here, so a later failure's "Showing what it had at" names it.
+    if (kept && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value, readTime: new Date(kept.at).toISOString() } };
     let flight = flights.get(id);
     if (!flight) { flight = readAgents(daemon, m).finally(() => flights.delete(id)); flights.set(id, flight); }
     const got = await flight;
-    if (got) { byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, true), ...got } }; }
+    if (got) { const at = now(); byMachine.set(id, { at, value: got }); return { status: 200, body: { machine: machineOf(got.agents, true), ...got, readTime: new Date(at).toISOString() } }; }
     if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: WORDS.lastSeen(machine.name) } }; }
     const machine = machineOf([]);
     return { status: 200, body: { machine, agents: [], why: WORDS.unreachable(machine.name) } };
@@ -387,6 +394,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       // The Hosted names of the network this Studio shows (host.mjs: its network binding's id; unknown is null, and then every network's).
       // The network's unrouted machines likewise: only the shown network's (a machine none of whose entries names it is left out then).
       const desk = typeof deskNetwork === "function" && v?.[NETS]?.size > 1 ? await Promise.resolve().then(deskNetwork).catch(() => null) : null;
+      // With several networks, the unrouted machines go out only for a known shown network (unroutedIn); the Hosted names keep their fallback.
+      if (!desk && v?.[NETS]?.size > 1 && v.unrouted) { const { unrouted: _u, ...rest } = v; return json(200, rest), true; }
       if (!desk || !v?.[HOSTED]) return json(200, v), true;
       const { hostedInNetwork: _all, unrouted: _u, ...rest } = v, names = hostedNames(v[HOSTED], v[NETS], typeof desk === "string" ? desk : null);
       const unrouted = unroutedIn(v.unrouted ?? [], v[UNROUTED_NETS], v[NETS], typeof desk === "string" ? desk : null);

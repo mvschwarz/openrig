@@ -453,7 +453,7 @@ test("unrouted: the network's machines with no route from here, apart from the m
     { id: "directory:host-aa25b3a4", machineId: "host-aa25b3a4", name: "Hosted machine 1", transport: null, status: "unrouted", terminal: false,
       directory: [{ networkId: "net1", kind: "hosted", displayName: "Hosted machine 1", self: false }] },
     { id: "directory:vps-1", machineId: "vps-1", name: "Rosa's VPS", transport: null, status: "unrouted", directory: [{ networkId: "net1", kind: "own", displayName: "Rosa's VPS" }] },
-    { id: "directory:vps-1", machineId: "vps-1", name: "Rosa's VPS", transport: null, status: "unrouted", directory: [{ networkId: "net2", kind: "own" }] },
+    { id: "directory:vps-1", machineId: "vps-1", name: "Rosa's VPS", transport: null, status: "unrouted", directory: [{ networkId: "net1", kind: "own" }] },
     { id: "directory:host-laptop1", machineId: "host-laptop1", name: "laptop", transport: null, status: "unrouted", directory: [] },
     { id: "directory:me", machineId: "me", name: "This one", transport: null, status: "unrouted", self: true },
     { id: "directory:bad id", machineId: "bad id", name: "x", transport: null, status: "unrouted" },

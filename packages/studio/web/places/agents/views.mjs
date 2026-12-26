@@ -23,7 +23,7 @@ import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf
 import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
 import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
-import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
+import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, READ_TIME } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
 import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
@@ -194,6 +194,9 @@ export function keepGood(prev, o, goodAt) {
   const at = typeof prev.lastSeen === "string" ? prev.lastSeen : goodAt;
   return at ? { ...o, agents: prev.agents, ...(Array.isArray(prev.services) ? { services: prev.services } : {}), lastSeen: at } : o;
 }
+/** When a good machine read was read: the server's read time (machines.mjs READ_TIME; a read served again from a cache keeps it), else now.
+ *  @param {any} o */
+export const goodTimeOf = (o) => typeof o?.[READ_TIME] === "string" ? o[READ_TIME] : new Date(Date.now()).toISOString();
 /** What has answered so far (null: not yet), the latest-read words, and the reads in flight. @param {any} ctx */
 function dataOf(ctx) {
   let d = shared.get(ctx.api);
@@ -223,7 +226,7 @@ function dataOf(ctx) {
   // last read well here.
   let othersFlight = /** @type {Promise<void> | null} */ (null);
   /** @type {Map<string, string>} */ const goodAt = new Map();
-  const noteGood = (/** @type {any} */ o) => { if (o?.machine?.id && !o.why && !o.pending && !o.unrouted) goodAt.set(o.machine.id, new Date(Date.now()).toISOString()); };
+  const noteGood = (/** @type {any} */ o) => { if (o?.machine?.id && !o.why && !o.pending && !o.unrouted) goodAt.set(o.machine.id, goodTimeOf(o)); };
   const prevOf = (/** @type {string} */ id) => (Array.isArray(d.others) ? d.others.find((/** @type {any} */ x) => x?.machine?.id === id) : undefined);
   const othersAgain = () => {
     if (othersFlight || !Array.isArray(d.others)) return;

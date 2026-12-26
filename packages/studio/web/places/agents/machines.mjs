@@ -135,15 +135,28 @@ const RUNNING = ["running", "working", "waiting", "idle"];
 // re-read every machine's agents (~235 ms each, proxied to that machine), costing the daemons more than the tab opened. So this page keeps
 // each read for KEEP_MS across redraws and shares one in flight; 'Check again' reads afresh. A failed read isn't kept.
 export const KEEP_MS = 30_000;
+// A shared read ends on its own after this (a little past a refresh's own bound, views.mjs OTHERS_READ_MS), and a read still in flight that
+// long is never handed out again: the next read asks afresh. A page leaving still never ends a read another page shares.
+export const SHARED_READ_MS = 50_000;
+// A machine's id in its network's directory (Core's machine-directory contract): up to 128 characters.
+const DIRECTORY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** When the server read a machine's agents (its readTime), on a good read; a symbol, so the redraws' JSON comparisons never see it. */
+export const READ_TIME = Symbol("read time");
 const kept = new Map();
 export const forgetMachines = () => kept.clear();
 function readKept(/** @type {any} */ ctx, /** @type {string} */ path, /** @type {AbortSignal} */ signal, fresh = false) {
   const k = kept.get(path);
-  if (!fresh && k && (k.pending || Date.now() - k.at < KEEP_MS)) return k.flight;
-  // The flight isn't tied to one page's signal: a redraw that aborts the page shouldn't throw away a read the next redraw wants.
-  const flight = Promise.resolve(ctx.api(path)).then((v) => { const good = v && v.ok !== false && !v.why && !v.readAt; if (good) kept.set(path, { at: Date.now(), flight, pending: false }); else kept.delete(path); return v; },
-    (e) => { kept.delete(path); throw e; });
-  kept.set(path, { at: Date.now(), flight, pending: true });
+  if (!fresh && k && Date.now() - k.at < (k.pending ? SHARED_READ_MS : KEEP_MS)) return k.flight;
+  // The flight isn't tied to one page's signal: a redraw that aborts the page shouldn't throw away a read the next redraw wants. It has its
+  // own end instead, and only the newest flight for a path is kept: a late answer from one given up leaves the newer one in place.
+  const end = new AbortController(), timer = setTimeout(() => end.abort(), SHARED_READ_MS);
+  const entry = { at: Date.now(), flight: /** @type {Promise<any>} */ (Promise.resolve(null)), pending: true };
+  const flight = Promise.resolve(ctx.api(path, { signal: end.signal })).then((v) => {
+    const good = v && v.ok !== false && !v.why && !v.readAt;
+    if (kept.get(path) === entry) { if (good) kept.set(path, { at: Date.now(), flight, pending: false }); else kept.delete(path); }
+    return v;
+  }, (e) => { if (kept.get(path) === entry) kept.delete(path); throw e; }).finally(() => clearTimeout(timer));
+  entry.flight = flight; kept.set(path, entry);
   return signal?.aborted ? Promise.resolve(null) : flight;
 }
 const roots = new WeakMap(), rootOf = (el) => { let r = roots.get(el); if (!r || r.parentNode !== el) roots.set(el, (r = mount(el))); return r; };
@@ -423,7 +436,7 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
   // entries), which no paired machine's alias can be, so the two never share a location.
   const unrouted = [];
   for (const m of !failed && Array.isArray(list.unrouted) ? list.unrouted : []) {
-    if (!m || typeof m.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(m.id) || typeof m.name !== "string" || !m.name) continue;
+    if (!m || typeof m.id !== "string" || !DIRECTORY_ID.test(m.id) || typeof m.name !== "string" || !m.name) continue;
     unrouted.push({ machine: { id: `directory:${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}) }, agents: [], unrouted: true });
   }
   onList?.(ms, listWhy, unrouted);
@@ -438,9 +451,10 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     const link = typeof m.link === "string" && /^[a-z-]{1,24}$/.test(m.link) ? { link: m.link } : {};
     // Its own host id (Core's machineId) rides along too: the network names its seats by it (<seat>@<host id>), so the same seat isn't
     // listed twice, once from this read and once from the network's.
-    const own = typeof m.machineId === "string" && /^[\w.-]{1,80}$/.test(m.machineId) ? { machineId: m.machineId } : {};
+    const own = typeof m.machineId === "string" && DIRECTORY_ID.test(m.machineId) ? { machineId: m.machineId } : {};
     const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link, ...own }, agents, ...(r?.why || r?.ok === false || cut ? { why: r?.why || MWORDS.cant(m.name) } : {}),
-      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}) };
+      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}),
+      ...(r && !r.why && r.ok !== false && typeof r.readTime === "string" && Number.isFinite(Date.parse(r.readTime)) ? { [READ_TIME]: r.readTime } : {}) };
     if (!signal?.aborted) onMachine?.(o);
     return o;
   }));

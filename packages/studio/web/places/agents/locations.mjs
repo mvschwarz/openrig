@@ -407,10 +407,12 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   // A network agent on a machine this Studio reads (its address is <seat>@<that machine's host id>) whose seat that read shows live as an
   // agent is the same seat twice: the machine's own read stands, and the network's entry isn't also in Other computers. Only then: a read
   // that failed or is kept from before (the network may still reach the seat), or a service row (no conversation), hides no network entry.
+  // A machine list that failed keeps the machines shown from before, rows and all: then no row is current, and none hides a network entry.
+  const listFailed = typeof (/** @type {any} */ (others))?.listWhy === "string" && !!(/** @type {any} */ (others)).listWhy;
   const readByHost = new Map(locations.filter((l) => l.kind === "machine" && !l.unrouted && l.machineId).map((l) => [String(l.machineId), l]));
   const shownByItsMachine = (/** @type {unknown} */ address) => {
     const s = String(address ?? ""), i = s.lastIndexOf("@"), l = i > 0 ? readByHost.get(s.slice(i + 1)) : undefined, seat = s.slice(0, i);
-    return !!l && !l.readAt && !l.unreachable && (!l.link || l.link === "connected") && l.rows.some((r) => String(r.id).endsWith(`:${seat}`));
+    return !listFailed && !!l && !l.readAt && !l.unreachable && (!l.link || l.link === "connected") && l.rows.some((r) => String(r.id).endsWith(`:${seat}`));
   };
   // A name places an agent under a network-only machine only when it names one machine of every one this Studio knows (this one, paired
   // ones, network-only ones), and never when its address names a machine read here.
