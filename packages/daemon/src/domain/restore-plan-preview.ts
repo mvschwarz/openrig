@@ -147,7 +147,8 @@ export function tokenStateFor(
  *  seat would attempt a resume (has a token). */
 function runtimePromptFor(runtime: string | null, tokenState: ResumeTokenState): string | undefined {
   if (tokenState === "missing") return undefined;
-  if (runtime === "claude-code") return "expect the Claude session picker (full-session resume)";
+  // Claude is resumed by its conversation's id, so no session list is forecast. If Claude still shows its resume chooser,
+  // the resume check reports the seat as needing a person (native-resume-probe.ts).
   if (runtime === "codex") return "expect a Codex auth/update check before resume";
   return undefined;
 }
