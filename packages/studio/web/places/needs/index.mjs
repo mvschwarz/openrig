@@ -446,8 +446,8 @@ function replyBox(i, from, answered, draft = "", asking = false, named = pageNam
   return html`<label class="own"><span class=${asking ? "sub" : "vh"}>${asking ? "Add a note to this request" : "Your reply"}</span><textarea rows="2" data-keep=${keyOf(i)} data-reply=${keyOf(i)} maxlength="4000" placeholder=${asking ? "" : answered ? `Add a note for ${agent}…` : `Reply to ${agent}…`} .value=${live(draft)}></textarea></label><div class="row"><button class="btn sec sm" type="button" data-send=${keyOf(i)}>${asking ? "Add note" : "Send"}</button></div>`;
 }
 // The attribution stands as its own sentence after the answer ("Green."), so it reads "Answered as
-// you." / "Answered by you, in Slack." / "For Sam · answered as you.", never a lowercase fragment ("Green. as you." / "Green. you.").
-const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") ? ` Answered ${a}.` : ` Answered by ${a}.`;
+// you." / "Answered by you, in Slack." / "For Sam · answered as you." / "Answered on the network by Sam.", never a lowercase fragment ("Green. as you." / "Green. you.").
+const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") || a.startsWith("on the network") ? ` Answered ${a}.` : ` Answered by ${a}.`;
 /** A card Core just recorded as decided (it stays at the top of this view for the session). */
 // A decision that was saved links to it, quietly: "Saved to Decisions →"; one that
 // wasn't says the server's reason instead. The answer stands either way.

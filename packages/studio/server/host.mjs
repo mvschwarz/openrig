@@ -26,11 +26,11 @@ import { displaySummary } from "./places/lib/items.mjs";
 import { workBookkeeping } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
-import { startNotify, promptsOf } from "./places/needs-notify.mjs";
+import { startNotify, promptsOf, loadMirrored } from "./places/needs-notify.mjs";
 import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mjs";
 /** Core's person at the terminal, unattributed (human@host), and the view Studio reads Needs you under when no one is registered. */
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
-import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS } from "../modules/network/core.mjs";
+import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
@@ -263,6 +263,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     ...(c.pressDuties === false ? { pressDuties: false } : {}),
     // Needs you's mail to the network owner (needs-notify.mjs) runs unless the config says needsNotify: false.
     ...(c.needsNotify === false ? { needsNotify: false } : {}),
+    // The Needs-you mirror to the network (needs-notify mirrorPass) is opt-in: needsMirror: true turns it on; false or absent is off.
+    ...(typeof c.needsMirror === "boolean" ? { needsMirror: c.needsMirror } : {}),
     // Desk all-rigs: "all" lists every rig this Studio's Core serves (box-chat's agentRigs, Apps 0.2.58+); off by default.
     ...(c.agentRigs === "all" ? { agentRigs: "all" } : {}),
     appsRoot: c.appsRoot ? abs(c.appsRoot) : null,
@@ -443,6 +445,9 @@ export const README_MAX = 256 * 1024;
  * { ok: false, code: "unread" } (a read that failed just now). The file must be the app folder's own (its real path inside the
  * app's real folder: a link out of it is refused), a regular file, text, at most README_MAX bytes.
  */
+/** Whether this Studio copies its person's Needs-you questions to its network's Needs you (needs-notify mirrorPass): opt-in, only where
+ *  the config says needsMirror: true. It also needs a network this machine is joined to (the notify loop's own checks). @param {any} cfg */
+export const mirrorOn = (cfg) => cfg?.needsMirror === true;
 export function appReadme(cfg, id, { readFile = (f) => fs.readFileSync(f), stat = (f) => fs.statSync(f), real = (f) => fs.realpathSync(f) } = {}) {
   if (!cfg.studioDir || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(String(id))) return { ok: false, code: "none" };
   let studio; try { studio = JSON.parse(String(readFile(path.join(cfg.studioDir, "studio.json")))); } catch { return { ok: false, code: "none" }; }
@@ -1309,7 +1314,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // network places on no computer yet), the one roster rule (NETWORK_ADDRESS: a
     // computer's seat and a chat agent alike; a narrower gate here refused every send to a chat agent as "not a write this machine makes");
     // or a notice to a person (the network's owner, or one named), whose body is one https link and nothing else.
-    && typeof b.peer === "string" && (NETWORK_ADDRESS.test(b.peer)
+    // A person's own network seat (person-<16>@…, the box's questions mirrored to the network's Needs you: needs-notify mirrorPass) too.
+    && typeof b.peer === "string" && (NETWORK_ADDRESS.test(b.peer) || (PERSON_SEAT.test(b.peer) && /^[!-~]{1,200}$/.test(b.peer))
       || (personNotice(b.peer) && typeof b.body === "string" && /^https:\/\/[^\s<>"]{1,2000}$/.test(b.body)))
     // The agent's join-issued connection, which Core pins the request to (opaque, as modules/network/server.mjs memberConnection bounds
     // it): only beside an agent's address, never a person notice.
@@ -1319,9 +1325,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // A person notice's summary is its fields (needs-notify ownerNoticeSummary, cleaned by notifyOwner): one question is "asker=" (66) plus
     // its question (300), several are up to 11 lines of "<name>\t<question>" (a 120-character cap refused owner notices with longer questions).
     && b.summary.length <= (personNotice(b.peer) ? OWNER_NOTICE_SUMMARY_MAX : 120);
+  // A person's answer given on the network to a box question mirrored there (needs-notify mirrorPass): Core's relayed answer, exactly
+  // { attributedTo: <that person>@external, channel: "network-request", text, questionId?, optionId?, answeredAt? }, on one queue item.
+  // actor: the bound seat that relays it (Core records a relay's writer; with no session header, its body claim, verified as Core does).
+  const RELAY_FIELDS = new Set(["attributedTo", "channel", "text", "questionId", "optionId", "answeredAt", "actor"]);
+  const relayedAnswer = (p, b) => /^\/api\/queue\/qitem-[A-Za-z0-9-]{8,80}\/relayed-answer$/.test(p) && !!b && typeof b === "object"
+    && Object.keys(b).every((k) => RELAY_FIELDS.has(k)) && b.channel === "network-request"
+    && typeof b.attributedTo === "string" && /^[A-Za-z0-9][\w.-]{0,120}@external$/.test(b.attributedTo)
+    && typeof b.text === "string" && b.text.trim().length >= 1 && b.text.length <= 4000
+    && ["questionId", "optionId"].every((k) => b[k] === undefined || (typeof b[k] === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(b[k])))
+    && (b.answeredAt === undefined || (typeof b.answeredAt === "string" && Number.isFinite(Date.parse(b.answeredAt))))
+    && typeof b.actor === "string" && /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}$/.test(b.actor);
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -2925,7 +2942,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             obj = { ...obj, ...networkRelationships(addresses) };
           }
           return json(res, code, obj);
-        }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
+        }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
         if (!done && !res.headersSent) return json(res, 404, { ok: false, why: "Not a route of that place." });
         return;
       }
@@ -3583,8 +3600,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Needs you reaches the person (needs-notify.mjs): with Core's network binding, the questions waiting on this machine's person are mailed
   // to the network's owner through the hub. Started with the listening server (handler.needsNotify.start()), never in a test's host.
   let stopNotify = () => {};
-  const needsNotify = { start: () => { if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
-    stopNotify = startNotify({ cfg, get: (p) => daemon(p), net, prompts: () => promptsOf((p) => daemon(p)) }); }, stop: () => stopNotify() };
+  const needsNotify = { start: () => {
+    // The mirror's own network copies stay bookkeeping in Work whatever the notify loop does (needsNotify: false included).
+    loadMirrored(cfg);
+    // The mirror runs inside the notify loop: needsNotify: false turns both off, said once at start so needsMirror: true isn't silently idle.
+    if (cfg.needsNotify === false && mirrorOn(cfg)) console.error("studio-ui: needsMirror is on but needsNotify is false, so the box's questions aren't copied to the network's Needs you");
+    if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
+    stopNotify = startNotify({ cfg, get: (p) => daemon(p), post: (p, b) => daemonPost(p, b), net, prompts: () => promptsOf((p) => daemon(p)), mirror: mirrorOn(cfg) }); }, stop: () => stopNotify() };
   handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); };
   return handler;
 }

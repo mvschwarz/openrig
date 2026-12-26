@@ -116,7 +116,7 @@ export interface Item {
     questions: { id: string; question: string; options: { id: string; label: string; recommended: boolean }[] }[] | null;
     answers: Record<string, unknown> | null;
     detail: string | null;
-    recorded: { text: string; at: string | null; by: Who; provenance: string | null; reply: string | null; via?: string } | null;
+    recorded: { text: string; at: string | null; by: Who | null; provenance: string | null; reply: string | null; via?: string; networkName?: string } | null;
   };
   delegatedDecision: { applicationId: unknown; by: Who; at: string | null; reason: string | null; choices: { question: string; chosen: string; options: { id: string; label: string }[] }[] } | null;
   revision: string | null;

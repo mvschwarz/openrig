@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { notifyPass, mailsOf, linkBase, requestIdOf, startNotify, NOTIFY_ON, ownerNoticeSummary, SETTLE_MS, RETRY_MS, MAX_ATTEMPTS, LOST_MS } from "../server/places/needs-notify.mjs";
-import createCoreNetwork, { OWNER_NOTICE, ADDRESS } from "../modules/network/core.mjs";
+import createCoreNetwork, { OWNER_NOTICE, ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { storeFor, _closeStores } from "../server/places/lib/context.mjs";
 
 const A = "qitem-20261212100001-aaaaaaaaaaaaaaaa", B = "qitem-20261212100002-bbbbbbbbbbbbbbbb";
@@ -447,7 +447,7 @@ test("several waiting at once: one mail, a line each for a question or a prompt"
 test("the owner notice crosses host.mjs's write gate: one long question, several with questions, a prompt; other requests keep 120", async () => {
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
-  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS);
+  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
   const posts = /** @type {any[]} */ ([]);
   const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@team@host-1a2b3c4d", connectionId: "con_lead", networkId: "net-a", localSession: "lead@team" }] }),
     post: async (/** @type {string} */ p, /** @type {any} */ b) => { posts.push([p, b]); return { status: 201, body: { state: "sent", localQitemId: b.requestId } }; }, lead: "lead@team" });
@@ -512,4 +512,20 @@ test("a new occupant is a new stop; Core's prompt-hook rule; away needs two read
   at = [{ id: "prompt:coder@starter", asker: "coder", prompt: true, since: "2026-12-13T14:03:00Z", gen: "g2" }]; w.at(T0 + 4 * SETTLE_MS + 120_000); await w.pass(deps());
   w.at(T0 + 6 * SETTLE_MS); await w.pass(deps());
   assert.equal(w.state.sends.length, 2, "a new occupant is a new stop");
+});
+
+// The box's questions mirrored to the network (mirrorPass): a request to a person's own network seat crosses the gate like an agent's, and
+// the person's answer comes back only as Core's relayed answer on one item, attributed to an @external person, channel "network".
+test("the write gate: a person's network seat is a request's peer; a relayed answer from the network crosses, nothing looser", () => {
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
+  const [networkRequest, relayedAnswer] = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return [networkRequest, relayedAnswer];`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
+  const req = { peer: "person-0123456789abcdef-ab12@n-x1", requestId: "qitem-20261223040400-0123456789abcdef", body: "advisor asks:\n\nWhich day?", summary: "Which day?" };
+  assert.equal(networkRequest("/api/network/bindings/netb-1/requests", req), true, "a suffixed person seat too");
+  assert.equal(networkRequest("/api/network/bindings/netb-1/requests", { ...req, peer: "person-0123456789abcdef-ab12@n-x1 extra" }), false);
+  const P = "/api/queue/qitem-20261223040300-aaaaaaaaaaaaaaaa/relayed-answer", ok = { attributedTo: "owner@external", channel: "network-request", text: "Saturday", questionId: "day", optionId: "sat", answeredAt: "2026-12-23T04:09:00.000Z", actor: "lead-agent@my-rig" };
+  assert.equal(relayedAnswer(P, ok), true);
+  for (const bad of [(({ actor, ...x }) => x)(ok), { ...ok, actor: "no-at-sign" }, { ...ok, channel: "slack" }, { ...ok, channel: "network" }, { ...ok, attributedTo: "lead@team" }, { ...ok, text: "" }, { ...ok, extra: 1 }, { ...ok, optionId: "a b" }, { ...ok, answeredAt: "soon" }])
+    assert.equal(relayedAnswer(P, bad), false, JSON.stringify(bad));
+  assert.equal(relayedAnswer("/api/queue/qitem-20261223040300-aaaaaaaaaaaaaaaa/answer", ok), false, "only the relayed-answer route");
 });
