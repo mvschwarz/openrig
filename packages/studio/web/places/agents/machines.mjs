@@ -28,7 +28,6 @@ export const hereName = (ctx) => (typeof ctx?.workspace === "string" && ctx.work
 /** The paired page's tab names, the local page's own (index.mjs TABS). */
 export const PWORDS = Object.freeze({ conversation: "Conversation", work: "Work" });
 export const MWORDS = {
-  reading: (/** @type {string} */ seat) => `Reading ${seat}…`,
   loading: "Loading…",
   // A machine's group while its agents are read (say what it's waiting on, "Reading your Mac mini…").
   reading: (/** @type {string} */ machine) => `Reading ${machine}…`,
