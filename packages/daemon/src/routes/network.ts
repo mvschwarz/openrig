@@ -222,6 +222,13 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
       const result = await originateNetworkRequest(deps, target, {
         peer: body.peer, peerConnection: body.peerConnection, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
+        // A request to this seat's own person, with its questions and the tags it carries to the hub (a Studio's Approve).
+        // askPerson and questions always reach the request, so a bad value or questions without askPerson are refused there, never
+        // dropped. Tags go to the hub only with askPerson: on any other request, body.tags are the caller's conversation tags (above).
+        // mirrorOf (a local ask copied to the network) isn't read here yet: a request that names one goes as a plain askPerson.
+        ...(body.askPerson !== undefined ? { askPerson: body.askPerson } : {}),
+        ...(body.humanQuestions !== undefined ? { humanQuestions: body.humanQuestions } : {}),
+        ...(body.askPerson === true ? { tags: body.tags } : {}),
         caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
           ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
       });

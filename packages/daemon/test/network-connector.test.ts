@@ -18,7 +18,7 @@ import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
-import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { eraseQueue, clearOrphanedRequestChoices } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
@@ -56,6 +56,10 @@ class FakeHub {
   down = false;
   settingUp = false;
   requesterQuestions = false;
+  /** The hub takes questions with choices (rig_queue_create's humanQuestions). */
+  askPersonOffered = false;
+  /** Each person question's create input, as it was sent. */
+  readonly personAsks: Array<{ qitemId: string; humanQuestions?: unknown; tags?: unknown }> = [];
   readonly beforeBlocks = new Map<string, string>();
   /** The next claim or close of these ids takes effect, then its answer is lost. */
   readonly loseClaimAnswer = new Set<string>();
@@ -220,6 +224,21 @@ class FakeHub {
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
       // unknown agent is refused.
       create: async (input) => {
+        // A request to the participant's own person (askPerson): no destination; the hub routes it to that person's seat.
+        if (input.askPerson) {
+          this.creates++;
+          this.createDestinations.push(undefined);
+          this.personAsks.push({ qitemId: input.qitemId, humanQuestions: input.humanQuestions, tags: input.tags });
+          const refused = this.refuseCreate?.(input);
+          if (refused) throw refused;
+          const held = this.items.get(input.qitemId);
+          if (held) { const { notes: _n, ...stored } = held; return { ...stored }; }
+          this.items.set(input.qitemId, { qitemId: input.qitemId, sourceSession: this.self.address, sourceConnection: this.self.connection, state: "pending",
+            body: input.body, summary: input.summary ?? null, resolution: null, closureReason: null, notes: [], requesterOf: null,
+            destinationSession: "owner-person", destinationConnection: "con_owner-person", claimedByConnection: null });
+          const { notes: _c, ...created } = this.items.get(input.qitemId)!;
+          return { ...created };
+        }
         const requester = input.requesterOf ? get(input.requesterOf) : null;
         const destination = requester ? requester.sourceSession : input.destination!;
         this.noteIssued();
@@ -252,7 +271,8 @@ class FakeHub {
       },
       offers: async (_tool, property) => {
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
-        return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && this.takesFiles);
+        return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && this.takesFiles)
+          || (property === "humanQuestions" && this.askPersonOffered);
       },
       ...(this.guidance !== undefined || this.guidanceFails || this.guidanceHangs ? { policy: async () => {
         this.policyCalls++;
@@ -3153,6 +3173,45 @@ describe("network connector", () => {
       }
     });
 
+    it("the HTTP request route forwards askPerson with its questions and tags, and answers with the hub item; a mirrorOf beside it isn't refused", async () => {
+      hub.askPersonOffered = true;
+      const { binding } = await incoming();
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+      app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+      const humanQuestions = [{ id: "approve", question: "Approve Launch post?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      const tags = ["piece:launch-post", `writing-revision:${"b".repeat(64)}`];
+      const res = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: true, humanQuestions, tags, requestId: "route-approve", body: "Approve Launch post?" }) });
+      expect(res.status).toBe(201);
+      const response = await res.json();
+      expect(response).toMatchObject({ localQitemId: "route-approve", peer: "your person", state: "sent" });
+      expect(hub.personAsks.at(-1)).toEqual({ qitemId: response.hubQitemId, humanQuestions, tags });
+      // A mirrorOf beside askPerson (a local ask to copy, which this Core doesn't read yet) is no refusal: it goes as a plain askPerson.
+      const mirrored = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: true, mirrorOf: "qitem-20261224000000-0123456789abcdef", humanQuestions, requestId: "route-mirror", body: "Approve Launch post?" }) });
+      expect(mirrored.status).toBe(201);
+      expect(await mirrored.json()).toMatchObject({ localQitemId: "route-mirror", peer: "your person", state: "sent" });
+      // Without askPerson, questions with options are not a request's: refused in words with nothing recorded or sent, even to a real teammate.
+      const creates = hub.creates;
+      const plain = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ humanQuestions, requestId: "route-plain", body: "x", peer: PEER }) });
+      expect(plain.status).toBe(400);
+      expect(await plain.json()).toMatchObject({ error: "invalid_human_questions" });
+      expect(repo.getById("route-plain")).toBeNull();
+      // askPerson is true or left out; any other value is refused, never read as an agent request.
+      const odd = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: "yes", requestId: "route-odd", body: "x", peer: PEER }) });
+      expect(odd.status).toBe(400);
+      expect(await odd.json()).toMatchObject({ error: "invalid_request_route" });
+      expect(repo.getById("route-odd")).toBeNull();
+      expect(hub.creates).toBe(creates);
+    });
+
     it("pins the route by work id, mirrors its wait, and resumes the same work on the explicit answer", async () => {
       hub.requesterQuestions = true;
       const { binding, work } = await incoming();
@@ -4106,6 +4165,122 @@ describe("network connector", () => {
       expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-owner")).toEqual({ peer_connection: null });
       expect((await send(b.id, "req-named", "Someone is waiting for you", "person:Maya")).state).toBe("sent");
       expect(hub.createDestinations.at(-1)).toBe("person:Maya");
+    });
+
+    // A request to the seat's own person, askPerson (a Studio's Approve asks this way): no peer and no team lookup; its
+    // questions and tags go with the create and with every retry of it, and the hub's answer closes it here like any request.
+    it("askPerson carries its questions and tags to the hub, with no destination, on its create and on the connector's retry", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const lookups = hub.teamCalls.length;
+      const humanQuestions = [{ id: "approve", question: "Approve this piece at this revision?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      const tags = ["piece:launch-post", `writing-revision:${"a".repeat(64)}`];
+      const ask = (requestId: string, extra: Record<string, unknown> = {}) => originateNetworkRequest(deps, bindings.get(b.id)!,
+        { askPerson: true, humanQuestions, tags, requestId, body: "Approve Launch post?", summary: "Approve Launch post", ...extra });
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await ask("req-approve")).state).toBe("unknown");
+      expect(hub.teamCalls.length).toBe(lookups);
+      hub.refuseCreate = null;
+      await pass(b.id);
+      expect(hub.personAsks).toHaveLength(2);
+      for (const sent of hub.personAsks) {
+        expect(sent.qitemId).toBe(networkHubRequestId(b, "req-approve"));
+        expect(sent.humanQuestions).toEqual(humanQuestions);
+        expect(sent.tags).toEqual(tags);
+      }
+      expect(hub.createDestinations.slice(-2)).toEqual([undefined, undefined]);
+      expect(repo.getById("req-approve")).toMatchObject({ state: "blocked", destinationSession: expect.any(String) });
+      // Never pinned to the connection the hub's item shows (the person's), on the create or on a later read.
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-approve")).toEqual({ peer_connection: null });
+      // The same id with other choices or tags is another request.
+      await expect(ask("req-approve", { tags: ["piece:other"] })).rejects.toMatchObject({ code: "request_id_reused" });
+      // The person's answer closes it here.
+      answer(networkHubRequestId(b, "req-approve"), { state: "done", closureReason: "no-follow-on", resolution: "Approved." });
+      await pass(b.id);
+      expect(repo.getById("req-approve")).toMatchObject({ state: "done", resolution: "Approved." });
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-approve")).toEqual({ peer_connection: null });
+    });
+
+    // A retry of a question to your person checks again that the hub takes questions: one that stopped would drop the
+    // choices it doesn't know and leave the person a question with none, so nothing is sent.
+    it("a retry of a question to your person sends nothing once the hub stops taking questions", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const humanQuestions = [{ id: "approve", question: "Approve this piece?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { askPerson: true, humanQuestions, tags: ["piece:post"], requestId: "req-gone-qs", body: "Approve?" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      hub.askPersonOffered = false;
+      const asked = hub.personAsks.length;
+      await pass(b.id);
+      expect(hub.personAsks.length).toBe(asked);
+    });
+
+    // A request pinned to a connection is that connection's, whatever its peer text says: a caller's text that happens to read
+    // "your person" isn't a question to the person, so a retry still goes to the connection.
+    it("a connection-pinned request whose peer text reads as your person still goes to its connection on a retry", async () => {
+      const b = bind();
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { peer: "your person", peerConnection: PEER_CONNECTION, requestId: "req-pinned-text", body: "Review the notes" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      await pass(b.id);
+      expect(hub.createDestinations.at(-1)).toBe(PEER_CONNECTION);
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-pinned-text")).toEqual({ peer_connection: PEER_CONNECTION });
+      expect(hub.items.get(networkHubRequestId(b, "req-pinned-text"))).toBeTruthy();
+    });
+
+    // An erasure by an earlier Core (it doesn't know these columns) can leave a question's choices and tags on its receipt.
+    // They're cleared for any receipt whose local item is gone or erased, at daemon start and on every erasure.
+    it("clears the choices and tags of a question whose local item an earlier Core erased, and keeps a live one's", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const humanQuestions = [{ id: "approve", question: "Approve this piece?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      for (const id of ["req-erased-old", "req-live"]) await originateNetworkRequest(deps, bindings.get(b.id)!, { askPerson: true, humanQuestions, tags: ["piece:post"], requestId: id, body: "Approve?" });
+      // An earlier Core deletes the local item and leaves the receipt as it was.
+      db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run("req-erased-old");
+      expect(clearOrphanedRequestChoices(db)).toBe(1);
+      expect(db.prepare("SELECT human_questions, forward_tags FROM network_requests WHERE local_qitem_id = ?").get("req-erased-old")).toEqual({ human_questions: null, forward_tags: null });
+      expect(db.prepare("SELECT human_questions FROM network_requests WHERE local_qitem_id = ?").get("req-live")).not.toEqual({ human_questions: null });
+    });
+
+    it("askPerson takes no questions or 1-4, and is refused, with nothing recorded, with bad questions, a peer, OpenRig's own tags, or on a hub that doesn't take it", async () => {
+      const b = bind();
+      const humanQuestions = [{ id: "approve", question: "Approve?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      const ask = (requestId: string, extra: Record<string, unknown>) => originateNetworkRequest(deps, bindings.get(b.id)!,
+        { askPerson: true, humanQuestions, requestId, body: "Approve?", ...extra });
+      hub.askPersonOffered = true;
+      await expect(ask("req-p1", { humanQuestions: [] })).rejects.toMatchObject({ code: "invalid_human_questions" });
+      const five = Array.from({ length: 5 }, (_, n) => ({ ...humanQuestions[0], id: `q${n}` }));
+      await expect(ask("req-p7", { humanQuestions: five })).rejects.toMatchObject({ code: "invalid_human_questions", message: expect.stringContaining("Nothing was recorded.") });
+      await expect(ask("req-p8", { askPerson: 1 })).rejects.toMatchObject({ code: "invalid_request_route" });
+      await expect(ask("req-p9", { peerConnection: "con_x" })).rejects.toMatchObject({ code: "invalid_request_route" });
+      await expect(ask("req-p2", { peer: PEER })).rejects.toMatchObject({ code: "invalid_request_route" });
+      await expect(ask("req-p3", { tags: ["network-binding:x"] })).rejects.toMatchObject({ code: "invalid_tags" });
+      await expect(ask("req-p4", { tags: ["openrig:asks-person"] })).rejects.toMatchObject({ code: "invalid_tags" });
+      await expect(originateNetworkRequest(deps, bindings.get(b.id)!, { peer: PEER, requestId: "req-p5", body: "x", tags: ["piece:a"] }))
+        .rejects.toMatchObject({ code: "invalid_request_route" });
+      hub.askPersonOffered = false;
+      await expect(ask("req-p6", {})).rejects.toMatchObject({ code: "ask_person_unsupported" });
+      for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6", "req-p7", "req-p8", "req-p9"]) expect(repo.getById(id)).toBeNull();
+      expect(hub.personAsks).toHaveLength(0);
+      // Questions are optional: a plain askPerson goes with its words and tags, and no buttons.
+      hub.askPersonOffered = true;
+      expect((await ask("req-words", { humanQuestions: undefined, tags: ["piece:a"] })).state).toBe("sent");
+      expect(hub.personAsks.at(-1)).toMatchObject({ humanQuestions: undefined, tags: ["piece:a"] });
+    });
+
+    it("erasing a request to your person clears its recorded questions and tags, and it's never sent after", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const humanQuestions = [{ id: "approve", question: "Approve?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { askPerson: true, humanQuestions, tags: ["piece:launch-post"], requestId: "req-erase", body: "Approve?" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      const sent = hub.personAsks.length;
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "req-erase", action: "scrub" }] }, apply: true, nowIso: new Date().toISOString() });
+      expect(db.prepare("SELECT human_questions, forward_tags FROM network_requests WHERE local_qitem_id = ?").get("req-erase")).toEqual({ human_questions: null, forward_tags: null });
+      await pass(b.id);
+      expect(hub.personAsks.length).toBe(sent);
     });
 
     it("a revoked binding leaves its open request open and says once that its answer can't be read here; a new binding brings the answer back", async () => {
