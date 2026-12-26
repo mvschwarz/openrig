@@ -779,12 +779,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           && !["permission_prompt", "selection_prompt"].includes(activity.reason)) return null;
       return activity.state === "needs_input" && ["permission_prompt", "selection_prompt", "hook_trust_gate"].includes(activity.reason);
     },
-    permissionPromptChanged: (sessionName, confirmed, runtime, verified) => {
+    permissionPromptChanged: (sessionName, confirmed, runtime, verified, ended) => {
       const latest = agentActivityStore.getLatestForNode({ sessionName });
       // The record keeps whether the prompt was seen: an unverified confirmation still holds input as needs_input, and isn't a
       // wait the person answered (AgentActivityStore.endedPersonWaits).
       agentActivityStore.recordHookEvent({ sessionName, runtime, generation: latest?.generation,
-        hookEvent: confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared", ...(confirmed && !verified ? { subtype: "unverified" } : {}) });
+        hookEvent: confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared",
+        ...(confirmed && !verified ? { subtype: "unverified" } : !confirmed && ended === "expired" ? { subtype: "expired" } : {}) });
     },
     eventBus,
     // S19 — the Claude self-report rung (pid.json), consulted per sweep for seats whose

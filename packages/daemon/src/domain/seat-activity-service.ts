@@ -85,6 +85,12 @@ export function startSeatPollers(
 }
 /** Allow automatic review to settle before checking the visible human prompt. */
 export const PERMISSION_REQUEST_GRACE_MS = 3_000;
+/** How long a Claude permission request that no dialog was ever attributed to is held while its screen reads clear: from
+ *  its notification, or from the last read that showed a dialog. Past it, that request is settled unless Claude's own
+ *  newest report says a dialog owns input, so a dialog that expired unseen stops refusing the seat's wakes (#896). A
+ *  screen that can't be read still holds it. About a held dialog's own lifetime, and the same as
+ *  PermissionStopObservations'. */
+export const PERMISSION_UNCONFIRMED_LIFETIME_MS = 5 * 60_000;
 
 /**
  * Slice 15 — daemon owner of the `terminal-active` primitive.
@@ -112,7 +118,7 @@ export interface SeatActivityServiceDeps {
   permissionPromptReader?: (sessionName: string, runtime: string) => Promise<boolean | null>;
   /** `verified`: a confirmed prompt was seen on the pane, or the runtime's own request is its prompt (Claude). A Codex request
    *  confirmed only because its pane couldn't be read (permission_request_unverified) is unverified. */
-  permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean) => void;
+  permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean, ended?: "expired") => void;
   /** Claude pid.json, consulted for seats declaring self-report. */
   selfReportReader?: (sessionName: string, seatNodeId: string) => ActivityEvidence | null;
   /** Existing bounded pane observations; only a fresh Codex working frame contributes activity. */
@@ -323,6 +329,7 @@ export class SeatActivityService {
    *  mid-write, keeps it. */
   private consultSelfReport(paneId: string, seatNodeId: string, seat: SeatLadderState): void {
     if (!this.selfReportReader || !seat.inventory?.rungs.some((r) => r.rung === "self-report")) return;
+    if (seat.selfReportReadThisSweep) { seat.selfReportReadThisSweep = false; return; }
     const evd = this.selfReportReader(paneId, seatNodeId);
     seat.selfReportUnread = evd ? 0 : (seat.selfReportUnread ?? 0) + 1;
     // A report read from another file (the verified PID's own file after a name match, say) replaces the earlier file's:
@@ -343,7 +350,25 @@ export class SeatActivityService {
   /** Records the held prompt's change for the activity record (permissionPromptChanged), and the verification it was recorded with. */
   private recordPermissionPrompt(seat: SeatLadderState, confirmed: boolean, runtime: string): void {
     const verified = this.permissionVerified(seat, runtime);
-    this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified);
+    // An expiry whose record didn't land is owed: it's recorded before the next confirmation, so a new wait never joins
+    // the one that expired.
+    if (confirmed && seat.expiryOwed) {
+      this.permissionPromptChanged?.(seat.sessionName, false, runtime, verified, "expired");
+      seat.expiryOwed = false;
+    }
+    // A clear that only an expiry made (no dialog seen gone, no hook) says so: it isn't the person's answer.
+    // The marker is reset only once the record lands: a failed one stays marked, so the next sweep's retry is still recorded
+    // as expired, and the debt is settled when it lands.
+    const expired = !confirmed && seat.permissionExpired === true;
+    try {
+      if (expired) this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified, "expired");
+      else this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified);
+    } catch (error) {
+      if (expired) seat.expiryOwed = true;
+      throw error;
+    }
+    if (expired) seat.expiryOwed = false;
+    seat.permissionExpired = false;
     seat.permissionVerifiedRecorded = confirmed ? verified : undefined;
   }
 
@@ -368,19 +393,34 @@ export class SeatActivityService {
       if (seat.retired || seat.sessionName !== sessionName || seat.arbitrated.lastSwap !== occupant) return;
       if (visible === false && seat.permissionRevision !== permissionRevision) return;
       let updated = false;
+      // Claude's own report, read again before anything expires on it: the sweep reads it after this poll.
+      let reportRead = false;
+      const claudeReportsWaiting = (): boolean => {
+        if (!reportRead) { reportRead = true; this.consultSelfReport(sessionName, seatNodeId!, seat); seat.selfReportReadThisSweep = true; }
+        return seat.selfReportWaiting === true;
+      };
+      let expired = false, settled = false;
       for (const [id, request] of snapshot) {
         if (seat.permissions.get(id) !== request) continue;
         // A screen does not identify which Claude actor owns a dialog. With overlapping actors, only a
         // scoped batch or turn boundary can settle their unseen notifications.
         request.seen ||= visible === true && (!claude || seat.permissions.size === 1);
         request.showing = visible === true;
-        request.confirmed = visible !== false || (claude && !request.seen);
+        if (visible === true) request.evidenceMs = this.now().getTime();
+        // A dialog showing, or a screen that can't be read, holds it, as for every runtime. A Claude request no dialog was
+        // ever attributed to holds through a clear screen too, for a bounded time from its notification or the last dialog
+        // seen, and for as long as Claude's own newest report says a dialog owns input.
+        const withinLifetime = this.now().getTime() - request.evidenceMs < PERMISSION_UNCONFIRMED_LIFETIME_MS;
+        request.confirmed = visible !== false || (claude && !request.seen && (withinLifetime || claudeReportsWaiting()));
+        if (claude && !request.confirmed) { if (!request.seen && !withinLifetime) expired = true; else settled = true; }
         request.nextCheckMs = this.now().getTime()
           + (visible === false && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
         if (claude && !request.confirmed) seat.permissions.delete(id);
         updated = true;
       }
       if (!updated) return;
+      // Settled by expiry alone (no dialog seen gone): the record says so, unless something else settled one too.
+      if (expired && !settled && seat.permissions.size === 0) seat.permissionExpired = true;
       seat.permissionReadStartedAt = readStartedAt;
       this.reportPermissionObservation(seatNodeId!, seat, "needs-input-chrome", this.now().toISOString(),
         !claude && visible === null ? "permission_request_unverified" : "permission_prompt");
@@ -461,6 +501,11 @@ export class SeatActivityService {
     seat.sources.clear();
     seat.permissions.clear();
     seat.claudeToolBatches.clear();
+    // The occupant's own report and expiry state don't pass to the next one.
+    seat.selfReportWaiting = undefined;
+    seat.permissionExpired = false;
+    seat.expiryOwed = false;
+    seat.selfReportReadThisSweep = false;
     seat.permissionEvidence = null;
     seat.usageLimit = null;
     seat.lastWorkAt = null;
@@ -659,6 +704,7 @@ export class SeatActivityService {
     this.sessionToSeat.set(evidence.sessionName, evidence.seatNodeId);
     const prior = seat.sources.get(evidence.sourceId);
     if (prior && evidence.seq <= prior.latest.seq) return; // stale/reordered — dropped
+    if (evidence.sourceId === CLAUDE_SELF_REPORT_SOURCE) seat.selfReportWaiting = (evidence.needsInput?.count ?? 0) > 0;
     // Hook posts can arrive out of their own order (the seq above is arrival order): an older boundary arriving later is
     // dropped. That's any post from a durable source, and a working or idle post from any hook source (a declared-hooks
     // preset's included), so a late Stop can't make a seat mid-turn read idle. An attention post (a prompt, a usage limit)
@@ -679,7 +725,7 @@ export class SeatActivityService {
       if (claude && previousRequest && Date.parse(evidence.observedAt) < Date.parse(previousRequest.observedAt)) return;
       seat.permissionRevision++;
       if (claude || !seat.permissions.has(request.id)) {
-        seat.permissions.set(request.id, { sinceMs: this.now().getTime(), observedAt: evidence.observedAt,
+        seat.permissions.set(request.id, { sinceMs: this.now().getTime(), evidenceMs: this.now().getTime(), observedAt: evidence.observedAt,
           hookAgentId: request.hookAgentId, confirmed: claude, seen: false, showing: false, nextCheckMs: 0 });
       }
     } else if ((evidence.rung === "lifecycle-hooks" && (evidence.activity === "idle-at-prompt" || evidence.permissionResolved
@@ -746,6 +792,11 @@ export class SeatActivityService {
     seat.sources.clear();
     seat.permissions.clear();
     seat.claudeToolBatches.clear();
+    // The occupant's own report and expiry state don't pass to the next one.
+    seat.selfReportWaiting = undefined;
+    seat.permissionExpired = false;
+    seat.expiryOwed = false;
+    seat.selfReportReadThisSweep = false;
     seat.permissionEvidence = null;
     seat.usageLimit = null;
     seat.lastWorkAt = null;
@@ -1346,6 +1397,9 @@ interface SeatLadderState {
   /** `seen`: the pane has shown this request's prompt at some read (the tracker's latch). `showing`: the latest read showed it,
    *  which is what makes a confirmation verified now (permissionVerified). */
   permissions: Map<string, { sinceMs: number; observedAt: string; hookAgentId?: string | null;
+    /** The request's latest positive evidence: its notification, or the last read that showed a dialog
+     *  (PERMISSION_UNCONFIRMED_LIFETIME_MS counts from it). */
+    evidenceMs: number;
     confirmed: boolean; seen: boolean; showing: boolean; nextCheckMs: number }>;
   /** The `verified` last recorded with a held prompt (permissionPromptChanged); undefined while none is held. */
   permissionVerifiedRecorded?: boolean;
@@ -1372,6 +1426,16 @@ interface SeatLadderState {
   structuralPrompt?: { freshMs: number; startedMs: number; pane?: { id: string; pid: number } };
   /** Sweeps in a row whose self-report read returned nothing. */
   selfReportUnread?: number;
+  /** Whether Claude's last self-report that could be read said a dialog owns input. A report that can't be read since
+   *  leaves it as it was: losing the report isn't news that the wait ended. */
+  selfReportWaiting?: boolean;
+  /** The held permission requests were last settled by their expiry alone (PERMISSION_UNCONFIRMED_LIFETIME_MS). */
+  permissionExpired?: boolean;
+  /** That expiry's record didn't land: it's recorded before the next confirmation. */
+  expiryOwed?: boolean;
+  /** The permission poll read the self-report already in this sweep (before an expiry): the sweep's own read is skipped,
+   *  so an unreadable report counts once per sweep. */
+  selfReportReadThisSweep?: boolean;
   sources: Map<string, { latest: ActivityEvidence; latestActivity: ActivityEvidence | null }>;
   trust: Map<EvidenceRungId, RungTrust>;
   promotion: Map<EvidenceRungId, Map<EvidenceRoute | "untagged", PromotionRun>>;

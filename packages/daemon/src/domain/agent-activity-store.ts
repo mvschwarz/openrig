@@ -580,6 +580,8 @@ export class AgentActivityStore {
         if (open.since !== null) { open.segments.push([open.since, at]); open.since = null; }
         continue;
       }
+      // A request that expired with no dialog seen wasn't answered (#896): the wait closes, with no credit.
+      if (activity.rawEvent === "PermissionPromptCleared" && activity.rawSubtype === "expired") { open = null; continue; }
       if (activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
       if (open.since !== null) open.segments.push([open.since, at]);
       if (at > sinceMs) {
