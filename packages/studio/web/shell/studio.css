@@ -881,14 +881,18 @@ openrig-shell[narrow] .fl-table .fl-changed{display:none}
 .ap-head{display:flex;flex-wrap:nowrap;align-items:center;justify-content:space-between;gap:12px;min-height:40px;padding:4px 16px;box-shadow:inset 0 -1px 0 var(--or-line)}
 .ap-headtext{display:flex;flex-direction:row;align-items:center;gap:8px;min-width:0;flex:1 1 auto;overflow:hidden;white-space:nowrap}
 .ap-head .or-crumbs li:nth-child(2){display:none}   /* "Apps ›" is the way back; the folder is in the title's hover */
-.ap-head .or-crumbs{flex:none}   /* a long summary gives way first (one line, ellipsis); "Apps" and the name stay whole */
-.ap-title{display:flex;align-items:center;gap:6px;margin:0;min-width:0;flex:0 0 auto;max-width:40%;color:var(--or-text);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-head .or-crumbs{flex:none}   /* "Apps" stays whole; a long name gives way (one line, ellipsis) */
+.ap-title{display:flex;align-items:center;gap:6px;margin:0;min-width:0;flex:0 1 auto;color:var(--or-text);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-head .or-crumbs + .ap-title::before{content:"";flex:none;box-sizing:border-box;width:5px;height:5px;margin:0 4px 0 -2px;color:var(--or-off);border-top:1.5px solid currentColor;border-right:1.5px solid currentColor;transform:rotate(45deg)}   /* Apps › name: the kit's crumb chevron */
+.ap-crumb{min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}   /* only a crumb the app itself declares */
+.ap-crumb:empty,.ap-chip:empty{display:none}
+.ap-head .ap-chip{flex:none;min-height:0;padding:0 6px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}   /* "archived", only when it is */
 .ap-title #apptitle{overflow:hidden;text-overflow:ellipsis}
 .ap-mark:empty{display:none}
 .ap-mark{display:inline-flex;color:var(--or-muted);font-size:16px}
-.ap-sub{margin:0;min-width:0;flex:1 1 0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 .ap-part:not(:empty) ~ .ap-part:not(:empty)::before{content:" · "}
 .ap-about{position:relative;z-index:2}   /* a card's About link sits above the card's own whole-card link */
+.ap-facts{display:flex;flex-direction:column;gap:4px;margin:0 0 12px;padding-bottom:12px;box-shadow:inset 0 -1px 0 var(--or-line)}   /* About's top: the summary, keeper and address */
 .ap-actions,.ap-appacts{display:flex;flex-wrap:nowrap;align-items:center;gap:8px}
 .ap-actions{flex:none}
 .ap-appacts:empty{display:none}
@@ -907,14 +911,10 @@ openrig-shell[narrow] .fl-table .fl-changed{display:none}
 .ap-open .ap-recheck{margin:4px 16px}
 .ap-open > .ap-msg:not(:empty){padding:4px 16px}
 openrig-shell[narrow] .ap-head{padding:4px 12px;gap:8px}
-openrig-shell[narrow] .ap-sub,openrig-shell[narrow] .ap-head .or-crumbs{display:none}   /* on a phone: the name and its actions only */
-.ap-more{display:inline-block}   /* "…": Archive lives here at every width, so it isn't one stray click away in the row */
-.ap-actions #archbtn{display:none}   /* the menu item runs it */
-.ap-more [data-app-talk-menu]{display:none}   /* Talk to is in the row on a wider screen */
-openrig-shell[narrow] .ap-more [data-app-talk-menu]{display:block}
+openrig-shell[narrow] .ap-head .or-crumbs,openrig-shell[narrow] .ap-head .or-crumbs + .ap-title::before{display:none}   /* on a phone: the name and its actions only */
+.ap-more{display:inline-block}   /* "…": About, Talk to and Archive live here at every width; the row keeps only Open in a new tab */
 .ap-more > .or-menu > summary{min-width:32px;height:32px}
 openrig-shell[narrow] .ap-actions .or-btn:not([data-app-newtab]){display:none}   /* on a phone: the name, Open in a new tab and "…" */
-openrig-shell[narrow] .ap-more{display:inline-block}
 /* On a phone the app takes the screen between the top bar and the tool bar: an explicit height, so it never depends on the narrow grid's rows. */
 #studio > openrig-shell[narrow]:has(.ap-open)::part(frame){padding-top:0}
 openrig-shell[narrow] .ap-open{flex:none;height:calc(100dvh - var(--or-topbar) - 72px - env(safe-area-inset-bottom, 0px))}
