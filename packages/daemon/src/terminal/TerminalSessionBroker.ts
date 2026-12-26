@@ -421,12 +421,13 @@ export class TerminalSessionBroker {
       // otherwise stale terminal input would reach the seat after teardown.
       if (this.torndown) return;
       // The composer's words then Enter never go to a menu on the screen: Enter would pick its highlighted option, and the agent's
-      // state can take seconds to say a menu is up. Read the screen itself, with the reader the send guard uses (only the current
-      // dialog, not numbered lines in history). A screen that can't be read doesn't hold the words back. Keys always go: they're
-      // how a person answers a menu.
+      // state can take seconds to say a menu is up. Read the screen itself, whole: a narrow pane draws Claude Code's menu as a
+      // scrolling list with a short footer that the current-dialog reader doesn't know, while the whole read still sees its pointed
+      // choice ("❯ 1."). Holding words back by mistake costs a retry; answering a menu by mistake can't be undone. A screen that
+      // can't be read doesn't hold the words back. Keys always go: they're how a person answers a menu.
       if (msg.type === "text" && msg.submit === true) {
         const screen = await this.tmux.capturePaneScreen(this.sessionName).catch(() => null);
-        const seen = screen ? classifyPaneActivity(screen, { currentClaudeDialogueOnly: true }) : null;
+        const seen = screen ? classifyPaneActivity(screen) : null;
         if (seen?.state === "attention" && MENU_REASONS.has(seen.reason)) {
           throw Object.assign(new Error("A menu is waiting on the screen, so the words weren't sent."), { code: "choice_waiting" });
         }

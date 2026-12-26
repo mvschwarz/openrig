@@ -188,6 +188,17 @@ describe("TerminalSessionBroker", () => {
     screen = native.dismissed100!; calls.length = 0;
     await broker.input({ type: "text", text: "now it can go", submit: true });
     expect(calls).toEqual(["text:now it can go", "keys:Enter"]);
+    // A phone-sized pane (36x13): Claude Code draws the menu as a scrolling list with a short footer, under its status rule.
+    screen = ["────────────────────────────────────", "  Ask · Tree", "", "  Oak or elm?", "  ❯ 1. Oak", "       Choose oak.", "  ↓ 2. Elm",
+      "       Choose elm.", "  +1 more option", "  enter to select · esc to cancel", "────────────── advisor-lead@kernel ─"].join("\n");
+    calls.length = 0;
+    await expect(broker.input({ type: "text", text: "held back at a phone's size", submit: true })).rejects.toMatchObject({ code: "choice_waiting" });
+    expect(calls).toEqual([]);
+    // A numbered list in a reply isn't a menu: no pointer on it, an empty prompt below.
+    screen = ["● Three options:", "  1. Oak", "  2. Elm", "  3. Ash", "", "────────────────────", "❯ ", "────────────────────"].join("\n");
+    calls.length = 0;
+    await broker.input({ type: "text", text: "the second", submit: true });
+    expect(calls).toEqual(["text:the second", "keys:Enter"]);
     screen = null; calls.length = 0;   // a screen that can't be read doesn't hold the words back
     await broker.input({ type: "text", text: "unread screen", submit: true });
     expect(calls).toEqual(["text:unread screen", "keys:Enter"]);
