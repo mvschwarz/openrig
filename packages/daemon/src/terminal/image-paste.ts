@@ -1,0 +1,59 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+// Image paste into an agent's terminal. A person on a phone picks or pastes a
+// screenshot; Studio sends it here; the daemon writes it to a file the agent's machine can open and types that file's path at the agent's
+// prompt (bracketed paste, no Enter, through the same typing guard as a person typing). It reports delivered only once the path has reached
+// the prompt, never when the upload alone finishes.
+//
+// Why a route of its own: the Files write route edits text files under an allowlisted root, with an mtime contract; an image isn't text,
+// isn't an edit, and has to land where the agent can open it even with no Files root configured.
+//
+// Its scope, stated as scope: images only (PNG, JPEG, GIF, WebP, checked by their first bytes, not the name), at most 10 MB decoded, written
+// under the daemon's own state folder (<OPENRIG_HOME>/uploads/<session>/), never inside a repository, one new file per paste.
+
+export const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+const KINDS: Array<{ ext: string; type: string; magic: (b: Buffer) => boolean }> = [
+  { ext: "png", type: "image/png", magic: (b) => b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  { ext: "jpg", type: "image/jpeg", magic: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { ext: "gif", type: "image/gif", magic: (b) => b.length > 6 && (b.subarray(0, 6).toString("latin1") === "GIF87a" || b.subarray(0, 6).toString("latin1") === "GIF89a") },
+  { ext: "webp", type: "image/webp", magic: (b) => b.length > 12 && b.subarray(0, 4).toString("latin1") === "RIFF" && b.subarray(8, 12).toString("latin1") === "WEBP" },
+];
+
+export type ImagePasteError = "image_required" | "image_too_large" | "image_not_supported";
+
+/** The image's bytes and kind from a base64 string, or why it's refused. */
+export function decodeImage(data: unknown): { bytes: Buffer; ext: string; type: string } | { error: ImagePasteError } {
+  if (typeof data !== "string" || !data) return { error: "image_required" };
+  // A data: URL's header is allowed and ignored: the bytes decide the kind.
+  const b64 = data.replace(/^data:[^,]{0,100},/, "");
+  if (b64.length > Math.ceil(IMAGE_MAX_BYTES / 3) * 4 + 4) return { error: "image_too_large" };
+  if (!/^[A-Za-z0-9+/=\s_-]+$/.test(b64)) return { error: "image_required" };
+  const bytes = Buffer.from(b64, "base64");
+  if (bytes.length === 0) return { error: "image_required" };
+  if (bytes.length > IMAGE_MAX_BYTES) return { error: "image_too_large" };
+  const kind = KINDS.find((k) => k.magic(bytes));
+  return kind ? { bytes, ext: kind.ext, type: kind.type } : { error: "image_not_supported" };
+}
+
+/** The folder a session's pasted images go in, under the daemon's state folder. */
+export function uploadsDir(openrigHome: string, sessionName: string): string {
+  const name = sessionName.replace(/[^A-Za-z0-9@._-]/g, "_").slice(0, 120);
+  // One plain folder name, never "." or ".." (which would leave uploads/).
+  return path.join(openrigHome, "uploads", /^\.+$/.test(name) || !name ? "session" : name);
+}
+
+/** How many pasted images a session's folder keeps: the oldest go first when a new one would pass this. */
+export const IMAGE_KEEP = 50;
+
+/** Write the image as a new file (owner-only), named by time and a random part, keeping only the newest IMAGE_KEEP. -> its path. */
+export function writeImage(dir: string, bytes: Buffer, ext: string, now = new Date(), rand = Math.random().toString(36).slice(2, 8)): string {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // The names sort by time (pasted-<UTC stamp>-…), so the oldest are first. Only this route's own files are touched.
+  const ours = fs.readdirSync(dir).filter((f) => /^pasted-\d{8}T\d{6}-[a-z0-9]{1,12}\.(png|jpg|gif|webp)$/.test(f)).sort();
+  for (const old of ours.slice(0, Math.max(0, ours.length - (IMAGE_KEEP - 1)))) fs.rmSync(path.join(dir, old), { force: true });
+  const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\..*$/, "");
+  const file = path.join(dir, `pasted-${stamp}-${rand}.${ext}`);
+  fs.writeFileSync(file, bytes, { mode: 0o600, flag: "wx" });
+  return file;
+}

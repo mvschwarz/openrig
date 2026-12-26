@@ -28,6 +28,8 @@ export const PWORDS = {
   // While the agent can't work until its coding agent is signed in: the head's one orange, and the chip's words (as the Sign-ins card says).
   signIn: "Sign in", needsSignIn: "Needs a sign-in",
   agents: "Agents", tabs: "Agent",
+  // A phone's row at the top of the header (phone-nav.mjs): "‹ Agents" back to the list, and the switch to another agent of it.
+  switchAgent: "Switch agent",
 };
 export const NOW_MS = 15_000;
 /** The event that asks the Now line to read Core's state now (an ask answered on the page), and the second read's delay. */
@@ -174,11 +176,11 @@ export const stateChip = (a, asks = null) => {
 /** One header state's markup: the boards' mono chip (state-chip.mjs), for every header that says one. @param {{ kind: string, cls: string, words: string, detail?: string, line?: string }} s */
 export const stateTpl = (s) => stateChipTpl(s);
 
-/** The breadcrumb: location · rig · pod, each a link into Agents (the kit's .or-crumbs). A phone has no sidebar, so it starts at "Agents" and
- *  leaves out the location. @param {any} a @param {any} ctx */
+/** The breadcrumb: location · rig · pod, each a link into Agents (the kit's .or-crumbs). A phone leaves out the location: its way back to the
+ *  list is the row above (phone-nav.mjs), which a short page keeps. @param {any} a @param {any} ctx */
 export function crumbsOf(a, ctx) {
   const rig = rigOf(a), pod = podOf(a), sub = hereSubOf(ctx), name = hereName(ctx), place = hereLocationOf(ctx, name), loc = `${place}${sub ? ` · ${sub}` : ""}`;
-  const items = [{ label: PWORDS.agents, href: "/agents", cls: "v2-phone-only" }, { label: loc, href: agentsLink({ scope: scopeKey.loc("here") }), cls: "v2a-desk-only" },
+  const items = [{ label: loc, href: agentsLink({ scope: scopeKey.loc("here") }), cls: "v2a-desk-only" },
     // A Hosted box's generic rig ("hosted") isn't a name: the location before it already names the machine (it read:
     // "General team · OpenRig hosts › hosted › workshop"). Its pod keeps its link, scoped under that rig.
     // Once the location is "Hosted machine <n>", its generic rig reads as its team, as in the tree: "Hosted machine 1 › General team".
@@ -192,7 +194,7 @@ export function crumbsOf(a, ctx) {
 export function followCrumbs(el, a, ctx, _signal) {
   const c = el.querySelector("#acrumbs"); if (c) render(crumbsOf(a, ctx), c);
 }
-/** The header (all tabs): breadcrumb (#acrumbs, followCrumbs); the mark, the name and the state chip (its own render root, #achip); the line under it; Now; on the
+/** The header (all tabs): on a phone, the row back to Agents and to another agent ([data-phone-nav], phone-nav.mjs); breadcrumb (#acrumbs, followCrumbs); the mark, the name and the state chip (its own render root, #achip); the line under it; Now; on the
  *  right Pop out terminal (#aact) and Pin. The phone keeps the chip with "<App> · <location>" on its own line. @param {any} a */
 export function headTpl(a, /** @type {any} */ ctx, /** @type {{ APP: Record<string, string>, mark: unknown, pinned: boolean, extra?: unknown }} */ o) {
   const isLead = !!ctx.lead && a.id === ctx.lead, app = a?.about?.runtime || a?.app || "";
@@ -200,7 +202,7 @@ export function headTpl(a, /** @type {any} */ ctx, /** @type {{ APP: Record<stri
   const pin = isLead ? html`<button class="or-chip v2a-pin" type="button" aria-pressed="true" aria-disabled="true" title=${PWORDS.leadPinned}>${trusted(icon("pin", { size: 14 }))}${PWORDS.pinned}</button>`
     : html`<button class="or-chip v2a-pin" type="button" id="pin" aria-pressed=${String(o.pinned)}>${trusted(icon("pin", { size: 14 }))}${o.pinned ? PWORDS.pinned : PWORDS.pin}</button>`;
   const signIn = needsSignIn(a) ? html`<a class="or-btn small primary" href="/accounts" data-head-signin>${PWORDS.signIn}</a>` : nothing;
-  return html`<header class="v2a-head"><div class="v2a-headtext"><div id="acrumbs"></div><h1 class="v2a-title"><span class="v2a-mark" aria-hidden="true">${o.mark}</span><span class="v2a-name">${a.name}</span><span class="v2a-break v2-phone-only"></span><span id="achip" class="v2a-chipslot"></span><span class="v2a-short v2-phone-only">${[o.APP[app] ?? app, hereName(ctx)].filter(Boolean).join(" · ")}</span></h1>${
+  return html`<header class="v2a-head"><div class="v2a-headtext"><div class="v2a-phonenav v2-phone-only" data-phone-nav></div><div id="acrumbs"></div><h1 class="v2a-title"><span class="v2a-mark" aria-hidden="true">${o.mark}</span><span class="v2a-name">${a.name}</span><span class="v2a-break v2-phone-only"></span><span id="achip" class="v2a-chipslot"></span><span class="v2a-short v2-phone-only">${[o.APP[app] ?? app, hereName(ctx)].filter(Boolean).join(" · ")}</span></h1>${
     html`<p class="v2a-sub" data-subline>${subline(a, { lead: ctx.lead, APP: o.APP, machine: a?.about?.thisMachine === true ? hereName(ctx) : "" })}</p><p class="v2a-now" id="anow"></p>`}${
     // Started without its setup notes (signed in since, but Core never delivered its held startup): the line and Give it its notes.
     a?.about?.contextPending ? notesTpl({ id: a.id, name: a.name, notes: { ...a.about.contextPending, here: a.about.thisMachine === true } }, ctx) : nothing}${o.extra ?? nothing}</div><div class="v2a-actions">${signIn}<span class="v2a-acts" id="aact"></span>${pin}</div></header>`;

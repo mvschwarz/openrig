@@ -151,6 +151,27 @@ describe("TerminalSessionBroker", () => {
     expect(sendKeys).toHaveBeenCalledWith("dev@rig", ["Enter"]);
   });
 
+  it("test 3a: the composer's submit presses Enter after its words, and never when the words didn't land", async () => {
+    const calls: string[] = [];
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    let refuse = false;
+    const sendText = vi.fn(async (_n: string, t: string) => {
+      calls.push(`text:${t}`);
+      return refuse ? { ok: false as const, code: "input_guard_refused", message: "a draft is at the prompt" } : { ok: true as const };
+    });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0;   // only what the composer's frames send
+    await broker.input({ type: "text", text: "yes, go ahead", submit: true });
+    expect(calls).toEqual(["text:yes, go ahead", "keys:Enter"]);
+    refuse = true; calls.length = 0;
+    await expect(broker.input({ type: "text", text: "and this", submit: true })).rejects.toMatchObject({ code: "input_guard_refused" });
+    expect(calls).toEqual(["text:and this"]);   // no Enter on its own: it would submit whatever else sits at the prompt
+    refuse = false; calls.length = 0;
+    await broker.input({ type: "text", text: "no submit" });
+    expect(calls).toEqual(["text:no submit"]);
+  });
+
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {
     const order: string[] = [];
     const sendText = vi.fn(async (_n: string, t: string) => {

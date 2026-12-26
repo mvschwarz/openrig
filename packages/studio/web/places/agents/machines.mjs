@@ -243,7 +243,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     // The boards' mono chip, as every header draws a state (state-chip.mjs).
     render(stateChipTpl(st), c);
   };
-  render(html`<div class="agentview"><div class="ahead2"><div class="row sb"><span class="who">${appIcon(a.app)}<span><b style="font-size:20px;line-height:24px">${a.name}</b><span class="sub" data-machine-sub>${sub}</span></span></span>${
+  render(html`<div class="agentview"><div class="ahead2">${ui.phoneNav ? html`<div class="v2a-phonenav v2-phone-only" data-phone-nav></div>` : nothing}<div class="row sb"><span class="who">${appIcon(a.app)}<span><b style="font-size:20px;line-height:24px">${a.name}</b><span class="sub" data-machine-sub>${sub}</span></span></span>${
     html`<span class="row" data-machine-chip></span>`}</div>${
     r.why ? html`<p class="sub" role="status" style="padding:0 24px">${r.readAt && hhmm(r.readAt) ? MWORDS.asOf(name, hhmm(r.readAt)) : r.why}</p>` : nothing}${
     // Waiting at its sign-in (Core's startup state, server signinNeeded): the local page's words; 'Sign in …'s agents' below opens its machine.
@@ -265,6 +265,8 @@ export async function machineAgent(el, route, ctx, signal, ui) {
         // Restart and Remove are Core's verbs on that machine (they don't forward from home), so this agent's
         // own page there has them: one link to it, never hidden silently.
         r.machine?.page ? html`<a class="btn ghost sm" data-open-there href=${`${r.machine.page.replace(/\/+$/, "")}/agents/${encodeURIComponent(a.seat)}?tab=about`} target="_blank" rel="noopener">${MWORDS.openOn(name)} ↗</a>` : nothing}</p>`}</div>`}</div>`, mount(el));
+  // On a phone: back to this machine's agents, and the switch to another of them (phone-nav.mjs).
+  ui.phoneNav?.(el.querySelector("[data-phone-nav]"), { ctx, signal, current: { id: route.agent, name: a.name }, loc: `m:${machine}`, tab });
   // The chip now, again when Needs you answers (an open ask from it is "Needs you"), and when the Terminal hears Core say its session is
   // gone (machine-term.mjs: it sets the agent exited and says 'agent-state').
   chip();

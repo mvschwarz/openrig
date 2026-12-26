@@ -1142,6 +1142,8 @@ export function deliveredBlocks(text, { person = null } = {}) {
   return out;
 }
 
+/** How long Studio waits for Core to write a pasted picture and type its path (the typing guard can wait on a busy prompt). */
+const TERMINAL_IMAGE_TIMEOUT_MS = 30_000;
 export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
@@ -3361,7 +3363,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { watch: true, type: typingNow === "on", ...(typingNow === "on" ? {} : { typing: typingNow }),
           ws: `/api/studio/machines/${encodeURIComponent(t.machine.id)}/agents/${encodeURIComponent(t.seat)}/terminal/ws`, session: t.seat, text: "" });
       }
-      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|work|knows|sessions|earlier)$/);
+      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|terminal-image|work|knows|sessions|earlier)$/);
       if (m) {
         const id = decodeURIComponent(m[1]), what = m[2];
         if (what === "work") {
@@ -3416,6 +3418,27 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // is open, so attach never waits for Herdr (#5241).
           return json(res, 200, { watch: true, type: cfg.terminalWs === true, ws: cfg.terminalWs === true ? `/api/studio/agents/${encodeURIComponent(a.seat)}/terminal/ws` : null, session: a.seat, text: t.text.slice(-64 * 1024),
             geometry: await geometryOfSeat(a.seat) });
+        }
+        // Image paste: the picture goes to Core's image route for this seat (with the terminal bearer, which the page
+        // never sees), which writes it on the agent's machine and types its path at the prompt. Delivered only when Core says it was typed.
+        // Only where this Studio types into its own Core's terminals (a paired machine's agent isn't offered it yet).
+        if (what === "terminal-image" && req.method === "POST") {
+          if (cfg.terminalWs !== true) return json(res, 409, { ok: false, why: "This Studio can't type into this agent's terminal." });
+          if (!a.available) return json(res, 409, { ok: false, why: "This agent isn't running." });
+          let raw; try { raw = await readBody(req, 15 * 1024 * 1024); } catch { return json(res, 413, { ok: false, why: "That picture is too big. The limit is 10 MB." }); }
+          let b; try { b = JSON.parse(raw || "{}"); } catch { return json(res, 400, { ok: false, why: "That isn't a picture this can send." }); }
+          // The host's own fetch, bounded: a typing guard that never answers must not hold this request open.
+          const r = await fetchImpl(`${cfg.daemon}/api/terminal/${encodeURIComponent(a.seat)}/image`, { method: "POST", redirect: "manual",
+            headers: { "content-type": "application/json", ...((cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {}) },
+            body: JSON.stringify({ data: String(b.data ?? "") }), signal: AbortSignal.timeout(TERMINAL_IMAGE_TIMEOUT_MS) }).catch(() => null);
+          const out = r ? await r.json().catch(() => null) : null;
+          if (r?.status === 200 && out?.delivered === true) return json(res, 200, { delivered: true, path: String(out.path ?? "") });
+          const why = { image_too_large: "That picture is too big. The limit is 10 MB.", image_not_supported: "Only PNG, JPEG, GIF and WebP pictures can be sent.",
+            image_required: "That isn't a picture this can send.", session_not_found: "This agent isn't running.",
+            // Written, but the typing guard refused the path at the prompt: say where it was saved, never that it didn't arrive.
+            image_not_delivered: typeof out?.path === "string" && out.path ? `The picture was saved on ${a.name ?? "the agent"}'s machine but couldn't be typed at its prompt: ${out.path}` : undefined,
+          }[out?.error] ?? `The picture didn't reach ${a.name ?? "the agent"}. Try again.`;
+          return json(res, r?.status && r.status < 500 ? r.status : 502, { ok: false, why });
         }
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {

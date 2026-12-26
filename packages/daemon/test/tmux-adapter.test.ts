@@ -712,7 +712,18 @@ describe("TmuxAdapter", () => {
       ]);
     });
 
-    it.each([{ keys: ["C-c", "Enter"] }, { keys: ["Enter", "Enter"] }, { keys: ["C-c"] }])("other key lists keep the refusal ($keys)", async ({ keys }) => {
+    it.each(["1", "7", "0"])("a lone digit %s reaches the pane as its one byte through the unbracketed paste", async (key) => {
+      const tmux = readOnlyTmux();
+      expect(await new TmuxAdapter(tmux.exec, tmux.files).sendKeys("dev@rig", [key])).toEqual({ ok: true });
+      expect(tmux.writeFile).toHaveBeenCalledWith("/tmp/cr.txt", key, { mode: 0o600, flag: "wx" });
+      expect(tmux.cmds()).toEqual([
+        `tmux send-keys -t 'dev@rig' '${key}'`,
+        "tmux load-buffer -b 'cr' '/tmp/cr.txt'",
+        "tmux paste-buffer -t 'dev@rig' -b 'cr' -d -r",
+      ]);
+    });
+
+    it.each([{ keys: ["C-c", "Enter"] }, { keys: ["Enter", "Enter"] }, { keys: ["C-c"] }, { keys: ["12"] }, { keys: ["1", "2"] }])("other key lists keep the refusal ($keys)", async ({ keys }) => {
       const tmux = readOnlyTmux();
       expect(await new TmuxAdapter(tmux.exec, tmux.files).sendKeys("dev@rig", keys))
         .toMatchObject({ ok: false, message: expect.stringContaining("client is read-only") });

@@ -1,0 +1,240 @@
+// "Fit to my phone": FR-7's one exception. A viewer that chooses it
+// gets the agent's pane at its own width, held on a lease, one holder at a time, shown to every other viewer, and given
+// back on a missed lease, an explicit release, idling or disconnect. Real tmux on a private server through the real
+// TmuxAdapter; a control-mode client stands in for a native client (Herdr, tmux attach) that sizes the window otherwise.
+// The cases that matter: (1) a stale holder never undoes a newer holder's width, and the give-back respects a newer
+// pin; (2) only an explicit fit takes over; (3) the others are told who holds it.
+import { afterAll, describe, expect, it } from "vitest";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
+import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { TerminalSessionBroker, type TerminalSubscriber } from "../src/terminal/TerminalSessionBroker.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
+
+const pexec = promisify(execFile);
+const SOCK = tmuxFixtureName("fitphone");
+const env: NodeJS.ProcessEnv = { ...process.env };
+delete env.TMUX;
+const exec = async (cmd: string): Promise<string> =>
+  (await pexec("sh", ["-c", cmd.startsWith("tmux ") ? `tmux -L ${SOCK} ${cmd.slice(5)}` : cmd], { env })).stdout;
+const tmux = async (...args: string[]): Promise<string> => (await pexec("tmux", ["-L", SOCK, ...args], { env })).stdout.trim();
+const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { stdio: "ignore" }); return true; } catch { return false; } })();
+const size = (session: string) => tmux("display-message", "-p", "-t", session, "#{window_width}x#{window_height}");
+const ownSizing = (target: string) => tmux("show-options", "-w", "-v", "-t", target, "window-size");
+const record = (target: string) => tmux("show-options", "-q", "-w", "-v", "-t", target, "@openrig-window-size-prior");
+const until = async (check: () => Promise<boolean>) => {
+  for (let i = 0; i < 100; i++) { if (await check()) return; await new Promise((r) => setTimeout(r, 50)); }
+  throw new Error("timed out");
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** A viewer that opted in to geometry, keeping every fit notice it was told. */
+function viewer() {
+  const fits: Array<{ holder: string | null; you: boolean }> = [];
+  const sub: TerminalSubscriber = { send: () => {}, close: () => {}, geometry: () => {}, fit: (holder, you) => { fits.push({ holder, you }); } };
+  return { sub, fits, last: () => fits.at(-1) };
+}
+
+describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
+  const clients: ChildProcess[] = [];
+  afterAll(async () => {
+    for (const client of clients) client.kill();
+    await tmux("kill-server").catch(() => {});
+  });
+  async function nativeSession(name: string): Promise<void> {
+    await tmux("new-session", "-d", "-s", name, "-x", "120", "-y", "40");
+    const client = spawn("tmux", ["-L", SOCK, "-C", "attach-session", "-t", name], { env, stdio: ["pipe", "ignore", "ignore"] });
+    clients.push(client);
+    client.stdin!.write("refresh-client -C 150x45\n");
+    await until(async () => (await size(name)) === "150x45");
+  }
+  const broker = (name: string, o: Record<string, unknown> = {}) => new TerminalSessionBroker(name, new TmuxAdapter(exec), { pollMs: 20, livenessMs: 1000, fitLeaseMs: 60_000, ...o });
+
+  it("a fit sizes the pane to the phone, tells every viewer who holds it, and an explicit release gives the native size back", async () => {
+    await nativeSession("fit-basic");
+    const b = broker("fit-basic"), phone = viewer(), desk = viewer();
+    try {
+      await b.attach(phone.sub); await b.attach(desk.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "Maya's iPhone")).toBe(true);
+      expect(await size("fit-basic")).toBe("46x30");
+      expect(phone.last()).toEqual({ holder: "Maya's iPhone", you: true });
+      expect(desk.last()).toEqual({ holder: "Maya's iPhone", you: false }, );
+      expect(await b.releaseFit(phone.sub, "released")).toBe(true);
+      expect(await record("fit-basic")).toBe("");
+      expect(await ownSizing("fit-basic")).toBe("");
+      await until(async () => (await size("fit-basic")) === "150x45");
+      expect(desk.last()).toEqual({ holder: null, you: false });
+    } finally { await b.dispose(); }
+  });
+
+  it("with no client attached (an agent nobody has opened in tmux), the give-back still puts the pane's own size back", async () => {
+    // tmux resizes a window only for its clients: giving window-size back alone left the agent at the phone's width (an 80x24
+    // pane fitted to 36x17 stayed 36x17 after the lease lapsed, a release, and the phone leaving).
+    await tmux("new-session", "-d", "-s", "fit-noclient", "-x", "120", "-y", "40");
+    const b = broker("fit-noclient", { fitLeaseMs: 300 }), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "phone")).toBe(true);
+      expect(await size("fit-noclient")).toBe("46x30");
+      expect(await b.fitTo(phone.sub, 40, 25, "phone")).toBe(true);   // a second fit by the same viewer keeps the first size to give back
+      expect(await b.releaseFit(phone.sub, "released")).toBe(true);
+      expect(await size("fit-noclient")).toBe("120x40");
+      expect(await record("fit-noclient")).toBe("");
+      // and a missed lease
+      expect(await b.fitTo(phone.sub, 46, 30, "phone")).toBe(true);
+      await until(async () => (await size("fit-noclient")) === "120x40");
+      await until(async () => phone.last()?.holder === null);
+      expect(phone.last()).toEqual({ holder: null, you: false });
+    } finally { await b.dispose(); }
+  });
+
+  it("only an explicit fit takes over: connecting, typing and renewing never do; a missed lease gives the size back", async () => {
+    await nativeSession("fit-lease");
+    // A lease well over the 150 ms renewals, so a loaded machine can't lapse it between two of them.
+    const b = broker("fit-lease", { fitLeaseMs: 900 }), phone = viewer(), desk = viewer();
+    try {
+      await b.attach(phone.sub);
+      await b.fitTo(phone.sub, 50, 30, "phone");
+      await b.attach(desk.sub);                                   // connecting
+      await b.input({ type: "text", text: "" }, desk.sub).catch(() => {});   // typing
+      expect(b.renewFit(desk.sub)).toBe(false);                    // renewing someone else's
+      expect(await size("fit-lease")).toBe("50x30");
+      expect(desk.last()?.holder).toBe("phone");
+      // The phone renews while it types: the lease holds past its length.
+      for (let i = 0; i < 4; i++) { await sleep(150); expect(b.renewFit(phone.sub)).toBe(true); }
+      expect(await size("fit-lease")).toBe("50x30");
+      // Then the phone goes quiet (iOS suspended it, with no close): the lease lapses and the size comes back.
+      await until(async () => (await size("fit-lease")) === "150x45");
+      await until(async () => (await record("fit-lease")) === "");   // the record goes just after the size comes back
+      await until(async () => desk.last()?.holder === null);
+      expect(desk.last()).toEqual({ holder: null, you: false });
+    } finally { await b.dispose(); }
+  });
+
+  it("a stale holder's lease, renewal or release never undoes a newer holder's width", async () => {
+    await nativeSession("fit-stale");
+    const b = broker("fit-stale", { fitLeaseMs: 300 }), first = viewer(), second = viewer();
+    try {
+      await b.attach(first.sub); await b.attach(second.sub);
+      await b.fitTo(first.sub, 50, 30, "first");
+      await b.fitTo(second.sub, 60, 28, "second");                 // an explicit takeover
+      expect(await size("fit-stale")).toBe("60x28");
+      expect(b.renewFit(first.sub)).toBe(false);
+      expect(await b.releaseFit(first.sub, "lease")).toBe(false);
+      expect(await b.releaseFit(first.sub, "disconnected")).toBe(false);
+      b.detach(first.sub);
+      await sleep(200); b.renewFit(second.sub); await sleep(200);   // the first fit's lease time passes; the second renews
+      expect(await size("fit-stale")).toBe("60x28");
+      expect(first.fits.at(-1)?.holder).toBe("second");
+    } finally { await b.dispose(); }
+    await until(async () => (await size("fit-stale")) === "150x45");
+  });
+
+  it("the holder disconnecting gives the size back; idling past the idle limit does too", async () => {
+    await nativeSession("fit-gone");
+    const b = broker("fit-gone"), phone = viewer(), desk = viewer();
+    try {
+      await b.attach(desk.sub); await b.attach(phone.sub);
+      await b.fitTo(phone.sub, 44, 30, "phone");
+      b.detach(phone.sub);
+      await until(async () => (await size("fit-gone")) === "150x45");
+      await until(async () => desk.last()?.holder === null);
+    } finally { await b.dispose(); }
+    await nativeSession("fit-idle");
+    const c = broker("fit-idle", { fitIdleMs: 100 }), p2 = viewer();
+    try {
+      await c.attach(p2.sub);
+      await c.fitTo(p2.sub, 44, 30, "phone");
+      await sleep(200); c.renewFit(p2.sub);                         // renewing without typing: idle
+      await until(async () => (await size("fit-idle")) === "150x45");
+    } finally { await c.dispose(); }
+  });
+
+  it("with the explicit fixed web geometry, a fit's release goes back to that geometry, and the broker's teardown gives the native size back", async () => {
+    await nativeSession("fit-fixed");
+    const b = broker("fit-fixed", { fixedGeometry: true }), phone = viewer();
+    await b.attach(phone.sub);
+    expect(await size("fit-fixed")).toBe("90x27");
+    await b.fitTo(phone.sub, 46, 30, "phone");
+    expect(await size("fit-fixed")).toBe("46x30");
+    await b.releaseFit(phone.sub, "released");
+    expect(await size("fit-fixed")).toBe("90x27");
+    expect(await ownSizing("fit-fixed")).toBe("manual");
+    await b.dispose();
+    expect(await record("fit-fixed")).toBe("");
+    await until(async () => (await size("fit-fixed")) === "150x45");
+  });
+
+  it("a person's own fixed window isn't taken; a size out of range is refused", async () => {
+    await nativeSession("fit-manual");
+    await tmux("resize-window", "-t", "=fit-manual:", "-x", "113", "-y", "31");
+    const b = broker("fit-manual"), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      await expect(b.fitTo(phone.sub, 46, 30, "phone")).rejects.toMatchObject({ code: "fit_unavailable" });
+      await expect(b.fitTo(phone.sub, 5, 30, "phone")).rejects.toMatchObject({ code: "fit_bad_size" });
+      expect(await size("fit-manual")).toBe("113x31");
+      expect(await record("fit-manual")).toBe("");
+    } finally { await b.dispose(); }
+  });
+  it("a page whose lease lapsed can't give back the fit another viewer took since; only \"Give the size back\" releases someone else's", async () => {
+    // The case: A fits, locks the phone (the lease lapses), B fits, A comes back and leaves Type. A's leave must not undo B's width.
+    await tmux("new-session", "-d", "-s", "fit-lapsed", "-x", "120", "-y", "40");
+    const b = broker("fit-lapsed", { fitLeaseMs: 200 }), a = viewer(), other = viewer();
+    try {
+      await b.attach(a.sub); await b.attach(other.sub);
+      expect(await b.fitTo(a.sub, 46, 30, "A")).toBe(true);
+      await until(async () => a.last()?.holder === null);           // A's lease lapsed: given back
+      expect(await b.fitTo(other.sub, 50, 20, "B")).toBe(true);
+      for (let i = 0; i < 3; i++) { await sleep(60); b.renewFit(other.sub); }
+      expect(await b.releaseFit(a.sub, "released")).toBe(false);    // A leaving Type: its own fit only, and it has none
+      expect(await size("fit-lapsed")).toBe("50x20");
+      expect(other.last()).toEqual({ holder: "B", you: true });
+      expect(await b.releaseFit(a.sub, "given-back")).toBe(true);    // A choosing "Give the size back": a person's explicit act
+      expect(await size("fit-lapsed")).toBe("120x40");
+      await until(async () => other.last()?.holder === null);
+    } finally { await b.dispose(); }
+  });
+
+  it("a viewer joining is told the fit state, nobody included, so a reconnected page stops saying it's fitted", async () => {
+    await tmux("new-session", "-d", "-s", "fit-join", "-x", "120", "-y", "40");
+    const b = broker("fit-join"), late = viewer();
+    try {
+      await b.attach(late.sub);
+      expect(late.fits).toEqual([{ holder: null, you: false }]);
+    } finally { await b.dispose(); }
+  });
+
+  it("a fit that moves to another window gives the first window back first: no pin or phone size left behind", async () => {
+    await tmux("new-session", "-d", "-s", "fit-move", "-x", "120", "-y", "40");
+    const first = await tmux("display-message", "-p", "-t", "=fit-move:", "#{window_id}");
+    const b = broker("fit-move"), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "phone")).toBe(true);
+      await tmux("new-window", "-t", "=fit-move:");                  // the session's current window changes
+      expect(await b.fitTo(phone.sub, 44, 28, "phone")).toBe(true);
+      expect(await record(first)).toBe("");
+      expect(await ownSizing(first)).toBe("");
+      expect(await size(first)).toBe("120x40");
+      await b.releaseFit(phone.sub, "released");
+    } finally { await b.dispose(); }
+  });
+
+  it("after a daemon crashed mid-fit, the next fit's give-back restores the size that fit recorded, not the phone's", async () => {
+    await tmux("new-session", "-d", "-s", "fit-crash", "-x", "120", "-y", "40");
+    // What a crash leaves: the window pinned at the phone's size, its record naming a holder that's gone, and the recorded size.
+    await tmux("set-option", "-w", "-t", "=fit-crash:", "window-size", "manual");
+    await tmux("set-option", "-w", "-t", "=fit-crash:", "@openrig-window-size-prior", "inherit 999999.1");
+    await tmux("set-option", "-w", "-t", "=fit-crash:", "@openrig-fit-before", "120x40");
+    await tmux("resize-window", "-t", "=fit-crash:", "-x", "46", "-y", "30");
+    const b = broker("fit-crash"), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 50, 20, "phone")).toBe(true);
+      expect(await b.releaseFit(phone.sub, "released")).toBe(true);
+      expect(await size("fit-crash")).toBe("120x40");
+      expect(await record("fit-crash")).toBe("");
+      expect(await tmux("show-options", "-q", "-w", "-v", "-t", "=fit-crash:", "@openrig-fit-before")).toBe("");
+    } finally { await b.dispose(); }
+  });
+});

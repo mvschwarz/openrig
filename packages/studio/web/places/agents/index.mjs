@@ -23,13 +23,17 @@ import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs
 import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
-import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
-import { termConnection, frameFor } from "./term-socket.mjs";
+import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE, scrollToKeep } from "./term-fit.mjs";
+import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
+import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } from "./term-keys.mjs";
+import { FIT_WORDS, fitLease, fitSize } from "./term-fit-phone.mjs";
+import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
+import { phoneNav } from "./phone-nav.mjs";   // a phone's way back to Agents and to another agent, at the top of the header
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
@@ -321,7 +325,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const slow = setTimeout(() => { try { if (!signal.aborted && el.childElementCount === 0) render(html`<div class="pad">${trusted(waiting(PWORDS.readingAgent))}</div>`, mount(el)); } catch { /* no DOM (tests) */ } }, 150);
     const { agents, why, unreadRigs, canSend } = await roster(ctx, signal); clearTimeout(slow); if (signal.aborted) return;
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
-    if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
+    if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed, phoneNav });
     const a = agents.find((x) => x.id === route.agent);
     if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
@@ -374,6 +378,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     }
     const drawTabs = () => render(tabsFor(a).map(([id, lab]) => html`<a href=${ctx.href({ agent: a.id, tab: id, about: route.about, folder: route.folder, kind: route.kind, ref: route.ref, title: route.title })} data-tab=${id} aria-current=${tab === id ? "page" : nothing}>${lab}</a>`), el.querySelector("#atabs"));
     drawTabs(); followCrumbs(el, a, ctx, signal); markShort(el.querySelector(".agentview"), signal);
+    phoneNav(el.querySelector("[data-phone-nav]"), { ctx, signal, current: { id: a.id, name: a.name }, loc: "here", tab });
     // The chip is its own render root (a render into a span the header's template owns would add a second chip), so
     // when the Now read finds Core's state moved, the chip follows, and the open tab hears it (the Terminal's LIVE line).
     const chip = () => { const c = el.querySelector("#achip"); if (c) render(stateChip(a, asks), c); };
@@ -748,6 +753,58 @@ export const CWORDS = Object.freeze({
   // An agent this Studio doesn't type into: the box still takes words, and they can only go as a request.
   requestOnly: (/** @type {string} */ _name) => "Answers show in Work",
 });
+export const UNSTICK_WORDS = Object.freeze({
+  label: "Send a key to its terminal",
+  escape: "Esc", interrupt: "Interrupt (Ctrl-C)",
+  interruptTitle: "Sends Ctrl-C once, to stop what it's doing now. On an agent that's doing nothing, a second Ctrl-C can quit it, so this waits a few seconds before it can be pressed again.",
+  sent: (/** @type {string} */ k, /** @type {string} */ n) => `Sent ${k} to ${n}'s terminal.`,
+  failed: (/** @type {string} */ n) => `Couldn't reach ${n}'s terminal. Open it and try there.`,
+  notWaiting: (/** @type {string} */ n) => `${n} isn't waiting on a choice any more, so nothing was sent.`,
+});
+/** After a press, the row stays away this long: the next read of the agent decides whether a choice is still waiting. */
+const UNSTICK_QUIET_MS = 8000;
+/** The unstick buttons: each sends one key through the terminal socket (term-socket.mjs sendKeysOnce) and says what it sent. Esc and 1-4
+ *  go only while the agent, read again at the press, is still waiting on a choice: a key aimed at an old menu could otherwise answer a
+ *  new one nobody saw, or interrupt work. After Esc or a digit the row goes away (onDone); it comes back when a later read shows a choice. */
+function unstickRow(a, ctx, say, onDone = () => {}, state = /** @type {any} */ ({})) {
+  const row = document.createElement("span"); row.className = "v2a-unstick"; row.setAttribute("role", "group"); row.setAttribute("aria-label", UNSTICK_WORDS.label);
+  const send = async (name, words) => {
+    const r = await pressUnstick({
+      name,
+      readAgent: async () => (await ctx.api("/api/studio/agents", { fresh: true }).catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id) ?? null,
+      sendKeys: async (keys) => {
+        const info = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal`, { fresh: true }).catch(() => null);
+        return info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys }) : false;
+      },
+    });
+    if (name === "interrupt" && r.outcome === "sent") state.interruptAt = Date.now();   // the rest outlives this row: kept in the conversation's state
+    say(r.outcome === "sent" ? UNSTICK_WORDS.sent(words, a.name) : r.outcome === "not-waiting" ? UNSTICK_WORDS.notWaiting(a.name) : UNSTICK_WORDS.failed(a.name));
+    if (!r.keepRow) onDone();
+    return r.outcome === "sent";
+  };
+  /** @type {Array<() => void>} */ const rests = [];
+  const restAll = () => { for (const r of rests) r(); };
+  for (const [name, words, title] of [["escape", UNSTICK_WORDS.escape, ""], ["1", "1", ""], ["2", "2", ""], ["3", "3", ""], ["4", "4", ""], ["interrupt", UNSTICK_WORDS.interrupt, UNSTICK_WORDS.interruptTitle]]) {
+    const b = document.createElement("button"); b.type = "button"; b.className = "or-btn small"; b.textContent = words; b.dataset.unstick = name;
+    if (title) b.title = title;
+    // Interrupt is drawn off while it rests (state.interruptAt), whichever row is showing, and comes back on when the rest ends.
+    const rest = () => {
+      if (name !== "interrupt" || !interruptResting(state.interruptAt)) return;
+      b.disabled = true;
+      setTimeout(() => { if (!interruptResting(state.interruptAt)) b.disabled = false; }, INTERRUPT_REST_MS - (Date.now() - state.interruptAt) + 50);
+    };
+    rest(); rests.push(rest);
+    b.onclick = () => {
+      if (name === "interrupt" && interruptResting(state.interruptAt)) return;   // a drawn button that missed its rest: still never twice
+      const all = (/** @type {boolean} */ off) => { for (const x of row.querySelectorAll("button")) /** @type {HTMLButtonElement} */ (x).disabled = off; };
+      all(true);   // one key at a time
+      send(name, words).then(() => { all(false); restAll(); });
+    };
+    row.append(b);
+  }
+  return row;
+}
+
 export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const about = aboutOf(route);
   const key = JSON.stringify([a.id, about?.item ?? (about ? `${about.kind}:${about.folder.root}:${about.folder.path}` : "")]);
@@ -843,6 +900,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     }
     out.textContent = state.status;
     if (state.statusLink) { const l = document.createElement("a"); l.className = "lnk"; l.href = ctx.href({ agent: a.id, tab: "term" }); l.textContent = "Open its terminal →"; out.append(" ", l); }
+    // Unstick it from here: while it's waiting on a choice, Esc, 1-4 and Interrupt go to its terminal through
+    // Type's own socket, so a person on a phone can clear a menu without the terminal. Only where this Studio can type into it.
+    // Not again right after a press (state.unstickAt): the read that follows decides whether a choice is still waiting.
+    const justPressed = state.unstickAt && Date.now() - state.unstickAt < UNSTICK_QUIET_MS;
+    if ((state.statusLink || waitingOnChoice(a)) && !justPressed && a.capabilities?.terminal && !opts.noUnstick) {
+      const row = unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }, () => { state.unstickAt = Date.now(); row.remove(); }, state);
+      out.append(row);
+    }
   };
   const toFile = (f) => ctx.href({ agent: a.id, tab: "conv", ...(about?.folder ? { folder: `${about.folder.root}:${about.folder.path}`, kind: about.kind, title: about.title } : about ? { about: about.item } : {}), peek: { file: f } });
   // Under Claude's own "Not logged in · Please run /login" (the WHOLE message, isNotSignedInBanner), Studio
@@ -1260,9 +1325,10 @@ export const TWORDS = Object.freeze({
   live: "Live", watch: "Watch", type: "Type", mode: "Mode", noType: "Typing isn't available on this machine",
   started: (/** @type {string} */ t) => `started ${t}`,
   typing: (/** @type {string} */ name) => `You're typing into ${name}'s terminal.`,   // keys go straight to its terminal, so not 'typing to' (that reads like Talk)
-  // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
-  // ("Send or clear your message to answer"), in any terminal. So the line says how to choose.
-  typingPrompt: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, use ↑ ↓ and Enter; a number types into its message box.`,
+  // A numbered menu takes a number as the choice, Claude Code's and Codex's alike: a typed digit goes as a key press (term-socket.mjs frameFor),
+  // and the phone's key row has 1-4. Only when a draft already sits in Claude Code's message box does a digit go there, and Claude Code then
+  // says so on its own screen ("Send or clear your message to answer").
+  typingMenu: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, type or tap its number, or use ↑ ↓ and Enter.`,
   watching: "Watching. Choose Type to take part.",
   /** While it waits at a prompt: where to answer, and the same question's ref in Needs you when it has one. */
   answer: (/** @type {string} */ ref) => `Watching. Choose Type to answer in the terminal${ref ? `; the same question is ${ref} in Needs you` : ""}.`,
@@ -1270,7 +1336,7 @@ export const TWORDS = Object.freeze({
 });
 /** The footer's line in Watch or Type, from Core's state and Needs you's ref for its open question. @param {any} a */
 export function termLine(a, { typing = false, canType = false, ref = "" } = {}) {
-  if (typing) return atPermission(a) ? TWORDS.typingPrompt(a.name) : TWORDS.typing(a.name);
+  if (typing) return atPermission(a) ? TWORDS.typingMenu(a.name) : TWORDS.typing(a.name);
   if (!atPermission(a)) return TWORDS.watching;
   return canType ? TWORDS.answer(ref) : TWORDS.answerNoType(a.name, ref);
 }
@@ -1349,7 +1415,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${
+    // Type on a phone: Esc, Tab, the arrows, Ctrl-C, Enter and 1-4, which its keyboard lacks (./term-keys.mjs). Never in Watch.
+    mode === "type" && r.ws ? keyRowTpl() : nothing}${mode === "type" && r.ws && !paired ? html`<form id="tcompose" class="row v2a-compose" style="gap:6px;align-items:flex-end" aria-label=${COMPOSER_WORDS.label}><textarea id="tcbox" rows="1" style="flex:1;min-height:40px;font-size:16px" placeholder=${COMPOSER_WORDS.placeholder} data-compose-box></textarea><label class="or-btn small" data-compose-picture>${COMPOSER_WORDS.picture}<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="tcfile"></label><button class="or-btn small primary" type="submit" data-compose-send>${COMPOSER_WORDS.send}</button></form><p id="tcsaid" class="lab lab2" role="status" style="margin:4px 0 0"></p>` : nothing}</div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
@@ -1399,9 +1467,11 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const keepCursor = () => {
       if (!anchored) return;
       const h = screenH() / term.rows; if (!(h > 0)) return;
-      const y = term.buffer.active.cursorY, below = (y + 3) * h;   // the cursor's row and the two after it (Claude Code's status line)
-      // In a box too short for all three, the cursor's own row wins: never scroll past its top.
-      tv.scrollTop = Math.max(0, Math.min(tv.scrollHeight - tv.clientHeight, y * h, below - tv.clientHeight));
+      // Text below the cursor stays in view too when it fits (a menu's "Esc to cancel" under the chosen option): scrollToKeep.
+      const b = term.buffer.active, y = b.cursorY;
+      let lastText = -1;
+      for (let i = term.rows - 1; i > y + 2; i--) if (b.getLine(b.baseY + i)?.translateToString(true).trim()) { lastText = i; break; }
+      tv.scrollTop = scrollToKeep({ cursor: y, lastText, rowH: h, boxH: tv.clientHeight, maxScroll: tv.scrollHeight - tv.clientHeight });
     };
     const refit = () => {
       const f = fitOf(term.cols, term.rows);
@@ -1446,15 +1516,19 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
+    const keysRow = typing ? el.querySelector("[data-term-keys]") : null;
     let quietTried = false;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
     const conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
-      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${paired ? withGeometry(r.ws) : r.ws}`), term, typing,
-      onGeometry: paired ? (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); } : null,
+      // Every socket asks for geometry now: a local terminal follows a fit's size at once too, and hears who holds Fit to my phone.
+      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${withGeometry(r.ws)}`), term, typing,
+      onGeometry: (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); },
+      onFit: (f) => { if (!signal.aborted) drawFit(f); },
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
         open = s === "open"; live();
+        keysRow?.querySelectorAll("button").forEach((/** @type {any} */ b) => { b.disabled = !open; });   // a key does nothing while it's down
         if (s !== "down") { tdown.style.display = "none"; render(nothing, tdown); tl.textContent = s === "open" ? idle() : TERM_DOWN.connecting(a.name); return; }
         // Down: the overlay says what happened, once (the footer used to say "<agent> isn't running." again under it).
         tl.textContent = "";
@@ -1476,7 +1550,84 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         tdown.style.display = "flex";
       },
     });
-    signal.addEventListener("abort", () => { clearTimeout(sizeTimer); clearTimeout(typeTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
+    if (typing) {
+      // The key row sends through the terminal's own door (only while it's open), and rides on top of the phone keyboard.
+      wireKeyRow(keysRow, (d) => conn.input(d), signal);
+      followKeyboard(keysRow, signal);
+      // The keyboard and the key row covered most of the terminal on a phone, menu and all: while the keyboard is up, the whole terminal
+      // takes the part of the screen still in view (its ResizeObserver refits the font and keeps the cursor's row in view), and the view
+      // goes to the newest lines, where the prompt is. That moves only this page's frame; the agent's pane keeps its size (Fit to my phone,
+      // below, is the person's explicit resize of the pane).
+      fitToKeyboard(el.querySelector(".v2a-term"), { typing, signal, onChange: (up) => { if (up) term.scrollToBottom(); } });
+      // A phone's character that xterm drops (iOS Safari's keyCode 229 order) still goes; no suggestion bar fills xterm's input.
+      term.textarea?.setAttribute("autocomplete", "off");
+      typedFallback({ root: tv, textarea: term.textarea, count: () => conn.typed, send: (d) => conn.input(d), signal });
+      // A paste goes as text, never as a key (a pasted "1" doesn't pick option 1): marked before xterm's own paste handler runs.
+      tv?.addEventListener("paste", () => conn.pasted(), { capture: true, signal });
+    }
+    // Fit to my phone (./term-fit-phone.mjs): offered while typing; whoever holds it is shown to every viewer, with a way to give it back.
+    const tfit = el.querySelector("#tfit");
+    const lease = fitLease({ send: (frame) => conn.send(frame) });
+    let fitState = { holder: null, you: false };
+    function drawFit(f) {
+      fitState = f;
+      // Not ours (someone else holds it, nobody does, or Core refused ours): this page stops renewing, and its leave sends nothing.
+      if (!f.you) lease.lost();
+      if (!tfit) return;
+      // Ours: let our own fit go. Someone else's: "Give the size back", a person's explicit act, which Core honours from any viewer.
+      const giveBack = html`<button class="or-btn small" type="button" data-fit-release @click=${() => { if (f.you) { lease.lost(); conn.send({ type: "fit-release" }); } else conn.send({ type: "fit-give-back" }); }}>${FIT_WORDS.undo}</button>`;
+      const refused = f.why === "fit_unavailable" ? FIT_WORDS.unavailable : f.why === "fit_bad_size" ? FIT_WORDS.badSize : "";
+      render(f.you ? html`<span>${FIT_WORDS.fitted}</span> ${giveBack}`
+        : f.holder ? html`<span>${FIT_WORDS.heldBy(f.holder)}</span> ${giveBack}`
+        : refused ? html`<span data-fit-refused>${refused}</span>`
+        // Offered on this machine's own terminals: a paired machine's older Core would ignore the request without a word.
+        : typing && !paired ? html`<button class="or-btn small" type="button" data-fit-start title=${FIT_WORDS.fitTitle} @click=${() => {
+            const g = fitSize({ width: tv.clientWidth, height: tv.clientHeight, ratio, rowRatio });
+            lease.start(g.cols, g.rows, FIT_WORDS.label(navigator.userAgent));
+          }}>${FIT_WORDS.fit}</button>` : nothing, tfit);
+    }
+    drawFit(fitState);
+    // The composer (./term-composer.mjs): words to the prompt through this socket, and a picture through Core's image route.
+    const form = el.querySelector("#tcompose"), box = el.querySelector("#tcbox"), said = el.querySelector("#tcsaid");
+    const sayC = (w) => { if (said) said.textContent = w; };
+    if (form && box) {
+      // The agent's state now (not from when this view opened): the prompt may have come up since.
+      const fresh = () => freshAgent(ctx, a);
+      let pictureBusy = false;   // words wait for a picture in flight, so the agent never answers before the picture's path is at the prompt
+      let pictureWaiting = false;   // a delivered picture's path sits at the prompt: an empty Send then sends it on its own
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        if (conn.state !== "open") { sayC(COMPOSER_WORDS.down); return; }
+        if (pictureBusy) { sayC(COMPOSER_WORDS.pictureBusy); return; }
+        // Words then Enter at a numbered menu: the menu ignores the words and Enter picks its highlighted option (a permission's "Yes").
+        // While it waits on a choice, the words stay in the box and the choice is answered first (the unstick keys, or the terminal).
+        if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waitingWords(a.name)); return; }
+        const frames = sendFrames(box.value, { pictureWaiting });
+        if (!frames.length) { sayC(COMPOSER_WORDS.empty); return; }
+        for (const f of frames) conn.send(f);
+        pictureWaiting = false; box.value = ""; sayC("");
+      };
+      const sendPicture = async (file) => {
+        if (!file) return;
+        // A path typed into a numbered menu could choose an option: while it waits on a choice, answer that first.
+        if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waiting(a.name)); return; }
+        if (pictureBusy) { sayC(COMPOSER_WORDS.pictureBusy); return; }
+        pictureBusy = true; sayC(COMPOSER_WORDS.sendingPicture);
+        try {
+          const pic = await sendablePicture(file);
+          const r2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-image`, { method: "POST", body: { data: await base64Of(pic) } });
+          if (r2?.delivered) pictureWaiting = true;
+          sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : COMPOSER_WORDS.pictureFailed(r2?.why));
+        } catch { sayC(COMPOSER_WORDS.pictureFailed("")); }
+        finally { pictureBusy = false; }
+      };
+      el.querySelector("#tcfile")?.addEventListener("change", (e) => { sendPicture(e.target.files?.[0]); e.target.value = ""; }, { signal });
+      box.addEventListener("paste", (e) => {
+        const item = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === "file" && i.type.startsWith("image/"));
+        if (item) { e.preventDefault(); sendPicture(item.getAsFile()); }
+      }, { signal });
+    }
+    signal.addEventListener("abort", () => { lease.stop(); clearTimeout(sizeTimer); clearTimeout(typeTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
     return;
   }
   // No terminal socket on this Studio: Watch through the agent's own screen text, refreshed while the tab is open.
@@ -1736,7 +1887,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const where = networkLocationOf(app?.id ?? a.app ?? null), st = stale ? stateOf({ kind: "", seen: true, seenAt: list.asOf })
     : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app: a.app ?? null });
   // Its location: where the network's agents are listed.
-  const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li class="v2-phone-only"><a href="/agents">${PWORDS.agents}</a></li><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;
+  const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;
   const title = html`<h1 class="v2a-title"><span class="v2a-mark" aria-hidden="true">${pi(app?.id ?? a.app)}</span><span class="v2a-name">${name}</span>${stateChipTpl({ kind: st.kind, cls: st.cls, words: st.words, line: st.line }, { net: true })}</h1>`;
   const netTabs = NET_TABS.map(([t, lab]) => html`<a href=${ctx.href({ agent: "net:" + id, tab: t })} data-tab=${t} aria-current=${tab === t ? "page" : nothing}>${lab}</a>`);
   // The same agent's page on openrig.ai, on the same tab: only with openrig.ai's own https address (the account link or an enrollment).
@@ -1745,7 +1896,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const back = networkAgentLink({ network: netPage, seat: a.address ?? "", label: NWORDS.onOpenrig, section: tab });
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
-  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext"><div class="v2a-phonenav v2-phone-only" data-phone-nav></div>${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
   // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
   // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
   // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
@@ -1776,6 +1927,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   let headTimer; const followHead = async () => { if (signal.aborted) return; await followRoster().catch(() => {}); if (!signal.aborted) headTimer = setTimeout(followHead, 2000); };
   headTimer = setTimeout(followHead, 2000); signal.addEventListener("abort", () => clearTimeout(headTimer), { once: true });
   const body = el.querySelector("#nb");
+  // On a phone: back to where the network's agents are listed, and the switch to another of them (phone-nav.mjs).
+  phoneNav(el.querySelector("[data-phone-nav]"), { ctx, signal, current: { id: "net:" + id, name }, loc: where, tab });
   if (tab === "about") { render(aboutTable(networkAboutRows(a, { network: networkName }), name), body); return; }
   if (tab === "work") {
     const rows = netReadOf(reqs).rows ? (reqs.requests ?? []).filter((q) => q.direction === "sent") : [];

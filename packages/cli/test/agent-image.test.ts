@@ -140,3 +140,40 @@ describe("rig agent-image create — --image-version flag", () => {
     expect(optionNames).not.toContain("--version");
   });
 });
+
+describe("rig agent-image prune", () => {
+  async function prune(...flags: string[]): Promise<{ sent: unknown; output: string }> {
+    let sent: unknown;
+    const client = {
+      post: async (_path: string, body: { dryRun: boolean; force: boolean }) => {
+        sent = body;
+        return { status: 200, data: body.dryRun
+          ? { dryRun: true, protected: [{ imageName: "golden", imageVersion: "1", reasons: ["pinned"], references: [] }], evictable: [] }
+          : { dryRun: false, forced: body.force, deleted: ["agent-image:golden:1"], errors: [] } };
+      },
+    } as unknown as DaemonClient;
+    const program = new Command().addCommand(agentImageCommand({ lifecycleDeps: runningLifecycleDeps(1), clientFactory: () => client }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await program.parseAsync(["node", "rig", "agent-image", "prune", ...flags]);
+      return { sent, output: log.mock.calls.join("\n") };
+    } finally {
+      log.mockRestore();
+    }
+  }
+
+  it("--dry-run previews even with --force, and says what --force would delete", async () => {
+    const { sent, output } = await prune("--dry-run", "--force");
+    expect(sent).toEqual({ dryRun: true, force: true });
+    expect(output).toContain("(dry-run) 1 protected, 0 evictable");
+    expect(output).toContain("--force deletes these too");
+  });
+
+  it.each([
+    [[], { dryRun: true, force: false }],
+    [["--dry-run"], { dryRun: true, force: false }],
+    [["--force"], { dryRun: false, force: true }],
+  ])("%j keeps its meaning", async (flags, expected) => {
+    expect((await prune(...flags)).sent).toEqual(expected);
+  });
+});

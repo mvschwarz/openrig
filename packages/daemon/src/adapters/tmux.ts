@@ -2715,9 +2715,11 @@ export class TmuxAdapter {
       let result = await this.sendKeysUnchecked(pane, keys);
       // A read-only client stops send-keys but not load-buffer/paste-buffer (#2090). A lone submit key goes as its
       // carriage return through the unbracketed paste, once the same checks pass again, so input that changed in
-      // the gap is not submitted.
-      if (keys.length === 1 && isSubmitKey(keys[0]!) && isReadOnlyClientRefusal(result)) {
-        result = await this.sendTextUnchecked(pane, "\r", () => { beforeWrite(); beforeInput?.(); }, false,
+      // the gap is not submitted. A lone digit (a person's keystroke at a numbered menu) goes the same way, as its one
+      // byte: unbracketed, it reaches the agent as the key press would.
+      const lone = keys.length === 1 ? (isSubmitKey(keys[0]!) ? "\r" : /^[0-9]$/.test(keys[0]!) ? keys[0]! : null) : null;
+      if (lone !== null && isReadOnlyClientRefusal(result)) {
+        result = await this.sendTextUnchecked(pane, lone, () => { beforeWrite(); beforeInput?.(); }, false,
           { beforePaste: check, afterPaste: async () => {} });
       }
       if (result.ok && submit) this.deliveryGuard?.noteSubmitted(identity);
