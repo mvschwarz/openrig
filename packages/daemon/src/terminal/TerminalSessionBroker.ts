@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/tmux.js";
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
 import { SEAT_PIN_WIDTH_OPTION, SEAT_PIN_HEIGHT_OPTION } from "../domain/terminal/tile-attach.js";
+import { classifyPaneActivity } from "../domain/session-transport.js";
 
 // OPR.0.4.0.38 - real-terminal session broker.
 //
@@ -53,7 +54,14 @@ export interface TerminalSubscriber {
   /** Present only for a viewer that asked for geometry: who holds "Fit to my phone" now (null: nobody) and whether it's this
    *  viewer. Told on every change. */
   fit?(holder: string | null, you: boolean, why?: string): void;
+  /** Present only for a viewer that asked for geometry: input from this viewer that wasn't written, and why (choice_waiting: its words
+   *  and Enter would have answered a menu on the screen). */
+  refused?(why: string): void;
 }
+
+/** The reasons the daemon's own screen reader gives for a menu waiting on the person: a question's choices, a permission, a hook's
+ *  trust gate. Enter there picks an option. */
+const MENU_REASONS = new Set(["selection_prompt", "permission_prompt", "hook_trust_gate"]);
 
 /**
  * The subset of TmuxAdapter the broker drives. Declared structurally so the
@@ -412,6 +420,17 @@ export class TerminalSessionBroker {
       // flight. Drop it if the last subscriber detached before its turn;
       // otherwise stale terminal input would reach the seat after teardown.
       if (this.torndown) return;
+      // The composer's words then Enter never go to a menu on the screen: Enter would pick its highlighted option, and the agent's
+      // state can take seconds to say a menu is up. Read the screen itself, with the reader the send guard uses (only the current
+      // dialog, not numbered lines in history). A screen that can't be read doesn't hold the words back. Keys always go: they're
+      // how a person answers a menu.
+      if (msg.type === "text" && msg.submit === true) {
+        const screen = await this.tmux.capturePaneScreen(this.sessionName).catch(() => null);
+        const seen = screen ? classifyPaneActivity(screen, { currentClaudeDialogueOnly: true }) : null;
+        if (seen?.state === "attention" && MENU_REASONS.has(seen.reason)) {
+          throw Object.assign(new Error("A menu is waiting on the screen, so the words weren't sent."), { code: "choice_waiting" });
+        }
+      }
       const write = async () => {
         const result = msg.type === "keys"
           ? await this.tmux.sendKeys(this.sessionName, msg.keys)

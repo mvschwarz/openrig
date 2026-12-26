@@ -63,6 +63,24 @@ test("the socket hands fit frames to onFit and sends control frames only while o
   assert.deepEqual(fits, [{ holder: "a phone", you: true }]);
 });
 
+test("Core's held-input frame reaches onRefused; a fit or geometry frame doesn't, and onFit never hears it", async () => {
+  const { inputFrame } = await import("../web/places/agents/term-socket.mjs");
+  assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why: "choice_waiting" })), { why: "choice_waiting" });
+  assert.equal(inputFrame(bin({ type: "input", sent: true, why: "choice_waiting" })), null);
+  assert.equal(inputFrame(bin({ type: "input", sent: false, why: "something else" })), null);
+  assert.equal(inputFrame(bin({ type: "fit", holder: null, you: false })), null);
+  const sockets = [], fits = [], held = [];
+  const term = { options: {}, onData() {}, write() {}, focus() {}, blur() {} };
+  termConnection({ connect: () => { const ws = { readyState: 0, sent: [], send(d) { this.sent.push(d); }, close() {} }; sockets.push(ws); return ws; },
+    term, typing: true, onState: () => {}, onGeometry: () => {}, onFit: (f) => fits.push(f), onRefused: (why) => held.push(why) });
+  const ws = sockets[0];
+  ws.readyState = 1; ws.onopen();
+  ws.onmessage({ data: bin({ type: "input", sent: false, why: "choice_waiting" }) });
+  ws.onmessage({ data: bin({ type: "fit", holder: "a phone", you: true }) });
+  assert.deepEqual(held, ["choice_waiting"]);
+  assert.deepEqual(fits, [{ holder: "a phone", you: true }]);
+});
+
 test("the words name the phone and say the size is shared", () => {
   assert.equal(FIT_WORDS.label("Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X)"), "an iPhone");
   assert.match(FIT_WORDS.fitTitle, /for everyone watching/);

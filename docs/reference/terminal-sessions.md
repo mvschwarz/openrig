@@ -199,7 +199,11 @@ seat and hand the size over through the same lease. `latest` attaches writable H
 It's there to compare the two on one machine: `rig config set terminal.sizing latest`, then open the Herdr view again.
 
 A `{"type":"text","text":"…","submit":true}` frame writes the words and then presses Enter in the same guarded write, never Enter
-alone when the words didn't land. Studio's terminal composer sends its words this way.
+alone when the words didn't land. Studio's terminal composer sends its words this way. While a menu waits on the screen (a question's
+choices, a permission, a hook's trust gate), neither the words nor Enter go, since Enter would pick the highlighted option: the daemon
+reads the screen itself, so this holds in the seconds before the agent's state says a menu is up. A viewer that connected with
+`?geometry=1` hears it as a binary frame `{"type":"input","sent":false,"why":"choice_waiting"}`; another hears it as a line of terminal
+text. Keys always go, since they're how a person answers the menu.
 
 Kept writable 0.7.8/0.7.9 viewers can retain an old `ignore-size` attach, kept
 writable 0.7.10 viewers (every writable Herdr viewer from before the pin) size

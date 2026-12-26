@@ -199,6 +199,21 @@ window.harness.run = async () => {
   store.set("termMode", "watch");
   await open({ width: 900, height: 600 }); typeIn("d"); await sleep(150);
   check("watching never sizes the pane", fitsSent().length === 0, JSON.stringify(frames()));
+  // 11. The composer's words never answer a menu: when Core holds a Send back (a menu was on the screen before the agent's state said
+  // so), the words come back to the box and the page says why.
+  store.set("termMode", "type");
+  await open({ width: 900, height: 600 }); await until(() => main().querySelector("#tcbox"), 1000);
+  const cbox = main().querySelector("#tcbox"), cform = main().querySelector("#tcompose");
+  if (cbox && cform) {
+    cbox.value = "these words should be held back"; cform.requestSubmit();
+    await until(() => frames().some((f) => f.type === "text" && f.submit === true), 1000);
+    check("Send puts the words and Enter in one frame", frames().some((f) => f.type === "text" && f.text === "these words should be held back" && f.submit === true), JSON.stringify(frames()));
+    FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "input", sent: false, why: "choice_waiting" })).buffer });
+    await until(() => cbox.value !== "", 1000);
+    check("held back by Core: the words come back to the box, and the page says a choice is waiting",
+      cbox.value === "these words should be held back" && /waiting on a choice/.test(main().querySelector("#tcsaid")?.textContent ?? ""),
+      JSON.stringify({ box: cbox.value, said: main().querySelector("#tcsaid")?.textContent }));
+  } else check("the composer is there in Type", false, "no #tcbox or #tcompose");
   ctrl?.abort(); main().replaceChildren();
   return out;
 };

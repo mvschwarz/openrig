@@ -172,6 +172,27 @@ describe("TerminalSessionBroker", () => {
     expect(calls).toEqual(["text:no submit"]);
   });
 
+  it("test 3a2: the composer's words never answer a menu on the screen, whatever the agent's state reads", async () => {
+    const native = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-question-picker-2.1.289.json", import.meta.url), "utf8")) as Record<string, string>;
+    const calls: string[] = [];
+    let screen: string | null = native.picker100!;
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen: async () => screen }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0;
+    await expect(broker.input({ type: "text", text: "these words should be held back", submit: true })).rejects.toMatchObject({ code: "choice_waiting" });
+    expect(calls).toEqual([]);   // neither the words nor Enter: Enter would pick the highlighted option
+    await broker.input({ type: "keys", keys: ["1"] });   // a key the person presses still goes: that's how a menu is answered
+    expect(calls).toEqual(["keys:1"]);
+    screen = native.dismissed100!; calls.length = 0;
+    await broker.input({ type: "text", text: "now it can go", submit: true });
+    expect(calls).toEqual(["text:now it can go", "keys:Enter"]);
+    screen = null; calls.length = 0;   // a screen that can't be read doesn't hold the words back
+    await broker.input({ type: "text", text: "unread screen", submit: true });
+    expect(calls).toEqual(["text:unread screen", "keys:Enter"]);
+  });
+
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {
     const order: string[] = [];
     const sendText = vi.fn(async (_n: string, t: string) => {

@@ -30,11 +30,13 @@ const OPEN = 1;
  * onGeometry: the pane's size, from Core's geometry frame (a BINARY frame of UTF-8 JSON {"type":"geometry","cols":N,"rows":M}, sent only to a
  * socket opened with ?geometry=1; output is always a text frame, so the two never mix). Never written to the terminal.
  * onFit: who holds "Fit to my phone" (./term-fit-phone.mjs), from Core's fit frame on the same binary channel.
+ * onRefused: Core held input from this socket back (its binary frame {"type":"input","sent":false,"why":"choice_waiting"}: the composer's
+ * words and Enter would have answered a menu on the screen); the page keeps the words and says why.
  * onInput: typing went out on this socket (a key, the key row, a character xterm dropped, a paste); never a control frame. The page uses
  * it so whoever is typing takes the size (term-fit-phone.mjs typingTakes).
- * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onInput?: (() => void) | null }} o
+ * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onRefused?: ((why: string) => void) | null, onInput?: (() => void) | null }} o
  */
-export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null, onInput = null }) {
+export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null, onRefused = null, onInput = null }) {
   let ws = null, gen = 0, state = "", opened = false;
   const set = (s, info) => {
     state = s;
@@ -49,7 +51,7 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     const my = ++gen; opened = false;
     set("connecting");
     ws = connect();
-    if (onGeometry || onFit) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
+    if (onGeometry || onFit || onRefused) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
     ws.onopen = () => { if (my === gen) { opened = true; set("open"); } };
     ws.onmessage = (m) => {
       if (my !== gen) return;
@@ -57,7 +59,9 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
       const g = onGeometry ? geometryFrame(m.data) : null;
       if (g) { onGeometry(g.cols, g.rows); return; }
       const f = onFit ? fitFrame(m.data) : null;
-      if (f) onFit(f);
+      if (f) { onFit(f); return; }
+      const i = onRefused ? inputFrame(m.data) : null;
+      if (i) onRefused(i.why);
     };
     ws.onclose = (e) => {
       if (my !== gen) return;
@@ -103,6 +107,17 @@ export function geometryFrame(data) {
     const j = JSON.parse(new TextDecoder().decode(bytes));
     const ok = (n) => Number.isInteger(n) && n >= 2 && n <= 1000;
     return j?.type === "geometry" && ok(j.cols) && ok(j.rows) ? { cols: j.cols, rows: j.rows } : null;
+  } catch { return null; }
+}
+
+/** Core's held-input frame (routes/terminal-ws.ts): { why } from a binary frame {"type":"input","sent":false,"why":"choice_waiting"}, or null
+ *  for anything else. @param {any} data an ArrayBuffer or a typed array */
+export function inputFrame(data) {
+  try {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+    if (!bytes || bytes.byteLength > 256) return null;
+    const j = JSON.parse(new TextDecoder().decode(bytes));
+    return j?.type === "input" && j.sent === false && j.why === "choice_waiting" ? { why: j.why } : null;
   } catch { return null; }
 }
 

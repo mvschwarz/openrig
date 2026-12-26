@@ -298,6 +298,8 @@ export function registerTerminalWs(
         } catch (error) {
           const reason = (error as { code?: unknown })?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
+          // A viewer that reads control frames hears a held-back submit there (its page says it in words and keeps the words).
+          if (code === "choice_waiting" && subscriber?.refused) { subscriber.refused(code); return; }
           // Terminal frames are text, written directly by every viewer. Report to this sender only, without echoing input.
           try { subscriber?.send(`\r\n[OpenRig: terminal input was not sent (${code}).]\r\n`); } catch { /* disconnected */ }
         }
@@ -321,6 +323,10 @@ export function registerTerminalWs(
             // Who holds "Fit to my phone", in the same binary JSON frames as the geometry (never mixed into terminal text).
             sub.fit = (holder: string | null, you: boolean, why?: string) => {
               try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "fit", holder, you, ...(why ? { why } : {}) }))); } catch { /* closed socket */ }
+            };
+            // Input this viewer sent that wasn't written (choice_waiting), on the same channel.
+            sub.refused = (why: string) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "input", sent: false, why }))); } catch { /* closed socket */ }
             };
           }
           subscriber = sub;

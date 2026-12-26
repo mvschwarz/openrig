@@ -1520,6 +1520,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
     const keysRow = typing ? el.querySelector("[data-term-keys]") : null;
     let quietTried = false;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
+    let composerHeld = (/** @type {string} */ _why) => {};   // the composer (below) sets this: Core held its words back
     const conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
@@ -1527,6 +1528,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${withGeometry(r.ws)}`), term, typing,
       onGeometry: (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); },
       onFit: (f) => { if (!signal.aborted) drawFit(f); },
+      // Core held the composer's words back: a menu was on the screen before the agent's state said so.
+      onRefused: (why) => { if (!signal.aborted) composerHeld(why); },
       // Whoever is typing sets the size: typing here takes it (takeSize, below).
       onInput: () => { if (!signal.aborted) takeSize(); },
       onState: (s, info) => {
@@ -1618,6 +1621,15 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       const fresh = () => freshAgent(ctx, a);
       let pictureBusy = false;   // words wait for a picture in flight, so the agent never answers before the picture's path is at the prompt
       let pictureWaiting = false;   // a delivered picture's path sits at the prompt: an empty Send then sends it on its own
+      let lastSent = { words: "", picture: false };   // what the last Send took from the box, so words Core held back come back
+      // Core reads the screen itself before the words and Enter go: a menu that came up before the agent's state says so holds them
+      // back, and they come back to the box (unless the person has started writing something else).
+      composerHeld = (why) => {
+        if (why !== "choice_waiting") return;
+        if (!box.value && lastSent.words) box.value = lastSent.words;
+        pictureWaiting = pictureWaiting || lastSent.picture;
+        sayC(COMPOSER_WORDS.waitingWords(a.name));
+      };
       form.onsubmit = async (e) => {
         e.preventDefault();
         if (conn.state !== "open") { sayC(COMPOSER_WORDS.down); return; }
@@ -1628,6 +1640,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         const frames = sendFrames(box.value, { pictureWaiting });
         if (!frames.length) { sayC(COMPOSER_WORDS.empty); return; }
         for (const f of frames) conn.send(f);
+        lastSent = { words: box.value, picture: pictureWaiting };
         pictureWaiting = false; box.value = ""; sayC("");
       };
       const sendPicture = async (file) => {
