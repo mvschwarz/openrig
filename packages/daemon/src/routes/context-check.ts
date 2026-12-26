@@ -13,7 +13,7 @@ import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { applyRepair, checkRig, checkSeat, daemonCheckDeps, proposeRepair, readRepair, undoRepair, type CheckDeps, type RepairVia } from "../domain/context-check-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
-import { fromLocalClient, transportSenderSession } from "./require-sender-identity.js";
+import { ORIGIN_UNKNOWN_HEADER, fromLocalClient, transportSenderSession } from "./require-sender-identity.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { readSeatContext } from "../domain/seat-context.js";
 import { deriveCanonicalSessionName } from "../domain/session-name.js";
@@ -77,7 +77,9 @@ export function contextCheckRoutes(opts: { operatorToken?: string | null } = {})
     if (presented && constantTimeEqual(presented, token)) return next();
     const seat = transportSenderSession(c);
     const namedHost = seat?.split("@")[2];
-    if (seat && fromLocalClient(c) && !(namedHost && namedHost !== getSelfHostId())) return next();
+    // A request its own client marked origin-unknown couldn't show it's on this machine, so it isn't a seat here (as for the queue).
+    const originUnknown = c.req.header(ORIGIN_UNKNOWN_HEADER) === "true";
+    if (seat && !originUnknown && fromLocalClient(c) && !(namedHost && namedHost !== getSelfHostId())) return next();
     return c.json({ error: "unauthorized", message: "Proposing, applying or undoing a repair takes a seat on this machine or the operator's token: run it from a seat here (rig context repair ...), or with OPENRIG_AUTH_BEARER_TOKEN set." }, 401);
   };
 
