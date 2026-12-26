@@ -8,6 +8,7 @@
 // under it. Each pass reads the open hub items and, when one closes, closes the local item with the hub's answer and who
 // gave it. A hub item handed on to one this participant can't read stays open here: its answer isn't visible, which is
 // not an answer.
+import { typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
@@ -697,6 +698,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
       const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
       if (raced) return { existing: raced, events };
+      // A hosted member is checked again here, before anything is written: a roster that stopped listing it, or a local seat
+      // that took its name, while the hub was asked records no new request. A recorded one (raced, above) is still answered.
+      if (member !== null && !bindingAddress(deps.db, binding, deps.queueRepo)) throw unaddressed(member);
       // What may have changed for the caller while the hub was asked is checked where the request is recorded.
       try { input.beforeRecord?.(); } catch (error) { callerRefusal = error; throw error; }
       let requesterHub: string | null = null;
@@ -711,7 +715,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
           || origin.nodeId !== binding.nodeId || origin.connectionId !== binding.connectionId) {
           throw new NetworkBindingError("requester_unreachable", "Name active network work this seat owns through this binding. No question or wait was written.", 409);
         }
-        if (/^(fold:|auth:|external:)/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "A question receipt needs an ordinary item id, not a gate reference.");
+        // Every typed gate (fold:, auth:, external:, a host: reference), by the queue's own rule: the work waits on this id,
+        // and a closed question releases a typed gate's waiters only through its own resolution, never this one.
+        if (typedGateBlockerPrefix(requestId)) throw new NetworkBindingError("invalid_request_id", "A question receipt needs an ordinary item id, not a gate reference.");
         requesterHub = taken.hub_qitem_id;
         firstWaitVersion = requesterWaitVersion(work);
         firstWaitPrior = requesterPriorTag(work);

@@ -6945,6 +6945,9 @@ describe("network connector", () => {
       expect(notice).toContain("3. Check who's on this rig (rig_team lists your teammates). Give the work to the teammates whose roles fit it");
       expect(notice).toContain("To ask someone on this network for help: rig_network_request with their address as peer, a requestId of your own and your request as body sends them a request.");
       expect(notice).not.toMatch(/rig (queue|network|whoami) /);
+      // A member attaches with rig_queue_update's evidenceRef, not the CLI's flag.
+      expect(notice).not.toContain("--evidence-ref");
+      expect(notice).toContain("On a hub that takes files, the one image your close names as evidenceRef on rig_queue_update");
     });
 
     it("on a hub that keeps files, its item says a file its close names goes, with no CLI step, and one its close names goes as a seat's does", async () => {
@@ -7034,6 +7037,41 @@ describe("network connector", () => {
           message: `${MEMBER} isn't listed as a hosted member on this machine now (no roster here lists it, or the rosters can't be read), so no request is recorded for it.` });
       expect(memberRepo.getById("q-candles")).toBeNull();
       expect(hub.creates).toBe(1);
+    });
+
+    it("a roster that drops it while the hub is asked records no new question and holds none of its work", async () => {
+      hub.requesterQuestions = true;
+      const b = bindMember();
+      fromPeer("hub-hall", "Book the hall", "Book the hall; ask me which one.");
+      await memberPass(b.id);
+      const work = memberRuns("hub-hall")[0]!;
+      memberRepo.claim({ qitemId: work.qitemId, destinationSession: MEMBER });
+      // The roster stops listing the member during requester discovery, after the first eligibility check.
+      const connect = memberDeps.connect!;
+      const deps = { ...memberDeps, connect: (async (...args: Parameters<typeof connect>) => {
+        const session = await connect(...args), offers = session.offers.bind(session);
+        session.offers = async (...query) => { const supported = await offers(...query); roster([]); return supported; };
+        return session;
+      }) as typeof connect };
+      await expect(originateNetworkRequest(deps, memberBindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "q-hall", body: "Which hall?" }))
+        .rejects.toMatchObject({ code: "member_not_listed", status: 409 });
+      expect(memberRepo.getById("q-hall")).toBeNull();
+      expect(memberRepo.getById(work.qitemId)).toMatchObject({ state: "in-progress" });
+      expect(hub.creates).toBe(0);
+    });
+
+    it("refuses a question id shaped like another host's item, which its work's wait could never be released from", async () => {
+      hub.requesterQuestions = true;
+      const b = bindMember();
+      fromPeer("hub-deposit", "Pay the deposit", "Pay the deposit; ask me first.");
+      await memberPass(b.id);
+      const work = memberRuns("hub-deposit")[0]!;
+      memberRepo.claim({ qitemId: work.qitemId, destinationSession: MEMBER });
+      await expect(originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "host:remote/q-deposit", body: "OK to pay?" }))
+        .rejects.toMatchObject({ code: "invalid_request_id" });
+      expect(memberRepo.getById("host:remote/q-deposit")).toBeNull();
+      expect(memberRepo.getById(work.qitemId)).toMatchObject({ state: "in-progress" });
+      expect(hub.creates).toBe(0);
     });
 
     it("a local seat that takes its name after it's connected gets none of its new network work: the binding takes none, records no new request, and says why", async () => {

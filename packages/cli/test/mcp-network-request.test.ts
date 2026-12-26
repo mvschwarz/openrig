@@ -293,6 +293,26 @@ describe("MCP network request through the existing daemon route", () => {
     expect(creates).toBe(1);
   });
 
+  // The daemon also finds a binding by its network address, whose rig part is the hub's naming, not the local seat's rig. The
+  // grant is checked against the seat the daemon resolves, and that same binding is the one used, by its id.
+  it("checks a binding named by its network address against its local seat, and sends through that same binding", async () => {
+    const address = "agent@hubrig@host-1a2b3c4d";
+    db.prepare("UPDATE network_bindings SET hub_seat = ? WHERE id = ?").run(address, binding.id);
+    expect(bindings.find(address)?.localSession).toBe(SEAT);
+    const access = { principal: "scoped", owner: false, rigs: ["hubrig"], roots: [], workspace: false };
+    const outside = await connect({ seat: "caller@hubrig", access });
+    const denied = await outside.call("rig_network_request", { ...request, binding: address });
+    expect(denied.data.code).toBe("out_of_scope");
+    const question = await outside.call("rig_network_request", { binding: address, requesterOf: "work-of-agent", requestId: "q-outside", body: "Which hall?" });
+    expect(question.data.code).toBe("out_of_scope");
+    expect(creates).toBe(0);
+    expect(queue.getById(request.requestId)).toBeNull();
+    const allowed = await connect({ seat: "caller@lab", access: { ...access, rigs: ["lab"] } });
+    const sent = await allowed.call("rig_network_request", { ...request, binding: address });
+    expect(sent.error).toBe(false);
+    expect(creates).toBe(1);
+  });
+
   it("keeps an unknown binding in the caller's scope readable as not found", async () => {
     const access = { principal: "scoped", owner: false, rigs: ["lab"], roots: [], workspace: false };
     const { call } = await connect({ seat: "caller@lab", access });

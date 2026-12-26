@@ -170,6 +170,10 @@ rig network connect grok@research --hub <url> --token-file <file> --as grok@rese
     the answer returns it to the member pending, rung again, to claim and finish. No separate waiting item is made.
 - **The network's standing instructions** arrive as a queue item too, with the MCP calls to read them.
 - **It can send work to the network** with `rig_network_request` and a `peer`.
+- **Both network calls need its grant to offer `rig_network_request`.** A rig grant (`rig mcp token add <name> --seat
+  <seat> --rig <rig>`, as in step 3) does. A grant limited with `--allow`, or a grant service's `objects`, doesn't, because no
+  object action names it. Such a member can still claim and close imported work that needs no decision, but it can't take
+  the item's step for asking the requester: give it a rig grant if its network work may need a decision.
 - **On a hub that keeps files,** a file its close names in `evidenceRef` goes with the answer, as a seat's does (see
   [A file with an answer](network-connector.md#a-file-with-an-answer)). The file must already be inside a shared root on
   this machine that the member's grant may attach from, so its item gives no step for sending one.
@@ -402,7 +406,7 @@ Use `--allow` with `rig mcp token add` to limit a grant to specific object actio
 rig mcp token add voice --seat voice@team --rig team --allow queue:create,show,list --allow team:list
 ```
 
-The server offers only the tools that those actions authorize, including in `--front-door` mode. The same scope limits tool calls. This scoped profile takes precedence over `--owner` and `--workspace`. Run `rig mcp token list --json` to inspect the stored action map.
+The server offers only the tools that those actions authorize, including in `--front-door` mode. No action offers `rig_network_request`, so a hosted member on such a grant can't ask a network requester or send network work: give it a rig grant for that. The same scope limits tool calls. This scoped profile takes precedence over `--owner` and `--workspace`. Run `rig mcp token list --json` to inspect the stored action map.
 
 A token-file entry can optionally carry `objects`, `peerSeats`, `readOnly` and `newWorkRetryAfterSeconds`.
 `objects` selects the scoped work profile above; `peerSeats` requires `objects`. An entry without these fields

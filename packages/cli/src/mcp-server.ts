@@ -2248,18 +2248,29 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const ref = binding ?? sender.session ?? seatOf();
         if (!ref) return errorResult("Name a network binding or connected seat in binding; this MCP caller has no seat configured.",
           "binding_required", "Name a network binding or connected seat in binding; this MCP caller has no seat configured.");
+        // The binding the request goes through: for a scoped caller, the one its grant was checked against, sent by its id.
+        let target = ref;
         if (scope) {
           const listed = await client.get("/api/network/bindings");
           if (listed.status >= 400) return mapResult(listed);
-          const bindings = (listed.data as { bindings?: Array<{ id: string; localSession: string }> } | null)?.bindings ?? [];
-          const selected = bindings.find((b) => b.id === ref || b.localSession === ref);
-          // The route also accepts recorded and derived seat names, beyond the binding's saved display name.
+          const bindings = (listed.data as { bindings?: Array<{ id: string; localSession: string; hubSeat?: string; state?: string }> } | null)?.bindings ?? [];
+          // In the daemon's order (NetworkBindingStore.find): an id, an active binding's seat, then the one active binding with
+          // that network address, whose rig part is the hub's naming, not the local seat's rig.
+          const active = bindings.filter((b) => b.state === "active");
+          const byAddress = active.filter((b) => b.hubSeat === ref);
+          const bySeat = bindings.find((b) => b.id === ref) ?? active.find((b) => b.localSession === ref);
+          const byNetworkAddress = bySeat ? undefined : byAddress.length === 1 ? byAddress[0] : undefined;
+          const selected = bySeat ?? byNetworkAddress;
+          // The route also accepts recorded and derived seat names, beyond the binding's saved display name: a seat's name
+          // carries its own rig, so the name itself is checked.
           if (!scope.session(selected?.localSession ?? ref)) return outOfScope(`Binding ${ref}`);
+          // An address is sent as the binding just checked, so the daemon can't resolve it to another one meanwhile.
+          if (byNetworkAddress) target = byNetworkAddress.id;
         }
         const conversation = !access && !inManagedSeat() && sender.session === seatOf();
         const key = conversation ? options.conversationKey?.() ?? null : null;
         const auto = conversation && (!!key || !sender.session);
-        const res = await client.post(`/api/network/bindings/${encodeURIComponent(ref)}/requests`, {
+        const res = await client.post(`/api/network/bindings/${encodeURIComponent(target)}/requests`, {
           ...(requesterOf !== undefined ? { requesterOf } : { peer }), requestId, body, summary,
           ...(auto ? { returnRoute: "auto", ...(key ? { tags: [conversationKeyTag(key)] } : {}) } : {}),
         }, { headers: operatorAuthHeaders(), timeoutMs: 45_000 });
