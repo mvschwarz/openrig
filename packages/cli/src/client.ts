@@ -145,11 +145,35 @@ export class DaemonTimeoutError extends DaemonConnectionError {
   }
 }
 
+/** The cause code given to a port Node's fetch refuses to use (its blocked-port list: 1, 7, 9 …). fetch rejects it before
+ *  connecting, with a cause whose message is exactly "bad port" and no OS code, so the request never left. */
+const FETCH_BAD_PORT = "ERR_FETCH_BAD_PORT";
+function isFetchBadPort(err: unknown): boolean {
+  const cause = (err as { cause?: { message?: unknown; code?: unknown } } | null | undefined)?.cause;
+  return cause !== undefined && cause !== null && cause.message === "bad port" && cause.code === undefined;
+}
+
+/** Whether fetch refuses the port of `url` itself. A GET that doesn't follow redirects is refused before any connection when
+ *  that port is on fetch's blocked list, and otherwise reaches the address, whose answer is ignored. After a "bad port"
+ *  failure, this tells a blocked address from one that redirected to a blocked port. */
+async function fetchRefusesPortOf(fetchImpl: typeof fetch, url: string, signal?: AbortSignal | null): Promise<boolean> {
+  const timeout = AbortSignal.timeout(1_000);
+  try {
+    const response = await fetchImpl(new URL("/healthz", url), {
+      method: "GET", redirect: "manual", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    await response.body?.cancel().catch(() => {});
+    return false;
+  } catch (probeError) {
+    return isFetchBadPort(probeError);
+  }
+}
+
 // Connection failures that prove the request never reached the target daemon. Codes the kernel can also report on a
 // socket that already sent the request (route loss, an interface going down, a firewall change mid-flow: EHOSTUNREACH,
 // ENETUNREACH, EHOSTDOWN, ENETDOWN, EPERM, EACCES) are left out, so they read as an unknown outcome.
 const NOT_CONNECTED_CODES = new Set([
-  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL",
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL", FETCH_BAD_PORT,
 ]);
 
 export function requestMayHaveArrived(err: unknown): boolean {
@@ -658,8 +682,11 @@ export class DaemonClient {
     const read = init.method === "GET" || init.method === "HEAD";
     let lastError: DaemonConnectionError | undefined;
     let attemptsMade = 0;
+    // The retry line announces an attempt before its wait; when the deadline ends during that wait, the attempt never runs.
+    let announced = 0;
     const gaveUp = () => {
-      if (retryLog && attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s; the last error follows.\n`);
+      const cut = announced > attemptsMade ? `: the deadline ended before attempt ${announced}` : "";
+      if (retryLog && attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s${cut}; the last error follows.\n`);
     };
     try {
       const identity = await untilAborted(signal, () => this.identityFor());
@@ -700,7 +727,8 @@ export class DaemonClient {
           const retryable = !requestMayHaveArrived(err) || (read && (
             err instanceof DaemonTimeoutError || err.causeCode === "EHOSTUNREACH" || err.causeCode === "ENETUNREACH"
           ));
-          if (!retryable) throw err;
+          // A port fetch refuses will be refused on every attempt: say so at once.
+          if (!retryable || err.causeCode === FETCH_BAD_PORT) throw err;
           if (remaining() <= 0 || deadline.signal.aborted || attempt >= attempts) {
             gaveUp();
             throw err;
@@ -710,6 +738,7 @@ export class DaemonClient {
           // Spread attempts across the full window so callers don't hit the accept queue in lockstep.
           const windowMs = Math.min(policy.retryCapMs, policy.retryBaseMs * 2 ** (attempt - 1));
           const waitMs = Math.max(0, Math.min(remaining(), Math.floor(Math.random() * windowMs)));
+          announced = attempt + 1;
           if (retryLog) process.stderr.write(`[openrig] Daemon request retry: attempt ${attempt + 1}/${attempts}, waiting ${waitMs}ms.\n`);
           if (waitMs > 0) {
             let waitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -771,6 +800,15 @@ export class DaemonClient {
       // Headers prove that the daemon received the request, but not that a write
       // finished. A dropped body must preserve unknown-outcome guidance.
       if (responseStatus !== undefined) throw new DaemonResponseError(responseStatus, "");
+      // A redirect to a blocked port fails with the same cause, though the address given may have taken the request, so the
+      // blocked-port diagnosis (not delivered) needs that address's own port to be the one fetch refuses.
+      if (!init.signal?.aborted && isFetchBadPort(err) && await fetchRefusesPortOf(fetchImpl, url, init.signal)) {
+        const port = new URL(url).port;
+        throw new DaemonConnectionError(
+          `Cannot connect to the OpenRig daemon at ${this.baseUrl}: port ${port} is one Node's fetch refuses to connect to; pick another port in OPENRIG_URL or daemon.port`,
+          FETCH_BAD_PORT,
+        );
+      }
       const causeCode = init.signal?.aborted ? undefined : connectionErrorCode(err);
       throw new DaemonConnectionError(
         `Cannot connect to the OpenRig daemon at ${this.baseUrl}: ${msg}${causeCode && !msg.includes(causeCode) ? ` (${causeCode})` : ""}`,
