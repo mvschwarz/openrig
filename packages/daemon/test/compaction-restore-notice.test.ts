@@ -10,7 +10,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { closeNoticesOfRemovedSeats, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "../src/domain/compaction-restore-notice.js";
+import { closeNoticesOfRemovedSeats, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, settleRestoreUptakeNotice, wireCompactionNoticeSeatRemoval } from "../src/domain/compaction-restore-notice.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import type { PreparationFailure, RestoreDeliveryFailure } from "../src/domain/claude-compaction-enforcer.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -372,6 +372,123 @@ it("records that escalation lookup failed but still routes the notice to the per
   } finally { db.close(); }
 });
 
+it("settling a human-owned notice omits the local path, and so does one whose recipient class is unknown", async () => {
+  const seatName = deriveCanonicalSessionName("dev", "writer", "uptake-human");
+  const unknown = { sessionName: seatName, attemptId: "attempt-human", mapPath: "/maps/attempt-human/RESTORE-MAP.md",
+    doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30 };
+  const notePath = "/maps/attempt-human/RESTORED-20261121-0335.md";
+  const id = "qitem-compaction-uptake-attempt-human";
+  const humanFragment = { entityId: "maxim", class: "human" as const, displayName: "Maxim", address: "maxim@external",
+    connectorBindings: [], prefs: {} } as never;
+
+  // Human-owned: the destination resolves to a registered person.
+  {
+    const db = createAllMigrationsTestDb();
+    try {
+      const send = vi.fn(async () => ({ ok: true, verified: true }));
+      const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: true, entities: [humanFragment] }), transport: { send } });
+      queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "maxim@external",
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake", "attempt:attempt-human"] });
+      await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
+      const note = queue.listTransitions(id).at(-1)!.transitionNote;
+      expect(note).not.toContain(notePath);
+      expect(note).toContain("restore note appeared");
+    } finally { db.close(); }
+  }
+
+  // Unknown recipient class: the human registry itself can't be read.
+  {
+    const db = createAllMigrationsTestDb();
+    try {
+      const send = vi.fn(async () => ({ ok: true, verified: true }));
+      const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: false, error: "registry unreadable" }), transport: { send } });
+      queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "owner@rig",
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake", "attempt:attempt-human"] });
+      await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
+      const note = queue.listTransitions(id).at(-1)!.transitionNote;
+      expect(note).not.toContain(notePath);
+    } finally { db.close(); }
+  }
+
+  // Registry readable, but the person has since been removed: the destination is still human-SHAPED
+  // (@external), so the lookup returning null must not fall back to treating it as agent-owned.
+  {
+    const db = createAllMigrationsTestDb();
+    try {
+      const send = vi.fn(async () => ({ ok: true, verified: true }));
+      const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
+      queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "maxim@external",
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake", "attempt:attempt-human"] });
+      await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
+      const note = queue.listTransitions(id).at(-1)!.transitionNote;
+      expect(note).not.toContain(notePath);
+    } finally { db.close(); }
+  }
+});
+
+it("a late restore note settles the open uptake notice once, and leaves closed or missing rows alone", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("uptake-settle");
+    const ownerName = deriveCanonicalSessionName("dev", "owner", "uptake-settle");
+    const seatName = deriveCanonicalSessionName("dev", "writer", "uptake-settle");
+    const owner = rigs.addNode(rig.id, "owner", { runtime: "claude-code" });
+    const seat = rigs.addNode(rig.id, "writer", { runtime: "claude-code" });
+    sessions.registerSession(owner.id, ownerName);
+    sessions.updateBinding(owner.id, { tmuxSession: ownerName });
+    sessions.registerSession(seat.id, seatName);
+    rigs.addEdge(rig.id, owner.id, seat.id, "delegates_to");
+    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
+    const unknown = { sessionName: seatName, attemptId: "attempt-late", mapPath: "/maps/attempt-late/RESTORE-MAP.md", doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown);
+    const id = "qitem-compaction-uptake-attempt-late";
+    // A settle for an attempt whose notice never existed is a no-op.
+    await settleRestoreUptakeNotice(queue, { ...unknown, attemptId: "attempt-none", notePath: "/maps/attempt-late/RESTORED-20261121-0335.md" });
+    expect(queue.getById(id)).toMatchObject({ state: "pending" });
+    // The real settle closes the open row and says why.
+    await settleRestoreUptakeNotice(queue, { ...unknown, notePath: "/maps/attempt-late/RESTORED-20261121-0335.md" });
+    const row = queue.getById(id)!;
+    expect(row.state).toBe("done");
+    expect(row.summary).toContain("uptake confirmed");
+    const last = queue.listTransitions(id).at(-1)!;
+    expect(last.transitionNote).toContain("restore note appeared");
+    // An agent-owned notice keeps the path - only a human/unknown recipient omits it.
+    expect(last.transitionNote).toContain("/maps/attempt-late/RESTORED-20261121-0335.md");
+    // Settling again, or after an owner closed it, changes nothing.
+    await settleRestoreUptakeNotice(queue, { ...unknown, notePath: "/maps/attempt-late/RESTORED-20261121-0336.md" });
+    expect(queue.listTransitions(id).at(-1)!.transitionId).toBe(last.transitionId);
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally { db.close(); }
+});
+
+it("never settles a foreign row that happens to occupy the uptake notice's id (#5361 round 3)", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const seatName = deriveCanonicalSessionName("dev", "writer", "uptake-foreign");
+    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+      loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
+    const id = "qitem-compaction-uptake-attempt-foreign";
+    // No "restore-uptake" tag at all, and no "attempt:" tag: a row OpenRig never wrote, that
+    // just happens to occupy this id.
+    queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "owner@rig",
+      body: "unrelated work", summary: "unrelated work", nudge: false, tags: ["other"] });
+    const transitionsBefore = queue.listTransitions(id).length;
+    const unknown = { sessionName: seatName, attemptId: "attempt-foreign", mapPath: "/maps/attempt-foreign/RESTORE-MAP.md",
+      doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30, notePath: "/maps/attempt-foreign/RESTORED-20261121-0335.md" };
+    await expect(settleRestoreUptakeNotice(queue, unknown)).resolves.toBeUndefined();
+    const row = queue.getById(id)!;
+    expect(row.state).toBe("pending");
+    expect(row.summary).toBe("unrelated work");
+    expect(queue.listTransitions(id)).toHaveLength(transitionsBefore);
+  } finally { db.close(); }
+});
+
 it("preparation loop finds its owner once across attempts and honors the owner's disposition", async () => {
   const db = createAllMigrationsTestDb();
   try {
@@ -709,6 +826,79 @@ describe("notices whose compaction debt ended without a delivery", () => {
       f.closedWith(uptake, "canceled", "the compaction was cancelled (rig compact --cancel)");
       for (const id of [preparation, earlier, theirs]) expect(f.queue.getById(id)?.state).toBe("pending");
       expect(f.send).not.toHaveBeenCalled();
+    } finally { f.db.close(); }
+  });
+
+  it("a cancel never re-closes a notice its owner already reopened", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one");
+      // The owner's own recorded reopen: closed once, then explicitly brought back to open.
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "done", closureReason: "no-follow-on" });
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "pending", reopen: true,
+        transitionNote: "owner reopened: still needs a look" });
+      const beforeState = f.queue.getById(restore)!.state;
+      const beforeTransitions = f.queue.listTransitions(restore).length;
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "compaction_cancelled", attemptId: "one" });
+      // The cancel's own debt-ended signal never overrides the owner's later disposition.
+      expect(f.queue.getById(restore)!.state).toBe(beforeState);
+      expect(f.queue.listTransitions(restore)).toHaveLength(beforeTransitions);
+    } finally { f.db.close(); }
+  });
+
+  it("a cancel closes a notice OpenRig itself reopened after its own completion, once no owner reopen stands", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one");
+      const failure: RestoreDeliveryFailure = { sessionName: seat, attemptId: "one", mapPath: "/maps/restore.md",
+        lastDelivery: { stage: "compliance_prompt", at: "2026-01-01T00:00:00Z", ok: true, reason: "delivered", failures: 0 } };
+      await reportRestoreDeliveryFailure(f.db, f.queue, failure, { completed: true });
+      expect(f.queue.getById(restore)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      // OpenRig's own automatic reopen (a re-owed sequence failing after this completion), not an owner's.
+      await reportRestoreDeliveryFailure(f.db, f.queue, { ...failure,
+        lastDelivery: { ...failure.lastDelivery, ok: false, reason: "target_activity_unknown", failures: 1 } });
+      expect(f.queue.getById(restore)).toMatchObject({ state: "pending" });
+      expect(f.queue.listTransitions(restore).at(-1)!.actorSession).toBe("system:compaction");
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "compaction_cancelled", attemptId: "one" });
+      f.closedWith(restore, "canceled", "the compaction was cancelled (rig compact --cancel)");
+    } finally { f.db.close(); }
+  });
+
+  it("a cancel never re-closes a notice an owner reopened even after OpenRig's own earlier reopen", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one");
+      const failure: RestoreDeliveryFailure = { sessionName: seat, attemptId: "one", mapPath: "/maps/restore.md",
+        lastDelivery: { stage: "compliance_prompt", at: "2026-01-01T00:00:00Z", ok: true, reason: "delivered", failures: 0 } };
+      await reportRestoreDeliveryFailure(f.db, f.queue, failure, { completed: true });
+      await reportRestoreDeliveryFailure(f.db, f.queue, { ...failure,
+        lastDelivery: { ...failure.lastDelivery, ok: false, reason: "target_activity_unknown", failures: 1 } });
+      expect(f.queue.getById(restore)).toMatchObject({ state: "pending" });
+      // The owner's own disposition, recorded after OpenRig's automatic reopen above.
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "done", closureReason: "no-follow-on" });
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "pending", reopen: true,
+        transitionNote: "owner reopened: still needs a look" });
+      const beforeState = f.queue.getById(restore)!.state;
+      const beforeTransitions = f.queue.listTransitions(restore).length;
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "compaction_cancelled", attemptId: "one" });
+      expect(f.queue.getById(restore)!.state).toBe(beforeState);
+      expect(f.queue.listTransitions(restore)).toHaveLength(beforeTransitions);
+    } finally { f.db.close(); }
+  });
+
+  it("a cancel never re-closes a notice an owner reopened after closing it as canceled themselves", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one");
+      // The owner's own disposition: closes it as canceled, then changes their mind and reopens it.
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "canceled" });
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "pending", reopen: true,
+        transitionNote: "owner reopened: still needs a look" });
+      const beforeState = f.queue.getById(restore)!.state;
+      const beforeTransitions = f.queue.listTransitions(restore).length;
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "compaction_cancelled", attemptId: "one" });
+      expect(f.queue.getById(restore)!.state).toBe(beforeState);
+      expect(f.queue.listTransitions(restore)).toHaveLength(beforeTransitions);
     } finally { f.db.close(); }
   });
 

@@ -616,6 +616,45 @@ describe("bounded rig_queue_show over HTTP", () => {
         .rejects.toMatchObject({ code: "qitem_erased" });
     });
 
+    it("an erased follow-up cannot roll back a later lead close when gateway staging fails", async () => {
+      const id = "qitem-erased-later-close";
+      await question(id, 0);
+      expect((await stop(id)).status).toBe(200);
+      const followUpId: unknown = (await lateStatus(id)).followUpId;
+      if (typeof followUpId !== "string") throw new Error("Expected the stopped question's follow-up");
+      repo.update({ qitemId: followUpId, actorSession: LEAD, state: "done", closureReason: "no-follow-on" });
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: followUpId, action: "delete" }] },
+        apply: true, nowIso: new Date().toISOString() });
+      db.exec(`CREATE TRIGGER fail_gateway_stage BEFORE INSERT ON queue_items
+        WHEN NEW.qitem_id = (SELECT delivery_id FROM queue_late_answers WHERE question_id = 'qitem-erased-later-close')
+        BEGIN SELECT RAISE(ABORT, 'fixture gateway staging failure'); END`);
+      const closed = await lateAnswer(id);
+      const result = await closed.json();
+      expect({ status: closed.status, result, item: repo.getById(id) }).toMatchObject({
+        status: 200, item: { state: "done", resolution: "The lead answer" },
+      });
+      const { deliveryId } = await lateStatus(id);
+      expect(await lateStatus(id)).toMatchObject({ state: "manual-required", hasAnswer: true, deliveryOutcome: null });
+      expect(await lateStatus(id)).not.toHaveProperty("followUpId");
+      expect(repo.getById(deliveryId)).toBeNull();
+      const offered = await next();
+      const offeredId = answerId(offered);
+      expect((await next()).structuredContent).toMatchObject({ outcome: "answer", answerId: offeredId,
+        item: { resolution: "The lead answer" } });
+      const stopped = await conversationRequest("stop");
+      expect(stopped.status).toBe(200);
+      expect(await stopped.json()).toEqual({ followUps: [{ qitemId: id, followUp: "unconfirmed" }] });
+      expect(repo.getById(followUpId)).toBeNull();
+
+      db.exec("DROP TRIGGER fail_gateway_stage");
+      expect((await stop(id)).status).toBe(200);
+      expect(await lateStatus(id)).toMatchObject({ state: "queued", hasAnswer: true });
+      expect(repo.getById(deliveryId)).toMatchObject({ body: "The lead answer" });
+      expect(repo.getById(followUpId)).toBeNull();
+      await expect(repo.create({ qitemId: followUpId, sourceSession: LEAD, destinationSession: LEAD, body: "Must stay erased" }))
+        .rejects.toMatchObject({ code: "qitem_erased" });
+    });
+
     it.each(["unverified", "other-actor"])("review repair: an opted-in correction from %s is attention rather than an answer", async source => {
       await question("qitem-untrusted-correction", 0);
       expect((await lateAnswer("qitem-untrusted-correction")).status).toBe(200);

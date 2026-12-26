@@ -111,10 +111,13 @@ export const STOPPED_WORDS = Object.freeze({
 });
 /** Why there's no Conversation (the host's conversationWhy), said in the tab, with the one useful action where there is one. */
 export const CONV_WHY = Object.freeze({
-  "not-running": (/** @type {string} */ n) => `${n} isn't running, so there's no conversation to show. It's kept, and shows here when ${n} runs again.`,
-  pending: (/** @type {string} */ n) => `No conversation yet. It shows here once ${n}'s conversation is recorded, usually soon after it starts. If it's waiting at a prompt, answer it in its terminal.`,
-  "no-record": (/** @type {string} */ n) => `${n}'s app keeps no conversation Studio can show. Its terminal shows its work.`,
-  unknown: (/** @type {string} */ n) => `${n}'s conversation isn't available here.`,
+  "not-running": (/** @type {any} */ a) => `${a.name} isn't running, so there's no conversation to show. It's kept, and shows here when ${a.name} runs again.`,
+  pending: (/** @type {any} */ a) => `No conversation yet. It shows here once ${a.name}'s conversation is recorded, usually soon after it starts. If it's waiting at a prompt, answer it in its terminal.`,
+  // #5102: names the runtime, so a seat whose conversations Studio can't read (Pi) is said as such — never as a provenance failure.
+  "no-record": (/** @type {any} */ a) => typeof a.app === "string" && a.app
+    ? `${a.name}'s app (${a.app}) keeps no conversation Studio can show. Its terminal shows its work.`
+    : `${a.name}'s app keeps no conversation Studio can show. Its terminal shows its work.`,
+  unknown: (/** @type {any} */ a) => `${a.name}'s conversation isn't available here.`,
 });
 // A network agent runs in someone else's app: Conversation, Work and About, never a Terminal.
 export const NET_TABS = Object.freeze(VIEW_TABS.network.map((t) => Object.freeze([t, AWORDS.tabs[t]])));
@@ -570,7 +573,7 @@ export const CONV_FULL_MS = 30_000, CONV_PLAIN_MS = 2_000;   // the plain read k
 export const CONV_READ_MS = 15_000, CONV_SLOW = "This machine took too long to answer.";
 /** The Conversation tab with no conversation: one honest line and, where the agent has a Terminal, the way there. @param {any} a @param {any} ctx */
 export function convWhyTpl(a, ctx) {
-  const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a.name);
+  const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a);
   return html`<div class="pad v2a-convwhy" data-conv-why=${a?.conversationWhy ?? "unknown"}><p class="v2-none" role="status">${say}</p>${
     a.capabilities?.terminal ? html`<p><a class="or-link" href=${ctx.href({ agent: a.id, tab: "term" })}>Open its terminal →</a></p>` : nothing}</div>`;
 }

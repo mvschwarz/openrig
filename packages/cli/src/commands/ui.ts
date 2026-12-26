@@ -3,6 +3,7 @@ import { Command } from "commander";
 import { powershellQuote, windowsPowerShell } from "@openrig/daemon/windows-launch";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
+import { renderCaughtTransportError } from "../cli-error.js";
 import { realDeps } from "./daemon.js";
 
 /** Keep the complete health answer, including address choices and whether Core could read them. */
@@ -138,6 +139,9 @@ async function openClassicUi(overrideUrl: string | undefined, opts: { print?: bo
   if (!opts.print) await openAndSay(url, deps);
 }
 
+/** The install route's refusals: the app or its folders were refused and nothing was added. */
+const INSTALL_REFUSALS = new Set(["app_refused", "invalid_app_source"]);
+
 export function uiCommand(depsOverride?: UiDeps): Command {
   const cmd = new Command("ui").description("UI commands");
   const getDeps = (): UiDeps => depsOverride ?? {
@@ -220,6 +224,48 @@ export function uiCommand(depsOverride?: UiDeps): Command {
         if (!response.data.ready) process.exitCode = 1;
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+    });
+
+  // Add an app: the Studio's own SDK installer copies and enables it, and the running Studio picks it up without a restart.
+  // The answer is the Studio's report on it (active, or failed with its reason), not just the copy.
+  cmd.command("install-app <dir>")
+    .description("Add the app in <dir> (a folder with app.json) to the running Studio")
+    .option("--provider <dir>", "The app's provider folder, if it has one")
+    .option("--replace", "Replace the app if it's already in Studio (after you change it)")
+    .option("--json", "Print the result as JSON")
+    .action(async (dir: string, options: { provider?: string; replace?: boolean; json?: boolean }) => {
+      const deps = getDeps();
+      const status = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(status, { json: options.json })) return;
+      try {
+        const { resolve } = await import("node:path");
+        const client = new DaemonClient(getDaemonUrl(status));
+        await client.assertLocalOwner();
+        const response = await client.post<{ id?: string; name?: string; state?: "active" | "failed" | "pending"; error?: string; missing?: string[]; message?: string }>(
+          "/api/studio/apps/install", { source: resolve(dir), ...(options.provider ? { provider: resolve(options.provider) } : {}), ...(options.replace ? { replace: true } : {}) },
+          { headers: operatorAuthHeaders(), timeoutMs: 180_000 });
+        const data = response.data;
+        if (response.status !== 200 || !data?.state) {
+          throw Object.assign(new Error(data?.message ?? `Adding the app returned HTTP ${response.status}`), { status: response.status, code: data?.error });
+        }
+        if (options.json) console.log(JSON.stringify(data));
+        else if (data.state === "active") console.log(`${data.name} is in Studio's Apps.`);
+        else if (data.state === "failed") console.log(`${data.name} was added but didn't start: ${data.error ?? "the Studio gave no reason"}`
+          + (data.missing?.length ? ` (missing: ${data.missing.join(", ")})` : "") + ". Fix it and add it again with --replace.");
+        else console.log(`${data.name} was added; the Studio hasn't reported on it yet. Open Apps in a moment.`);
+        if (data.state === "failed") process.exitCode = 1;
+      } catch (error) {
+        // A timeout, a lost connection or an unreadable answer may still have added the app: under --json, the shared transport error says so.
+        if (options.json && renderCaughtTransportError(error, true)) { process.exitCode = 1; return; }
+        const message = error instanceof Error ? error.message : String(error);
+        const { status, code } = (error ?? {}) as { status?: number; code?: string };
+        // --json: a refusal is JSON on stdout too, so an agent that asked for JSON always gets an answer it can parse. Only the daemon's refusals
+        // say "refused" (nothing was added); an app copied but not enabled says "partial"; any other failure, a stopped installer included, "unknown".
+        // An app copied but not enabled says "partial": its files are in the Studio.
+        if (options.json) console.log(JSON.stringify({ state: code && INSTALL_REFUSALS.has(code) ? "refused" : code === "app_partly_added" ? "partial" : "unknown", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
+        else console.error(message);
         process.exitCode = 1;
       }
     });
