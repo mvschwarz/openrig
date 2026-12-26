@@ -36,8 +36,9 @@ export function needsNotesReminder({ cfg = {}, env = process.env, skill = skillC
     flight = (async () => {
       const file = findSkill();
       if (!file) { last = { state: "no-skill" }; return; }
-      // --unless-stopped: a reminder a person stopped stays off, even after a restart (as Press duties keep a stopped duty off).
-      const r = await skill(file, ["setup", "--register", "--unless-stopped", "--registered-by", REGISTRAR, "--json"], { env });
+      // --unless-stopped: a reminder a person stopped stays off, even after a restart (as Press duties keep a stopped duty off). Last, so an
+      // older Core skill, whose unknown flags take the next word, ignores it and registers as it always did.
+      const r = await skill(file, ["setup", "--register", "--registered-by", REGISTRAR, "--json", "--unless-stopped"], { env });
       let got = null; try { got = JSON.parse(r.out); } catch { got = null; }
       if (r.code === 0 && got?.ok) last = { state: got.optedOut ? "opted-out" : got.existing ? "present" : "registered", ...(typeof got.jobId === "string" ? { jobId: got.jobId } : {}) };
       else { last = { state: "failed", why: String(got?.why || r.err || "the skill didn't answer").slice(0, 300) }; log(`needs-notes reminder: ${last.why}`); }
