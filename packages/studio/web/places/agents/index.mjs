@@ -667,6 +667,10 @@ export function netReadOf(r) {
  *  good requests read is drawn as it is (and kept); when the requests can't be read, the messages read is still drawn, beside the last
  *  requests that could be (none yet: none), so a good messages read is never hidden and a later one replaces the old. null: nothing new.
  *  @param {any} r @param {any} kept @returns {{ r: any, kept: any }} */
+/** A network agent's Conversation is the viewer's own exchanges with it. When its host says other people have exchanges with it too
+ *  (othersInWork), the foot of the tab says where they are: Work, filtered to that agent. Null otherwise.
+ *  @param {any} r the requests read @param {string} name the agent's shown name */
+export const othersInWork = (r, name) => (r?.othersInWork === true && typeof name === "string" && name ? { before: `${name}'s requests with other people are in `, link: "Work" } : null);
 export function threadRead(r, kept) {
   if (netReadOf(r).rows) return { r, kept: r };
   if (!r?.dms) return { r: null, kept };
@@ -1905,7 +1909,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const paint = () => {
     const { r, rows } = shown ?? { r: { ok: true }, rows: [] }, keys = messageKeys(rows.map((x) => x.q));
     render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${
-      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
+      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${((o) => (o && a.address ? html`<p class="muted small" data-others-in-work>${o.before}<a href=${ctx.href({ work: { agent: a.address } })}>${o.link}</a>.</p>` : nothing))(othersInWork(r, name))}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
     // A refused message's Retry sends it again as itself, in its own place.
     for (const retry of history.querySelectorAll("[data-net-retry]")) retry.onclick = () => {
       const u = unsentList().find((x) => String(x.key) === retry.getAttribute("data-net-retry")); if (u?.phase === "failed") void sendNow(u.text, null, u);
