@@ -832,6 +832,9 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
 .st-mmode{padding:2px 8px 8px}
 .st-mmode small{font-size:var(--or-tag-size)}
 .st-mnote{margin:0;padding:4px 8px 8px;color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans)}
+.st-mswitch{display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer}
+.st-mswitch:focus-within{background:var(--or-panel)}
+.st-mswitch span{font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans)}
 /* Files: one browser. The kit's crumbs, table and tree; only the row's name link and the file view are laid out here. */
 .fl-page{max-width:1040px}
 .fl-crumbs{margin-bottom:-6px}

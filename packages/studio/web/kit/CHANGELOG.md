@@ -1,5 +1,16 @@
 # OpenRig UI kit: changelog
 
+## 1.32.3 (2026-12-24)
+
+- **A menu item's typeahead name reads its aria-label first (`menu.mjs` `itemName`):** an input whose visible words live in
+  a sibling span (the account menu's switches) had an empty name, so typing its first letter never found it. The aria-label
+  names it when it has one; items with text of their own are unchanged.
+## 1.32.2 (2026-12-24)
+
+- **A checkbox in a menu is reachable by the keyboard (`menu.mjs` `menuItems`):** items with `role="menuitemcheckbox"` join
+  the arrow-key walk, so a menu's switch (an app-icon badge or desktop-alerts choice) is no longer stepped over; choosing one
+  keeps the menu open, as toggling should.
+
 ## 1.32.1 (2026-12-21)
 
 - **An agent's full address makes a link (`crossing.mjs` `networkAgentHref`):** the agent it names may be its whole address,

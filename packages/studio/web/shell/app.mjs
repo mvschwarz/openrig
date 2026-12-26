@@ -16,10 +16,15 @@ import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for readi
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
 import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { titleSync } from "./title.mjs";
+import { liveClient } from "../live.mjs";
+import { needsWatch } from "./needs-watch.mjs";
+import { needsAlerts } from "./needs-alerts.mjs";
+import { needsPollMs } from "../places/needs/index.mjs";
 
 const app = document.getElementById("studio");
 // info comes from the host (server-side identity); me is null until and unless the host says who is signed in.
-const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity };
+const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity, iconBadgeWhy: "", needsAlertsWhy: "" };
 // Taps feel instant: every place reads through one shared stale-while-revalidate cache (./cache.mjs), so a
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
@@ -111,6 +116,9 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
       set: (k, v) => { try { sessionStorage.setItem(ns + k, JSON.stringify(v)); } catch { /* private mode: view state only */ } },
     },
     badge: (n) => { S.badges[place.id] = n; drawStrip(); },
+    // The shared Needs-you watch: the place rides it instead of its own loop. null-free at call time by construction —
+    // it is created at module load, before any place mounts.
+    get needsWatch() { return needsW; },
     // openrig.ai's pages for this Studio (frame.mjs siteLinks): Account, Plan & billing, Invite people, a hosted machine; "" when unknown.
     get cloud() { return siteLinks(S.info, deskOf()); },
   };
@@ -202,7 +210,9 @@ function headerNodes() {
   const shown = mp ? { ...links, account: "" } : links;
   return placesNodes() + helpHtml(links.help)
     + accountHtml({ email: viewerEmail(), name: S.info.me?.name ?? "", links: shown,
-      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp });
+      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp,
+      iconBadge: { supported: title.supported, on: title.isOn(), why: S.iconBadgeWhy },
+      needsAlerts: { supported: alerts.supported, on: alerts.isOn(), why: S.needsAlertsWhy } });
 }
 /** Replace the shell's children that carry one of these slots; the rest (tools, sidebar, page, drawer) are left as they are. */
 function setSlots(slots, html) {
@@ -238,7 +248,43 @@ function drawStrip() {
   const cur = parse().place.id, sh = shell();
   for (const el of [...sh.querySelectorAll(':scope > [slot="tools"]')]) el.remove();
   sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", toolsHtml(shownPlaces(), cur, S.badges, icon));
+  title.apply(S.badges.needs);   // the title and the icon take the same value the strip just drew, whatever wrote it
 }
+// The title's Needs-you prefix (title.mjs): one more reader of the same badge read the strip uses, woken by the live stream's queue
+// events (the place's own floor, so a burst is one fetch) and by the person's return to the tab — a hidden tab still hears the
+// stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset.
+const title = titleSync({
+  read: () => { const p = PLACES.find((x) => x.id === "needs");
+    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader()), new AbortController().signal)).then((n) => { if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
+  live: liveClient(globalThis),
+});
+// The shared Needs-you watch: the items read and its two triggers (the live stream's queue events under the place's
+// own floor, and the poll floor — the only way other machines' items appear) lifted out of the place. One read per trigger feeds
+// the place when mounted and the alerts when armed, and refreshes the badge through titleSync's own read. A live event can
+// reach both this watch and titleSync, each with its own trigger and floor, and titleSync's refresh is not itself throttled —
+// the two can both ask on one event, and the shell's one cached badge read is what keeps that from meaning two network fetches.
+// While alerts are off the place's behaviour is exactly today's (the watch pauses
+// while hidden); while they are on it reads wherever the person is, hidden included.
+const needsPlace = PLACES.find((x) => x.id === "needs") ?? null;
+const needsRead = () => { const c = ctxFor(needsPlace, cache.reader()); return c.api("/api/places/needs/items", { fresh: true }); };
+const needsW = needsWatch({
+  live: liveClient(globalThis),
+  read: needsRead,
+  onBadge: () => { void title.refresh(); },
+  pollMs: needsPollMs,
+});
+// The alert delivery: the person's opt-in switch, one Notification per new viewer-owned item, and the seen set that
+// makes it one per item across tabs. Quiet exactly while the person is on the Needs place, the tab visible and the window
+// focused; a click focuses Studio and opens the card.
+const alerts = needsAlerts({
+  watch: needsW,
+  read: needsRead,
+  go: (h) => go(h),
+  openHref: (k) => href({ needs: { open: k } }),   // the same href the place's own open-card links take (ctx.href({ needs: { open } }))
+  viewer: () => S.info.person?.id ?? null,
+  isOnNeeds: () => parse().place?.id === "needs",
+  writes: () => cache.gen(),   // the same write generation the shared cache uses: a watch response predating the person's own write is discarded here too
+});
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
 // It reads a file (Files) or any kind a place declares in peekKinds (knowledge, decisions, results). Its head is
 // 'KIND · name' ('LEARNED.md · Testing', 'DECIDED', 'result.md'), then Open in Files or Open full, and ✕; Esc closes it.
@@ -426,7 +472,7 @@ export async function render({ soft = false } = {}) {
   // changed badge never redraws the page.
   if (soft || performance.now() - S.badgesAt < 30_000) return;
   S.badgesAt = performance.now();
-  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (!signal.aborted && n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
+  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (signal.aborted) return; if (p.id === "needs") title.markRead(); if (n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
 }
 
 // ---------- events ----------
@@ -451,10 +497,22 @@ document.addEventListener("or-drawer-close", (e) => { if (!S.closingDrawer && e.
 // People's "Add me" made this browser's person (the host set the Viewing as pick): read who's viewing again for the header and badges, in
 // place, never a remount (People keeps its own line that says so).
 document.addEventListener("studio-person-changed", async () => {
-  cache.reset(); S.badges = {}; S.badgesAt = -Infinity;
+  cache.reset(); S.badges = {}; S.badgesAt = -Infinity; alerts.reset();
   S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed();
 });
 document.addEventListener("toggle", (e) => { if (e.target?.matches?.("[data-account-menu]") && e.target.open && S.info.choosable) { loadPeople(); drawYouMenu(); } }, true);
+// The icon-badge switch: one change, the one moment a permission may be asked (where the platform needs one); refused, it goes
+// back off and the menu says why.
+document.addEventListener("change", (e) => {
+  const t = e.target?.closest?.("[data-icon-badge]"); if (!t || !app.contains(t)) return;
+  void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { if (r.superseded) return; S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
+});
+// The desktop-alerts switch: the same shape — the one permission ask is at turn-on; refused or unsupported, it
+// stays off with the why and the menu re-renders the unchecked box.
+document.addEventListener("change", (e) => {
+  const t = e.target?.closest?.("[data-needs-alerts]"); if (!t || !app.contains(t)) return;
+  void alerts.setOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { if (r.superseded) return; S.needsAlertsWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
+});
 document.addEventListener("click", (e) => {
   const t = e.target.closest("a,button"); if (!t || !app.contains(t)) return;
   if (t.dataset.updateReload !== undefined) {   // the update band's: carry only into a version that puts the words back
@@ -472,7 +530,7 @@ document.addEventListener("click", (e) => {
     api("/api/studio/person", { method: "POST", body: { person: t.dataset.personDefault ? null : t.dataset.person } }).then(async (r) => {
       if (r.ok === false) { const m = app.querySelector("#peoplemsg"); if (m) m.textContent = r.why; return; }
       cache.reset();   // another person's view: nothing read for the last one is reused
-      S.badges = {}; S.badgesAt = -Infinity;
+      S.badges = {}; S.badgesAt = -Infinity; alerts.reset();
       S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed(); render();
     }); return;
   }

@@ -1,10 +1,10 @@
 {
   "name": "openrig-ui-kit",
-  "version": "1.32.1",
+  "version": "1.32.3",
   "files": {
-    "CHANGELOG.md": "18240ad369ed92ce9d1d6784c229861086934777790df88472c69d88c729dc96",
+    "CHANGELOG.md": "c34ce3eeb8d318c08933d2b7bd220b0dd3d18cd3a76e2ea94c902640c02be1ac",
     "NOTICE": "77dc406b3e4e32073b1cea42cd9c45e8b7618b0a37f051bc2d82fa4c6196aae4",
-    "VERSION": "4520f71c794e1d1bdcd4d2ab08ab27cc3c79ace72a802d8bc21ccd06ba54fb34",
+    "VERSION": "1d2eecb5fbf3e0e844a1103bfb6caf74fbcdd5dba800d80e0b8aea6245ac4df1",
     "agent-view.mjs": "04d8378f162b78e2ce785488d3b6cc5edd5baad4766fe8155db6f083de0e9a2a",
     "build.mjs": "2d39fad879cb60563ddcca801548e698745f23fba1c3a090c0275465bab192f0",
     "button-feel.mjs": "c9ab64c86eb3797abd6df9c2f0210b17cabd0a84fa730b9592bd060fb489a7ba",
@@ -109,7 +109,7 @@
     "lint.mjs": "1fce4912316c2182e82100193c1f4263fde1f6e6a6b08a31590f4da08a79d70b",
     "logos.mjs": "fd2cb4c5071e07c0d4739f2443b97994511769453f9103400b93146db23587c8",
     "mark.mjs": "10cc8bd33640b283529944535d7d74419be915461dd703ab744dc29076845c5e",
-    "menu.mjs": "7d4133a1be889183bdb10387e0c566450900b2261204a30117e2171ad3c9b187",
+    "menu.mjs": "9a3e608992630b750887824b70c7ebd011add2aad7fed082915b75c2295c242c",
     "openrig-shell.mjs": "e204a214b0dd68b9a6afcd7ae60058adad68aa9cb78c130598c473d8d6ca25c3",
     "or-icon.mjs": "f4161695e69b4d3148b50b248541513b51efc9ec997f131b758bd47a003e69ff",
     "pin.mjs": "1ecfbbc3ea2ac8c83d9d4ca517d9a568e76d4d238ae37f922078222a827091fb",

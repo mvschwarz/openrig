@@ -1348,9 +1348,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const writeApi = async (path, init) => { writeMark++; try { return await ctx.api(path, init); } finally { writeMark++; } };
     // Every write names the view it was drawn for (null with nobody chosen); the card's own row is what it acts on, whoever it's for.
     const viewOf = (/** @type {any} */ _i) => d.viewKey ?? null;
-    const reread = async () => {
-      const seq = ++readSeq, mark = writeMark;
-      const newer = await Promise.resolve(ctx.api(url, { fresh: true })).catch(() => null);
+    // applyRead is the read's landing: everything after the fetch. reread adds the place's own fetch; the shared watch's
+    // read feeds applyRead directly when this view's url is the watch's own — so the place never reads in parallel
+    // with the watch, one fetch per trigger.
+    const applyRead = async (newer, seq = ++readSeq, mark = writeMark) => {
       if (signal.aborted || seq !== readSeq || mark !== writeMark) return;   // overtaken by a newer read, or by the person's own write
       if (!newer || newer.ok === false || JSON.stringify(newer) === JSON.stringify(d)) return;
       // A card find supplied stays while it's the open one: Decided's list (newest 50 of 14 days) doesn't hold it.
@@ -1361,6 +1362,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (d.ok !== false && d.known) badge(d);
       ctx.refreshSidebar?.()?.catch?.(() => {});
     };
+    const reread = async () => { const seq = ++readSeq, mark = writeMark; await applyRead(await Promise.resolve(ctx.api(url, { fresh: true })).catch(() => null), seq, mark); };
     if (d.ok === false || !d.known) {
       draw();
       // A first read that failed (the host dropped as the page opened) used to leave the error up for good: the
@@ -1401,6 +1403,22 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Needs you keeps itself current while
     // it's open (an ask filed from the CLI used to show only on reload). A bounded poll, one read every NEEDS_POLL_MS while the page is visible, stopped by the route's signal. A newer read lands
     // in place (keyed cards), so an open card, a draft, a choice and focus all stay; an unchanged read draws nothing.
+    // The loop above was lifted into the shared shell-level watch when the shell passes one (ctx.needsWatch): the same two
+    // triggers and floors, one items read per trigger feeding the place, the alerts and the badge. While alerts are off the
+    // watch's behaviour is this loop's own (it pauses while hidden, reads on return); while they are on it runs wherever the
+    // person is, hidden included, and this place stays current through it. Without a watch (this module's own tests), the
+    // loop below runs exactly as it always did.
+    const shared = ctx.needsWatch ?? null;
+    if (shared) {
+      // This view's default url is exactly the watch's read: the shared read is applied straight, never fetched in parallel.
+      // A layered or widened view keeps its own read, on the watch's trigger — never its own timer.
+      const sameRead = url === "/api/places/needs/items";
+      let start;   // the guards the shared read began under: a write during the fetch is one the response must not land over
+      const offStart = shared.onStart?.(() => { start = { seq: ++readSeq, mark: writeMark }; });
+      const offSub = shared.add((d) => { if (signal.aborted) return; if (sameRead) { void applyRead(d, start?.seq, start?.mark).then(() => readWorking()); } else { void reread(); void readWorking(); } });
+      const offMount = shared.mount();
+      signal.addEventListener("abort", () => { offSub(); offMount(); offStart?.(); }, { once: true });
+    } else {
     let pollTimer = /** @type {any} */ (null);
     // No reads (each refresh costs every other machine 220-250 ms) while the tab is hidden, one read when it
     // comes back, and every NEEDS_IDLE_POLL_MS once nobody has touched the page for NEEDS_IDLE_MS. Nothing a person sees changes.
@@ -1422,6 +1440,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     }) : null;
     signal.addEventListener("abort", () => { clearTimeout(pollTimer); clearTimeout(eventTimer); offLive?.(); }, { once: true });
     poll();
+    }
 
     // The open card's thread with its owner. A read draws only when the thread changed; reads stop THREAD_FOR_MS after the last
     // open or question (then "Check for an answer" asks again), when the card closes, or when the person leaves the page.
