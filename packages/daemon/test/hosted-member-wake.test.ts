@@ -238,7 +238,7 @@ describe("a hosted member with a webhook trigger is rung when work lands for it"
     expect(noTrigger.class === "unroutable" && noTrigger.teaching).not.toMatch(/unroutable/);
     // An address no roster lists keeps the general teaching.
     expect(repo.classifyDestinationOf("nobody@lab")).toMatchObject({ class: "unroutable",
-      teaching: expect.stringContaining("Fix the address, or register the human with `rig gateway human add`.") });
+      teaching: expect.stringMatching(/If it's meant for a person, `rig gateway human list --json` .* Otherwise fix the address\.$/) });
     db.close();
   });
 

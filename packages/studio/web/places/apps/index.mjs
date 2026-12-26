@@ -61,6 +61,11 @@ export const appMark = (a, size = 14) => a?.icon && Object.hasOwn(ICONS, a.icon)
 // An app's group: its app.json category. "studio" is the Apps manifests' generic built-in marker (about 35 of them; nothing else reads it),
 // shown as "Machine": a machine is never "a Studio".
 export const folderOf = (a) => (a.folder === "product" ? "Your product" : a.folder === "studio" ? "Machine" : a.folder || "Tools");
+/** An app framed by this Studio's own path gets the page's #… too, so a link such as /apps/herdr#rig=team opens the app on that rig.
+ *  An app on its own origin gets only its own address. @param {string} frame */
+export const frameAt = (frame, hash = typeof location === "object" ? location.hash : "") =>
+  String(frame ?? "").startsWith("/") && /^#./.test(String(hash ?? "")) ? `${String(frame).split("#")[0]}${hash}` : frame;
+
 /** The live apps by group, in the sidebar's and the cards' order: Your product first, then the rest by name. */
 export function groupsOf(apps) {
   const live = (apps ?? []).filter((a) => !a.archived), names = [...new Set(live.map(folderOf))];
@@ -192,7 +197,8 @@ export function frameStage(stage, make) {
       let f = frames.get(a.id), isNew = false;
       if (f && f.frame !== a.frame) { drop(a.id); f = undefined; }   // the host frames it at another address now
       if (!f) {
-        const el = make(a, atPlace(a.frame, place)); stage.append(el);
+        // Made at the place asked for; with none, as a fresh frame of this Studio's own path is, at the page's own #… (frameAt).
+        const el = make(a, place ? atPlace(a.frame, place) : frameAt(a.frame)); stage.append(el);
         f = { el, frame: a.frame, unmount: a.unmountOnBlur === true }; frames.set(a.id, f); isNew = true;
       } else if (place) placeFrame(f.el, a.frame, place);
       for (const [id, x] of frames) x.el.hidden = id !== a.id;
@@ -429,7 +435,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${
       !a.frame && !popout ? html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`
       : popout ? html`<p class="v2-sub ap-empty" data-app-popout>${AWORDS.ownTab} <a class="or-link" href=${popout} target="_blank" rel="noopener">${AWORDS.openApp(a.name)}</a></p>`
-      : st ? nothing : frameTpl(a, atPlace(a.frame, place))}</div><span class="ap-msg" id="archmsg" role="status"></span><button class="or-btn small ap-recheck" type="button" id="archcheck">Check again</button></div>`);
+      : st ? nothing : frameTpl(a, place ? atPlace(a.frame, place) : frameAt(a.frame))}</div><span class="ap-msg" id="archmsg" role="status"></span><button class="or-btn small ap-recheck" type="button" id="archcheck">Check again</button></div>`);
     // Opened by a click (a card, the sidebar, a link): the new tab opens now, as the click asked; a redraw of this page or a visit by
     // Back or a reload never opens one by itself.
     if (popout && globalThis.navigator?.userActivation?.isActive && !(popped.id === a.id && Date.now() - popped.at < 10_000)) {
@@ -440,7 +446,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       ({ el: frame, isNew } = st.show(a, place));
       follow(st.stage, /** @type {HTMLElement} */ (el.querySelector(".ap-frame")), signal);
     } else { frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); isNew = true; }
-    el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = frame; if (f) { f.style.colorScheme = "normal"; f.src = a.frame; } });
+    el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = frame; if (f) { f.style.colorScheme = "normal"; f.src = frameAt(a.frame); } });
     el.querySelector("[data-app-talk-menu]")?.addEventListener("click", (e) => /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"));
     const talk = /** @type {HTMLButtonElement | null} */ (el.querySelector("[data-app-talk]"));
     if (talk) {

@@ -9,7 +9,7 @@ export interface SnapshotRestoreTopology {
 
 /** Resolve immutable attempt membership from the snapshot itself. Legacy
  * snapshots predate the roster and retain their former all-node behavior. */
-export function resolveSnapshotRestoreTopology(data: SnapshotData): SnapshotRestoreTopology {
+export function resolveSnapshotRestoreTopology(data: Pick<SnapshotData, "nodes" | "topologyRoster">): SnapshotRestoreTopology {
   const nodesById = new Map(data.nodes.map((node) => [node.id, node]));
   const roster = data.topologyRoster?.intendedNodeIds ?? data.nodes.map((node) => node.id);
   const uniqueRoster = [...new Set(roster)];
