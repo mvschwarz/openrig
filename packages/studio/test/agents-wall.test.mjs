@@ -516,6 +516,10 @@ test("a plain-shell rig send folds as a delivery from OpenRig, with either of it
     assert.deepEqual(deliveredBlocks(env(footer) + env(footer))?.map((b) => [b.sender, b.summary]), [["OpenRig", "please look at the build"], ["OpenRig", "please look at the build"]], "batched");
     assert.deepEqual(deliveredBlocks(env(footer) + "\n---\n" + footer)?.map((b) => [b.sender, b.summary]), [["OpenRig", "please look at the build"]], "a stray footer drops");
   }
+  // Only Core's whole fixed opening is a footer: a person's own line that merely starts with the same words stays theirs.
+  const mixed = "From: helper@demo\nTo: me@demo\n---\nplease look at the build\n---\n\u21a9 Reply: rig send helper@demo \"...\"\n\u21a9 Sent from a plain shell command; please keep its output.";
+  assert.deepEqual(deliveredBlocks(mixed)?.map((b) => b.person ? ["me", b.summary] : [b.sender, b.summary]),
+    [["helper", "please look at the build"], ["me", "\u21a9 Sent from a plain shell command; please keep its output."]]);
 });
 
 test("Core's wake notices read 'From OpenRig' though sent with the resolving seat as From: (Northwind); a seat's own words keep its name", () => {
