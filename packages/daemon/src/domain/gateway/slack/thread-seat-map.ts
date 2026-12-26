@@ -16,6 +16,7 @@
 // stamp names its own message_ts and the thread's thread_ts; the root queries below never see these.
 
 import type Database from "better-sqlite3";
+import { slackMicros } from "./state-store.js";
 
 // Newest root = Slack's own post time (thread_ts), never opened_at: a rebuild re-stamps
 // opened_at with rebuild time, so an older root re-read later would look newer, and roots
@@ -146,6 +147,38 @@ export class ThreadSeatMap {
     const row = this.db.prepare(`SELECT thread_ts, seat, conversation_id FROM thread_part_map WHERE message_ts = ? AND channel = ?`)
       .get(messageTs, channel) as { thread_ts: string; seat: string; conversation_id: string } | undefined;
     return row ? { threadTs: row.thread_ts, seat: row.seat, conversationId: row.conversation_id } : null;
+  }
+
+  /** #871 — the newest message OpenRig posted into a thread for this item (a question posted into the thread a person chose,
+   *  or any of this item's parts); null when it posted none. */
+  newestPartOf(conversationId: string): { messageTs: string; channel: string; threadTs: string } | null {
+    const row = this.db
+      .prepare(`SELECT message_ts, channel, thread_ts FROM thread_part_map WHERE conversation_id = ?
+         ORDER BY CAST(message_ts AS REAL) DESC, message_ts DESC LIMIT 1`)
+      .get(conversationId) as { message_ts: string; channel: string; thread_ts: string } | undefined;
+    return row ? { messageTs: row.message_ts, channel: row.channel, threadTs: row.thread_ts } : null;
+  }
+
+  /** #871 — the thread an item's newest post is in: its newest root's, or the thread its newest posted message went into,
+   *  whichever is newer. Only there can a reply or a click answer it, as only the newest root answers a gate (#96). */
+  currentThreadOf(conversationId: string): { threadTs: string; channel: string } | null {
+    const root = this.resolveByConversation(conversationId);
+    const part = this.newestPartOf(conversationId);
+    if (!part) return root ? { threadTs: root.threadTs, channel: root.channel } : null;
+    if (!root || (slackMicros(part.messageTs) ?? 0n) > (slackMicros(root.threadTs) ?? 0n)) return { threadTs: part.threadTs, channel: part.channel };
+    return { threadTs: root.threadTs, channel: root.channel };
+  }
+
+  /** #871 — the other items OpenRig posted into this thread (not the root's own item): each with the seat that posted it and
+   *  its first message there, oldest first. A question posted into a thread a person chose is one of these. */
+  othersPostedInThread(threadTs: string, channel: string, rootConversation: string): Array<{ conversationId: string; seat: string; firstMessageTs: string }> {
+    const rows = this.db
+      .prepare(`SELECT conversation_id, seat, message_ts FROM thread_part_map WHERE thread_ts = ? AND channel = ? AND conversation_id <> ?
+         ORDER BY CAST(message_ts AS REAL), message_ts`)
+      .all(threadTs, channel, rootConversation) as Array<{ conversation_id: string; seat: string; message_ts: string }>;
+    const first = new Map<string, { conversationId: string; seat: string; firstMessageTs: string }>();
+    for (const r of rows) if (!first.has(r.conversation_id)) first.set(r.conversation_id, { conversationId: r.conversation_id, seat: r.seat, firstMessageTs: r.message_ts });
+    return [...first.values()];
   }
 
   /** Missed-reply recovery's threads: roots in these channels posted at or after `since` (ISO), by the root's own Slack

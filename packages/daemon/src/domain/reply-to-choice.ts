@@ -28,7 +28,8 @@ export type ReplyToRootFallbackReason =
   | "root-closed"
   | "root-other-human" // the root was addressed to a different human
   | "root-other-seat" // the root belongs to another agent seat: a reply there would reach that seat
-  | "root-other-channel"; // the root lives in a channel other than the one this update posts to
+  | "root-other-channel" // the root lives in a channel other than the one this update posts to
+  | "direct-message"; // #871: a reply to a top-level message in the person's DM posts top level there, not in a thread
 
 export type ReplyToFallback =
   | { kind: "fallback"; reason: ReplyToQitemFallbackReason; qitemId: string }
@@ -39,7 +40,7 @@ export type ReplyToFallback =
 export type ReplyToChoice = ({ kind: "thread"; threadTs: string } | ReplyToFallback) & { channel?: string };
 
 const QITEM_REASONS: readonly string[] = ["root-missing", "reference-has-live-gate", "chain-too-long"] satisfies ReplyToQitemFallbackReason[];
-const ROOT_REASONS: readonly string[] = ["root-closed", "root-other-human", "root-other-seat", "root-other-channel"] satisfies ReplyToRootFallbackReason[];
+const ROOT_REASONS: readonly string[] = ["root-closed", "root-other-human", "root-other-seat", "root-other-channel", "direct-message"] satisfies ReplyToRootFallbackReason[];
 
 export function formatReplyToChoice(choice: ReplyToChoice): string {
   const channel = choice.channel ? ` channel=${choice.channel}` : "";
@@ -107,5 +108,8 @@ export function parseReplyToThreadMissing(note: string): string | null {
 
 /** The human-readable fallback line the verify result carries. */
 export function describeReplyToFallback(choice: ReplyToFallback): string {
+  if ("threadTs" in choice && choice.reason === "direct-message") {
+    return `direct-message (in the person's DM, answering its top-level message ${choice.threadTs} in the main conversation)`;
+  }
   return "qitemId" in choice ? `${choice.reason} (qitem ${choice.qitemId})` : `${choice.reason} (thread ${choice.threadTs})`;
 }

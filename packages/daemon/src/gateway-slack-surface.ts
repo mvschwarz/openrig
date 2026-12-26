@@ -28,7 +28,8 @@ export {
   type SlackManifestBundle,
   type SlackManifestOptions,
 } from "./domain/gateway/slack/manifest.js";
-export { FEATURE_SCOPES, BASELINE_REQUIRED_SCOPES, PRIVATE_CHANNEL_SCOPES } from "./domain/gateway/slack/capabilities.js";
+export { FEATURE_SCOPES, BASELINE_REQUIRED_SCOPES, PRIVATE_CHANNEL_SCOPES, DIRECT_MESSAGE_SCOPES } from "./domain/gateway/slack/capabilities.js";
+export { checkDirectMessages, type DirectMessageCheck } from "./domain/gateway/slack/direct-messages.js";
 export { runChannelOperation, channelStateDigest, type ChannelActor } from "./domain/gateway/channel-operations.js";
 export {
   verifyScopes,

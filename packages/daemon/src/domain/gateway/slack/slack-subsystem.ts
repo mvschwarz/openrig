@@ -19,7 +19,8 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { buildInProcessWire, type GatewayWire, type SubsystemDeliverFn } from "../gateway-subsystem.js";
 import { DispatchBuffer } from "../dispatch-buffer.js";
-import { downloadPrivateFile, isSlackHost, lookupBotApp, postChatMessage } from "./slack-api.js";
+import { downloadPrivateFile, isSlackHost, lookupBotApp, openDirectMessage, postChatMessage } from "./slack-api.js";
+import { DIRECT_MESSAGE_UNAVAILABLE_CLASS, isDirectMessageChannel, slackUserIdFor } from "./direct-messages.js";
 import { botInboxProblems } from "./bot-inbox.js";
 import { effectiveInboundDestination, inboundDestinationNote, loadConfig } from "./config.js";
 import { resolveDefaultReceiver } from "../../default-receiver.js";
@@ -367,6 +368,9 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
 
   const outboundReady = cfg.enabled && bot !== null && cfg.channel !== null;
   const inboundReady = cfg.enabled && app !== null;
+  // #871: with direct messages on, a post that starts a new conversation with a registered person goes to their DM with the
+  // app (see channelPlan).
+  const directMessagesOn = cfg.directMessages === "on";
   // Read once, when the connector starts, like the rest of its configuration.
   // The sender line names the machine a post comes from; the operator's display
   //  name (host.name — the same source the self-host id seeds from) reads better
@@ -496,8 +500,34 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // requests, blocked items and resolved decisions alike); an aggregate digest has none and
   // posts to the default. Only called when outbound is ready, so the default is set.
   // A post to a registered shared channel goes to that channel (0.7.3); a reply there already follows its root's channel.
-  const channelFor = (p: OutboundPostPayload): string =>
-    sharedChannelFor(p.destinationSession, opts.home)?.channelId ?? resolveOutboundChannel(cfg, p.sourceSession) ?? cfg.channel!;
+  // #871: `toDirectMessage` (direct messages on, for a post that starts a new conversation): a post for a registered
+  // person with a Slack id goes to their DM with the app instead. `dmFor` names whose DM, until openPersonDirectMessage has
+  // opened it for this run (then it's the DM's channel). A person's address with the registry unreadable is `dmUnknown`:
+  // the post waits, failed visibly, rather than going to a channel.
+  const dmChannels = new Map<string, string>(); // Slack user id → their DM's channel id, opened this run
+  type ChannelPlan = { channel: string; personDm?: true } | { dmFor: string } | { dmUnknown: string };
+  const channelFor = (p: OutboundPostPayload, toDirectMessage: boolean): ChannelPlan => {
+    const shared = sharedChannelFor(p.destinationSession, opts.home)?.channelId;
+    if (shared) return { channel: shared };
+    const person = toDirectMessage ? personSlackUserId(p.destinationSession) : null;
+    if (person && "unknown" in person) return { dmUnknown: person.unknown };
+    if (person) {
+      const dm = dmChannels.get(person.userId);
+      return dm ? { channel: dm, personDm: true } : { dmFor: person.userId };
+    }
+    return { channel: resolveOutboundChannel(cfg, p.sourceSession) ?? cfg.channel! };
+  };
+  const personSlackUserId = (destination: string | null | undefined): { userId: string } | { unknown: string } | null => {
+    let reg: ReturnType<RegistrySurface["loadHumanRegistry"]>;
+    try {
+      reg = registrySurface.loadHumanRegistry(opts.home);
+    } catch (e) {
+      reg = { ok: false, error: (e as Error).message };
+    }
+    if (!reg.ok) return destination?.endsWith("@external") ? { unknown: `the human registry couldn't be read: ${reg.error}` } : null;
+    const userId = slackUserIdFor(reg.entities, destination);
+    return userId ? { userId } : null;
+  };
 
   // OPR.0.5.6.14 — a failed post writes the transport-failed ledger transition so the
   // undelivered surface (and --verify) can name the gateway's error instead of guessing
@@ -610,12 +640,18 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // posted, that is the channel's reader, so the seat that got the person's reply can answer there.
   const ownsRoot = (root: { seat: string; channel: string }, sender: string): boolean =>
     root.seat === sender || threadReader(root.seat, root.channel) === sender;
+  // #871: in a person's DM the main conversation is where an answer goes. An update replying straight to a top-level
+  // message there (the person's own, or OpenRig's) posts top level, not in a thread invented under it; a reply to a message
+  // already in a thread there (the person replied in one) stays in that thread, through the checks below.
+  const mainDirectMessage = (root: { channel: string; human: string }, p: OutboundPostPayload, channel: string): boolean =>
+    isDirectMessageChannel(root.channel) && root.channel === channel && root.human === (p.destinationSession ?? "");
   const deriveReplyToChoice = (p: OutboundPostPayload, channel: string): ReplyToChoice => {
     let item = p.replyTo ? opts.queueRepo.getById(p.replyTo) : null;
     for (let depth = 0; item && depth < MAX_REPLY_TO_CHAIN; depth++) {
       if (hasLiveHumanGate(item)) return { kind: "fallback", reason: "reference-has-live-gate", qitemId: item.qitemId };
       const root = threadMap.resolveByConversation(item.qitemId);
       if (root) {
+        if (depth === 0 && mainDirectMessage(root, p, channel)) return { kind: "fallback", reason: "direct-message", threadTs: root.threadTs };
         if (root.state === "closed") return { kind: "fallback", reason: "root-closed", threadTs: root.threadTs };
         // Who the root belongs to is checked before where it is, so a reply that isn't the root's
         // says so even when it also posts in another channel.
@@ -628,8 +664,22 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         // #2990: this reply has no gate correlation, but its arrival thread was recorded when
         // it landed. Its answer returns there; the conversation's gate still recognizes only
         // the newest root. Consult this record only at the end of the replyTo chain.
-        const arrival = opts.queueRepo.arrivalThreadFor(item.qitemId);
+        // #871: or the thread OpenRig posted this item into (a question in a thread the person chose).
+        const arrival = threadAtChainEnd(item.qitemId);
         const root = arrival ? threadMap.resolveByThread(arrival.threadTs, arrival.channel) : null;
+        // #871: a thread in the person's own DM that OpenRig has no root for: they wrote in it, so the answer goes there. An
+        // item a handoff created names who wrote through the item it was handed off from, even when it posted its own question
+        // in that thread; the thread is the first one found walking back.
+        let origin = item;
+        let at = arrival;
+        for (let hops = 0; origin.handedOffFrom && hops < MAX_REPLY_TO_CHAIN; hops++) {
+          const from = opts.queueRepo.getById(origin.handedOffFrom);
+          if (!from || from.replyTo) break;
+          origin = from;
+          at ??= threadAtChainEnd(origin.qitemId);
+        }
+        if (at && !threadMap.resolveByThread(at.threadTs, at.channel) && isDirectMessageChannel(at.channel) && at.channel === channel
+          && origin.sourceSession === (p.destinationSession ?? "")) return { kind: "thread", threadTs: at.threadTs };
         if (root) {
           if (root.state === "closed") return { kind: "fallback", reason: "root-closed", threadTs: root.threadTs };
           if (root.human !== (p.destinationSession ?? "")) return { kind: "fallback", reason: "root-other-human", threadTs: root.threadTs };
@@ -669,6 +719,58 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
     if (root && owner?.tags?.includes(SLACK_THREAD_ROOT_TAG) && deriveReplyToChoice(p, root.channel).kind === "thread") return root.channel;
     return null;
   };
+  // #871: at the end of a reply-to chain (an item that replies to nothing), the thread its conversation is in: the thread it
+  // arrived in (#2990), else, for an item OpenRig posted into a thread without a root of its own (a question in the thread a
+  // person chose), the thread of its newest post there.
+  const threadAtChainEnd = (qitemId: string): { threadTs: string; channel: string } | null => {
+    const arrival = opts.queueRepo.arrivalThreadFor(qitemId);
+    if (arrival) return arrival;
+    const part = threadMap.newestPartOf(qitemId);
+    return part ? { threadTs: part.threadTs, channel: part.channel } : null;
+  };
+  // #871: the Slack root of the conversation a post for this person belongs to, never the most recent conversation: for an
+  // update, the root its reply-to chain reaches; for anything else, its own item's (a question about a DM the person sent,
+  // its reminders, its resolved notice). The walk goes from an item to the one it replies to, or, for an item a handoff
+  // created (which replies to nothing), to the item it was handed off from, so the seat the work was handed to answers in
+  // the same conversation. At the walk's end, threadAtChainEnd names the conversation; a thread in the person's own DM that
+  // OpenRig has no root for (they wrote in it) is their DM too. A root recorded for another person isn't this person's
+  // conversation: null, as for a conversation with no root. `threaded`: the conversation is in that root's thread, not the
+  // root message itself (the walk crossed a reply, or ended at a thread), so a question about it belongs in that thread.
+  const conversationRoot = (p: OutboundPostPayload): { channel: string; human: string; threadTs: string; open: boolean; threaded: boolean } | null => {
+    let item = threadReplyTo(p) ? opts.queueRepo.getById(p.replyTo!) : p.qitemId ? opts.queueRepo.getById(p.qitemId) : null;
+    let found: { channel: string; human: string; threadTs: string; open: boolean } | null = null;
+    let threaded = false;
+    for (let depth = 0; item && depth < MAX_REPLY_TO_CHAIN; depth++) {
+      const root = threadMap.resolveByConversation(item.qitemId);
+      if (root) { found = { channel: root.channel, human: root.human, threadTs: root.threadTs, open: root.state === "open" }; break; }
+      const next = item.replyTo ?? item.handedOffFrom;
+      if (!next) {
+        const at = threadAtChainEnd(item.qitemId);
+        const atRoot = at ? threadMap.resolveByThread(at.threadTs, at.channel) : null;
+        found = atRoot ? { channel: atRoot.channel, human: atRoot.human, threadTs: atRoot.threadTs, open: atRoot.state === "open" }
+          : at && isDirectMessageChannel(at.channel) ? { channel: at.channel, human: item.sourceSession, threadTs: at.threadTs, open: true } : null;
+        threaded = found !== null;
+        break;
+      }
+      if (item.replyTo) threaded = true;
+      item = opts.queueRepo.getById(next);
+    }
+    return found && found.human === (p.destinationSession ?? "") ? { ...found, threaded } : null;
+  };
+  // Where a post goes, in order: a reply-to update's recorded choice; the person's DM, when its conversation lives there
+  // (it never moves to a channel, whichever seat answers and wherever that seat's other items post); a reply to a person's
+  // own message in a channel, that message's channel; then the payload's channel (a shared channel; the person's DM with
+  // direct messages on, but only for a post that starts a new conversation, so one already in a channel stays there; the
+  // seat's mapped channel; the default).
+  const channelPlan = (p: OutboundPostPayload): ChannelPlan => {
+    const recorded = threadReplyTo(p) ? opts.queueRepo.replyToChoiceFor(p.qitemId) : null;
+    if (recorded) return { channel: recorded.channel ?? cfg.channel! };
+    const root = conversationRoot(p);
+    if (root && isDirectMessageChannel(root.channel)) return { channel: root.channel };
+    const personRoot = threadReplyTo(p) ? personRootChannel(p) : null;
+    if (personRoot) return { channel: personRoot };
+    return channelFor(p, directMessagesOn && !root);
+  };
   // Decided ONCE and recorded on the row before the first post. Every later attempt reuses
   // the record, so a reconcile scan searches where the message actually went and --verify
   // reports what happened. If the record cannot be written, nothing posts: the delivery is
@@ -705,7 +807,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // The wire's own dispatcher, bound once the wire exists: a delivery step that must mint a new durable decision.
   let selfDispatch: (decisionId: string, payload: unknown) => { ok: boolean; error?: string } = () => ({ ok: false, error: "wire not built" });
 
-  const deliver = outboundReady
+  const slackDeliver = outboundReady
     ? subsystemSlackDeliver({
         botToken: bot!,
         channel: cfg.channel!,
@@ -713,12 +815,22 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         // the one it names, or, for a choice recorded without one (before any map existed), the
         // default channel it was made for. Otherwise the map. (The delivery layer first reuses the
         // channel of this post's first attempt.) With no map every branch is the default channel.
+        // #871: a person's DM is opened before the post that needs it (openPersonDirectMessage), so the plan here always
+        // names a channel; one that doesn't is never replaced by another channel.
         resolveChannel: (p) => {
-          const recorded = threadReplyTo(p) ? opts.queueRepo.replyToChoiceFor(p.qitemId) : null;
-          if (recorded) return recorded.channel ?? cfg.channel!;
-          return (threadReplyTo(p) ? personRootChannel(p) : null) ?? channelFor(p);
+          const plan = channelPlan(p);
+          if ("channel" in plan) return plan.channel;
+          throw new Error("dmUnknown" in plan ? plan.dmUnknown : `the DM with ${p.destinationSession ?? "the person"} isn't open`);
         },
         pinChannel: Boolean(cfg.channelMap?.length),
+        // #871 (F1): a DM post is never sent without its channel record (slack-delivery's channel record), so an earlier
+        // attempt with no record was never a DM post. For a post the current rules would send to a person's DM (a new
+        // conversation), that attempt was made before direct messages were on, in the default channel. It finishes there,
+        // where a reconcile scan can find it.
+        unrecordedAttemptChannel: (p) => {
+          const plan = channelPlan(p);
+          return "dmFor" in plan || "dmUnknown" in plan || ("personDm" in plan && plan.personDm) ? cfg.channel! : undefined;
+        },
         sourceLabel: cfg.sourceLabel,
         unfurl: cfg.unfurl === "on" ? "on" : "off",
         // P6: each post names the machine it comes from — the operator's display
@@ -747,6 +859,15 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
             p.sourceSession ?? "",
             p.qitemId,
           );
+          // #871: a question (anything but an update) about an item whose conversation is in a thread the person chose in their
+          // DM goes into that thread, as its own message, so its buttons and replies answer it there (thread-routing.ts). A
+          // fresh question has no conversation and opens its own root; a closed thread gets a new root.
+          if (!own && !threadReplyTo(p) && p.humanIntent !== "update") {
+            const conversation = conversationRoot(p);
+            if (conversation?.threaded && conversation.open && isDirectMessageChannel(conversation.channel) && conversation.channel === channel) {
+              return conversation.threadTs;
+            }
+          }
           // #96: once an update shares this root, a new decision from its owner starts a fresh
           // root instead, so the decision never lands in a thread a reader took as FYI-only.
           // A choice naming this root's channel shares it. One naming no channel shares it when its update
@@ -765,6 +886,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
           // opens in this attempt's channel. Without a map the root is reused as it always was,
           // whatever channel it was posted in.
           if (own && cfg.channelMap?.length && own.channel !== channel) return undefined;
+          // #871: a person's own top-level message in their DM is never made a thread for OpenRig's post (a question about
+          // it posts in the main DM), and a root never carries a post between a DM and another channel.
+          if (own && ((own.origin === "person" && isDirectMessageChannel(own.channel))
+            || (own.channel !== channel && (isDirectMessageChannel(own.channel) || isDirectMessageChannel(channel))))) return undefined;
           return own?.threadTs;
         },
         // S14: posting and interruption are separate threshold dials over one vocabulary.
@@ -800,7 +925,9 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         onPostedRoot: (p, ts, channel) => {
           // A healthy connection receives each post back as an event; the inbound liveness watch
           // waits for it. Every post, root or part, registers once, here or in onPostedPart.
-          inboundHandle?.expectEcho(ts);
+          // #871: a post in a DM comes back only if the app subscribes to message.im, which the connector can't see, so a
+          // DM post isn't counted: one that never echoes would read as missing events and replace a healthy socket.
+          if (!isDirectMessageChannel(channel)) inboundHandle?.expectEcho(ts);
           const human = p.destinationSession ?? "";
           const seat = p.sourceSession ?? "";
           threadMap.open({ threadTs: ts, channel, human, seat, conversationId: p.qitemId });
@@ -822,7 +949,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         // #192: a part is recorded in the channel it was posted to, so a reaction on it in a mapped
         // channel finds its ask (thread_part_map is keyed by channel and message).
         onPostedPart: (p, messageTs, threadTs, channel) => {
-          inboundHandle?.expectEcho(messageTs); // a multipart post's supplemental parts arrive only here
+          if (!isDirectMessageChannel(channel)) inboundHandle?.expectEcho(messageTs); // a multipart post's supplemental parts arrive only here
           const seat = p.sourceSession ?? "";
           if (!p.qitemId || !seat || (p as { deliveryDigestPost?: boolean }).deliveryDigestPost) return;
           const human = p.destinationSession ?? "";
@@ -899,6 +1026,50 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
           });
         },
         log,
+      })
+    : null;
+  // #871: with direct messages on, the person's DM is opened (conversations.open, once a run) before a post that needs it.
+  // A post already attempted keeps the channel its first attempt recorded, so it opens nothing. A DM that can't be opened,
+  // or a person who can't be looked up, fails the post with its reason on the row: it stays undelivered for the retry of
+  // retained posts, and never goes to a channel instead.
+  // Null when nothing needs opening, so the post starts at once, exactly as it did before direct messages.
+  const openPersonDirectMessage = (decision: Parameters<SubsystemDeliverFn>[0]): Promise<Awaited<ReturnType<SubsystemDeliverFn>> | null> | null => {
+    if (!directMessagesOn || !slackDeliver || slackDeliver.attempted(decision)) return null;
+    const p = (decision.payload ?? {}) as OutboundPostPayload;
+    const plan = channelPlan(p);
+    if ("channel" in plan) return null;
+    return openFor(decision, p, plan);
+  };
+  const openFor = async (decision: Parameters<SubsystemDeliverFn>[0], p: OutboundPostPayload, plan: { dmFor: string } | { dmUnknown: string }):
+    Promise<Awaited<ReturnType<SubsystemDeliverFn>> | null> => {
+    let detail: string;
+    if ("dmFor" in plan) {
+      const opened = await openDirectMessage(bot!, plan.dmFor, opts.fetchImpl);
+      if (opened.ok) {
+        dmChannels.set(plan.dmFor, opened.channel);
+        return null;
+      }
+      detail = `the DM with ${p.destinationSession ?? "the person"} couldn't be opened: ${opened.error}`;
+    } else {
+      detail = plan.dmUnknown;
+    }
+    log(`slack post ${p.qitemId ?? decision.decisionId} NOT posted: ${detail}; retained, and not posted to a channel instead`);
+    try { recordTransportFailed(p, DIRECT_MESSAGE_UNAVAILABLE_CLASS, detail); }
+    catch (e) { log(`transport-failed receipt write FAILED for ${p.qitemId}: ${(e as Error).message}`); }
+    return { ok: false as const, class: DIRECT_MESSAGE_UNAVAILABLE_CLASS, detail };
+  };
+  const deliver = slackDeliver
+    ? Object.assign((decision: Parameters<SubsystemDeliverFn>[0]) => {
+        const opening = openPersonDirectMessage(decision);
+        // A run stopped while the DM opened posts nothing: after a restart, the replay owns the post.
+        return opening ? opening.then((failed) => {
+          if (failed) return failed;
+          if (!runCtl.signal.aborted) return slackDeliver(decision);
+          log(`slack post ${(decision.payload as OutboundPostPayload | undefined)?.qitemId ?? decision.decisionId} NOT posted: the Slack gateway stopped while the DM was opening; the replay after a restart owns it`);
+          return { ok: false as const, class: "stopped", detail: "the Slack gateway stopped while the DM was opening; not posted" };
+        }) : slackDeliver(decision);
+      }, {
+        landing: slackDeliver.landing, unfinished: slackDeliver.unfinished, attempted: slackDeliver.attempted,
       })
     : async () => ({ ok: false as const, class: "slack-outbound-not-configured", detail: "bot token or channel missing" });
 
@@ -1492,6 +1663,13 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       resolveRoute: makeThreadRouteResolver({
         map: threadMap,
         unroutedDestination: inbound.destination,
+        // #871: a question still waiting on a person, which a typed reply in a thread it was posted into can answer.
+        openAsk: (qitemId) => {
+          const item = opts.queueRepo.getById(qitemId);
+          if (!item || item.humanIntent === "update") return false;
+          return (item.state === "blocked" && !!item.blockedOn && opts.queueRepo.isPersonAddress(item.blockedOn))
+            || (item.state === "pending" && opts.queueRepo.isPersonAddress(item.destinationSession));
+        },
         // A person's top-level message in a channel the map routes: its `inbound` seat or its rig's representative.
         resolveChannelDestination: resolveChannelReader,
         log,
@@ -1513,8 +1691,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       recordArrivalThread: (input) => {
         try {
           opts.queueRepo.update({ qitemId: input.qitemId, actorSession: REPLY_TO_CHOICE_ACTOR, transitionNote: formatArrivalThread(input) });
+          return true;
         } catch (e) {
           log(`arrival thread record failed for ${input.qitemId}: ${(e as Error).message}`);
+          return false;
         }
       },
       resolveHumanReply: opts.resolveHumanReply,

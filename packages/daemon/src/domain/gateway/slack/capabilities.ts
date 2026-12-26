@@ -23,13 +23,21 @@ export const PRIVATE_CHANNEL_SCOPES: readonly string[] = ["groups:history", "gro
 /** The existing admitted `message` payload can arrive from private channels through this event. */
 export const PRIVATE_CHANNEL_MESSAGE_SUBSCRIPTION = { subscription: "message.groups", scope: "groups:history" } as const;
 
+/** Optional bot scopes for one-to-one direct messages with the app, requested only by the direct-message manifest:
+ *  `im:history` receives a person's DM (`message.im`) and reads the DM back when a post is reconciled; `im:write` opens a
+ *  person's DM (`conversations.open`) so an ask or notice can be posted there. */
+export const DIRECT_MESSAGE_SCOPES: readonly string[] = ["im:history", "im:write"];
+
+/** The existing admitted `message` payload arrives from a person's DM with the app through this event. */
+export const DIRECT_MESSAGE_SUBSCRIPTION = { subscription: "message.im", scope: "im:history" } as const;
+
 /** The Slack event payload types the inbound path admits (the `type` gate of ingestDecision). */
 export const ADMITTED_EVENT_TYPES: readonly string[] = ["message", "app_mention", "reaction_added"];
 
 /** Admitted payload type → the Slack bot event to subscribe to, and the scope Slack requires for
  *  it. A subscription name is not always the payload type: `message.channels` delivers payloads
- *  of type `message`. The default subscription is public-channel-only; the private-channel
- *  manifest adds a separate optional subscription. No DM subscription is requested. */
+ *  of type `message`. The default subscription is public-channel-only; the private-channel and
+ *  direct-message manifests each add a separate optional subscription. */
 export const EVENT_SUBSCRIPTIONS: Readonly<Record<string, { subscription: string; scope: string }>> = {
   message: { subscription: "message.channels", scope: "channels:history" },
   app_mention: { subscription: "app_mention", scope: "app_mentions:read" },
