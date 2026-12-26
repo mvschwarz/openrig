@@ -8,7 +8,9 @@ import type { SessionRegistry } from "../domain/session-registry.js";
 import type { DiscoveryRepository } from "../domain/discovery-repository.js";
 import type { EventBus } from "../domain/event-bus.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
-import { observeClaudePaneStartedAt } from "../domain/native-process-lineage.js";
+import { codexProcessArgv, observeClaudePaneStartedAt, observeCodexPaneProcess } from "../domain/native-process-lineage.js";
+import { lstartToMinTs } from "../domain/codex-thread-id.js";
+import { codexHookRanAt, declaresCodexToolHooks, readCodexToolHookStatus, type CodexToolHookStatusInput, type RunningCodexEvidence } from "../domain/codex-tool-hook-status.js";
 import { SeatStatusService } from "../domain/seat-status-service.js";
 import { SeatHandoverService } from "../domain/seat-handover-service.js";
 import { SeatRuntimeSwitchService, askedPlace, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
@@ -267,9 +269,11 @@ seatRoutes.get("/status/:seatRef", async (c) => {
           : { state: "not_applied", requested: { ...limits }, reason: "the seat is not running; the limit applies at its next fresh launch" }
         // No limit stored: nothing is read, so a seat without process_limits is unchanged.
         : null;
+    // #5208: only that the seat declares tool hooks. Where each stands asks Codex, so it has its own route.
+    const codexToolHooks = nodeId && result.status.runtime === "codex" && declaresCodexToolHooks(rigRepo.db, nodeId);
     const channel = c.get("runnerChannel" as never) as RunnerChannel | undefined;
     const nativeTurn = channel && nodeId ? channel.currentTurn(nodeId) : null;
-    return c.json({ ...result.status, ...(channel && nodeId ? { nativeInput: { input: channel.capable(nodeId, "input"), wake: channel.capable(nodeId, "wake"), cancel: channel.capable(nodeId, "cancel"), unresolved: channel.unresolved(nodeId), recovery: "The person operating this seat or its responsible agent can inspect these request IDs and destinations. Evidence from earlier runs does not mean current input is held. A submitted Pi cancellation holds person prompts until its named run emits agent_settled; normal input/wake readiness still applies. Continue retained native words with a new plain prompt in that pane, without resending them. This is distinct from /abort or stopping the seat, is not cancellation proof, and never restores withdrawn approvals. Responsible-agent work uses its ordinary queue route; if no independent agent can act, the person operating this seat can take that step. Explicit manual choice: rig seat stop <seat> --reason <text>. No automatic restart or replay.", target: nativeTurn ? { runId: nativeTurn.runId, nativeTurnId: nativeTurn.nativeTurnId } : null } } : {}), ...(runtimeSwitch ? { runtimeSwitch } : {}), ...(processLimits ? { processLimits } : {}), ...(guard && target ? { typingGuard: {
+    return c.json({ ...result.status, ...(channel && nodeId ? { nativeInput: { input: channel.capable(nodeId, "input"), wake: channel.capable(nodeId, "wake"), cancel: channel.capable(nodeId, "cancel"), unresolved: channel.unresolved(nodeId), recovery: "The person operating this seat or its responsible agent can inspect these request IDs and destinations. Evidence from earlier runs does not mean current input is held. A submitted Pi cancellation holds person prompts until its named run emits agent_settled; normal input/wake readiness still applies. Continue retained native words with a new plain prompt in that pane, without resending them. This is distinct from /abort or stopping the seat, is not cancellation proof, and never restores withdrawn approvals. Responsible-agent work uses its ordinary queue route; if no independent agent can act, the person operating this seat can take that step. Explicit manual choice: rig seat stop <seat> --reason <text>. No automatic restart or replay.", target: nativeTurn ? { runId: nativeTurn.runId, nativeTurnId: nativeTurn.nativeTurnId } : null } } : {}), ...(runtimeSwitch ? { runtimeSwitch } : {}), ...(processLimits ? { processLimits } : {}), ...(codexToolHooks ? { declaresCodexToolHooks: true } : {}), ...(guard && target ? { typingGuard: {
       ...guard.preference(target.nodeId), heldCount: new OutboxHandler(guard.db).heldCount(target.nodeId),
     } } : {}) });
   }
@@ -281,6 +285,37 @@ seatRoutes.get("/status/:seatRef", async (c) => {
     return c.json(result, 400);
   }
   return c.json(result, 404);
+});
+
+/** #5208: where each tool hook a Codex seat declares stands. It starts one short-lived Codex to ask, when a hook is written. */
+seatRoutes.get("/codex-tool-hooks/:seatRef", async (c) => {
+  const rigRepo = c.get("rigRepo" as never) as RigRepository;
+  const result = new SeatStatusService({ rigRepo }).getStatus(localSeatAddress(c.req.param("seatRef")!, rigRepo.db));
+  if (!result.ok) return c.json(result, result.code === "seat_ambiguous" ? 409 : result.code === "seat_ref_required" ? 400 : 404);
+  const { status } = result;
+  const node = rigRepo.db.prepare(`
+    SELECT n.id, n.codex_config_profile, b.tmux_pane FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id
+    WHERE n.rig_id = ? AND n.logical_id = ? ORDER BY n.created_at LIMIT 1
+  `).get(status.rig_id, status.logical_id) as { id: string; codex_config_profile: string | null; tmux_pane: string | null } | undefined;
+  if (!node || status.runtime !== "codex") return c.json({ hooks: [] });
+  const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
+  const readHomes = c.get("codexRunningHomes" as never) as ((pids: number[]) => Promise<ReadonlyMap<number, string>>) | undefined;
+  const target = node.tmux_pane ?? status.current_occupant;
+  // Only the process says which home and options it runs with: the seat's saved ones are for its next launch.
+  const observeCodex = async (): Promise<RunningCodexEvidence | undefined> => {
+    const row = tmux && target ? (await observeCodexPaneProcess({ target, tmux, requireArgv: true }))?.process : undefined;
+    const startedAt = lstartToMinTs(row?.startedAt), argv = row && codexProcessArgv(row), home = row && (await readHomes?.([row.pid]))?.get(row.pid);
+    const activity = (c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined)
+      ?.latestRecorded({ nodeId: node.id, sessionName: status.current_occupant }, (record) => codexHookRanAt(record) !== undefined);
+    return startedAt !== undefined && argv && home ? { startedAt, argv, home, hookRanAt: codexHookRanAt(activity) } : undefined;
+  };
+  return c.json({ hooks: await readCodexToolHookStatus({
+    db: rigRepo.db, nodeId: node.id, cwd: status.launch_cwd, home: status.runtime_home?.home ?? null,
+    running: status.session_status === "running" ? true : status.session_status === "attached" ? "unknown" : false,
+    ...(node.codex_config_profile ? { otherSettings: `the seat's Codex config profile '${node.codex_config_profile}' holds its own trust choices, which OpenRig doesn't read` }
+      : status.runtime_home?.launchWrapper ? { otherSettings: "the seat's launch wrapper may choose another Codex home" } : {}),
+    listHooks: c.get("codexHookList" as never) as CodexToolHookStatusInput["listHooks"], observeCodex,
+  }) ?? [] });
 });
 
 seatRoutes.get("/status/node/:nodeId", (c) => {

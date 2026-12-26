@@ -3281,7 +3281,8 @@ export class RestoreOrchestrator {
             const sourceFiles = contained && !restoreEnvironmentContext ? launchGuidance ?? [] : withContextEntryFloor(replayCtx.resolvedStartupFiles.map((f) => reanchorBuiltinStartupFile(f, undefined, undefined, existsFn)));
             const sourceActions = contained ? [] : replayCtx.startupActions;
             const filteredEntries = sourceEntries.filter((e) => {
-              if (!existsFn(e.absolutePath)) {
+              // A missing tool-hook declaration goes on: the adapter reads "couldn't be read" and keeps the seat's hooks (#5208).
+              if (!existsFn(e.absolutePath) && e.resourceType !== "codex_tool_hooks") {
                 warnings?.push(`Restore: missing projection entry ${e.absolutePath} (skipped)`);
                 return false;
               }

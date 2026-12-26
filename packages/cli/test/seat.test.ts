@@ -148,6 +148,19 @@ describe("seat typing guard commands", () => {
     const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
     expect(JSON.parse(json.logs.join("\n")).nativeInput).toEqual(nativeInput);
   });
+  it("shows where each declared Codex tool hook stands, and what its timing can do (#5208)", async () => {
+    const row = { written: "yes", trusted: "no", enabled: "yes", inEffect: "unknown", detail: "Codex skips it until a person trusts it" };
+    const codexToolHooks = [{ resource: "guards", event: "PreToolUse", matcher: "Bash", command: "guard.sh", ...row },
+      { resource: "guards", event: "PostToolUse", command: "audit.sh", ...row }];
+    const paths: string[] = [];
+    // One fixture answers both reads: the status, and the hooks' own route.
+    const human = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ...STATUS, declaresCodexToolHooks: true, hooks: codexToolHooks } }, paths))
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(paths).toEqual(["/api/seat/status/dev-impl%40seat-rig", "/api/seat/codex-tool-hooks/dev-impl%40seat-rig"]);
+    expect(human.logs).toContain('Codex tool hook "guards" PreToolUse on "Bash" "guard.sh" (runs before the call and can stop it): written yes, trusted no, turned on yes, in effect unknown');
+    expect(human.logs).toContain('Codex tool hook "guards" PostToolUse "audit.sh" (runs after the call and can\'t prevent it): written yes, trusted no, turned on yes, in effect unknown');
+    expect(human.logs).toContain("  Codex skips it until a person trusts it");
+  });
   it("shows the served hook-review reason in human and JSON seat status", async () => {
     const activityState = { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } };
     const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);

@@ -184,7 +184,7 @@ export function codexNetworkDefaultReader(options: CodexNetworkReaderOptions = {
 }
 
 export type CodexConfigurationRead = { ok: true; configRead: unknown; requirementsRead: unknown } | { ok: false; reason: string };
-const unread = (reason: string): CodexConfigurationRead => ({ ok: false, reason });
+const unread = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
 /** A launch that wrote project guidance can reuse any existing response or read it once here. */
 export async function readCodexGuidanceIfNeeded(
@@ -205,6 +205,26 @@ export async function readCodexGuidanceIfNeeded(
 export async function readCodexConfiguration(options: CodexNetworkReaderOptions & {
   cwd: string; args: readonly string[]; configurationOnly?: boolean;
 }): Promise<CodexConfigurationRead> {
+  const answers = await askCodexAppServer(options, [
+    { method: "config/read", params: { includeLayers: true, cwd: options.cwd } },
+    ...(options.configurationOnly ? [] : [{ method: "configRequirements/read", params: {} }]),
+  ]);
+  return answers.ok ? { ok: true, configRead: answers.results[0], requirementsRead: answers.results[1] } : answers;
+}
+
+/** The hooks a Codex started now in `cwd` would find, with Codex's own trust answer for each (`hooks/list`, #5208). It is a
+ *  new process: it says nothing by itself about a Codex that is already running. */
+export async function readCodexHookList(options: CodexNetworkReaderOptions & { cwd: string }): Promise<{ ok: true; list: unknown } | { ok: false; reason: string }> {
+  const answers = await askCodexAppServer({ ...options, args: ["-c", "features.plugins=false", "-c", "features.apps=false"] },
+    [{ method: "hooks/list", params: { cwds: [options.cwd] } }]);
+  return answers.ok ? { ok: true, list: answers.results[0] } : answers;
+}
+
+type CodexAppServerRequest = { method: string; params: Record<string, unknown> };
+type CodexAppServerAnswers = { ok: true; results: unknown[] } | { ok: false; reason: string };
+
+/** Start one `codex app-server`, ask it `requests`, and stop it. */
+async function askCodexAppServer(options: CodexNetworkReaderOptions & { cwd: string; args: readonly string[] }, requests: readonly CodexAppServerRequest[]): Promise<CodexAppServerAnswers> {
   const deadlineMs = options.deadlineMs ?? CODEX_NETWORK_READER_DEADLINE_MS;
   const graceMs = options.graceMs ?? 500;
   const maxOutputBytes = options.maxOutputBytes ?? 4 * 1024 * 1024;
@@ -225,18 +245,18 @@ export async function readCodexConfiguration(options: CodexNetworkReaderOptions 
   } catch (error) {
     return unread(`codex app-server could not start: ${firstLine(error)}`);
   }
-  const decision = await converse(child, cwd, deadlineMs, maxOutputBytes, options.configurationOnly ?? false);
+  const decision = await converse(child, requests, deadlineMs, maxOutputBytes);
   await stopGroup(child, graceMs);
   return decision;
 }
 
-function converse(child: ReturnType<typeof spawn>, cwd: string, deadlineMs: number, maxOutputBytes: number, configurationOnly: boolean): Promise<CodexConfigurationRead> {
+function converse(child: ReturnType<typeof spawn>, requests: readonly CodexAppServerRequest[], deadlineMs: number, maxOutputBytes: number): Promise<CodexAppServerAnswers> {
   return new Promise((resolve) => {
     const answers = new Map<number, Record<string, unknown>>();
     let buffered = "";
     let received = 0;
     let settled = false;
-    const finish = (decision: CodexConfigurationRead) => {
+    const finish = (decision: CodexAppServerAnswers) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
@@ -266,13 +286,12 @@ function converse(child: ReturnType<typeof spawn>, cwd: string, deadlineMs: numb
         if (message.error !== undefined) return finish(unread(`codex app-server returned an error for request ${message.id}`));
         if (message.id === 1) {
           send({ method: "initialized", params: {} });
-          send({ id: 2, method: "config/read", params: { includeLayers: true, cwd } });
-          if (!configurationOnly) send({ id: 3, method: "configRequirements/read", params: {} });
+          requests.forEach((request, index) => send({ id: index + 2, ...request }));
           continue;
         }
         answers.set(message.id, message);
-        if (answers.has(2) && (configurationOnly || answers.has(3))) {
-          return finish({ ok: true, configRead: answers.get(2)?.result, requirementsRead: answers.get(3)?.result });
+        if (requests.every((_, index) => answers.has(index + 2))) {
+          return finish({ ok: true, results: requests.map((_, index) => answers.get(index + 2)?.result) });
         }
       }
     });

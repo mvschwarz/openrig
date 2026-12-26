@@ -456,10 +456,71 @@ Recognized runtime resource types:
 - `claude_mcp_fragment` — merge a JSON object into `<cwd>/.mcp.json`.
 - `claude_activity_hooks` — add OpenRig's activity hooks to each managed Claude launch's own settings, not `<cwd>/.claude/settings.local.json`.
 - `codex_config_fragment` — upsert a TOML fragment into `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) inside an OpenRig-managed block.
+- `codex_tool_hooks` — add the declared `PreToolUse` and `PostToolUse` hooks to `$CODEX_HOME/config.toml`. See "Codex tool hooks".
 
 Unknown runtime resource types are still copied to the Claude or Codex runtime extension directory for agent-visible context.
 
 The `omp-tui` adapter loads native OMP extensions and selected portable plugin skills. It writes managed guidance under the seat’s private agent directory.
+
+#### Codex tool hooks
+
+A `codex_tool_hooks` resource (`runtime: codex`) is a JSON file with the hooks a Codex seat wants on tool calls:
+
+```yaml
+resources:
+  runtime_resources:
+    - { id: guards, path: hooks/guards.json, runtime: codex, type: codex_tool_hooks }
+profiles:
+  default:
+    uses:
+      runtime_resources: [guards]
+```
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "/opt/team/guard.sh", "timeout": 10, "onFailure": "block" }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "/opt/team/audit.sh" }] }
+    ]
+  }
+}
+```
+
+- **Timing.** `PreToolUse` runs before the tool call and can stop it. `PostToolUse` runs after the call and can't prevent
+  one that already happened. Codex doesn't run `PreToolUse` for every kind of tool call, so check the ones you rely on.
+- **Failure.** Without `onFailure: "block"`, Codex continues the call when a `PreToolUse` hook crashes or times out.
+- **Fields.** A group has `matcher` and `hooks` (each handler is written as its own group, since Codex trusts and turns off
+  each one separately); a handler has `type: command`, `command`, `timeout` (seconds),
+  `statusMessage` and `onFailure`. Any other field, event or a trust record is refused, since Codex ignores a field it
+  doesn't know. A declaration that is refused, or can't be added without changing something else in `config.toml`, isn't
+  written: the launch warns and continues.
+- **Trust.** OpenRig never trusts a declared hook or turns one back on. Codex skips a new or edited hook until a person
+  trusts it in Codex, and its startup review can hold an unattended launch until someone answers it.
+- **Scope.** A seat's hooks go into its Codex home. Seats without their own `CODEX_HOME` share one, so every Codex session
+  using that home, the person's included, reads them. Give the seat its own `CODEX_HOME` to keep them to it.
+- **Changes.** A new launch adds new hooks after the existing ones, replaces an edited one where it is, and removes one no
+  seat in that home declares any more. A person's "off" stays with a hook that keeps its command and matcher. When an "off"
+  hook leaves, or changes either, the launch's other new hooks for that event start off too, since one of them may be it:
+  turn on the ones you want in Codex. A resume or in-place restart leaves the hooks as they are. So does a launch that can't
+  read a declaration, or whose removal would move the choices a `<profile>.config.toml` there keeps.
+  Moving a seat to Codex stops at Codex's review until the new hook is trusted in that home; trust it, then move the seat again. A seat that is removed, or moves to another runtime
+  or Codex home, leaves its hooks in the old home until you delete them. OpenRig records what it wrote in
+  `.openrig-tool-hooks.json` beside `config.toml`; hooks you wrote yourself are never changed. The
+  `runtime.codex.hooks_enabled` setting covers OpenRig's own activity hooks, not these.
+
+`rig seat status <seat>` (and `--json`, as `codexToolHooks`) shows for each declared hook, asking Codex as it runs:
+
+| Field | `yes` means | Otherwise |
+|-------|-------------|-----------|
+| `written` | the hook is in the seat home's `config.toml` as declared | `unknown` when the file can't be read |
+| `trusted`, `enabled` | Codex itself (`hooks/list`, for a session started now) reports it trusted, and not turned off | `unknown` when Codex can't be asked or doesn't list it, and for a seat with a Codex config profile or a launch wrapper |
+| `inEffect` | the above, and the seat's running Codex uses that home, with no option that changes its hooks, started after `config.toml` last changed, and has run one of OpenRig's own hooks since, so nothing else turned its hooks off | `no` when the same evidence shows it was skipped or the seat isn't running; else `unknown` |
+
+`inEffect: yes` means the seat's Codex loaded the hook. It isn't proof that the hook has run, or that its command does what
+you want. It stays `unknown` until the seat's first turn, and for a seat without OpenRig's activity hooks.
 
 #### Following Claude fragments
 
