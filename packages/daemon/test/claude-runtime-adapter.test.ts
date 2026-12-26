@@ -2160,7 +2160,7 @@ describe("Claude Code runtime adapter", () => {
         // finds no Claude, so the resume goes on. At the prompt, the pinned Claude is answered. A replacement with the same
         // executable and conversation is not: readiness rejects it, and so does the check before the key.
         // Red (an Enter for the replacement) when that check takes the conversation alone as this launch's.
-        it.each([["the Claude this launch pinned is answered", 12, true], ["a replacement of it is not: main's result, no Enter", 13, false]] as const)(
+        it.each([["the Claude this launch pinned is answered", 12, true], ["a replacement of it is not: no Enter, and the wait times out", 13, false]] as const)(
           "%s", async (_label, atPrompt, answered) => {
             const headerless = "Restored conversation\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
             let listings = 0;
@@ -2172,7 +2172,7 @@ describe("Claude Code runtime adapter", () => {
               expect(result).toMatchObject({ ok: true });
               expect((tmux.sendKeys as ReturnType<typeof vi.fn>).mock.calls.slice(1).map(call => call[1][0])).toContain("Enter");
             } else {
-              // Main's result, with the process this launch pinned.
+              // The timed-out result, with the process this launch pinned.
               expect(result).toEqual({ ...timedOut, launchedProcess: { pid: 12, startedAt } });
               expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
             }
