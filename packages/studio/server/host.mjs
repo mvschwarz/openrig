@@ -220,6 +220,15 @@ export function rootsOf(c, env = process.env) {
   const r = c?.roots;   // a plain object of names to folders; anything else names none, and a non-text folder is left out
   return r && typeof r === "object" && !Array.isArray(r) ? Object.fromEntries(Object.entries(r).filter(([, p]) => typeof p === "string" && p).map(([id, p]) => [id, abs(p)])) : {};
 }
+/** The config's mirrors of other machines' folders: "m:<machine>:<folder>" -> a folder here (absolute; "~" is the home folder), which
+ *  Files serves that machine's same files from (machinefiles raw). Anything that isn't a paired folder id or a folder name is left out.
+ *  @param {any} c */
+export function mirrorsOf(c, env = process.env) {
+  const home = env.HOME ?? "", m = c?.mirrors;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return {};
+  return Object.fromEntries(Object.entries(m).filter(([id, p]) => /^m:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:[^:\x00-\x1f\x7f]{1,120}$/.test(id) && typeof p === "string" && p)
+    .map(([id, p]) => [id, path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p))]));
+}
 /** studio-host's arguments: its private socket, who made an edit from this host, each Files root, and --versioned <folder> for each
  *  versioned root id that is one of these roots (an id that isn't is skipped, never a folder of its own).
  *  @param {{ socket: string, roots: Record<string, string>, versioned?: string[] }} o */
@@ -267,6 +276,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     ...(c.agentRigs === "all" ? { agentRigs: "all" } : {}),
     appsRoot: c.appsRoot ? abs(c.appsRoot) : null,
     roots: rootsOf(c, env),
+    // Mirrors of other machines' folders here ("m:<machine>:<folder>" -> a folder): their same files are served from here (mirrorsOf).
+    mirrors: mirrorsOf(c, env),
     // Files roots whose saves are versioned in git by studio-host (Writing): root ids from roots. Each is passed as --versioned <its
     // folder>; none by default, so no flag. An older studio-host ignores the flag and keeps .files-backups, as every other root does.
     versioned: Array.isArray(c.versioned) ? [...new Set(c.versioned.filter((/** @type {unknown} */ id) => typeof id === "string" && id))] : [],
@@ -3511,9 +3522,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       // A paired machine's shared folder ("m:<machine>:<folder>") through the files bridge, used as this machine's own folders are: tree,
       // read (and an earlier version by ?rev=), versions, the bytes, and a save (places/machinefiles.mjs, through this Core and its
-      // host link to that machine's Core). A save names who made it, from this Studio's sign-in, as a save here does. Search and pages
-      // stay each machine's own.
+      // host link to that machine's Core). A save names who made it, from this Studio's sign-in, as a save here does. Search stays each
+      // machine's own.
       const mfAt = machineRootOf(url.searchParams.get("root") ?? ""), mfRoot = mfAt ? String(url.searchParams.get("root")) : null;
+      // Another machine's page at its own address (page/<m:root>/<path>, as this machine's pages are): the same bytes as its raw, so the
+      // page's relative links (style.css, img/a.png) land beside it on that machine. Read only; its HTML is sandboxed as any foreign bytes.
+      const mfPage = (() => {
+        if (!p.startsWith("/api/studio/files/page/")) return null;
+        try { const segs = p.slice("/api/studio/files/page/".length).split("/").map(decodeURIComponent), at = machineRootOf(segs[0] ?? "");
+          return at ? { at, root: String(segs[0]), rel: segs.slice(1).join("/") } : null; } catch { return null; }
+      })();
+      if (mfPage) {
+        const mf = await placeFor("machinefiles");
+        if (req.method !== "GET" || typeof mf !== "function") return json(res, req.method !== "GET" ? 405 : 404, { ok: false, why: "That isn't in this machine's files." });
+        const asRaw = Object.create(req, { url: { value: `/api/studio/files/raw?${new URLSearchParams({ root: mfPage.root, path: mfPage.rel })}` } });
+        const done = await mf(asRaw, res, { path: `/${encodeURIComponent(mfPage.at.machine)}/raw`, daemon: mfCore, json: (code, obj) => json(res, code, obj), bytes: (r, rel) => sendBytes(res, r, rel, { foreign: true }),
+          mirror: cfg.mirrors?.[mfPage.root] ?? null,
+          noBytes: (/** @type {number} */ status) => { res.writeHead(status, SEC); res.end(); } });
+        if (done !== false) return;
+        return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
+      }
       // A save names its folder in its body: read it once here, and hand it on to this machine's Files when it isn't another machine's.
       let writeBody;
       if (p === "/api/studio/files/write" && req.method === "POST") {
@@ -3537,6 +3565,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const mf = await placeFor("machinefiles"), machine = mfAt.machine;
         if (req.method !== "GET" || typeof mf !== "function") return json(res, req.method !== "GET" ? 405 : 404, { ok: false, why: "That isn't in this machine's files." });
         const done = await mf(req, res, { path: `/${encodeURIComponent(machine)}/${mfVerb}`, daemon: mfCore, json: (code, obj) => json(res, code, obj), bytes: (r, rel) => sendBytes(res, r, rel, { foreign: true }),
+          mirror: mfVerb === "raw" && mfRoot ? cfg.mirrors?.[mfRoot] ?? null : null,
           noBytes: (/** @type {number} */ status) => { res.writeHead(status, SEC); res.end(); } });
         if (done !== false) return;
       }
@@ -4047,7 +4076,37 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
 
 /** One file's bytes, from a Files answer (this machine's studio-host, or a paired machine's through Core), with its own type and Range,
  *  and the sandbox every team-made page or picture opens in. @param {any} res @param {Response} r @param {string} rel */
+/** Another machine's bytes are typed here, from the file's name, never as that machine's answer says: a page shows as a page (Core answers
+ *  html, css and js as text/plain), and nothing it sends (its type, its policy, its sniffing header) decides how this Studio's origin runs
+ *  it. Anything unknown is bytes. */
+const FOREIGN_TYPE = Object.freeze({
+  html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8", json: "application/json; charset=utf-8", txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8",
+  csv: "text/plain; charset=utf-8", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+  webp: "image/webp", avif: "image/avif", ico: "image/x-icon", bmp: "image/bmp", mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm",
+  mov: "video/quicktime", ogv: "video/ogg", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg", flac: "audio/flac", pdf: "application/pdf",
+  woff: "font/woff", woff2: "font/woff2",
+});
+/** A picture, film, sound or PDF: shown by the browser's own viewer, which a sandbox would stop (a PDF's viewer most of all). */
+const FOREIGN_MEDIA = /^(image\/(?!svg)|video\/|audio\/|application\/pdf$)/;
+/** Another machine's file, as this Studio sends it: its type from its name, nosniff (SEC), and this Studio's own sandbox. A page's scripts,
+ *  forms and dialogs run in an opaque origin, never as this Studio (no allow-same-origin); anything else that isn't a picture, film, sound
+ *  or PDF is sandboxed bare. Only its length and range headers are kept from the far answer. @param {any} res @param {any} r @param {string} rel */
+function sendForeignBytes(res, r, rel) {
+  const h = passHeaders(r, ["content-length", "content-range", "accept-ranges"]);
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(rel)?.[1] ?? "").toLowerCase();
+  const type = Object.hasOwn(FOREIGN_TYPE, ext) ? FOREIGN_TYPE[/** @type {keyof typeof FOREIGN_TYPE} */ (ext)] : "application/octet-stream";
+  h["content-type"] = type;
+  if (/^text\/html/.test(type)) h["content-security-policy"] = "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'";
+  else if (!FOREIGN_MEDIA.test(type)) h["content-security-policy"] = "sandbox; frame-ancestors 'self'";
+  const base = String(rel).split("/").filter(Boolean).at(-1) ?? "";
+  if (base) h["content-disposition"] = inlineDisposition(base);
+  res.writeHead(r.status, { ...SEC, ...h });
+  return pipeBody(res, r.body);
+}
+
 async function sendBytes(res, r, rel, { foreign = false } = {}) {
+  if (foreign) return sendForeignBytes(res, r, rel);
   const h = passHeaders(r, ["content-type", "content-length", "content-range", "accept-ranges", "content-security-policy", "x-content-type-options"]);
   // Older studio-host exports use octet-stream for PDFs. Keep the byte/range stream, but require the browser's PDF parser (never HTML).
   if (/\.pdf$/i.test(rel)) h["content-type"] = "application/pdf";
@@ -4093,11 +4152,19 @@ export async function readCapped(body, max) {
  *  only: its headers are out, so the connection closes and the browser sees a cut-off answer; nothing is thrown. A reader that leaves
  *  first cancels the fetch. @param {any} res @param {ReadableStream<Uint8Array>} body */
 export async function pipeBody(res, body) {
-  const rd = body.getReader();
+  // No body (a 416, a 204): the answer is its headers, and it ends. A body that can't be read (already read, locked) ends this answer
+  // too: once the headers are out, nothing here may leave it open.
+  if (!body) { res.end(); return; }
+  let rd; try { rd = body.getReader(); } catch { res.destroy(); return; }
   const leave = () => { rd.cancel().catch(() => {}); };
   res.once("close", leave);
   try {
-    for (;;) { const { done, value } = await rd.read(); if (done) break; res.write(value); }
+    // Only as fast as the reader takes it: a reader that stops never makes this hold the rest of the body in memory.
+    for (;;) {
+      if (res.destroyed) return;
+      const { done, value } = await rd.read(); if (done) break;
+      if (!res.write(value)) await new Promise((ok) => { const go = () => { res.off("drain", go); res.off("close", go); ok(undefined); }; res.once("drain", go); res.once("close", go); });
+    }
     res.end();
   } catch { res.destroy(); } finally { res.off("close", leave); }
 }

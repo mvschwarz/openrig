@@ -157,3 +157,169 @@ test("Markdown from another machine never resolves its paths against this Studio
   const files = fs.readFileSync(new URL("../web/places/files/index.mjs", import.meta.url), "utf8");
   assert.match(files, /markdown\(r\.text \?\? "", \{ ctx, \.\.\.\(mr \? \{ localFiles: false, appLinks: false \} : \{ file: \{ root, path \} \}\), signal \}\)/);
 });
+
+test("resolve: an absolute path an agent on that machine wrote becomes its shared folder and the path there; never the folder's own path", async () => {
+  const { call } = setup((p) => {
+    if (p.startsWith("/api/files/roots?host=laptop")) return { status: 200, body: { roots: [{ name: "home", path: "/home/rosa" }, { name: "work", path: "/home/rosa/work/" }] } };
+    if (p.startsWith("/api/files/list?root=work&path=app&host=laptop")) return { status: 200, body: { entries: [{ name: "limits.ts", type: "file" }, { name: "lib", type: "dir" }, { name: "my file.ts", type: "file" }] } };
+    if (p.startsWith("/api/files/list?root=work&path=&host=laptop")) return { status: 200, body: { entries: [{ name: "app", type: "dir" }] } };
+    if (p.includes("host=old")) return { status: 403, body: { error: "read_through_path_not_allowed" } };
+    return { status: 404, body: { error: "not_found" } };
+  });
+  const r = await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app/limits.ts")}`);
+  assert.deepEqual(r.body, { ok: true, file: { root: "m:laptop:work", path: "app/limits.ts" } }, "the most specific shared folder");
+  assert.doesNotMatch(JSON.stringify(r), /\/home\/rosa/);
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app/lib/")}&entry=1`)).body, { ok: true, file: { root: "m:laptop:work", path: "app/lib" }, dir: true }, "a folder, when markdown asks for one");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app/lib")}`)).body, { ok: false }, "a folder not asked for is no file (as home's Files: never a file link)");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work")}`)).body, { ok: false }, "nor a shared folder itself");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app/limits.ts#L42")}`)).body, { ok: true, file: { root: "m:laptop:work", path: "app/limits.ts" } }, "an #anchor is dropped (markdown adds it back)");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app/my%20file.ts")}`)).body, { ok: true, file: { root: "m:laptop:work", path: "app/my file.ts" } }, "%-escapes decoded, as home's Files reads them");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app\\limits.ts")}`)).body, { ok: false }, "a backslash is refused");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app/gone.ts")}`)).body, { ok: false }, "not there: no file");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/../../etc/passwd")}`)).body, { ok: false }, "normalized outside every shared folder");
+  assert.deepEqual((await call("/laptop/resolve?target=limits.ts")).body, { ok: false }, "a relative name isn't looked up here");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app/limits.ts:2")}`)).body, { ok: true, file: { root: "m:laptop:work", path: "app/limits.ts" } }, "a source line (:2) is dropped when no file has that exact name");
+  assert.deepEqual((await call(`/laptop/resolve?target=${encodeURIComponent("/home/rosa/work/app/limits.ts:2:7")}`)).body, { ok: true, file: { root: "m:laptop:work", path: "app/limits.ts" } }, "and a line and column");
+  assert.equal((await call(`/old/resolve?target=${encodeURIComponent("/x/y")}`)).status, 409, "an older Core is said as before");
+});
+
+// A film from another machine plays: an open-ended range (a browser's video starts with bytes=0-) asks that machine for one bounded chunk,
+// and the 206 says which part came (Core's own Content-Range), so the player asks for the next part itself. The read-through moves about
+// 1 MB a second and gives up at 30 s, so a whole film would never arrive. A read that's too slow says so, naming the machine; it never says
+// the file isn't there.
+test("another machine's bytes: an open-ended range is one bounded chunk; a slow, unreachable or older read is said as that, never 'not found'", async () => {
+  const RAW_CHUNK = 2 * 1024 * 1024;
+  const h = createMachineFiles({ machines: MACHINES });
+  let answer = () => new Response("part", { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-3/64000000" } });
+  const asked = [];
+  const daemon = { get: async () => ({ status: 404, body: {} }), raw: async (p, headers) => { asked.push(headers?.range ?? null); return answer(); } };
+  const call = async (range) => { let out; const url = "/laptop/raw?root=m%3Alaptop%3Afilms&path=reel.mp4";
+    await h({ method: "GET", url, headers: range ? { range } : {} }, null, { path: "/laptop/raw", daemon, json: (status, body) => { out = { status, body }; },
+      bytes: async (r) => { out = { status: r.status, range: r.headers.get("content-range") }; }, noBytes: (status) => { out = { status }; } }); return out; };
+  assert.deepEqual(await call("bytes=0-"), { status: 206, range: "bytes 0-3/64000000" });
+  assert.equal(asked.at(-1), `bytes=0-${RAW_CHUNK - 1}`, "bytes=0- asks for one chunk");
+  await call("bytes=30000000-"); assert.equal(asked.at(-1), `bytes=30000000-${30000000 + RAW_CHUNK - 1}`);
+  await call("bytes=0-99"); assert.equal(asked.at(-1), "bytes=0-99", "a bounded range goes as it came");
+  await call("bytes=-500"); assert.equal(asked.at(-1), "bytes=-500", "and the file's last bytes too");
+  await call(null); assert.equal(asked.at(-1), null, "a whole read (a download) asks for the whole file");
+  // The read-through gave up (its 502, failure class unreachable, timed out): 504, naming the machine.
+  const failed = (status, body) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  answer = failed(502, { error: "remote_read_failed", failureClass: "unreachable", detail: "remote read timed out after 30000ms" });
+  assert.deepEqual(await call(null), { status: 504, body: { ok: false, why: "This file took too long to come from Rosa's laptop. A film plays a part at a time; a whole download this big doesn't fit yet." } });
+  answer = failed(502, { error: "remote_read_failed", failureClass: "unreachable", detail: "connect ECONNREFUSED" });
+  assert.deepEqual(await call("bytes=0-"), { status: 503, body: { ok: false, why: "Rosa's laptop couldn't be reached just now." } });
+  answer = failed(403, { error: "read_through_path_not_allowed" });
+  assert.deepEqual(await call("bytes=0-"), { status: 409, body: { ok: false, why: "Rosa's laptop's files need a newer OpenRig on this machine or on Rosa's laptop." } });
+  answer = failed(404, { error: "not_found" });
+  assert.deepEqual(await call("bytes=0-"), { status: 404 }, "really not there: as before");
+  assert.equal((await import("../server/places/machinefiles.mjs")).RAW_CHUNK, RAW_CHUNK, "the part, about 3-6 s of the read-through");
+});
+
+// Safari and an iPhone ask a film with bounded ranges, often the whole file at once (bytes=0-<size-1>): any range longer than one part
+// is asked as one part from its start too, and the 206's true Content-Range is what the player follows. A start past the end is that
+// machine's 416, passed on; any other failure that isn't its own 404 is said as not reached, so a 404 is only that machine's "no".
+test("another machine's bytes: a bounded range longer than one part is one part from its start; a 416 passes on; other failures aren't 'not found'", async () => {
+  const RAW_CHUNK = 2 * 1024 * 1024;
+  const h = createMachineFiles({ machines: MACHINES });
+  let answer = () => new Response("part", { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-3/64000000" } });
+  const asked = [];
+  const daemon = { get: async () => ({ status: 404, body: {} }), raw: async (p, headers) => { asked.push(headers?.range ?? null); return answer(); } };
+  const call = async (range) => { let out; const url = "/laptop/raw?root=m%3Alaptop%3Afilms&path=reel.mp4";
+    await h({ method: "GET", url, headers: range ? { range } : {} }, null, { path: "/laptop/raw", daemon, json: (status, body) => { out = { status, body }; },
+      bytes: async (r) => { out = { status: r.status, range: r.headers.get("content-range") }; }, noBytes: (status) => { out = { status }; } }); return out; };
+  await call("bytes=0-63999999"); assert.equal(asked.at(-1), `bytes=0-${RAW_CHUNK - 1}`, "Safari's whole-file range: one part from 0");
+  await call("bytes=10000000-63999999"); assert.equal(asked.at(-1), `bytes=10000000-${10000000 + RAW_CHUNK - 1}`);
+  await call(`bytes=0-${RAW_CHUNK - 1}`); assert.equal(asked.at(-1), `bytes=0-${RAW_CHUNK - 1}`, "exactly one part goes as it came");
+  await call("bytes=0-1"); assert.equal(asked.at(-1), "bytes=0-1", "Safari's first probe goes as it came");
+  answer = () => new Response(null, { status: 416, headers: { "content-range": "bytes */64000000" } });
+  assert.deepEqual(await call("bytes=70000000-"), { status: 416, range: "bytes */64000000" }, "a start past the end: that machine's 416");
+  answer = () => new Response("<html>bad gateway</html>", { status: 500, headers: { "content-type": "text/html" } });
+  assert.deepEqual(await call("bytes=0-"), { status: 503, body: { ok: false, why: "Rosa's laptop couldn't be reached just now." } }, "never 'not found'");
+});
+
+// A Studio that keeps a mirror of another machine's folder (cfg.mirrors, m:<machine>:<folder> -> a folder here) serves that machine's
+// file from the mirror when the copy is the same file (the size and change time that machine lists for it now), with Range; anything
+// else reads through as before. A path is looked for only inside the mirror. Invented files.
+test("another machine's bytes from this Studio's mirror: served here when the copy matches, read through when it doesn't, never outside the mirror", async (t) => {
+  const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-mirror-")); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const mirror = path.join(root, "writing"), outside = path.join(root, "outside");
+  fs.mkdirSync(path.join(mirror, "assets"), { recursive: true }); fs.mkdirSync(outside);
+  const film = path.join(mirror, "assets", "lib-r3.mp4"); fs.writeFileSync(film, "0123456789abcdef");
+  const when = new Date("2026-12-20T10:00:00.000Z"); fs.utimesSync(film, when, when);
+  fs.writeFileSync(path.join(outside, "secret.txt"), "not shared"); fs.symlinkSync(path.join(outside, "secret.txt"), path.join(mirror, "assets", "link.txt"));
+  let listed = [{ name: "lib-r3.mp4", type: "file", size: 16, mtime: "2026-12-20T10:00:00.000Z" }, { name: "link.txt", type: "file", size: 10, mtime: "2026-12-20T10:00:00.000Z" }];
+  const raws = [], lists = [];
+  const daemon = { get: async (p) => { if (p.startsWith("/api/files/list?")) { lists.push(p); return { status: 200, body: { entries: listed } }; } return { status: 404, body: {} }; },
+    raw: async (p, headers) => { raws.push([p, headers?.range ?? null]); return new Response("far", { status: 200, headers: { "content-type": "video/mp4" } }); } };
+  const h = createMachineFiles({ machines: MACHINES, mirrorListMs: 0 });
+  const call = async (p, range, m = mirror) => { let out; const url = `/laptop/raw?root=m%3Alaptop%3Awriting&path=${encodeURIComponent(p)}`;
+    await h({ method: "GET", url, headers: range ? { range } : {} }, null, { path: "/laptop/raw", daemon, mirror: m, json: (status, body) => { out = { status, body }; },
+      bytes: async (r, rel) => { out = { status: r.status, range: r.headers.get("content-range"), length: r.headers.get("content-length"), body: await r.text(), rel }; },
+      noBytes: (status) => { out = { status }; } }); return out; };
+  // The same file: served from the mirror, with Range, and nothing asked of that machine but its listing.
+  assert.deepEqual(await call("assets/lib-r3.mp4", "bytes=4-7"), { status: 206, range: "bytes 4-7/16", length: "4", body: "4567", rel: "assets/lib-r3.mp4" });
+  assert.deepEqual(await call("assets/lib-r3.mp4"), { status: 200, range: null, length: "16", body: "0123456789abcdef", rel: "assets/lib-r3.mp4" });
+  assert.equal(raws.length, 0, "no bytes read through");
+  assert.ok(lists.every((p) => p === "/api/files/list?root=writing&path=assets&host=laptop"), lists.join(" | "));
+  assert.equal((await call("assets/lib-r3.mp4", "bytes=99-")).status, 416, "a start past the copy's end");
+  // That machine keeps finer times than a copy may (nanoseconds there, whole seconds here): the same second is the same file.
+  listed = [{ name: "lib-r3.mp4", type: "file", size: 16, mtime: "2026-12-20T10:00:00.789Z" }];
+  assert.equal((await call("assets/lib-r3.mp4", "bytes=0-3")).body, "0123", "a sub-second time there against a whole-second copy");
+  assert.equal(raws.length, 0);
+  // A different size or change time there: that machine's own bytes, as before.
+  listed = [{ name: "lib-r3.mp4", type: "file", size: 17, mtime: "2026-12-20T10:00:00.000Z" }];
+  assert.equal((await call("assets/lib-r3.mp4", "bytes=0-")).body, "far"); assert.equal(raws.at(-1)[1], `bytes=0-${2 * 1024 * 1024 - 1}`, "and as long a part as before");
+  listed = [{ name: "lib-r3.mp4", type: "file", size: 16, mtime: "2026-12-21T10:00:00.000Z" }];
+  assert.equal((await call("assets/lib-r3.mp4")).body, "far");
+  // Not in the mirror, or not listed there: read through.
+  listed = [];
+  assert.equal((await call("assets/lib-r3.mp4")).body, "far", "not listed there now");
+  assert.equal((await call("assets/other.mp4")).body, "far", "no copy here");
+  // Never outside the mirror: a link out of it, or a path that climbs out, is never served from here.
+  listed = [{ name: "link.txt", type: "file", size: 10, mtime: "2026-12-20T10:00:00.000Z" }];
+  const n = raws.length;
+  const viaLink = await call("assets/link.txt");
+  assert.notEqual(viaLink.body, "not shared", "a link out of the mirror is never followed"); assert.equal(raws.length, n + 1, "read through instead");
+  const up = await call("../outside/secret.txt");
+  assert.notEqual(up.body, "not shared"); assert.equal(up.status, 404, "a path that climbs out of the folder is refused");
+  // No mirror: exactly as before.
+  const before = raws.length;
+  assert.equal((await call("assets/lib-r3.mp4", null, undefined)).body, "far"); assert.equal(raws.length, before + 1);
+});
+
+// The mirror's check, taken further: one machine's listing never answers for another's copy; only a plain file there is
+// ever served from a copy (a link there is that machine's Core's call: it reads through); a copy that can't be opened here reads
+// through, never a broken answer; one folder is one listing however its path is spelled.
+test("the mirror check: per machine, plain files only, an unreadable copy reads through, one listing per folder", async (t) => {
+  const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+  const when = new Date("2026-12-20T10:00:00.000Z"), iso = when.toISOString();
+  const put = (f, s) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, s); fs.utimesSync(f, when, when); };
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "mf-mirror2-")); t.after(() => { try { fs.chmodSync(path.join(d, "C", "locked.txt"), 0o600); } catch {} fs.rmSync(d, { recursive: true, force: true }); });
+  const TWO = { machines: async () => ({ machines: [{ id: "a", name: "A" }, { id: "b", name: "B" }, { id: "c", name: "C" }] }) };
+  const run = async (h, daemon, machine, p, mirror) => { let out; const url = `/${machine}/raw?root=m%3A${machine}%3Awriting&path=${encodeURIComponent(p)}`;
+    await h({ method: "GET", url, headers: {} }, null, { path: `/${machine}/raw`, daemon, mirror, json: (status, body) => { out = { status, body }; },
+      bytes: async (r) => { out = { status: r.status, body: await r.text().catch((e) => `ERR ${e.code}`) }; }, noBytes: (status) => { out = { status }; } }); return out; };
+  // Two machines each mirroring a folder named "writing": B's copy is never served on A's listing.
+  put(path.join(d, "A/x.txt"), "AAAA"); put(path.join(d, "B/x.txt"), "OLDB");
+  const daemon = { get: async (p) => ({ status: 200, body: { entries: p.includes("host=a") ? [{ name: "x.txt", type: "file", size: 4, mtime: iso }] : [] } }), raw: async () => new Response("FAR") };
+  const h = createMachineFiles({ machines: TWO });
+  assert.equal((await run(h, daemon, "a", "x.txt", path.join(d, "A"))).body, "AAAA");
+  assert.equal((await run(h, daemon, "b", "x.txt", path.join(d, "B"))).body, "FAR", "B doesn't list it: read through, never A's listing");
+  // A link in that machine's folder (listed as "other", with its target's size and time): never served from a copy that holds its content.
+  put(path.join(d, "S/n.txt"), "SECRET");
+  const other = { get: async () => ({ status: 200, body: { entries: [{ name: "n.txt", type: "other", size: 6, mtime: iso }] } }), raw: async () => new Response("{}", { status: 403 }) };
+  assert.notEqual((await run(createMachineFiles({ machines: TWO }), other, "a", "n.txt", path.join(d, "S"))).body, "SECRET");
+  // A copy this Studio can't open: read through.
+  if (process.getuid?.() !== 0) {
+    put(path.join(d, "C/locked.txt"), "AAAA"); fs.chmodSync(path.join(d, "C/locked.txt"), 0);
+    const locked = { get: async () => ({ status: 200, body: { entries: [{ name: "locked.txt", type: "file", size: 4, mtime: iso }] } }), raw: async () => new Response("far") };
+    assert.equal((await run(createMachineFiles({ machines: TWO }), locked, "a", "locked.txt", path.join(d, "C"))).body, "far");
+  }
+  // One folder, many spellings of its path: one listing.
+  put(path.join(d, "P/s/x.txt"), "AAAA"); let n = 0;
+  const count = { get: async () => { n++; return { status: 200, body: { entries: [] } }; }, raw: async () => new Response("far") };
+  const hp = createMachineFiles({ machines: TWO });
+  for (let i = 1; i <= 20; i++) await run(hp, count, "a", `s${"/.".repeat(i)}/x.txt`, path.join(d, "P"));
+  assert.equal(n, 1, `${n} listings for one folder`);
+});

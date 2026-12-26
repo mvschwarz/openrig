@@ -114,7 +114,25 @@ async function bodyHtml(text, ctx, signal) { try { return await markdown(withPat
 // Another machine's card names files on THAT machine, which home's Files would resolve to a home file of the same path. So its
 // body and evidence resolve no local file (they read 'not available'), bare paths aren't turned into links, and outside links still open.
 const elsewhere = (ctx) => ({ ...ctx, api: async () => ({ ok: false }) });
-const remoteBodyHtml = async (text, ctx, signal) => { try { return await markdown(String(text ?? ""), { ctx: elsewhere(ctx), signal, appLinks: false, quiet: true }); } catch { return textHtml(text); } };
+// Another machine's card body: a path it names (a link, or a bare absolute path) is looked up in the folders THAT machine shares (onMachine,
+// below), never home's, so it opens that machine's file; without the machine known, nothing resolves (elsewhere).
+export const remoteBodyHtml = async (text, ctx, signal, machine = "") => { try { return await markdown(machine ? withPaths(String(text ?? "")) : String(text ?? ""), { ctx: machine ? onMachine(ctx, machine, { asked: 0, sure: 0 }) : elsewhere(ctx), signal, appLinks: false, quiet: true }); } catch { return textHtml(text); } };
+// The owner's answer on another machine's card: a path it names on THAT machine (a link, or a bare absolute path) is looked up in the
+// folders that machine shares (machinefiles resolve), never home's, and opens in the drawer beside the card. A relative name stays as words
+// (that agent's working folder isn't known here).
+// `seen` counts the lookups and the ones that got a real yes or no (the route's own answer); a machine that couldn't be reached, or a
+// lookup still out when the answer was drawn, isn't a no, so the caller draws that answer again on the next read.
+const onMachine = (/** @type {any} */ ctx, /** @type {string} */ machine, /** @type {{ asked: number, sure: number }} */ seen) => ({ ...ctx, api: async (/** @type {string} */ u, /** @type {any} */ o) => {
+  if (!String(u).startsWith("/api/studio/files/resolve")) return { ok: false };
+  // entry: markdown asks for a folder only where its words name one (a trailing slash, a bare path with no extension); passed on, so that
+  // machine answers a folder only then, as home's Files does.
+  const qs = new URL(String(u), "http://x").searchParams, target = qs.get("target") ?? "";
+  if (!target.startsWith("/")) return { ok: false };
+  seen.asked += 1;
+  const res = await ctx.api(`/api/places/machinefiles/${encodeURIComponent(machine)}/resolve?target=${encodeURIComponent(target)}${qs.get("entry") === "1" ? "&entry=1" : ""}`, o);
+  if (res?.ok === true || (res?.ok === false && res.status === undefined && !res.why)) seen.sure += 1;
+  return res;
+} });
 // The collapsed card's one line is plain text: Markdown's marks are dropped, never shown raw.
 export const plainPreview = (line) => String(line ?? "")
   .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
@@ -1058,7 +1076,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     const prepare = async () => {
       opened = r.open ? lists().shown.find((i) => keyOf(i) === r.open) : null;
-      const there = opened?.machine ?? "", render1 = there ? remoteBodyHtml : bodyHtml;
+      const there = opened?.machine ?? "", render1 = there ? (/** @type {any} */ t, /** @type {any} */ c, /** @type {any} */ s) => remoteBodyHtml(t, c, s, there) : bodyHtml;
       let openWhy = opened ? (opened.ask?.detail || opened.body || "") : "";
       // Named requests read as their titles, linked to Work (never the raw id): each title read once, in parallel, from Work's item page.
       const ids = requestIdsIn(openWhy);

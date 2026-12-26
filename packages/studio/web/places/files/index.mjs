@@ -40,7 +40,7 @@ const machineName = (list, id) => (Array.isArray(list) ? list.find((m) => m?.id 
 export const FWORDS = Object.freeze({
   files: "Files", pinned: "Pinned", locations: "Locations", where: "Where",
   name: "Name", changed: "Changed", size: "Size",
-  pin: "Pin", pinnedOn: "Pinned", download: "Download",
+  pin: "Pin", pinnedOn: "Pinned", download: "Download", editIn: "Edit in Files",
   empty: "This folder is empty.", noFolders: "No folders are shared on this machine.",
   // No folders shared here while other machines are paired: Files reads only this machine, and the project files are on the others.
   noFoldersFleet: (/** @type {string} */ here) => `${here} shares no folders. Your other machines' shared folders are listed under Locations.`,
@@ -54,7 +54,7 @@ export const FWORDS = Object.freeze({
   // Opening it to edit: only a whole text file with its version known can be saved without overwriting a change made since.
   cantEdit: "This file can't be edited here: open it again, or change it on its own machine.",
   noMachineFolders: (/** @type {string} */ m) => `${m} shares no folders.`,
-  openThere: (/** @type {string} */ m) => `Pictures, PDFs and pages open on ${m} itself; this Studio shows its text files.`,
+  openThere: (/** @type {string} */ m) => `This didn't come through from ${m}, whose OpenRig may need an update. Open it on ${m} itself.`,
   readOnly: (/** @type {string} */ m) => `Read only: change it on ${m}.`,
   // A machine's row in the sidebar when its folders aren't listed: why, in two words.
   metaOlder: "needs a newer OpenRig", metaNone: "no folders shared", metaUnreachable: "not reachable", metaUnread: "not read",
@@ -86,9 +86,9 @@ function setPins(/** @type {any} */ ctx, /** @type {{ root: string, path: string
 }
 const samePlace = (/** @type {{ root: string, path: string }} */ a, /** @type {{ root: string, path: string }} */ b) => a.root === b.root && a.path === b.path;
 const iconOf = (/** @type {string} */ name) => trusted(`<span class="or-tree-icon" aria-hidden="true">${icon(name, { size: 14 })}</span>`);
-/** A row's icon: a folder, a picture, a film, else the kit's document (1.11.0). */
+/** A row's icon: a folder, a picture, a film, a sound, else the kit's document (1.11.0). */
 const rowIcon = (/** @type {boolean} */ dir, /** @type {string} */ name) => {
-  const k = dir ? "files" : KIND(name) === "image" ? "image" : KIND(name) === "video" ? "film" : "document";
+  const k = dir ? "files" : KIND(name) === "image" ? "image" : KIND(name) === "video" ? "film" : KIND(name) === "audio" ? "music" : "document";
   return trusted(`<span class="fl-ic" aria-hidden="true">${icon(k, { size: 14 })}</span>`);
 };
 /** This location's line: "<name> · OpenRig hosts" (or "your computer"), as the Agents page names it. @param {any} ctx */
@@ -116,6 +116,7 @@ export const KIND = (p) => {
   if (["html", "htm"].includes(e)) return "page";
   if (["png", "jpg", "jpeg", "gif", "webp", "svg"].includes(e)) return "image";
   if (["mp4", "webm", "mov"].includes(e)) return "video";
+  if (["mp3", "m4a", "wav", "ogg", "flac"].includes(e)) return "audio";
   if (e === "pdf") return "pdf";
   if (["md", "markdown"].includes(e)) return "markdown";
   if (["txt", "json", "yaml", "yml", "js", "mjs", "ts", "py", "sh", "css", "csv", "log", "toml"].includes(e)) return "text";
@@ -150,27 +151,32 @@ export function table(rows) {
  *  would otherwise draw dark text on a dark theme). @param {string} name @param {string} url @param {string} text */
 export function pageTpl(name, url, text, truncated = false, { compact = false } = {}) {
   // compact: the shell's side viewer, whose head already offers Open full (one way out, not two); Files' own view keeps Open the page.
-  return html`<iframe title=${name} src=${url} sandbox="" referrerpolicy="no-referrer" style="display:block;width:100%;height:70vh;min-height:320px;border:0;background:white"></iframe>${compact ? nothing : html`<p class="sub"><a class="or-link" href=${url} target="_blank" rel="noopener">Open the page<span class="vh"> (opens in a new tab)</span></a></p>`}<details><summary>Show the source</summary><pre class="term" style="white-space:pre-wrap;box-shadow:none">${text}</pre>${truncated ? html`<p class="sub">Showing the start of this file.</p>` : ""}</details>`;
+  // allow-scripts, never with allow-same-origin: a page styled by its own script (a Tailwind tag, which agents' pages often use) drew bare
+  // in a frame with no scripts. Its scripts run in an opaque origin, never as Studio: no cookies, no storage, no reach into this page. The
+  // file server's own policy (the SDK's sandbox allow-scripts) still applies on top.
+  return html`<iframe title=${name} src=${url} sandbox="allow-scripts" referrerpolicy="no-referrer" style="display:block;width:100%;height:70vh;min-height:320px;border:0;background:white"></iframe>${compact ? nothing : html`<p class="sub"><a class="or-link" href=${url} target="_blank" rel="noopener">Open the page<span class="vh"> (opens in a new tab)</span></a></p>`}<details><summary>Show the source</summary><pre class="term" style="white-space:pre-wrap;box-shadow:none">${text}</pre>${truncated ? html`<p class="sub">Showing the start of this file.</p>` : ""}</details>`;
 }
 
 async function view(el, root, path, ctx, signal, { compact = false } = {}) {
   const k = KIND(path), name = path.split("/").pop(), mr = machineRoot(root);
-  // Another machine's file: text only crosses (no raw bytes), so a picture, film, PDF or page says where it opens.
-  if (mr && (k === "image" || k === "video" || k === "pdf" || k === "page")) {
-    const there = machineName(await pairedMachines(ctx), mr.machine); if (signal.aborted) return;
-    draw(el, html`<div class="fprev"><span style="font-size:28px">▣</span><span class="sub">${name} · ${FWORDS.openThere(there)}</span></div>`); return;
-  }
+  // Another machine's file opens here as one of this machine's does: its bytes come through home's Core (raw, and a page at its own
+  // address), and its HTML or SVG is always sandboxed by the host. Only a picture, film or sound whose bytes don't come says where it opens.
+  const openThere = async () => { const there = machineName(await pairedMachines(ctx), mr?.machine ?? ""); if (!signal.aborted) draw(el, html`<div class="fprev"><span style="font-size:28px">▣</span><span class="sub">${name} · ${FWORDS.openThere(there)}</span></div>`); };
   const fallback = (why) => html`<div class="fprev"><span style="font-size:28px">▣</span><span class="sub">${name}${why ? ` · ${why}` : ""}</span><a class="btn ghost sm" href=${rawUrl(root, path)} target="_blank" rel="noopener">Open the file<span class="vh"> (opens in a new tab)</span></a></div>`;
-  if (k === "image" || k === "video") {
+  if (k === "image" || k === "video" || k === "audio") {
     draw(el, k === "image" ? html`<div class="fprev"><img alt=${name} src=${rawUrl(root, path)} style="max-width:100%;height:auto"></div>`
-      : html`<div class="fprev"><video controls preload="metadata" src=${rawUrl(root, path)} style="max-width:100%"></video></div>`);
-    // A picture or film reads its bytes straight from the host, so Files not answering showed a broken image (the peek
+      : k === "video" ? html`<div class="fprev"><video controls preload="metadata" src=${rawUrl(root, path)} style="max-width:100%"></video></div>`
+      : html`<div class="fprev"><audio controls preload="metadata" src=${rawUrl(root, path)} aria-label=${name} style="width:100%;max-width:480px"></audio></div>`);
+    // A picture, film or sound reads its bytes straight from the host, so Files not answering showed a broken image (the peek
     // viewer reads no folder first). If it won't load, the folder is asked fresh: not answering is said with Try again, as for text; a
     // real miss keeps the browser's own broken view.
-    el.querySelector("img, video")?.addEventListener?.("error", async () => {
+    el.querySelector("img, video, audio")?.addEventListener?.("error", async () => {
       if (signal.aborted) return;
       const t = await ctx.api(filesUrl("tree", root, path.split("/").slice(0, -1).join("/")), { signal, fresh: true });
-      if (!signal.aborted && unanswered(t)) tryAgain(el, t.why, () => view(el, root, path, ctx, signal, { compact }), false);
+      if (signal.aborted) return;
+      if (unanswered(t)) tryAgain(el, t.why, () => view(el, root, path, ctx, signal, { compact }), false);
+      // Another machine answered for its folder but not its bytes (an OpenRig there that doesn't send them yet): where it opens.
+      else if (mr) await openThere();
     }, { once: true });
     return;
   }
@@ -180,8 +186,7 @@ async function view(el, root, path, ctx, signal, { compact = false } = {}) {
     draw(el, html`<iframe title=${name} src=${rawUrl(root, path)} style="display:block;width:100%;height:70vh;min-height:320px;border:0"></iframe><a class="lnk" href=${rawUrl(root, path)} target="_blank" rel="noopener">Open the file<span class="vh"> (opens in a new tab)</span></a>`);
     return;
   }
-  if (k === "other" && (r.status === 415)) { draw(el, mr ? html`<div class="fprev"><span style="font-size:28px">▣</span><span class="sub">${name} · ${FWORDS.openThere(machineName(await pairedMachines(ctx), mr.machine))}</span></div>` : fallback("No preview for this kind of file")); return; }
-  if (mr && r.status === 415) { draw(el, html`<div class="fprev"><span style="font-size:28px">▣</span><span class="sub">${name} · ${FWORDS.openThere(machineName(await pairedMachines(ctx), mr.machine))}</span></div>`); return; }
+  if ((k === "other" || mr) && r.status === 415) { draw(el, fallback("No preview for this kind of file")); return; }
   if (r.ok === false) { draw(el, html`<p class="empty">${r.status === 403 || r.status === 404 ? "This file isn't available here." : "The file couldn't be read."} ${r.why}</p>`); return; }
   if (r.truncated && !compact) { /* the host only sends the start of a large file; say so */ }
   if (k === "page") { draw(el, pageTpl(name, pageUrl(root, path), r.text ?? "", !!r.truncated, { compact })); return; }
@@ -191,7 +196,7 @@ async function view(el, root, path, ctx, signal, { compact = false } = {}) {
   const rendered = k === "markdown" ? await markdown(r.text ?? "", { ctx, ...(mr ? { localFiles: false, appLinks: false } : { file: { root, path } }), signal }) : "";
   if (signal.aborted) return;
   // markdown() output is escape-first (raw HTML in the file stays text): the one trusted() part here.
-  draw(el, html`${k === "markdown" ? html`<article class="doc" style=${compact ? "font-size:15px" : nothing}>${trusted(rendered)}</article>` : html`<pre class="term" style="white-space:pre-wrap;box-shadow:none">${r.text ?? ""}</pre>`}${r.truncated ? html`<p class="sub">Showing the start of this file.${mr ? "" : html` <a class="or-link" href=${rawUrl(root, path)} target="_blank" rel="noopener">Open all of it</a>`}</p>` : ""}`);
+  draw(el, html`${k === "markdown" ? html`<article class="doc" style=${compact ? "font-size:15px" : nothing}>${trusted(rendered)}</article>` : html`<pre class="term" style="white-space:pre-wrap;box-shadow:none">${r.text ?? ""}</pre>`}${r.truncated ? html`<p class="sub">Showing the start of this file. <a class="or-link" href=${rawUrl(root, path)} target="_blank" rel="noopener">Open all of it</a></p>` : ""}`);
   scrollMarkdownAnchor(el);
 }
 
@@ -217,10 +222,16 @@ export default /** @satisfies {import("../../types").Place} */ ({
       await Promise.all(fleet.map(async (m, i) => { const r = await Promise.resolve(ctx.api(filesUrl("roots", `m:${m.id}`), { signal })).catch(() => null);
         if (!signal.aborted) { fleet = fleet.map((x, j) => (j === i ? { ...x, roots: r ?? { ok: false } } : x)); draw(el, tree()); } }));
     }
+    // The location's own words ("OpenRig hosts", "your computer") come with the network chooser's list, where there is one, which may
+    // answer after the first draw.
+    globalThis.document?.addEventListener("studio-switcher", () => { if (!signal.aborted) draw(el, tree()); }, { signal });
   },
 
   async main(el, route, ctx, signal) {
-    const show = (/** @type {() => unknown} */ t) => { draw(el, t()); };
+    // Each draw is kept, so the chooser's list answering later redraws the breadcrumb's location words.
+    /** @type {(() => unknown) | null} */ let last = null;
+    const show = (/** @type {() => unknown} */ t) => { last = t; draw(el, t()); };
+    globalThis.document?.addEventListener("studio-switcher", () => { if (!signal.aborted && last) draw(el, last()); }, { signal });
     return mainOf(el, route, ctx, signal, show, () => this.main(el, route, ctx, signal));
   },
 
@@ -328,7 +339,7 @@ async function mainOf(el, route, ctx, signal, show, again) {
     show(page);
     return;
   }
-  // A file: opened in the main area, with its place above it and a download.
+  // A file: opened in the main area, with its place above it and a download (another machine's too: its bytes come through home's Core).
   const name = parts.at(-1) ?? "";
   // Another machine's text file, in a folder its Core lists as taking changes (writes: true): Edit, then Save through this Studio's
   // OpenRig (POST /api/studio/files/write, places/machinefiles.mjs), by the version it was opened at, so a change made there since is a
@@ -336,11 +347,17 @@ async function mainOf(el, route, ctx, signal, show, again) {
   const writable = !!mr && (KIND(path) === "text" || KIND(path) === "markdown") && await folderWrites(ctx, mr, root, signal); if (signal.aborted) return;
   /** @type {{ editing: boolean, note: string }} */ const ed = { editing: false, note: "" };
   const sub = () => (!mr ? nothing : html`<p class="v2-sub" data-file-where>${ed.note || (writable ? FWORDS.onMachine(there) : FWORDS.readOnly(there))}</p>`);
-  const acts = () => (!mr ? html`<div class="v2-switches"><a class="or-btn small" href=${rawUrl(root, path)} download=${name}>${trusted(icon("download", { size: 14 }))}${FWORDS.download}</a></div>`
-    : writable && !ed.editing ? html`<div class="v2-switches"><button class="or-btn small" type="button" data-file-edit @click=${() => edit()}>${FWORDS.edit}</button></div>` : nothing);
+  // This machine's file, when the Files app is listed here and binds its folder: Edit in Files opens the same file there (its
+  // #open=<folder>/<path>); never a button that ends in "That file isn't in this Studio's folders". The button comes when the Apps list
+  // answers; the page never waits on it.
+  let editable = false;
+  const acts = () => (ed.editing ? nothing : html`<div class="v2-switches">${!mr && editable ? html`<a class="or-btn small" href=${`/apps/files#${new URLSearchParams({ open: `${root}/${path}` })}`} data-file-edit>${FWORDS.editIn}</a>` : nothing}${
+    writable ? html`<button class="or-btn small" type="button" data-file-edit @click=${() => edit()}>${FWORDS.edit}</button>` : nothing}<a class="or-btn small" href=${rawUrl(root, path)} download=${name}>${trusted(icon("download", { size: 14 }))}${FWORDS.download}</a></div>`);
   const head = () => html`${crumbs(parts)}<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${name}</h1>${sub()}</div>${acts()}</header>`;
   show(() => html`<div class="v2-page fl-page"><div data-file-head>${head()}</div><div id="fv" class="fl-view"></div></div>`);
   const redrawHead = () => { const h = el.querySelector("[data-file-head]"); if (h) draw(h, head()); };
+  if (!mr) Promise.resolve(ctx.api("/api/studio/apps", { signal })).then((r) => Array.isArray(r?.apps) && r.apps.some((/** @type {any} */ a) => a?.id === "files" && !a.archived && Array.isArray(a.roots) && a.roots.includes(root)))
+    .catch(() => false).then((ok) => { if (ok && !signal?.aborted) { editable = true; redrawHead(); } });
   const fv = () => el.querySelector("#fv");
   await view(fv(), root, path, ctx, signal);
 

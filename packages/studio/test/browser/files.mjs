@@ -95,6 +95,12 @@ window.harness.run = async () => {
     if (peek) await files.peek(v, { file: { root: "media", path: name } }, c, sig()); else await files.main(v, { root: "media", path: name }, c, sig()); return v; };
   let v = await fileView("report.pdf"), fr = v.querySelector("#fv iframe");
   check("PDF: inline, with Open the file", fr?.title === "report.pdf" && fr.getAttribute("src") === "/api/studio/files/raw?root=media&path=report.pdf" && /Open the file/.test(v.textContent), fr?.outerHTML);
+  for (const song of ["take.mp3", "take.M4A", "take.wav", "take.ogg", "take.flac"]) {
+    const a = (await fileView(song)).querySelector("#fv audio");
+    check(`sound (${song}): a player of its bytes`, !!a?.hasAttribute("controls") && a.getAttribute("src") === `/api/studio/files/raw?root=media&path=${song}`, a?.outerHTML ?? "no player");
+    // These bytes don't exist here: the player's failed load asks the folder fresh, as a picture's does. Let it land in this step.
+    await new Promise((r) => { a?.addEventListener("error", r, { once: true }); a?.addEventListener("loadedmetadata", r, { once: true }); setTimeout(r, 1500); }); await wait(50);
+  }
   check("a file in the main area: its name, and Download", v.querySelector(".v2-title")?.textContent === "report.pdf"
     && v.querySelector('.v2-switches a[download="report.pdf"]')?.getAttribute("href") === "/api/studio/files/raw?root=media&path=report.pdf");
   v = await fileView("report.pdf", 415, true);
