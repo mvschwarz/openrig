@@ -20,19 +20,22 @@ export const OPERATOR = "operator-agent@kernel";
 const REMINDER_SPEC = /needs-notes\.mjs gather(?![\w.-])/;
 const SIGNAL_KINDS = ["more", "fewer", "later", "declined", "already-done"];
 
-/** How many new signals a person's read holds: each card they answered or closed, each one left open a week, and each signal they gave. */
+/** How many new signals a person's read holds: one per card they answered, closed, gave a signal on, or left open a week. One act is one
+ *  signal: "Already done" or a Decline (an answer and a signal both) counts once. */
 export function signalCount(read) {
   const cards = Array.isArray(read?.cards) ? read.cards : [];
-  return cards.reduce((n, c) => n + (c.answer || (c.closed && c.acts?.length) ? 1 : 0) + (c.stale ? 1 : 0) + (c.signals?.length ?? 0), 0);
+  return cards.filter((c) => c.answer || (c.closed && c.acts?.length) || c.stale || c.signals?.length).length;
 }
+/** When the notes were last looked at: the later of their last change and the last distill that kept them as they were. */
+const lastLook = (notes) => [notes?.last?.at, notes?.observedAt].map((t) => (typeof t === "string" ? Date.parse(t) : NaN)).filter(Number.isFinite).sort((a, b) => b - a)[0] ?? null;
 
-/** Whether a distill is due: DUE_SIGNALS or more new signals, or a week since the notes last changed (since the oldest card, before the
- *  first distill) with at least one. */
+/** Whether a distill is due: DUE_SIGNALS or more new signals, or a week since the notes were last looked at (since the oldest card,
+ *  before the first distill) with at least one. */
 export function isDue(read, notes, now = Date.now()) {
   const n = signalCount(read);
   if (n >= DUE_SIGNALS) return { due: true, signals: n, why: `${n} new signals` };
   if (n === 0) return { due: false, signals: 0, why: "nothing new" };
-  const last = notes?.last?.at ? Date.parse(notes.last.at) : null;
+  const last = lastLook(notes);
   const oldest = Math.min(...(read.cards ?? []).map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));
   const from = last ?? (Number.isFinite(oldest) ? oldest : now);
   if (now - from >= DUE_AFTER_MS) return { due: true, signals: n, why: `${n} new signal${n === 1 ? "" : "s"} over ${Math.floor((now - from) / 86_400_000)} days` };
@@ -63,7 +66,9 @@ export function cardLine(c) {
   const did = [];
   if (c.answer?.choices?.length) did.push(`chose ${c.answer.choices.map(q).join(", ")}`);
   if (c.answer?.words) did.push(`said ${q(c.answer.words)}`);
-  if (c.answeredAfterSeconds !== undefined && c.answer) did.push(`after ${c.answeredAfterSeconds < 120 ? `${c.answeredAfterSeconds}s` : `${Math.round(c.answeredAfterSeconds / 60)} min`}`);
+  // A Decline or Already done is recorded as an answer too; how fast it came says nothing about wanting more of these.
+  const turnedAway = (c.signals ?? []).some((s) => s.signal === "declined" || s.signal === "already-done");
+  if (c.answeredAfterSeconds !== undefined && c.answer && !turnedAway) did.push(`after ${c.answeredAfterSeconds < 120 ? `${c.answeredAfterSeconds}s` : `${Math.round(c.answeredAfterSeconds / 60)} min`}`);
   if (!c.answer && c.closed) did.push(c.closed.as === "dismissed" ? "dismissed it" : `closed (${c.closed.as ?? c.closed.state})${c.acts?.length ? ` by ${c.acts.join(", ")}` : ""}`);
   if (c.open) did.push(c.stale ? "left open over a week" : "still open");
   for (const s of c.signals ?? []) did.push(`${s.signal === "more" ? "more like this" : s.signal === "fewer" ? "fewer like this" : s.signal === "already-done" ? "already done" : s.signal}${s.words ? `: ${q(s.words)}` : ""}`);
@@ -83,14 +88,16 @@ export function gatherText(result, { all = false } = {}) {
     out.push(`# ${p.name} (${p.person}): ${p.due ? `due, ${p.why}` : `not due (${p.why})`}`, "");
     out.push(n.text ? `Their notes now (revision ${n.revision}, ${n.bytes} bytes${n.last ? `; last changed ${n.last.at} by ${n.last.by}, ${n.last.kind}` : ""}):` : "They have no notes yet (revision \"\": pass --expect \"\").");
     if (n.text) out.push("", n.text.trimEnd(), "");
-    if ((n.history ?? []).some((h) => h.kind === "person") || n.last?.kind === "person") out.push("They've edited their notes themselves: keep their own lines as they wrote them.", "");
+    // Their own words win, however many versions ago they wrote them: Core keeps their last own edit apart from the history.
+    if (n.own?.text?.trim()) out.push(`Their own last edit (${n.own.at}). Keep these lines as they wrote them:`, "", n.own.text.trimEnd(), "");
+    else if ((n.history ?? []).some((h) => h.kind === "person") || n.last?.kind === "person") out.push("They've edited their notes themselves: keep their own lines as they wrote them.", "");
     const policy = (p.policy ?? []).filter((x) => x?.text).map((x) => `- (${x.source ?? x.from ?? "policy"}) ${x.text}`);
     if (policy.length) out.push("Their own policy (it wins over any note):", ...policy, "");
     const r = p.read ?? {};
     const sig = SIGNAL_KINDS.filter((k) => r.counts?.[k]).map((k) => `${k} ${r.counts[k]}`).join(", ");
     out.push(`What they did since ${r.since ?? "the last change"}: ${r.counts?.cards ?? 0} cards, ${r.counts?.answered ?? 0} answered, ${r.counts?.stale ?? 0} left open a week${sig ? `; ${sig}` : ""}${r.truncated ? " (only the newest shown)" : ""}`);
     for (const c of r.cards ?? []) out.push(cardLine(c));
-    out.push("", `Then: rig gateway human notes set ${p.person} --file <notes> --archive-file <archive> --expect ${q(n.revision ?? "")} --reason "<one sentence>"`, "");
+    out.push("", `Then: rig gateway human notes set ${p.person} --distill --file <notes> --archive-file <archive> --expect ${q(n.revision ?? "")} --reason "<one sentence>"`, "");
   }
   if (rest.length) out.push(`Not due: ${rest.map((p) => `${p.person} (${p.why})`).join(", ")}.`);
   return out.join("\n");

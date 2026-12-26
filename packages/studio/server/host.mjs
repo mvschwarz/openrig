@@ -1351,7 +1351,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // No other path, body or session.
   const NOTES_PERSON = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
   const notesCall = async (/** @type {"PUT" | "POST"} */ method, /** @type {string} */ id, /** @type {any} */ body, /** @type {string} */ session) => {
-    if (!NOTES_PERSON.test(id) || session !== `${id}@external`) return { status: 403, body: { error: "not a write this machine makes" } };
+    // Anyone's notes, as a person (the one acting, <id>@external): never an agent's seat, and only these two fixed paths.
+    if (!NOTES_PERSON.test(id) || !session.endsWith("@external") || !NOTES_PERSON.test(session.slice(0, -"@external".length))) return { status: 403, body: { error: "not a write this machine makes" } };
     const p = `/api/gateway/human/${encodeURIComponent(id)}/notes${method === "POST" ? "/undo" : ""}`;
     const sent = method === "PUT" ? { text: String(body?.text ?? ""), expect: String(body?.expect ?? "") } : { of: String(body?.of ?? "") };
     try {

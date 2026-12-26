@@ -426,20 +426,22 @@ Examples:
     });
   notes
     .command("set <entityId>")
-    .description("Replace the notes with a file's text. The person's own edit is theirs; anyone else's is a distill, kept within the budget, and tells the person once")
+    .description("Replace the notes with a file's text. The person's own edit is theirs; anyone else's is recorded as their edit (or, with --distill, a distill), kept within the budget, and tells the person once")
     .requiredOption("--file <path>", "The new notes")
+    .option("--distill", "This is a distill of what the person did with their cards (the needs-notes skill), not a hand edit")
     .option("--reason <words>", "The change in plain words, as the person will read it (\"I'll stop bringing you …\")")
     .option("--expect <revision>", "The revision you read; refused if the notes changed since")
     .option("--archive-file <path>", "Observations or retired principles to keep in the archive with this change")
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .option("--json", "The daemon's answer as JSON")
-    .action(async (entityId: string, opts: { file: string; reason?: string; expect?: string; archiveFile?: string; actor?: string; json?: boolean }) => {
+    .action(async (entityId: string, opts: { file: string; distill?: boolean; reason?: string; expect?: string; archiveFile?: string; actor?: string; json?: boolean }) => {
       let text: string; let archive: string | undefined;
       try {
         text = readFileSync(opts.file, "utf8");
         archive = opts.archiveFile ? readFileSync(opts.archiveFile, "utf8") : undefined;
       } catch (err) { console.error(`refused: ${(err as Error).message}`); process.exitCode = 1; return; }
-      await daemonCall("put", notesPath(entityId), { text, ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.expect ? { expect: opts.expect } : {}),
+      // --expect "" (notes not written yet) is an expectation too: refused if someone wrote them meanwhile.
+      await daemonCall("put", notesPath(entityId), { text, ...(opts.distill ? { kind: "distill" } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.expect !== undefined ? { expect: opts.expect } : {}),
         ...(archive !== undefined ? { archive } : {}), ...actorBody(opts) }, opts.json, (d) => {
         console.log(d.changed ? `${entityId} notes: changed (revision ${d.revision}, was ${d.previous || "none"})${d.told ? `; ${entityId} was told (${d.told})` : ""}`
           : `${entityId} notes: unchanged (revision ${d.revision})`);

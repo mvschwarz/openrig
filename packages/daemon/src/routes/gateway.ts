@@ -334,7 +334,9 @@ export function gatewayRoutes(opts: {
     };
   app.get("/human/:entityId/notes", notesRoute("reading notes", () => { throw new Error("unreachable"); }));
   app.put("/human/:entityId/notes", notesRoute("writing a person's notes", ({ entityId, actor, body, home }) => {
-    const kind = actor === `${entityId}@external` ? "person" as const : "distill" as const;
+    // The person's own edit only when the person is acting; a distill when the one writing says so (the needs-notes skill's --distill);
+    // anyone else's change is their edit, recorded as theirs.
+    const kind = actor === `${entityId}@external` ? "person" as const : body.kind === "distill" ? "distill" as const : "edit" as const;
     return { ...writePersonNotes(entityId, { text: typeof body.text === "string" ? body.text : "", by: actor, kind,
       reason: typeof body.reason === "string" ? body.reason : "", expect: typeof body.expect === "string" ? body.expect : undefined,
       archive: typeof body.archive === "string" ? body.archive : undefined }, home), kind };
@@ -354,7 +356,9 @@ export function gatewayRoutes(opts: {
     if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
     const asked = c.req.query("since");
     const notes = readPersonNotes(entityId, home);
-    const since = asked ?? (notes.ok && notes.last?.at ? notes.last.at : new Date(now().getTime() - 30 * 86_400_000).toISOString());
+    // The later of the last change and the last look (a distill that kept the notes as they were has seen what came before it).
+    const lastLook = notes.ok ? [notes.last?.at, notes.observedAt].filter((t): t is string => typeof t === "string").sort().at(-1) : undefined;
+    const since = asked ?? lastLook ?? new Date(now().getTime() - 30 * 86_400_000).toISOString();
     const result = personSignals(db, entityId, { since, now: now() });
     if (!result.ok) return c.json({ error: result.code, message: result.error }, 400);
     return c.json(result);

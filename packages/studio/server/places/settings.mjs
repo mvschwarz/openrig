@@ -85,7 +85,7 @@ export function settingsAnswer(r) {
 export const NOTES_WORDS = Object.freeze({
   unread: "The notes couldn't be read just now.",
   noPerson: "That person isn't here.",
-  onlyThem: (/** @type {string} */ name) => `Only ${name} can change what OpenRig brings them.`,
+  noActor: "This Studio doesn't know who you are, so it can't record a change as yours.",
   noWrites: "Changing notes is turned off on this Studio.",
   bad: "That isn't a person and their notes.",
   stale: "Your notes changed since you opened them (an update came in). Your words are kept below: read the new version, then save again.",
@@ -95,7 +95,8 @@ export const NOTES_WORDS = Object.freeze({
   failed: "That wasn't saved. Try again in a moment.",
 });
 const PERSON = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-/** Who's acting, as a person id: a signed-in person, or on this computer's own route the chosen person; never a visitor. @param {any} v */
+/** Who's acting, as a person id: a signed-in person, or on this computer's own route the person it acts as; never a visitor. Anyone acting
+ *  as a person may change anyone's notes, as themselves: Core records it as theirs and tells the person, with Undo. @param {any} v */
 export const notesActor = (v) => !v ? null : "actorEntityId" in v ? (v.actorEntityId || ownSession(v.actorSession))
   : (typeof v.entityId === "string" && v.entityId ? v.entityId : null);
 /** On this computer's own route the host acts as its configured customer seat (actorSession, <id>@external): that person. Core's
@@ -117,7 +118,7 @@ async function notesRead(daemon, viewer, id) {
   const nr = await daemon.get(`/api/gateway/human/${encodeURIComponent(who.id)}/notes`).catch(() => null);
   if (nr?.status !== 200 || !nr.body?.ok) return [503, { ok: false, why: NOTES_WORDS.unread }];
   const n = nr.body;
-  return [200, { ...base, person: { id: who.id, name: who.name }, canEdit: notesActor(viewer) === who.id,
+  return [200, { ...base, person: { id: who.id, name: who.name }, canEdit: !!notesActor(viewer),
     notes: { text: String(n.text ?? ""), revision: String(n.revision ?? ""), bytes: Number(n.bytes ?? 0), last: n.last ?? null,
       history: (Array.isArray(n.history) ? n.history : []).map((/** @type {any} */ h) => ({ revision: h.revision, at: h.at, by: h.by, kind: h.kind, reason: h.reason ?? "", text: String(h.text ?? "") })) } }];
 }
@@ -130,12 +131,10 @@ async function notesChange(what, daemon, viewer, cfg, readBody) {
   if (person && what === "save" && typeof b.text === "string" && b.text.length > 6144) return [413, { ok: false, why: NOTES_WORDS.tooLong }];
   if (!person || (what === "save" ? !(typeof b.text === "string" && b.text.length <= 6144 && typeof b.expect === "string" && b.expect.length <= 64) : !(typeof b.of === "string" && /^[0-9a-f]{1,64}$/.test(b.of))))
     return [400, { ok: false, why: NOTES_WORDS.bad }];
-  if (notesActor(viewer) !== person) {
-    const pr = await daemon.get("/api/gateway/participants").catch(() => null);
-    const name = pr?.body?.participants?.find?.((/** @type {any} */ x) => x?.id === person)?.displayName ?? person;
-    return [403, { ok: false, why: NOTES_WORDS.onlyThem(String(name)) }];
-  }
-  const session = `${person}@external`;
+  const actor = notesActor(viewer);
+  if (!actor) return [403, { ok: false, why: NOTES_WORDS.noActor }];
+  // As the one acting, never as the person whose notes they are: Core records whose change it was, and tells the person if it isn't theirs.
+  const session = `${actor}@external`;
   const r = await (what === "save" ? daemon.notes.put(person, { text: b.text, expect: b.expect }, session) : daemon.notes.undo(person, b.of, session)).catch(() => ({ status: 0, body: null }));
   const code = r?.body?.error;
   if (r?.status === 200 && r.body?.ok) return [200, { ok: true, changed: r.body.changed !== false, revision: r.body.revision, previous: r.body.previous ?? "" }];
@@ -151,7 +150,7 @@ export function createSettings({ machines = machinesDefault } = {}) {
     if ((at === "/notes/save" || at === "/notes/undo") && req.method === "POST") return json(...(await notesChange(at === "/notes/save" ? "save" : "undo", daemon, viewer, cfg, readBody))), true;
     const nm = /^\/notes(?:\/([^/]{1,64}))?\/?$/.exec(at);
     if (nm && req.method === "GET") {
-      const id = nm[1] ? decodeURIComponent(nm[1]) : null;
+      let id = null; try { id = nm[1] ? decodeURIComponent(nm[1]) : null; } catch { return json(404, { ok: false, why: NOTES_WORDS.noPerson }), true; }
       if (id && !PERSON.test(id)) return json(404, { ok: false, why: NOTES_WORDS.noPerson }), true;
       return json(...(await notesRead(daemon, viewer, id))), true;
     }
