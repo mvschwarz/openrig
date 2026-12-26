@@ -374,7 +374,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     return r?.status === 502 && r.body?.error === "remote_read_failed" && /\btimed out\b/.test(String(r.body?.detail ?? ""));
   }
 
-  /** A slow machine's load, once (Core's GET /api/ps/resources through home's read-through): kept as busy when the last minute's load is
+  /** A slow machine's load (Core's GET /api/ps/resources through home's read-through), asked with each slow read until known: kept as busy when the last minute's load is
    *  at least 1.5 per CPU or the CPU is at least 85% busy. Memory isn't judged here (macOS counts its reclaimable cache as used). A read that
    *  fails, or a machine that isn't busy, leaves nothing. @param {any} daemon @param {any} m */
   async function readBusy(daemon, m) {
@@ -404,7 +404,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
           if (r && !r.slow) { byMachine.set(id, { at: now(), value: r }); slowness.delete(id); }
           else if (r?.slow) {
             const first = !slowness.has(id), wait = Math.min(first ? SLOW_FIRST_MS : slowness.get(id).wait * 2, SLOW_MAX_MS); slowness.set(id, { wait, until: now() + wait });
-            if (first) void readBusy(daemon, m);
+            // Its load, with this read and never on its own: asked again on each later slow read until it's known, since on a loaded
+            // machine the load read can time out too.
+            if (!busyOf.has(id)) void readBusy(daemon, m);
           } else slowness.delete(id);
           if (!r?.slow) busyOf.delete(id);
           return r;

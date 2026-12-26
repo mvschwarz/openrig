@@ -249,7 +249,8 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   };
   render(html`<div class="agentview"><div class="ahead2"><div class="row sb"><span class="who">${appIcon(a.app)}<span><b style="font-size:20px;line-height:24px">${a.name}</b><span class="sub" data-machine-sub>${sub}</span></span></span>${
     html`<span class="row" data-machine-chip></span>`}</div>${
-    r.why ? html`<p class="sub" role="status" style="padding:0 24px">${r.readAt && hhmm(r.readAt) ? MWORDS.asOf(name, hhmm(r.readAt)) : r.why}</p>` : nothing}${
+    // A slow machine's agent says slow, with why, as its tree and Location do (never "couldn't be reached" while it answers).
+    r.why ? html`<p class="sub" role="status" style="padding:0 24px" ?data-machine-slow=${r.slow === true}>${r.readAt && hhmm(r.readAt) ? (r.slow === true ? MWORDS.slowAsOf : MWORDS.asOf)(name, hhmm(r.readAt)) + (r.slow === true ? MWORDS.busy(r.busy) : "") : r.why}</p>` : nothing}${
     // Waiting at its sign-in (Core's startup state, server signinNeeded): the local page's words; 'Sign in …'s agents' below opens its machine.
     (a.signinNeeded === "claude" || a.signinNeeded === "codex") && a.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking style="padding:0 24px">${checkingLine(a.signinNeeded, name)}</p>`
     : a.signinNeeded === "claude" || a.signinNeeded === "codex" ? html`<p class="v2a-note" role="status" data-signin-hint style="padding:0 24px">${SIGNIN_HINT[a.signinNeeded]}</p>` : nothing}${

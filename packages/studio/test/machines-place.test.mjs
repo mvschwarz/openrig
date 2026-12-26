@@ -26,7 +26,11 @@ function fakeDaemon(state) {
     const ok = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (u.pathname === "/api/hosts") return state.hostsDown ? ok({ error: "invalid_registry" }, 500) : ok({ ownName: "home", selected: "local", hosts: state.hosts ?? HOSTS });
     const host = u.searchParams.get("host");
-    if (u.pathname === "/api/ps/resources" && host) return state.resources?.[host] ? ok(state.resources[host]) : ok({}, 404);
+    if (u.pathname === "/api/ps/resources" && host) {
+      // A loaded machine's load read can time out too (Core's 5 s read-through on a real loaded machine).
+      if (state.resourcesSlow) return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 5000ms" }, 502);
+      return state.resources?.[host] ? ok(state.resources[host]) : ok({}, 404);
+    }
     // Core's one-trip read of every rig's nodes (GET /api/rigs/nodes): answered only when the state offers it (else 404, an older Core).
     if (u.pathname === "/api/rigs/nodes" && host) {
       if (state.slow?.get(host) === "core") return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 10000ms" }, 502);
@@ -155,6 +159,25 @@ test("a slow machine says why when Core reports it busy (its load read once, in 
   await calm.get("/api/places/machines/laptop/agents"); q.slow = new Map([["laptop", "core"]]); q.t += AGENTS_MS + 1;
   await calm.get("/api/places/machines/laptop/agents"); await new Promise((r) => setTimeout(r, 50));
   assert.equal((await calm.get("/api/places/machines/laptop/agents")).body.busy, undefined, "slow, but not busy: no reason claimed");
+});
+
+test("a slow machine whose load read timed out too is asked its load again with its next read, never on its own, and not once it's known", async (t) => {
+  const s = state(); s.batch = true; s.resourcesSlow = true; s.resources = { laptop: { loadPerCpu: [6.53], cpu: { busyPercent: 97.4 } } };
+  const { get, seen } = await serve(t, s);
+  const look = () => get("/api/places/machines/laptop/agents"), settle = () => new Promise((r) => setTimeout(r, 50));
+  const loads = () => seen.filter((x) => x.path.startsWith("/api/ps/resources?host=laptop")).length;
+  await look();
+  s.slow = new Map([["laptop", "core"]]); s.t += AGENTS_MS + 1;
+  await look(); await settle();
+  assert.equal(loads(), 1); assert.equal((await look()).body.busy, undefined, "its load couldn't be read either: no reason claimed yet");
+  // Its wait is over: the next read in the background asks its load again, and now it answers.
+  s.resourcesSlow = false; s.t += SLOW_FIRST_MS;
+  await look(); await settle();
+  const a = await look();
+  assert.deepEqual(a.body.busy, { load: 6.5, cpu: 97 }, "under real load, why shows once the load read gets through"); assert.equal(a.body.slow, true);
+  assert.equal(loads(), 2, "asked again only with its agents read");
+  s.t += 2 * SLOW_FIRST_MS; await look(); await settle();
+  assert.equal(loads(), 2, "known: not asked again in this slow spell");
 });
 
 test("a slow machine never read before says it's slow, with none; a machine Core itself can't reach still says so", async (t) => {
