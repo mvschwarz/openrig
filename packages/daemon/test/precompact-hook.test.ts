@@ -15,7 +15,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { join, resolve, dirname } from "node:path";
@@ -78,11 +78,26 @@ function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.Pr
   };
 }
 
+// A prompt after the compaction: the compaction has written its boundary into the transcript, as Claude Code does, which the
+// bridge needs to see before it delivers (#5073-N-b). It carries the conversation id the seat's marker or sentinel recorded.
+function compactedTranscript(openrigHome: string, transcript: unknown, seat: string): void {
+  if (typeof transcript !== "string" || !existsSync(transcript)) return;
+  let sessionId: unknown = null;
+  for (const name of [`${seat}.json`, `${seat}.expected.json`]) {
+    try { sessionId ??= JSON.parse(readFileSync(join(openrigHome, "compaction", "restore-pending", name), "utf8")).sessionId; } catch { /* none */ }
+  }
+  appendFileSync(transcript, `${JSON.stringify({ type: "system", subtype: "compact_boundary", ...(sessionId ? { sessionId } : {}), compactMetadata: { trigger: "manual" } })}\n`);
+}
+
 function runBridge(openrigHome: string, input: Record<string, unknown> = {
   hook_event_name: "UserPromptSubmit",
-}, extraEnv: NodeJS.ProcessEnv = {}): { stdout: string; stderr: string; status: number | null } {
+}, extraEnv: NodeJS.ProcessEnv = {}, { compacted = true }: { compacted?: boolean } = {}): { stdout: string; stderr: string; status: number | null } {
+  const event = { transcript_path: join(dirname(openrigHome), "transcript.jsonl"), ...input };
+  if (compacted && (event.hook_event_name ?? "UserPromptSubmit") === "UserPromptSubmit") {
+    compactedTranscript(openrigHome, event.transcript_path, String(extraEnv.OPENRIG_SESSION_NAME ?? "test-seat@kernel").replace(/[^a-zA-Z0-9_.@-]/g, "_"));
+  }
   const result = spawnSync(process.execPath, [BRIDGE_SCRIPT], {
-    input: JSON.stringify({ transcript_path: join(dirname(openrigHome), "transcript.jsonl"), ...input }),
+    input: JSON.stringify(event),
     encoding: "utf8",
     env: {
       ...process.env,
