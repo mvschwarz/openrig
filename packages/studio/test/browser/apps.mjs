@@ -15,7 +15,7 @@ const fresh = (id) => { const old = $(id), el = document.createElement("div"); e
 const H = { reads: 0, gate: null, posts: [], went: [], refreshed: 0 };
 // ctx: list is what /api/studio/apps answers (a function of the read count, or a value); kept is the place's session store.
 const ctxOf = (list, kept = {}, lead = null) => ({
-  lead, href: (r) => (r.agent ? `/agents/${r.agent}` : `/apps/${r.app ?? ""}`),
+  lead, href: (r) => (r.agent ? `/agents/${r.agent}` : `/apps/${r.app ?? ""}`) + (r.peek ? `?peek=${r.peek.kind}:${r.peek.ref}` : ""),
   go: (u, o) => H.went.push([u, o?.replace === true]), refreshSidebar: () => { H.refreshed++; },
   store: { get: (k, d = null) => (k in kept ? kept[k] : d), set: (k, v) => { kept[k] = v; } },
   api: async (p, o = {}) => {
@@ -134,9 +134,22 @@ window.harness.run = async () => {
   check("place: a large set is a grid per group, headed with its count", [...main.querySelectorAll(".ap-section")].map((x) => `${x.querySelector(".v2-sech").textContent}:${x.querySelector(".v2-secmeta").textContent}:${x.querySelectorAll(".ap-card").length}`).join() === "desk:8 apps:8,field:4 apps:4"
     && main.querySelector(".v2-head .v2-sub")?.textContent.endsWith("· 12 apps in 2 groups"), [...main.querySelectorAll(".ap-section")].map((x) => x.textContent.slice(0, 30)).join(" | "));
   main = fresh("main"); await apps.main(main, { app: "kept" }, ctxOf(placeList), sig());
-  check("an app open: Apps › its group, its name, Kept by and Talk to <keeper>", [...main.querySelectorAll(".or-crumbs li")].map((l) => l.textContent).join(" > ") === "Apps > web" && main.querySelector(".or-crumbs a")?.getAttribute("href") === "/apps/"
-    && main.querySelector("#apptitle")?.textContent === "Kept one" && main.querySelector(".ap-sub")?.textContent === "Kept by its agent.Kept by rosa" && main.querySelector("a[data-app-talk]")?.getAttribute("href") === "/agents/rosa@team"
-    && main.querySelector("a[data-app-talk]")?.textContent === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
+  check("an app open: Apps › its group, its name, Kept by and Talk to <keeper> (its conversation beside the app)", [...main.querySelectorAll(".or-crumbs li")].map((l) => l.textContent).join(" > ") === "Apps > web" && main.querySelector(".or-crumbs a")?.getAttribute("href") === "/apps/"
+    && main.querySelector("#apptitle")?.textContent === "Kept one" && main.querySelector(".ap-sub")?.textContent === "Kept by its agent.Kept by rosa" && main.querySelector("button[data-app-talk]")?.getAttribute("aria-pressed") === "false"
+    && main.querySelector("a[data-app-talk-menu]")?.getAttribute("href") === "/apps/kept?peek=app-agent:rosa@team"
+    && main.querySelector("button[data-app-talk]")?.textContent === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
+  // Talk to is pressed while its conversation is open in the drawer (the kit's pressed button), and pressing it again closes it.
+  {
+    const talk = main.querySelector("button[data-app-talk]"), viewer = document.createElement("div"); viewer.id = "viewer"; document.body.append(viewer);
+    const off = talk ? getComputedStyle(talk).backgroundColor : "";
+    viewer.dataset.peek = "app-agent:rosa@team"; viewer.dispatchEvent(new CustomEvent("or-drawer-open", { bubbles: true }));
+    await wait(200);   // the kit's buttons ease their colours (80 ms)
+    const on = talk?.getAttribute("aria-pressed"), ring = talk ? getComputedStyle(talk).backgroundColor : "";
+    const before = H.went.length; talk?.click(); const went = H.went.slice(before);
+    viewer.dispatchEvent(new CustomEvent("or-drawer-close", { bubbles: true })); viewer.remove();
+    check("Talk to: pressed while its conversation is open, and pressing it again closes it", on === "true" && ring !== off && JSON.stringify(went) === JSON.stringify([["/apps/kept", true]])
+      && talk?.getAttribute("aria-pressed") === "false", `${on} ${off} -> ${ring} ${JSON.stringify(went)} ${talk?.getAttribute("aria-pressed")}`);
+  }
   // A long summary beside About, Talk to and Archive: the summary gives way (one line, an ellipsis); "Apps" and the name stay whole.
   main = fresh("main"); main.style.width = "900px";
   const wordy = { id: "wordy", name: "Writing", folder: "media", readme: true, by: "rosa@team", archived: false,

@@ -584,7 +584,7 @@ openrig-shell:not([narrow]) .ors-narrow-only{display:none}
 @media (prefers-reduced-motion: reduce){ #studio > openrig-shell > [slot=tools] .t{transition:none} }
 [slot=tools] .badge{position:absolute;top:4px;right:4px;min-width:16px;height:16px;border-radius:var(--r4);background:var(--wait);color:var(--on-accent);font:600 12px/16px var(--sans);text-align:center;padding:0 4px}
 #studio > openrig-shell:not([narrow]) > [slot=tools] .badge{top:1px;right:1px}   /* on the 36px icon-only item */
-/* At desk width the beside drawer starts under the header, so the switcher and the account menu stay reachable while it's open. */
+/* At desktop width the beside drawer starts under the header, so the switcher and the account menu stay reachable while it's open. */
 @media (min-width: 768px){ #studio #viewer > .or-drawer{top:var(--or-topbar);height:auto;bottom:0} }
 /* Phone: the switcher's list is laid against the screen, not the switcher's left edge (which sits after the menu and the mark, so a 280px
    list ran off the right). */
@@ -919,6 +919,38 @@ openrig-shell[narrow] .ap-more{display:inline-block}
 #studio > openrig-shell[narrow]:has(.ap-open)::part(frame){padding-top:0}
 openrig-shell[narrow] .ap-open{flex:none;height:calc(100dvh - var(--or-topbar) - 72px - env(safe-area-inset-bottom, 0px))}
 openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
+/* The open apps' frames (apps/index.mjs frameStage): one element beside the main area that outlives the page's redraws, so an app opened
+   earlier keeps running, hidden, while another is shown. It's laid over the open app's frame area (index.mjs follow) and shows only while
+   an app with a frame is open; on any other page it's out of sight. */
+#studio > openrig-shell > .ap-stage{position:fixed;z-index:1;display:none;flex-direction:column;overflow:hidden;background:var(--bg)}
+#studio > openrig-shell:has(.ap-open[data-staged]) > .ap-stage{display:flex}
+.ap-stage > iframe[hidden]{display:none}
+.ap-markup:empty{display:none}
+.ap-markup{display:inline-flex;align-items:center}
+/* An agent's conversation beside an open app (the drawer's app-agent peek): the Agents page's own thread and box, fitted to the drawer.
+   At desktop width the app gives the drawer its room, so the two sit side by side; closing it gives the app its whole width back. A phone's
+   drawer is a sheet over the app, and its Close goes back to it. */
+#viewer .ap-chat{flex:1;min-height:0;display:flex;flex-direction:column}
+#viewer .ap-chat .v2a-thread{padding:8px 0 12px;gap:16px}
+#viewer .ap-chat .v2a-earlier{padding:0}
+#viewer .ap-chat .v2a-composer{padding:8px 0 0}
+.ap-chatpick{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+@media (min-width: 768px){ #studio > openrig-shell:has(> #viewer[open][data-peek^="app-agent:"]) .ap-open{margin-right:440px} }
+/* Side by side, not a popup: no drop shadow over the app's edge (only the line between them), and the drawer's head on the app's 40px
+   header bar. The sidebar folds for the app's room meanwhile (app.mjs sideBySide): 928px of app at 1440, 768px at 1280. */
+@media (min-width: 768px){
+  #studio #viewer[data-peek^="app-agent:"] > .or-drawer{box-shadow:inset 1px 0 0 var(--or-line);padding-top:0}
+  #studio #viewer[data-peek^="app-agent:"] .vh3{min-height:40px;padding-block:0}
+}
+/* The drawer's way back on a phone, where it's a sheet over the app: "‹ <app name>" (the head's back) in place of the small ✕. */
+#viewer .vh3 > .vback{display:none;flex:none;margin:0}
+@media (max-width: 767px){
+  #viewer .vh3 > .vback{display:inline-flex;min-height:40px}
+  #viewer .vh3 > .vback + .vhk{flex:1 1 auto;min-width:0}
+  #viewer .vh3:has(> .vback) #vx{display:none}
+  /* The app's chat on a phone: just the agent's name ("Talk to" cut it to "TALK TO desig…"); the way back already says whose app. */
+  #studio #viewer[data-peek^="app-agent:"] #viewer-title > .lab{display:none}
+}
 /* A location's resources when its OpenRig is too old to report them: the figure is a sentence, so it wraps (the kit's figure is nowrap for
    numbers). At 390 it ran 11 px past the page and was cut off. */
 .or-metric.v2-older .or-metric-figure { white-space: normal; }
