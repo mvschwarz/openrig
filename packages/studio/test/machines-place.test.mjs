@@ -554,3 +554,34 @@ test("unrouted: the 20-machine limit applies after the shown network is chosen",
   assert.equal((await call(async () => "netb")).unrouted.length, 20, "still at most 20");
   assert.equal((await call(undefined, hosts.slice(0, 21))).unrouted.length, 20, "one network: at most 20");
 });
+
+// A name the shown network gives two machines is said to be shared, even when the limit leaves one of them out: the client then never
+// places an agent under the one it got by that name.
+test("unrouted: a name two of the shown network's machines share is marked, even when the limit leaves one out", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const box = (/** @type {string} */ id, /** @type {string} */ net, name = `Box ${id}`) => ({ id: `directory:${id}`, machineId: id, name, transport: null, status: "unrouted", directory: [{ networkId: net, kind: "own" }] });
+  const call = async (/** @type {any[]} */ list, /** @type {any} */ desk) => { const handle = make({ now: () => 1 }); let out;
+    await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts: list } } : { status: 404, body: null }), deskNetwork: desk, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+    return out; };
+  const one = [box("t0", "neta", "Twin"), ...Array.from({ length: 19 }, (_, n) => box(`a${n}`, "neta")), box("t1", "neta", "twin")];
+  const got = (await call(one, undefined)).unrouted;
+  assert.equal(got.length, 20); assert.equal(got.some((/** @type {any} */ m) => m.id === "t1"), false, "the second Twin is past the limit");
+  assert.equal(got.find((/** @type {any} */ m) => m.id === "t0").sharedName, true, "the first Twin's name is marked shared");
+  assert.equal(got.filter((/** @type {any} */ m) => m.sharedName).length, 1, "no other machine is marked");
+  const two = [...one, box("b0", "netb", "Twin")];
+  const shown = (await call(two, async () => "neta")).unrouted;
+  assert.equal(shown.find((/** @type {any} */ m) => m.id === "t0").sharedName, true, "with several networks: the shown network's names");
+  const alone = (await call([box("t0", "neta", "Twin"), box("b0", "netb", "Twin")], async () => "neta")).unrouted;
+  assert.equal(alone[0].sharedName, undefined, "another network's Twin doesn't make it shared");
+});
+
+// The kind (Hosted or own) is the shown network's: a machine Hosted only in another network reads as own here.
+test("unrouted: a machine's kind comes from the shown network's records", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const hosts = [{ id: "directory:m1", machineId: "m1", name: "Box", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "own" }, { networkId: "netb", kind: "hosted" }] }];
+  const call = async (/** @type {any} */ desk) => { const handle = make({ now: () => 1 }); let out;
+    await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), deskNetwork: desk, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+    return out; };
+  assert.equal((await call(async () => "neta")).unrouted[0].kind, "own", "own in the shown network");
+  assert.equal((await call(async () => "netb")).unrouted[0].kind, "hosted");
+});

@@ -43,7 +43,8 @@ const NAME = /(?:^|; )name ([^;\x00-\x1f\x7f]{1,60})(?=$|;)/;
 export const UNNAMED_MACHINE = "Unnamed machine";
 export const nameOf = (notes) => { const m = NAME.exec(String(notes ?? "")); const n = m ? m[1].trim() : ""; return n || null; };
 // The directory's Hosted records and every network Core holds a directory for, kept on the list's value under symbols (JSON never sends them).
-const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), UNROUTED_NETS = Symbol("each unrouted machine's networks"), ALL_UNROUTED = Symbol("every unrouted machine, before the limit");
+const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), UNROUTED_NETS = Symbol("each unrouted machine's networks"), ALL_UNROUTED = Symbol("every unrouted machine, before the limit"),
+  HOSTED_IN = Symbol("the networks each unrouted machine is Hosted in");
 /** The network's Hosted machines by name. When Core holds directories for several networks and the one this Studio shows is among them,
  *  only that network's (a Mac in network A, with a Hosted machine, and B, without, named A's on B too); otherwise all of them.
  *  @param {{ net: string | null, name: string }[]} recs @param {Set<string>} nets @param {string | null} desk */
@@ -55,6 +56,13 @@ export const hostedNames = (recs, nets, desk) => {
  *  them, and then those one of whose directory entries names it; otherwise none (unlike the Hosted names, never every network's machines). */
 export const unroutedIn = (/** @type {any[]} */ list, /** @type {Map<string, Set<string>> | undefined} */ netsOf, /** @type {Set<string>} */ nets, /** @type {string | null} */ desk) =>
   nets.size <= 1 ? list : desk && nets.has(desk) ? list.filter((m) => netsOf?.get(m.id)?.has(desk)) : [];
+/** The shown network's unrouted machines, at most 20. A name two of them share is marked (sharedName) before the limit, so a machine
+ *  whose twin was left out still never takes an agent by name (web locations.mjs). @param {any[]} all */
+const limitUnrouted = (all) => {
+  const count = new Map();
+  for (const m of all) if (!m.unnamed) { const k = String(m.name).trim().toLowerCase(); count.set(k, (count.get(k) ?? 0) + 1); }
+  return all.slice(0, MAX_MACHINES).map((m) => (!m.unnamed && (count.get(String(m.name).trim().toLowerCase()) ?? 0) > 1 ? { ...m, sharedName: true } : m));
+};
 export const LIST_MS = 15_000;          // home's list is reused this long (Core probes each machine on every list read)
 export const AGENTS_MS = 15_000;        // a machine's agents are reused this long (5 s missed on every tab switch; the list is 15 s too)
 export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
@@ -320,20 +328,22 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       // network knows (any Studio shows the whole team). One per machine: a routed entry for the same machine already claimed its record.
       // Each one's networks (every directory entry for it), so a Studio showing one network lists only that network's machines (handle, below).
       const routedIds = new Set(out.map((m) => m.machineId).filter(Boolean));
-      const unrouted = [], netsOf = new Map();
+      const unrouted = [], netsOf = new Map(), hostedIn = new Map();
       for (const h of r.body.hosts) {
         if (!h || h.status !== "unrouted" || h.self === true || typeof h.machineId !== "string" || !DIRECTORY_ID.test(h.machineId)) continue;
         const recsOf = Array.isArray(h.directory) ? h.directory.filter((d) => d && typeof d === "object") : [];
         const its = recsOf.map((d) => d.networkId).filter((n) => typeof n === "string" && n);
-        if (netsOf.has(h.machineId)) { for (const n of its) netsOf.get(h.machineId).add(n); continue; }
+        // The networks it's Hosted in, so a Studio showing one network says its kind there (handle, below).
+        const hostedNets = recsOf.filter((d) => d.kind === "hosted").map((d) => d.networkId).filter((n) => typeof n === "string" && n);
+        if (netsOf.has(h.machineId)) { for (const n of its) netsOf.get(h.machineId).add(n); for (const n of hostedNets) hostedIn.get(h.machineId)?.add(n); continue; }
         // Every eligible machine is kept here (Core's list bounds them): the 20 shown are taken after the shown network is chosen (handle),
         // so other networks' machines earlier in the list never use up its slots.
         if (routedIds.has(h.machineId)) continue;
         const name = (typeof h.name === "string" ? h.name : "").replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60);
-        routedIds.add(h.machineId); netsOf.set(h.machineId, new Set(its));
+        routedIds.add(h.machineId); netsOf.set(h.machineId, new Set(its)); hostedIn.set(h.machineId, new Set(hostedNets));
         unrouted.push({ id: h.machineId, machineId: h.machineId, name: name || UNNAMED_MACHINE, ...(name ? {} : { unnamed: true }), kind: recsOf.some((d) => d.kind === "hosted") ? "hosted" : "own" });
       }
-      const value = { machines: out, ...(unrouted.length ? { unrouted: unrouted.slice(0, MAX_MACHINES) } : {}), [ALL_UNROUTED]: unrouted, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [UNROUTED_NETS]: netsOf };
+      const value = { machines: out, ...(unrouted.length ? { unrouted: limitUnrouted(unrouted) } : {}), [ALL_UNROUTED]: unrouted, [HOSTED_IN]: hostedIn, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [UNROUTED_NETS]: netsOf };
       list = { at: now(), value };
       return value;
     })().finally(() => { listFlight = null; }));
@@ -399,7 +409,10 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       if (!desk && v?.[NETS]?.size > 1 && v.unrouted) { const { unrouted: _u, ...rest } = v; return json(200, rest), true; }
       if (!desk || !v?.[HOSTED]) return json(200, v), true;
       const { hostedInNetwork: _all, unrouted: _u, ...rest } = v, names = hostedNames(v[HOSTED], v[NETS], typeof desk === "string" ? desk : null);
-      const unrouted = unroutedIn(v[ALL_UNROUTED] ?? v.unrouted ?? [], v[UNROUTED_NETS], v[NETS], typeof desk === "string" ? desk : null).slice(0, MAX_MACHINES);
+      // Their kind is the shown network's (a machine Hosted only in another network is its own here).
+      const shownNet = typeof desk === "string" ? desk : null;
+      const unrouted = limitUnrouted(unroutedIn(v[ALL_UNROUTED] ?? v.unrouted ?? [], v[UNROUTED_NETS], v[NETS], shownNet)
+        .map((m) => (shownNet && v[NETS].size > 1 && v[HOSTED_IN] ? { ...m, kind: v[HOSTED_IN].get(m.id)?.has(shownNet) ? "hosted" : "own" } : m)));
       return json(200, { ...rest, ...(unrouted.length ? { unrouted } : {}), ...(names.length ? { hostedInNetwork: names } : {}) }), true;
     }
     if (!HOST_ID.test(am[1])) return json(404, { ok: false, why: WORDS.unknown }), true;

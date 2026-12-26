@@ -369,6 +369,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   // nests under this machine as "<name> · through <this machine>", never "· your computer" (only this machine is) and never "Unnamed machine".
   /** @type {Map<string, Loc[]>} the network's machines this Studio can't read yet, by name, for placing their agents */
   const unroutedByName = new Map();
+  /** @type {Set<string>} names the server says another of the network's machines has too (one it may have left out) */
+  const sharedNames = new Set();
   for (const o of Array.isArray(others) ? others : []) {
     const m = o?.machine; if (!m?.id) continue;
     // A machine of the network with no route from here (unrouted): a location of its own, filled below from the network's list.
@@ -376,7 +378,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
       const loc = /** @type {Loc} */ ({ key: `m:${m.id}`, name: String(m.name), ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: LWORDS.seenThrough,
         kind: "machine", unrouted: true, why: "", page: "", reach: null, readAt: null, rows: [] });
       locations.push(loc);
-      if (m.unnamed !== true) { const k = String(m.name).trim().toLowerCase(); unroutedByName.set(k, [...(unroutedByName.get(k) ?? []), loc]); }
+      if (m.unnamed !== true) { const k = String(m.name).trim().toLowerCase(); unroutedByName.set(k, [...(unroutedByName.get(k) ?? []), loc]); if (m.sharedName === true) sharedNames.add(k); }
       continue;
     }
     const key = `m:${m.id}`, name = pairedName(m, o.agents);
@@ -441,7 +443,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     // An OpenRig agent the network places on a machine this Studio can't read yet (its runsOn machine, by name, when exactly one such
     // machine has that name): listed under that machine, view-only, rather than in Other computers.
     const placeKey = typeof a.place === "string" ? a.place.trim().toLowerCase() : "";
-    const on = where === "elsewhere" && placeKey && nameUse.get(placeKey) === 1 && !onReadMachine(a?.address) ? unroutedByName.get(placeKey) : undefined;
+    const on = where === "elsewhere" && placeKey && nameUse.get(placeKey) === 1 && !sharedNames.has(placeKey) && !onReadMachine(a?.address) ? unroutedByName.get(placeKey) : undefined;
     if (on?.length === 1) { const { place: _p, ...placed } = r; on[0].rows.push({ ...placed, loc: on[0].key }); continue; }
     netRows[where].push(r);
   }

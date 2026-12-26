@@ -437,7 +437,9 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
   const unrouted = [];
   for (const m of !failed && Array.isArray(list.unrouted) ? list.unrouted : []) {
     if (!m || typeof m.id !== "string" || !DIRECTORY_ID.test(m.id) || typeof m.name !== "string" || !m.name) continue;
-    unrouted.push({ machine: { id: `directory:${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}) }, agents: [], unrouted: true });
+    unrouted.push({ machine: { id: `directory:${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}),
+      // Its name is another of the network's machines' too (perhaps one past the list's limit): never matched by name (locations.mjs).
+      ...(m.sharedName === true ? { sharedName: true } : {}) }, agents: [], unrouted: true });
   }
   onList?.(ms, listWhy, unrouted);
   const out = await Promise.all(ms.map(async (m) => {

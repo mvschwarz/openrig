@@ -261,3 +261,12 @@ test("a machine read with no agents list is a failed read; an empty list is a go
   }
   forgetMachines();
 });
+
+// A machine whose name the server says another of the network's machines shares (one the limit may have left out) never takes an agent by name.
+test("a machine whose name is shared with one not listed takes no agent by name", async () => {
+  const out = await otherMachinesAgents({ api: async (/** @type {string} */ p) => (p === "/api/places/machines/" ? { machines: [], unrouted: [{ id: "box-a", name: "Twin", kind: "own", sharedName: true }] } : null) }, undefined);
+  assert.equal(out[0].machine.sharedName, true, "the mark comes through");
+  const m = buildModel({ hereName: "Maya's Mac", agents: HERE, net: NET, others: out });
+  assert.equal(m.locations.find((l) => l.unrouted)?.rows.length, 0, "no guess");
+  assert.ok(m.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.name === "twin-a"), "the agent stays in Other computers");
+});

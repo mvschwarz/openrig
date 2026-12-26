@@ -186,13 +186,21 @@ if (globalThis.window?.addEventListener) {
 }
 /** How long a refresh of the other machines waits on any one read (the server bounds each by Core's own wait, well under this). */
 export const OTHERS_READ_MS = 45_000;
+/** How long a failed read keeps a machine's last good agents: as long as the server keeps them (server machines.mjs KEEP_MS). */
+export const KEEP_GOOD_MS = 10 * 60_000;
+/** Whether two entries are the same machine: a paired alias can be pointed at another machine, so where both know their directory id
+ *  (machineId), it must match; where either doesn't, the alias is all there is to go by. @param {any} a @param {any} b */
+const sameMachine = (a, b) => typeof a?.machineId !== "string" || typeof b?.machineId !== "string" || a.machineId === b.machineId;
 /** A machine's fresh read, or the last good one kept: a refresh that failed (a why and no agents) over agents read before keeps those
  *  agents and services, with when they were read (lastSeen, so the page says "Showing what it had at"); a good read, empty or not, stands.
+ *  Only the same machine's (sameMachine), and only for KEEP_GOOD_MS after they were read.
  *  @param {any} prev @param {any} o @param {string | undefined} goodAt */
 export function keepGood(prev, o, goodAt) {
   if (!o?.why || o.unrouted || (Array.isArray(o.agents) && o.agents.length) || !Array.isArray(prev?.agents) || !prev.agents.length || prev.pending) return o;
+  if (!sameMachine(prev.machine, o.machine)) return o;
   const at = typeof prev.lastSeen === "string" ? prev.lastSeen : goodAt;
-  return at ? { ...o, agents: prev.agents, ...(Array.isArray(prev.services) ? { services: prev.services } : {}), lastSeen: at } : o;
+  if (!at || !(Date.now() - Date.parse(at) <= KEEP_GOOD_MS)) return o;
+  return { ...o, agents: prev.agents, ...(Array.isArray(prev.services) ? { services: prev.services } : {}), lastSeen: at };
 }
 /** When a good machine read was read: the server's read time (machines.mjs READ_TIME; a read served again from a cache keeps it), else now.
  *  @param {any} o */
@@ -228,6 +236,8 @@ function dataOf(ctx) {
   /** @type {Map<string, string>} */ const goodAt = new Map();
   const noteGood = (/** @type {any} */ o) => { if (o?.machine?.id && !o.why && !o.pending && !o.unrouted) goodAt.set(o.machine.id, goodTimeOf(o)); };
   const prevOf = (/** @type {string} */ id) => (Array.isArray(d.others) ? d.others.find((/** @type {any} */ x) => x?.machine?.id === id) : undefined);
+  // How many times a refresh has set the machine list: once one has, the first read's final answer (older) never replaces it.
+  let listSets = 0;
   const othersAgain = () => {
     if (othersFlight || !Array.isArray(d.others)) return;
     const put = (/** @type {any} */ fresh) => {
@@ -239,8 +249,19 @@ function dataOf(ctx) {
       const next = Object.assign([...d.others], d.others.listWhy ? { listWhy: d.others.listWhy } : {}); next[i] = o; d.others = next; bumpAll();
     };
     // Bounded: a read Studio never answers ends after OTHERS_READ_MS (its machine keeps its last good agents), so the next tick reads again.
+    // A list that read well is shown as soon as it lands: the machines it no longer lists go, and new ones come in as still reading, while
+    // the machines' own reads are out (one stalled read never holds another network's machines on the page). A failed list changes nothing.
+    const listed = (/** @type {any[]} */ ms, /** @type {string} */ why, /** @type {any[]} */ unrouted) => {
+      if (why || !Array.isArray(d.others)) return;
+      const next = ms.filter((m) => typeof m?.id === "string").map((m) => {
+        const p = prevOf(m.id);
+        return p && !p.unrouted && sameMachine(p.machine, m) ? p : { machine: { id: m.id, name: m.name }, agents: [], pending: true };
+      }).concat(unrouted);
+      if (!d.others.listWhy && JSON.stringify(next) === JSON.stringify(d.others)) return;
+      d.others = next; listSets++; bumpAll();
+    };
     const bound = new AbortController(), timer = setTimeout(() => bound.abort(), OTHERS_READ_MS);
-    othersFlight = otherMachinesAgents(ctx, bound.signal, put).then((got) => {
+    othersFlight = otherMachinesAgents(ctx, bound.signal, put, listed).then((got) => {
       if (!Array.isArray(got) || !Array.isArray(d.others)) return;
       // The list's failure (listWhy) is compared on its own: JSON leaves an array's own properties out, so "[]" failing and "[]" read
       // would look alike. A failed list keeps the machines shown and says so; a list read again clears it.
@@ -248,7 +269,7 @@ function dataOf(ctx) {
       if (why && d.others.length) { if (why !== was) { d.others = Object.assign([...d.others], { listWhy: why }); bumpAll(); } return; }
       const o = Object.assign(got.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), why ? { listWhy: why } : {});
       for (const x of got) noteGood(x);
-      if (why !== was || JSON.stringify(o) !== JSON.stringify(d.others)) { d.others = o; bumpAll(); }
+      if (why !== was || JSON.stringify(o) !== JSON.stringify(d.others)) { d.others = o; listSets++; bumpAll(); }
     }, () => {}).finally(() => { clearTimeout(timer); othersFlight = null; });
   };
   // Each machine as its own read lands (one frozen machine held the whole page in Loading): the list first, each machine
@@ -266,14 +287,17 @@ function dataOf(ctx) {
     if (d.others !== null || !Array.isArray(ms) || (!ms.length && !unrouted.length)) return;
     const cached = new Map((Array.isArray(last.others) ? last.others : []).filter((/** @type {any} */ o) => typeof o?.machine?.id === "string").map((/** @type {any} */ o) => [o.machine.id, o]));
     d.others = ms.filter((m) => typeof m?.id === "string").map((m) => {
-      const was = cached.get(m.id);
+      // The same machine only (its alias may reach another now).
+      const c = cached.get(m.id), was = c && sameMachine(c.machine, m) ? c : undefined;
       if (was) { seeded.add(m.id); if (!was.why && !was.pending && !goodAt.has(m.id)) goodAt.set(m.id, goodTimeOf(was)); return was; }
       return { machine: { id: m.id, name: m.name }, agents: [], pending: true };
     }).concat(unrouted); bumpAll();
   }).then((o) => {
+    // A refresh set the list since: that list is newer than this answer, whose machines have already come in one by one above.
+    if (listSets) return;
     const kept = Object.assign(o.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), /** @type {any} */ (o).listWhy ? { listWhy: /** @type {any} */ (o).listWhy } : {});
     for (const x of o) noteGood(x); d.others = kept; bumpAll();
-  }, () => { d.others = []; bumpAll(); });
+  }, () => { if (!listSets) { d.others = []; bumpAll(); } });
   if (!noNetwork(ctx)) Promise.resolve(networkList(ctx)).then((v) => { d.net = v; bumpAll(); }, () => { d.net = { ok: false }; bumpAll(); });
   Promise.resolve(ctx.api("/api/places/needs/items")).then((v) => { d.needs = v; bumpAll(); }, () => {});
   // No "<N> waiting for it" on Studio's chat-agent cards in v1: Studio can count only its own requests, and a number
