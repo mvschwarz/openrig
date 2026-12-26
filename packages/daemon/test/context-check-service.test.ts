@@ -174,6 +174,18 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(guidance, "utf8")).toBe(text);
   });
 
+  it("an applied repair that can't be undone always says which line to put back by hand, and what it was (#5439)", () => {
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    expect(applyRepair(deps(), id).ok).toBe(true);
+    const repair = readRepair(deps(), id)!;
+    // The file is now a link: refused before the line is looked at, and the way back is still said.
+    const real = `${guidance}.real`;
+    fs.renameSync(guidance, real); fs.symlinkSync(real, guidance);
+    const refused = undoRepair(deps(), id);
+    expect(refused).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringContaining("It is a link") });
+    expect(!refused.ok && refused.message).toContain(`Put line ${repair.line} of ${guidance} back by hand if it should be: ${repair.before}`);
+  });
+
   it("undo finds the repaired line after other edits moved it, and refuses when it can't tell which line", () => {
     const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
     expect(applyRepair(deps(), id).ok).toBe(true);
