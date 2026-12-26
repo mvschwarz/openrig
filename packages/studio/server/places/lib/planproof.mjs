@@ -219,17 +219,29 @@ function citedOf(secs) {
   if (!have.length) return null;
   return Object.fromEntries(CITED.map((k) => [k, secs.filter((x) => x.heading.trim().toLowerCase() === k).flatMap((x) => bullets(x.lines)).map(citedLine)]));
 }
+const STATUS_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** The intake's own stamp under its Status, "Updated Dec 25, 2026, 07:12 UTC." → its ISO time, or null: when the words last changed. */
+export function statusUpdatedAt(/** @type {string[]} */ lines) {
+  for (const l of lines) {
+    const m = /^Updated ([A-Z][a-z]{2}) (\d{1,2}), (\d{4}), (\d{2}):(\d{2}) UTC\.?$/.exec(l.trim());
+    const mon = m ? STATUS_MONTHS.indexOf(m[1]) : -1;
+    if (m && mon >= 0) return new Date(Date.UTC(Number(m[3]), mon, Number(m[2]), Number(m[4]), Number(m[5]))).toISOString();
+  }
+  return null;
+}
 /** SOURCES.md's `## Status`, as the Operator's intake writes it: "12 of 48 sessions read; 3 skipped (…)" → { read, total, reading, line };
- *  "Not started." → { notStarted, line }; any other words → { line } (shown as written, nothing inferred); no Status section → null. */
+ *  "Not started." → { notStarted, line }; any other words → { line } (shown as written, nothing inferred); no Status section → null.
+ *  `updatedAt` rides along when the intake's "Updated …" stamp is there (when the words last changed: a finished pass's day). */
 export function sourcesStatus(md) {
   const { sections: secs } = sections(frontmatter(md).body);
   const st = secs.find((x) => /^status$/i.test(x.heading.trim()));
   if (!st) return null;
   const line = st.lines.map((l) => l.trim()).find(Boolean) ?? "";
+  const at = statusUpdatedAt(st.lines), stamp = at ? { updatedAt: at } : {};
   const m = /(\d[\d,]*)\s+of\s+(\d[\d,]*)\b/.exec(line);
-  if (m) { const read = Number(m[1].replace(/,/g, "")), total = Number(m[2].replace(/,/g, "")); return { read, total, reading: read < total, line }; }
-  if (/^not started\b/i.test(line)) return { notStarted: true, line };
-  return { line };
+  if (m) { const read = Number(m[1].replace(/,/g, "")), total = Number(m[2].replace(/,/g, "")); return { read, total, reading: read < total, line, ...stamp }; }
+  if (/^not started\b/i.test(line)) return { notStarted: true, line, ...stamp };
+  return { line, ...stamp };
 }
 
 const SERVICE_STATUS = new Set(["proposed", "active", "paused", "retired"]);
