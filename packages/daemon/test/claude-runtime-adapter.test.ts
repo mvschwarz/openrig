@@ -2157,15 +2157,17 @@ describe("Claude Code runtime adapter", () => {
           });
 
         // The first poll's headerless screen pins Claude 12 for this launch on readiness's first sample; its second sample
-        // finds no Claude, so the resume goes on. At the prompt, the pinned Claude is answered. A replacement with the same
-        // executable and conversation is not: readiness rejects it, and so does the check before the key.
+        // finds no Claude, so the resume goes on. The pane then shows only the launch script until the prompt is drawn (read
+        // 20), so the check before the key is the first to see the Claude at the prompt. The pinned Claude is answered. A
+        // replacement with the same executable and conversation is not, and the longer wait ends at once.
         // Red (an Enter for the replacement) when that check takes the conversation alone as this launch's.
-        it.each([["the Claude this launch pinned is answered", 12, true], ["a replacement of it is not: no Enter, and the wait times out", 13, false]] as const)(
+        it.each([["the Claude this launch pinned is answered", 12, true], ["a replacement of it is not: no Enter, and the longer wait ends", 13, false]] as const)(
           "%s", async (_label, atPrompt, answered) => {
             const headerless = "Restored conversation\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
             let listings = 0;
+            // `read` counts screen reads made so far: above 20, the prompt is on screen.
             const { result, tmux } = await run({ autoDrive: true, listsPane: true,
-              rows: () => (++listings === 1 ? occupied : listings === 2 ? booting : [...booting, { ...claude, pid: atPrompt }]),
+              rows: (read) => (++listings === 1 ? occupied : listings === 2 || read <= 20 ? booting : [...booting, { ...claude, pid: atPrompt }]),
               screen: (read) => (read === 0 ? headerless : read < 20 ? "" : read < 23 ? trust : tui) });
             expect(listings).toBeGreaterThan(2);
             if (answered) {
