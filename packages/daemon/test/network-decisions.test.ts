@@ -7,7 +7,7 @@ import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
-import { syncNetworkDecisions, networkDecisionId } from "../src/domain/network/network-decisions.js";
+import { syncNetworkDecisions, networkDecisionId, networkRecord } from "../src/domain/network/network-decisions.js";
 import { readHubDecisions, hubDecision, HubError, type HubDecision } from "../src/domain/network/hub-client.js";
 import { STREAM_BODY_CAP_BYTES } from "../src/domain/stream-store.js";
 import { streamSubscriptionsSchema } from "../src/db/migrations/130_stream_subscriptions.js";
@@ -145,6 +145,20 @@ describe("a network's decisions in this machine's stream", () => {
     stream.emit({ streamItemId: networkDecisionId(record(1).id, C), sourceSession: "lead@lab", body: "{}", format: "json" });
     await syncNetworkDecisions(stream, { networkId: C, localSession: "s@r" }, hubOf([record(1, { scope: { network: C } })]), () => true, (l) => lines.push(l));
     expect(lines).toEqual([`network decision ${record(1).id} from ${C} wasn't copied: the stream already has different items with its id and its network's id`]);
+  });
+
+  // Kept under its network's id, the copy is a little longer (that id, and the decision's own id in source): when only that copy is too
+  // long for the stream, that is what's said, not a clash on an id that was never tried.
+  it("says the copy under its network's id was too long, not that the id was taken, when that copy doesn't fit", async () => {
+    const B = "netbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    await syncNetworkDecisions(stream, { networkId: B, localSession: "s@r" }, hubOf([record(1, { scope: { network: B } })]));
+    const base = record(1, { source: { via: "", app: "claude" } } as Partial<HubDecision>);
+    const room = STREAM_BODY_CAP_BYTES - Buffer.byteLength(JSON.stringify(networkRecord(base, NET)));
+    const tight = record(1, { source: { via: "x".repeat(room - 4), app: "claude" } } as Partial<HubDecision>);
+    const lines: string[] = [];
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([tight]), () => true, (l) => lines.push(l));
+    expect(lines).toEqual([`network decision ${tight.id} from ${NET} wasn't copied: another network's decision has its id, and the copy under this network's id is longer than the stream keeps whole`]);
+    expect(stream.getById(networkDecisionId(tight.id, NET))).toBeNull();
   });
 
   it("stops when a full page doesn't move past the cursor, and reads at most 50 pages a pass", async () => {
