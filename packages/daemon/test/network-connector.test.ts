@@ -347,6 +347,36 @@ describe("network connector", () => {
   /** The local items carrying this hub item. */
   const runs = (hubId: string) => repo.list({ limit: 500 }).filter((i) => (i.tags ?? []).includes(`network-hub-item:${hubId}`));
 
+  it("a same-node rename during a hub claim never gives its work to the old name's next holder", async () => {
+    const b = bind();
+    hub.add("hub-during-rename");
+    hub.duringClaim = id => {
+      if (id !== "hub-during-rename") return;
+      hub.duringClaim = null;
+      db.prepare("UPDATE sessions SET session_name='build-impl@lab' WHERE node_id=?").run(b.nodeId);
+      const rigs = new RigRepository(db);
+      const rig = db.prepare("SELECT rig_id FROM nodes WHERE id=?").get(b.nodeId) as { rig_id: string };
+      const later = rigs.addNode(rig.rig_id, "later", { runtime: "claude-code" });
+      db.prepare("INSERT INTO sessions(id,node_id,session_name,status) VALUES('later-session',?,'dev-impl@lab','running')").run(later.id);
+    };
+    expect((await pass(b.id)).taken).toBe(0);
+    expect(runs("hub-during-rename")).toEqual([]);
+    expect((await pass(b.id)).taken).toBe(1);
+    expect(runs("hub-during-rename")).toMatchObject([{ destinationSession: "build-impl@lab" }]);
+  });
+
+  it("a same-node rename during request discovery records the request and its continuation at the current name", async () => {
+    const b = bind();
+    hub.duringConnect = () => {
+      hub.duringConnect = null;
+      db.prepare("UPDATE sessions SET session_name='build-impl@lab' WHERE node_id=?").run(b.nodeId);
+    };
+    await originateNetworkRequest(deps, b, { peer: PEER, requestId: "req-same-node-rename", body: "Review the text" });
+    expect(repo.getById("req-same-node-rename")).toMatchObject({ sourceSession: "build-impl@lab" });
+    const wait = repo.list({ limit: 500 }).find(item => item.tags?.includes("network-request:req-same-node-rename"));
+    expect(wait).toMatchObject({ destinationSession: "build-impl@lab" });
+  });
+
   it("keeps a relayed hub request as unscoped work rather than an OpenRig notice", async () => {
     const b = bind();
     hub.add("hub-refocus");

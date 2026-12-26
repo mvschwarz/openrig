@@ -288,9 +288,11 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   // seat meanwhile (carryHeldBinding): this pass's destination is the seat it left, so nothing more is made or reported
   // there, and the next pass takes the work at the new seat (an item the hub has claimed for it comes back as held work).
   const seat = binding.nodeId;
+  const seatAddress = currentSession(deps.db, seat);
   const live = () => {
     const now = deps.bindings.get(binding.id);
-    return !deadline.signal.aborted && currentRevision() && now?.state === "active" && now.nodeId === seat;
+    return !deadline.signal.aborted && currentRevision() && now?.state === "active" && now.nodeId === seat
+      && currentSession(deps.db, seat) === seatAddress;
   };
   // New work is claimed only before intake's share of the deadline; an item already claimed still becomes local work.
   const intakeUntil = started + timeoutMs * INTAKE_SHARE;

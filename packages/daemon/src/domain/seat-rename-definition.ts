@@ -4,6 +4,7 @@ import { RigRepository } from "./rig-repository.js";
 import { reserveSeatStorage } from "./seat-storage-key.js";
 import { renameDeclaredWatchdogTargets } from "./declared-watchdogs.js";
 import { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
+import { pinRenamedSlackSeat } from "./gateway/slack/seat-identity.js";
 import { deriveCanonicalSessionName, tmuxRenamedSessionError, validateSessionComponents } from "./session-name.js";
 import type { RigSpec } from "./types.js";
 
@@ -61,6 +62,10 @@ export function renameSeatDefinition(db: Database.Database, nodeId: string, logi
   const rig = repo.getRig(raw.rig_id);
   if (!rig) throw new Error("rename rig disappeared");
   const next = renameAddress(logicalId, rig.rig.name);
+  const previous = (db.prepare("SELECT session_name FROM sessions WHERE id=? AND node_id=?").get(sessionId, nodeId) as
+    { session_name: string } | undefined)?.session_name;
+  if (!previous) throw new Error("rename session disappeared");
+  pinRenamedSlackSeat(db, nodeId, previous);
   reserveSeatStorage(db, nodeId); // Before logical_id changes: every runtime keeps the same immutable placement.
   const pods = new PodRepository(db);
   const previousPod = raw.pod_id ? pods.getPod(raw.pod_id) : null;
@@ -82,7 +87,8 @@ export function renameSeatDefinition(db: Database.Database, nodeId: string, logi
   if (changed.changes !== 1) throw new Error("rename session changed");
   db.prepare("UPDATE bindings SET tmux_session=? WHERE node_id=? AND tmux_session IS NOT NULL").run(next.session, nodeId);
   // Node-ID edges already follow the seat. Full same-daemon escalation references retain their endpoint.
-  const previous = deriveCanonicalSessionName(previousPod.namespace, raw.logical_id.slice(previousPod.namespace.length + 1), rig.rig.name);
   db.prepare("UPDATE edges SET target_ref=? WHERE target_ref=?").run(next.session, previous);
+  // The hub connection, credentials and hub-issued participant identity stay with the same node.
+  db.prepare("UPDATE network_bindings SET local_session=? WHERE node_id=?").run(next.session, nodeId);
   renameDeclaredWatchdogTargets(raw.rig_id, raw.logical_id, logicalId, { rigRepo: repo, jobsRepo: new WatchdogJobsRepository(db) });
 }

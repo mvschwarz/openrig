@@ -21,7 +21,8 @@ import { buildInProcessWire, type GatewayWire, type SubsystemDeliverFn } from ".
 import { DispatchBuffer } from "../dispatch-buffer.js";
 import { downloadPrivateFile, isSlackHost, lookupBotApp, postChatMessage } from "./slack-api.js";
 import { botInboxProblems } from "./bot-inbox.js";
-import { effectiveInboundDestination, inboundDestinationNote, loadConfig } from "./config.js";
+import { configPathFor, effectiveInboundDestination, inboundDestinationNote, loadConfig } from "./config.js";
+import { slackSeatRenameReferences } from "../../seat-rename-config.js";
 import { resolveDefaultReceiver } from "../../default-receiver.js";
 import { resolveSecret } from "./secrets.js";
 import { SeenStore, DeadLetterStore, InboundReceiptStore, slackMicros } from "./state-store.js";
@@ -33,6 +34,7 @@ import { abortableSleep, POSSIBLY_POSTED_CLASS, subsystemSlackDeliver } from "./
 import { InboundRouter, SLACK_THREAD_ROOT_TAG, handleEnvelope, type SocketEnvelope, type SlackEvent, type SlackBlockActions, type InboundFilePort, type InboundFileResult, type StoredInboundFile, type FailedInboundFile } from "./inbound.js";
 import { makeInboundSenderResolver, type RegistrySurface } from "./inbound-admission.js";
 import { ThreadSeatMap, formatPostedStamp } from "./thread-seat-map.js";
+import { pinSlackConversationOwner, slackSeatAddress } from "./seat-identity.js";
 import { makeThreadReader, makeThreadRouteResolver } from "./thread-routing.js";
 import { resolveInboundChannelDestination, resolveOutboundChannel, unsupportedChannelMapFields } from "./channel-map.js";
 import { resolveRigRepresentative } from "../../queue-owner.js";
@@ -507,7 +509,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // returns the same row instead of a second one.
   // A retry that can't post the rest of an ask some of which may already be in Slack says so.
   const notifySourceUndeliverable = (p: OutboundPostPayload, detail: string, partlyPosted = false, invalidBlocks = false): void => {
-    const seat = p.sourceSession;
+    const seat = p.qitemId && p.sourceSession
+      ? slackSeatAddress(opts.queueRepo.db, "source", p.qitemId, p.sourceSession) : null;
     if (!p.qitemId || !seat) return;
     const human = p.destinationSession ?? "the person";
     // A prior episode's notice must not hide this explicit Slack rejection.
@@ -1135,6 +1138,15 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   const engineDeliver: SubsystemDeliverFn = async (decision) => {
     let p = ((decision as { payload?: unknown }).payload ?? {}) as OutboundPostPayload & { deliveryDeferralFire?: boolean };
     const relay = isRelayDecision(decision, p);
+    // Admit the source before any Slack await. A close, rename and reused spelling while the post is in flight cannot
+    // change who owns its returned thread; a replay uses that same durable pin without editing the row's audit text.
+    if (!relay && p.qitemId && p.sourceSession) {
+      pinSlackConversationOwner(opts.queueRepo.db, p.qitemId, p.sourceSession);
+      const source = slackSeatAddress(opts.queueRepo.db, "source", p.qitemId, p.sourceSession);
+      if (source === null) return { ok: false, class: "source-seat-unavailable", detail: "The admitted source seat is unavailable; this post remains retained." };
+      p = { ...p, sourceSession: source };
+      decision = { ...decision, payload: p };
+    }
     const targetDeliver = targetDeliverFor(decision, p);
     if (relay) {
       let alreadyAttempted = false;
@@ -1618,6 +1630,11 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   let servicesLive = false;
   return {
     dispatcher: wire.dispatcher,
+    seatRenameConflicts: session => {
+      const refs = slackSeatRenameReferences(cfg, session, `${configPathFor(opts.home)} (active Slack configuration)`);
+      if (inbound.destination === session && cfg.inboundDestination !== session) refs.push("active Slack inbound receiver: restart the daemon after clearing agents.operator_session");
+      return refs;
+    },
     ...(acceptForwarded ? { acceptForwarded } : {}),
     releaseOutboundKey: (key: string) => releaseRef(key),
     startServices: () => {

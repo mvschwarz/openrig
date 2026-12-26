@@ -22,6 +22,12 @@ import { finishPendingSeatRenamePaths } from "../src/domain/seat-rename-paths.js
 import { DeclaredWatchdogs } from "../src/domain/declared-watchdogs.js";
 import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { parse as parseYaml } from "yaml";
+import { ThreadSeatMap, formatPostedStamp } from "../src/domain/gateway/slack/thread-seat-map.js";
+import { seatRenameConfigConflicts } from "../src/domain/seat-rename-config.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
+import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
+import { slackSeatAddress } from "../src/domain/gateway/slack/seat-identity.js";
 
 // Production SQLite, work writers and lifecycle guard; only read-only tmux observation is simulated.
 describe("same-node rename lifecycle and immutable seat storage", () => {
@@ -67,9 +73,150 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     during = undefined;
     probe = async () => { await during?.(); return { state: "absent" }; };
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology") });
+      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
   });
   afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
+
+  it.each(["node", "rig", "archive"] as const)("preserves ordinary Slack routing and reuse after an unrenamed %s replacement", async kind => {
+    const row = await work("human@people"), map = new ThreadSeatMap(db);
+    map.open({ threadTs: "99.1", channel: "C1", human: "human@people", seat: original, conversationId: row.qitemId });
+    map.recordPart({ threadTs: "99.1", messageTs: "99.2", channel: "C1", seat: original, conversationId: row.qitemId });
+    if (kind === "node") rigs.deleteNode(nodeId);
+    else {
+      if (kind === "rig") rigs.deleteRig(rigId);
+      else rigs.archiveRig(rigId);
+      rigId = rigs.createRig("demo").id;
+    }
+    const replacement = add("dev.maker", original);
+    expect(replacement.nodeId).not.toBe(nodeId);
+    const route = makeThreadRouteResolver({ map, unroutedDestination: "fallback@demo" });
+    expect.soft(route({ type: "message", thread_ts: "99.1", channel: "C1" })).toMatchObject({
+      destination: original, correlationQitemId: row.qitemId, routeClass: "existing-thread",
+    });
+    expect.soft(map.partOf("99.2", "C1")?.seat).toBe(original);
+    expect.soft(map.resolveOpenForPair("human@people", original)?.conversationId).toBe(row.qitemId);
+    expect.soft(map.resolveOpenForConversation("human@people", original, row.qitemId)?.threadTs).toBe("99.1");
+    expect(slackSeatAddress(db, "source", row.qitemId, original)).toBe(original);
+  });
+
+  it.each(["node", "rig", "archive"] as const)("does not lend explicitly renamed Slack history to a later holder after %s removal", async kind => {
+    const row = await work("human@people"), map = new ThreadSeatMap(db);
+    map.open({ threadTs: "98.1", channel: "C1", human: "human@people", seat: original, conversationId: row.qitemId });
+    await apply();
+    if (kind === "node") rigs.deleteNode(nodeId);
+    else {
+      if (kind === "rig") rigs.deleteRig(rigId);
+      else rigs.archiveRig(rigId);
+      rigId = rigs.createRig("demo").id;
+    }
+    add("dev.maker", original);
+    expect(map.resolveByThread("98.1", "C1")).toBeNull();
+    expect(map.resolveOpenForPair("human@people", original)).toBeNull();
+    expect(slackSeatAddress(db, "source", row.qitemId, original)).toBeNull();
+  });
+
+  it("an ordinary replacement's later explicit rename claims its inherited name-based Slack conversations", async () => {
+    const row = await work("human@people"), map = new ThreadSeatMap(db);
+    map.open({ threadTs: "97.1", channel: "C1", human: "human@people", seat: original, conversationId: row.qitemId });
+    rigs.deleteNode(nodeId);
+    ({ nodeId, sessionId } = add("dev.maker", original));
+    await apply(); add("dev.maker", original);
+    expect.soft(map.resolveByThread("97.1", "C1")?.seat).toBe(renamed);
+    expect.soft(map.resolveOpenForPair("human@people", renamed)?.conversationId).toBe(row.qitemId);
+    expect.soft(map.resolveOpenForPair("human@people", original)).toBeNull();
+    expect(slackSeatAddress(db, "source", row.qitemId, original)).toBe(renamed);
+  });
+
+  it("Slack roots and reply parts follow their original seat through name reuse and cache rebuild", async () => {
+    const map = new ThreadSeatMap(db), row = await work("human@people");
+    const root = { threadTs: "100.1", messageTs: "100.1", channel: "C1", human: "U1", seat: original, conversationId: row.qitemId };
+    const part = { ...root, messageTs: "100.2" };
+    map.open(root); map.recordPart(part);
+    await apply(); add("dev.maker", original);
+    expect.soft(map.resolveByThread(root.threadTs, root.channel)?.seat).toBe(renamed);
+    expect.soft(map.partOf(part.messageTs, part.channel)?.seat).toBe(renamed);
+    expect.soft(map.resolveOpenForPair(root.human, renamed)?.conversationId).toBe(row.qitemId);
+    expect.soft(map.resolveOpenForPair(root.human, original)).toBeNull();
+    db.exec("DELETE FROM thread_seat_map; DELETE FROM thread_part_map");
+    map.rebuildFromStamps([formatPostedStamp(root), formatPostedStamp(part)]);
+    expect.soft(map.resolveByThread(root.threadTs, root.channel)?.seat).toBe(renamed);
+    expect.soft(map.partOf(part.messageTs, part.channel)?.seat).toBe(renamed);
+    expect(queue.getById(row.qitemId)?.sourceSession).toBe(original);
+  });
+
+  it("a Slack post made after rename from an already owed ask keeps the ask's original seat", async () => {
+    const row = await work("human@people"), map = new ThreadSeatMap(db);
+    await apply(); add("dev.maker", original);
+    map.open({ threadTs: "101.1", channel: "C1", human: "U1", seat: row.sourceSession, conversationId: row.qitemId });
+    expect(map.resolveByThread("101.1", "C1")?.seat).toBe(renamed);
+    expect(queue.getById(row.qitemId)?.sourceSession).toBe(original);
+  });
+
+  it("a person's root minted after the reply's wake finishes keeps the recipient's identity", async () => {
+    const row = await queue.create({ sourceSession: "human@people", destinationSession: original, body: "Their words", nudge: false });
+    await apply(); add("dev.maker", original);
+    const map = new ThreadSeatMap(db);
+    map.open({ threadTs: "103.1", channel: "C1", human: "human@people", seat: original, conversationId: row.qitemId, origin: "person" });
+    expect(map.resolveByThread("103.1", "C1")?.seat).toBe(renamed);
+  });
+
+  it("an already closed but unposted notice keeps its original source identity", async () => {
+    const row = await work("human@people");
+    queue.update({ qitemId: row.qitemId, actorSession: original, state: "done", closureReason: "no-follow-on" });
+    await apply(); add("dev.maker", original);
+    const map = new ThreadSeatMap(db);
+    map.open({ threadTs: "104.1", channel: "C1", human: "human@people", seat: original, conversationId: row.qitemId });
+    expect(map.resolveByThread("104.1", "C1")?.seat).toBe(renamed);
+    expect(queue.getById(row.qitemId)?.sourceSession).toBe(original);
+  });
+
+  it("a blocked work item's Slack conversation belongs to its recipient, not its historical sender", async () => {
+    const peer = "dev-peer@demo";
+    add("dev.peer", peer);
+    const row = await work(peer);
+    await apply(); add("dev.maker", original);
+    const map = new ThreadSeatMap(db);
+    map.open({ threadTs: "105.1", channel: "C1", human: "human@people", seat: peer, conversationId: row.qitemId });
+    expect(map.resolveByThread("105.1", "C1")?.seat).toBe(peer);
+  });
+
+  it("a new Slack binding after preview invalidates the rename before any identity changes", async () => {
+    const plan = await service.preview(nodeId, "build.maker");
+    new ThreadSeatMap(db).open({ threadTs: "102.1", channel: "C1", human: "U1", seat: original, conversationId: "ask" });
+    await expect(service.apply({ renameId: "drift", plan, actor: "operator@demo", reason: "role" })).rejects.toThrow(/changed/);
+    expect(seatNodeAtAddress(db, original)).toBe(nodeId);
+  });
+
+  it.each(["agents.operator_session", "policies.idle_gate_qitem.opt_in_sessions"] as const)("rechecks %s inside the transaction after the process observations", async key => {
+    const settings = new SettingsStore(join(home, "config.json"));
+    service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
+      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology"),
+        configConflicts: session => seatRenameConfigConflicts(session, { home, settings }) });
+    const plan = await service.preview(nodeId, "build.maker");
+    during = async () => { settings.set(key, original); };
+    await expect(service.apply({ renameId: "settings-drift", plan, actor: "operator@demo", reason: "role" }))
+      .rejects.toThrow(key);
+    expect(seatNodeAtAddress(db, original)).toBe(nodeId);
+    expect(db.prepare("SELECT * FROM seat_renames").all()).toEqual([]);
+  });
+
+  it("keeps the network connection and credential revision while projecting its current local name", async () => {
+    const bindings = new NetworkBindingStore(db, home);
+    const before = bindings.create({ session: original, hubUrl: "https://hub.example/mcp", hubSeat: "maker@demo@host-example",
+      token: "synthetic-token", connection: "con_example", network: "net_example" });
+    await apply(); add("dev.maker", original);
+    expect(bindings.get(before.id)).toEqual({ ...before, localSession: renamed });
+    expect(bindings.ofSeat(renamed)?.id).toBe(before.id);
+    expect(bindings.ofSeat(original)).toBeNull();
+  });
+
+  it("refuses a network binding changed after preview, without changing the local identity", async () => {
+    const bindings = new NetworkBindingStore(db, home);
+    const plan = await service.preview(nodeId, "build.maker");
+    bindings.create({ session: original, hubUrl: "https://hub.example/mcp", hubSeat: "maker@demo@host-example", token: "synthetic-token" });
+    await expect(service.apply({ renameId: "network-drift", plan, actor: "operator@demo", reason: "role" })).rejects.toThrow(/changed/);
+    expect(seatNodeAtAddress(db, original)).toBe(nodeId);
+  });
 
   it("previews without writes, then keeps files, settings, stable edges and restore recipes when the old name is reused", async () => {
     const row = await work();
@@ -99,7 +246,7 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     expect(saved.rigSpec.pods.find(p => p.id === "dev")!.members.map(m => m.id)).toEqual(["peer"]);
     // Replay uses the accepted node even though the caller's former spelling now denotes another seat.
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology") });
+      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
     expect(await service.apply({ renameId: "rename-one", plan, actor: "operator@demo", reason: "new role name" })).toEqual(done);
   });
 
@@ -298,14 +445,14 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
       throw new Error("lost folder acknowledgement");
     };
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology"), move: mover });
+      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology"), move: mover });
     const request = { renameId: "folder-interrupt", plan: await service.preview(nodeId, "build.maker"), actor: "operator", reason: "rename" };
     await expect(service.apply(request)).rejects.toThrow(/lost folder acknowledgement/);
     expect(folderPending().pending).toBe(1);
     expect(seatNodeAtAddress(db, renamed)).toBe(nodeId);
     expect(() => add("dev.maker", original)).toThrow(/unfinished rename/);
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology") });
+      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
     expect(await service.apply(request)).toMatchObject({ state: "complete" });
     expect(calls).toBe(1);
     expect(folderPending().pending).toBe(0);
@@ -316,7 +463,7 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
   it("preserves both trees when completion finds a destination created after the database commit", async () => {
     recap();
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology"), move: () => { throw new Error("interrupted"); } });
+      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology"), move: () => { throw new Error("interrupted"); } });
     await expect(apply()).rejects.toThrow(/interrupted/);
     recap("build-maker", "someone else's folder\n");
     expect(() => finishPendingSeatRenamePaths(db, nodeId)).toThrow(/will not be overwritten/);

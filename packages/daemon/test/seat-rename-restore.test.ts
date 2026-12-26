@@ -75,7 +75,7 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
       writeFileSync(join(tree("dev-worker"), "RECAP.md"), "earned position decisions\n");
     }
     const rename = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)),
-      new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)), tmux, { topologyRoot: () => join(home, "topology"),
+      new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)), tmux, { configConflicts: () => [], topologyRoot: () => join(home, "topology"),
         ...(interruptedFolder ? { move: () => { throw new Error("interrupted after database commit"); } } : {}) });
     if (recorded) {
       const apply = rename.apply({ renameId: "recorded", plan: await rename.preview(node.id, "build.worker"), actor: "operator", reason: "role" });

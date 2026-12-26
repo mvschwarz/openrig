@@ -36,6 +36,8 @@ export interface GatewayWire {
   acceptForwarded?(env: never): Promise<{ status: string; reason?: string }>;
   /** Release the outbound driver's in-memory poll guard when a pull-outbox delivery is acknowledged. */
   releaseOutboundKey?(key: string): void;
+  /** Read-only rename preflight over this wire's cached routes; no transport or credential reads. */
+  seatRenameConflicts?(session: string): string[];
 }
 
 export interface InProcessWireOpts {
@@ -181,6 +183,10 @@ export class GatewaySubsystem {
   releaseOutboundKey(key: string): void {
     if (this.state !== "active") return;
     this.wireHandle?.releaseOutboundKey?.(key);
+  }
+
+  seatRenameConflicts(session: string): string[] {
+    return this.wireHandle?.seatRenameConflicts?.(session) ?? [];
   }
 
   /** Snapshot only: no dispatch-buffer scan, network or recovery work. The connector's

@@ -647,8 +647,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       // connection, which the carry keeps. Read before a competing call's receipt below, which the carry also moved (or
       // which that call recorded at the new seat): it's compared with the binding as it is now.
       const carried = deps.bindings.get(binding.id);
-      const carriedSeat = carried && carried.nodeId !== binding.nodeId ? currentSession(deps.db, carried.nodeId) : null;
-      if (carried && carriedSeat) {
+      const carriedSeat = carried ? currentSession(deps.db, carried.nodeId) : null;
+      if (carried && carriedSeat && (carried.nodeId !== binding.nodeId || carriedSeat !== session)) {
         carriedWords = ` ${binding.id} was carried to ${carriedSeat} while this request was being recorded, so it's recorded there: its answer and the wait for it go to ${carriedSeat}.`;
         // A key the carry's list replaced is read again; a binding no longer active is found so at the create, which says so.
         if (carried.credentialRevision !== binding.credentialRevision) {

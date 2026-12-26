@@ -130,12 +130,15 @@ export function configPathFor(home?: string): string {
   return path.join(home ?? getOpenRigHome(), "slack-connector.json");
 }
 
-export function loadConfig(home?: string): SlackConnectorConfig {
+export function loadConfig(home?: string, opts: { strict?: boolean } = {}): SlackConnectorConfig {
   const p = configPathFor(home);
   let raw: Partial<SlackConnectorConfig> & { alertTag?: unknown };
   try {
     raw = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<SlackConnectorConfig> & { alertTag?: unknown };
-  } catch {
+  } catch (error) {
+    if (opts.strict && (error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new Error(`Cannot inspect Slack settings at ${p}; repair or make that file readable before renaming a seat`);
+    }
     return { ...DEFAULT_CONFIG };
   }
   const { alertTag: _retiredAlertTag, ...supported } = raw;

@@ -17,6 +17,10 @@ import { ThreadSeatMap, parsePostedStamp } from "../src/domain/gateway/slack/thr
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
 import type { ChannelMapEntry } from "../src/domain/gateway/slack/channel-map.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { seatRenameConfigConflicts } from "../src/domain/seat-rename-config.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
 const human = "human-founder@external";
 const registry = { ok: true as const, entities: [{ entityId: "human-founder", class: "human" as const, displayName: "Founder", address: human, connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UFOUNDER" }], prefs: { deliveryClass: "A" as const } }] };
@@ -33,7 +37,7 @@ describe("#192 channel map through the real Slack wire", () => {
   let posts: Array<Record<string, unknown>>;
   // Fake Slack failure modes for the next chat.postMessage: "failed" = refused, nothing landed;
   // "landed" = the message landed but the response was lost (an ambiguous attempt).
-  let nextPost: "ok" | "failed" | "landed" = "ok";
+  let nextPost: "ok" | "failed" | "landed" | "invalid-blocks" = "ok";
   // The ts the next chat.postMessage returns, when a test needs two roots with one ts in different channels.
   let nextTs: string | undefined;
   // When set, the next chat.postMessage waits for it before answering: a post whose response is delayed.
@@ -85,6 +89,7 @@ describe("#192 channel map through the real Slack wire", () => {
         if (hold) await hold;
         const mode = nextPost; nextPost = "ok";
         if (mode === "failed") return reply({ ok: false, error: "ratelimited" });
+        if (mode === "invalid-blocks") return reply({ ok: false, error: "invalid_blocks" });
         landed.push({ channel: String(body.channel), ts, text: String(body.text ?? "") });
         if (mode === "landed") return reply({ ok: false, error: "fake_lost_response" });
         return reply({ ok: true, ts });
@@ -94,6 +99,69 @@ describe("#192 channel map through the real Slack wire", () => {
   }
 
   const alerts = new Map<string, unknown>();
+
+  it("keeps a cached named route in rename's refusal after the saved map is cleared", () => {
+    const seat = "dev-maker@demo", settings = new SettingsStore(join(home, "config.json"));
+    rewire([{ match: seat, channel: "C1" }]);
+    saveConfig({ ...DEFAULT_CONFIG }, home);
+    const conflicts = seatRenameConfigConflicts(seat, { home, settings, liveSlack: s => wire.seatRenameConflicts!(s) });
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]).toMatch(/active Slack configuration.*channelMap\[0\].match/);
+    rewire(undefined);
+    expect(seatRenameConfigConflicts(seat, { home, settings, liveSlack: s => wire.seatRenameConflicts!(s) })).toEqual([]);
+  });
+
+  it("a late post response keeps its admitted owner when the ask closes, its seat is renamed and the old name is reused", async () => {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("rename-demo"), node = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    const original = "dev-maker@rename-demo", renamed = "build-maker@rename-demo";
+    const session = sessions.registerSession(node.id, original);
+    sessions.updateStatus(session.id, "running");
+    rewire(undefined);
+    const row = await repo.create({ sourceSession: original, destinationSession: human, humanIntent: "decision",
+      body: "Synthetic question", nudge: false });
+    const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find(item => item.qitemId === row.qitemId)!;
+    let release!: () => void;
+    holdNext = new Promise<void>(resolve => { release = resolve; });
+    expect(wire.dispatcher.dispatch("post_message", human, alert)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    repo.update({ qitemId: row.qitemId, actorSession: human, state: "done", closureReason: "no-follow-on" });
+    db.prepare("UPDATE nodes SET logical_id='build.maker' WHERE id=?").run(node.id);
+    db.prepare("UPDATE sessions SET session_name=? WHERE id=?").run(renamed, session.id);
+    db.prepare("INSERT INTO seat_address_releases(node_id,address,rename_id) VALUES (?,?,?)").run(node.id, original, "in-flight-rename");
+    const later = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    sessions.registerSession(later.id, original);
+    release();
+    await vi.waitFor(() => expect(new ThreadSeatMap(db).resolveByConversation(row.qitemId)?.seat).toBe(renamed));
+    expect(repo.getById(row.qitemId)?.sourceSession).toBe(original);
+  });
+
+  it("a late post failure notifies the admitted owner, not the next holder of its old name", async () => {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("rename-demo"), node = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    const original = "dev-maker@rename-demo", renamed = "build-maker@rename-demo";
+    const session = sessions.registerSession(node.id, original);
+    sessions.updateStatus(session.id, "running");
+    rewire(undefined);
+    const row = await repo.create({ sourceSession: original, destinationSession: human, humanIntent: "decision",
+      body: "Synthetic question", nudge: false });
+    const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find(item => item.qitemId === row.qitemId)!;
+    let release!: () => void;
+    holdNext = new Promise<void>(resolve => { release = resolve; });
+    nextPost = "invalid-blocks";
+    wire.dispatcher.dispatch("post_message", human, alert);
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    db.prepare("UPDATE nodes SET logical_id='build.maker' WHERE id=?").run(node.id);
+    db.prepare("UPDATE sessions SET session_name=? WHERE id=?").run(renamed, session.id);
+    db.prepare("INSERT INTO seat_address_releases(node_id,address,rename_id) VALUES (?,?,?)").run(node.id, original, "in-flight-rename");
+    const later = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    sessions.registerSession(later.id, original);
+    release();
+    const noticeId = `${alert.notificationKey ?? row.qitemId}-invalid-blocks-undeliverable`;
+    await vi.waitFor(() => expect(repo.getById(noticeId)).not.toBeNull());
+    expect(repo.getById(noticeId)?.destinationSession).toBe(renamed);
+  });
+
   async function deliver(qitemId: string): Promise<Record<string, unknown>> {
     const before = posts.length;
     const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find((q) => q.qitemId === qitemId);

@@ -6,6 +6,8 @@ import { hasOtherSeatHistory } from "./session-registry.js";
 import { renameAddress, renamedRigSpec, renameSeatDefinition } from "./seat-rename-definition.js";
 import { RigRepository } from "./rig-repository.js";
 import { PodRepository } from "./pod-repository.js";
+import { slackSeatBindingFacts } from "./gateway/slack/seat-identity.js";
+import { assertSeatRenameConfigClear } from "./seat-rename-config.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import { finishPendingSeatRenamePaths, previewSeatTopologyMove, type SeatRenamePath } from "./seat-rename-paths.js";
 
@@ -38,7 +40,8 @@ const digest = (value: unknown) => createHash("sha256").update(json(value)).dige
 export class SeatRenameLifecycle {
   constructor(private readonly db: Database.Database, private readonly identity: SeatAddressIdentity,
     private readonly guard: SeatDeliveryGuard, private readonly tmux: Pick<TmuxAdapter, "probeSession">,
-    private readonly folders: { topologyRoot?: () => string; move?: (from: string, to: string) => void } = {}) {}
+    private readonly folders: { topologyRoot?: () => string; move?: (from: string, to: string) => void;
+      configConflicts: (session: string) => string[] }) {}
 
   async preview(nodeId: string, to: string): Promise<SeatRenameLifecyclePlan> {
     if (this.db.prepare("SELECT 1 FROM seat_renames WHERE node_id=? AND path_moves_pending=1").get(nodeId)) throw new Error("Finish this seat's pending folder move by retrying its rename or starting the seat before another rename");
@@ -52,6 +55,7 @@ export class SeatRenameLifecycle {
     const session = this.db.prepare("SELECT * FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(nodeId) as
       { id: string; session_name: string; origin: string; status: string; intentionally_stopped: number; stop_attempt: string | null } | undefined;
     if (!session || session.origin !== "launched") throw new Error("rename requires a managed session, not an adopted process");
+    assertSeatRenameConfigClear(session.session_name, this.folders.configConflicts(session.session_name));
     if (seatNodeAtAddress(this.db, session.session_name) !== nodeId) throw new Error("source name no longer denotes this seat alone");
     if (to === node.logical_id) throw new Error("target is already this seat's name");
     const next = renameAddress(to, rig.name);
@@ -107,6 +111,7 @@ export class SeatRenameLifecycle {
       if (json(observed) !== json(plan)) throw new Error("rename preview changed; preview again before applying");
       const result: SeatRenameLifecycleResult = { renameId: input.renameId, nodeId: plan.nodeId, from: plan.from, to: plan.nextSession, state: "complete" };
       this.db.transaction(() => {
+        assertSeatRenameConfigClear(plan.from, this.folders.configConflicts(plan.from));
         if (this.definitionCheck(plan.nodeId) !== plan.definitionCheck) throw new Error("seat definition changed during preflight");
         this.identity.carry(plan.work, plan.nextSession, input.renameId,
           () => renameSeatDefinition(this.db, plan.nodeId, plan.to, plan.sessionId));
@@ -122,9 +127,14 @@ export class SeatRenameLifecycle {
   private definitionCheck(nodeId: string): string {
     const node = this.db.prepare("SELECT * FROM nodes WHERE id=?").get(nodeId) as { rig_id: string } | undefined;
     if (!node) throw new Error("rename node disappeared");
-    return digest({ node, declarations: new RigRepository(this.db).getRigWatchdogs(node.rig_id),
-      session: this.db.prepare("SELECT * FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(nodeId),
+    const session = this.db.prepare("SELECT * FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(nodeId) as
+      { session_name: string } | undefined;
+    return digest({ node, slack: slackSeatBindingFacts(this.db, nodeId, session?.session_name ?? ""),
+      declarations: new RigRepository(this.db).getRigWatchdogs(node.rig_id),
+      session,
       binding: this.db.prepare("SELECT * FROM bindings WHERE node_id=?").get(nodeId),
+      network: this.db.prepare(`SELECT id,node_id,local_session,hub_url,hub_seat,connection_id,network_id,state,
+        installation_id,participant_name,credential_revision FROM network_bindings WHERE node_id=? ORDER BY id`).all(nodeId),
       recipes: this.db.prepare("SELECT id,launch_recipe_json FROM nodes WHERE rig_id=? ORDER BY id").all(node.rig_id),
       pods: this.db.prepare("SELECT * FROM pods WHERE rig_id=? ORDER BY id").all(node.rig_id),
       edges: this.db.prepare("SELECT * FROM edges WHERE rig_id=? OR target_ref IN (SELECT session_name FROM sessions WHERE node_id=?) ORDER BY id").all(node.rig_id, nodeId) });
