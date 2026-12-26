@@ -6,7 +6,7 @@ import http from "node:http";
 import fs from "node:fs";
 import { createHost } from "../server/host.mjs";
 import { tabsFor, NET_TABS, localAboutRows, networkAboutRows, sentStatus, workState, threadItem as threadItemTpl, splitRosterName, netName, netWhose, clipTitle, netWorkTitle as netWorkTitleTpl, raceTimeout, aboutOf, aboutBar as aboutBarTpl, netHeaderLine } from "../web/places/agents/index.mjs";
-import { ownHubSeats, leadNetworkOf } from "../server/host.mjs";
+import { ownHubSeats, ownHubConnections, leadNetworkOf } from "../server/host.mjs";
 // The Agents place draws through lit-html, so these return templates; the checks read them as the HTML lit-html draws
 // (test/browser/agents.mjs checks that reading against a real render). What needs a page (main(), the Network group) is checked there.
 import { toHtml } from "./browser/tpl-string.mjs";
@@ -38,8 +38,10 @@ test("no conversation yet: the tab says why with the one useful action, and the 
   assert.match(h, /<a class="or-link" href="\/agents\/lead%40harbor\?tab=term">Open its terminal →<\/a>/);
   assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "not-running", capabilities: { conversation: false, terminal: false } }), ctx))), /lead isn't running, so there's no conversation to show/);
   assert.doesNotMatch(toHtml(convWhyTpl(lead({ conversationWhy: "not-running", capabilities: { conversation: false, terminal: false } }), ctx)), /Open its terminal/, "no Terminal: no link to one");
+  assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record", app: "pi" }), ctx))), /lead's app \(pi\) keeps no conversation Studio can show/);
+  assert.doesNotMatch(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record", app: "pi" }), ctx))), /couldn't be read|can't confirm/, "an unsupported runtime is said as such, never as a provenance failure");
   assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record" }), ctx))), /lead's app keeps no conversation Studio can show/);
-  assert.match(unent(toHtml(convWhyTpl(lead({}), ctx))), new RegExp(CONV_WHY.unknown("lead").replace(/[.']/g, ".")), "an older host sends no reason");
+  assert.match(unent(toHtml(convWhyTpl(lead({}), ctx))), new RegExp(CONV_WHY.unknown({ name: "lead" }).replace(/[.']/g, ".")), "an older host sends no reason");
 });
 
 test("a network agent gets Conversation, Work and About, never a Terminal", () => {
@@ -175,9 +177,17 @@ test("own agents are folded INSIDE the network module by their explicit bindings
   assert.deepEqual(ownHubSeats(B, ["lead@team", "dev-qa@team"]), ["lead@team@host-abc"]);
   assert.deepEqual(ownHubSeats({ bindings: B }, ["lead@team"]), ["lead@team@host-abc"], "the wrapped shape too");
   for (const bad of [null, {}, "x", { bindings: "x" }]) assert.deepEqual(ownHubSeats(bad, ["lead@team"]), [], String(bad));
+  // And their connections (Core's connectionId, what a binding's work is matched by): an address the binding doesn't hold is still its own.
+  const C = [{ localSession: "lead@team", hubSeat: "lead@team@host-abc", connectionId: "con_lead" }, { localSession: "someone@else", connectionId: "con_else" }, { localSession: "dev-qa@team", connectionId: null }];
+  assert.deepEqual(ownHubConnections(C, ["lead@team", "dev-qa@team"]), ["con_lead"]);
+  assert.deepEqual(ownHubConnections({ bindings: C }, ["lead@team"]), ["con_lead"]);
+  for (const bad of [null, {}, "x"]) assert.deepEqual(ownHubConnections(bad, ["lead@team"]), [], String(bad));
+  // About's "as <listed name>": by the binding's address, else by its connection when the network lists the lead under a moved address.
+  assert.deepEqual(leadNetworkOf({ network: { name: "Bench" }, ownNames: { "lead@team@north-box": "Team lead" }, ownConnectionNames: { con_lead: "Team lead" } }, ["lead@team@host-abc"], ["con_lead"]), { name: "Bench", as: "Team lead" });
+  assert.deepEqual(leadNetworkOf({ network: { name: "Bench" }, ownNames: {} }, ["lead@team@host-abc"], ["con_lead"]), { name: "Bench", as: null }, "nothing listed: no name");
   // The host hands the module its function, and no longer filters by any session itself (the module never sends one to the host).
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
-  assert.match(host, /default\(cfg, \{ binding: cfg\.network\.binding, ownSeats: \(\) => ownSeatsCache \}\)/);
+  assert.match(host, /default\(cfg, \{ binding: cfg\.network\.binding, ownSeats: \(\) => ownSeatsCache, ownConnections: \(\) => ownConnectionsCache \}\)/);
   assert.doesNotMatch(host, /a\.session/);
   const l = await (await serve(t, { fetchImpl: daemon({ "/api/network/bindings": [200, [{ id: "b1", localSession: "lead@team", hubSeat: "lead@team@host-abc" }]] }).fetchImpl, network }))("/api/studio/network");
   assert.deepEqual(l.agents.map((a) => a.id), ["leadnet", "samenam", "sam1", "sam2"], "an injected module's list is passed through whole: the fold is the module's");

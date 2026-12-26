@@ -171,12 +171,28 @@ export interface NetworkWait {
   observedAt: string;
 }
 
+/** What this daemon last read of a blocker on another host's item (`host:<hostId>/<qitemId>`). Kept in memory only, so a
+ *  restart starts every such wait `unknown` / `unchecked` until the next check. `unknown` never carries a state: it says
+ *  why the item's state isn't known now, and what was last seen of it. */
+export interface RemoteBlockerObservation {
+  status: "observed" | "unknown";
+  reason?: "unreachable" | "auth-failed" | "remote-error" | "missing" | "host-unresolved" | "unchecked";
+  state: string | null;
+  owner: string | null;
+  lastObservedState: string | null;
+  observedAt: string | null;
+  checkedAt: string | null;
+  nextCheckAt: string | null;
+}
+
+export type RemoteBlockerView = { hostId: string; qitemId: string } & Omit<RemoteBlockerObservation, "owner">;
+
 export interface WaitingView {
   obligation: string;
   owner: string;
   state: string;
   actionableSince: string | null;
-  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait } | null;
+  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait; remote?: RemoteBlockerView } | null;
   lastMeaningfulChange: { id: number; at: string } | null;
   liveness: { subject: string; activity: string; needsInput: { count: number; reason: string | null }; confidence: "oracle" | "unknown" };
   nextBackstop: { owner: string; mechanism: string; dueAt: string | null; intervalSeconds: number | null; suspendedUntil?: string; recovery?: { qitemId: string; state: string }; note?: string;

@@ -90,7 +90,7 @@ npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs --sk
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
-skills.sh may show **Snyk FAIL / HIGH with four issues**, followed by **Proceed with installation** with **No** selected. Pressing Enter on No cancels the installation. Read the [Snyk review](https://skills.sh/mvschwarz/openrig/rigs/security/snyk) and [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine), including its default permissions. If you want to continue after reviewing them, use the arrow keys to select **Yes**, then press Enter. The choice is yours.
+skills.sh may show **Snyk FAIL / HIGH with four issues**, followed by **Proceed with installation** with **No** selected. Pressing Enter on No cancels the installation. Read the [Snyk review](https://skills.sh/mvschwarz/openrig/rigs/security/snyk) and [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine), including its default permissions. If you want to continue after reviewing them, use the arrow keys to select **Yes**, then press Enter. The choice is yours. A rating or an install count on skills.sh isn't a trust check, good or bad. Check that the source is `github.com/mvschwarz/openrig` at the release tag in the command above.
 
 Then type `/rigs` in Claude Code, `$rigs` in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already
 open), and say what you want built. The skill has your agent tell you what it will run and change before it does,
@@ -481,7 +481,7 @@ Hono HTTP daemon
 - **CLI**: Commands for both humans and agents to launch teams, inspect state, send messages, track tasks in the queue, and manage context.
 - **TUI**: Topology explorer, table and graph views, seat details, Specs, Projects, Terminals, Feed, and System. Navigate with the keyboard, mouse, or command bar.
 - **MCP**: Tools so agents can manage their own topology (`rig_up`, `rig_ps`, `rig_send`, `rig_chatroom_send`, etc.)
-- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps. Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.5`) and shipped inside `@openrig/cli`.
+- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps. Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.6`) and shipped inside `@openrig/cli`.
 - **Runtimes**: Native Claude Code and Codex sessions, terminal nodes, and Pi and Oh My Pi via RPC runners. An Oh My Pi seat can also use its native terminal UI with `runtime: omp-tui`.
 
 ## Terminal UI and Workspaces

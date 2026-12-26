@@ -8,7 +8,7 @@ import { edgeArtifactRequiredPolicy } from "./policies/edge-artifact-required.js
 import { periodicReminderPolicy } from "./policies/periodic-reminder.js";
 import { contextUsageThresholdPolicy } from "./policies/context-usage-threshold.js";
 import { PARK_WAKE_GUIDANCE, parkContinuationPreview, withContinuationPreview } from "./park-wake-text.js";
-import { isRefusedInteractive } from "./policies/parked-owner-consumer.js";
+import { isRefusedInteractive, PARKED_OWNER_POLICY_NAME } from "./policies/parked-owner-consumer.js";
 import {
   isGeneratedContinuityWatch,
   sameSpecApartFromRecipient,
@@ -205,11 +205,15 @@ interface WatchdogPolicyEngineDeps {
    * (i-c) FIRE-TIME target-generation gate. Resolve a target session's LIVE occupant-generation (P12
    * `occupant_tenures`) so a GENERATION-bound wake (job.targetGeneration set) can be refused when the
    * target has been handed over to a different generation since the job was armed. Absent → gate off
-   * (jobs fire unchanged). A null return = UNKNOWN → fail-open (deliver): the protective act is
+   * (jobs fire unchanged). A null return = UNKNOWN → fail-open unless separate recorded mismatch evidence exists: the protective act is
    * SKIPPING, so an unknown target-generation must never skip a legitimate wake (note-2 inversion).
+   * Also rechecks a policy's sampled target.occupantGeneration at input: a known selection must still match;
+   * unreadable identity leaves that attempt unsent so a fresh evaluation can select the current occupant.
    */
   resolveTargetGeneration?: (sessionName: string) => string | null;
-  /** Whether an unarchived node still carries this name, even without a recorded tenure. When resolveTargetGeneration is
+  /** Historical mismatch evidence for generation-bound jobs when current identity is unknown; never occupant credit. */
+  resolveLastRecordedTargetGeneration?: (sessionName: string) => string | null;
+  /** Whether an unarchived node carries this name or the generation resolver selects a node, archived included. When resolveTargetGeneration is
    *  unknown, a carried name is unresolved (a context watch skips and measures again); one carried by
    *  nothing is a seat that's gone (the watch ends). Absent → gone, as before. */
   targetNameCarried?: (sessionName: string) => boolean;
@@ -387,6 +391,7 @@ export class WatchdogPolicyEngine {
   private readonly deliveryDeferred?: WatchdogPolicyEngineDeps["deliveryDeferred"];
   private readonly policies: Map<string, Policy>;
   private readonly resolveTargetGeneration?: (sessionName: string) => string | null;
+  private readonly resolveLastRecordedTargetGeneration?: WatchdogPolicyEngineDeps["resolveLastRecordedTargetGeneration"];
   private readonly targetNameCarried?: (sessionName: string) => boolean;
   private readonly resolveContextUsage?: WatchdogPolicyEngineDeps["resolveContextUsage"];
   private readonly resolveCompactionReading?: WatchdogPolicyEngineDeps["resolveCompactionReading"];
@@ -413,6 +418,7 @@ export class WatchdogPolicyEngine {
     this.eventBus = deps.eventBus;
     this.deliver = deps.deliver;
     this.resolveTargetGeneration = deps.resolveTargetGeneration;
+    this.resolveLastRecordedTargetGeneration = deps.resolveLastRecordedTargetGeneration;
     this.targetNameCarried = deps.targetNameCarried;
     this.resolveContextUsage = deps.resolveContextUsage;
     this.resolveCompactionReading = deps.resolveCompactionReading;
@@ -540,6 +546,14 @@ export class WatchdogPolicyEngine {
       || (job.policy === "periodic-reminder" && !isQueueWait(job.specYaml));
   }
 
+  private targetGenerationMismatch(session: string, expected: string):
+    { kind: "live"; generation: string } | { kind: "last-recorded"; generation: string } | null {
+    const live = this.resolveTargetGeneration?.(session) ?? null;
+    if (live !== null) return live === expected ? null : { kind: "live", generation: live };
+    const recorded = this.resolveLastRecordedTargetGeneration?.(session) ?? null;
+    return recorded !== null && recorded !== expected ? { kind: "last-recorded", generation: recorded } : null;
+  }
+
   private dispatchTarget(job: WatchdogJob, evaluatedSession: string, checkGeneration = true): string | null {
     if (!this.dispatchRecheckApplies(job)) return evaluatedSession;
     const current = this.jobsRepo.getById(job.jobId);
@@ -552,8 +566,7 @@ export class WatchdogPolicyEngine {
       // evaluation still parses its spec once.
       const session = watchdogJobTarget(current, parseWatchdogSpec(current.specYaml).target).session;
       if (checkGeneration && current.targetGeneration !== null && this.resolveTargetGeneration) {
-        const liveGeneration = this.resolveTargetGeneration(session);
-        if (liveGeneration !== null && liveGeneration !== current.targetGeneration) return null;
+        if (this.targetGenerationMismatch(session, current.targetGeneration)) return null;
       }
       return session;
     } catch {
@@ -744,7 +757,8 @@ export class WatchdogPolicyEngine {
       // whether to record + emit.
       this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
       this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
-      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason);
+      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason) || (outcome.reason === "occupant_generation_unresolved"
+        && this.historyLog.listForJob(job.jobId, 1)[0]?.skipReason === outcome.reason);
       if (isQuiet) {
         this.countQuiet(job.jobId, outcome.reason);
         return {
@@ -840,12 +854,12 @@ export class WatchdogPolicyEngine {
 
     // (i-c) FIRE-TIME target-generation gate. A generation-bound wake (job.targetGeneration set) must
     // not fire at a target handed over to a DIFFERENT live generation since it was armed. Role-bound
-    // jobs (null) skip the gate → fire unchanged. UNKNOWN live generation (null) fails OPEN → deliver
-    // (the protective act is SKIPPING, so unknown never skips — note-2). Only a resolved MISMATCH
-    // skips LOUD (loud reason → recorded + emitted), with a structured audit naming BOTH generations.
+    // jobs (null) skip the gate → fire unchanged. UNKNOWN live generation without recorded mismatch fails OPEN → deliver
+    // Unknown alone never skips. A live or separately recorded mismatch skips LOUD; the audit labels
+    // historical evidence separately instead of treating it as the current occupant's generation.
     if (job.targetGeneration !== null && this.resolveTargetGeneration) {
-      const liveGeneration = this.resolveTargetGeneration(currentDispatchSession);
-      if (liveGeneration !== null && liveGeneration !== job.targetGeneration) {
+      const mismatch = this.targetGenerationMismatch(currentDispatchSession, job.targetGeneration);
+      if (mismatch) {
         const reason = "target_generation_mismatch";
         this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
         this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
@@ -856,7 +870,8 @@ export class WatchdogPolicyEngine {
           skipReason: reason,
           evaluationNotes: {
             armedForGeneration: job.targetGeneration,
-            liveGeneration,
+            liveGeneration: mismatch.kind === "live" ? mismatch.generation : null,
+            ...(mismatch.kind === "last-recorded" ? { lastRecordedGeneration: mismatch.generation } : {}),
             targetSession: currentDispatchSession,
           },
         });
@@ -944,9 +959,15 @@ export class WatchdogPolicyEngine {
       this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
     }
     const deliverySchedule = this.jobsRepo.deliverySchedule(job.jobId);
-    const refreshTarget = this.dispatchRecheckApplies(job) ? () => {
+    const sampledGeneration = dispatchOutcome.target.occupantGeneration;
+    const refreshTarget = this.dispatchRecheckApplies(job) || sampledGeneration !== undefined ? () => {
       const session = this.dispatchTarget(job, dispatchOutcome.target.session);
-      return session && this.deliveryDeferred?.(job.jobId, session) ? null : session;
+      if (!session || this.deliveryDeferred?.(job.jobId, session)) return null;
+      // The delivery adapter calls this again under the seat lease, at the last pre-paste step. Notes and input
+      // therefore refer to the same sampled occupant; a fresh evaluation, never this attempt, can select a successor.
+      if (sampledGeneration === undefined) return session;
+      try { return this.resolveTargetGeneration?.(session) === sampledGeneration ? session : null; }
+      catch { return null; }
     } : undefined;
     const source: WatchdogDeliverySource = { jobId: job.jobId, policy: job.policy, occurrenceId, ...(queueRowOccurrenceId ? { queueRowOccurrenceId } : {}) };
     if (refreshTarget) Object.defineProperty(source, "resolveTarget", { value: refreshTarget, enumerable: false });
@@ -1181,7 +1202,9 @@ export class WatchdogPolicyEngine {
     const { job, outcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold, digest, sentMessage } = input;
     const actualTarget = delivery.targetSession ?? outcome.target.session;
     const actualOutcome = actualTarget === outcome.target.session ? outcome : { ...outcome, target: { ...outcome.target, session: actualTarget } };
-    if (delivery.deferred) {
+    const unresolvedParkedOwner = job.policy === PARKED_OWNER_POLICY_NAME
+      && delivery.recipientUnresolved === true && delivery.inputPhase === "not_reached";
+    if (delivery.deferred && !unresolvedParkedOwner) {
       this.jobsRepo.deliveryAccounted(job.jobId);
       return { job: this.jobsRepo.getByIdOrThrow(job.jobId), outcome: actualOutcome, history: null, delivery, meaningful: false };
     }
@@ -1191,8 +1214,9 @@ export class WatchdogPolicyEngine {
     // Where a send returned, the history says what its result showed in the shared words, beside the status, with
     // render-verified only when the screen showed it; no fact or flag claims no delivery or verification. Banking a
     // receipt still follows `status` alone.
-    const deliveryNotes = delivery.inputPhase === undefined && delivery.code === undefined && delivery.fact === undefined ? notes
+    const deliveryNotes = delivery.inputPhase === undefined && delivery.code === undefined && delivery.fact === undefined && !delivery.recipientUnresolved ? notes
       : { ...(notes ?? {}), ...(delivery.inputPhase === undefined ? {} : { deliveryInputPhase: delivery.inputPhase }),
+        ...(delivery.recipientUnresolved ? { deliveryRecipientUnresolved: true } : {}),
         ...(delivery.code === undefined ? {} : { deliveryCode: delivery.code }),
         ...(delivery.queuedQitemId === undefined ? {} : { queuedQitemId: delivery.queuedQitemId }),
         ...(delivery.fact === undefined ? {} : { deliveryFact: delivery.fact.fact, ...(delivery.fact.renderVerified ? { deliveryRenderVerified: true } : {}) }) };
@@ -1220,6 +1244,8 @@ export class WatchdogPolicyEngine {
       if (delivery.terminalReason) this.jobsRepo.markTerminal(job.jobId, delivery.terminalReason);
     };
     const account = () => {
+      // Keep the no-input rejection in history, without spending an attempt or giving failed-wake recovery custody.
+      if (unresolvedParkedOwner) return;
       // The fire stamp and queue wake receipt/one-shot retirement commit together. A crash here leaves
       // the old occurrence identity, whose durable positive receipt can finish accounting without input.
       if (input.notice) this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
@@ -1262,6 +1288,11 @@ export class WatchdogPolicyEngine {
       const report = this.backOffAccounting(job, actualOutcome, evaluatedAt, delivery, err);
       if (report) throw report;
       return { job: this.jobsRepo.getById(job.jobId) ?? job, outcome: actualOutcome, history, delivery, meaningful: false };
+    }
+    if (unresolvedParkedOwner) {
+      this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
+      this.jobsRepo.deliveryAccounted(job.jobId);
+      return { job: this.jobsRepo.getByIdOrThrow(job.jobId), outcome: actualOutcome, history, delivery, meaningful: false };
     }
     this.accountingBackoff.delete(job.jobId);
     // OPR.0.5.8.1 S2 — a policy's condition receipt is banked ONLY on positive

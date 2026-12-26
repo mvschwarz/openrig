@@ -610,6 +610,9 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
           const reason = String(n["deliveryReason"] ?? e.deliveryStatus);
           // The parked policy retries after its own stage clears; the generic wake ladder must not interrupt restore.
           if (reason.includes(PARKED_OWNER_COMPACTION_PENDING)) continue;
+          // An unresolved recipient before input is retried by this policy against a fresh occupant sample.
+          // Keep the failed attempt in history without handing its rows to failed-wake recovery.
+          if (n["deliveryInputPhase"] === "not_reached" && n["deliveryRecipientUnresolved"] === true) continue;
           try {
             const existing = deps.rows.listTransitions(primary);
             const recorded = existing.some(t =>
@@ -879,7 +882,12 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               eligibleWaits.sort((a, b) => a.wait.qitemId.localeCompare(b.wait.qitemId));
               if (eligibleWaits.length === 0) return undefined;
 
-              const generation = deps.occupantGeneration?.(currentSeat.sessionName) ?? null;
+              let generation: string | null;
+              try { generation = deps.occupantGeneration?.(currentSeat.sessionName) ?? null; }
+              catch {
+                skipped.push({ seat: currentSeat.sessionName, why: "occupant-generation-unreadable" });
+                return undefined;
+              }
               const unreminded = eligibleWaits.filter(
                 ({ wait, transitions: rowTransitions, fp }) =>
                   !isDependencyWaitSent(rowTransitions, recent, currentSeat.sessionName, generation, wait.qitemId, fp),
@@ -936,7 +944,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               const allWorkNamed = unreminded.length === freshOpen.length;
               return {
                 action: "send",
-                target: { session: seat.sessionName },
+                target: { session: seat.sessionName, ...(generation === null ? {} : { occupantGeneration: generation }) },
                 message: formatDependencyWaitMessage(unreminded.map((u) => u.wait), allWorkNamed),
                 notes: {
                   episodeKey,
@@ -1007,7 +1015,13 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
 
             const idsHash = idsHashOf(namedIds);
             const primaryRow = namedIds[0]!;
-            const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
+            let generation: string | null;
+            try { generation = deps.occupantGeneration?.(seat.sessionName) ?? null; }
+            catch {
+              // A failed lookup is not an initially unknown occupant: defer this seat instead of sending unbound.
+              skipped.push({ seat: seat.sessionName, why: "occupant-generation-unreadable" });
+              return undefined;
+            }
             let transitions: RowTransitionView[] = [];
             try { transitions = deps.rows.listTransitions(primaryRow); } catch { /* missing history cannot prove success or refusal */ }
             const matches = (key: string) => key.startsWith(`${seat.sessionName}|${idsHash}#`);
@@ -1123,7 +1137,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
                 (newSinceLastWake.length > 0 ? `, new since then: ${newSinceLastWake.join(", ")}` : "") + ".");
             return {
               action: "send",
-              target: { session: seat.sessionName },
+              target: { session: seat.sessionName, ...(generation === null ? {} : { occupantGeneration: generation }) },
               message,
               notes: {
                 episodeKey,

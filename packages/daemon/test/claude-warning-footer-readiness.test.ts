@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { classifyPaneActivity, SessionTransport } from "../src/domain/session-transport.js";
+import { classifyPaneActivity, inspectComposerInput, SessionTransport } from "../src/domain/session-transport.js";
+import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -309,6 +310,73 @@ describe("#808: Claude permission-mode footers below status warnings", () => {
         expect(classifyPaneActivity(content.replace(footer, nearMiss), options).state).toBe("unknown");
       }
     }
+  });
+});
+
+// #1641: Claude Code 2.1.326 reworded the update banner: `Update available · run <command>`, the command in bold, then
+// ` (auto-update failed)` when that failed, right-aligned on its own row (the 2.1.326 bundle). The layout is the one
+// reported on Claude Code 2.1.345: its trailing lines verbatim, the two statusLine rows the report's placeholders, with
+// the input box's rules (left out of the report's trailing lines) and Claude's columns added. Each control reads the
+// screen as send readiness and the structural poll do, and as the draft-aware guard reads the input box.
+const reworded = "Update available · run brew upgrade claude-code";
+function rewordedBannerScreen({ body = "", before = "● Ready.\n\n✻ Crunched for 2s", banner = reworded, top = true, closing = true } = {}): ComposerSnapshot {
+  const rows = [...before.split("\n"), "", top ? border : "", body ? `❯ ${body}` : "❯ ", closing ? border : "",
+    "  custom status line 1 (placeholder)", "  custom status line 2 (placeholder)", "  -- INSERT -- ⏵⏵ auto mode on",
+    `${" ".repeat(80 - banner.length)}${banner}`, `${" ".repeat(77)}/rc`, ""];
+  return { screen: rows.join("\n"), cursor: { x: 2 + body.length, y: before.split("\n").length + 2, width: 80, height: 24 }, inMode: false };
+}
+const structural = async (content: string) =>
+  new SeatStructuralActivityService({ capturePaneContent: async () => content }).pollSeat("seat@rig");
+
+describe("#1641: Claude's reworded update banner below the mode footer", () => {
+  // The reported banner, and the same row with another installer and after a failed auto-update (the bundle's forms).
+  it.each([reworded, "Update available · run mise upgrade claude", `${reworded} (auto-update failed)`])(
+    "control 1: reads the framed empty prompt as idle above %j", async banner => {
+      const frame = rewordedBannerScreen({ banner });
+      for (const options of [{ runtime: "claude-code" }, {}]) {
+        expect(classifyPaneActivity(frame.screen, options)).toMatchObject({ state: "agent_idle", reason: "idle_prompt", evidence: "❯" });
+      }
+      expect(await structural(frame.screen)).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+      expect(inspectComposerInput(frame, "claude-code")).toMatchObject({ state: "empty", rows: [""] });
+      // Only the anchored row is skipped: a near miss is not a status row, and the screen stays unknown.
+      for (const nearMiss of ["Update available · run", "Update available · brew upgrade claude-code",
+        "Update available! run brew upgrade claude-code", `Notice: ${reworded}`]) {
+        const near = rewordedBannerScreen({ banner: nearMiss });
+        expect(classifyPaneActivity(near.screen, { runtime: "claude-code" }).state).toBe("unknown");
+        expect(inspectComposerInput(near, "claude-code")).toMatchObject({ state: "unknown", unknownReason: "unrecognized_composer" });
+      }
+    });
+
+  it.each([...workingRows, hookRow])("control 2: keeps a live status above the same box active: %s", async row => {
+    const { screen } = rewordedBannerScreen({ before: row });
+    for (const options of [{ runtime: "claude-code" }, {}]) {
+      expect(classifyPaneActivity(screen, options)).toMatchObject({ state: "agent_active", reason: "mid_work_pattern" });
+    }
+    expect(await structural(screen)).toMatchObject({ state: "agent_active", reason: "mid_work_pattern" });
+  });
+
+  it("control 3: keeps a typed draft as a draft, never idle", async () => {
+    const draft = rewordedBannerScreen({ body: "unfinished message" });
+    // As under the other warnings (#808): not idle, and no new refusal.
+    for (const options of [{ runtime: "claude-code" }, {}]) expect(classifyPaneActivity(draft.screen, options).state).toBe("unknown");
+    expect((await structural(draft.screen))?.state).toBe("unknown");
+    // The draft-aware guard reads the box above the banner, and reports the draft as text.
+    expect(inspectComposerInput(draft, "claude-code")).toMatchObject({ state: "text", rows: ["unfinished message"], cursorAtEnd: true });
+  });
+
+  it.each([
+    ["both rules", { top: false, closing: false }],
+    ["the top rule", { top: false }],
+    ["the closing rule", { closing: false }],
+  ] as const)("control 4: keeps the screen unknown without %s of the input box", async (_name, rules) => {
+    // The framed screen these are cut from reads idle (control 1); without its rules nothing proves an empty box.
+    expect(classifyPaneActivity(rewordedBannerScreen().screen, { runtime: "claude-code" }).state).toBe("agent_idle");
+    const frame = rewordedBannerScreen(rules);
+    for (const options of [{ runtime: "claude-code" }, {}]) {
+      expect(classifyPaneActivity(frame.screen, options)).toMatchObject({ state: "unknown", reason: "no_activity_signal" });
+    }
+    expect((await structural(frame.screen))?.state).toBe("unknown");
+    expect(inspectComposerInput(frame, "claude-code")).toMatchObject({ state: "unknown", unknownReason: "unrecognized_composer" });
   });
 });
 

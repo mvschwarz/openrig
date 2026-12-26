@@ -10,14 +10,14 @@ applies-when: |
   its own source-verification stamp.
 siblings: [codemap.md, arteries.md, test-layers.md, cli-reference.md, frontmatter-schema.md]
 prerequisite-reads: []
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: d4dd47ed506966bbea252753e1039dbd66223540
+last-updated: 2026-12-25
 ---
 
 # OpenRig as-built docs
 
 These pages describe the code and point to its owning files. This index was checked against
-main commit `e8f0ab340db773392ec8be75b072d1c0f3068a50`. A linked module's
+main commit `d4dd47ed506966bbea252753e1039dbd66223540`. A linked module's
 `last-verified-against-source` is its own verification boundary; updating this index does not
 revalidate that module or identify a running daemon or published package.
 
@@ -27,12 +27,13 @@ paths before a change, and [test-layers.md](test-layers.md) to choose checks.
 
 ## Repository surfaces
 
-The npm workspaces are `packages/daemon`, `packages/cli`, `packages/tui`, and `packages/ui`
+The npm workspaces are `packages/work-rules`, `packages/daemon`, `packages/ui` (the classic UI),
+`packages/studio` (Studio, the main UI), `packages/cli`, and `packages/tui`
 ([root package manifest](../../package.json)). The daemon provides the SQLite-backed HTTP
 services; CLI, TUI and MCP clients consume them. Runtime adapters include Claude Code, Codex,
 Pi, OMP, terminal and stub implementations under `packages/daemon/src/adapters/`.
 
-The CLI package contains the assembled daemon, TUI and web UI. User reference documents ship
+The CLI package contains the assembled daemon, TUI, Studio and classic UI. User reference documents ship
 from `docs/reference/`; this as-built tree is developer documentation. The assembly is in
 [scripts/build-package.sh](../../scripts/build-package.sh), with the published file list in
 [packages/cli/package.json](../../packages/cli/package.json).
@@ -72,6 +73,8 @@ from `docs/reference/`; this as-built tree is developer documentation. The assem
 
 ### Web UI reference
 
+These pages describe the classic UI (`packages/ui`, served under `/classic/` since 0.8.0; see
+`docs/reference/classic-ui-migration.md`). Studio (`packages/studio`) has no as-built page yet.
 Each page below carries its own verification stamp. This index checks that the pages exist, not
 their contents.
 
@@ -93,7 +96,7 @@ At the named commit there are **26 Markdown files**: **14** under `architecture/
 these counts from the repository root:
 
 ```bash
-source_commit=e8f0ab340db773392ec8be75b072d1c0f3068a50
+source_commit=d4dd47ed506966bbea252753e1039dbd66223540
 git ls-tree -r --name-only "$source_commit" -- docs/as-built | grep -E '\.md$' | wc -l
 git ls-tree -r --name-only "$source_commit" -- docs/as-built/architecture | grep -E '\.md$' | wc -l
 git ls-tree -r --name-only "$source_commit" -- docs/as-built/ui | grep -E '\.md$' | wc -l
