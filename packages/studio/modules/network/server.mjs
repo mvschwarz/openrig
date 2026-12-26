@@ -163,16 +163,18 @@ export default function createNetwork(cfg, deps = {}) {
   // This workspace's OWN seats on the network (its network bindings' hub seats, which the host reads from the box daemon's
   // GET /api/network/bindings): left out of the network list and not addressable through it, because Studio shows them as local
   // agents. Given by the host per call, so a new or dropped binding takes effect without a restart. Only seats on this network count.
+  const seatSet = (/** @type {unknown} */ v) => new Set((Array.isArray(v) ? v : []).filter(onThisNetwork));
   const ownSeats = () => {
     let v; try { v = typeof deps.ownSeats === "function" ? deps.ownSeats() : deps.ownSeats; } catch { v = null; }
-    return new Set((Array.isArray(v) ? v : []).filter(onThisNetwork));
+    return seatSet(v);
   };
   // The same bindings' connections (the host's ownConnections: Core's connectionId, what a binding's work is matched by). The hub may list
   // this workspace's seat under an address the binding doesn't hold (its location named since, an older address form): its connection
   // still says it's this workspace's own, so it's never listed twice.
+  const connectionSet = (/** @type {unknown} */ v) => new Set((Array.isArray(v) ? v : []).map((x) => memberConnection(x)).filter(Boolean));
   const ownConnections = () => {
     let v; try { v = typeof deps.ownConnections === "function" ? deps.ownConnections() : deps.ownConnections; } catch { v = null; }
-    return new Set((Array.isArray(v) ? v : []).map((x) => memberConnection(x)).filter(Boolean));
+    return connectionSet(v);
   };
   /** A listed member is this workspace's own: by its address, or by its connection. */
   const ownMember = (own, conns, session, connection) => own.has(session) || (!!memberConnection(connection) && conns.has(memberConnection(connection)));
@@ -304,16 +306,19 @@ export default function createNetwork(cfg, deps = {}) {
       if (crypto.createHash("sha256").update(key).digest("hex") !== namesKey) return null;
       return names.get(session) ?? null;
     },
-    async agents() {
+    // A request's own snapshot of this workspace's seats (scope: the bindings it read, as core.mjs takes it) wins over the shared getters,
+    // which another request may refresh while this one waits on the hub.
+    async agents(/** @type {{ ownSeats?: unknown, ownConnections?: unknown } | null} */ scope = null) {
       if (bad) return { agents: [], why: WHY.setup };
       const key = keyOf(); if (!key) return { agents: [], why: WHY.setup };
       const t = await team(key, Date.now() + budgetMs); if (t.why) return { agents: [], why: t.why };
       const list = membersOf(t.team);
-      const next = new Map(), agents = [], own = ownSeats(), conns = ownConnections();
+      const own = scope ? seatSet(scope.ownSeats) : ownSeats(), conns = scope ? connectionSet(scope.ownConnections) : ownConnections();
       // ownNames (About 'On a network: <network>, as <listed name>'): each folded own seat's listed name, the
       // same text an agent's name would be. Names only, keyed by the hubSeats the host passed in, so nothing new reaches it. Its own pass
       // over the whole roster, so the AGENTS_MAX cut below never drops one.
       const ownNames = {}, ownConnectionNames = {}, listedNames = new Map();
+      let ownDefault = /** @type {{ seat: string, connection: string | null } | null} */ (null);
       for (const s of list) {
         const session = onThisNetwork(s?.session) ? s.session : null;
         if (session && !listedNames.has(session)) listedNames.set(session, text(s.label, 200) || fallbackName(session));
@@ -323,38 +328,47 @@ export default function createNetwork(cfg, deps = {}) {
         const session = onThisNetwork(s?.session) ? s.session : null;
         if (session && ownMember(own, conns, session, s.connection) && !Object.hasOwn(ownNames, session)) {
           ownNames[session] = text(s.label, 200) || fallbackName(session);
+          // This Studio's own seat that's the network's default Advisor (as core.mjs names it): its local row is marked.
+          if (s.defaultAdvisor === true && !ownDefault) ownDefault = { seat: session, connection: memberConnection(s.connection) || null };
           // By its binding's connection too, for a seat listed under an address its binding doesn't hold (About finds it by either).
           const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[session];
         }
       }
-      for (const s of list) {
-        const session = onThisNetwork(s?.session) ? s.session : null;
-        if (!session) continue;
-        if (session === b.seat) continue;   // this participant's own seat
-        if (ownMember(own, conns, session, s.connection)) continue;   // this workspace's own agent (its binding, by address or connection): Studio shows it as local
-        if (s.caveat === STUDIO_CAVEAT) continue;   // another person's Studio: not an agent
-        if (agents.length >= AGENTS_MAX) return finish(true);
-        const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
-        const checked = s.presence?.checkIn?.lastCheckInAt;
-        agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
-          checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
-          connection: CAVEAT_STATES[s.caveat] ?? null,
-          // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.
-          label: text(s.label, 200) || null,
-          capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
-          useWhen: text(s.useWhen, 300) || null,
-          caveat: text(s.caveat, 300) || null,
-          // The seat's last MCP call on the hub (presence, not pickup); null when the hub shows none.
-          lastCallAt: iso(s.presence?.lastCallAt) });
-      }
-      return finish(false);
-      function finish(bounded) {
-        seats = next; seatsAt = Date.now();
-        published = new Map(next); publishedAt = seatsAt; publishedKey = crypto.createHash("sha256").update(key).digest("hex");
-        // Core's hostedMembersNote (a roster it couldn't read): the list may be missing hosted members, so say so.
-        const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
-        return { network: { name: text(t.team.rig.displayName, 120) || null }, agents, ownNames, ownConnectionNames, ...(bounded ? { bounded: true } : {}), ...incomplete };
-      }
+      // The list once per own-seat view: the answer by this request's snapshot, and what's published for later lookups (matchSeats, idFor,
+      // addressFor) by the shared values as they stand now the hub has answered, as before. One request's snapshot never decides the
+      // mappings another request reads.
+      const listFor = (/** @type {Set<string>} */ ownSet, /** @type {Set<string>} */ connSet) => {
+        const next = new Map(), agents = [];
+        for (const s of list) {
+          const session = onThisNetwork(s?.session) ? s.session : null;
+          if (!session) continue;
+          if (session === b.seat) continue;   // this participant's own seat
+          if (ownMember(ownSet, connSet, session, s.connection)) continue;   // this workspace's own agent (its binding, by address or connection): Studio shows it as local
+          if (s.caveat === STUDIO_CAVEAT) continue;   // another person's Studio: not an agent
+          if (agents.length >= AGENTS_MAX) return { next, agents, bounded: true };
+          const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
+          const checked = s.presence?.checkIn?.lastCheckInAt;
+          agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
+            // The network's default Advisor, as core.mjs carries it (rig_team's defaultAdvisor: true only).
+            ...(s.defaultAdvisor === true ? { defaultAdvisor: true } : {}),
+            checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
+            connection: CAVEAT_STATES[s.caveat] ?? null,
+            // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.
+            label: text(s.label, 200) || null,
+            capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
+            useWhen: text(s.useWhen, 300) || null,
+            caveat: text(s.caveat, 300) || null,
+            // The seat's last MCP call on the hub (presence, not pickup); null when the hub shows none.
+            lastCallAt: iso(s.presence?.lastCallAt) });
+        }
+        return { next, agents, bounded: false };
+      };
+      const answer = listFor(own, conns), shared = scope ? listFor(ownSeats(), ownConnections()) : answer;
+      seats = shared.next; seatsAt = Date.now();
+      published = new Map(shared.next); publishedAt = seatsAt; publishedKey = crypto.createHash("sha256").update(key).digest("hex");
+      // Core's hostedMembersNote (a roster it couldn't read): the list may be missing hosted members, so say so.
+      const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
+      return { network: { name: text(t.team.rig.displayName, 120) || null }, agents: answer.agents, ownNames, ownConnectionNames, ...(ownDefault ? { ownDefault } : {}), ...(answer.bounded ? { bounded: true } : {}), ...incomplete };
     },
 
     async requests(agentId) {

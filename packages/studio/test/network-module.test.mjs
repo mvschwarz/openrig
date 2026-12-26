@@ -902,3 +902,50 @@ test("Sent: a request recorded with this workspace's own seat's connection, at a
     ["to-twin", "lead on the second computer", twin, false],
   ]);
 });
+
+test("the network's default Advisor (rig_team defaultAdvisor: true) is carried; anything but true isn't", async () => {
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => s.session === LEAD ? { ...s, defaultAdvisor: true } : s.session === TOMAS ? { ...s, defaultAdvisor: "yes" } : s) };
+  const hub = fakeHub({ tools: { rig_team: ok(team) } });
+  const r = await createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} }).agents();
+  assert.equal(r.agents.find((a) => a.name === "lead").defaultAdvisor, true);
+  assert.equal(r.agents.filter((a) => "defaultAdvisor" in a).length, 1, "only the real true");
+});
+
+test("this Studio's own seat as the default Advisor: ownDefault names it, though it isn't one of the network's agents here", async () => {
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === LEAD ? { ...s, defaultAdvisor: true } : s)) };
+  const hub = fakeHub({ tools: { rig_team: ok(team) } });
+  const r = await createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {}, ownSeats: () => [LEAD] }).agents();
+  assert.ok(!r.agents.some((a) => a.address === LEAD), "its own seat is this Studio's row, not a network agent");
+  assert.equal(r.ownDefault?.seat, LEAD);
+  const plain = await createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(TEAM) } }).fetchImpl, log: () => {}, ownSeats: () => [LEAD] }).agents();
+  assert.equal(plain.ownDefault, undefined);
+});
+
+// One network read, one snapshot of this Studio's own seats (as core.mjs): the host hands the route's bindings read to agents(scope), so
+// an overlapping request that empties the shared values while the hub read is under way can't list this Studio's own seat as a network
+// agent or drop the default Advisor's mark.
+test("agents(scope) lists by the request's own-seat snapshot, not by the shared getter an overlapping refresh emptied mid-read", async () => {
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === LEAD ? { ...s, defaultAdvisor: true } : s)) };
+  const shared = [LEAD];
+  const hub = fakeHub({ tools: { rig_team: ok(team) } });
+  // Another request's refresh (its bindings read failed) empties the shared seats while this read waits on the hub.
+  const fetchImpl = async (...a) => { shared.length = 0; return hub.fetchImpl(...a); };
+  const n = createNetwork({}, { binding: binding(), fetchImpl, log: () => {}, ownSeats: () => shared });
+  const r = await n.agents({ ownSeats: [LEAD], ownConnections: [] });
+  assert.ok(!r.agents.some((a) => a.address === LEAD), "its own seat stays this Studio's row");
+  assert.equal(r.ownDefault?.seat, LEAD, "and its mark stays");
+  shared.push(LEAD);
+  const plain = await createNetwork({}, { binding: binding(), fetchImpl, log: () => {}, ownSeats: () => shared }).agents();
+  assert.ok(plain.agents.some((a) => a.address === LEAD), "without a snapshot, as before: the getter's seats at listing time");
+});
+
+// The request's snapshot shapes only that request's answer. What the module publishes for later lookups (matchSeats, idFor, addressFor)
+// follows the shared own-seat values read after the hub returned, as before, so one late read can't drop another agent's mapping.
+test("agents(scope): the answer follows the snapshot, the published lookups follow the shared values after the hub read", async () => {
+  const hub = fakeHub({ tools: { rig_team: ok(TEAM) } });
+  const n = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {}, ownSeats: () => [] });
+  // A snapshot that counts Tomas's seat as this Studio's own (another request's bindings, older or newer than the shared values).
+  const r = await n.agents({ ownSeats: [TOMAS], ownConnections: [] });
+  assert.ok(!r.agents.some((a) => a.address === TOMAS), "the answer leaves the snapshot's own seat out");
+  assert.equal(n.matchSeats([TOMAS]).ids.length, 1, "the lookups still know Tomas's agent, by the shared values");
+});

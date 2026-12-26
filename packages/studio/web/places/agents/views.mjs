@@ -277,7 +277,7 @@ export function treeTpl(model, sel, ctx, { open = {}, pins = [], query = "", lab
       : html`<span class="or-tree-item" data-view-only title=${r.title ?? r.text}>${inner}</span>`}</div>`;
   };
   const seatRow = (/** @type {number} */ level, /** @type {import("./locations.mjs").Row} */ r, meta = "", spacer = true) => row(level, { key: `a:${r.id}`, toggle: spacer ? null : undefined,
-    ic: treeMark(r.app), label: r.name, text: r.name, meta: r.viewOnly ? r.words : meta, dot: r.cls, href: r.viewOnly ? "" : agentHref(ctx, r.id), current: sel.agent === r.id,
+    ic: treeMark(r.app), label: r.name, text: r.name, meta: r.viewOnly ? r.words : withMark(r, meta), dot: r.cls, href: r.viewOnly ? "" : agentHref(ctx, r.id), current: sel.agent === r.id,
     // A network agent's tooltip is its name and its address.
     ...(r.viewOnly ? { title: LWORDS.seenThrough } : r.address ? { title: `${r.name} · ${r.address}` } : {}) });
   const found = search(model, query);
@@ -464,8 +464,14 @@ export function firstAction(model, lead) {
   return { kind: "talk", id: best.r.id, name: String(best.r.name), team: best.team, rig: best.rig };
 }
 
+/** A row's line with the network's default Advisor's mark after it ("Mac mini · default Advisor"); any other row's as it is. */
+const withMark = (/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ meta) => (r.defaultAdvisor === true ? [meta, LWORDS.defaultMark].filter(Boolean).join(" · ") : meta);
 /** A card's meta line: "<App> · <rig> · <location>", or a network agent's "<App> · <whose> chat agent" / "· on the internet". */
 export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ locName) {
+  // The network's default Advisor, wherever it runs (another computer, this one, a chat app): its mark after the line.
+  return r.viewOnly ? cardLine(r, locName) : withMark(r, cardLine(r, locName));
+}
+function cardLine(/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ locName) {
   const app = appName(r.app);
   // A view-only agent: "<App> · <rig> · <its machine>" (a machine its primary reaches names that machine, not the primary).
   if (r.viewOnly) return [app, r.rig === KERNEL_RIG ? "" : r.rig, r.machine || locName].filter(Boolean).join(" · ");

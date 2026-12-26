@@ -1099,3 +1099,78 @@ test("the module has one send, by id; Core's address codes on it keep the send's
   assert.deepEqual(await n.send(agents.find((a) => a.address === ANSWERER).id, { text: "Hi" }), { ok: false, why: WHY.unknownAgent });
   assert.deepEqual(await n.send(agents.find((a) => a.address === OTHER_LEAD).id, { text: "Hi" }), { ok: false, why: "The network didn't accept this request." });
 });
+
+// The network's default Advisor (the hub's rig_team entry says defaultAdvisor: true): carried to Agents, which marks its row. The name
+// stays the agent's name; only a real true is the default, and a hub that doesn't send the field marks nobody.
+test("the network's default Advisor: the module carries defaultAdvisor only when the hub says true; the name is unchanged", async () => {
+  const OTHER = "advisor-lead@kernel@host-5e6f7a8b";
+  const team = { ...TEAM, seats: [entry(ANSWERER, "Advisor", { connection: "con_adv", runsOn: { machine: "Studio desk" }, defaultAdvisor: true }),
+    entry(OTHER, "Advisor", { connection: "con_adv2", runsOn: { machine: "Attic" }, defaultAdvisor: "yes" })] };
+  const r = await createCoreNetwork({}, fakeCore({ team }).deps).agents();
+  assert.deepEqual(r.agents.map((a) => [a.place, a.defaultAdvisor === true, "defaultAdvisor" in a]), [["Studio desk", true, true], ["Attic", false, false]]);
+  assert.ok(r.agents.every((a) => !/default/i.test(a.name)), "the mark is the row's, never the agent's name");
+  const plain = await createCoreNetwork({}, fakeCore().deps).agents();
+  assert.ok(!plain.agents.some((a) => "defaultAdvisor" in a));
+});
+
+// This computer's own Advisor as the network's default. The module leaves its own seats out of the agents (they're this
+// computer's rows), so it says which own seat is the default (ownDefault), for the host to mark that local row.
+test("this computer's own seat as the network's default Advisor: ownDefault names it (its hub seat and connection); none when it isn't", async () => {
+  const team = { ...TEAM, seats: [entry(LEAD_HUB, "Advisor", { connection: "con_lead", defaultAdvisor: true }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const r = await createCoreNetwork({}, fakeCore({ team }).deps).agents();
+  assert.deepEqual(r.agents.map((a) => a.address), [ANSWERER], "its own seat stays out of the network's agents");
+  assert.deepEqual(r.ownDefault, { seat: LEAD_HUB, connection: "con_lead" });
+  assert.equal((await createCoreNetwork({}, fakeCore().deps).agents()).ownDefault, undefined);
+  const yes = { ...TEAM, seats: [entry(LEAD_HUB, "Advisor", { connection: "con_lead", defaultAdvisor: "yes" })] };
+  assert.equal((await createCoreNetwork({}, fakeCore({ team: yes }).deps).agents()).ownDefault, undefined, "only a real true");
+});
+
+// Through the host, end to end: the bindings name this computer's own hub seat, the hub's roster says it's the network's default Advisor,
+// and the page's network answer names that seat's local session (ownDefaultAdvisor).
+test("host: this computer's own seat as the network's default Advisor: the page's network answer names its local session", async (t) => {
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === LEAD_HUB ? { ...s, defaultAdvisor: true } : s)) };
+  const core = fakeCore({ team }), get = await serveCore(t, core);
+  const r = await (await get("/api/studio/network")).json();
+  assert.equal(r.ownDefaultAdvisor, LEAD_LOCAL);
+  assert.ok(!r.agents.some((a) => a.address === LEAD_HUB), "its own seat stays this computer's row");
+  // A Core whose bindings name no own seat for it: nothing is named.
+  const none = await (await (await serveCore(t, fakeCore({ team, bindings: [] })))("/api/studio/network")).json();
+  assert.equal(none.ownDefaultAdvisor, undefined);
+});
+
+// One network read, one snapshot of this computer's own seats. The host reads its bindings once per request and hands that read to the
+// module's listing (agents(scope)) and to its own local-session lookup, so a refresh by an overlapping request can't change, mid-read,
+// which seats are this computer's or which local row is the default Advisor.
+test("the module lists by the request's own-seat snapshot when given one, not by whatever the shared getter holds by then", async () => {
+  const OWN = "workshop-qa@bench@host-abcd1234";
+  const team = { ...TEAM, seats: [entry(LEAD_HUB, "workshop-lead"), entry(OWN, "Advisor", { connection: "con_own", defaultAdvisor: true }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const deps = { ...fakeCore({ team }).deps, ownSeats: () => [LEAD_HUB], ownConnections: () => [] };
+  const scoped = await createCoreNetwork({}, deps).agents({ ownSeats: [LEAD_HUB, OWN], ownConnections: ["con_own"] });
+  assert.deepEqual(scoped.agents.map((a) => a.address), [ANSWERER], "the snapshot's own seat stays this computer's row");
+  assert.deepEqual(scoped.ownDefault, { seat: OWN, connection: "con_own" });
+  const plain = await createCoreNetwork({}, deps).agents();
+  assert.deepEqual(plain.agents.map((a) => a.address), [OWN, ANSWERER], "without a snapshot, as before: the getter's seats");
+});
+
+test("host: an overlapping refresh whose bindings read failed doesn't take the default Advisor mark from a read already under way", async (t) => {
+  const core = fakeCore();
+  let release = () => {}, calls = 0;
+  const gate = new Promise((r) => { release = r; });
+  const answer = { network: { name: "Bench", id: NET }, agents: [], ownDefault: { seat: LEAD_HUB, connection: "con_lead" } };
+  // A network module whose first listing waits (the hub is slow); the others answer at once.
+  const network = { agents: async () => { if (++calls === 1) await gate; return answer; } };
+  const fetchImpl = async (u) => { const r = await core.deps.get(String(u).replace(CFG.daemon, "")); return new Response(JSON.stringify(r.body), { status: r.status }); };
+  const cfg = { ...CFG };
+  const h = await createHost(cfg, { fetchImpl, boxChat: chat, network }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close());
+  cfg.port = s.address().port;
+  const base = `http://127.0.0.1:${s.address().port}`;
+  const first = fetch(`${base}/api/studio/network`).then((r) => r.json());
+  for (let n = 0; n < 200 && calls < 1; n++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(calls, 1, "the first read is waiting on the hub");
+  core.state.bindingsStatus = 503;   // the second request's bindings read fails
+  const second = await (await fetch(`${base}/api/studio/network`)).json();
+  assert.equal(second.ownDefaultAdvisor, undefined, "a read with no bindings marks nobody");
+  release();
+  assert.equal((await first).ownDefaultAdvisor, LEAD_LOCAL, "the first read keeps its own bindings' answer");
+});

@@ -134,16 +134,18 @@ export default function createCoreNetwork(cfg, deps = {}) {
   // keeps that agent's own name, never the name of whoever holds its old address now.
   const knownNames = new Map(), KNOWN_MAX = 1000;
 
+  const seatSet = (/** @type {unknown} */ v) => new Set((Array.isArray(v) ? v : []).filter((x) => typeof x === "string" && SEAT.test(x)));
   const ownSeats = () => {
     let v; try { v = typeof deps.ownSeats === "function" ? deps.ownSeats() : deps.ownSeats; } catch { v = null; }
-    return new Set((Array.isArray(v) ? v : []).filter((x) => typeof x === "string" && SEAT.test(x)));
+    return seatSet(v);
   };
   // This workspace's own agents by the connection the hub issued each binding (Core's connectionId: what its work is matched by). An
   // address is display and can move (a location named after the binding was made, an older address form), so a seat the hub lists under
   // another address is still this machine's own, and listed once, as a local agent.
+  const connectionSet = (/** @type {unknown} */ v) => new Set((Array.isArray(v) ? v : []).map((x) => memberConnection(x)).filter(Boolean));
   const ownConnections = () => {
     let v; try { v = typeof deps.ownConnections === "function" ? deps.ownConnections() : deps.ownConnections; } catch { v = null; }
-    return new Set((Array.isArray(v) ? v : []).map((x) => memberConnection(x)).filter(Boolean));
+    return connectionSet(v);
   };
   /** Whether a listed seat is this workspace's own: its address, or its connection. @param {Set<string>} own @param {Set<string>} conns */
   const ownSeat = (own, conns, session, connection) => own.has(session) || (!!memberConnection(connection) && conns.has(memberConnection(connection)));
@@ -334,11 +336,16 @@ export default function createCoreNetwork(cfg, deps = {}) {
   // The computer a seat runs on, as its person named it (the hub's runsOn.machine: "Mac mini"), for Agents to say where another computer's
   // agent is; none when the hub gives no name.
   const placeOfMember = (/** @type {any} */ s) => { const m = text(s?.runsOn?.machine, 80); return m && !/@/.test(m) ? { place: m } : {}; };
-  // One roster as the page's list of network agents (a fresh read, or the last good one when the hub can't be read).
-  function agentListOf(t) {
-    const own = ownSeats(), conns = ownConnections(), ownNames = {}, ownConnectionNames = {}, agents = [];
+  // One roster as the page's list of network agents (a fresh read, or the last good one when the hub can't be read). A request's own
+  // snapshot of this computer's seats (scope: the bindings it read) wins over the shared getters, which another request may refresh meanwhile.
+  function agentListOf(t, /** @type {{ ownSeats?: unknown, ownConnections?: unknown } | null} */ scope = null) {
+    const own = scope ? seatSet(scope.ownSeats) : ownSeats(), conns = scope ? connectionSet(scope.ownConnections) : ownConnections(), ownNames = {}, ownConnectionNames = {}, agents = [];
+    // This computer's own seat that's the network's default Advisor: it isn't among the agents below (it's this computer's own row), so
+    // it's named here, for the host to mark that local row.
+    let ownDefault = /** @type {{ seat: string, connection: string | null } | null} */ (null);
     for (const s of membersOf(t.team)) if (ownSeat(own, conns, s.session, s.connection) || s.session === t.hubSeat) {
       ownNames[s.session] = text(s.label, 200) || fallbackName(s.session);
+      if (s.defaultAdvisor === true && !ownDefault) ownDefault = { seat: s.session, connection: memberConnection(s.connection) || null };
       // The same name by its binding's connection, for a seat listed under an address its binding doesn't hold (About finds it by either).
       const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[s.session];
     }
@@ -348,9 +355,12 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // A person's own seat (the hub's sender seat for a person: person-<16> for the owner, person-<16>-<6> for a member's membership,
       // the hub's connections code) is how agents reach that person, never an agent: the person is on People.
       if (PERSON_SEAT.test(session)) continue;
-      if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
+      if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, ...(ownDefault ? { ownDefault } : {}), bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
       agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+        // The network's default Advisor (the hub's rig_team says defaultAdvisor: true): Agents marks its row (locations.mjs). A hub without
+        // the field marks nobody.
+        ...(s.defaultAdvisor === true ? { defaultAdvisor: true } : {}),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),
@@ -362,7 +372,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // page's to say (matchSeats places it).
     for (const a of agents) delete a._seat;
     const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
-    return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, ...incomplete };
+    return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, ...(ownDefault ? { ownDefault } : {}), ...incomplete };
   }
 
   return {
@@ -423,10 +433,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const connection = r.team.connections?.get(id);
       return connection ? { connection, network: r.team.network } : { why: WHY.answer };
     },
-    async agents() {
+    async agents(/** @type {{ ownSeats?: unknown, ownConnections?: unknown } | null} */ scope = null) {
       const t = await team();
-      if (t.why) { const old = lastGood(t); return old ? { ...agentListOf(old), why: t.why, asOf: new Date(old.at).toISOString(), stale: true } : { agents: [], ...issue(t) }; }
-      return t.overdue ? { ...agentListOf(t), asOf: new Date(t.at).toISOString() } : agentListOf(t);
+      if (t.why) { const old = lastGood(t); return old ? { ...agentListOf(old, scope), why: t.why, asOf: new Date(old.at).toISOString(), stale: true } : { agents: [], ...issue(t) }; }
+      return t.overdue ? { ...agentListOf(t, scope), asOf: new Date(t.at).toISOString() } : agentListOf(t, scope);
     },
     async requests(agentId) {
       // The rows are Core's own, on this machine: when the hub can't be read they still show, from the last good roster of this network,
