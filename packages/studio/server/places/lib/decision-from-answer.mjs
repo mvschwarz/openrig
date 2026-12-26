@@ -4,7 +4,7 @@
 // from retention, needs the source row on this machine (a named v1 gap).
 import { writeRecord, invalidateDecisions } from "./decisions.mjs";
 import { askerArea } from "./decision-area.mjs";
-import { oneLine, proposalOf, REACH, reachScope, areaKey } from "./decision-record.mjs";
+import { oneLine, proposalOf, REACH, reachScope, areaKey, WORDS_LIMIT } from "./decision-record.mjs";
 // ONE title rule for the card's "Saves as" and the record (a pure module, importable from both sides).
 import { savedTitle, subjectOf, decisionText } from "../../../web/places/needs/decision-title.mjs";
 
@@ -22,6 +22,21 @@ function fitDecision(parts, typed) {
   const room = DECISION_LINE - one.reduce((n, x) => n + (x.pick?.length ?? 0), 0) - 2 * (one.length - 1);
   const each = saidCount ? Math.floor(room / saidCount) : 0;
   return cut(decisionText(one.map((x) => x.pick ?? cut(/** @type {string} */ (x.said), each))), DECISION_LINE);
+}
+
+/** The person's words, one part a line, within the record's WORDS_LIMIT. Longer, the room is shared fairly: a part that fits its
+ *  share stays whole, and only the longer parts are shortened, each marked with "…". Every word stays on the ask in Core (the record's
+ *  source). @param {string[]} said */
+function fitWords(said) {
+  const all = said.join("\n");
+  if (all.length <= WORDS_LIMIT) return all;
+  let room = WORDS_LIMIT - (said.length - 1), left = said.length;
+  const share = new Map();
+  for (const i of said.map((_, i) => i).sort((a, b) => said[a].length - said[b].length)) {
+    const each = Math.floor(room / left--);
+    share.set(i, Math.min(said[i].length, each)); room -= share.get(i);
+  }
+  return said.map((s, i) => cut(s, /** @type {number} */ (share.get(i)))).join("\n");
 }
 
 /** The record for an answered item. `choices` {questionId: optionId} or `text` (a typed answer); `edit` the person's edits from the card
@@ -43,11 +58,11 @@ export async function recordFromAnswer(daemon, { it, choices, text, edit, person
   const chosen = parts.map((x) => x.pick ?? x.said);
   const typed = typeof text === "string" ? text : "";
   // The Decision line holds 600 characters. When the answer is longer, every pick stays whole and only the person's words are
-  // shortened, marked with "…"; the record's words keep all of them, so nothing they wrote is lost.
+  // shortened, marked with "…"; the record's words keep all of them up to its 4,000 (fitWords), and the ask keeps every one.
   const decision = fitDecision(parts, typed);
   if (!decision) return { ok: false, why: "no answer to record" };
   const said = [...parts.flatMap((x) => (x.said ? [x.said] : [])), ...(chosen.length && typed.trim() ? [typed.trim()] : [])];
-  const words = said.length ? said.join("\n") : decisionText(chosen, typed).length > DECISION_LINE ? typed.trim() : "";
+  const words = fitWords(said.length ? said : decisionText(chosen, typed).length > DECISION_LINE ? [typed.trim()] : []);
   const prop = proposalOf(it.ask?.detail, it.body);
   // The card sends back the proposal as its title when the person didn't touch it, so an unchanged topic is completed too.
   const title = savedTitle({ proposal: prop, sent: edit?.title, decision, subject: subjectOf(it.title, it.ask?.questions?.[0]?.question) });

@@ -734,3 +734,28 @@ test("a Decision too long for its line keeps every pick there, shortens only the
   assert.ok(t.decision.decision.length <= 600 && t.decision.decision.endsWith("…"));
   assert.equal(t.decision.words, typed);
 });
+
+test("a long answer over several parts still saves its Decision: its words fit the record's 4,000, each part shortened fairly and marked", async () => {
+  const core = fakeCore();
+  const q = (id) => ({ id, question: `${id}?`, options: [{ id: "a", label: "A" }] });
+  const qs = [q("one"), q("two"), q("three"), q("four")];
+  // Three parts in the person's words, each near the card's 4,000 per box, and a short one: 12,000+ characters in all.
+  const said = (n) => `${n}: ${"We keep the release on weekdays only. ".repeat(100).trim()}`;
+  const answers = { one: { kind: "typed-reply", text: said("First"), placement: "explicit" }, two: { kind: "typed-reply", text: "Short and whole.", placement: "explicit" },
+    three: { kind: "typed-reply", text: said("Third"), placement: "explicit" } };
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer", ask: { intent: "decision", questions: qs, answers } };
+  const r = await recordFromAnswer(core.d, { it, choices: {}, text: said("Fourth"), person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const words = r.decision.words;
+  assert.ok(words.length <= 4000, words.length);
+  const lines = words.split("\n");
+  assert.equal(lines.length, 4, "every part keeps its place");
+  assert.equal(lines[1], "Short and whole.", "a short part is never cut to make room");
+  for (const [i, n] of [[0, "First"], [2, "Third"], [3, "Fourth"]]) {
+    assert.ok(lines[i].startsWith(`${n}: We keep`) && lines[i].endsWith("…"), lines[i].slice(0, 40));
+    assert.ok(lines[i].length > 1200, `each long part keeps a fair share: ${lines[i].length}`);
+  }
+  // Under the limit nothing is shortened.
+  const short = await recordFromAnswer(core.d, { it: { ...it, id: "q-short", ask: { ...it.ask, answers: { one: answers.two } } }, choices: { two: "a", three: "a", four: "a" }, text: "", person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(short.decision.words, "Short and whole.");
+});
