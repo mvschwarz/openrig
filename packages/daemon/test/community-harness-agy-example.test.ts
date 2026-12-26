@@ -217,6 +217,9 @@ function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.P
   child.stdout!.on("data", (data: Buffer) => { out += data.toString(); });
   child.stderr!.on("data", (data: Buffer) => { out += data.toString(); });
   const exited = new Promise<number | null>((done) => child.on("exit", (code) => done(code)));
+  // "exit" can come before the runner's output has been read: "close" comes once its pipes are closed, so a read after it is
+  // the whole output.
+  const closed = new Promise<void>((done) => child.on("close", () => done()));
   cleanups.push(async () => {
     child.kill("SIGKILL");
     // The runner's own child (the fake harness) can still be writing in the folder: wait for the runner, then retry
@@ -225,13 +228,19 @@ function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.P
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   });
   return {
-    dir, agyHome, exited,
+    dir, agyHome, exited, closed,
     stop: (signal: NodeJS.Signals) => child.kill(signal),
     out: () => out,
     type: (line: string) => child.stdin!.write(`${line}\n`),
     log: (): Array<Record<string, unknown>> => existsSync(logFile)
       ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>) : [],
-    launch: (): Record<string, unknown> | undefined => existsSync(launchResult) ? JSON.parse(readFileSync(launchResult, "utf8")) as Record<string, unknown> : undefined,
+    // The launch record, once the line the runner writes right after it has been read: the record is a file and the runner's
+    // lines come through a pipe, so the record alone can be seen before the lines written ahead of it were read.
+    launch: (): Record<string, unknown> | undefined => {
+      if (!existsSync(launchResult)) return undefined;
+      const record = JSON.parse(readFileSync(launchResult, "utf8")) as Record<string, unknown>;
+      return out.includes(record.error ? "[openrig-agy] agy holds no conversation" : "[openrig-agy] ready · ") ? record : undefined;
+    },
     launchText: () => existsSync(launchResult) ? readFileSync(launchResult, "utf8") : "",
   };
 }
@@ -552,6 +561,21 @@ describe("the documented agy example runner", () => {
     expect(seat.out()).toContain('MCP left out "bad"');
   });
 
+  // The runner writes its MCP lines, then its launch record, then "ready". The record is a file and the lines come through a
+  // pipe, so a probe can find the record before the pipe has been read: under load the whole launch lands between two reads,
+  // and the output read so far was empty. Here the test holds its own event loop until the record exists, which is that case
+  // made certain.
+  it("a seen launch has the output the runner wrote before it, however late the pipe is read", async () => {
+    const seat = start(await fakeOpenRig(), { mcp: () => ({ mcpServers: { bad: { command: "${NO_SUCH_VARIABLE}" }, good: { command: process.execPath } } }) });
+    const deadline = Date.now() + 10_000;
+    // Held on the record's file: seat.launch() also needs the pipe, which isn't read while this loop holds the event loop.
+    while (!seat.launchText() && Date.now() < deadline) { /* hold the event loop: the pipe isn't read meanwhile */ }
+    // The record must have appeared while the loop held: otherwise this run didn't make the race at all.
+    expect(seat.launchText()).not.toBe("");
+    await waitFor(seat.launch, "the launch record");
+    expect(seat.out()).toContain('MCP left out "bad"');
+  });
+
   it("uses the MCP variable fallback for empty values while preserving an empty plain expansion", async () => {
     const seat = start(await fakeOpenRig(), { env: { WORKSPACE: "", SET_ARGUMENT: "explicit" }, mcp: () => ({ mcpServers: {
       local: { command: process.execPath, args: ["${WORKSPACE:-/example/workspace}", "${WORKSPACE}", "${SET_ARGUMENT:-fallback}"],
@@ -664,6 +688,8 @@ describe("the documented agy example runner", () => {
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [
       { name: "first", headers: [{ name: "X-Server", value: "first" }] }, { name: "static" },
     ] });
+    // The result is the record's file: the lines the runner wrote before it are read once its ready line is.
+    await waitFor(seat.launch, "the ready line");
     for (const name of ["second", "third"]) expect(seat.out()).toContain(`MCP left out "${name}": headersHelper preparation budget exhausted`);
   }, 30_000);
 
@@ -742,6 +768,7 @@ describe("the documented agy example runner", () => {
     const seat = start({ url: "http://127.0.0.1:1" }, { env: { FAKE_ECHO_MCP_FAIL: "1", FAKE_CAPS: JSON.stringify({ mcpCapabilities: { http: true } }) },
       mcp: () => ({ mcpServers: { docs: { type: "http", url: "https://example.com", headers: { Authorization: secret } } } }) });
     expect(await seat.exited).toBe(1);
+    await seat.closed;
     expect(seat.out()).toContain("diagnostics withheld");
     expect(seat.out()).toContain("rerun without --mcp-config to see agy's output");
     expect(seat.out()).not.toContain(secret);
@@ -770,6 +797,7 @@ describe("the documented agy example runner", () => {
     const openrig = await fakeOpenRig();
     const seat = start(openrig, { args: ["--agy", "/nonexistent/agy", "--key-file", "/nonexistent/key"] });
     expect(await seat.exited).toBe(2);
+    await seat.closed;
     expect(seat.out()).toMatch(/key file couldn't be read/);
     expect(seat.launch()).toBeUndefined();
   });
@@ -829,6 +857,8 @@ describe("the documented agy example runner", () => {
     const seat = start(openrig, { env: { OPENRIG_RESUME_REF: "gone-1", FAKE_CAPS: JSON.stringify({ sessionCapabilities: { resume: {}, list: {} } }) },
       ...(selected ? { mcp: () => ({ mcpServers: { local: { command: process.execPath } } }) } : {}) });
     expect(await seat.exited).toBe(3);
+    // The record counts as seen once the runner's line after it is read, which "exit" can come before: "close" comes after it.
+    await seat.closed;
     expect(seat.launch()).toMatchObject({ harness: "agy", error: "missing" });
     const log = seat.log();
     expect(requests(log, "session/resume")).toHaveLength(1);
