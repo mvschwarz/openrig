@@ -79,15 +79,16 @@ function bootedOut(run: ProbeRun): boolean {
 /** A launchd agent in this user's GUI domain as this home's daemon manager. Stop is `bootout`, not a kill: under KeepAlive a
  *  stop whose shutdown runs past its budget exits 1, which launchd restarts; a booted-out agent stays in LaunchAgents and
  *  loads again at the next login. A job being booted out stays in the domain until its process exits, and bootstrap
- *  meanwhile answers "in progress" (or 5), so start retries for a few seconds. */
+ *  meanwhile answers "in progress" (or 5), so start retries for a few seconds. Its waits count elapsed time on a monotonic
+ *  clock, so a step in the wall clock doesn't move them; tests pass their own. */
 export function launchdManager(exec: StartupProbeDeps["exec"], uid: number, label: string, plist: string, wait: (ms: number) => Promise<void> = sleep,
-  clock: () => number = Date.now): DaemonManager {
+  clock: () => number = () => performance.now()): DaemonManager {
   const domain = `gui/${uid}`;
   const target = `${domain}/${label}`;
   const print = async (timeoutMs?: number) => readLaunchctlPrint(await exec("launchctl", ["print", target], timeoutMs === undefined ? undefined : { timeoutMs }), target);
   const said = (run: ProbeRun) => `${run.stdout}\n${run.stderr}`;
   const start = async (): Promise<void> => {
-    const deadline = Date.now() + 10_000;
+    const deadline = clock() + 10_000;
     for (;;) {
       const loaded = await print();
       if (loaded.loaded === "unknown") throw new Error(`launchctl print ${target} couldn't be read (${loaded.reason})`);
@@ -101,7 +102,7 @@ export function launchdManager(exec: StartupProbeDeps["exec"], uid: number, labe
       }
       if (!result.failure && result.code === 0) return;
       const busy = result.code === 37 || /in progress/i.test(said(result)) || (result.code === 5 && loaded.loaded === "no");
-      if (!busy || Date.now() >= deadline) {
+      if (!busy || clock() >= deadline) {
         throw new Error(`${ranWith(result, loaded.loaded === "yes" ? `launchctl kickstart ${target}` : `launchctl bootstrap ${domain} ${plist}`)}. See: launchctl print ${target}`);
       }
       await wait(250);

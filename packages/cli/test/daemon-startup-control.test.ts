@@ -197,6 +197,35 @@ describe("the launchd agent as the daemon's manager", () => {
       for (const look of looks) expect(look.timeoutMs, String(slow)).toBeLessThanOrEqual(Math.max(1, look.left));
     }
   });
+
+  // The wall clock jumps an hour ahead mid-wait. The manager's own clock is monotonic, so neither wait ends early.
+  const wallClockJumps = () => {
+    const realNow = Date.now.bind(Date);
+    let step = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + step);
+    return () => { step += 3_600_000; };
+  };
+
+  it("a step in the wall clock doesn't end the restart's wait for the SIGTERM: a daemon still shutting down isn't killed", async () => {
+    const jump = wallClockJumps();
+    // The jump comes while the first look after the SIGTERM runs; the daemon is gone at the next look.
+    let looks = 0;
+    const restarted = recording((key) => !key.startsWith("launchctl print") ? ok()
+      : ++looks === 1 ? printed("running") : looks === 2 ? (jump(), printed("running")) : printed("not running"));
+    await launchdManager(restarted.exec, 501, LABEL, PLIST, noWait).restart();
+    expect(restarted.keys()).toEqual([`launchctl print ${TARGET}`, `launchctl kill SIGTERM ${TARGET}`, `launchctl print ${TARGET}`,
+      `launchctl print ${TARGET}`, `launchctl print ${TARGET}`, `launchctl kickstart ${TARGET}`]);
+  });
+
+  it("a step in the wall clock doesn't end start's retries: a bootstrap still in progress is tried again", async () => {
+    const jump = wallClockJumps();
+    const bootstraps = [ok("", 37, "Bootstrap failed: 37: Operation already in progress\n"), ok()];
+    const started = recording((key) => key.startsWith("launchctl print") ? NOT_LOADED
+      : key.startsWith("launchctl bootstrap") ? (jump(), bootstraps.shift()!) : ok());
+    await expect(launchdManager(started.exec, 501, LABEL, PLIST, noWait).start()).resolves.toBeUndefined();
+    expect(started.keys()).toEqual([`launchctl print ${TARGET}`, `launchctl enable ${TARGET}`, `launchctl bootstrap gui/501 ${PLIST}`,
+      `launchctl print ${TARGET}`, `launchctl enable ${TARGET}`, `launchctl bootstrap gui/501 ${PLIST}`]);
+  });
 });
 
 describe("who starts this home's daemon, from the registration status reads", () => {
