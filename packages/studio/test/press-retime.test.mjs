@@ -116,3 +116,9 @@ test("retimes: a reminder a few seconds behind the time just passed fires today,
   const j = job({ lastEvaluationAt: "2026-12-19T13:00:05Z", intervalSeconds: 86400 });
   assert.deepEqual(retimes([j], { tz: LA, now: Date.parse("2026-12-20T13:00:01Z") }), []);
 });
+
+test("retimes: a front page keeps 07:00 in the zone its own reminder names, whatever Studio's owner zone", () => {
+  const j = job({ specYaml: "… node digests.mjs draft front-page --tz UTC …", lastEvaluationAt: "2026-12-20T07:30:00Z", intervalSeconds: 86400 });
+  const r = retimes([j], { tz: LA, now: Date.parse("2026-12-20T08:00:00Z") });
+  assert.equal(r.length, 1); assert.equal(r[0].at, "2026-12-21T07:00:00.000Z", "07:00 in UTC, not 07:00 in Los Angeles");
+});

@@ -719,7 +719,8 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
   const posting = new Set(teams.map((t) => teamIdOf(t)));
   const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).map((r) => r.team).filter((x) => !posting.has(x)));
   for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && stopped.has(slugOf(pod))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
-  return { sinceLastPost, couldnt };
+  // sharedUnread: that read failed (not a whole page): the front page names it when the band's own figures were read, so the two agree.
+  return { sinceLastPost, couldnt, ...(rows === null && !wholePage ? { sharedUnread: true } : {}) };
 }
 // A team on another machine is in this Studio's workstreams by the same rule (a workstream is the reader's theme, across machines): its
 // rig, its team, its rows' tags. Its links still stay words (they'd open nothing here).
@@ -1124,7 +1125,7 @@ async function main(argv) {
       const rows = list(rigRun(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows");
       return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow });
     } catch { return null; } })();
-    const fp = draftFrontPage(pf.dir, { date: day.date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: unposted.couldnt, until: day.until, figures, now: nowMs, early: day.early }, press);
+    const fp = draftFrontPage(pf.dir, { date: day.date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: [...unposted.couldnt, ...(figures && unposted.sharedUnread ? ["the work in other rigs on this machine"] : [])], until: day.until, figures, now: nowMs, early: day.early }, press);
     // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop.
     try { if (author) settleFrontPage({ run: rigRun, update: (id, interval) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(interval), "--json"]), lead: author, tz }); } catch { /* next time */ }
     return say(waiting.why ? { ...fp, notes: [waiting.why] } : fp);

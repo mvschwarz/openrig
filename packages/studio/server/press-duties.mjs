@@ -257,11 +257,14 @@ export function retimes(jobs, { tz, now = Date.now(), configFile = null, seats =
     const base = Date.parse(j.lastEvaluationAt || j.registeredAt || ""), due = dueOf(j);
     if (!Number.isFinite(base) || due === null || due <= now) continue;
     const [hh, mm] = PRESS_SLOTS[kind];
-    const want = nextSlot(/** @type {string} */ (tz), now, hh, mm);
+    // A front page keeps 07:00 in the zone its own reminder names (--tz), the zone its run reads its day in; a zone change goes through setup.
+    const named = kind === "front-page" ? /digests\.mjs draft front-page --tz ([A-Za-z0-9_+\-\/]+)/.exec(String(j.specYaml ?? ""))?.[1] : undefined;
+    const zone = named && validZone(named) ? named : /** @type {string} */ (tz);
+    const want = nextSlot(zone, now, hh, mm);
     // The slot just passed, by local calendar day: today's when it's already gone, else yesterday's.
-    const w = wallOf(/** @type {string} */ (tz), now);
-    let last = localInstant(/** @type {string} */ (tz), w.y, w.m, w.d, hh, mm);
-    if (last > now) { const y = new Date(Date.UTC(w.y, w.m - 1, w.d - 1)); last = localInstant(/** @type {string} */ (tz), y.getUTCFullYear(), y.getUTCMonth() + 1, y.getUTCDate(), hh, mm); }
+    const w = wallOf(zone, now);
+    let last = localInstant(zone, w.y, w.m, w.d, hh, mm);
+    if (last > now) { const y = new Date(Date.UTC(w.y, w.m - 1, w.d - 1)); last = localInstant(zone, y.getUTCFullYear(), y.getUTCMonth() + 1, y.getUTCDate(), hh, mm); }
     // Not yet fired for that slot (its last evaluation is before it) and due before the next one: that slot's firing, a little late.
     // It's left to fire today; moving it to the next slot would skip the day.
     if (want !== null && base < last - 60_000 && due < want) continue;

@@ -70,7 +70,8 @@ let out;
 if (a[0] === "whoami") out = fx.whoami;
 else if (a[0] === "ps") out = ((r) => ({ entries: r.length ? r : fx.nodes }))(fx.nodes.filter((n) => a.includes("--rig") && String(n.canonicalSessionName).endsWith("@" + val("--rig"))));
 else if (a[0] === "watchdog" && a[1] === "list") out = fx.jobs ?? [];
-else if (a[0] === "queue" && a[1] === "list" && a.includes("-A")) { if (!fx.batch) { process.stderr.write("no cross-rig read here"); process.exit(1); } out = all; }
+else if (a[0] === "queue" && a[1] === "list" && a.includes("-A")) { const tries = fs.readFileSync(process.env.TEST_RIG_LOG, "utf8").split("\\n").filter((l) => l.startsWith("queue list") && l.includes(" -A")).length;
+  if (!fx.batch || (fx.batch === "flaky" && tries <= 1)) { process.stderr.write("no cross-rig read here"); process.exit(1); } out = all; }
 else if (a[0] === "queue" && a[1] === "list") out = fx.rows?.[val("--destination")] ?? [];
 else if (a[0] === "queue" && a[1] === "show") out = all.find((r) => r.qitemId === a[2]) ?? {};
 else if (a[0] === "queue" && a[1] === "transitions") out = [];
@@ -368,6 +369,28 @@ test("unpostedWork: when the machine's work fills a whole read, the work in othe
   const fx = { nodes: NODES, jobs: [postJob("shop")], batch: true, rows: { "builder@demo": [row("row-1", until - H)], "crew-lead@far": many } };
   const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
   assert.ok(got.couldnt.includes("the work in other rigs on this machine"), JSON.stringify(got.couldnt));
+});
+
+// The machine's work read failed (not a whole page): unpostedWork says so, and the front page names it only when the band's figures were read.
+test("unpostedWork: a failed read of the machine's work is reported as sharedUnread, a whole page isn't", { skip }, async (t) => {
+  const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
+  const fx = { nodes: NODES, jobs: [postJob("shop")], rows: { "builder@demo": [row("row-1", until - H)] } };
+  const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
+  assert.equal(got.sharedUnread, true);
+  assert.ok(!got.couldnt.includes("the work in other rigs on this machine"), "said by the front page, beside its figures");
+});
+
+test("the front page names other rigs' work as unread when that read failed but the band's figures were read", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
+  const rows = { "builder@demo": [row("row-a", Z("2026-12-07T23:30:00"))], "crew-lead@far": [row("row-b", Z("2026-12-07T23:40:00"), { destinationSession: "crew-lead@far" })] };
+  const fx = { batch: "flaky", whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo" } }, nodes: NODES, rows,
+    jobs: [postJob("shop"), { jobId: "f", policy: "periodic-reminder", state: "active", targetSession: "top-lead@demo", specYaml: "node /s/digests.mjs draft front-page --tz UTC" }] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "front.json");
+  fs.writeFileSync(cfg, JSON.stringify({ port: await needsServer(t), roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  await run$(process.execPath, [script, "draft", "front-page", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--date", D, "--tz", "UTC", "--out", out], { env: rig.env });
+  const fp = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert.ok(fp.figures, "the figures read answered");
+  assert.match(String(fp.couldntRead), /the work in other rigs on this machine/);
 });
 
 test("unpostedWork: a team whose records can't be read is named, never quiet; the others are still gathered", { skip }, async (t) => {
