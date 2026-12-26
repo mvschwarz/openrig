@@ -1897,21 +1897,14 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       if (tw2) tw2.hidden = !wide();
       fitBox = { w: tv.clientWidth, h: tv.clientHeight, at: Date.now() };
     };
-    // Only where the cursor settles: an app that redraws a status line moves the cursor up and back each frame (Claude Code's spinner), and
-    // following every move scrolled the view between two places many times a second (the same text, offset, twitching).
-    // While moves keep coming (a spinner animates the whole time an agent works), it still follows at least every CURSOR_FOLLOW_MAX_MS, to
-    // wherever the cursor is then, so the input box stays in view as output grows.
-    let settle = null, followed = 0;
-    const follow = () => { followed = Date.now(); keepCursor(); };
-    term.onCursorMove(() => { clearTimeout(settle); if (Date.now() - followed >= CURSOR_FOLLOW_MAX_MS) follow(); else settle = setTimeout(follow, CURSOR_SETTLE_MS); });
-    signal.addEventListener("abort", () => clearTimeout(settle), { once: true });
+    term.onCursorMove(keepCursor);
     // xterm's real row height for this font, measured once it has drawn, then the fit again with it.
     const drawn = tv.querySelector(".xterm-rows")?.getBoundingClientRect().height;
     if (drawn > 0) rowRatio = drawn / term.rows / term.options.fontSize;
     refit();
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
     // Not a refit of its own making: a font change can show or hide the box's scrollbar, which resizes the box, and refitting to that
-    // flipped the font back and forth (the same text at two sizes, alternating). A real change of window, tab or phone still refits.
+    // could flip the font back and forth (the same text at two sizes, alternating). A real change of window, tab or phone still refits.
     const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { if (refitWanted(fitBox, { w: tv.clientWidth, h: tv.clientHeight }, Date.now())) refit(); }) : null;
     ro?.observe(tv);
     let sizeTimer = null;
@@ -2452,7 +2445,5 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
  *  saw, less than REFIT_OWN_MS after it (that change is the refit's own: a scrollbar shown or hidden by the new font).
  *  @param {{ w: number, h: number, at: number }} last @param {{ w: number, h: number }} box @param {number} now */
 export const REFIT_OWN_MS = 1000, REFIT_OWN_PX = 24;
-/** How long the cursor stays put before the view follows it (a redraw's moves come within a frame or two). */
-export const CURSOR_SETTLE_MS = 150, CURSOR_FOLLOW_MAX_MS = 1000;
 export const refitWanted = (last, box, now) =>
   !(now - last.at < REFIT_OWN_MS && Math.abs(box.w - last.w) <= REFIT_OWN_PX && Math.abs(box.h - last.h) <= REFIT_OWN_PX);
