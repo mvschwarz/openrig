@@ -16,7 +16,8 @@ import { forgetMachines } from "../web/places/agents/machines.mjs";
 test("a lone digit goes as a key (Core pastes text, and a menu ignores a paste); a pasted number and letters stay text", () => {
   for (const d of "0123456789") assert.deepEqual(frameFor(d), { type: "keys", keys: [d] }, `digit ${d}`);
   assert.deepEqual(frameFor("42"), { type: "text", text: "42" }, "a pasted number is still a paste");
-  assert.deepEqual(frameFor("y"), { type: "text", text: "y" });
+  for (const c of ["y", "A", " ", ";", "-", "é", "\u{1F600}"]) assert.deepEqual(frameFor(c), { type: "keys", keys: [c] }, `a typed ${JSON.stringify(c)} is a key`);
+  assert.deepEqual(frameFor("yes"), { type: "text", text: "yes" }, "a word a phone's keyboard hands on at once is text");
   assert.deepEqual(frameFor("1\r"), { type: "text", text: "1\r" });
   assert.deepEqual(frameFor("\x1b"), { type: "keys", keys: ["Escape"] }, "the named keys are as before");
 });

@@ -58,7 +58,7 @@ test("Reconnect opens a NEW socket; what was typed while down never reaches it; 
   assert.equal(all.length, 2, "a new socket");
   assert.equal(term.options.disableStdin, true, "still no input until the new one opens");
   all[1].open(); term.type("y");
-  assert.deepEqual(all[1].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "y" }], "nothing from while it was down");
+  assert.deepEqual(all[1].sent.map((x) => JSON.parse(x)), [{ type: "keys", keys: ["y"] }], "nothing from while it was down");
   // The new socket's old twin can't move the state any more.
   all[0].onclose?.({ code: 1006, reason: "" });
   assert.equal(c.state, "open");

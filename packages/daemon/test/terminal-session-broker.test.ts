@@ -204,6 +204,20 @@ describe("TerminalSessionBroker", () => {
     expect(calls).toEqual(["text:unread screen", "keys:Enter"]);
   });
 
+  it("output reaches viewers as tmux writes it, not on the next poll", async () => {
+    let file = "";
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ startPipePane: async (_n, f) => { file = f; fs.writeFileSync(f, ""); return { ok: true as const }; } }),
+      { pollMs: 3_600_000 }));   // a poll that never comes in this test: only the file's change notice can deliver
+    const got: string[] = [];
+    await broker.attach({ send: (d: string) => { got.push(d); }, close: () => {} });
+    got.length = 0;
+    fs.appendFileSync(file, "typed x");
+    const t0 = Date.now();
+    while (!got.join("").includes("typed x") && Date.now() - t0 < 2000) await new Promise((r) => setTimeout(r, 5));
+    expect(got.join("")).toContain("typed x");
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {
     const order: string[] = [];
     const sendText = vi.fn(async (_n: string, t: string) => {

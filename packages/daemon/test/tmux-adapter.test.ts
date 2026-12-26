@@ -712,7 +712,7 @@ describe("TmuxAdapter", () => {
       ]);
     });
 
-    it.each(["1", "7", "0"])("a lone digit %s reaches the pane as its one byte through the unbracketed paste", async (key) => {
+    it.each(["1", "7", "0", "a", "Y", " ", "é"])("a lone character %j (a keystroke) reaches the pane as itself through the unbracketed paste", async (key) => {
       const tmux = readOnlyTmux();
       expect(await new TmuxAdapter(tmux.exec, tmux.files).sendKeys("dev@rig", [key])).toEqual({ ok: true });
       expect(tmux.writeFile).toHaveBeenCalledWith("/tmp/cr.txt", key, { mode: 0o600, flag: "wx" });

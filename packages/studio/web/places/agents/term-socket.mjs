@@ -16,11 +16,13 @@ import { KEY_ROW } from "./term-keys.mjs";
 // Keys Core's terminal takes by name (tmux key names); everything else goes as literal text.
 const NAMED = { "\r": "Enter", "\x7f": "BSpace", "\t": "Tab", "\x1b": "Escape", "\x03": "C-c", "\x04": "C-d", "\x1a": "C-z", "\x0c": "C-l",
   "\x1b[A": "Up", "\x1b[B": "Down", "\x1b[C": "Right", "\x1b[D": "Left", "\x1b[H": "Home", "\x1b[F": "End", "\x1b[3~": "DC", "\x1b[5~": "PPage", "\x1b[6~": "NPage" };
-// A lone digit goes as a key too (tmux's name for it is the digit). Core puts text into the pane as a bracketed paste, and a full-screen
-// agent reads a paste as a paste, not a key press: a digit typed at a numbered menu went in as a pasted "1" and the menu ignored it. As a key
-// it selects, as it does in a real terminal. One keystroke is one onData, so a typed digit is always lone; a pasted number ("42") stays text.
-const DIGIT = /^[0-9]$/;
-export const frameFor = (data) => NAMED[data] ? { type: "keys", keys: [NAMED[data]] } : DIGIT.test(data) ? { type: "keys", keys: [data] } : { type: "text", text: data };
+// A lone character goes as a key too (tmux's name for a character is the character). Core puts text into the pane as a bracketed paste, and
+// a full-screen agent reads a paste as a paste, not a key press: a digit typed at a numbered menu went in as a pasted "1" and the menu ignored
+// it. As a key it selects, as it does in a real terminal, and a typed letter is one tmux call instead of a paste's two. One keystroke is one
+// onData, so a typed character is always lone; a pasted word or number ("42") stays text, and so does what a phone's keyboard hands on at
+// once (an autocorrected word, dictation). A pasted lone character never comes here: a paste goes as text (pasted(), below).
+const ONE_KEY = /^[^\u0000-\u001f\u007f]$/u;
+export const frameFor = (data) => NAMED[data] ? { type: "keys", keys: [NAMED[data]] } : ONE_KEY.test(data) ? { type: "keys", keys: [data] } : { type: "text", text: data };
 
 const OPEN = 1;
 

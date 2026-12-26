@@ -253,6 +253,9 @@ export class TerminalSessionBroker {
   // which can change before it's stopped, so a stop by session can't show the pipe's own pane stopped.
   private pipePaneUnknown = false;
   private tailInterval: ReturnType<typeof setInterval> | null = null;
+  /** Reads the output file as soon as tmux writes to it (pollMs stays as the backstop): typed characters echo without waiting out a poll. */
+  private tailWatcher: fs.FSWatcher | null = null;
+  private tailReadQueued = false;
   private livenessInterval: ReturnType<typeof setInterval> | null = null;
   private lastSize = 0;
   private outputDecoder = new StringDecoder("utf8");
@@ -688,26 +691,43 @@ export class TerminalSessionBroker {
 
   private startTail(): void {
     if (this.tailInterval) return;
-    this.tailInterval = setInterval(() => {
-      const p = this.outputPath;
-      if (!p) return;
+    this.tailInterval = setInterval(() => this.readTail(), this.pollMs);
+    // tmux's pipe-pane appends to the file; a change notice reads it at once (one read per turn of the event loop, however many writes
+    // arrived). The interval above still reads on its own, so a platform or file system that drops notices only costs the old delay.
+    const p = this.outputPath;
+    if (p) {
       try {
-        const stat = fs.statSync(p);
-        if (stat.size > this.lastSize) {
-          const fd = fs.openSync(p, "r");
-          const buf = Buffer.alloc(Math.min(stat.size - this.lastSize, MAX_OUTPUT_BUFFER));
-          fs.readSync(fd, buf, 0, buf.length, this.lastSize);
-          fs.closeSync(fd);
-          this.lastSize += buf.length;
-          // A pipe write or the read bound can split a multibyte character.
-          // Retain its pending bytes until the next poll before broadcasting.
-          const output = this.outputDecoder.write(buf);
-          if (output) this.fanout(output);
-        }
+        this.tailWatcher = fs.watch(p, { persistent: false }, () => {
+          if (this.tailReadQueued) return;
+          this.tailReadQueued = true;
+          setImmediate(() => { this.tailReadQueued = false; this.readTail(); });
+        });
+        this.tailWatcher.on("error", () => { this.tailWatcher?.close(); this.tailWatcher = null; });
       } catch {
-        // transient stat/read failures are tolerated; liveness owns death
+        this.tailWatcher = null;   // no notices here: the interval reads alone
       }
-    }, this.pollMs);
+    }
+  }
+
+  private readTail(): void {
+    const p = this.outputPath;
+    if (!p) return;
+    try {
+      const stat = fs.statSync(p);
+      if (stat.size > this.lastSize) {
+        const fd = fs.openSync(p, "r");
+        const buf = Buffer.alloc(Math.min(stat.size - this.lastSize, MAX_OUTPUT_BUFFER));
+        fs.readSync(fd, buf, 0, buf.length, this.lastSize);
+        fs.closeSync(fd);
+        this.lastSize += buf.length;
+        // A pipe write or the read bound can split a multibyte character.
+        // Retain its pending bytes until the next poll before broadcasting.
+        const output = this.outputDecoder.write(buf);
+        if (output) this.fanout(output);
+      }
+    } catch {
+      // transient stat/read failures are tolerated; liveness owns death
+    }
   }
 
   private fanout(data: string): void {
@@ -1097,6 +1117,8 @@ export class TerminalSessionBroker {
       clearInterval(this.tailInterval);
       this.tailInterval = null;
     }
+    this.tailWatcher?.close();
+    this.tailWatcher = null;
     if (this.livenessInterval) {
       clearInterval(this.livenessInterval);
       this.livenessInterval = null;
