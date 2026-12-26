@@ -25,9 +25,9 @@ export type HandleResolution =
   | { kind: "passthrough"; handle: string };
 
 /** A rig list entry as the daemon writes it: a string id and name, and archivedAt a string or null. */
-function isSummaryEntry(entry: unknown, strict = false): boolean {
+function isSummaryEntry(entry: unknown): boolean {
   const rig = (entry ?? {}) as Record<string, unknown>;
-  return typeof rig.id === "string" && typeof rig.name === "string" && ((!strict && rig.archivedAt === undefined) || rig.archivedAt === null || typeof rig.archivedAt === "string");
+  return typeof rig.id === "string" && typeof rig.name === "string" && (rig.archivedAt === null || typeof rig.archivedAt === "string");
 }
 
 /**
@@ -67,7 +67,7 @@ export async function resolveRigHandle(
     if (res.status !== 200 || !Array.isArray(res.data)) {
       return { kind: "passthrough", handle };
     }
-    if (!res.data.every(rig => isSummaryEntry(rig, opts.strict))) return { kind: "passthrough", handle };
+    if (opts.strict && !res.data.every(isSummaryEntry)) return { kind: "passthrough", handle };
     summaries = res.data;
   } catch {
     return { kind: "passthrough", handle };
@@ -75,12 +75,12 @@ export async function resolveRigHandle(
 
   // 1. id-exact-match first, across ALL rigs incl. archived (ids are never
   //    ambiguous; archived ids still reach the id path).
-  if (summaries.some((r) => r.id === handle)) {
+  if (summaries.some((r) => r?.id === handle)) {
     return { kind: "resolved", id: handle, byName: false };
   }
 
   // 2. name-filter over ACTIVE (non-archived) rigs only, symmetric with `up`.
-  const activeNameMatches = summaries.filter((r) => r.name === handle && (opts.archived ? r.archivedAt != null : r.archivedAt == null));
+  const activeNameMatches = summaries.filter((r) => r?.name === handle && (opts.archived ? r?.archivedAt != null : r?.archivedAt == null));
   if (activeNameMatches.length === 1) {
     return { kind: "resolved", id: activeNameMatches[0]!.id, byName: true };
   }
