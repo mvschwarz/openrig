@@ -21,7 +21,16 @@ const HANDED_ON = "handed-off";
 /** The work tags a copy carries to the hub (what it's about), never the card's routing or bookkeeping tags. */
 const WORK_TAG = /^(project|mission|slice|service|workstream):[^\s]{1,120}$/;
 
-export interface MirrorCopy { body: string; summary: string | null; humanQuestions: HumanQuestion[] | null; tags: string[] }
+/** The copy: its body (the first line naming whom the card asks, a blank line, then the card's words), and the card's words alone. */
+export interface MirrorCopy { body: string; words: string; summary: string | null; humanQuestions: HumanQuestion[] | null; tags: string[] }
+
+/** The copy's body as first recorded, when it's this card's words under a first line of ours: a retry keeps it as it went out,
+ *  so a rename or an unreadable name since doesn't change the copy. Null when the card's words have changed. */
+export function recordedMirrorBody(recorded: string | null | undefined, words: string): string | null {
+  if (typeof recorded !== "string" || !recorded.endsWith(`\n\n${words}`)) return null;
+  const first = recorded.slice(0, recorded.length - words.length - 2);
+  return first.startsWith("Asked of ") && !first.includes("\n") ? recorded : null;
+}
 
 const refuse = (code: string, message: string, status: 400 | 404 | 409 = 409): never => { throw new NetworkBindingError(code, message, status); };
 
@@ -32,8 +41,9 @@ function askedOfLine(card: QueueItem, registry: () => LoadResult): string {
   let name: string | null = null;
   try {
     const loaded = registry();
-    if (loaded.ok) name = loaded.entities.find((entity) => entity.address === card.destinationSession)?.displayName?.trim() || null;
+    if (loaded.ok) name = loaded.entities.find((entity) => entity.address === card.destinationSession)?.displayName?.replace(/\s+/g, " ").trim() || null;
   } catch { name = null; }
+  // A name that is an address (a Hosted person with no chosen name is named by their e-mail) isn't shown either.
   if (name && name.includes("@")) name = null;
   return name ? `Asked of ${name} in this computer's Needs you.` : "Asked of a person on this computer, in its Needs you.";
 }
@@ -53,7 +63,7 @@ export function mirrorCopy(queueRepo: QueueRepository, mirrorOf: unknown, regist
   const words = typeof card.body === "string" ? card.body : "";
   if (!words.trim()) refuse("mirror_not_person_ask", `${card.qitemId} has no words to ask, so it has no network copy.`);
   const body = `${askedOfLine(card, registry)}\n\n${words}`;
-  return { body, summary: card.summary ?? null, humanQuestions: card.humanQuestions?.length ? card.humanQuestions : null,
+  return { body, words, summary: card.summary ?? null, humanQuestions: card.humanQuestions?.length ? card.humanQuestions : null,
     tags: (card.tags ?? []).filter((tag) => WORK_TAG.test(tag)).slice(0, 8) };
 }
 

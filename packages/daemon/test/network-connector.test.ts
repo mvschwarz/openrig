@@ -3476,6 +3476,39 @@ describe("network connector", () => {
         expect(repo.listTransitions(CARD).some((t) => (t.transitionNote ?? "").includes("already has part of its answer here"))).toBe(true);
       });
 
+      it("a same-id retry after the person is renamed, or their name stops being readable, returns what was sent: the first copy stands", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const first = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        const sentCopy = hub.items.get(first.hubQitemId)?.body ?? "";
+        expect(sentCopy).toContain("Asked of Maya in this computer's Needs you.");
+        const maya = humanEntities.find((e) => e.address === MAYA)!;
+        maya.displayName = "Maya Rivera";   // renamed
+        const renamed = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(renamed.status).toBe(201);
+        expect(await renamed.json()).toMatchObject({ localQitemId: R1, hubQitemId: first.hubQitemId });
+        maya.displayName = "";              // no readable name now
+        const unreadable = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(unreadable.status).toBe(201);
+        expect(await unreadable.json()).toMatchObject({ localQitemId: R1, hubQitemId: first.hubQitemId });
+        // The first recorded copy is the one on the hub, and the only one.
+        expect(hub.items.get(first.hubQitemId)?.body).toBe(sentCopy);
+        expect(hub.personAsks).toHaveLength(1);
+        // A real change to the card's words is still said as such; a second request for the card is still mirror_taken.
+        db.prepare("UPDATE queue_items SET body = ? WHERE qitem_id = ?").run("Ship the release notes on Monday?", CARD);
+        expect((await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).error).toBe("mirror_words_differ");
+        expect((await (await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-7777777777777777", mirrorOf: CARD })).json()).error).toBe("mirror_taken");
+      });
+
+      it("a registered name that is an e-mail address (a Hosted person with no chosen name) reads as 'a person on this computer'", async () => {
+        await setup();
+        humanEntities.find((e) => e.address === MAYA)!.displayName = "maya.rivera@example.com";
+        await repo.create({ qitemId: CARD, sourceSession: "advisor-lead@kernel", destinationSession: MAYA, body: "Ship the release notes today?", humanIntent: "decision", nudge: false });
+        const copy = mirrorCopy(repo, CARD);
+        expect(copy.body.startsWith("Asked of a person on this computer, in its Needs you.\n\n")).toBe(true);
+        expect(copy.body).not.toContain("@");
+      });
+
       it("the same request retried after its card closed returns what was sent, not mirror_closed", async () => {
         const { post, card } = await setup();
         await card(CARD);

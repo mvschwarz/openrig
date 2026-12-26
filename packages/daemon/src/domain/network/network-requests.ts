@@ -19,7 +19,7 @@ import { networkContinuationBlocker } from "./network-continuation-blocker.js";
 import { networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { closeEndedNetworkInstructions } from "./network-instructions.js";
 import { parseHumanQuestions, type HumanQuestion } from "@openrig/work-rules/human-questions";
-import { mirrorCopy, mirrorTaken, mirrorTakenBy, mirrorAnswerOnCard, mirrorOutcomeHere } from "./network-mirror.js";
+import { mirrorCopy, mirrorTaken, mirrorTakenBy, mirrorAnswerOnCard, mirrorOutcomeHere, recordedMirrorBody } from "./network-mirror.js";
 
 export interface NetworkRequestDeps {
   db: Database.Database;
@@ -594,15 +594,23 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       throw new NetworkBindingError("invalid_mirror", "A mirrored card's words, questions and tags come from the card; send only askPerson, requestId and mirrorOf.", 400);
     }
     // The same request asking again reads what it sent, even after the card has closed (its words are still checked below).
-    let retry = false;
+    let sent: RequestRow | undefined;
     try {
       const id = typeof input.requestId === "string" ? input.requestId.trim() : "", card = typeof input.mirrorOf === "string" ? input.mirrorOf.trim() : "";
-      const sent = id && card ? deps.db.prepare("SELECT mirror_of FROM network_requests WHERE local_qitem_id = ?").get(id) as { mirror_of: string | null } | undefined : undefined;
-      retry = !!sent && sent.mirror_of === card;
+      const row = id && card ? deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(id) as RequestRow | undefined : undefined;
+      sent = row && row.mirror_of === card ? row : undefined;
     } catch { /* the request's own lookup below says what's wrong */ }
-    const copy = mirrorCopy(deps.queueRepo, input.mirrorOf, undefined, { retry });
+    const copy = mirrorCopy(deps.queueRepo, input.mirrorOf, undefined, { retry: !!sent });
     mirrorOf = String(input.mirrorOf).trim();
-    input = { ...input, body: copy.body, summary: copy.summary ?? undefined, ...(copy.humanQuestions ? { humanQuestions: copy.humanQuestions } : {}), tags: copy.tags };
+    // A retry keeps the copy as first recorded (read back from its local item, as a replay is): its first line named the person
+    // as they were named then, so a rename or a name that can't be read now doesn't make it another request. The card's own words
+    // must still be the same, or the comparison below says they changed.
+    let body = copy.body;
+    if (sent) {
+      const local = deps.queueRepo.getById(sent.local_qitem_id);
+      body = recordedMirrorBody(local ? requestPayload(local, sent)?.body : null, copy.words) ?? copy.body;
+    }
+    input = { ...input, body, summary: copy.summary ?? undefined, ...(copy.humanQuestions ? { humanQuestions: copy.humanQuestions } : {}), tags: copy.tags };
   }
   if (input.requesterOf !== undefined && !text(input.requesterOf)) {
     throw new NetworkBindingError("invalid_request_route", "--requester-of needs a non-empty work id; it never falls back to a named peer.");
