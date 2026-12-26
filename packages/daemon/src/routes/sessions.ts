@@ -1,4 +1,5 @@
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
+import { createScanSlots } from "../domain/scan-slots.js";
 import type Database from "better-sqlite3";
 import type { Context } from "hono";
 import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
@@ -971,6 +972,8 @@ function omitLines(buf: Buffer, fromRecordStart: boolean, omit: Set<string>): Bu
 }
 
 /** Find in a record (`find`): the literal is matched in the record's raw bytes, ASCII letters either case, newest first. */
+/** At most two record scans at once on this daemon; a third waits up to 10 s for a slot, then is told the daemon is busy. */
+const findSlots = createScanSlots(2, 10_000);
 const FIND_MAX = 256, FIND_CHUNK = 4 * 1024 * 1024, FIND_HITS = 60, FIND_MS = 2000, FIND_LINE = 256 * 1024, FIND_HEAD = 4096;
 /** A pattern over a latin1 decoding of the bytes (one char per byte): each byte of the literal as itself, ASCII letters as [xX]. */
 function findPattern(literal: string): RegExp {
@@ -1110,7 +1113,10 @@ function serveNativeRecord(c: Context, o: {
  *  (echoed, so a caller can tell a Core that scans from one that served a suffix), the hits, scannedFrom and done. */
 async function findAnswer(c: Context, o: { fs: typeof import("node:fs"); path: string; sessionId: string; runtime: string; since: number;
   find: string; end: number; totalBytes: number; generationId: string; receipt: Record<string, unknown>; stat: import("node:fs").Stats }): Promise<Response> {
-  const handle = await o.fs.promises.open(o.path, "r");
+  const release = await findSlots.take();
+  if (!release) return c.json({ error: "find_busy", message: "This machine is already searching other conversations; try again in a moment." }, 503);
+  let handle: import("node:fs/promises").FileHandle;
+  try { handle = await o.fs.promises.open(o.path, "r"); } catch (err) { release(); throw err; }
   try {
     const now = await handle.stat();
     if (now.dev !== o.stat.dev || now.ino !== o.stat.ino || now.birthtimeMs !== o.stat.birthtimeMs || now.size < o.end) {
@@ -1121,6 +1127,7 @@ async function findAnswer(c: Context, o: { fs: typeof import("node:fs"); path: s
       find: o.find, hits: found.hits, scannedFrom: found.scannedFrom, done: found.done, ...(found.scannedAt ? { scannedAt: found.scannedAt } : {}) });
   } finally {
     await handle.close();
+    release();
   }
 }
 
