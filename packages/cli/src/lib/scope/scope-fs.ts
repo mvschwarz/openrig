@@ -784,12 +784,16 @@ export { tryClaimSliceNN } from "./slice-claims.js";
  *  BOTH slices/ AND closed/, including ordinal claims, so numbers are never reused (§3.2).
  *  A sibling's recorded ID need not end in its folder number, and the new slice's ID ends in
  *  the number returned here, so the number at the end of each recorded ID counts too.
- *  An ID ending in ten or more digits is not counted: a long enough one cannot be incremented. */
+ *  An ID ending in ten or more digits is not counted, as a long enough one cannot be incremented,
+ *  but the number returned is never one that a recorded ID already ends in. */
 export function nextSliceNN(missionAbsPath: string): number {
   let max = 0;
+  const recorded = new Set<string>();
   for (const { id } of listSlices({ name: path.basename(missionAbsPath), absPath: missionAbsPath }, "all")) {
-    const tail = id === null ? null : /\.(\d{1,9})$/.exec(id);
-    if (tail) max = Math.max(max, Number(tail[1]));
+    const tail = id === null ? null : /\.(\d+)$/.exec(id);
+    if (!tail) continue;
+    recorded.add(tail[1]!);
+    if (tail[1]!.length <= 9) max = Math.max(max, Number(tail[1]));
   }
   for (const subdir of ["slices", "closed"]) {
     const root = path.join(missionAbsPath, subdir);
@@ -802,7 +806,9 @@ export function nextSliceNN(missionAbsPath: string): number {
       if (Number.isFinite(n) && n > max) max = n;
     }
   }
-  return max + 1;
+  let next = max + 1;
+  while (recorded.has(String(next))) next++;
+  return next;
 }
 
 /** Mint or read the dot-ID for a mission. If the mission's README has

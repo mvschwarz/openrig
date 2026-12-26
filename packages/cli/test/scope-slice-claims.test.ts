@@ -481,6 +481,14 @@ describe("public slice creation ordinal claims", () => {
     expect(slice).toMatchObject({ name: "03-next", id: "OPR.0.3.2.3" });
   });
 
+  it("a new ID steps over a longer number that a sibling already records", async () => {
+    sibling("slices/02-nine-digits", "OPR.0.3.2.999999999");
+    sibling("slices/03-ten-digits", "OPR.0.3.2.1000000000");
+    sibling("slices/04-the-one-after", "OPR.0.3.2.1000000001");
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "1000000002-next", id: "OPR.0.3.2.1000000002" });
+  });
+
   function cli(args: string[]) {
     return JSON.parse(execFileSync(process.execPath, [
       fileURLToPath(new URL("../dist/index.js", import.meta.url)),
