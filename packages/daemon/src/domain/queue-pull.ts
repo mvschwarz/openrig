@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
-import { QueueRepositoryError, type QueueCreateInput, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { QueueRepositoryError, withoutReservedTags, type QueueCreateInput, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
 import { QueueTransitionLog, REPLY_LINKED_NOTE_ACTOR, REPLY_LINKED_NOTE_PREFIX } from "./queue-transition-log.js";
@@ -1201,7 +1201,8 @@ export async function acceptPulledItem(repo: QueueRepository, input: AcceptInput
   const localQitemId = newPulledQitemId();
   let created: boolean | undefined;
   try {
-    const item = await repo.create({ ...input.create, qitemId: localQitemId }, () => {
+    // A pulled row keeps everything but OpenRig's own tags (withoutReservedTags): it arrives, never refused for them.
+    const item = await repo.create({ ...input.create, qitemId: localQitemId, tags: withoutReservedTags(input.create.tags) }, () => {
       // Checked again inside the create's own transaction: this sender's push or pull of the same id may have landed
       // since, or another row or receipt with the id that changes what is reported.
       const now = priorUse(repo, input);

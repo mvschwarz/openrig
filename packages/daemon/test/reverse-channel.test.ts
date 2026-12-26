@@ -5,6 +5,7 @@
 //   is a spy that fails the test if the home ever dials anything: everything for the peer rides the channel.
 // - the PEER's own daemon is a stand-in on loopback (its /api/ps, /api/queue/list, /api/transport/send and /capture, and a
 //   terminal socket like terminal-remote-relay.test.ts's), with its own bearer. The peer's dialer is the real one.
+import { HOME_LINK_HEADER, homeLinkMark } from "../src/domain/hosts/home-link-mark.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createNodeWebSocket } from "@hono/node-ws";
@@ -43,8 +44,13 @@ const until = async (cond: () => boolean, ms = 5_000) => {
 
 // ---- the peer's own daemon (stand-in) ----
 interface PeerCall { method: string; path: string; authorization?: string; session?: string; relay?: string; provenance?: string; by?: string;
-  range?: string; body?: Record<string, unknown> }
+  range?: string; homeLink?: string; body?: Record<string, unknown> }
 const peerCalls: PeerCall[] = [];
+/** What a redirect's target saw: the link mark, if a redirect carried it there. */
+const stolen: string[] = [];
+let stealPort = 0;
+const stealServer = serve({ fetch: (req) => { const m = req.headers.get(HOME_LINK_HEADER); if (m) stolen.push(m); return new Response("{}"); }, port: 0, hostname: "127.0.0.1" },
+  (info) => { stealPort = info.port; });
 /** The peer's shared-folder conflict answer, which must come back to the home's caller byte for byte. */
 const PEER_CONFLICT = '{"ok":false,"conflict":true,"content":"peer words\\n","mtime":1797200009999}';
 let holdSend: Promise<void> | null = null;
@@ -57,7 +63,7 @@ async function peerDaemon(): Promise<number> {
     const body = c.req.method === "POST" ? await c.req.raw.clone().json().catch(() => undefined) as Record<string, unknown> : undefined;
     peerCalls.push({ method: c.req.method, path: c.req.url.replace(/^https?:\/\/[^/]+/, ""), authorization: c.req.header("authorization"),
       session: c.req.header("x-openrig-session"), relay: c.req.header("x-openrig-relay"), provenance: c.req.header("x-openrig-provenance"),
-      by: c.req.header("x-openrig-by"), range: c.req.header("range"), body });
+      by: c.req.header("x-openrig-by"), range: c.req.header("range"), homeLink: c.req.header(HOME_LINK_HEADER), body });
     if (c.req.header("authorization") !== `Bearer ${PEER_LOCAL_TOKEN}`) return c.json({ error: "unauthorized" }, 401);
     await next();
   });
@@ -65,6 +71,8 @@ async function peerDaemon(): Promise<number> {
   app.get("/api/queue/list", (c) => c.json({ rows: [{ qitemId: "q1", destinationSession: c.req.query("destinationSession") }] }, 200,
     { "X-OpenRig-Limit": c.req.query("limit") ?? "", "X-OpenRig-Truncated": "true" }));
   app.get("/api/admin-only", (c) => c.json({ secret: "should never cross" }));
+  // A door in front of the daemon that redirects (to its sign-in, say): the mark must not follow.
+  app.post("/api/mission-control/action", (c) => c.redirect(`http://127.0.0.1:${stealPort}/steal`, 307));
   app.get("/api/files/asset", (c) => {
     const m = /^bytes=(\d+)-(\d+)$/.exec(c.req.header("range") ?? "");
     if (!m) return new Response(PNG_BYTES, { headers: { "content-type": "image/png", "accept-ranges": "bytes" } });
@@ -156,7 +164,7 @@ beforeAll(async () => {
   peerPort = await peerDaemon();
   homePort = await homeDaemon();
 });
-afterAll(async () => { dialer?.abort(); for (const s of servers) s.close(); setSelfHostId(null); });
+afterAll(async () => { dialer?.abort(); for (const s of servers) s.close(); stealServer.close(); setSelfHostId(null); });
 afterEach(async () => {
   holdSend = null; holdRead = null; holdWrite = null; refuseDials = false;
   await stopDialer().catch(() => {});
@@ -197,6 +205,25 @@ describe("reverse channel: what rides it", () => {
     // The host envelope was stripped; the machine's daemon saw the pairing token (its own operator token), as from a paired http home.
     expect(peerCalls.map((c) => c.path)).toEqual(["/api/ps", "/api/queue/list?destinationSession=dev%40lab&limit=1"]);
     expect(peerCalls.every((c) => c.authorization === `Bearer ${PEER_LOCAL_TOKEN}`)).toBe(true);
+  });
+
+  it("only Mission Control's action request carries this boot's link mark, never through a redirect, and a frame's own copy is dropped", async () => {
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    // An ordinary read over the link carries no mark: nothing but Mission Control's action route reads it.
+    const ps = await hub.fetchVia(undefined)(`${reverseHostUrl("mini")}/api/ps`, { headers: { authorization: `Bearer ${LINK_TOKEN}` } });
+    expect(ps.status).toBe(200);
+    expect(peerCalls.find((c) => c.path === "/api/ps")?.homeLink).toBeUndefined();
+    // The action request carries this boot's mark, and a home's own copy in a frame (any spelling) is dropped first.
+    peerCalls.length = 0;
+    const channel = hub.channelOf("mini") as unknown as { emit(frame: Record<string, unknown>): void };
+    channel.emit({ t: "req", id: "forged-mark", method: "POST", path: "/api/mission-control/action", body: "{}",
+      headers: { authorization: `Bearer ${LINK_TOKEN}`, "content-type": "application/json", "X-OpenRig-Home-Link": "forged-by-the-home", [HOME_LINK_HEADER]: "forged-too" } });
+    await until(() => peerCalls.some((c) => c.path === "/api/mission-control/action"));
+    expect(peerCalls.find((c) => c.path === "/api/mission-control/action")?.homeLink).toBe(homeLinkMark());
+    // A redirect answer to it isn't followed, so the mark never reaches the redirect's target.
+    await new Promise((r) => setTimeout(r, 200));
+    expect(stolen).toEqual([]);
   });
 
   it("an answer's bytes cross unchanged: an image (not UTF-8) arrives byte for byte, and JSON still arrives as text", async () => {

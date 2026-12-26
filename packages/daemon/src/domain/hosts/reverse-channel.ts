@@ -31,6 +31,7 @@
 //
 // Liveness on both ends: the home pings every channel and closes one that answers nothing for 2.5 pings (4408); the machine
 // closes and redials when nothing arrives for its idle bound.
+import { HOME_LINK_HEADER, homeLinkMark } from "./home-link-mark.js";
 import { randomUUID } from "node:crypto";
 import WsClient from "ws";
 import type { Context, Hono, Next } from "hono";
@@ -585,11 +586,20 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       // Only a read is cancellable: a write handed to this daemon is left to finish, never half-cut by the channel.
       if (method === "GET") inflight.set(id, ac);
       const headers = { ...((frame.headers ?? {}) as Record<string, string>) };   // rev 2: the home's own bearer, as sent
+      // A home's frame never carries the mark (home-link-mark.ts): any copy in it is dropped.
+      for (const k of Object.keys(headers)) if (k.toLowerCase() === HOME_LINK_HEADER) delete headers[k];
+      // This boot's mark says the request came over the link to the home. Only Mission Control's action route reads it, so only that
+      // request carries it, and never through a redirect: a redirect keeps a request's own headers, so the mark could leave this
+      // machine (a sign-in door in front of the daemon redirects to its sign-in). A redirect answer comes back to the home as it is.
+      const marked = /^\/api\/mission-control\/action(?:[?#]|$)/.test(allowed.path);
+      if (marked) headers[HOME_LINK_HEADER] = homeLinkMark();
+      const redirect = marked ? (frame.redirect === "error" ? "error" : "manual")
+        : frame.redirect === "manual" || frame.redirect === "error" ? frame.redirect : undefined;
       let res: Response;
       try {
         res = await fetch(`${opts.localUrl.replace(/\/$/, "")}${allowed.path}`, {
           method, headers, ...(typeof frame.body === "string" ? { body: frame.body } : {}),
-          ...(frame.redirect === "manual" || frame.redirect === "error" ? { redirect: frame.redirect } : {}), signal: ac.signal,
+          ...(redirect ? { redirect } : {}), signal: ac.signal,
         });
       } catch (err) {
         inflight.delete(id);

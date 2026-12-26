@@ -10,7 +10,10 @@ export interface RelaySubmission {
 }
 
 interface AnswerRecord {
+  /** The actor's address: what identity and retries match. */
   readonly by: string;
+  /** A direct answer from a person this computer's home vouched for: the home's words for them, which the asker reads. */
+  readonly reportedAs?: string;
   readonly at: string;
   readonly text: string;
   readonly questionId: string | null;
@@ -73,6 +76,10 @@ export type RelayAnswerWrite = {
     readonly optionId?: string;
     readonly text?: string;
     readonly primaryUser?: boolean;
+    /** A person this linked computer's home vouches for: answers directly as a registered person does. */
+    readonly vouched?: boolean;
+    /** That person as the home reports them ("<name> on <home>, as <home> reported"): the words the asker reads for them. */
+    readonly vouchedBy?: string;
     readonly eventId?: string;
     readonly recovering?: boolean;
     readonly attachments?: { readonly body: string; readonly tag: string };
@@ -87,5 +94,9 @@ export function renderRelayedAnswers(journal: RelayJournal, questions: readonly 
   return [...journal.relays.filter(relay => !journal.corrections.some(answer => answer.questionId === relay.questionId)).map(relay => {
     const target = relay.questionId === null ? "" : `; question ${relay.questionId}${relay.optionId ? `, option ${relay.optionId}` : ""}`;
     return `RELAYED answer attributed to ${relay.by}; recorded by ${relay.recordedBy} via ${JSON.stringify(relay.channel)} at ${relay.at}${relay.answeredAt ? `; answered at ${relay.answeredAt}` : ""}${target}:\n${relay.text}`;
-  }), ...formatHumanAnswers(questions, direct).map(line => `Direct answer: ${line}`)].join("\n\n");
+  }), ...questions.filter(q => formatHumanAnswers([q], direct).length > 0).map(q => {
+    // The person who gave this question's direct answer, as the home reported them, when the home vouched for them.
+    const reported = [...(journal.directAnswers ?? []), ...journal.corrections].filter(a => a.questionId === q.id).at(-1)?.reportedAs;
+    return `Direct answer: ${formatHumanAnswers([q], direct)[0]}${reported ? ` (from ${reported})` : ""}`;
+  })].join("\n\n");
 }

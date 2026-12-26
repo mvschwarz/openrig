@@ -3567,3 +3567,21 @@ describe("#2631 a claim made while a cross-host handoff is forwarded", () => {
     expect(overrideWakes(h.db)).toEqual([expect.objectContaining({ state: "failed", tags: expect.stringContaining("queue:wake-superseded") })]);
   });
 });
+
+// A handoff forwarded to another daemon never carries OpenRig's own tag (an older receiver would store it as given), and says so.
+describe("a cross-host handoff that names OpenRig's own tag", () => {
+  it("forwards the successor without it, keeps the other tags, and the response says it wasn't stored", async () => {
+    const capture: { body?: Record<string, unknown> } = {};
+    const h = makeHarness({ fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      capture.body = JSON.parse(String(init?.body));
+      return jsonResponse({ qitemId: String(capture.body?.["qitemId"]), destinationSession: "dev@rig-b", state: "pending" }, 201);
+    }) as unknown as typeof fetch });
+    await seedSource(h.repo, { tags: ["keep"] });
+    const res = await post(h.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", tags: ["linked-home", "keep"], nudge: false });
+    expect(res.status).toBe(201);
+    expect(capture.body?.["tags"]).not.toContain("linked-home");
+    expect(capture.body?.["tags"]).toContain("keep");
+    const out = await res.json() as { advisories?: Array<{ code: string }> };
+    expect(out.advisories?.map((a) => a.code)).toContain("reserved_tag_not_stored");
+  });
+});
