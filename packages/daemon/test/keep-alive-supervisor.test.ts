@@ -9,6 +9,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { Reconciler } from "../src/domain/reconciler.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
+import { SeatIdentityReconciler } from "../src/domain/seat-identity-reconciler.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
@@ -785,6 +786,49 @@ describe("KeepAliveSupervisor (#2940)", () => {
       expect(startServer).not.toHaveBeenCalled();
       expect(launch).not.toHaveBeenCalled();
       expect(latestStatus()).toBe("running");
+      expect(budget()).toBeUndefined();
+    });
+  });
+
+  describe("after a reboot: the boot reconcile, then the identity sweep, then a keep-alive tick", () => {
+    // The daemon's own order after a host restart. The seat's process was recorded while it ran; the identity sweep
+    // keeps that record for a seat the boot reconcile detached, and keep-alive reads it to prove the seat is gone.
+    const afterReboot = async (stillRunning: boolean) => {
+      let serverUp = false;
+      const startServer = vi.fn(async () => { serverUp = true; return { ok: true as const }; });
+      const rebooted = {
+        probeSession: async () => serverUp ? { state: "absent" as const }
+          : { state: "transport_unavailable" as const, cause: "error connecting to /tmp/tmux-1000/default (No such file or directory)" },
+        startServer,
+      } as unknown as TmuxAdapter;
+      createdAt(fallenId, T0 - 60_000);
+      new SeatIdentityStore(db).upsert({
+        nodeId, verdict: "verified", evidenceSource: null, reason: null,
+        evidence: { registeredPane: "%1", observedPid: 4242, observedPanePid: 4241, observedCommand: "claude", matchedLayer: 1 },
+        sessionName: "dev-driver@r01", observedAt: new Date(T0 - 30_000).toISOString(),
+      });
+      // No tmux server in the process table; the seat's pane shell either ended with the reboot or still runs.
+      processes = stillRunning ? [{ pid: 4241, ppid: 1, pgid: 4241, tpgid: -1, executableName: "bash",
+        startedAt: lstart(new Date(T0 - 10 * 60_000)), command: "bash" }] : [];
+      const reconcileOn = () => new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: rebooted, readProcesses: async () => processes });
+      await reconcileOn().reconcile(rigId);
+      await new SeatIdentityReconciler({ db, tmux: rebooted as never, listProcesses: async () => processes as never, now: () => new Date(nowMs) })
+        .reconcileAll();
+      const launch = relaunches();
+      await supervisor(launch, { reconciler: reconcileOn() }).runTickNow();
+      return { launch, startServer };
+    };
+
+    it("relaunches the seat by itself once its recorded process is gone and no tmux server runs", async () => {
+      const { launch, startServer } = await afterReboot(false);
+      expect(startServer).toHaveBeenCalledOnce();
+      expect(launch).toHaveBeenCalledOnce();
+    });
+
+    it("leaves the seat alone while its recorded process still runs, as under a server that lost only its socket", async () => {
+      const { launch, startServer } = await afterReboot(true);
+      expect(startServer).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
       expect(budget()).toBeUndefined();
     });
   });

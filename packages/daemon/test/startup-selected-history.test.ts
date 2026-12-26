@@ -4,11 +4,18 @@ import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { defaultProbeRuntimes } from "../src/domain/kernel-boot.js";
 import { writeFileSync } from "node:fs";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 
 vi.mock("../src/domain/kernel-boot.js", async original => ({
   ...await original<typeof import("../src/domain/kernel-boot.js")>(),
   defaultProbeRuntimes: vi.fn(async () => ({ codex: "ok", claudeCode: "ok" })),
 }));
+// The process table a test sets for proving the seat's recorded process ended; the real one otherwise.
+const census = vi.hoisted(() => ({ rows: null as Array<Record<string, unknown>> | null }));
+vi.mock("../src/domain/process-table.js", async original => {
+  const actual = await original<typeof import("../src/domain/process-table.js")>();
+  return { ...actual, readProcessTableCensusNow: vi.fn(async () => census.rows ? { rows: census.rows, permissionHiddenPids: [] } : actual.readProcessTableCensusNow()) };
+});
 
 const tokenA = "native-history-A-private";
 const tokenB = "native-history-B-private";
@@ -17,6 +24,7 @@ describe("selected-history startup", () => {
   let db: ReturnType<typeof createFullTestDb>;
   let setup: ReturnType<typeof createTestApp>;
   beforeEach(() => {
+    census.rows = null;
     db = createFullTestDb();
     setup = createTestApp(db, { appDeps: { terminalBearerToken: "terminal-test-token" } });
     setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "absent" as const }));
@@ -409,6 +417,51 @@ describe("selected-history startup", () => {
     expect(response.status).toBe(200);
     expect(result).toMatchObject({ ok: true, sourceSessionId: f.old.id, resultSessionId: expect.any(String), code: "resumed" });
     expect(JSON.stringify(result)).not.toContain(tokenA);
+  });
+
+  describe("with no terminal server running, as after a reboot before anything has started it", () => {
+    const claudeSeat = () => {
+      setup = createTestApp(db, { listProcesses: async () => [
+        { pid: 1234, ppid: 1, command: "zsh" },
+        { pid: 1235, ppid: 1234, command: `claude --resume ${tokenA}` },
+      ], appDeps: { terminalBearerToken: "terminal-test-token" } });
+      setup.tmuxAdapter.listPanes = vi.fn(async () => [{ id: "%1", index: 0, cwd: "/", width: 80, height: 24, active: true }]);
+      setup.tmuxAdapter.getPanePid = vi.fn(async () => 1234);
+      setup.tmuxAdapter.getPaneCommand = vi.fn(async () => "claude");
+      const f = fixture(false, "claude-code");
+      // The identity sweep recorded the seat's process before the reboot; the process table now has none of its pids.
+      new SeatIdentityStore(db).upsert({ nodeId: f.node.id, verdict: "verified", evidenceSource: null, reason: null,
+        evidence: { registeredPane: "%1", observedPid: 6161, observedPanePid: 6160, observedCommand: "claude", matchedLayer: 1 },
+        sessionName: f.active.sessionName, observedAt: new Date().toISOString() });
+      census.rows = [];
+      return f;
+    };
+    const noServer = (cause: string) => { setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "transport_unavailable" as const, cause })); };
+
+    it("resumes the selected history in a new terminal of its own", async () => {
+      const f = claudeSeat(); noServer("error connecting to /tmp/tmux-1000/default (No such file or directory)");
+      const { response: reviewed, body } = await review(f);
+      expect(reviewed.status).toBe(200);
+      const native = vi.spyOn(ClaudeResumeAdapter.prototype, "resume").mockResolvedValue({ ok: true });
+      const response = await request(f.path, { action: "resume", ...f.refs, revision: body.revision });
+      const result = await response.json() as Record<string, unknown>;
+      expect(result).toMatchObject({ ok: true, sourceSessionId: f.old.id, resultSessionId: expect.any(String), code: "resumed" });
+      expect(response.status).toBe(200);
+      expect(vi.mocked(setup.tmuxAdapter.createSession)).toHaveBeenCalledOnce();
+      expect(native.mock.calls[0]![2]).toBe(tokenA);
+      expect(body.observed).toEqual({ state: "transport_unavailable", sessionName: f.active.sessionName, serverMissing: true });
+    });
+
+    it("starts nothing when the terminal server can't be read, and doesn't call the seat running", async () => {
+      const f = claudeSeat(); noServer("error connecting to /tmp/tmux-1000/default (Permission denied)");
+      const { body } = await review(f);
+      const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+      const response = await request(f.path, { action: "resume", ...f.refs, revision: body.revision });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, code: "transport_unavailable",
+        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started. Start the terminal server once the seat is known to be gone (t in rig tui's seat list, or POST /api/startup/terminal), then choose again." });
+      expect(launch).not.toHaveBeenCalled(); expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
+    });
   });
 
   it("passes older A through pod-aware startup and keeps native refusal uncertain", async () => {
