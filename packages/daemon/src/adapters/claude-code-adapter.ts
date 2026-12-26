@@ -1223,7 +1223,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const observation = { target: binding.tmuxPane, tmux: this.tmux, listProcesses: () => rows, selectedExecutable: launch.executable,
       scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript, consoleProcesses };
     const own = await observeClaudePaneProcess({ ...observation, expectedToken: launch.token });
-    if (own) return "own";
+    // Once readiness has pinned this launch's process, a replacement naming the same conversation is not its own.
+    if (own && (!launch.evidence || mergeNativeProcessEvidence(launch.evidence, nativeProcessEvidence(own)))) return "own";
     if (consoleUnavailable) return "unknown";
     if (looksReady) return "another";
     const native = await observeClaudePaneRuntime(observation);

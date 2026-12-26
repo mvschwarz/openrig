@@ -1585,9 +1585,11 @@ describe("Claude Code runtime adapter", () => {
     // `launchScript.readAt`, when given: the launch goes as a staged script (sendShellCommand, as in production), which the
     // pane's shell reads before the nth capture (never, when undefined); the tmux adapter says whether it's still unread,
     // and gives the exact line it typed to run the script (`typed`), which the pane shows once the shell reads it.
-    const run = async (opts: { screen?: (read: number) => string; rows?: (read: number) => typeof occupied; paneCommand?: string; command?: (read: number) => string; readinessTimeoutMs?: number; autoDrive?: boolean; launchScript?: { readAt?: number }; windows?: boolean } = {}) => {
+    const run = async (opts: { screen?: (read: number) => string; rows?: (read: number) => typeof occupied; paneCommand?: string; command?: (read: number) => string; readinessTimeoutMs?: number; autoDrive?: boolean; launchScript?: { readAt?: number }; windows?: boolean; listsPane?: boolean } = {}) => {
       let reads = 0;
       const tmux = Object.assign(mockTmux(), opts.windows ? { isNativeWindows: true } : {});
+      // The session's one pane, so readiness's process proof can run (and pin what it finds).
+      if (opts.listsPane) vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1" }] as never);
       const staged = opts.launchScript;
       if (staged) {
         tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
@@ -2152,6 +2154,28 @@ describe("Claude Code runtime adapter", () => {
               screen: (read) => (read < 20 ? "" : trust) });
             expect(result).toEqual(timedOut);
             expect(tmux.sendKeys).toHaveBeenCalledTimes(1); // the launch command's own Enter, none for the prompt
+          });
+
+        // The first poll's headerless screen pins Claude 12 for this launch on readiness's first sample; its second sample
+        // finds no Claude, so the resume goes on. At the prompt, the pinned Claude is answered. A replacement with the same
+        // executable and conversation is not: readiness rejects it, and so does the check before the key.
+        // Red (an Enter for the replacement) when that check takes the conversation alone as this launch's.
+        it.each([["the Claude this launch pinned is answered", 12, true], ["a replacement of it is not: main's result, no Enter", 13, false]] as const)(
+          "%s", async (_label, atPrompt, answered) => {
+            const headerless = "Restored conversation\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+            let listings = 0;
+            const { result, tmux } = await run({ autoDrive: true, listsPane: true,
+              rows: () => (++listings === 1 ? occupied : listings === 2 ? booting : [...booting, { ...claude, pid: atPrompt }]),
+              screen: (read) => (read === 0 ? headerless : read < 20 ? "" : read < 23 ? trust : tui) });
+            expect(listings).toBeGreaterThan(2);
+            if (answered) {
+              expect(result).toMatchObject({ ok: true });
+              expect((tmux.sendKeys as ReturnType<typeof vi.fn>).mock.calls.slice(1).map(call => call[1][0])).toContain("Enter");
+            } else {
+              // Main's result, with the process this launch pinned.
+              expect(result).toEqual({ ...timedOut, launchedProcess: { pid: 12, startedAt } });
+              expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+            }
           });
 
         it("with nothing seen under the pane (an occupant the wait hasn't checked) is not answered either", async () => {
