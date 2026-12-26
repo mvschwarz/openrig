@@ -96,6 +96,15 @@ test('a piece\'s relative link resolves beside its own file; a piece with no fil
   assert.deepEqual(await draw(null), [], 'no file to resolve from: no lookup at a root\'s top');
 });
 
+test('a piece with no file in Studio\'s roots still opens its absolute links through Files; only its relative links stay words', async () => {
+  const asked = [];
+  const api = async (u) => { if (u.startsWith('/api/studio/files/resolve')) { asked.push(new URL(u, 'http://x').searchParams.get('target')); return { ok: false }; } return { ok: true, ...told, pieces: [{ ...told.pieces[0], text: 'Read [the plan](/work/PLAN.md) and [notes](notes.md).', filesRef: null }] }; };
+  const e = fakeEl({ innerHTML: '', contains: () => true, querySelector: () => null, addEventListener() {} });
+  await toldView(e, { id: 'dev1-impl@acme', name: 'dev1-impl' }, { api, href: () => '#', store: { get: (_k, d) => d, set() {} } }, new AbortController().signal);
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(asked, ['/work/PLAN.md'], 'the absolute link is looked up; the relative one is not');
+});
+
 test('through the host: an open card that asks someone else says whom it waits for, never "for you"', async (t) => {
   const { post } = await host(t, { people: [{ entityId: 'pat', displayName: 'Pat' }, { entityId: 'rosa', displayName: 'Rosa' }], propose: { ok: true, qitemId: 'qitem-card-1', existing: true, person: 'rosa@external' }, cookie: 'studio_person=pat' });
   assert.deepEqual(await post('propose', { repair: repair.id }), { ok: true, qitemId: 'qitem-card-1', existing: true, waitingFor: 'Rosa' });

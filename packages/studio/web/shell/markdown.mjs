@@ -59,10 +59,10 @@ export const withPaths = (text, found) => String(text ?? "").split(/(```[\s\S]*?
 // and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
 /**
  * @param {string} src
- * @param {{ ctx?: { href(target: Record<string, any>): string }, file?: { root: string, path: string } | null, toFile?: (f: { root: string, path: string }) => string, signal?: AbortSignal, cache?: Map<string, any>, breaks?: boolean, studioLinks?: boolean, studioFallback?: boolean, appLinks?: boolean, back?: string | null, quiet?: boolean, seat?: string, pathLinks?: boolean | null, localFiles?: boolean }} [opts]
+ * @param {{ ctx?: { href(target: Record<string, any>): string }, file?: { root: string, path: string } | null, toFile?: (f: { root: string, path: string }) => string, signal?: AbortSignal, cache?: Map<string, any>, breaks?: boolean, studioLinks?: boolean, studioFallback?: boolean, appLinks?: boolean, back?: string | null, quiet?: boolean, seat?: string, pathLinks?: boolean | null, localFiles?: boolean, relativeLinks?: boolean }} [opts]
  * @returns {Promise<string>} escape-first HTML
  */
-export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href({ file: f }), signal, cache = new Map(), breaks = false, studioLinks = false, studioFallback = false, appLinks = true, back = null, quiet = false, seat = null, pathLinks = false, localFiles = true, resolveMs = RESOLVE_MS } = {}) {
+export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href({ file: f }), signal, cache = new Map(), breaks = false, studioLinks = false, studioFallback = false, appLinks = true, back = null, quiet = false, seat = null, pathLinks = false, localFiles = true, relativeLinks = true, resolveMs = RESOLVE_MS } = {}) {
   const parser = new M.Marked({ gfm: true, breaks });
   // A SPEC's front matter rendered as a giant heading (its closing '---' made the YAML a
   // setext heading). In a file, it's a quiet metadata block above the document instead.
@@ -96,6 +96,8 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
       // localFiles false (another machine's text): its paths name that machine's files, never this Studio's, so a link or image path is its
       // words, unchecked and never loaded (a path that also existed here opened this machine's file).
       if (!localFiles) { links.set(href, { text: true, target: href }); continue; }
+      // relativeLinks false (text with no source file to resolve from): a relative target is its words; an absolute one still goes through Files.
+      if (!relativeLinks && !href.startsWith("/")) { links.set(href, { text: true, target: href }); continue; }
       const key = JSON.stringify([file?.root, file?.path, href, file ? null : seat]);
       if (!cache.has(key) && cache.size >= 128) { links.set(href, { unchecked: true }); continue; }
       if (!cache.has(key)) cache.set(key, (async () => {

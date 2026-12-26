@@ -100,8 +100,9 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
   async function renderText(p) {
     if (!p || p.text === null || textHtml.has(p.order)) return;
     textHtml.set(p.order, await markdown(p.text, { ctx, signal, quiet: true,
-      // Relative links resolve beside the piece's own file; a piece with no file in Studio's roots leaves them as its words.
-      ...(p.filesRef?.root ? { file: { root: p.filesRef.root, path: p.filesRef.path ?? "" } } : { localFiles: false }) }).catch(() => `<pre>${esc(p.text ?? "")}</pre>`));
+      // Relative links resolve beside the piece's own file; a piece with no file in Studio's roots leaves them as its words, while its
+      // absolute links still open through Files.
+      ...(p.filesRef?.root ? { file: { root: p.filesRef.root, path: p.filesRef.path ?? "" } } : { relativeLinks: false }) }).catch(() => `<pre>${esc(p.text ?? "")}</pre>`));
     if (!signal.aborted) draw();
   }
   async function runCheck() {
