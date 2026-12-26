@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { arrangeSessions, type NativeSwitch } from "./psmux-switch.js";
 import { mkdir as fsMkdir } from "node:fs/promises";
 import { basename as pathBaseName, dirname as pathDirname, join as pathJoin } from "node:path";
 import { promisify } from "node:util";
@@ -69,6 +70,32 @@ export class PsmuxAdapter extends TmuxAdapter {
   override get supportsPaneProcessBatch(): boolean { return false; }
 
   override get isNativeWindows(): boolean { return process.platform === "win32"; }
+
+  /** psmux gives each session its own server. Exchange detached sessions, never
+   * bare pane numbers (both servers normally call their first pane %1). */
+  async arrangeSwitch(pair: NativeSwitch, direction: "commit" | "rollback" | "finish") {
+    try {
+      const guard = this.deliveryGuard;
+      const fresh = this.freshManaged.get(pair.staging);
+      if (direction === "commit" && (fresh?.nodeId !== pair.node || fresh.pane !== pair.nextPane))
+        throw new Error("The staging pane no longer belongs to this launch.");
+      const result = await arrangeSessions(pair, direction, {
+        check: (temporary) => {
+          if (guard && (!guard.ownsLifecycle(pair.node) || guard.maybeTarget(pair.staging) || guard.maybeTarget(temporary)))
+            throw new Error("Missing switch lease or another seat owns a temporary session.");
+          guard?.checkInput(pair.node);
+        },
+        exists: name => this.nativeSessionExists(name),
+        env: (name, key) => this.getSessionEnv(name, key),
+        run: argv => this.nativeRaw(["tmux", ...argv]),
+        address: (name, pane) => this.paneAddress(name, pane),
+      });
+      if (result.retiring) this.freshManaged.set(pair.staging, { nodeId: pair.node, pane: result.retiring });
+      return { ok: true as const, pane: result.current };
+    } catch (error) {
+      return { ok: false as const, message: (error as Error).message };
+    }
+  }
 
   private async nativeRaw(argv: string[], env?: Readonly<Record<string, string | undefined>>): Promise<string> {
     if (!this.nativeExec || (env && !this.nativeExec.supportsEnvironment)) throw new Error("Native session-name mapping requires argv transport");

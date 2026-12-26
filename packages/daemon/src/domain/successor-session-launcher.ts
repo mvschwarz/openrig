@@ -541,7 +541,10 @@ export class SuccessorSessionLauncher {
       input.onPaneCreated(pane);
       await this.tmuxOptionDefaults?.applyToFreshSession(input.stagingSession);
       const shell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
-      const blank = await this.verifyPaneIsBlankShell(pane, shell);
+      // psmux reports the stem ("powershell") even when default-shell is an
+      // absolute .exe path. Match only the shell selected for this fresh pane.
+      const blank = await this.verifyPaneIsBlankShell(pane, this.tmuxAdapter.isNativeWindows
+        ? shell.replace(/\.exe$/i, "") : shell);
       if (!blank.ok) {
         return { ok: false, code: "successor_pane_not_blank", message: `The staging pane is running ${blank.observed ?? "an unknown command"}, not a blank shell; the target runtime wasn't started.`, ...limitsNotice };
       }
