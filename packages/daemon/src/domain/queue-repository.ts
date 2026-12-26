@@ -3993,6 +3993,15 @@ export class QueueRepository {
     return row?.sourceSession === actorSession ? row : null;
   }
 
+  /** Whether an ask is the kind that takes a relayed answer: an ordinary ask from an agent, not an update, a delegated decision,
+   *  a runner's permission request, a host pairing request or a prompt alert. A network mirror of a card uses the same rule, so a
+   *  card it copies is one whose answer can land. (Its destination is checked on its own.) */
+  takesRelayedAnswers(ask: QueueItem): boolean {
+    return !(this.isPersonAddress(ask.sourceSession)
+      || ask.humanIntent === "update" || ask.delegatedDecision || runnerPermissionOrigin(ask)
+      || isHostPairingAsk(ask) || ask.tags?.includes("runner-permission") || ask.tags?.includes(PROMPT_ALERT_TAG));
+  }
+
   /** The history, linked return, close and wake intent commit together. */
   writeRelayedAnswer(input: RelayAnswerWrite, envelope?: {
     readonly register: NotifyRegister;
@@ -4003,11 +4012,7 @@ export class QueueRepository {
     const result = this.db.transaction(() => {
       const ask = this.getByIdOrThrow(input.qitemId);
       const refuse = (message: string): never => { throw new QueueRepositoryError("relayed_answer_refused", message); };
-      if (this.isPersonAddress(ask.sourceSession)
-        || ask.humanIntent === "update" || ask.delegatedDecision || runnerPermissionOrigin(ask)
-        || isHostPairingAsk(ask) || ask.tags?.includes("runner-permission") || ask.tags?.includes(PROMPT_ALERT_TAG)) {
-        refuse("Only ordinary asks to a person take relayed answers, not permission requests or host pairing.");
-      }
+      if (!this.takesRelayedAnswers(ask)) refuse("Only ordinary asks to a person take relayed answers, not permission requests or host pairing.");
       // An ordinary ask to an address that isn't a registered person takes no relayed answer. At a conversation's address
       // (the ones returnConversationClose returns a close from), that conversation's agent closes it with the person's
       // words, so the refusal names that close, last and unpunctuated so a copy keeps their words exact. The kinds above
@@ -4060,13 +4065,21 @@ export class QueueRepository {
         const relay = input.relay;
         const questionId = named?.id ?? null;
         const prior = journal.relays.find(answer => answer.questionId === questionId);
-        if (parseSessionName(input.actorSession).kind !== "canonical" || !this.answersAsk(ask, relay.attributedTo)
-          || !this.isPersonAddress(relay.attributedTo) || this.isSharedChannel(relay.attributedTo)) {
+        // Core's network record goes only with the channel "network"; a relayer's channel is its own label.
+        if (relay.network !== undefined && relay.channel.trim().toLowerCase() !== "network") {
+          refuse("OpenRig's network record of an answer goes only with the channel \"network\".");
+        }
+        // A network answer from someone who isn't a person registered here is recorded as the seat that recorded it, with the
+        // network's name for who answered beside it: never credited to the asked person.
+        const seatForNetwork = relay.network !== undefined && relay.attributedTo === input.actorSession;
+        if (parseSessionName(input.actorSession).kind !== "canonical" || (!seatForNetwork && (!this.answersAsk(ask, relay.attributedTo)
+          || !this.isPersonAddress(relay.attributedTo) || this.isSharedChannel(relay.attributedTo)))) {
           refuse("Record as an agent seat and attribute the answer to a person's address (a human seat or @external person), never a shared channel.");
         }
         if (prior) {
           if (prior.recordedBy === input.actorSession && prior.by === relay.attributedTo && prior.text === relay.text
-            && prior.channel === relay.channel && prior.optionId === relay.optionId && prior.answeredAt === relay.answeredAt) return receipt();
+            && prior.channel === relay.channel && prior.optionId === relay.optionId && prior.answeredAt === relay.answeredAt
+            && JSON.stringify(prior.network ?? null) === JSON.stringify(relay.network ?? null)) return receipt();
           refuse("This question already has a relay; a direct answer can correct it.");
         }
         // A kept answer (its source's rig wasn't known) is the ask's committed answer, as a returned answer's row is.
@@ -4099,7 +4112,8 @@ export class QueueRepository {
         }
         journal = { ...journal, relays: [...journal.relays, { kind: "relayed-answer", by: relay.attributedTo, at,
           recordedBy: input.actorSession, questionId, channel: relay.channel, text: relay.text,
-          ...(relay.optionId !== undefined ? { optionId: relay.optionId } : {}), ...(relay.answeredAt ? { answeredAt: relay.answeredAt } : {}) }] };
+          ...(relay.optionId !== undefined ? { optionId: relay.optionId } : {}), ...(relay.answeredAt ? { answeredAt: relay.answeredAt } : {}),
+          ...(relay.network ? { network: { hubQitemId: relay.network.hubQitemId, answeredByName: relay.network.answeredByName } } : {}) }] };
       } else {
         if (!ask.relayedAnswers || this.isSharedChannel(input.actorSession)
           || (!input.direct.primaryUser && !this.answersAsk(ask, input.actorSession))) refuse("Only a direct human answer can correct a relay.");

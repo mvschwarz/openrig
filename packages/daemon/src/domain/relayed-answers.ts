@@ -1,5 +1,13 @@
 import { formatHumanAnswers, type HumanAnswers, type HumanQuestion, type TypedHumanReply } from "@openrig/work-rules/human-questions";
 
+/** Core's own record of an answer that came back over the network (a mirrored card's copy answered there): the hub item, and
+ *  the name the hub gives who answered (null when they chose none). Only Core's network reconcile sets it, always with the
+ *  channel "network"; the relayed-answer route never passes one, so no relayer can set it. The channel word isn't reserved. */
+export interface NetworkRelay {
+  readonly hubQitemId: string;
+  readonly answeredByName: string | null;
+}
+
 export interface RelaySubmission {
   readonly attributedTo: string;
   readonly text: string;
@@ -7,6 +15,9 @@ export interface RelaySubmission {
   readonly questionId?: string;
   readonly optionId?: string;
   readonly answeredAt?: string;
+  /** With channel "network" only, from Core's own network reconcile. Then attributedTo is either the registered person the
+   *  hub credits, or the recording seat itself when the answerer isn't a person registered here (never the asked person). */
+  readonly network?: NetworkRelay;
 }
 
 interface AnswerRecord {
@@ -22,6 +33,7 @@ export interface RelayedAnswer extends AnswerRecord {
   readonly recordedBy: string;
   readonly channel: string;
   readonly answeredAt?: string;
+  readonly network?: NetworkRelay;
 }
 
 export interface DirectAnswer extends AnswerRecord {
@@ -86,6 +98,7 @@ export type ReturnedRelayAnswer = ((RelayedAnswer | DirectAnswer) & { readonly q
 export function renderRelayedAnswers(journal: RelayJournal, questions: readonly HumanQuestion[], direct: HumanAnswers): string {
   return [...journal.relays.filter(relay => !journal.corrections.some(answer => answer.questionId === relay.questionId)).map(relay => {
     const target = relay.questionId === null ? "" : `; question ${relay.questionId}${relay.optionId ? `, option ${relay.optionId}` : ""}`;
-    return `RELAYED answer attributed to ${relay.by}; recorded by ${relay.recordedBy} via ${JSON.stringify(relay.channel)} at ${relay.at}${relay.answeredAt ? `; answered at ${relay.answeredAt}` : ""}${target}:\n${relay.text}`;
+    const network = relay.network ? `; answered on the network${relay.network.answeredByName ? ` by ${relay.network.answeredByName}` : ""} (hub item ${relay.network.hubQitemId})` : "";
+    return `RELAYED answer attributed to ${relay.by}${network}; recorded by ${relay.recordedBy} via ${JSON.stringify(relay.channel)} at ${relay.at}${relay.answeredAt ? `; answered at ${relay.answeredAt}` : ""}${target}:\n${relay.text}`;
   }), ...formatHumanAnswers(questions, direct).map(line => `Direct answer: ${line}`)].join("\n\n");
 }
