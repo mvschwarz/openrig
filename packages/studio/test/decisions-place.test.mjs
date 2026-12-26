@@ -12,14 +12,16 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { handle as decisions, NOTICE } from "../server/places/decisions.mjs";
-import { handle as needs } from "../server/places/needs.mjs";
+// The module whole, so a test fails on its own assertion where an export is missing.
+import * as needsModule from "../server/places/needs.mjs";
+const { handle: needs } = needsModule;
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import { recordFromAnswer } from "../server/places/lib/decision-from-answer.mjs";
 import { writeRecord } from "../server/places/lib/decisions.mjs";
 import { createHost } from "../server/host.mjs";
 
 const dirs = [];
-test.afterEach(() => { _closeStores(); _resetAgents(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+test.afterEach(() => { _closeStores(); _resetAgents(); needsModule._resetStandingReader?.(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 
 const ASK = "qitem-20261123044100-aaaaaaaa", BUILD = "qitem-20261123045000-bbbbbbbb", REVIEW = "qitem-20261123045500-cccccccc", DONE_ROW = "qitem-20261123040000-dddddddd";
 const askRow = () => ({
@@ -29,7 +31,11 @@ const askRow = () => ({
   tags: ["project:importer"], tsUpdated: "2026-11-23T04:41:00Z", decisionRevision: "r1", answers: [],
 });
 
-export function fakeCore() {
+// reader: this machine's skill catalog has the decisions skill, so Needs you offers "Agents follow this from now on" (Core's browser-safe
+// settings name the catalog; the skill is <skills.root>/decisions/SKILL.md).
+export function fakeCore({ reader = true } = {}) {
+  const skills = fs.mkdtempSync(path.join(os.tmpdir(), "skills-")); dirs.push(skills);
+  if (reader) { fs.mkdirSync(path.join(skills, "decisions")); fs.writeFileSync(path.join(skills, "decisions", "SKILL.md"), "---\nname: decisions\n---\n"); }
   const rows = new Map([[ASK, askRow()],
     [BUILD, { qitemId: BUILD, summary: "Importer tests", body: "Switched the importer tests to SQLite, per Importer database: SQLite. Next: CI.", state: "in-progress", destinationSession: "dev-build@greystone", sourceSession: "lead@greystone", tags: ["project:importer"], tsUpdated: "2026-11-23T04:50:00Z" }],
     [REVIEW, { qitemId: REVIEW, summary: "README", body: "README now says no database setup is needed, per Importer database: SQLite.", state: "done", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags: [], tsUpdated: "2026-11-23T04:55:00Z" }],
@@ -38,6 +44,7 @@ export function fakeCore() {
   let seq = 0;
   const d = async (p) => {
     const u = new URL(p, "http://d");
+    if (u.pathname === "/api/config" && u.searchParams.get("view") === "browser") return { status: 200, body: { entries: [{ key: "skills.root", value: skills, visibility: "shown" }] } };
     if (u.pathname === "/api/team-operations/capabilities") return { status: 200, body: { capabilities: { "needs-me.read": "supported" } } };
     if (u.pathname === "/api/attention") return { status: 200, body: { readAt: "x", perspective: { basis: "chosen-here" }, items: [...rows.values()].filter((r) => r.state === "pending" && r.destinationSession === "maya@external").map((r) => ({ id: `queue:${r.qitemId}`, kind: "action", asker: r.sourceSession, revision: r.decisionRevision })), sources: [{ source: "queue", state: "available" }] } };
     if (u.pathname === "/api/stream/list") {
@@ -109,7 +116,7 @@ async function decideInNeeds(core, cfg, decision) {
   const items = await call(needs, core.d, cfg, { p: "/items" });
   const it = items.body.items.find((i) => i.id === ASK);
   assert.ok(it, "the ask is in Needs you");
-  // As the card does: it sends the kind it showed (this ask proposes "Standing: yes", which the card prefills), unless the test says otherwise,
+  // As the card does once the person turns "Agents follow this from now on" on (the switch starts off), unless the test says otherwise,
   // and for Standing the level on its "Applies to" line, read from the names route as the card reads it (a test that names `reach`, even
   // as undefined, sends that instead).
   const sent = decision === null ? undefined : { kind: "standing", ...(decision ?? {}) };
@@ -121,6 +128,45 @@ async function decideInNeeds(core, cfg, decision) {
   }
   return call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-decide-0001", viewKey: "maya", ...(sent ? { decision: sent } : {}) } });
 }
+
+// Core ships no read of standing decisions; the decisions skill in Core's skill catalog is one. Without it, "Agents follow this from now
+// on" would promise what never happens: the items answer offers no switch, and a Standing answer saves one-time.
+test("with no reader of standing decisions here, Needs you offers no switch and a Standing answer saves one-time", async () => {
+  const none = fakeCore({ reader: false }), cfg = cfgOf();
+  assert.equal((await call(needs, none.d, cfg, { p: "/items" })).body.standing, undefined, "no switch offered");
+  const r = await decideInNeeds(none, cfg);
+  assert.equal(r.body.outcome, "recorded");
+  const item = none.stream.find((s) => s.streamItemId === r.body.decision.id);
+  assert.ok(item.hintTags.includes("one-time") && !item.hintTags.includes("standing"), JSON.stringify(item.hintTags));
+  const has = fakeCore(), cfg2 = cfgOf();
+  assert.equal((await call(needs, has.d, cfg2, { p: "/items" })).body.standing, true, "the decisions skill is in the catalog: the switch is offered");
+});
+
+// A place's daemon read keeps its own timeout: the host's daemon is { get, post }, and normalize used to drop the second argument, so the
+// reader check's 1.5 s read waited the host's default instead.
+test("normalize passes a read's own timeout through to the host's daemon", async () => {
+  const { normalize } = await import("../server/places/lib/context.mjs");
+  const seen = [];
+  const n = normalize({ daemon: { get: async (p, ms) => { seen.push([p, ms]); return { status: 200, body: {} }; } }, json: (c, o) => [c, o] });
+  await n.daemon("/api/config?view=browser", 1500);
+  assert.deepEqual(seen, [["/api/config?view=browser", 1500]]);
+});
+
+// A failed read never turns the switch off: the last answer stands (a card the person turned Standing stays Standing), and only a read
+// that answers changes it.
+test("a reader check that fails after one that answered keeps 'a reader is here'", async () => {
+  const core = fakeCore(), cfg = cfgOf(), failing = { on: false };
+  const d = Object.assign((p, ...a) => (failing.on && String(p).startsWith("/api/config") ? Promise.resolve({ status: 500, body: null }) : core.d(p, ...a)), { post: core.d.post });
+  const { standingReader, READER_MS } = needsModule;
+  const t0 = Date.now();
+  assert.equal(await standingReader(d, cfg, t0), true, "the skill is in the catalog");
+  failing.on = true;
+  await standingReader(d, cfg, t0 + 2 * READER_MS);   // stale: the last answer, while a fresh read runs (and fails)
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(await standingReader(d, cfg, Date.now()), true, "a failed read keeps the last answer");
+  const none = cfgOf();
+  assert.equal(await standingReader(d, none, Date.now()), false, "with no answer before it, a failed read is no reader");
+});
 
 test("the list marks the viewer's own decisions as theirs (Decisions says 'you'); another viewer's read of the same record doesn't", async () => {
   const core = fakeCore(), cfg = cfgOf();
@@ -792,4 +838,21 @@ test("a card read that failed once, then a Decide read that succeeds: Standing s
   assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
   assert.equal(rec.kind, "one-time");
+});
+
+// A Standing answer Studio saved one-time (nothing here reads standing decisions, even if the switch showed when the card was drawn)
+// says so in its receipt: the kind it was saved as, and that agents won't follow it from now on.
+test("the answer's receipt names the kind saved, and says when a Standing answer was saved for this answer only", async () => {
+  const none = fakeCore({ reader: false }), cfg = cfgOf();
+  const r = await decideInNeeds(none, cfg, { kind: "standing", reach: "project" });
+  assert.equal(r.body.outcome, "recorded");
+  assert.equal(r.body.decision.kind, "one-time"); assert.equal(r.body.decision.onceOnly, true, JSON.stringify(r.body.decision));
+  const has = fakeCore(), cfg2 = cfgOf();
+  const s = await decideInNeeds(has, cfg2);
+  assert.equal(s.body.decision.kind, "standing"); assert.equal(s.body.decision.onceOnly, undefined);
+  const { savedLine } = await import("../web/places/needs/index.mjs");
+  const { toHtml } = await import("./browser/tpl-string.mjs");
+  const line = (d) => toHtml(savedLine({ decision: d }, { href: () => "/d" })).replace(/<[^>]*>/g, "").replace(/&#39;/g, "'");
+  assert.equal(line({ id: "x", kind: "one-time", onceOnly: true }), "Saved to Decisions for this answer only; agents won't follow it from now on →");
+  assert.equal(line({ id: "x", kind: "standing" }), "Saved to Decisions →");
 });

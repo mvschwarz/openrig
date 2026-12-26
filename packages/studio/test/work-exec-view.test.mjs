@@ -62,8 +62,9 @@ test("the mission page leads with how the work runs: Now / Next / Progress, then
   const d = { mission: { id: "m", title: "Menu", project: "p", execution: x }, slices };
   const h = toHtml(plan.executionHtml(d, ctx)), t = h.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
   assert.match(t, /How the work runs · Outcomes open · 5 slices/);
-  // The glance's Progress cell: the count with its bar, then the TUI's own progress line.
-  assert.match(t, /Progress 1 of 5 1\/5 outcomes complete · 1 working · 1 waiting/);
+  // The glance's Progress cell: the count with its bar, then the TUI's own progress line. Core has no readiness configured here, so the
+  // slice this page shows as Proven (Launch, 2 of 2) counts as complete beside the closed one.
+  assert.match(t, /Progress 2 of 5 2\/5 outcomes complete · 1 working · 1 waiting · 4 proof unknown/);
   // The board: the process left to right, every step shown with its count.
   assert.deepEqual([...h.matchAll(/data-step="([a-z]+)"/g)].map((m) => m[1]), ["planned", "building", "review", "qa", "proven"]);
   const col = (k) => h.slice(h.indexOf(`data-step="${k}"`), h.indexOf("data-step=", h.indexOf(`data-step="${k}"`) + 10) >>> 0 || undefined);
@@ -76,6 +77,27 @@ test("the mission page leads with how the work runs: Now / Next / Progress, then
   assert.match(h, /<summary class="h3s">Closed \(1\)<\/summary>/, "the closed one folds away");
   assert.doesNotMatch(col("building"), /05-old/);
   assert.equal(plan.executionHtml({ mission: { id: "m" }, slices: [] }, ctx), "", "no view and no slices: nothing drawn");
+});
+
+test("with Core's readiness unconfigured, the glance counts the slices the page shows as Proven, so it never disagrees with the slice table", () => {
+  const ctx = { href: (t) => JSON.stringify(t) };
+  const row = { derived_at: "2026-12-16T05:00:00Z", q2_sequencing: [seq("01-menu", "M.1")], q3_care: [care("M.1", "spring")], q4_ladder: [ladder("01-menu", "M.1")], q1_lanes: [], q5_park: [], readiness: { slices: [] } };
+  const page = (scope) => ({ mission: { id: "m", title: "Menu", project: "p", execution: reduceExecution(row) }, slices: [{ key: "01-menu", id: "M.1", title: "Menu", scope }] });
+  const text = (d) => toHtml(plan.executionHtml(d, ctx)).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  const proven = text(page({ paired: 4, total: 4 }));
+  assert.match(proven, /How the work runs · Outcomes complete · 1 slice /, "one slice, said in the singular");
+  assert.doesNotMatch(proven, /1 slices/);
+  assert.match(proven, /Progress 1 of 1 1\/1 outcomes complete · 0 working/);
+  assert.doesNotMatch(proven, /proof unknown/, "the slice the table shows as Proven isn't an unknown proof");
+  assert.match(proven, /Next outcomes complete; release decision separate/, "nothing next once every slice is proven");
+  // Not proven on the page: Core's numbers stand.
+  const open = text(page({ paired: 1, total: 4 }));
+  assert.match(open, /Outcomes open · 1 slice /);
+  assert.match(open, /Progress 0 of 1 0\/1 outcomes complete · 0 working · 1 proof unknown/);
+  // Core reports readiness for it (configured, not yet accepted): Core's count decides, whatever the page shows.
+  const told = { ...row, readiness: { slices: [{ scope: "01-menu", readiness: { configured: true, state: "pending", items: [{ state: "proposed" }] } }] } };
+  const core = text({ ...page({ paired: 4, total: 4 }), mission: { id: "m", title: "Menu", project: "p", execution: reduceExecution(told) } });
+  assert.match(core, /Progress 0 of 1 0\/1 outcomes complete · 0 working/);
 });
 
 test("what a slice waits on reads in Work's words, never a raw address or id", () => {
@@ -112,3 +134,18 @@ test("After names a slice only when exactly one is meant: an exact folder wins o
   assert.doesNotMatch(t, /Prices on a phone|Menu|Old one/);
 });
 
+
+test("the Next that replaces a slice the page shows as Proven is chosen in Core's slice order, not the waves' grouping", () => {
+  const ctx = { href: (t) => JSON.stringify(t) };
+  // Core's order is A, B, C; the waves group them spring (A, C), summer (B). A is Proven on the page, so Next is B, as Core's rule picks.
+  const row = { derived_at: "2026-12-16T05:00:00Z", q2_sequencing: [seq("01-a", "M.1"), seq("02-b", "M.2"), seq("03-c", "M.3")],
+    q3_care: [care("M.1", "spring"), care("M.2", "summer"), care("M.3", "spring")],
+    q4_ladder: [ladder("01-a", "M.1"), ladder("02-b", "M.2"), ladder("03-c", "M.3")], q1_lanes: [], q5_park: [], readiness: { slices: [] } };
+  const ex = reduceExecution(row);
+  assert.equal(ex.next?.dir, "01-a", "Core's own Next is A");
+  const d = { mission: { id: "m", title: "Menu", project: "p", execution: ex }, slices: [
+    { key: "01-a", id: "M.1", title: "Alpha", scope: { paired: 4, total: 4 } }, { key: "02-b", id: "M.2", title: "Bravo", scope: { paired: 0, total: 4 } },
+    { key: "03-c", id: "M.3", title: "Charlie", scope: { paired: 0, total: 4 } }] };
+  const t = toHtml(plan.executionHtml(d, ctx)).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  assert.match(t, /Next Bravo/, t.slice(0, 400));
+});

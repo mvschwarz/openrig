@@ -29,7 +29,7 @@ import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired m
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
-import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
+import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit, limitLine, limitState } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
@@ -1271,6 +1271,9 @@ export const TWORDS = Object.freeze({
 /** The footer's line in Watch or Type, from Core's state and Needs you's ref for its open question. @param {any} a */
 export function termLine(a, { typing = false, canType = false, ref = "" } = {}) {
   if (typing) return atPermission(a) ? TWORDS.typingPrompt(a.name) : TWORDS.typing(a.name);
+  // Out of usage on its plan: its terminal waits at the limit's menu, so the footer says why and when it resumes, as its card does,
+  // and still how to take part.
+  if (limitState(a)) return `${limitLine(a)} Choose Type to take part.`;
   if (!atPermission(a)) return TWORDS.watching;
   return canType ? TWORDS.answer(ref) : TWORDS.answerNoType(a.name, ref);
 }
@@ -1358,7 +1361,10 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   let open = !r.ws;
   const live = () => { const lv = el.querySelector("#tlive"); if (lv) render(liveTpl(a, asks, { live: open }), lv); };
   const follow = () => { live(); if (open && tl) tl.textContent = idle(); };
-  follow(); document.addEventListener("agent-state", follow, { signal });
+  // Out of usage: the footer's limit line also goes when its stated reset passes, as the card's and the note's do. Its redraw (which
+  // draws the footer and the LIVE line) runs on every state change too, so a limit Core reports later is followed to its reset as well.
+  const footLimit = followLimit(a, () => follow(), signal);
+  document.addEventListener("agent-state", footLimit, { signal });
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
   // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).

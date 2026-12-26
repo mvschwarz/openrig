@@ -116,6 +116,24 @@ test("an unreachable machine: its last good agents for 10 minutes, marked; then 
   assert.equal(none.body.why, undefined);
 });
 
+test("another machine's kernel: its members by their names, as on this computer, and no stray row for its shared terminal", async (t) => {
+  const s = state();
+  s.rigs.laptop = [{ rigId: "rk", name: "kernel", rigName: "kernel" }];
+  const k = (seat, logicalId, extra = {}) => node(seat, { rigId: "rk", logicalId, podNamespace: logicalId.split(".")[0], ...extra });
+  s.nodes["laptop/rk"] = [k("advisor-lead@kernel", "advisor.lead"), k("operator-agent@kernel", "operator.agent", { runtime: "codex" }),
+    k("queue-worker@kernel", "queue.worker"), k("operator-human@kernel", "operator.human", { nodeKind: "infrastructure", runtime: "terminal" }),
+    k("daemon@kernel", "daemon.main", { nodeKind: "infrastructure", runtime: "terminal" })];
+  const { get } = await serve(t, s);
+  const r = await get("/api/places/machines/laptop/agents");
+  assert.deepEqual(r.body.agents.map((a) => [a.seat, a.name, a.seatName]), [
+    ["advisor-lead@kernel", "Advisor", "advisor-lead"], ["operator-agent@kernel", "Operator", "operator-agent"], ["queue-worker@kernel", "Queue worker", "queue-worker"]]);
+  assert.deepEqual((r.body.services ?? []).map((x) => x.seat), ["daemon@kernel"], "the kernel's shared terminal is no service row; another service stays");
+  // Only the kernel's: a seat of the same name in another rig keeps its own name, and its terminal stays a service.
+  assert.equal(agentOf(node("advisor-lead@team", { logicalId: "advisor.lead" }), "m").name, "advisor-lead");
+  assert.equal(agentOf(node("advisor-lead@team", { logicalId: "advisor.lead" }), "m").seatName, undefined);
+  assert.equal(serviceOf({ nodeKind: "infrastructure", canonicalSessionName: "operator-human@team", rigName: "team", logicalId: "operator.human" }, "m").name, "operator-human");
+});
+
 test("reads only: a write is refused, and any other path under it is no route", async (t) => {
   const s = state(), { get } = await serve(t, s);
   const w = await get("/api/places/machines/laptop/agents", { method: "POST", headers: { "content-type": "application/json", origin: "http://127.0.0.1" }, body: "{}" });
@@ -443,4 +461,19 @@ test("hostedInNetwork: only the shown network's Hosted machines when Core holds 
   assert.deepEqual((await call(async () => null)).hostedInNetwork, ["Hosted machine 1"], "unknown: as before");
   assert.deepEqual((await call(async () => { throw new Error("hub down"); })).hostedInNetwork, ["Hosted machine 1"], "a failed read: as before");
   assert.deepEqual((await call(undefined)).hostedInNetwork, ["Hosted machine 1"]);
+});
+
+test("a list cut at its bound says so (bounded): more than 20 machines, or more than 50 rigs on one; an unlisted machine there is unknown, never gone", async (t) => {
+  const s = state();
+  s.hosts = Array.from({ length: 25 }, (_, i) => ({ id: `box-${i}`, transport: "http", url: `http://box-${i}.example:7433`, selected: false, status: "reachable" }));
+  s.rigs = { "box-0": Array.from({ length: 51 }, (_, i) => ({ rigId: `r${i}`, name: `rig${i}`, rigName: `rig${i}` })) };
+  const { get } = await serve(t, s);
+  const list = await get("/api/places/machines/");
+  assert.equal(list.body.machines.length, 20); assert.equal(list.body.bounded, true, "the list says it was cut");
+  const past = await get("/api/places/machines/box-24/agents");
+  assert.equal(past.status, 503, "a machine past the bound isn't known to be gone"); assert.equal(past.body.why, WORDS.boundedMachines);
+  const many = await get("/api/places/machines/box-0/agents");
+  assert.equal(many.status, 200); assert.equal(many.body.bounded, true, "rigs past the bound aren't read: the agents list says it was cut");
+  const few = await get("/api/places/machines/box-1/agents");
+  assert.equal(few.body.bounded, undefined, "a list read whole doesn't say bounded");
 });

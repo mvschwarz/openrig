@@ -320,6 +320,27 @@ test("a Hosted box's generic rig: no 'hosted' on the card line; the Now line nev
   c.abort();
 });
 
+// An agent that finished kept "Now: <its last message>" in its header, as if it were still doing it.
+test("the Now line: an idle agent with no work item in progress shows what it last said, labelled so; working again, it's Now", async (t) => {
+  const { nowLine, PWORDS: W } = await import("../web/places/agents/agent-page.mjs");
+  const painted = []; const c = new AbortController();
+  const a = { id: "workshop-lead@team", state: "running", capabilities: { conversation: true }, about: { activity: "working" } };
+  let x = { id: a.id, activity: "idle", working: null, chat: { cursor: "c1", changed: true, messages: [{ from: "agent", text: "The layout question is in Needs you." }] } };
+  const el = new globalThis.EventTarget();
+  nowLine(el, a, { api: async () => ({ agents: [x] }) }, c.signal, null, { win: { document: { visibilityState: "visible" } }, everyMs: 600_000, paint: (_, text, last) => painted.push({ t: text, last: !!last }) });
+  t.after(() => c.abort());
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(painted.at(-1), { t: "The layout question is in Needs you.", last: true }, "idle, nothing in progress: the last thing it said");
+  assert.equal(W.lastSaid("x"), "Last said: x");
+  const { NOW_READ } = await import("../web/places/agents/agent-page.mjs");
+  x = { id: a.id, activity: "working", working: null, chat: { cursor: "c1", changed: false } };
+  el.dispatchEvent(new Event(NOW_READ)); await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(painted.at(-1), { t: "The layout question is in Needs you.", last: false }, "working: Now");
+  x = { id: a.id, activity: "idle", working: { id: "q1", summary: "Draft the pricing page" }, chat: { cursor: "c1", changed: false } };
+  el.dispatchEvent(new Event(NOW_READ)); await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(painted.at(-1), { t: "Draft the pricing page", last: false }, "a work item in progress: Now, even between turns");
+});
+
 test("every header's state is the boards' mono chip, its tone from the state", async () => {
   const { chipTone, stateChipTpl } = await import("../web/places/agents/state-chip.mjs");
   assert.equal(chipTone({ cls: "working" }), "ok"); assert.equal(chipTone({ cls: "waiting" }), "warn");

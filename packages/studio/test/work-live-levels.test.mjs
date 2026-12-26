@@ -486,3 +486,17 @@ test("the Diagram's own grouping keeps two holders with one short name apart: a 
   const one = toHtml(diagramTpl({ missions: [{ id: "m", title: "M", slices: [{ key: "a", title: "A", run: own("dev-build@alpha") }] }], requests: new Map(), ctx }));
   assert.match(one, /data-lw-agent="dev-build"/);
 });
+
+// An update to a person (an FYI) is no work in the replay either: it never names the person as the agent holding the slice, and an FYI
+// listed first never hides the agent who is working on it.
+test("Live's replay leaves an open FYI out: the agent working on the slice holds it, and an FYI alone places nothing", () => {
+  const fyi = ev({ seq: 1, id: "u", mission: "site", slice: "01-menu", project: "p", sourceSession: "maker@b", destinationSession: "rosa@external", humanIntent: "update", summary: "Your menu page is ready", gates: [], createdAt: T(9) });
+  const work = ev({ seq: 2, id: "w", mission: "site", slice: "01-menu", project: "p", destinationSession: "maker@b", gates: [], createdAt: T(9, 10) });
+  // Live reads the log knowing who is a person (stepOf's isPerson), so the update to Rosa is an FYI.
+  const isPerson = (a) => a === "rosa@external";
+  const logP = (evs, h, m = 0) => applyLog(evs.map((e) => stepOf(e, { isPerson })).filter(Boolean), at(h, m)).requests;
+  assert.deepEqual(missionModel(missionAt(site, logP([fyi, work], 9, 30))).slices.map((s) => [s.key, s.step, s.holder]), [["01-menu", "building", "maker"]],
+    "the agent holds it, never the person the update was for");
+  const only = missionAt(site, logP([fyi], 9, 30)).slices[0];
+  assert.equal(only.past, "unknown", "an FYI alone is no work on the slice"); assert.equal(only.run.owner, null);
+});

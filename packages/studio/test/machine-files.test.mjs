@@ -155,5 +155,10 @@ test("Markdown from another machine never resolves its paths against this Studio
   // This Studio's own file still resolves as before.
   calls.length = 0; await markdown("[n](NOTES.md)", { ctx, file: { root: "home", path: "a.md" } }); assert.equal(calls.length, 1);
   const files = fs.readFileSync(new URL("../web/places/files/index.mjs", import.meta.url), "utf8");
-  assert.match(files, /markdown\(r\.text \?\? "", \{ ctx, \.\.\.\(mr \? \{ localFiles: false, appLinks: false \} : \{ file: \{ root, path \} \}\), signal \}\)/);
+  assert.match(files, /markdown\(r\.text \?\? "", \{ ctx, file: \{ root, path \}, \.\.\.\(mr \? \{ localFiles: false, appLinks: false \} : \{\}\), signal \}\)/);
+  // Passed as a file (for its front matter), another machine's Markdown still looks nothing up here.
+  calls.length = 0;
+  const there = await markdown("---\nstatus: draft\n---\nSee [the notes](NOTES.md) and ![shot](shot.png).", { ctx, file: { root: "m:paired:home", path: "a.md" }, localFiles: false, appLinks: false });
+  assert.equal(calls.length, 0, "no lookup here, file or not"); assert.doesNotMatch(there, /not available|<img|href="\/files/);
+  assert.match(there, /<pre class="md-meta" aria-label="File details">status: draft<\/pre>/);
 });

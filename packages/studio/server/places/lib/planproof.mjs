@@ -675,7 +675,7 @@ export function derive(spec, proof, items, ctx = {}, joined = null) {
     applicabilityUnknown: rows.some((r) => r.applicabilityUnknown && r.status !== "dropped"),
     provenIds: rows.filter((r) => r.status === "proven" || r.status === "changed-proven").map((r) => r.id),
     unappliedIds: rows.filter((r) => r.applicabilityUnknown && !["dropped", "unknown"].includes(r.status)).map((r) => r.id) };
-  const open = items.filter((i) => i.open);
+  const open = items.filter((i) => i.open && !i.fyi);   // an FYI (an update to a person) is something to read, never open work
   // A drop or an outcome/scope ("what") change needs its authority recorded; a how-only choice needs only its reason.
   // A drop, or any recorded what-change (whatever the verdict says), needs its authority; a how-only choice needs only its reason.
   const unagreed = rows.filter((r) => ((r.change && r.change.kind !== "how") || r.verdict === "Dropped") && !r.change?.agreed).map((r) => r.id);
@@ -702,7 +702,8 @@ export function derive(spec, proof, items, ctx = {}, joined = null) {
   else if (counts.current > 0 && proven === counts.current && !unagreed.length && !open.length) stage = ctx.labelGap ? { key: "prove", owed: [], labelGap: ctx.labelGap, note: null } : { key: "done" };
   else if (reviews.length) stage = { key: "review", reviews, alsoBuilding: openWork.length - reviews.length };
   else if (open.length) stage = { key: "build", states: tally(openWork) };
-  else if (items.length) stage = { key: "prove", owed: [...new Set([...current.filter((r) => r.status !== "proven" && r.status !== "changed-proven").map((r) => r.id), ...unagreed])],
+  // Work that has finished proves; an FYI (an update to read) is no work, so alone it leaves the slice at its plan.
+  else if (items.some((i) => !i.fyi)) stage = { key: "prove", owed: [...new Set([...current.filter((r) => r.status !== "proven" && r.status !== "changed-proven").map((r) => r.id), ...unagreed])],
     note: counts.allDropped ? "All requirements dropped" : null };
   // Plan agreed only on a record Studio could read; an uncheckable citation is still shown, as not verified.
   else stage = { key: "plan", agreed: ctx.planBasis?.verified === true };

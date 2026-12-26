@@ -55,6 +55,25 @@ export const withPaths = (text, found) => String(text ?? "").split(/(```[\s\S]*?
     found?.add(p);
     return `${pre}[${p}](<${p}>)`;
   })).join("");
+// A header block of "**Key:** value" lines (a document's Status, Owner, Date) keeps one line each where single breaks don't show (files and
+// item bodies): each such line followed by another gets Markdown's own hard break. Ordinary prose and code are left as written.
+const KEY_LINE = /^ {0,3}\*\*[^*\n]{1,80}?(?::\*\*|\*\*:)(?:[ \t]|$)/;
+// Code is found in one pass, as CommonMark reads fences: an opener of three or more backticks or tildes, closed only by the same character
+// at least as long with nothing after it but spaces; an unclosed fence is code to the end.
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+export const keyLines = (/** @type {string} */ text) => {
+  const lines = String(text).split("\n"), bare = lines.map((l) => l.replace(/\r$/, ""));
+  let fence = /** @type {string | null} */ (null);
+  const code = bare.map((l) => {
+    const m = FENCE.exec(l);
+    if (fence) { if (m && m[1][0] === fence[0] && m[1].length >= fence.length && !m[2].trim()) fence = null; return true; }
+    if (m && !(m[1][0] === "`" && m[2].includes("`"))) { fence = m[1]; return true; }   // a backtick opener's info has no backtick
+    return false;
+  });
+  const key = (/** @type {number} */ j) => j < lines.length && !code[j] && KEY_LINE.test(bare[j]);
+  // A line that already ends in a hard break (two spaces, or a backslash) keeps it, whatever its line ending.
+  return lines.map((l, j) => (key(j) && key(j + 1) && !/ {2,}$|\\$/.test(bare[j]) ? `${bare[j]}  ${l.endsWith("\r") ? "\r" : ""}` : l)).join("\n");
+};
 // breaks: a single line break shows as a break. Messages use it: people and agents write short lines on purpose (lists, steps, addresses),
 // and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
 /**
@@ -71,6 +90,7 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
   // absolute path that names a file in Files becomes its Files link; one that doesn't stays as written, never "(not available)".
   const bare = new Set();
   if (pathLinks && !file) fm.body = withPaths(fm.body, bare);
+  if (!breaks) fm.body = keyLines(fm.body);
   const meta = fm.meta !== null && fm.meta.trim() ? `<pre class="md-meta" aria-label="File details">${esc(fm.meta)}</pre>` : "";
   const tokens = parser.lexer(fm.body);
   const hrefs = new Set(); parser.walkTokens(tokens, (t) => { if (t.type === "link" || t.type === "image") hrefs.add(String(t.href ?? "")); });

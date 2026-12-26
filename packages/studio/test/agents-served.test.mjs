@@ -45,6 +45,27 @@ for (const [name, state, at, wins] of [
   assert.equal(about.lastActivity, at);
 });
 
+// An agent out of usage on its plan sits at the limit's menu: Core holds the limit (activityState.usageLimit, activity unknown), and a
+// discovery 'working' from before the node read isn't its state (it read "Working" on its card while its terminal waited). Only a
+// 'working' newer than the node read ends it, and that clears the limit.
+for (const [name, state, at, wins] of [
+  ["working from before the node read: the limit holds", "working", "2026-12-20T12:05:00.000Z", false],
+  ["idle after the node read: the limit holds", "idle", "2026-12-20T12:12:00.000Z", false],
+  ["working after the node read (at work again): discovery wins, and the limit is over", "working", "2026-12-20T12:12:00.000Z", true],
+]) test(`all-rigs discovery against a usage limit Core holds: ${name}`, async (t) => {
+  const node = { logicalId: "dev.build", canonicalSessionName: "lead@team", runtime: "claude-code", sessionStatus: "running", startupStatus: "ready",
+    activityState: { activity: "unknown", display: "unknown", needsInput: { count: 0, reason: null }, decidedBy: "hook", seq: 4, lastSwap: null,
+      usageLimit: { rung: "hook", observedAt: "2026-12-20T12:00:00.000Z", resetsAt: "2026-12-20T17:40:00.000Z" } } };
+  const cfg = { ...CFG, agentRigs: "all", lead: "lead@team" };
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents: [{ ...seat("lead"), runtime: "claude-code", activity: { state, at } }] }] }] : [404, {}] };
+  const handler = await createHost(cfg, { boxChat: chat, now: () => Date.parse("2026-12-20T12:10:00.000Z"),
+    fetchImpl: async (url) => new Response(JSON.stringify(String(url).endsWith("/api/ps") ? [node] : {}), { status: String(url).endsWith("/api/ps") ? 200 : 404 }) });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+  const about = (await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json()).agents[0].about;
+  assert.equal(about.activity, wins ? "working" : "unknown");
+  assert.deepEqual(about.usageLimit ?? null, wins ? null : { resetsAt: "2026-12-20T17:40:00.000Z" });
+});
+
 // Core reported operator-agent at a permission prompt (activityState needs-input, permission_prompt) at
 // once, but discovery's older 'working' (the tool call) won, so Needs you's card waited ~100 s. A prompt Core reports holds like a sign-in
 // request: discovery replaces it only with a 'working' newer than the node read.

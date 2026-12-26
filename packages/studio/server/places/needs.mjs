@@ -2,8 +2,9 @@
 // Core decides what waits on the person (needs-me: /api/attention) and records every answer (mission-control). Studio keeps only the
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
-import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
+import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, agentNameOf } from "./lib/items.mjs";
 import { projectDirOf } from "./work.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
 import nodePath from "node:path";
@@ -38,6 +39,35 @@ const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const OPEN_STATES = ["pending", "in-progress", "blocked"];
 /** The most answered cards History reads (and counts) in its window; past it, the count reads "200+". */
 export const HISTORY_MAX = 200;
+
+// "Agents follow this from now on" shows only where something reads a standing decision: the decisions skill in Core's skill catalog
+// (<skills.root>/decisions/SKILL.md, the root read from Core's browser-safe settings). Core itself ships no such read, so on a machine
+// without the skill the switch would promise what never happens: there the card offers none, and every answer saves one-time.
+// Kept a minute per Core; a read that fails keeps the last answer (no reader, before any).
+export const READER_MS = 60_000;
+/** @type {Map<string, { at: number, has: boolean, flight: Promise<boolean> | null }>} */
+const readers = new Map();
+export const _resetStandingReader = () => readers.clear();
+/** Whether this machine has a reader of standing decisions. The first read is awaited; after that a stale answer stands while a fresh
+ *  one is read. @param {any} daemon @param {any} cfg */
+export async function standingReader(daemon, cfg, now = Date.now()) {
+  const key = String(cfg?.daemon ?? ""), e = readers.get(key) ?? { at: 0, has: false, flight: null };
+  readers.set(key, e);
+  if (e.at && now - e.at < READER_MS) return e.has;
+  e.flight ??= (async () => {
+    const r = await Promise.resolve(daemon("/api/config?view=browser", 1500)).catch(() => null);
+    // Only a read that answers sets it: a failed one keeps the last answer (a switch the person turned on stays on), and with none
+    // before it, no reader.
+    if (r?.status === 200 && Array.isArray(r.body?.entries)) {
+      const row = r.body.entries.find((/** @type {any} */ x) => x?.key === "skills.root");
+      const root = row?.visibility === "shown" && typeof row.value === "string" && nodePath.isAbsolute(row.value) ? row.value : null;
+      e.has = !!root && await fs.promises.access(nodePath.join(root, "decisions", "SKILL.md")).then(() => true, () => false);
+    }
+    e.at = Date.now();
+    return e.has;
+  })().finally(() => { e.flight = null; });
+  return e.at ? e.has : e.flight;
+}
 // A machine is said by its name, never its raw id : unnamed ones are counted ("One of your machines", "2 of your
 // machines", "Research team and 1 other machine"), and a sentence about one says "That machine".
 const downWho = (names, unnamed) => !unnamed ? names.join(", ") : !names.length ? (unnamed === 1 ? "One of your machines" : `${unnamed} of your machines`)
@@ -99,9 +129,9 @@ export async function remoteAsks(c, daemon, agg = null) {
     const p = personAt(c, to), it = c.as(p).item(row); if (!it) continue;
     forOf(it, p);
     // The 'holds up' count is home-only for now (it would take a read on that machine per asker on every list).
-    // Home's roster doesn't know another machine's agents, so its seat reads as its name, as home's own agents do.
-    if (it.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(it.from.address ?? "")) it.from = { ...it.from, kind: "agent", name: it.from.address.split("@")[0] };
-    if (it.assignee?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(it.assignee.address ?? "")) it.assignee = { ...it.assignee, kind: "agent", name: it.assignee.address.split("@")[0] };
+    // Home's roster doesn't know another machine's agents, so its seat reads as its name (a kernel member's by its name), as home's own agents do.
+    if (it.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(it.from.address ?? "")) it.from = { ...it.from, kind: "agent", name: agentNameOf(it.from.address) };
+    if (it.assignee?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(it.assignee.address ?? "")) it.assignee = { ...it.assignee, kind: "agent", name: agentNameOf(it.assignee.address) };
     Object.assign(it, { machine: row.hostId, machineName: nameOf(row.hostId), revision: remoteRevision(row), holdsUp: 0, holdsUpBounded: false, asker: null, parked: to !== row.destinationSession, stream: c.stream(it.workstream) });
     items.push(it);
   }
@@ -831,7 +861,7 @@ export async function handle(req, res, args) {
         if (!machine) { const one = await daemon(`/api/queue/${encodeURIComponent(id)}`).catch(() => null); row = one?.status === 200 && one.body?.qitemId === id && one.body.destinationSession === me ? one.body : null; }
         row ??= { qitemId: id, summary: v.title || "(no summary)", state: "done", destinationSession: me, sourceSession: typeof v.from === "string" ? v.from : null, tags: [], tsUpdated: v.at ?? null };
         const i = c.item(row); if (!i) return null;
-        if (machine && i.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(i.from.address ?? "")) i.from = { ...i.from, kind: "agent", name: i.from.address.split("@")[0] };
+        if (machine && i.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(i.from.address ?? "")) i.from = { ...i.from, kind: "agent", name: agentNameOf(i.from.address) };
         return { ...i, ...(machine ? { machine, machineName: machineNames.get(machine) ?? UNNAMED_MACHINE } : {}), layer: "withdrawn", readOnly: true, stream: c.stream(i.workstream) };
       }));
       items = items.concat(closedItems.filter(Boolean));
@@ -960,6 +990,8 @@ export async function handle(req, res, args) {
     return json(res, 200, {
       // A UI state key for the selected queue perspective, not authentication or a message envelope.
       known: true, viewKey: c.person?.entityId ?? null, ...(everyone ? { everyone: true, people: pickable(viewer) } : { yours }), layer, items, counts, readAt: w.readAt, partial: w.partial, unreadable: w.unreadable + w.parkedUnread, listBounded: w.listBounded, ...extra,
+      // Something on this machine reads a standing decision: the card may offer "Agents follow this from now on" (off until the person turns it on).
+      ...(await standingReader(daemon, cfg) ? { standing: true } : {}),
       machinesCovered: Array.isArray(w.machinesCovered) ? w.machinesCovered : null,
       // The machines this read couldn't check: the page says a card there "couldn't be read", never "not waiting".
       machinesDown: Array.isArray(w.machinesDown) ? w.machinesDown.slice(0, 50) : [],
@@ -1063,7 +1095,7 @@ export async function handle(req, res, args) {
   // What the write answered decides how the served read follows it (patched when certain, dropped otherwise).
   const said = { code: 0, obj: null }, told = (r, code, obj) => { said.code = code; said.obj = obj; return json(r, code, obj); };
   if (sub === "answer") {
-    const r = await answer(c, body, { daemon, json: told, res });
+    const r = await answer(c, body, { daemon, json: told, res, cfg });
     const o = said.obj, took = said.code === 200 && o?.ok === true;
     // "recorded"/"already" alone isn't completion. The item leaves the served read only when Core's read after the
     // write holds it closed. An "already" with the item still open at the revision the person answered changed nothing, so the served read
@@ -1267,7 +1299,7 @@ async function remoteDecidedItems(c, daemon, since, cfg = null) {
         : { qitemId: v.id, summary: v.title || "(no summary)", state: "done", destinationSession: me, sourceSession: typeof v.from === "string" ? v.from : null,
           tags: [], tsUpdated: v.at ?? null, humanIntent: "decision", answers: typeof v.words === "string" && v.words ? [{ text: v.words, at: v.at ?? null, by: SEAT_ADDR.test(v.by ?? "") ? v.by : me }] : [] };
       const i = c.item(row); if (!i) continue;
-      if (i.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(i.from.address ?? "")) i.from = { ...i.from, kind: "agent", name: i.from.address.split("@")[0] };
+      if (i.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(i.from.address ?? "")) i.from = { ...i.from, kind: "agent", name: agentNameOf(i.from.address) };
       const held = Array.isArray(v.held) ? v.held.filter((h) => typeof h === "string" && ID.test(h)) : [];
       out[at] = { ...i, machine: v.machine, machineName: names.get(v.machine) ?? UNNAMED_MACHINE, stream: c.stream(i.workstream), ...(one.row ? {} : { unreadNow: true }),
         ...(typeof v.from === "string" ? { workAt: { machine: v.machine, seat: v.from, item: held[0] ?? null } } : {}) };
@@ -1315,7 +1347,7 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
   return { sentTo: judging ? null : passedTo ?? (convo ? it?.asker?.address : null) ?? it?.from?.address ?? null,
     ...(judging ? { toConversation: true, ...(notNotified ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}) };
 }
-async function answer(c, body, { daemon, json, res }) {
+async function answer(c, body, { daemon, json, res, cfg = null }) {
   const { id, revision, choices, text, operationId } = body;
   if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
   if (!(typeof operationId === "string" && OP.test(operationId))) return json(res, 400, { ok: false, why: "An answer needs its operation id." });
@@ -1485,6 +1517,9 @@ async function answer(c, body, { daemon, json, res }) {
   const card = looked ? await openedAttention(c, daemon, id).catch(() => undefined) : null;
   const judging = last?.answer?.judging === true || (looked && judgedWords(card));
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
+  // With no reader here, a Standing answer saves one-time, whatever a page or the asking agent's proposal said.
+  const askedStanding = body.decision?.kind === "standing";
+  if (askedStanding && !(await standingReader(daemon, cfg))) body = { ...body, decision: { ...body.decision, kind: "one-time" } };
   const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
@@ -1495,7 +1530,10 @@ async function answer(c, body, { daemon, json, res }) {
   // Where the answer actually went, and Your replies' note of it, by the same rule a retry that finds it landed uses (landedReceipt).
   const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId });
   return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt,
-    ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
+    // The kind it was saved as, and whether a Standing answer was saved for this answer only (no reader here, or nowhere for it to apply),
+    // so the card says so: the answer itself stands, and the closed question isn't asked again.
+    ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title, kind: saved.decision.kind,
+      ...(askedStanding && saved.decision.kind !== "standing" ? { onceOnly: true } : {}) } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
 }
 async function decide(c, daemon, it, body, actor) {

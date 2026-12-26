@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
-import { worthALook, sentence, nameOf, dur, liveMain } from "../web/places/work/live.mjs";
+import { worthALook, sentence, nameOf, feedNames, dur, liveMain } from "../web/places/work/live.mjs";
 import { stepOf, applyLog } from "../web/live-log.mjs";
 
 const MIN = 60_000, NOW = Date.parse("2026-12-20T09:00:00Z");
@@ -78,6 +78,31 @@ test("words: an agent by its name, a person as you; the feed's sentences", () =>
   assert.deepEqual([{ k: "ask", from: "lead@ops", to: "maker@ops" }, { k: "claim", to: "maker@ops" }, { k: "back" }].map(own), ["lead asked maker.", "maker claimed it.", "It went back to waiting for maker."]);
 });
 
+test("the feed's words: OpenRig's own sender reads OpenRig, a person's address in a title reads as the person, an FYI is told", () => {
+  const text = (/** @type {any} */ l) => toHtml(l.text).replace(/<[^>]*>/g, "");
+  assert.equal(nameOf("daemon@kernel"), "OpenRig");
+  assert.equal(feedNames([[{ from: "daemon@kernel", to: "queue-worker@kernel" }, null]])("daemon@kernel"), "OpenRig");
+  assert.equal(text(sentence({ k: "ask", from: "daemon@kernel", to: "maker@ops" }, { title: "Check the backups" })), "OpenRig asked maker: “Check the backups”.");
+  // Core's answer row titles the person by address ("<address> answered: …"); the feed names them as it names people.
+  assert.equal(text(sentence({ k: "done", how: "done", by: "maker@ops" }, { title: "owner@external answered: Which logo?" })), "maker finished “You answered: Which logo?”.");
+  assert.equal(text(sentence({ k: "ask", from: "lead@ops", to: "maker@ops" }, { title: "Ask owner@external about the logo" })), "lead asked maker: “Ask you about the logo”.");
+  assert.equal(text(sentence({ k: "ask", from: "lead@ops", to: "maker@ops" }, { title: "Mail bob@external.example" })), "lead asked maker: “Mail bob@external.example”.", "an e-mail address stays");
+  // An update for a person is told, never asked and never a need.
+  assert.equal(text(sentence({ k: "ask", fyi: true, from: "maker@ops", to: "rosa@external" }, { title: "The menu page is live" })), "maker let you know: “The menu page is live”.");
+  const fyi = stepOf({ type: "queue.created", seq: 1, qitemId: "f", createdAt: "2026-12-20T08:00:00Z", sourceSession: "maker@ops", destinationSession: "rosa@external", summary: "Live", humanIntent: "update" }, { isPerson: (a) => a.endsWith("@external") });
+  assert.deepEqual([fyi.k, fyi.fyi], ["ask", true]);
+  const requests = new Map([["f", req({ id: "f", to: "rosa@external", need: false, fyi: true })]]);
+  assert.deepEqual(worthALook({ requests }, NOW, null, []), [], "an FYI is never 'needs you'");
+});
+
+test("Core's stream intake row (its bookkeeping for the Queue worker) never reaches the feed", () => {
+  const id = "qitem-stream-intake-0123456789abcdef", isPerson = (/** @type {string} */ a) => a.endsWith("@external");
+  assert.equal(stepOf({ type: "queue.created", seq: 1, qitemId: id, createdAt: "2026-12-20T08:00:00Z", sourceSession: "daemon@kernel", destinationSession: "queue-worker@kernel",
+    summary: "1 new stream observation(s) from owner@external", project: null, mission: null, slice: null }, { isPerson }), null);
+  assert.equal(stepOf({ type: "queue.claimed", seq: 2, qitemId: id, createdAt: "2026-12-20T08:01:00Z", destinationSession: "queue-worker@kernel" }, { isPerson }), null);
+  assert.ok(stepOf({ type: "queue.created", seq: 3, qitemId: "qitem-stream-intake-not-hex", createdAt: "2026-12-20T08:00:00Z", sourceSession: "lead@ops", destinationSession: "maker@ops" }, { isPerson }), "only Core's own id");
+});
+
 test("the page: the opening log is the open requests plus the window's events; the feed marks where you left off; no board yet", async () => {
   const open = [{ type: "queue.created", qitemId: "q1", createdAt: "2026-12-20T07:00:00.000Z", sourceSession: "lead@ops", destinationSession: "maker@ops", summary: "Old draft", mission: "launch" }];
   const page = [{ seq: 41, type: "queue.created", qitemId: "q2", createdAt: "2026-12-20 08:40:00", sourceSession: "lead@ops", destinationSession: "rosa@external", summary: "Which logo?", mission: "launch" },
@@ -97,6 +122,20 @@ test("the page: the opening log is the open requests plus the window's events; t
   assert.ok(calls.some(([p]) => p.startsWith("/api/live/page?since=")), "the window is read from a time");
   assert.ok(calls.some(([p, m]) => p === "/api/live/seen" && m === "PUT"), "leaving keeps where you left off");
   assert.deepEqual(applyLog([stepOf(open[0])].filter(Boolean)).requests.get("q1").st, "wait");
+});
+
+test("the page: an open FYI isn't counted as open or as waiting on you", async () => {
+  const open = [{ type: "queue.created", qitemId: "f1", createdAt: "2026-12-20T08:00:00.000Z", sourceSession: "maker@ops", destinationSession: "rosa@external", summary: "The menu page is live", humanIntent: "update" },
+    { type: "queue.created", qitemId: "q1", createdAt: "2026-12-20T08:10:00.000Z", sourceSession: "lead@ops", destinationSession: "maker@ops", summary: "Draft" }];
+  // Rosa is looking: the FYI to her is told to "you", and isn't counted.
+  const api = async (p) => (p === "/api/live/open" ? { events: open, viewer: { known: true, address: "rosa@external" }, people: { "rosa@external": "Rosa" } } : p === "/api/live/seen" ? { seq: 0 } : p.startsWith("/api/live/page") ? { events: [], next: 0, more: false } : null);
+  const el = fakeEl({}), ac = new AbortController();
+  try {
+    await liveMain(el, { api, href: (t) => (t.item ? `/work/item/${t.item}` : "/work") }, ac.signal, { win: {}, now: () => NOW });
+    const h = el.innerHTML;
+    assert.match(h, /1 open</); assert.doesNotMatch(h, /waiting on|needs you/);
+    assert.match(h.replace(/<[^>]*>/g, ""), /maker let you know: “The menu page is live”\./);
+  } finally { ac.abort(); }
 });
 
 // "Waiting on you" is the person looking. Another person's request stays team work, named; with no viewer
@@ -208,4 +247,21 @@ test("a request rerouted from a person to an agent is no longer waiting on a per
     const back = await page([asked("maker@ops"), moved("maker@ops", person, 2)]);
     assert.match(back, /1 waiting on a person/, `rerouted to ${person}`);
   }
+});
+
+test("an update rerouted to another person stays an FYI, and rerouted to an agent is open work: Live recomputes both from its intent", async () => {
+  const page = async (events) => {
+    const api = async (p) => (p === "/api/live/open" ? { events, viewer: { known: true, address: "maya@external" }, people: { "rosa@external": "Rosa", "maya@external": "Maya" } } : p === "/api/live/seen" ? { seq: 0 } : p === "/api/live/usual" ? usual : p.startsWith("/api/live/page") ? { events: [], next: null } : null);
+    const el = fakeEl({}), ac = new AbortController();
+    try { await liveMain(el, { api, href: () => "/" }, ac.signal, { win: {}, now: () => NOW }); return el.innerHTML; } finally { ac.abort(); }
+  };
+  const told = (to) => ({ type: "queue.created", qitemId: "u7", seq: 1, createdAt: "2026-12-20T08:40:00.000Z", sourceSession: "maker@ops", destinationSession: to, summary: "The menu page is live", humanIntent: "update" });
+  const moved = (from, to) => ({ type: "qitem.fallback_routed", qitemId: "u7", seq: 2, createdAt: "2026-12-20T08:45:00.000Z", originalDestination: from, rerouteDestination: to });
+  const toPerson = await page([told("rosa@external"), moved("rosa@external", "maya@external")]);
+  assert.doesNotMatch(toPerson, /needs you|waiting on you/, "still something to read, not a need"); assert.match(toPerson, /0 open|>Live</);
+  assert.doesNotMatch(toPerson, /1 open/, "an FYI isn't open work");
+  const toAgent = await page([told("rosa@external"), moved("rosa@external", "lead@ops")]);
+  assert.match(toAgent, /1 open/, "rerouted to an agent, it's that agent's open work");
+  const back = await page([told("lead@ops"), moved("lead@ops", "maya@external")]);
+  assert.doesNotMatch(back, /1 open|needs you/, "an update rerouted to a person is an FYI again");
 });

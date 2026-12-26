@@ -76,6 +76,14 @@ test("Needs you lists the team's open asks on another machine beside home's, eac
   assert.equal(r.body.partial, null);
 });
 
+test("another machine's kernel member asks by its name (Advisor), as home's own does; its address stays the address", async () => {
+  const f = fake(), cfg = cfgOf();
+  f.laptop.set(REMOTE, { ...f.laptop.get(REMOTE), sourceSession: "advisor-lead@kernel" });
+  const r = await call(f.d, cfg, { p: "items" });
+  const it = r.body.items.find((i) => i.id === REMOTE);
+  assert.deepEqual([it.from.kind, it.from.name, it.from.address], ["agent", "Advisor", "advisor-lead@kernel"]);
+});
+
 test("a machine that can't be read is said, and home's list still shows; a Core without the aggregate adds nothing", async () => {
   const f = fake(); f.hosts.laptop = "unreachable"; f.hosts["hosted-2"] = "auth-failed";
   const r = await call(f.d, cfgOf(), { p: "items" });

@@ -119,6 +119,8 @@ export const WWORDS = Object.freeze({
 // a Welcome that said nothing about a team that built an app that day. The Press takes over Home once its first piece exists.
 /** How long Home goes on showing nothing in the lead's line while Core's readiness can't be read, before saying it's checking. */
 export const CHECKING_AFTER_MS = 15_000;
+/** How long Home before the Press goes on following Core when no lead is named yet (Core names it within seconds of its kernel's start). */
+export const NO_LEAD_FOLLOW_MS = 120_000;
 export const TWORDS = Object.freeze({
   heading: "Your Studio",
   // While Core's readiness still can't be read after CHECKING_AFTER_MS: in the lead's line, so it never stays blank; the page keeps checking.
@@ -188,6 +190,19 @@ export function askTargetOf(ro, lead) {
   const a = (Array.isArray(ro?.agents) ? ro.agents : []).find((/** @type {any} */ x) => x && typeof x.id === "string" && x.id
     && x.rig === "kernel" && x.about?.logicalId === "advisor.lead");
   return a && !ASK_OFFLINE.has(a.state) ? a.id : lead;
+}
+/** Home's sign-in line: the sign-in Sign-ins asks for next (nextSignin, one source), only where it holds up the lead or the kernel's own
+ *  agents (Sign-ins' rule, read over just those agents: their app signed out, or a sign-in Core says stopped working for them). Another
+ *  team's agent waiting on its own sign-in is for Needs you to name, never the lead's line. A roster that lists no agent keeps Sign-ins'
+ *  answer (the lead's app, where Core named it). @param {any} si /api/signin @param {any} ro /api/studio/agents @param {string} lead
+ *  @returns {"claude" | "codex" | ""} */
+export function leadSigninOf(si, ro, lead) {
+  if (!si || si.ok === false) return "";
+  const next = nextSignin({ signin: si, roster: ro });
+  const agents = ro && ro.ok !== false && Array.isArray(ro.agents) ? ro.agents : [];
+  if (!next || !agents.length) return next;
+  const own = agents.filter((/** @type {any} */ a) => a && (a.id === lead || a.rig === "kernel"));
+  return own.length ? nextSignin({ signin: si, roster: { ...ro, agents: own } }) : "";
 }
 /** The apps the team made: live ones, never Studio's own setup apps. @param {any} r /api/studio/apps */
 export const madeApps = (r) => (Array.isArray(r?.apps) ? r.apps : []).filter((/** @type {any} */ a) => a && !a.archived && a.folder !== "studio" && !["setup", "sign-in", "connections"].includes(a.id));
@@ -919,7 +934,9 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       const fromRoster = (/** @type {any} */ ro) => {
         // A page drawn before the lead was configured takes it from the answer once the host names it; until then, Core's kernel status
         // says whether the team is starting.
-        if (!lead && typeof ro?.lead === "string" && ro.lead) lead = ro.lead;
+        // A lead named now has an unknown readiness until an answer reads it (this one, below, when it can); otherwise an answer that
+        // names it but can't read Core's kernel status stops the follow with the lead's readiness never read.
+        if (!lead && typeof ro?.lead === "string" && ro.lead) { lead = ro.lead; readinessKnown = false; }
         // An answer that couldn't read Core's kernel status (the host's kernelUnknown), or no answer at all, changes none of what Core said
         // before: the page keeps its last state and looks again. Before any readable answer, it claims nothing (askReading).
         if (ro && ro.ok !== false && ro.kernelUnknown !== true) {
@@ -934,7 +951,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
         }
         if (lead) askTo = askTargetOf(ro, lead);
         // The lead's sign-in, by Sign-ins' own rule (one source). A read that failed, or a machine with no sign-in here, says nothing new.
-        signin = si && si.ok !== false ? nextSignin({ signin: si, roster: ro }) : "";
+        signin = leadSigninOf(si, ro, lead);
         // Home's line is the LEAD's sign-in: where Core named the lead's app (leadApp, a roster listing no agent), only that one. Sign-ins
         // still counts the other app for the team's other agents.
         const leadApp = ro && (!Array.isArray(ro.agents) || !ro.agents.length) && (ro.leadApp === "claude" || ro.leadApp === "codex") ? ro.leadApp : "";
@@ -951,7 +968,10 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       drawToday();
       // While the lead is starting, or while nothing could be read yet, the same open page follows it: the box appears once it's ready,
       // without a reload (followReady).
-      const starting = () => !readinessKnown || (!kernelFailed && (lead ? leadUp === false : kernelStarting));
+      // With no lead yet, it keeps following for NO_LEAD_FOLLOW_MS too: Core writes the lead a few seconds after its kernel says ready, and
+      // a page that stopped then stayed on "no team lead" until a reload.
+      const drawnAt = Date.now();
+      const starting = () => !readinessKnown || (!kernelFailed && (lead ? leadUp === false : kernelStarting || Date.now() - drawnAt < NO_LEAD_FOLLOW_MS));
       if (starting()) followReady(ctx, signal, (r) => { fromRoster(r); askReading = !readinessKnown; drawToday(); return starting(); });
       // A read that fails outright redraws nothing, so the lead's line is drawn again once CHECKING_AFTER_MS has passed with nothing read.
       if (!readinessKnown) {

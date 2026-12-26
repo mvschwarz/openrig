@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseFind, findParams } from "../../../web/places/home/find-query.mjs";
+import { kernelNameOf } from "../../../web/places/agents/kernel-team.mjs";
 import { parsePiece, parsePath, pieceLink, realDate, pressDir, MAX_BYTES, dayBefore, dayBeforeId } from "./press.mjs";
 import { editionsDir, readEditions, editionFiles } from "./briefing.mjs";
 import { readDigests } from "./digests.mjs";
@@ -684,7 +685,7 @@ export function cardsHtml(html, { date, author, journals = new Map(), tz = null,
   const band = one(at.band), risk = one(at.atRisk), quiet = one(at.quiet);
   const context = cardsContext(s, points);
   const doc = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="${esc(scheme)}">${styles.join("")}<style>${CARDS_CSS}</style></head>${context.body}${context.before}<div class="orp-cards">`
-    + `<header class="orp-head"><h1>${esc(longDay(date, today))}</h1><p>${esc(CWORDS.head(stories.length, briefs.length, String(author ?? "").split("@")[0]))}</p></header>`
+    + `<header class="orp-head"><h1>${esc(longDay(date, today))}</h1><p>${esc(CWORDS.head(stories.length, briefs.length, kernelNameOf(author) || String(author ?? "").split("@")[0]))}</p></header>`
     + (band ? `<div class="orp-top">${band}</div>` : "") + (risk ? `<div class="orp-top">${risk}</div>` : "")
     // A quiet line that OPENS the page (before its first story, e.g. 'A quiet night: …') is
     // the page's first thing, so in Cards it comes first too, under the band; one after the stories stays last.

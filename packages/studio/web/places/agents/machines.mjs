@@ -11,7 +11,7 @@ import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is w
 import { drawSeatWork, pairedConversationApi, PAIRED_STATE_MS, TWORDS, askOutcome, SWORDS } from "./machine-seat.mjs";   // the seat's real Work and its Conversation's reads and send, through home's Core
 import { pairedTerminal, pairedTermInfo, pairedTypingAt, MTWORDS, terminalWhyNot } from "./machine-term.mjs";   // its Terminal, relayed by home's Core
 import { SIGNIN_HINT } from "./signin-banner.mjs";
-import { checkingLine, followLimit } from "./recovery.mjs";   // a sign-in the host is checking; the usage-limit note
+import { checkingLine, followLimit, limitState } from "./recovery.mjs";   // a sign-in the host is checking; the usage-limit note and state
 import { linkForm, linkMachine, dialForm, KWORDS } from "./link.mjs";   // link a machine through Core's own pairing
 import { installCopy } from "../../kit/copy.mjs";   // the step's Copy command button
 import { knowsView, KWORDS as KNOWS } from "./knows.mjs";   // What it knows, the local page's own view, reading that machine's seat files
@@ -234,7 +234,8 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   /** @type {Map<string, string>} */ let asks = new Map();
   const stateNow = () => {
     const row = rowOf(a, { machine: name, machineId: machine, seen: typeof r.readAt === "string" ? r.readAt : undefined, asks });
-    return stateOf({ kind: row.kind, last: row.last, askAt: row.ask, seen: !!row.seen, seenAt: row.seen });
+    // Out of usage reads so here too, as on its card (limitState), unless it's last-seen only.
+    return (!row.seen && limitState(a)) || stateOf({ kind: row.kind, last: row.last, askAt: row.ask, seen: !!row.seen, seenAt: row.seen });
   };
   for (const row of rows) if (row[0] === "State") row[1] = stateNow().words;   // About's State row: the same words as the chip
   const chip = () => {
@@ -281,7 +282,8 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
     const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
     // A limit that's over is absent from the new read, so it's taken off too (assigning the new read alone would keep it).
-    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); }
+    // The Terminal's footer hears it too ('agent-state'), so a limit that's over leaves its line as well.
+    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true })); }
   }).catch(() => {});
   const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
   signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });

@@ -17,12 +17,14 @@ import { coverage } from "./live-cover.mjs";
 
 export const WINDOW_MS = 12 * 3_600_000, HOUR_MS = 3_600_000, FOLD_MS = 4_000, TICK_MS = 15_000, PAGE_LIMIT = 500, PAGES_MAX = 10;
 const isPerson = (a) => typeof a === "string" && a.endsWith("@external");
+// OpenRig's own sender reads "OpenRig", as Work names it (view.mjs actorWords), never "daemon".
+const isOpenRig = (a) => /^daemon@kernel$/i.test(String(a ?? ""));
 const isTerminal = (/** @type {unknown} */ a) => typeof a === "string" && /^human(?:-[A-Za-z0-9._-]+)?@(kernel|host)$/.test(a);
 /** A request to a person, as Live draws it (a "need"): a registered person's, or the terminal's person (human@host, where this machine's
  *  operator's requests go when no one is registered), as Work's Live levels count it. */
 const toPerson = (/** @type {unknown} */ a) => isPerson(a) || isTerminal(a);
-/** An agent as a person reads it: the part of its address before the first "@"; a person is "you". */
-export const nameOf = (a) => (isPerson(a) ? "you" : String(a ?? "").split("@")[0] || "someone");
+/** An agent as a person reads it: the part of its address before the first "@"; a person is "you"; OpenRig's own sender is "OpenRig". */
+export const nameOf = (a) => (isPerson(a) ? "you" : isOpenRig(a) ? "OpenRig" : String(a ?? "").split("@")[0] || "someone");
 /**
  * Who is looking "waiting on you" is the viewer's own person only. viewer: the host's
  * { known, address?, everyone? } (/api/live/open); people: each person's name by address. Another person reads by name ("Maya"); with
@@ -40,12 +42,12 @@ export function liveWho(viewer, people = null) {
     : you(a) ? "you" : String(people?.[String(a)] ?? "").trim() || (known ? String(a).split("@")[0] : "a person"));
   return { you, person, known };
 }
-/** The names for one feed's lines: a person is "you" (only the viewer, given who), another by name; two agents who share a short name read
+/** The names for one feed's lines: a person is "you" (only the viewer, given who), another by name; OpenRig's own sender "OpenRig"; two agents who share a short name read
  *  apart by their team (namesOf, the drawer's rule). @param {any[]} lines [step, request] pairs @param {any} [who] liveWho's
  *  @returns {(a: unknown) => string} */
 export function feedNames(lines, who = null) {
-  const names = namesOf(lines.flatMap(([s, r]) => [s?.from, s?.to, s?.by, r?.from, r?.to]).filter((a) => a && !isPerson(a) && !isTerminal(a)));
-  return (a) => (isPerson(a) || isTerminal(a) ? (who ? who.person(a) : "you") : names(a));
+  const names = namesOf(lines.flatMap(([s, r]) => [s?.from, s?.to, s?.by, r?.from, r?.to]).filter((a) => a && !isPerson(a) && !isTerminal(a) && !isOpenRig(a)));
+  return (a) => (isPerson(a) || isTerminal(a) ? (who ? who.person(a) : "you") : isOpenRig(a) ? "OpenRig" : names(a));
 }
 export const dur = (ms) => { const m = Math.max(0, Math.round(ms / 60_000)); return m < 1 ? "just now" : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`; };
 const clock = (t) => new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -71,7 +73,7 @@ export function worthALook(state, now, usual, recent, { live = true, whole = tru
   const mine = (r) => (who ? who.you(r.to) : true);
   const usually = (r, words) => { const u = usual?.truncated ? null : usualOf(r, usual); return u ? `, usually ${words} ${dur(u)}` : ""; };
   for (const r of open) {
-    const t = titled(r), st = stuckNowOf(stuck, r), at = Date.parse(String(st?.since ?? "")), since = Number.isFinite(at) ? at : r.since;
+    const t = titled(r, nm), st = stuckNowOf(stuck, r), at = Date.parse(String(st?.since ?? "")), since = Number.isFinite(at) ? at : r.since;
     if (r.need && mine(r)) out.push({ id: r.id, you: true, w: 9, text: html`<b>${nm(r.from)} needs you</b>: ${t} · ${dur(now - r.since)}` });
     else if (r.need) out.push({ id: r.id, answer: true, w: 4, text: html`${nm(r.from)} needs ${nm(r.to)}: ${t} · ${dur(now - r.since)}` });
     else if (st?.kind === "stalled") out.push({ id: r.id, w: 7, text: html`${nm(r.to)} has gone quiet on ${t}: claimed ${dur(now - since)} ago, no sign of work since${usually(r, "done in")}.` });
@@ -94,7 +96,8 @@ const capital = (/** @type {string} */ t) => t.charAt(0).toUpperCase() + t.slice
 /** The status line's count: the viewer's own open requests, "waiting on you"; with no viewer known, every one to a
  *  person, "waiting on a person". Others' stay in "open". @param {Map<string, any>} reqs @param {any} who liveWho's */
 export function waitingCount(reqs, who) {
-  const open = [...reqs.values()].filter((r) => r.st !== "done"), needs = open.filter((r) => r.need);
+  // An open FYI isn't open work, or waiting on anyone.
+  const open = [...reqs.values()].filter((r) => r.st !== "done" && !r.fyi), needs = open.filter((r) => r.need);
   return who?.known ? { open: open.length, n: needs.filter((r) => who.you(r.to)).length, words: "waiting on you" }
     : { open: open.length, n: needs.length, words: "waiting on a person" };
 }
@@ -102,15 +105,24 @@ export function waitingCount(reqs, who) {
 const STATE_STEPS = new Set(["ask", "need", "claim", "back", "pass", "done", "answer", "hold", "unhold", "reopen"]);
 
 /** One step as a feed sentence. */
-/** A request's title in quotes, or "an untitled request" (the readings in the drawer say "Untitled request"). @param {any} r */
-const titled = (r) => (String(r?.title ?? "").trim() ? `“${String(r.title).trim()}”` : "an untitled request");
+// A person's address inside a title (Core writes "<address> answered: …") reads as the person, as the feed names them ("you"), as Work's
+// titles do (items.mjs namePeople). Not when a domain follows: bob@external.example is an e-mail address.
+const PERSON_IN_TITLE = /[A-Za-z0-9][\w.+-]*@external\b(?![\w-]*\.[A-Za-z0-9])/g;
+/** A request's title in quotes, or "an untitled request" (the readings in the drawer say "Untitled request"). @param {any} r
+ *  @param {(a: unknown) => string} [nm] the feed's names */
+const titled = (r, nm = nameOf) => {
+  const t = String(r?.title ?? "").trim().replace(PERSON_IN_TITLE, (a, at) => (at === 0 ? capital(nm(a)) : nm(a)));
+  return t ? `“${t}”` : "an untitled request";
+};
 /** @param {any} s @param {any} r @param {boolean} [named] the request's title is already written beside it: say "it" */
 export function sentence(s, r, named = false, nm = nameOf) {
-  const t = named ? "it" : titled(r), A = (a) => html`<b>${nm(a)}</b>`;
+  const t = named ? "it" : titled(r, nm), A = (a) => html`<b>${nm(a)}</b>`;
   // The name that opens a sentence: a person's words ("you", "someone at the terminal") start with a capital; an agent keeps its own case.
   const F = (a) => html`<b>${isPerson(a) || isTerminal(a) ? capital(nm(a)) : nm(a)}</b>`;
   switch (s.k) {
-    case "ask": return { cls: "r lv-ask", text: named ? html`${F(s.from)} asked ${A(s.to)}.` : html`${F(s.from)} asked ${A(s.to)}: ${t}.` };
+    // An update for a person (an FYI) is told, never asked.
+    case "ask": if (s.fyi) return { cls: "r lv-ask", text: named ? html`${F(s.from)} let ${A(s.to)} know.` : html`${F(s.from)} let ${A(s.to)} know: ${t}.` };
+      return { cls: "r lv-ask", text: named ? html`${F(s.from)} asked ${A(s.to)}.` : html`${F(s.from)} asked ${A(s.to)}: ${t}.` };
     case "need": return { cls: "need", text: named ? html`${F(s.from)} <b class="t">needs ${nm(s.to ?? r?.to)}</b>.` : html`${F(s.from)} <b class="t">needs ${nm(s.to ?? r?.to)}</b>: ${t}.` };
     case "claim": return { cls: "r claim", text: html`${F(s.to ?? r?.to)} claimed ${t}.` };
     case "back": return { cls: "back", text: html`${named ? "It" : t} <b class="t">went back</b> to waiting${r?.to ? html` for ${A(r.to)}` : nothing}.` };

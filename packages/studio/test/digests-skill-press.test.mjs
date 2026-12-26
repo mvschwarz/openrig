@@ -475,6 +475,15 @@ test("the starter front page: the draft hands it over with its header and band i
   assert.ok(startPage({ quiet: true, header: "<h>$& $'</h>", bandWords: "b" }).includes("<h>$& $'</h>"), "a header is put in as written");
 });
 
+test("the starter page's dateline names the kernel's members by their names, as Studio does; anyone else by the seat", () => {
+  const line = (author) => /<p class="dateline">([^<]*)<\/p>/.exec(startPage({ quiet: true, header: "<h>", bandWords: "b", date: "2026-12-03", author }))?.[1];
+  assert.equal(line("operator-agent@kernel"), "Thursday 3 December · written by Operator");
+  assert.equal(line("advisor-lead@kernel"), "Thursday 3 December · written by Advisor");
+  assert.equal(line("queue-worker@kernel"), "Thursday 3 December · written by Queue worker");
+  assert.equal(line("operator-agent@harbor"), "Thursday 3 December · written by operator-agent", "only the kernel's own");
+  assert.equal(line("daemon@kernel"), "Thursday 3 December · written by daemon");
+});
+
 
 // ---- posts across workstreams: a post lists each workstream it tells, a section each, and each journal takes its own ----
 const STREAMS = [{ id: "payments", name: "Payments and refunds" }, { id: "launch", name: "Launch and the website" }];

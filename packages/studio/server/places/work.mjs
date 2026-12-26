@@ -96,8 +96,9 @@ function tree(items, c, folded = []) {
 // Core. Read at request time; nothing is stored.
 const DIR = /^[A-Za-z0-9][\w.-]{0,120}$/;
 const FILE_MAX = 512 * 1024;
+const hasSchema = (text, schema) => String(text ?? "").split(/\r?\n/).some((l) => l.replace(/\s+#.*$/, "").trim().replace(/["']/g, "") === `schema: ${schema}`);
 function metadataId(text, schema) {
-  if (!String(text ?? "").split(/\r?\n/).some((l) => l.replace(/\s+#.*$/, "").trim().replace(/["']/g, "") === `schema: ${schema}`)) return null;
+  if (!hasSchema(text, schema)) return null;
   // Only metadata's OWN id field (its direct child), never an id nested under another metadata field. A second
   // metadata block or a second direct id is an anomaly: no identity (Not known), never a choice.
   let inside = false, seen = false, childIndent = null; const ids = [];
@@ -125,6 +126,20 @@ function metadataId(text, schema) {
     ids.push(id);
   }
   return ids.length === 1 ? ids[0] : null;
+}
+/** A project folder's id, as Core names it: its project.yaml's recorded metadata.id. A workspace root's own project.yaml (a Files root
+ *  itself, where Core keeps its workspace) that records no id at all is Core's "default" project, as Core calls it; a fresh install's
+ *  project.yaml has none. A recorded id always stands, and a second or unreadable id is still no id. @param {any} roots @param {string} dir
+ *  the project folder @param {string | null | undefined} text its project.yaml */
+async function projectIdAt(roots, dir, text) {
+  const id = metadataId(text, "openrig.project/v0alpha1");
+  // "default" is only for an id that's absent: one recorded in any style (a line of its own, or inside a flow mapping) but rejected, as a
+  // duplicate or an invalid id, stays no id.
+  if (id || !hasSchema(text, "openrig.project/v0alpha1") || /(?:^|[\s{,])["']?id["']?\s*:/m.test(String(text))) return id;
+  const real = await fs.realpath(dir).catch(() => null);
+  if (!real) return null;
+  for (const base of Object.values(roots ?? {})) if (real === await fs.realpath(base).catch(() => null)) return "default";
+  return null;
 }
 async function realInside(roots, p) {
   let real; try { real = await fs.realpath(p); } catch { return null; }
@@ -228,8 +243,8 @@ async function findMissionNow(roots, mission, project = "") {
   const inProject = (/** @type {string} */ folder) => {
     if (!project) return true;
     const parent = nodePath.dirname(folder), pd = nodePath.basename(parent) === "missions" ? nodePath.dirname(parent) : parent;
-    if (!projectOk.has(pd)) projectOk.set(pd, readText(roots, nodePath.join(pd, "project.yaml")).then((r) => {
-      const id = metadataId(r.text, "openrig.project/v0alpha1");
+    if (!projectOk.has(pd)) projectOk.set(pd, readText(roots, nodePath.join(pd, "project.yaml")).then(async (r) => {
+      const id = await projectIdAt(roots, pd, r.text);
       return id ? id === project : [project, "project"].includes(nodePath.basename(pd));
     }));
     return projectOk.get(pd);
@@ -267,7 +282,7 @@ async function findMissionNow(roots, mission, project = "") {
   const records = await Promise.all(hits.map((h) => readText(roots, nodePath.join(dirOf(h), "project.yaml"))));
   for (const [k, h] of hits.entries()) {
     const projectDir = dirOf(h);
-    const id = metadataId(records[k].text, "openrig.project/v0alpha1");
+    const id = await projectIdAt(roots, projectDir, records[k].text);
     if (id) { if (id === project) matched.push(h); continue; } // a conflicting recorded id always wins over a path
     if ([project, "project"].includes(nodePath.basename(projectDir))) unverified.push(h);
   }
@@ -282,7 +297,7 @@ async function findSliceMission(roots, slice, project = "") {
   const one = async (md, m) => {
     const projectDir = nodePath.basename(md) === "missions" ? nodePath.dirname(md) : md;
     if (project) {
-      const id = metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
+      const id = await projectIdAt(roots, projectDir, (await readText(roots, nodePath.join(projectDir, "project.yaml"))).text);
       if (id ? id !== project : ![project, "project"].includes(nodePath.basename(projectDir))) return false;
     }
     const declared = readMissionYaml((await readText(roots, nodePath.join(md, m, "mission.yaml"))).text);
@@ -307,7 +322,7 @@ async function findSliceMission(roots, slice, project = "") {
   if (hits.size === 1) { const p = [...hits][0]; return { mission: nodePath.basename(p), dir: await realInside(roots, p) }; }
   return hits.size ? { candidates: await Promise.all([...hits].map(async (p) => {
     const pd = nodePath.basename(nodePath.dirname(p)) === "missions" ? nodePath.dirname(nodePath.dirname(p)) : nodePath.dirname(p);
-    return { mission: nodePath.basename(p), slice, project: metadataId((await readText(roots, nodePath.join(pd, "project.yaml"))).text, "openrig.project/v0alpha1"), path: (await realInside(roots, p))?.rel ?? nodePath.basename(p) };
+    return { mission: nodePath.basename(p), slice, project: await projectIdAt(roots, pd, (await readText(roots, nodePath.join(pd, "project.yaml"))).text), path: (await realInside(roots, p))?.rel ?? nodePath.basename(p) };
   })) } : {};
 }
 // The same reading as parseSpec: an id recorded twice is no id (the anomaly rule), never the first or the last.
@@ -735,7 +750,7 @@ const judgedAsIs = { of: (/** @type {any} */ row) => stuckOf(row), known: true }
  *  item (rough edge 2: the newest ROW's time, summary and state, not its newest transition). */
 export function healthOf(items) {
   const t = (x) => (typeof x === "string" && Number.isFinite(Date.parse(x)) ? Date.parse(x) : null);
-  const open = items.filter((i) => i.open);
+  const open = items.filter((i) => i.open && !i.fyi);   // an FYI is something to read, never open work
   const oldest = open.map((i) => i.createdAt).filter((x) => t(x) !== null).sort((a, b) => t(a) - t(b))[0] ?? null;
   const last = items.filter((i) => t(i.updatedAt) !== null).sort((a, b) => t(b.updatedAt) - t(a.updatedAt))[0] ?? null;
   return { open: open.length, oldest, needsYou: open.filter((i) => i.assignee?.kind === "you" && !i.fyi).length, stuck: open.filter((i) => i.stuck).length,
@@ -812,7 +827,7 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   // project or mission id, no slice list, work without a project label, a slice without an id) is shown, and the slice reads Not known.
   const parent = nodePath.dirname(mdir.real);
   const projectDir = nodePath.basename(parent) === "missions" ? nodePath.dirname(parent) : parent;
-  const projectId = found.projectUnverified ? null : metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
+  const projectId = found.projectUnverified ? null : await projectIdAt(roots, projectDir, (await readText(roots, nodePath.join(projectDir, "project.yaml"))).text);
   // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions).
   const library = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
   const aliases = [...new Set([nodePath.basename(mdir.real), ...(missionId ? [missionId] : [])])];
@@ -1131,7 +1146,7 @@ async function projectMissions(c, daemon, roots, project) {
   const dirs = [];
   for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base)) {
     const t = await readText(roots, nodePath.join(d, "project.yaml"));
-    if (metadataId(t.text, "openrig.project/v0alpha1") === project) { const inside = await realInside(roots, d); if (inside && !dirs.some((x) => x.real === inside.real)) dirs.push({ ...inside, title: projectTitle(t.text) }); }
+    if (await projectIdAt(roots, d, t.text) === project) { const inside = await realInside(roots, d); if (inside && !dirs.some((x) => x.real === inside.real)) dirs.push({ ...inside, title: projectTitle(t.text) }); }
   }
   // More than one folder: each is named where it is (the machine by its name, then its shared folder and the path inside), so a person or
   // the operator can act (three projects read only "couldn't be read", the folders unsaid). Never an absolute path.
@@ -1191,7 +1206,7 @@ export async function nodeNames(roots, { project = "", mission = "", slice = "" 
   try {
     if (project) find: for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base)) {
       const t = await readText(roots, nodePath.join(d, "project.yaml"));
-      if (metadataId(t.text, "openrig.project/v0alpha1") === project) { names.project = projectTitle(t.text) || project; break find; }
+      if (await projectIdAt(roots, d, t.text) === project) { names.project = projectTitle(t.text) || project; break find; }
     }
     const f = mission ? await findMission(roots, mission, project) : null;
     if (f?.dir) {
@@ -1227,7 +1242,7 @@ export async function projectDirOf(roots, id) {
   // one: kept by its real path, as projectMissions and findMission do.
   const dirs = [];
   for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base)) {
-    if (metadataId((await readText(roots, nodePath.join(d, "project.yaml"))).text, "openrig.project/v0alpha1") !== id) continue;
+    if (await projectIdAt(roots, d, (await readText(roots, nodePath.join(d, "project.yaml"))).text) !== id) continue;
     const inside = await realInside(roots, d);
     if (inside && !dirs.some((x) => x.real === inside.real)) dirs.push({ d, real: inside.real });
   }
@@ -1237,7 +1252,7 @@ export { metadataId, readText };
 async function recordedProjects(roots) {
   const ids = new Set(), on = new Map(), titles = new Map();
   for (const [key, base] of Object.entries(roots ?? {})) for (const d of await projectFolders(base)) {
-    const text = (await readText(roots, nodePath.join(d, "project.yaml"))).text, id = metadataId(text, "openrig.project/v0alpha1");
+    const text = (await readText(roots, nodePath.join(d, "project.yaml"))).text, id = await projectIdAt(roots, d, text);
     if (!id || !DIR.test(id)) continue;
     ids.add(id);
     const machine = /^m:([^:]+):/.exec(key)?.[1], title = projectTitle(text ?? "");

@@ -248,6 +248,8 @@ export function createLiveReads({ daemon, file = null, now = () => Date.now(), r
         const tags = Array.isArray(q.tags) ? q.tags : [], tag = (p) => { const t = tags.findLast((x) => typeof x === "string" && x.startsWith(p) && x.length > p.length); return t ? t.slice(p.length) : null; };
         steps.push({ type: "queue.created", qitemId: q.qitemId, createdAt: q.tsCreated, sourceSession: q.sourceSession, destinationSession: q.destinationSession,
           summary: q.summary ?? null, project: tag("project:"), mission: tag("mission:"), slice: tag("slice:"),
+          // An update for a person (Core's humanIntent "update") is an FYI, never a need; Core's queue.created event carries it too.
+          humanIntent: q.humanIntent ?? null,
           // Every mission it's in, as the daemon's events carry it (a service's row has both homes).
           missions: [...new Set(tags.filter((x) => typeof x === "string" && x.startsWith("mission:") && x.length > 8).map((x) => x.slice(8)))], opening: true });
         if (q.state === "in-progress" && typeof q.tsUpdated === "string") steps.push({ type: "queue.claimed", qitemId: q.qitemId, createdAt: q.tsUpdated, destinationSession: q.destinationSession, opening: true });

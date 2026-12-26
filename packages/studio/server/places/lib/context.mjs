@@ -153,7 +153,8 @@ export async function requestContext({ viewer, daemon, cfg, netName = null, netI
  */
 export function normalize(x) {
   const d = x.daemon;
-  const daemon = typeof d === "function" ? d : Object.assign((p) => d.get(p), { post: typeof d?.post === "function" ? (p, b) => d.post(p, b) : undefined });
+  // A read's own timeout (daemon(p, ms)) goes through to the host's get.
+  const daemon = typeof d === "function" ? d : Object.assign((p, ...a) => d.get(p, ...a), { post: typeof d?.post === "function" ? (p, b) => d.post(p, b) : undefined });
   const json = x.json.length >= 3 ? x.json : (_res, code, obj) => { x.json(code, obj); return true; };
   return { ...x, daemon, json };
 }

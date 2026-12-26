@@ -36,7 +36,7 @@ import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
-import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, WORDS as MACHINE_WORDS } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -816,8 +816,21 @@ const isPageLoad = (req) => req.method === "GET" && (req.headers?.["sec-fetch-mo
 /** A paired seat's session list, kept (machine|seat -> { at, ss }); see /current. */
 export const PAIRED_SESSIONS_MS = 30_000;
 const pairedSessions = new Map();
-/** Tests: forget the kept paired session lists. */
-export const forgetPairedSessions = () => pairedSessions.clear();
+/** A paired seat's last good conversation now (machine|seat -> { at, body, failed? }), and the one read under way per seat; see /current. */
+const pairedCurrent = new Map(), pairedCurrentReads = new Map();
+/** How long a kept /current answer may be shown while that machine's read is slow, and how long a read gets before it is. */
+export const PAIRED_CURRENT_MS = 10 * 60_000, PAIRED_CURRENT_WAIT_MS = 700;
+/** Tests: forget the kept paired session lists and conversations. */
+export const forgetPairedSessions = () => { pairedSessions.clear(); pairedCurrent.clear(); pairedCurrentReads.clear(); };
+/** Each paired machine's pairing as this Studio knows it: Forget ends it (the machines place's drop), taking its kept session lists,
+ *  conversations and reads under way with it, and a read keeps what it read only while its machine is the pairing it started under. A
+ *  machine paired again under the same id never shows the former pairing's conversation. */
+const pairedGen = new Map();
+export const forgetPairedMachine = (/** @type {string} */ id) => {
+  for (const m of [pairedSessions, pairedCurrent, pairedCurrentReads]) for (const k of [...m.keys()]) if (k.startsWith(`${id}|`)) m.delete(k);
+  pairedGen.set(id, (pairedGen.get(id) ?? 0) + 1);
+};
+machinesPlace.onDrop?.(forgetPairedMachine);
 const json = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", ...SEC }); res.end(JSON.stringify(obj)); };
 const page = (res, code, text) => { res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...SEC }); res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenRig Studio</title><p style="font:16px system-ui;padding:24px">${String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]))}</p>`); };
 const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -2104,7 +2117,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             // Core confirms a Claude permission prompt at once (its runtime hook), while discovery still read
             // the tool call as working, so Needs you's card waited ~100 s for discovery to catch up. A prompt Core reports holds like a sign-in
             // request: only a discovery 'working' newer than the node read ends it.
-            const held = !!startupOf(node) || about.activity === "needs-input";
+            // A usage limit Core holds is held too: the agent sits at the limit's menu, so a discovery 'working' read before Core's read isn't
+            // its state (it read "Working" while its terminal waited). Only a newer one ends it, and that clears the limit below.
+            const held = !!startupOf(node) || about.activity === "needs-input" || !!about.usageLimit;
             if (!held || over) about.activity = ["working", "idle", "needs-input", "unknown"].includes(raw.activity.state) ? raw.activity.state : null;
             if (over && held) { about.needsInput = null; about.promptCommand = null; about.promptProgram = null; }
             if (over && startupOf(node)) { about.signinNeeded = null; about.signinLost = false; }
@@ -3331,47 +3346,85 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const ph = p.match(/^\/api\/studio\/machines\/([^/]+)\/agents\/([^/]+)\/(sessions|earlier|current)$/);
       if (ph && req.method === "GET") {
         let mid, seat; try { mid = decodeURIComponent(ph[1]); seat = decodeURIComponent(ph[2]); } catch { return json(res, 400, { ok: false, why: "Not a valid address." }); }
+        const gen = pairedGen.get(mid) ?? 0, samePairing = () => (pairedGen.get(mid) ?? 0) === gen;   // a Forget since this read began ends it
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(mid) || !/^[^\s@/]{1,120}@[^\s@/]{1,120}$/.test(seat)) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
         // Each step's time in a Server-Timing header (machines, agents, sessions, record): a slow Conversation can be any of them, and only
         // the steps can say which one waits. Names and milliseconds only; nothing about the agent or its words.
         const marks = [], t0 = performance.now(); let tl = t0;
-        const mark = (/** @type {string} */ n) => { const t = performance.now(); marks.push(`${n};dur=${(t - tl).toFixed(1)}`); tl = t; res.setHeader("Server-Timing", [...marks, `total;dur=${(t - t0).toFixed(1)}`].join(", ")); };
-        const mp = await placeFor("machines"), get = (x) => daemon(x);
-        const list = typeof mp?.machines === "function" ? await mp.machines(get).catch(() => null) : null;
-        mark("machines");
-        const mach = (list?.machines ?? []).find((x) => x.id === mid);
-        if (!mach) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
-        const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
-        mark("agents");
-        if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return json(res, 404, { ok: false, why: "That agent isn't on that machine now." });
-        // The seat's session list on that machine, kept PAIRED_SESSIONS_MS (a slow read, needed on every Conversation poll for
-        // the current session's id, which changes only when the seat restarts). Only a full answer is kept; /sessions and /current share it.
-        const sessionsOf = async () => {
-          const key = `${mach.id}|${seat}`, hit = pairedSessions.get(key);
-          if (hit && Date.now() - hit.at < PAIRED_SESSIONS_MS) return hit.ss;
-          const ss = sessionsAnswer(...await call(viewer, `remote/${mach.id}/${seat}/sessions`));
-          if (ss.ok !== false && ss.supported === true) { if (pairedSessions.size > 500) pairedSessions.clear(); pairedSessions.set(key, { at: Date.now(), ss }); }
-          return ss;
+        // Never after the answer has gone (a kept /current answered first, and this read goes on behind it).
+        const mark = (/** @type {string} */ n) => { const t = performance.now(); marks.push(`${n};dur=${(t - tl).toFixed(1)}`); tl = t; if (!res.headersSent) res.setHeader("Server-Timing", [...marks, `total;dur=${(t - t0).toFixed(1)}`].join(", ")); };
+        /** The answer, read from that machine now: [status, body, gone]. `gone`: a 404 from a list that was read and doesn't name the machine
+         *  or agent, never from one that couldn't be read (its `why`), which says nothing about whether they're still there. */
+        const read = async () => {
+          const mp = await placeFor("machines"), get = (x) => daemon(x);
+          const list = typeof mp?.machines === "function" ? await mp.machines(get).catch(() => null) : null;
+          mark("machines");
+          const mach = (list?.machines ?? []).find((x) => x.id === mid);
+          // Only a list that was read whole says a machine or agent is gone (404). A list that couldn't be read, or an agents list missing a
+          // rig it couldn't read (unreadRigs), says nothing about them: a passing failure (503), so a kept answer stays, marked failed.
+          // A list cut at its bound (bounded) can't say a machine is gone either.
+          if (!mach) return !!list && !list.why && !list.bounded ? [404, { ok: false, why: "That machine isn't connected to your Studio." }, true]
+            : [503, { ok: false, why: list?.bounded && !list.why ? MACHINE_WORDS.boundedMachines : "Your Studio couldn't read its machines just now." }, false];
+          const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
+          mark("agents");
+          const unread = !ag?.body || !!ag.body.why || (Array.isArray(ag.body.unreadRigs) && ag.body.unreadRigs.length > 0);
+          const whole = !unread && !ag.body.bounded;
+          if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return whole ? [404, { ok: false, why: "That agent isn't on that machine now." }, true]
+            : [503, { ok: false, why: unread ? "That machine's agents couldn't be read just now." : MACHINE_WORDS.boundedAgents }, false];
+          // The seat's session list on that machine, kept PAIRED_SESSIONS_MS (a slow read, needed on every Conversation poll for
+          // the current session's id, which changes only when the seat restarts). Only a full answer is kept; /sessions and /current share it.
+          const sessionsOf = async () => {
+            const key = `${mach.id}|${seat}`, hit = pairedSessions.get(key);
+            if (hit && Date.now() - hit.at < PAIRED_SESSIONS_MS) return hit.ss;
+            const ss = sessionsAnswer(...await call(viewer, `remote/${mach.id}/${seat}/sessions`));
+            if (ss.ok !== false && ss.supported === true && samePairing()) { if (pairedSessions.size > 500) pairedSessions.clear(); pairedSessions.set(key, { at: Date.now(), ss }); }
+            return ss;
+          };
+          if (ph[3] === "sessions") return [200, await sessionsOf()];
+          if (ph[3] === "current") {
+            const ss = await sessionsOf();
+            mark("sessions");
+            if (ss.ok === false || ss.supported !== true) return [200, ss];
+            const cid = ss.current?.id;
+            if (typeof cid !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(cid)) return [200, { ok: true, supported: true, none: true,
+              // Core marks a session current only while the seat runs: a stopped seat has none, and its last conversation is the newest earlier one.
+              ...(Array.isArray(ss.earlier) && ss.earlier.length ? { earlier: true } : {}) }];
+            const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`);
+            mark("record");
+            const ea = earlierAnswer(code, c);
+            // Its own words: box-chat's reason names an earlier session (a paired Core refusing the read: 401).
+            if (ea.ok === false && ea.why) ea.why = "This agent's conversation couldn't be read.";
+            return [200, { ...ea, current: true }];
+          }
+          const sid = url.searchParams.get("session") ?? "";
+          if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return [404, { ok: false, why: "That earlier session isn't this agent's." }];
+          return [200, earlierAnswer(...await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`))];
         };
-        if (ph[3] === "sessions") return json(res, 200, await sessionsOf());
-        if (ph[3] === "current") {
-          const ss = await sessionsOf();
-          mark("sessions");
-          if (ss.ok === false || ss.supported !== true) return json(res, 200, ss);
-          const cid = ss.current?.id;
-          if (typeof cid !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(cid)) return json(res, 200, { ok: true, supported: true, none: true,
-            // Core marks a session current only while the seat runs: a stopped seat has none, and its last conversation is the newest earlier one.
-            ...(Array.isArray(ss.earlier) && ss.earlier.length ? { earlier: true } : {}) });
-          const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`);
-          mark("record");
-          const ea = earlierAnswer(code, c);
-          // Its own words: box-chat's reason names an earlier session (a paired Core refusing the read: 401).
-          if (ea.ok === false && ea.why) ea.why = "This agent's conversation couldn't be read.";
-          return json(res, 200, { ...ea, current: true });
+        if (ph[3] !== "current") { const [code, body] = await read(); return json(res, code, body); }
+        // Its conversation now: the last good answer is kept per machine and seat (PAIRED_CURRENT_MS). A read that takes longer than
+        // PAIRED_CURRENT_WAIT_MS answers with the kept one at once, marked with when it was read (keptAt, which the page says), and goes on
+        // to keep the fresh one for the page's next poll; one that fails behind it is said too (keptFailed). A read that says the machine
+        // or agent is gone drops it; one that couldn't read the machine list or its agents keeps it, marked failed. One read per seat at a time, so an older read never replaces a newer answer. An opened page sat on
+        // "Reading…" for every step.
+        const key = `${mid}|${seat}`, kept = pairedCurrent.get(key);
+        let fresh = pairedCurrentReads.get(key);
+        if (!fresh) {
+          fresh = read().then(([code, body, gone]) => {
+            if (!samePairing()) return /** @type {[number, any]} */ ([code, body]);   // read for a pairing that was forgotten: never kept
+            if (code === 200 && body?.ok !== false) { if (pairedCurrent.size > 500) pairedCurrent.clear(); pairedCurrent.set(key, { at: Date.now(), body }); }
+            else if (code === 404 && gone) pairedCurrent.delete(key);
+            else { const k = pairedCurrent.get(key); if (k) k.failed = true; }
+            return /** @type {[number, any]} */ ([code, body]);
+          }).finally(() => { if (pairedCurrentReads.get(key) === fresh) pairedCurrentReads.delete(key); });
+          pairedCurrentReads.set(key, fresh);
         }
-        const sid = url.searchParams.get("session") ?? "";
-        if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-        return json(res, 200, earlierAnswer(...await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`)));
+        if (kept && Date.now() - kept.at < PAIRED_CURRENT_MS) {
+          const quick = await Promise.race([fresh, new Promise((r) => setTimeout(() => r(null), PAIRED_CURRENT_WAIT_MS))]);
+          if (!quick) { fresh.catch(() => {}); return json(res, 200, { ...kept.body, keptAt: new Date(kept.at).toISOString(), ...(kept.failed ? { keptFailed: true } : {}) }); }
+          return json(res, quick[0], quick[1]);
+        }
+        const [code, body] = await fresh;
+        return json(res, code, body);
       }
       // A paired machine's agent's Terminal (Core's relay): the same answer as a local agent's, with that machine's socket. It
       // carries no screen text and no size: the screen comes only through the socket, and no pane size is read for a seat on another machine.

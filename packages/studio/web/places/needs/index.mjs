@@ -379,7 +379,7 @@ export const threadDelay = (th, now = Date.now()) => { const age = now - (th?.si
 export const ownerOf = (i) => { if (i?.machine) return null; const from = i?.asker ?? i?.from; return i?.assignee?.kind === "agent" ? i.assignee : from?.kind === "agent" ? from : null; };
 // Who Ask talks to in the card: home's owning agent, else this Studio's lead, who can answer
 // or pull in whoever knows. Another machine's card keeps the route (through the lead's conversation), so it gets no in-card thread.
-export const askeeOf = (i, lead) => i?.machine ? null : ownerOf(i) ?? (typeof lead === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(lead) ? { kind: "agent", name: lead.split("@")[0], address: lead } : null);
+export const askeeOf = (i, lead) => i?.machine ? null : ownerOf(i) ?? (typeof lead === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(lead) ? { kind: "agent", name: agentName({ address: lead }), address: lead } : null);
 export function threadOf(messages, item) {
   const list = Array.isArray(messages) ? messages : [];
   // There's no correlated reply, so an agent's message belongs to the question just before it: once we ask the same agent about another
@@ -417,7 +417,7 @@ function threadHtml(i, th, o, ctx, draft, activity = null) {
     th.status ? html`<p class=${th.warn ? "warn" : "muted"} role="status">${th.status}${th.term ? html` <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a>` : nothing}</p>` : nothing}</div>`;
 }
 // The path on the card (the server's walk of the queue's own record; no line when it isn't known).
-const pathName = (w, named = pageNamed) => nameIn(w, named, w?.kind === "unknown" && w.address ? w.address.split("@")[0] : whoWords(w));
+const pathName = (w, named = pageNamed) => nameIn(w, named, w?.kind === "unknown" && w.address ? agentName({ address: w.address }) : whoWords(w));
 // The opened card has the count; the closed card says the path alone, in the same quiet style.
 export const pathLine = (p, count = true, named = pageNamed) => (!p?.through?.length ? nothing
   : html`<span class="sub path">Came up through ${p.bounded ? "… → " : ""}${p.through.map((/** @type {any} */ w) => pathName(w, named)).join(" → ")}${count && p.settled ? ` · ${p.settled} already settled below you` : ""}</span>`);
@@ -449,13 +449,15 @@ function replyBox(i, from, answered, draft = "", asking = false, named = pageNam
 // you." / "Answered by you, in Slack." / "For Sam · answered as you.", never a lowercase fragment ("Green. as you." / "Green. you.").
 const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") ? ` Answered ${a}.` : ` Answered by ${a}.`;
 /** A card Core just recorded as decided (it stays at the top of this view for the session). */
+const SAVED_ONCE = "Saved to Decisions for this answer only; agents won't follow it from now on";
 // A decision that was saved links to it, quietly: "Saved to Decisions →"; one that
 // wasn't says the server's reason instead. The answer stands either way.
-const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk" href=${ctx.href({ work: { decision: n.decision.id } })}>Saved to Decisions →</a>`
+// A Standing answer saved for this answer only says so on the same link.
+export const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk" href=${ctx.href({ work: { decision: n.decision.id } })}>${n.decision.onceOnly ? SAVED_ONCE : "Saved to Decisions"} →</a>`
   : n.decisionWhy ? html`<span class="sub">${n.decisionWhy}</span>` : nothing);
 // Where the answer went: a person's own conversation by the card's words ("your conversation with Claude Code"), never its issued id.
 const sentToWords = (n, named = pageNamed) => (n.sentWho?.kind === "conversation" && n.sentWho.address === n.sentTo ? whoWords(n.sentWho)
-  : nameIn({ kind: "unknown", address: n.sentTo }, named, n.sentTo.split("@")[0]));
+  : nameIn({ kind: "unknown", address: n.sentTo }, named, agentName({ address: n.sentTo })));
 /** The decided card's " Sent to …." line: where the answer went; the person's own words Core sent on to judge went to the agent they were
  *  talking to (toConversation). @param {any} n */
 export const sentToLine = (n) => (n.sentTo && n.passedOn ? ` ${DECIDED_WORDS.passedOn(sentToWords(n), !!n.judge)}` : n.sentTo ? ` Sent to ${sentToWords(n)}.` : n.toConversation ? ` ${n.notNotified ? DECIDED_WORDS.toConversationNotNotified : DECIDED_WORDS.toConversation}` : "");
@@ -514,7 +516,7 @@ export const workAtLink = (/** @type {any} */ i) => html`${i?.machine && i.unrea
 /** The answered card's next lines for another machine's ask (the server's `next`), with one link to the work on that machine. */
 export function nextLines(/** @type {any} */ x) {
   if (!x || typeof x !== "object" || typeof x.machine !== "string" || typeof x.asker !== "string") return nothing;
-  const m = typeof x.machineName === "string" && x.machineName ? x.machineName : x.machine, agent = nameIn({ kind: "unknown", address: x.asker }, pageNamed, x.asker.split("@")[0]);   // apart from a namesake on the page
+  const m = typeof x.machineName === "string" && x.machineName ? x.machineName : x.machine, agent = nameIn({ kind: "unknown", address: x.asker }, pageNamed, agentName({ address: x.asker }));   // apart from a namesake on the page
   if (x.older) return html`<span class="sub" data-next>${NEXT_WORDS.older(m)}</span>`;
   if (x.unreadable) return html`<span class="sub" data-next>${NEXT_WORDS.unreadable(m)}</span>`;
   const held = Array.isArray(x.held) ? x.held.filter((h) => h && typeof h.id === "string") : [];
@@ -535,7 +537,8 @@ export function decisionOf(i, notes, ch = {}) {
   // What Decide sends: the picked options when there are any, else the typed words (the server records what was sent).
   const decision = labels.length ? decisionText(labels) : typeof own === "string" && own.trim() ? oneLine(own) : decisionText(labels);
   const title = typeof edited === "string" && edited.trim() ? edited.trim() : typeof p.title === "string" && p.title.trim() ? p.title.trim() : null;
-  const kind = notes?.has?.(`dkind:${k}`) ? notes.get(`dkind:${k}`) : p.kind === "standing" ? "standing" : "one-time";
+  // One-time unless the person turned "Agents follow this from now on" on: the asking agent's "Standing: yes" never turns it on.
+  const kind = notes?.get?.(`dkind:${k}`) === "standing" ? "standing" : "one-time";
   const subject = subjectOf(i.title, i.ask?.questions?.[0]?.question);
   // Before any answer there's nothing to complete: the title alone (or the subject), never "<topic>: ".
   const shown = decision ? savedTitle({ proposal: p, sent: title, decision, subject }) : title ?? subject;
@@ -607,9 +610,11 @@ const REACH_WORDS = { slice: (/** @type {string} */ x) => `Only ${x}`, mission: 
  *  and an Edit had no way out. */
 export const DSAVE_WORDS = Object.freeze({ follow: "Agents follow this from now on", savesAs: "Saves to Decisions as", rename: "Rename",
   title: "Decision title", save: "Save", cancel: "Cancel" });
-function decisionBits(i, notes, ch) {
+// offered: something on this machine reads a standing decision (the items answer's `standing`). Without that the switch would promise
+// what never happens, so there's none, and the answer saves one-time.
+function decisionBits(i, notes, ch, offered = false) {
   const d = decisionOf(i, notes, ch); if (!d) return nothing;
-  const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, once = onceWhy(i, notes), standing = d.kind === "standing" && !once, r = standing ? d.reach : null;
+  const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, once = offered ? onceWhy(i, notes) : null, standing = offered && d.kind === "standing" && !once, r = standing ? d.reach : null;
   const reachOpen = r && notes.get(`dreachopen:${k}`) === true;
   const reach = !r ? nothing : reachOpen
     ? html`<fieldset class="dreach"><legend class="sub">Applies to</legend>${r.levels.map((l) => html`<label class="dkind"><input type="radio" name=${`dreach-${k}`} data-dreach=${k} value=${l} .checked=${live(r.level === l)}><span>${REACH_WORDS[l](r.names[l])}</span></label>`)}
@@ -617,7 +622,8 @@ function decisionBits(i, notes, ch) {
     : r.level === "rig" ? html`<p class="sub" data-dapplies=${k}>Applies to: ${REACH_WORDS.rig(r.names.rig)}</p>`   // nothing to choose: no Change
     : html`<p class="sub" data-dapplies=${k}>Applies to: ${r.names[r.level]} · <button class="or-link" type="button" data-dreachopen=${k}>Change</button></p>`;
   // With no reach to save under, the switch is off and can't be turned on, and the line under it says why: Decide saves this answer only.
-  return html`<div class="dsave"><label class="dkind dswitch"><input type="checkbox" role="switch" data-dkind=${k} .checked=${live(standing)} ?disabled=${!!once}><span>${DSAVE_WORDS.follow}</span></label>${
+  // With nothing here that reads a standing decision, there's no switch at all (offered).
+  return html`<div class="dsave">${offered ? html`<label class="dkind dswitch"><input type="checkbox" role="switch" data-dkind=${k} .checked=${live(standing)} ?disabled=${!!once}><span>${DSAVE_WORDS.follow}</span></label>` : nothing}${
     once ? html`<p class="sub" data-donce=${k}>${ONCE_WORDS.saved}: ${once}.</p>` : standing ? reach : nothing}${editing
     ? html`<div class="dedit"><label class="own"><span class="sub">${DSAVE_WORDS.title}</span><input type="text" data-keep=${k} data-dtitle=${k} maxlength="120" .value=${live(String(notes.get(`dtitle:${k}`) ?? d.title ?? d.shown ?? ""))}></label><button class="btn sec sm" type="button" data-dsave=${k}>${DSAVE_WORDS.save}</button><button class="btn ghost sm" type="button" data-dcancel=${k}>${DSAVE_WORDS.cancel}</button></div>`
     : html`<p class="sub dname"><span>${DSAVE_WORDS.savesAs}</span><span class="dq">“<span data-dshown=${k} .textContent=${d.shown}></span>”</span><span aria-hidden="true">·</span><button class="or-link" type="button" data-dedit=${k}>${DSAVE_WORDS.rename}</button></p>`}</div>`;
@@ -843,7 +849,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
       ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
         replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
-    answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
+    answerable && !promptPick ? decisionBits(i, notes, ch, data?.standing === true) : nothing}<div class="row">${
     answerable ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     canAct && i.update ? updateButtons(i, "") : canAct && r.layer === "current" ? html`<button class="btn ghost" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing}${
@@ -852,7 +858,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
     link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
-    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
+    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? agentName({ address: ctx.lead }) : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
     !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
@@ -949,7 +955,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // "Not linked" only beside a named workstream (or while chosen): alone, on a fresh team, it groups nothing.
         d.none && (busy.length || r.stream === "none") ? ws("none", NWORDS.notLinked, d.none) : nothing}${
         quiet ? html`<p class="v2-none nd-quiet">${NWORDS.quiet(quiet)}</p>` : nothing}${
-        ctx.lead ? html`<a class="nd-newws" href=${ctx.href({ agent: ctx.lead })}>+ New workstream: ask ${String(ctx.lead).split("@")[0]}…</a>` : nothing}</nav></div>`, root);
+        ctx.lead ? html`<a class="nd-newws" href=${ctx.href({ agent: ctx.lead })}>+ New workstream: ask ${agentName({ address: String(ctx.lead) })}…</a>` : nothing}</nav></div>`, root);
     };
     draw();
   },
@@ -1299,9 +1305,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const first = /** @type {HTMLElement | null} */ (head?.closest?.(".ask-card")?.querySelector?.(".opts button, [data-done], textarea") ?? null);
         if (first) { focusChoiceFor = ""; first.focus?.(); }
       }
-      // An open Standing Decide card reads its names once, then draws its 'Applies to' line.
+      // An open Decide card reads its names once, then draws its 'Applies to' line: when it's Standing, and wherever the switch is offered
+      // (it starts off), so a card whose answer can only be saved once says so, with the switch it can't turn on, before anyone tries.
       const oi = r.open ? d.items.find((x) => keyOf(x) === r.open) : null;
-      if (oi && decisionOf(oi, notes, viewState(d.viewKey).chosen.get(keyOf(oi)) ?? {})?.kind === "standing") reachNames(oi, notes, ctx).then((again) => { if (again && !signal.aborted) draw(); });
+      const od = oi ? decisionOf(oi, notes, viewState(d.viewKey).chosen.get(keyOf(oi)) ?? {}) : null;
+      if (oi && od && (od.kind === "standing" || d.standing === true)) reachNames(oi, notes, ctx).then((again) => { if (again && !signal.aborted) draw(); });
     };
     // The badge is what waits on the viewed person (the list below is the team's): the read's own count of theirs, else the layer count.
     const badge = (data) => ctx.badge(data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
@@ -1583,7 +1591,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
           ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),
           ...(typeof wordsKept === "string" && wordsKept ? { wordsKept } : {}),
-          ...(res.decision?.id ? { decision: { id: res.decision.id, title: res.decision.title ?? null } } : {}), ...(typeof res.decisionWhy === "string" ? { decisionWhy: res.decisionWhy } : {}) }
+          ...(res.decision?.id ? { decision: { id: res.decision.id, title: res.decision.title ?? null, ...(res.decision.onceOnly === true ? { onceOnly: true } : {}) } } : {}), ...(typeof res.decisionWhy === "string" ? { decisionWhy: res.decisionWhy } : {}) }
         : notSent ? { outcome: "notsent", answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, why: res.why ?? "This is closed now, so your answer wasn't sent.",
             typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
         : res.ok && !res.item ? { outcome: "unknown", answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream, why: again ? NOT_SAVED : CHECKING }
