@@ -780,7 +780,7 @@ export class SeatRuntimeSwitchService {
     const boundPane = "pane" in swapped && typeof swapped.pane === "string" ? swapped.pane : successorPane!;
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
-      committed = this.commit({ ...ctx, id, successorGeneration, successorPane: boundPane, successorGuidance, appliedLaunch: launch.appliedLaunch,
+      committed = this.commit({ ...ctx, id, successorGeneration, successorPane: boundPane, activityGrantId, stagedPane: successorPane!, successorGuidance, appliedLaunch: launch.appliedLaunch,
         launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null,
         ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
@@ -822,6 +822,8 @@ export class SeatRuntimeSwitchService {
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
     selection: ProvenancedPermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
+    /** The successor's run grant, and the staged pane its launch bound it to. */
+    activityGrantId: string | undefined; stagedPane: string;
     /** The successor binding's guidance destination, once its materials were prepared. */
     successorGuidance?: { claudeManagedBlockFile?: string; guidanceFile?: string | null };
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
@@ -877,6 +879,8 @@ export class SeatRuntimeSwitchService {
       if (guidanceFile) db.prepare("UPDATE node_startup_context SET guidance_file = ? WHERE node_id = ?").run(guidanceFile, node.id);
       db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ? AND status NOT IN ('superseded', 'detached', 'exited')").run(node.id);
       db.prepare("UPDATE bindings SET tmux_pane = ?, tmux_window = NULL, updated_at = datetime('now') WHERE node_id = ?").run(ctx.successorPane, node.id);
+      // Before the registration below activates it: a psmux rename gave the successor's pane a new address.
+      if (ctx.activityGrantId) new ActivityGrantStore(db).movePendingPane(ctx.activityGrantId, ctx.stagedPane, ctx.successorPane);
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
       db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);

@@ -406,6 +406,23 @@ describe("live seat runtime switch", () => {
       expect(guard.moveFreshLifecyclePane).toHaveBeenCalledWith(nodeId, "%5", "psmux:seat:%1");
       expect(guard.rebindLifecycle.mock.invocationCallOrder[0]).toBeLessThan(guard.moveFreshLifecyclePane.mock.invocationCallOrder[0]!);
     });
+    it("the renamed successor's run grant moves to its new pane address and activates at commit", async () => {
+      const grants = new ActivityGrantStore(db);
+      const target = adapter("claude-code");
+      let stagedId = "";
+      vi.mocked(target.launchHarness).mockImplementation(async binding => {
+        const staged = grants.issue({ nodeId, generation: binding.launchGeneration!, issuedBy: "runner-launch", run: { runId: "staged",
+          binding: { runtime: "claude-code", runner: 1, pane: binding.tmuxPane!, panePid: 200 } } });
+        stagedId = staged.grantId;
+        return { ok: true, activityGrantId: stagedId };
+      });
+      const native = nativeTmux(async () => ({ ok: true, pane: "psmux:seat:%1" }));
+      const svc = service({ tmuxAdapter: native, runtimeAdapters: { codex: adapter("codex"), "claude-code": target } }); successorConfirms(svc);
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x" })).toMatchObject({ ok: true, changed: true });
+      // Issued for the staged pane (%5); the same process, under the seat's name.
+      expect(grants.get(stagedId)!.binding).toEqual({ runtime: "claude-code", runner: 1, pane: "psmux:seat:%1", panePid: 200 });
+      expect(grants.standing(stagedId)).toBe("current");
+    });
   });
 
   it.each([
