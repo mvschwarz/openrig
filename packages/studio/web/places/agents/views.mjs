@@ -232,14 +232,14 @@ function dataOf(ctx) {
     if (!Array.isArray(d.others) || !o?.machine?.id) return;
     const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === o.machine.id);
     if (i >= 0 && (d.others[i]?.pending || seeded.has(o.machine.id))) { seeded.delete(o.machine.id); const next = [...d.others]; next[i] = o; d.others = next; bumpAll(); }
-  }, (ms) => {
-    if (d.others !== null || !Array.isArray(ms) || !ms.length) return;
+  }, (ms, _why, unrouted = []) => {
+    if (d.others !== null || !Array.isArray(ms) || (!ms.length && !unrouted.length)) return;
     const cached = new Map((Array.isArray(last.others) ? last.others : []).filter((/** @type {any} */ o) => typeof o?.machine?.id === "string").map((/** @type {any} */ o) => [o.machine.id, o]));
     d.others = ms.filter((m) => typeof m?.id === "string").map((m) => {
       const was = cached.get(m.id);
       if (was) { seeded.add(m.id); return was; }
       return { machine: { id: m.id, name: m.name }, agents: [], pending: true };
-    }); bumpAll();
+    }).concat(unrouted); bumpAll();
   }).then((o) => { d.others = o; bumpAll(); }, () => { d.others = []; bumpAll(); });
   if (!noNetwork(ctx)) Promise.resolve(networkList(ctx)).then((v) => { d.net = v; bumpAll(); }, () => { d.net = { ok: false }; bumpAll(); });
   Promise.resolve(ctx.api("/api/places/needs/items")).then((v) => { d.needs = v; bumpAll(); }, () => {});

@@ -397,15 +397,24 @@ export async function addMachineView(el, route, ctx, signal) {
  *  format everywhere): 'Last seen', 'as of', 'Idle since'. */
 export const hhmm = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
 /** The Wall: onMachine(o) gets each machine as its own read lands, so a slow machine never holds the others; onList(ms,
- *  why) gets the list first. The machine carries its page (its own Studio) when home's host entry names one. Reads are the kept ones (KEEP_MS).
+ *  why, unrouted) gets the list first, with the network-only machines (nothing to read for them). The machine carries its page (its own Studio) when home's host entry names one. Reads are the kept ones (KEEP_MS).
  *  @returns {Promise<any[] & { listWhy?: string }>} */
-export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => void) | undefined} */ onMachine = undefined, /** @type {((ms: any[], why: string) => void) | undefined} */ onList = undefined) {
+export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => void) | undefined} */ onMachine = undefined, /** @type {((ms: any[], why: string, unrouted: any[]) => void) | undefined} */ onList = undefined) {
   const list = await readKept(ctx, "/api/places/machines/", signal);
   // A list that failed (no answer, ok:false, no array, or the server's own 'why') is said with the local rows, never dropped.
   const failed = !list || list.ok === false || !Array.isArray(list.machines) || (typeof list.why === "string" && list.why !== "");
   const ms = !failed ? list.machines : Array.isArray(list?.machines) ? list.machines : [];
   const listWhy = failed ? (typeof list?.why === "string" && list.why) || MWORDS.listFailed : "";
-  onList?.(ms, listWhy);
+  // The network's machines this Core has no route to yet (the server's unrouted list): each a machine with nothing read from it, so Agents
+  // shows it with what the network knows, never as unreachable (nothing tried to reach it). No read is made for them, so they go out with the
+  // list (onList), never held behind a paired machine's slow read. Their ids live under directory: (Core's prefix for directory-only
+  // entries), which no paired machine's alias can be, so the two never share a location.
+  const unrouted = [];
+  for (const m of !failed && Array.isArray(list.unrouted) ? list.unrouted : []) {
+    if (!m || typeof m.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(m.id) || typeof m.name !== "string" || !m.name) continue;
+    unrouted.push({ machine: { id: `directory:${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}) }, agents: [], unrouted: true });
+  }
+  onList?.(ms, listWhy, unrouted);
   const out = await Promise.all(ms.map(async (m) => {
     const r = await readKept(ctx, `/api/places/machines/${encodeURIComponent(m.id)}/agents`, signal);
     const agents = r && r.ok !== false && Array.isArray(r.agents) ? r.agents : [];
@@ -423,12 +432,6 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     if (!signal?.aborted) onMachine?.(o);
     return o;
   }));
-  // The network's machines this Core has no route to yet (the server's unrouted list): each a machine with nothing read from it, so Agents
-  // shows it with what the network knows, never as unreachable (nothing tried to reach it). No read is made for them. Their ids live under
-  // directory: (Core's prefix for directory-only entries), which no paired machine's alias can be, so the two never share a location.
-  for (const m of !failed && Array.isArray(list.unrouted) ? list.unrouted : []) {
-    if (!m || typeof m.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(m.id) || typeof m.name !== "string" || !m.name) continue;
-    out.push({ machine: { id: `directory:${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}) }, agents: [], unrouted: true });
-  }
+  out.push(...unrouted);
   return failed ? Object.assign(out, { listWhy }) : out;
 }
