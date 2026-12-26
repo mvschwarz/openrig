@@ -101,7 +101,8 @@ export const dayMonth = (d) => `${d.getDate()} ${d.toLocaleDateString("en-GB", {
 export function idleWords(/** @type {string | null | undefined} */ iso, now = new Date()) {
   const d = new Date(iso ?? ""); if (Number.isNaN(d.getTime())) return "Idle";
   const mins = Math.floor((now.getTime() - d.getTime()) / 60_000);
-  if (mins >= 0 && mins < 60) return `Idle for ${Math.max(1, mins)} min`;
+  if (mins >= 0 && mins < 1) return "Idle"; // a team started seconds ago reads "Idle", not "Idle for 1 min" on every agent
+  if (mins >= 1 && mins < 60) return `Idle for ${mins} min`;
   if (d.toDateString() === now.toDateString()) return `Idle since ${hhmm(iso)}`;
   return `Idle since ${dayMonth(d)}`;
 }
