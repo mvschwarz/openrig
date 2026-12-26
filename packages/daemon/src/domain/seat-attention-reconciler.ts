@@ -408,23 +408,13 @@ export async function rebindAndVerifyPaneIdentity(input: {
     if (windowsRotation !== undefined && !storedClaudeRecordMatches(input.db, input.nodeId, expectedResumeToken!, windowsRotation)) {
       return { ok: false, reason: "identity_unverified", detail: "The seat's recorded conversation changed or could not be read. Nothing was published." };
     }
-    // A failed listing is unknown, as on main: startup takes "unavailable" as a warning. Under a child label it never
-    // replaces a stored mismatch or pane_missing.
+    // A failed listing, or a pane PID that can't be read again, is unknown, as on main: startup takes "unavailable" as a
+    // warning. Under a child label it never replaces a stored mismatch or pane_missing.
     if (processReadFailure) return unavailable(processReadFailure, claudeChildLabel);
-    // A child label alone still fails verification. A failed read never weakens what is stored: a verdict that already
-    // blocks stays, and otherwise it stores what a failed check does, so the seat's identity attention stays until one passes.
-    if (claudeChildLabel && !current.ok) {
-      const registeredPane = input.sessionRegistry.getBindingForNode(input.nodeId)?.tmuxPane ?? null;
-      if (!keepsStoredVerdict() && (!input.assertCurrent || input.assertCurrent())) {
-        identityStore.upsert({ nodeId: input.nodeId, verdict: "unconfirmed", evidenceSource: "pane_process", reason: "process_identity_ambiguous",
-          sessionName: input.sessionName, observedAt: now(), evidence: { registeredPane, observedPid: null, observedCommand: command, matchedLayer: null } });
-      }
-      return { ok: false, reason: "identity_unverified", detail: `tmux pane identity lookup failed: ${current.error instanceof Error ? current.error.message : String(current.error)}` };
-    }
+    if (!current.ok) return unavailable(current.error, claudeChildLabel);
     if (claudeChildLabel && !current.sameProcess) {
       return { ok: false, reason: "identity_unverified", detail: "The pane changed during the check. Nothing was published." };
     }
-    if (!current.ok) return unavailable(current.error);
     nativeIdentityChanged ||= !current.sameProcess;
     if (native?.panePid === pid && current.sameProcess) { lineageMatch = native.process; paneStartedAt = native.paneStartedAt; }
   } else if (runtimeMatch === "match" && strictNativeLineage) {

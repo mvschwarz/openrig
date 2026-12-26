@@ -540,22 +540,21 @@ describe("a Node-run Claude's pane identity", () => {
     expect(f.store.getForNode(f.node.id)).toEqual(before);
     expect(f.registry.getBindingForNode(f.node.id)?.tmuxPane).toBe("%99");
   });
-  // Reads 2 and 3 are the two process checks', read 4 the recheck's. Red when a failed recheck leaves an earlier verdict
-  // standing, or stores one (tmux_unavailable) under which the operator's word alone clears the seat's startup attention.
-  it.each([["node", 2], ["git", 2], ["git", 4]] as const)("rejects %s if PID read %i fails, and keeps its identity attention", async (label, failedRead) => {
+  // Reads 2 and 3 are the two process checks', read 4 the recheck's. A PID that can't be read again is unknown, as on main.
+  // Red when it stores `unconfirmed` (process_identity_ambiguous), which keeps the startup attention until a check passes.
+  it.each([["node", 2], ["git", 2], ["git", 4]] as const)("reads as unavailable if %s's PID read %i fails, and --reason clears startup", async (label, failedRead) => {
     const f = labelled(label, [pane, nativeClaude("win-token")]);
     f.store.upsert({ nodeId: f.node.id, verdict: "verified", evidenceSource: "pane_process", reason: null, sessionName: f.name,
       evidence: { registeredPane: f.pane, observedPid: 101, observedCommand: label, matchedLayer: 1 }, observedAt: new Date().toISOString() });
     let reads = 0;
     f.tmux.getPanePid.mockImplementation(async () => ++reads === failedRead ? null : pane.pid);
-    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "identity_unverified" });
-    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "unconfirmed", reason: "process_identity_ambiguous" });
-    expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: false, code: "not_demonstrably_responsive",
-      detail: expect.stringContaining("Uncleared attention class pane_identity") });
-    expect(f.startup()).toBe("attention_required");
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "tmux_unavailable",
+      detail: expect.stringContaining("could not be read") });
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
+    expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: true, code: "cleared", clearedBy: "operator_attestation" });
+    expect(f.startup()).toBe("ready");
   });
-  // Red when a failed read writes over a verdict that already blocks: on a ready seat `unconfirmed` holds no attention, so
-  // the operator's word alone would then clear the mismatch.
+  // Red when a failed read writes over a verdict that already blocks: the operator's word alone would then clear the mismatch.
   it.each([["node", 2], ["git", 4]] as const)("keeps a ready seat's mismatch if %s's PID read %i fails", async (label, failedRead) => {
     const f = labelled(label, [pane, nativeClaude("win-token")]);
     f.registry.updateStartupStatus(f.session.id, "ready");
@@ -564,24 +563,21 @@ describe("a Node-run Claude's pane identity", () => {
     const before = f.store.getForNode(f.node.id);
     let reads = 0;
     f.tmux.getPanePid.mockImplementation(async () => ++reads === failedRead ? null : pane.pid);
-    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "identity_unverified" });
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "tmux_unavailable" });
     expect(f.store.getForNode(f.node.id)).toEqual(before);
     expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: false, code: "not_demonstrably_responsive",
       detail: expect.stringContaining("Uncleared attention class pane_identity") });
   });
-  // Red when a mismatch recorded for another pane or session is kept: it holds nothing for this pane, so the startup
-  // attention would then clear on the operator's word.
+  // Red when a mismatch recorded for another pane or session is kept: it says nothing about this pane.
   it.each([["pane", "%9", undefined], ["session", undefined, "old@rig"]] as const)("replaces another %s's mismatch if a PID read fails", async (_case, otherPane, otherSession) => {
     const f = labelled("git", [pane, nativeClaude("win-token")]);
     f.store.upsert({ nodeId: f.node.id, verdict: "mismatch", evidenceSource: "pane_process", reason: "process_identity_mismatch", sessionName: otherSession ?? f.name,
       evidence: { registeredPane: otherPane ?? f.pane, observedPid: 101, observedCommand: "git", matchedLayer: null }, observedAt: new Date().toISOString() });
     let reads = 0;
     f.tmux.getPanePid.mockImplementation(async () => ++reads === 4 ? null : pane.pid);
-    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "identity_unverified" });
-    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "unconfirmed", reason: "process_identity_ambiguous", sessionName: f.name,
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "tmux_unavailable" });
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable", sessionName: f.name,
       evidence: { registeredPane: f.pane } });
-    expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: false, code: "not_demonstrably_responsive",
-      detail: expect.stringContaining("Uncleared attention class pane_identity") });
   });
   // Red when a check that found no proof publishes over a verdict that already blocks, or moves the binding: on a ready seat
   // `unconfirmed` holds no attention, so the operator's word alone would then clear the mismatch.

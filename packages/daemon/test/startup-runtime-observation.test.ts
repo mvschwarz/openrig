@@ -106,9 +106,9 @@ describe("startup completion observes its runtime instead of inheriting cached i
     expect(f.store.getForNode(f.node.id)).toEqual(before);
   });
 
-  // The failed read is the recheck's, after both process checks read the console. Red when it is a startup warning
-  // (tmux_unavailable), as a failed first PID read is: the seat would then start ready with its Claude unidentified.
-  it("blocks startup on a Windows git label when the pane's PID can't be read again after the process checks", async () => {
+  // The failed read is the recheck's, after both process checks read the console. It is unknown, as a failed first PID
+  // read is, and as on main. Red when it stops startup at attention_required.
+  it("finishes startup with a warning on a Windows git label when the pane's PID can't be read again after the process checks", async () => {
     const f = fixture("claude-code", "runtime");
     f.registry.updateResumeToken(f.session.id, "claude_id", "win-token");
     vi.spyOn(f.tmux, "isNativeWindows", "get").mockReturnValue(true);
@@ -128,10 +128,11 @@ describe("startup completion observes its runtime instead of inheriting cached i
       failed = true;
       return null;
     });
-    expect(await f.start(false)).toEqual({ ok: false, startupStatus: "attention_required",
-      errors: ["Startup runtime identity is unverified: tmux pane identity lookup failed: PID of tmux pane '%1' could not be read"] });
-    expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)?.readinessCode).toBe("runtime_identity_unverified");
-    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "unconfirmed", reason: "process_identity_ambiguous" });
+    expect(await f.start(false)).toMatchObject({ ok: true, startupStatus: "ready", submission: { reasons: expect.arrayContaining([
+      "Startup runtime observation is unavailable: tmux pane identity lookup failed: PID of tmux pane '%1' could not be read"]) } });
+    expect(failed).toBe(true);
+    expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)).toBeNull();
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
   });
 
   it("keeps a transient null in the native Codex proof unavailable when the pane still matches", async () => {
