@@ -598,3 +598,21 @@ test("an app's declared context is its document's: a reload goes back to the def
   assert.equal(s.layer.seen.shell.scope(), "board\u0000page-3", "the new document's own declaration does");
   s.ac.abort(); H.forgetDeclared("board");
 });
+
+// A kept frame follows its app's current declaration, not only its address: an app that now asks to be unmounted when hidden is, from
+// its next switch away; one that now opens in its own tab (popout) loses its frame here at once.
+test("the kept frames follow each app's lifecycle as the catalog says now: unmountOnBlur from the next switch, popout at once", async () => {
+  const A = await import("../web/places/apps/index.mjs");
+  const { doc } = page();
+  let removed = [];
+  const st = A.frameStage(node("div", doc), (_a, src) => Object.assign(frame(src), { remove() { removed.push(src); } }));
+  const board = { id: "board", frame: "/surfaces/board.html" }, notes = { id: "notes", frame: "/surfaces/notes.html" };
+  st.show(board); st.show(notes);
+  // The catalog now says Board unmounts when hidden, and Notes opens in its own tab.
+  st.prune([{ ...board, unmountOnBlur: true }, { ...notes, popout: true }]);
+  assert.equal(st.frameOf("notes"), null, "a popout app's frame goes at once"); assert.ok(removed.some((s) => s.includes("notes")));
+  assert.ok(st.frameOf("board"), "Board's frame stays until it's switched away from");
+  removed = [];
+  st.show({ ...board, unmountOnBlur: true }); st.show({ id: "other", frame: "/surfaces/other.html" });
+  assert.equal(st.frameOf("board"), null, "switched away: an unmountOnBlur app's frame goes"); assert.ok(removed.some((s) => s.includes("board")));
+});

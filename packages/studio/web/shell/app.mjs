@@ -257,8 +257,11 @@ function drawDrawer(sh, peek) {
   col.fold(sideBySide(peek));   // a side-by-side view (an agent's chat beside an app) has the sidebar's room while it's open
   // The same reading, open or still being read, is left alone: a page redraw (the cache's background refresh comes every few seconds) never
   // stops a slow file's read half way, so it can't stay empty.
+  // A side-by-side view belongs to the page beside it too: the same chat beside another app is drawn again, so its return label names
+  // the app under it now.
+  const besidePage = sideBySide(peek) ? location.pathname : "";
   const k = peekKey(peek), cur = sh.querySelector(":scope > or-drawer");
-  if (peek && cur?.isOpen && cur.dataset.peek === k && S.peekKey === k) return;
+  if (peek && cur?.isOpen && cur.dataset.peek === k && S.peekKey === k && (cur.dataset.page ?? "") === besidePage) return;
   S.peekKey = k;
   S.peekCtrl?.abort(); S.peekCtrl = new AbortController(); const signal = S.peekCtrl.signal;
   // A reading that fails says so in the drawer, as a page's part does (render's guard).
@@ -267,7 +270,7 @@ function drawDrawer(sh, peek) {
   // The same reading already open stays as it is (a redraw, the cache's background refresh among them, replayed its opening, so
   // it seemed to open twice): it's read again only if its read hadn't finished when this redraw stopped it.
   const key = peekKey(peek), old = sh.querySelector(":scope > or-drawer");
-  const same = !!peek && !!old?.isOpen && old.dataset.peek === key;
+  const same = !!peek && !!old?.isOpen && old.dataset.peek === key && (old.dataset.page ?? "") === besidePage;
   if (!same) {
     if (old?.isOpen && !peek) { S.closingDrawer = true; old.close(); S.closingDrawer = false; }
     old?.remove();
@@ -275,7 +278,7 @@ function drawDrawer(sh, peek) {
   }
   if (peek) {
     const dr = sh.querySelector(":scope > or-drawer"), vb = app.querySelector("#viewer-body"), owner = R.peekPlace(peek.file ? "file" : peek.kind);
-    dr.dataset.peek = key;
+    dr.dataset.peek = key; dr.dataset.page = besidePage;
     // A kind's place returns its head; the shell draws it (one drawer, one header) once the body knows what it is.
     if (owner && !(same && dr.dataset.loaded === key)) { dr.dataset.loaded = ""; guard(Promise.resolve(owner.peek?.(vb, peek, ctxFor(owner), signal)).then((h) => {
       if (signal.aborted) return;

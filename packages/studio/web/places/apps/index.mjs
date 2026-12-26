@@ -208,8 +208,14 @@ export function frameStage(stage, make) {
     hideAll() { for (const [id, f] of [...frames]) { if (f.unmount) drop(id); else f.el.hidden = true; } },
     /** Apps this Studio no longer lists, or frames at another address now, lose their frames. */
     prune(/** @type {any[]} */ apps) {
-      const now = new Map((apps ?? []).filter((x) => x?.frame).map((x) => [x.id, x.frame]));
-      for (const [id, f] of [...frames]) if (now.get(id) !== f.frame) drop(id);
+      // Each kept frame follows its app's declaration as the catalog gives it now: a new address or a popout (it opens in its own tab
+      // now) drops it; unmountOnBlur is taken up, so it's dropped at the next switch away, never while it's on screen.
+      const now = new Map((apps ?? []).filter((x) => x?.frame).map((x) => [x.id, x]));
+      for (const [id, f] of [...frames]) {
+        const a = now.get(id);
+        if (!a || a.frame !== f.frame || a.popout === true) drop(id);
+        else f.unmount = a.unmountOnBlur === true;
+      }
     },
     clear() { for (const id of [...frames.keys()]) drop(id); stage.remove(); },
   };
