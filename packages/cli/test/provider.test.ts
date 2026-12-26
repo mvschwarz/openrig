@@ -263,13 +263,15 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
           dropped: [{ setting: "Codex profile", value: "old-profile" }], costs: ["A fresh conversation carries only the handover."],
           ...(request.tokenFile ? { accountToken: { label: request.accountLabel, tokenFile: request.tokenFile } } : {}) });
       }
-      if (path === "/api/provider/status") return send(200, FOUR_BLOCK);
+      // #2771: rig=alpha is a daemon that applies the rig; any other value stands for one that predates it.
+      const scoped = (req.url ?? "").includes("rig=alpha") ? { scope: { rigId: "rig-a", rigName: "alpha", note: "one rig's view" } } : {};
+      if (path === "/api/provider/status") return send(200, { ...FOUR_BLOCK, ...scoped });
       if (path === "/api/provider/accounts") {
         if ((req.url ?? "").includes("provider=bad")) return send(404, { error: "unknown provider: bad" });
         return send(200, { accounts: FOUR_BLOCK.accounts });
       }
       if (path === "/api/provider/bindings") return send(200, { bindings: FOUR_BLOCK.bindings });
-      if (path === "/api/provider/signals") return send(200, { signals: FOUR_BLOCK.signals });
+      if (path === "/api/provider/signals") return send(200, { signals: FOUR_BLOCK.signals, ...scoped });
       if (path === "/api/provider/precheck" && (req.url ?? "").includes("toAccount=forecast")) return send(200, { safe: true,
         claude: { label: "forecast", tokenFile: "/synthetic/work.token", checked: [], notChecked: [], warnings: [PANE_SESSION_WARNING] } });
       if (path === "/api/provider/precheck") return send(200, { safe: false, reasons: ["target_needs_reauth"] });
@@ -304,6 +306,25 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(exitCode).toBeFalsy();
     const out = JSON.parse(logs.join("\n"));
     expect(out).toEqual(FOUR_BLOCK);
+  });
+
+  it.each(["signals", "status"])("%s --rig sends the rig, and prints nothing when the daemon ignored it", async (verb) => {
+    seen.length = 0;
+    const applied = await run([verb, "--rig", "alpha", "--json"], runningDeps(port));
+    expect(seen.map((r) => r.url)).toEqual([`/api/provider/${verb}?rig=alpha`]);
+    expect(JSON.parse(applied.logs.join("\n")).scope.rigId).toBe("rig-a");
+    const older = await run([verb, "--rig", "older", "--json"], runningDeps(port));
+    expect(older.exitCode).toBe(1);
+    expect(older.logs).toEqual([expect.stringContaining("predates --rig")]);
+  });
+
+  it("status text names the rig view, and --rig refuses the host-wide usage reads", async () => {
+    expect((await run(["status", "--rig", "alpha"], runningDeps(port))).logs).toContain("RIG alpha (rig-a): one rig's view");
+    seen.length = 0;
+    for (const extra of [["--refresh"], ["--all-hosts"], ["--hosts", "b"]]) {
+      expect((await run(["status", "--rig", "alpha", ...extra], runningDeps(port))).exitCode).toBe(1);
+    }
+    expect(seen).toEqual([]);
   });
 
   it("accounts --provider passes the filter as a query param and --json emits the block", async () => {
@@ -807,6 +828,18 @@ describe("rig provider assign (#3625 slices 2 and 3: the plan, and applying it)"
       "This plan is on vm-a. To apply it from this machine: rig provider assign fleet --provider codex --account team --host vm-a --apply --plan <the digest above>"]);
     expect(argvs.at(-1)).toEqual(["rig", "provider", "assign", "fleet", "--provider", "codex", "--account", "team"]);
     expect(await runOn(["assign", "fleet", "--provider", "codex", "--account", "team", "--host", "vm-a", "--json"])).toEqual([]);
+  });
+
+  it("status --rig with --host asks that machine for the same rig", async () => {
+    const argvs: Array<readonly string[]> = [];
+    const remote = { host: { hostRegistryLoader: () => ({ ok: true as const, registry: { hosts: [{ id: "vm-a", transport: "ssh" as const, target: "vm-a.local" }] } }),
+      crossHostRun: async (_h: unknown, argv: readonly string[]) => { argvs.push(argv); return { ok: true as const, failedStep: "none" as const, stdout: "", stderr: "", remoteExitCode: 0 }; },
+      selfHostId: async () => undefined } } as never;
+    const origLog = console.log, origErr = console.error;
+    console.log = () => {}; console.error = () => {};
+    try { await providerCommand(runningDeps(1), remote).parseAsync(["node", "rig", "status", "--rig", "alpha", "--host", "vm-a"]); }
+    finally { console.log = origLog; console.error = origErr; process.exitCode = undefined; }
+    expect(argvs).toEqual([["rig", "provider", "status", "--rig", "alpha"]]);
   });
 
   it("a connection lost after the apply was sent is an unknown outcome; one refused before it left is a plain failure", async () => {

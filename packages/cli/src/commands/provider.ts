@@ -102,6 +102,8 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
     const bindings = (m["bindings"] as Array<Record<string, unknown>>) ?? [];
     const signals = (m["signals"] as Array<Record<string, unknown>>) ?? [];
     const readAsOf = (m["asOf"] as string) ?? "";
+    const scope = m["scope"] as Record<string, unknown> | undefined;
+    if (scope) console.log(`RIG ${scope["rigName"]} (${scope["rigId"]}): ${scope["note"]}`);
 
     console.log("ACCOUNTS");
     for (const a of accounts) {
@@ -475,9 +477,19 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
     else renderAcrossHosts(view);
   }
 
+  // #2771: a daemon that applied ?rig= names the scope. One that predates it answers for every rig: print none of it.
+  function ignoredRig(data: Record<string, unknown>): boolean {
+    if (data["scope"]) return false;
+    console.error("This daemon predates --rig and answered for every rig, so nothing is printed. Restart it on this version, or run without --rig.");
+    process.exitCode = 1;
+    return true;
+  }
+
+  const RIG_OPTION_HELP = "Only this rig's view (rig name or id); it narrows the output and isn't a security boundary";
+
   // Shared daemon-backed read for the FILTERED blocks: --json verbatim, human = pretty JSON (§3
   // allows pretty JSON for the filtered blocks; only `status` gets the projection).
-  async function read(path: string, json: boolean | undefined, label: string): Promise<void> {
+  async function read(path: string, json: boolean | undefined, label: string, rig?: string): Promise<void> {
     const client = await getClient(getDeps());
     if (!client) {
       process.exitCode = 1;
@@ -485,18 +497,23 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
     }
     const res = await client.get<Record<string, unknown>>(path);
     if (handleHttpError(res, `read provider ${label}`)) return;
+    if (rig !== undefined && ignoredRig(res.data)) return;
     console.log(json ? JSON.stringify(res.data) : JSON.stringify(res.data, null, 2));
   }
 
   cmd
     .command("status")
-    .description("The whole four-block provider read model (accounts, bindings, signals), with each seat's account assignment")
+    .description("The whole four-block provider read model (accounts, bindings, signals), with each seat's account assignment; --rig narrows it to one rig")
     .addHelpText("after", `
 Each Claude and Codex seat whose rig has an assignment (rig provider assign) is shown against it: follows (configured as
 the assigned account, or still as its apply left it), override (its own choice of another account), or not applied yet,
 with its last applied result. In --json this is assignment on each bindings row, and on each seatAccounts row when usage
 windows are on. Configured and applied are what the seat's next launch uses and what an apply reported, not proof of the
-login a running session uses.`)
+login a running session uses.
+
+--rig shows one rig's seats, their configured Codex accounts and the signals tied to them. It leaves out what spans rigs
+(host usage, usage windows and cross-seat summaries), so it can't be combined with --refresh, --all-hosts or --hosts.`)
+    .option("--rig <rig>", RIG_OPTION_HELP)
     .option("--json", "Output as parseable JSON")
     .option("--refresh", "First read the Codex login's usage windows and the Claude login's identity natively (up to 35 s here, 75 s with --all-hosts/--hosts; provider.usage_windows is off by default: rig config set provider.usage_windows true)")
     .option("--provider <p>", "With --refresh, read only this provider (codex|claude)")
@@ -505,9 +522,14 @@ login a running session uses.`)
     .option("--all-hosts", "Usage windows across every registered host, as each host already holds them (off by default: rig config set provider.usage_windows true)")
     .option("--hosts <ids>", "Like --all-hosts, for these registered hosts (comma-separated); this host is always included, so --hosts b --refresh also reads this daemon")
     .option("--host <id>", "Run this status on that registered machine over its SSH entry, with the same output and --json")
-    .action(async (opts: { json?: boolean; refresh?: boolean; provider?: string; allHosts?: boolean; hosts?: string; claudeTokenFile?: string; credentialLabel?: string; host?: string }) => {
+    .action(async (opts: { json?: boolean; refresh?: boolean; provider?: string; allHosts?: boolean; hosts?: string; claudeTokenFile?: string; credentialLabel?: string; host?: string; rig?: string }) => {
       if (opts.provider !== undefined && opts.provider !== "codex" && opts.provider !== "claude") {
         console.error(`--provider must be codex or claude (got ${opts.provider})`);
+        process.exitCode = 1;
+        return;
+      }
+      if (opts.rig !== undefined && (opts.refresh || opts.allHosts || opts.hosts !== undefined)) {
+        console.error("--rig leaves out usage windows, which span rigs: drop --refresh, --all-hosts and --hosts, or run them without --rig.");
         process.exitCode = 1;
         return;
       }
@@ -522,7 +544,7 @@ login a running session uses.`)
           process.exitCode = 1; return;
         }
         // A read: a lost connection is a plain failure, since it changes nothing there.
-        return onHost(opts.host, ["provider", "status", ...(opts.refresh ? ["--refresh"] : []), ...(opts.provider ? ["--provider", opts.provider] : []),
+        return onHost(opts.host, ["provider", "status", ...(opts.rig !== undefined ? ["--rig", opts.rig] : []), ...(opts.refresh ? ["--refresh"] : []), ...(opts.provider ? ["--provider", opts.provider] : []),
           ...(opts.json ? ["--json"] : [])], { json: opts.json });
       }
       if (tokenSelected) console.error("Claude token usage refresh spends one model turn; timeout or refusal does not prove no allowance was consumed.");
@@ -582,27 +604,30 @@ login a running session uses.`)
         }
         process.exitCode = undefined;
       }
-      const res = await client.get<Record<string, unknown>>("/api/provider/status");
+      const res = await client.get<Record<string, unknown>>(`/api/provider/status${opts.rig !== undefined ? `?rig=${encodeURIComponent(opts.rig)}` : ""}`);
       if (handleHttpError(res, "read provider status")) return;
+      if (opts.rig !== undefined && ignoredRig(res.data)) return;
       if (refreshExit > 0) process.exitCode = refreshExit;
       if (opts.json) console.log(JSON.stringify(res.data));
       else renderStatusHuman(res.data);
     });
 
   for (const block of ["accounts", "bindings", "signals"] as const) {
-    cmd
+    const sub = cmd
       .command(block)
       .description(`The ${block} block of the provider read model`)
       .option("--json", "Output as parseable JSON")
       .option("--provider <p>", "Filter by provider (codex|claude)")
       .option("--account <a>", "Filter by account ref")
-      .action(async (opts: { json?: boolean; provider?: string; account?: string }) => {
+      .action(async (opts: { json?: boolean; provider?: string; account?: string; rig?: string }) => {
         const qs = new URLSearchParams();
         if (opts.provider) qs.set("provider", opts.provider);
         if (opts.account) qs.set("account", opts.account);
+        if (opts.rig !== undefined) qs.set("rig", opts.rig);
         const q = qs.toString();
-        await read(`/api/provider/${block}${q ? `?${q}` : ""}`, opts.json, block);
+        await read(`/api/provider/${block}${q ? `?${q}` : ""}`, opts.json, block, opts.rig);
       });
+    if (block === "signals") sub.option("--rig <rig>", RIG_OPTION_HELP);
   }
 
   cmd

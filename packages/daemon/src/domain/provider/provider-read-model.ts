@@ -6,12 +6,22 @@
 
 import type {
   BindingAnomaly,
+  BindingSeatAccount,
   FourBlockReadModel,
   ProviderAccount,
   ProviderBinding,
   ProviderSignal,
   SameAccountOnNSeatsAnomaly,
+  SeatAccountConfiguration,
+  SeatAssignment,
+  SeatConfiguredAccount,
 } from "./provider-types.js";
+
+const RIG_VIEW_NOTE =
+  "one rig's view, not a security boundary. Left out: host usage, usage allowances and cross-seat summaries, which span rigs; "
+  + "and readings that can't be tied to this rig's seats. A Codex account signal or account row is included by these seats' "
+  + "configured account, which other rigs may use too.";
+const WITHHELD_DETAIL = "withheld from the rig view: the stored text names a seat outside this rig";
 
 /**
  * A collected seat↔account fact — a discriminated bound/unbound union over the honest field
@@ -87,5 +97,88 @@ export function assembleFourBlock(input: AssembleInput): FourBlockReadModel {
     bindings,
     signals, // preserved unchanged
     asOf,
+  };
+}
+
+/**
+ * #2771: the model as one rig's view. Pure. `rigIds[i]` is the rig of `bindings[i]` (and of `seatAccounts[i]`), so seats
+ * are selected by rig id: two rigs can share a name, and so their session names. Signals carry no rig id, so a session
+ * name another rig's seat also has attributes nothing to this one.
+ */
+export function scopeReadModelToRig(model: FourBlockReadModel, rigIds: string[], rig: { id: string; name: string }): FourBlockReadModel {
+  const inRig = (_row: unknown, i: number) => rigIds[i] === rig.id;
+  const outside = new Set(model.bindings.filter((b, i) => !inRig(b, i)).map((b) => b.seatSession));
+  const mine = model.bindings.filter(inRig);
+  const attributable = mine.filter((b) => !outside.has(b.seatSession));
+  const sessions = new Set(attributable.map((b) => b.seatSession));
+  const accountIds = new Set(attributable.flatMap((b) => (b.accountId === null ? [] : [b.accountId])));
+  const foreign = [...outside].filter((s) => !mine.some((b) => b.seatSession === s));
+  const namesForeignSeat = (text: string) =>
+    foreign.some((s) => new RegExp(`(?<![\\w@-])${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w@-])`).test(text));
+  // Stored switch and restart results say "in rig <id>" or "in rig <name> (<id>)", also for seats since removed.
+  const namesForeignRig = (text: string) =>
+    [...text.matchAll(/\bin rig ([\w-]+)(?: \(([\w-]+)\))?/g)].some(([, named, id]) =>
+      (named !== rig.id && named !== rig.name) || (id !== undefined && id !== "archived" && id !== rig.id));
+  const scopeAssignment = (a: SeatAssignment): SeatAssignment => {
+    const intended = a.intended?.requestedBy && !mine.some((b) => b.seatSession === a.intended!.requestedBy)
+      ? { ...a.intended, requestedBy: "a seat not currently listed in this rig" } : a.intended;
+    let applied = a.applied;
+    const stored = `${applied?.detail}\n${applied?.recovery ?? ""}`;
+    if (applied && (namesForeignSeat(stored) || namesForeignRig(stored))) {
+      const { recovery: _withheld, ...rest } = applied;
+      applied = { ...rest, detail: WITHHELD_DETAIL };
+    }
+    return { ...a, intended, applied };
+  };
+  // The Codex seat registry is keyed by session name alone, so a row for a shared name may be the other rig's seat's.
+  const otherRigsRow = (session: string, configured?: SeatAccountConfiguration) =>
+    outside.has(session) && configured?.source === "registry";
+  const UNATTRIBUTED = { source: "unknown" as const, reason: "the registry row for this session name can't be tied to this rig's seat" };
+  // An assignment compared against such a row (state, override) derives from it, so it goes with the row.
+  const assignmentOf = (row: { assignment?: SeatAssignment }, unattributed: boolean) =>
+    !row.assignment || (unattributed && row.assignment.intended) ? {} : { assignment: scopeAssignment(row.assignment) };
+  const bindingOf = ({ assignment, ...b }: ProviderBinding & BindingSeatAccount): ProviderBinding & BindingSeatAccount => {
+    const unattributed = otherRigsRow(b.seatSession, b.configured);
+    const seen = {
+      ...b,
+      ...(unattributed ? { configured: UNATTRIBUTED } : {}),
+      ...assignmentOf({ assignment }, unattributed),
+    };
+    return outside.has(b.seatSession)
+      ? { ...seen, accountId: null, boundAt: null, bindingSource: null, anomalies: [] }
+      : { ...seen, anomalies: b.anomalies.filter((an) => an.kind !== "same_account_on_n_seats") } as ProviderBinding & BindingSeatAccount;
+  };
+  const seatAccountOf = ({ assignment, registryNotes, observed, ...row }: SeatConfiguredAccount): SeatConfiguredAccount => {
+    const shared = outside.has(row.seatSession);
+    const unattributed = otherRigsRow(row.seatSession, row.configured);
+    // A shared name's notes come from that registry row or count the seats that share it, in whichever rig.
+    const notes = shared ? [] : (registryNotes ?? []).map((n) =>
+      n.startsWith("registry row names rig ") ? "registry row names a rig other than this seat's" : n);
+    const { differsFrom: _otherSeats, note, ...seen } = observed ?? {};
+    return {
+      ...row,
+      ...(unattributed ? { configured: UNATTRIBUTED } : {}),
+      ...(notes.length ? { registryNotes: notes } : {}),
+      // differsFrom names other seats; a withheld note counts them.
+      ...(!observed ? {} : {
+        observed: observed.withheld && shared ? { ...seen, note: "observation withheld: this session name can't be tied to one seat" }
+          : observed.differsFrom ? seen : observed,
+      }),
+      ...assignmentOf({ assignment }, unattributed),
+    };
+  };
+
+  // hostUsage and usage are left off by construction: both aggregate across rigs.
+  return {
+    accounts: model.accounts.filter((a) => accountIds.has(a.accountId)),
+    bindings: mine.map(bindingOf),
+    signals: model.signals.filter((s) => s.seatSession !== undefined
+      ? sessions.has(s.seatSession)
+      : s.accountRef !== undefined && accountIds.has(s.accountRef)),
+    asOf: model.asOf,
+    ...(model.seatAccounts ? {
+      seatAccounts: model.seatAccounts.filter(inRig).map(seatAccountOf),
+    } : {}),
+    scope: { rigId: rig.id, rigName: rig.name, note: RIG_VIEW_NOTE },
   };
 }
