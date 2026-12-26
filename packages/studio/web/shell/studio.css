@@ -1126,3 +1126,6 @@ openrig-shell[narrow] .v2a-chint{display:none}
 /* A phone on its side leaves ~175-190 px above the keyboard: the bar and the footer took it all and the terminal got one row or none, menu
    and all. There, while the keyboard is up, they step aside (they're back when it goes down); the terminal, the keys and the composer stay. */
 @media (max-height: 500px){ .v2a-term[data-kbfit] :is(.v2a-termbar,.in){display:none} }
+/* And while the person types in the terminal itself (its own input has the focus), the composer steps aside too, so the terminal gets its
+   rows. It's back as soon as the focus leaves the terminal (the keyboard goes down, or Watch). */
+@media (max-height: 500px){ .v2a-term[data-kbfit]:has(#tv:focus-within) :is(.v2a-compose,#tcsaid){display:none} }

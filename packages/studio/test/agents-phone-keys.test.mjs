@@ -166,6 +166,10 @@ test("a phone on its side with the keyboard up: the bar and the footer step asid
   assert.ok(short, "while the keyboard is up on a short screen, the bar and the footer are hidden");
   assert.ok(Number(short[1]) >= 430 && Number(short[1]) < 568, "every phone on its side, never one upright (an SE stands 568-667 tall)");
   assert.doesNotMatch(short[0], /v2a-keys|v2a-compose|#tv/, "the terminal, the keys and the composer stay");
+  // While the terminal's own input has the focus, the composer steps aside as well; with the focus in the composer, it stays.
+  const typingHere = css.match(/@media \(max-height: (\d+)px\)\{ \.v2a-term\[data-kbfit\]:has\(#tv:focus-within\) :is\(\.v2a-compose,#tcsaid\)\{display:none\} \}/);
+  assert.ok(typingHere, "the composer steps aside only while the terminal has the focus");
+  assert.equal(typingHere[1], short[1], "on the same short screens");
 });
 
 // ---- the connection's one door -----------------------------------------------------------------------------------------------------------
