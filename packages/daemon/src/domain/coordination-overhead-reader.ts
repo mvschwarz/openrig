@@ -73,7 +73,7 @@ export const OVERHEAD_METHOD = Object.freeze({
     "Codex seats use the same rules, their shell commands included, with lower per-call accuracy; read their numbers as rough.",
     "It measures cost, not usefulness: coordination that prevents rework still counts as coordination.",
     "A prompt queued while an agent is busy doesn't start a new turn; the reply to it counts with the turn it arrived in.",
-    "One difference from the reference rules: no operator's private folder is treated as scratch, so writes there count as production.",
+    "Unlike the method's reference implementation, no person's private notes folder is treated as scratch, so writes there count as production.",
   ]),
 });
 

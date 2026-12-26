@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   bashKinds, classifyTrigger, createClaudeTranscriptParser, createCodexRolloutParser, resolveTurn, sharesOf, tallyTurns, toolKinds,
-  writeTargetKind, codexShellCommand, type OverheadTurn, type ResolveMode, type ScriptMode,
+  writeTargetKind, codexShellCommand, ownClass, type OverheadTurn, type ResolveMode, type ScriptMode,
 } from "../src/domain/coordination-overhead.js";
 import { claudeTranscript, codexRollout } from "./helpers/overhead-fixtures.js";
 
@@ -83,7 +83,8 @@ describe("coordination overhead — what one action counts as", () => {
     expect(bashKinds("git -c user.name=x commit -m y")).toEqual(["prod"]);
     expect(bashKinds("git --no-pager -C repo push")).toEqual(["prod"]);
     expect(bashKinds("git -C repo status")).toEqual(["read"]);
-    expect(bashKinds("python3 - <<PY\nimport os; os.system('git -C r commit -m x')\nPY")).toEqual(["script_prod"]);
+    // A script whose only write is a git commit behind a global option (no other write marker): production only through the git rule.
+    expect(bashKinds("bash <<'SH'\ngit -C r commit -m x\nSH")).toEqual(["script_prod"]);
   });
 
   it("rules v2: a source file is work whatever its name; orientation is a restore, recap, memory or handover document", () => {
@@ -110,6 +111,24 @@ describe("coordination overhead — what one action counts as", () => {
     expect(kindsOf({ type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "rig send a@b hi" }) })).toEqual({ coord_msg: 1 });
     expect(kindsOf({ type: "function_call", name: "shell", arguments: JSON.stringify({ command: ["bash", "-lc", "git push"] }) })).toEqual({ prod: 1 });
     expect(kindsOf({ type: "local_shell_call", action: { command: ["ls", "-la"] } })).toEqual({ read: 1 });
+    // A patch applied through the shell is production, whatever text the patch carries (as Codex's patch tool already is): a doc edit
+    // that mentions `rig send` is an edit, not a message.
+    const patch = "*** Begin Patch\n*** Update File: docs/a.md\n@@\n-x\n+rig send peer@team hi\n*** End Patch";
+    const callOf = (payload: Record<string, unknown>) => {
+      const p = createCodexRolloutParser();
+      p.feed(JSON.stringify({ type: "response_item", payload }));
+      p.feed(JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 }, total_token_usage: { total_tokens: 9 } } } }));
+      return p.turns[0]!.calls[0]!;
+    };
+    for (const payload of [
+      { type: "function_call", name: "shell", arguments: JSON.stringify({ command: ["apply_patch", patch] }) },
+      { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: `apply_patch <<'EOF'\n${patch}\nEOF` }) },
+      { type: "local_shell_call", action: { command: ["apply_patch", patch] } },
+    ]) {
+      const call = callOf(payload);
+      expect(call.kinds.prod).toBe(1);
+      for (const mode of ["hint", "allprod", "neutral"] as const) expect(ownClass(call, mode)).toBe("P");
+    }
     expect(kindsOf({ type: "function_call", name: "shell", arguments: "{}" })).toEqual({ script_read: 1 });
   });
 

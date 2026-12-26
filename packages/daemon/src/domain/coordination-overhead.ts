@@ -84,7 +84,7 @@ const GH_READ_SUB = words("view list diff checks status search browse");
 const PROD_WORDS = words(`npm pnpm yarn bun npx node pytest vitest jest cargo go make tsc uv pip pip3 brew launchctl systemctl docker podman
 open kill pkill killall mkdir cp mv rm touch chmod chown ln tee install tar unzip zip gzip gunzip rsync scp xcodebuild swift swiftc
 tmux screen osascript defaults plutil codesign hdiutil diskutil mount umount cloudflared wrangler vercel supabase terraform kubectl
-helm ansible ffmpeg magick convert sips patch dd truncate base64 gpg openssl security`);
+helm ansible ffmpeg magick convert sips patch apply_patch applypatch dd truncate base64 gpg openssl security`);
 const SCRIPT_WORDS = words("python python3 ruby perl bash sh zsh deno lua php java");
 const COORD_MSG_Q = words("create handoff handoff-and-complete update block resolve claim unclaim reply ack route forward close done");
 const COORD_ORIENT = words("whoami context skill compact-plan config help version doctor recap");
