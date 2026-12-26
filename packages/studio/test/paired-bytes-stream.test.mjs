@@ -6,14 +6,17 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { pipeBody, fetchBytesBegun } from "../server/host.mjs";
 
-const slowBody = (pieces, gapMs) => new ReadableStream({
+/** A body sent in pieces that fails, as a real fetch's body does, when its fetch's signal aborts. */
+const slowBody = (pieces, gapMs, signal) => new ReadableStream({
   n: 0,
-  async pull(c) { if (this.n >= pieces) return c.close(); if (this.n++ > 0) await new Promise((r) => setTimeout(r, gapMs)); c.enqueue(new Uint8Array(1024)); },
+  start(c) { signal?.addEventListener("abort", () => { try { c.error(signal.reason); } catch { /* already closed */ } }, { once: true }); },
+  async pull(c) { if (this.n >= pieces) return c.close(); if (this.n++ > 0) await new Promise((r) => setTimeout(r, gapMs)); if (!signal?.aborted) c.enqueue(new Uint8Array(1024)); },
 });
 
 test("the fetch for a file's bytes has a deadline for the answer to begin, not for the whole body", async () => {
   // Headers at once, then a body that takes ~300 ms: longer than the 100 ms deadline, and it still arrives whole.
-  const steady = async (_u, init) => { const signal = init.signal; return new Response(slowBody(7, 50), { status: 206, headers: { "content-type": "video/mp4" } }); };
+  // The body honours its fetch's abort, so a deadline that still covered the whole body would fail this read.
+  const steady = async (_u, init) => new Response(slowBody(7, 50, init.signal), { status: 206, headers: { "content-type": "video/mp4" } });
   const r = await fetchBytesBegun(steady, "http://core/api/files/asset?x", {}, 100);
   assert.equal(r.status, 206);
   assert.equal((await r.arrayBuffer()).byteLength, 7 * 1024);
