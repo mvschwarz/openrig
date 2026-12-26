@@ -29,7 +29,7 @@ import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddre
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, permissionAlertDelayState, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -3187,7 +3187,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         (await import("./domain/policies/delivery-deferral.js")).makeDeliveryDeferralPolicy({
           jobsRepo: watchdogJobsRepoInstance,
           queueRepo: queueRepoInstance,
-          deliverInterrupt: async (qitemId: string, notificationKey: string) => {
+          deliverInterrupt: async (qitemId: string, notificationKey: string, opts?: { permissionAlertDelay?: { person: string } }) => {
             const dispatch = lateGatewayDispatch.fn;
             const row = queueRepoInstance.getById(qitemId);
             if (!dispatch || !row) return { ok: false };
@@ -3195,11 +3195,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // the EPISODE key riding through to the Slice 14 receipt.
             const { buildDeferralFirePayload } = await import("./domain/gateway/operator-delivery-engine.js");
             const { OUTBOUND_OP } = await import("./domain/gateway/slack/outbound-driver.js");
-            const payload = buildDeferralFirePayload(row, notificationKey);
+            const payload = buildDeferralFirePayload(row, notificationKey, opts);
             // v3: durable episode-stable identity — replay and re-dispatch converge.
             const res = dispatch(OUTBOUND_OP, String(payload["destinationSession"] ?? ""), payload, { decisionId: `deferral:${notificationKey}` });
             return { ok: res.ok };
           },
+          // #5234: a person's permission-alert delay posts nothing when the ladder's record shows the prompt answered. A
+          // seat that reads clear at the delay's end waits up to one wake-retry interval (the ladder's pass) for that record.
+          permissionAlertState: (check) => permissionAlertDelayState(queueRepoInstance, check, (resolveWakeRetryIntervalSeconds() + 60) * 1000),
         }),
         (await import("./domain/policies/delivery-digest-flush.js")).makeDeliveryDigestFlushPolicy({
           queueRepo: queueRepoInstance,

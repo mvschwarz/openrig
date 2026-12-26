@@ -69,6 +69,7 @@ import {
   type DeliveryDecision,
 } from "../delivery-rules-engine.js";
 import { armDeliveryDeferral } from "../../policies/delivery-deferral.js";
+import { permissionPromptOccupants } from "../../queue-wake-ladder.js";
 import { confirmReleaseAtPost, currentAskVerdict, holdForQuiet, noteQuietUnreadable } from "../../policies/quiet-release.js";
 import { noteRePresentNotPosted, noteRePresentUnconfirmed, rePresentMarks, RE_PRESENT_DECISION_PREFIX, type RePresentUnconfirmed } from "./open-asks.js";
 import { quietHoldFor } from "../human-quiet-windows.js";
@@ -458,6 +459,9 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
     const human = reg.entities.find((e) => e.entityId === local);
     if (!human) return null;
     const escalation = p.humanIntent !== "update" && isEscalationClass(p.tags);
+    // #5234: the person's own delay applies only to OpenRig's alert that a seat waits at a permission prompt.
+    const permissionAlertDelayMinutes = human.prefs.permissionAlertDelayMinutes;
+    const delayed = escalation && permissionAlertDelayMinutes !== undefined && permissionPromptOccupants(p.tags).length > 0;
     let quiet: ReturnType<typeof quietHoldFor>;
     let quietUnreadable: string | undefined;
     try {
@@ -481,6 +485,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         minimumLevelThatInterrupts: cfg.minimumLevelThatInterrupts,
       },
       quiet,
+      ...(delayed ? { permissionAlertDelayMinutes } : {}),
     });
     if (quietUnreadable === undefined || escalation || (decision.outcome !== "interrupt" && decision.outcome !== "notify")) return decision;
     return { ...decision, outcome: "notify", mention: false, quietUnreadable };
@@ -774,7 +779,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
           // registered humans; the dial pair remains only for the null degrade.
           if ((p as { deliveryDigestPost?: boolean }).deliveryDigestPost) return undefined; // notify-class aggregate, never a mention
           if ((p as { quietRelease?: boolean }).quietRelease) return undefined; // releasing a quiet hold: posted, never a mention
-          const fire = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true;
+          // A person's permission-alert delay (#5234) posts at the loudness their settings decide now (off never mentions),
+          // not with the away deferral's promised mention.
+          const fire = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true
+            && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay !== true;
           // At post time the decision was just made; if it can't be re-read now, no mention. Quiet hours that can't be read
           // never mention a routine ask (the decision says so).
           let decision: DeliveryDecision | null;
@@ -964,7 +972,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         let ruled: DeliveryDecision | null = null;
         try { ruled = p.qitemId ? decideForPayload(p, { pastUnreadableQuiet: false }) : null; } catch { ruled = null; }
         if (ruled) {
-          if (ruled.outcome === "interrupt" && ruled.deferMinutes === undefined) return "interrupt";
+          // A permission-alert delay's post (#5234) is the decided interrupt itself, not a later notify.
+          const delayedPost = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true
+            && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true;
+          if (ruled.outcome === "interrupt" && (ruled.deferMinutes === undefined || delayedPost)) return "interrupt";
           if (ruled.outcome === "digest") return "digest";
           return "notify";
         }
@@ -1147,9 +1158,12 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         return targetDeliver(decision);
       }
     }
-    // The decision-resolved notice is written at closure, so a closed row is its normal case.
+    // The decision-resolved notice is written at closure, so a closed row is its normal case. A person's permission-alert
+    // delay (#5234) still owes a try that went in after its alert closes, and only its posted receipt ends that delay, so
+    // its fire goes on to the receipt check below.
     if (replayedAtStart.has(decision.decisionId) && p.qitemId && p.ownerNotificationKind !== "human-decision-resolved"
-      && !(p as { deliveryDigestPost?: boolean }).deliveryDigestPost) {
+      && !(p as { deliveryDigestPost?: boolean }).deliveryDigestPost
+      && !(p.deliveryDeferralFire === true && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true)) {
       const state = opts.queueRepo.getById(p.qitemId)?.state;
       if (state && !isBlockerLive(state)) {
         dropStaleNotification(p, state);
@@ -1381,12 +1395,14 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
             entityId: (p.destinationSession ?? "").split("@")[0] ?? "unknown",
             minutes: ruled.deferMinutes,
             notificationKey: episodeKey,
+            // #5234: the person's permission-alert delay, bound to the seat occupants whose prompts this alert carries now.
+            ...(ruled.permissionAlertDelay ? { permissionAlertDelay: { occupants: permissionPromptOccupants(p.tags) } } : {}),
           });
         } catch (e) {
           log(`deferral arm failed for ${p.qitemId}: ${(e as Error).message} — falling through to immediate notify-class delivery (fail-loud beats silent loss)`);
           return targetDeliver(decision);
         }
-        outboundSeen.mark(episodeKey, "interrupt-deferred");
+        outboundSeen.mark(episodeKey, ruled.permissionAlertDelay ? "permission-alert-delayed" : "interrupt-deferred");
         releaseRef(p.qitemId);
         return { ok: true as const };
       }

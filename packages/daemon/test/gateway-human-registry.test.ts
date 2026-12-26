@@ -327,6 +327,22 @@ describe("A3 pt2 — hardening (r1 pooled notes)", () => {
   it("rejects an unknown key inside prefs (awya: typo)", () => {
     expect(validateHumanFragment(fragment({ prefs: { deliveryClass: "B", awya: true } as unknown as HumanFragment["prefs"] })).ok).toBe(false);
   });
+  it("prefs.permissionAlertDelayMinutes (#5234) is a whole number of minutes, 1 or more, with no upper limit, and absent by default", () => {
+    const withDelay = (permissionAlertDelayMinutes: unknown) =>
+      validateHumanFragment(fragment({ prefs: { deliveryClass: "B", permissionAlertDelayMinutes } as unknown as HumanFragment["prefs"] }));
+    for (const ok of [1, 10, 60, 90, 1440]) {
+      const r = withDelay(ok);
+      expect(r.ok, String(ok)).toBe(true);
+      if (r.ok) expect(r.fragment.prefs).toEqual({ deliveryClass: "B", permissionAlertDelayMinutes: ok });
+    }
+    for (const bad of [0, 2.5, -1, "10", null, true]) {
+      const r = withDelay(bad);
+      expect(r.ok, String(bad)).toBe(false);
+      if (!r.ok) expect(r.error).toContain("permissionAlertDelayMinutes must be a whole number of minutes, 1 or more");
+    }
+    const plain = validateHumanFragment(fragment());
+    expect(plain.ok && plain.fragment.prefs).toEqual({ deliveryClass: "B" });
+  });
   it("rejects an unknown key inside a connectorBinding", () => {
     expect(validateHumanFragment({ ...fragment(), connectorBindings: [{ kind: "slack", connectorRef: "x", secretsRef: "v", role: "primary", bogus: 1 }] }).ok).toBe(false);
   });
