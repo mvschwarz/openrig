@@ -80,6 +80,10 @@ describe("/api/gateway/human/:id/notes", () => {
     const mine = await (await as("maya@external", { text: "- Mine.\n" })).json();
     await as("maya@external", { of: mine.revision }, "POST", "/human/maya/notes/undo");
     expect((await (await app.request("/human/maya/notes")).json()).last.reason).toBe("Undid Maya's own edit.");
+    // Undoing that undo says so, never "Undid: Undid …".
+    const undone = await (await app.request("/human/maya/notes")).json();
+    await as("maya@external", { of: undone.revision }, "POST", "/human/maya/notes/undo");
+    expect((await (await app.request("/human/maya/notes")).json()).last.reason).toBe("Undid an undo.");
   });
 
   it("a distill writes the notes and tells the person once, as an update in Needs you that names the change", async () => {
