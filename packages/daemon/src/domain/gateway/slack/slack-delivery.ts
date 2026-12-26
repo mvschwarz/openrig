@@ -667,18 +667,20 @@ function withoutThens(q: DeliveryPart): DeliveryPart {
 }
 
 function splitIntoParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decisionId: string, recorded?: DeliveryPlan): { parts: DeliveryPart[]; plan: DeliveryPlan } {
-  // An option's then gives way here too: a plan made without them is replayed without them, and a brief that can't be split with
-  // them (more messages than one ask may post, or no room left for its body) is planned again without them, refused only if even
+  // An option's then gives way here too, as in one message: a plan made without them is replayed without them. They're kept only when
+  // the brief splits with them and the message with the buttons carries as much of the brief as without them, so no brief text
+  // moves to a later reply (a person may answer before reading those). Otherwise it's planned without them, refused only if even
   // that can't fit.
   if (recorded?.labelsOnly) return { ...planParts(opts, withoutThens(q), decisionId, { ...recorded, labelsOnly: undefined }), plan: recorded };
   const bare = withoutThens(q);
   if (recorded || bare === q) return planParts(opts, q, decisionId, recorded);
+  const labelsOnly = planParts(opts, bare, decisionId);
   try {
-    return planParts(opts, q, decisionId);
+    const withThens = planParts(opts, q, decisionId);
+    if ((withThens.plan.body?.[0] ?? 0) >= (labelsOnly.plan.body?.[0] ?? 0)) return withThens;
   } catch (err) {
     if (!(err instanceof HumanMessageShapeError)) throw err;
   }
-  const labelsOnly = planParts(opts, bare, decisionId);
   return { parts: labelsOnly.parts, plan: { ...labelsOnly.plan, labelsOnly: true } };
 }
 
