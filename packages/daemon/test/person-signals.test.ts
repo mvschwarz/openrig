@@ -81,6 +81,18 @@ describe("a person's signals", () => {
     expect(read.cards.map((c) => c.title)).toEqual(["Old but touched since"]);
   });
 
+  it("counts only cards someone brought them: not their own rows, a stuck-sweep finding, or the update saying their notes changed", async () => {
+    const f = fixture();
+    await f.ask("Refund over $500");
+    const make = (source: string, summary: string, tags: string[]) => f.repo.create({ sourceSession: source, destinationSession: PERSON,
+      body: "b", summary, humanIntent: "update", evidenceRef: "/fixture", tags, nudge: false });
+    await make(PERSON, "Checked on qitem-human-answer-x: its owner couldn't be woken", ["stuck-sweep-finding", "recovery-for:qitem-human-answer-x"]);
+    await make("operator-agent@kernel", "Checked on qitem-y: nobody picked it up", ["stuck-sweep-finding"]);
+    await make("operator-agent@kernel", "I'll group routine build updates into one a day", ["person-notes", "person-notes-revision:abc123"]);
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    expect(read.ok && read.cards.map((c) => c.title)).toEqual(["Refund over $500"]);
+  });
+
   it("refuses an id that isn't a person id", () => {
     const f = fixture();
     expect(personSignals(f.db, "../x", { since: "2026-12-01T00:00:00.000Z", now: f.now })).toMatchObject({ ok: false });

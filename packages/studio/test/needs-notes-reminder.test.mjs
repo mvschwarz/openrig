@@ -17,7 +17,9 @@ test("registers through the skill's own setup, as Studio; says when it was alrea
   const skill = async (file, args) => { calls.push([file, ...args]); return { code: 0, out: JSON.stringify({ ok: true, jobId: "job-1", target: "operator-agent@kernel" }), err: "" }; };
   const r = needsNotesReminder({ skill, findSkill: () => "/s/needs-notes.mjs" });
   assert.deepEqual(await r.check(), { state: "registered", jobId: "job-1" });
-  assert.deepEqual(calls, [["/s/needs-notes.mjs", "setup", "--register", "--registered-by", "openrig-studio", "--json"]]);
+  assert.deepEqual(calls, [["/s/needs-notes.mjs", "setup", "--register", "--unless-stopped", "--registered-by", "openrig-studio", "--json"]]);
+  const off = needsNotesReminder({ skill: async () => ({ code: 0, out: JSON.stringify({ ok: true, optedOut: true, jobId: "job-7" }), err: "" }), findSkill: () => "/s/x.mjs" });
+  assert.deepEqual(await off.check(), { state: "opted-out", jobId: "job-7" }, "a reminder a person stopped stays off, and Studio stops asking");
   const again = needsNotesReminder({ skill: async () => ({ code: 0, out: JSON.stringify({ ok: true, existing: true, jobId: "job-1" }), err: "" }), findSkill: () => "/s/x.mjs" });
   assert.equal((await again.check()).state, "present");
   const lines = [];

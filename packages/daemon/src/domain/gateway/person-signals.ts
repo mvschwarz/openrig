@@ -45,7 +45,9 @@ const parse = <T>(raw: unknown, fallback: T): T => {
 };
 const words = (s: unknown) => (typeof s === "string" && s.trim() ? s.trim().slice(0, WORDS_MAX) : undefined);
 
-/** The person's signals on cards created since `since`, or that they acted on since then, newest first. */
+/** The person's signals on cards created since `since`, or that they acted on since then, newest first. Only cards someone brought them:
+ *  never a row they sent themselves (a recovery notice about their own answer comes back from them), a stuck-sweep finding, or the update
+ *  telling them their notes changed (person-notes), which would otherwise teach the next distill about the notes themselves. */
 export function personSignals(db: Database.Database, personId: string, opts: { since: string; now?: Date }): PersonSignalsResult {
   if (typeof personId !== "string" || !ENTITY_ID_PATTERN.test(personId)) return { ok: false, code: "bad_id", error: `"${personId}" isn't a person id` };
   if (!Number.isFinite(Date.parse(opts.since))) return { ok: false, code: "bad_since", error: `"${opts.since}" isn't a time` };
@@ -54,9 +56,11 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   const address = `${personId}@external`;
   const rows = db.prepare(`SELECT qitem_id, summary, source_session, human_intent, human_questions, human_answers, tags, state, closure_reason,
       ts_created, ts_updated FROM queue_items
-    WHERE destination_session = ? AND (ts_created >= ? OR ts_updated >= ?
+    WHERE destination_session = ? AND source_session != ?
+      AND (tags IS NULL OR (tags NOT LIKE '%"person-notes"%' AND tags NOT LIKE '%"stuck-sweep-finding"%'))
+      AND (ts_created >= ? OR ts_updated >= ?
       OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?))
-    ORDER BY ts_created DESC LIMIT ?`).all(address, since, since, address, since, CARD_LIMIT + 1) as Array<Record<string, string | null>>;
+    ORDER BY ts_created DESC LIMIT ?`).all(address, address, since, since, address, since, CARD_LIMIT + 1) as Array<Record<string, string | null>>;
   const truncated = rows.length > CARD_LIMIT;
   const actsOf = db.prepare(`SELECT action_verb, acted_at, annotation, audit_notes_json FROM mission_control_actions
     WHERE qitem_id = ? AND actor_session = ? ORDER BY acted_at, rowid`);

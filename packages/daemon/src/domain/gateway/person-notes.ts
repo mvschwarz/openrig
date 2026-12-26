@@ -91,13 +91,18 @@ export interface WritePersonNotesInput {
 }
 
 function commit(personId: string, home: string, text: string, change: Omit<NotesChange, "revision" | "at">, expect: string | undefined,
-  archiveLines: (rev: string, at: string) => string[]): WritePersonNotesResult {
+  archiveLines: (rev: string, at: string) => string[], unchangedLines?: (rev: string, at: string) => string[] | null): WritePersonNotesResult {
   const now = readPersonNotes(personId, home);
   if (!now.ok) return now;
   if (expect !== undefined && expect !== now.revision) return { ok: false, code: "stale", error: "the notes changed since they were read; read them again" };
   const revision = notesRevision(text);
-  if (revision === now.revision) return { ok: true, changed: false, revision, previous: now.revision };
   const paths = personNotesPaths(personId, home);
+  if (revision === now.revision) {
+    // The notes stay as they are; observations that came with them still go in the archive (the skill: nothing worth a line yet).
+    const kept = unchangedLines?.(revision, new Date().toISOString());
+    if (kept?.length) appendArchive(paths.archive, kept);
+    return { ok: true, changed: false, revision, previous: now.revision };
+  }
   const at = new Date().toISOString();
   const earlier = now.exists || now.last
     ? [...now.history, { ...(now.last ?? { revision: now.revision, at, by: "unknown", kind: "person" as const, reason: "" }), revision: now.revision, text: now.text }]
@@ -123,7 +128,7 @@ export function writePersonNotes(personId: string, input: WritePersonNotesInput,
     `## ${at} · ${input.kind === "person" ? "edited" : "distilled"} by ${oneLine(input.by) || "unknown"} · ${rev}`,
     ...(reason ? [reason] : []),
     ...(input.archive?.trim() ? ["", input.archive.trim()] : []),
-  ]);
+  ], (rev, at) => input.archive?.trim() ? [`## ${at} · observed by ${oneLine(input.by) || "unknown"} · ${rev || "(no notes)"} (notes unchanged)`, "", input.archive.trim()] : null);
 }
 
 /** Undo one change: only the current one (`of` is its revision), back to the version before it, kept as a new version. */

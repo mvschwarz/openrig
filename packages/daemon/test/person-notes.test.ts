@@ -55,6 +55,21 @@ describe("person notes", () => {
     expect(n.ok && n.history).toEqual([]);
   });
 
+  it("the same text with observations keeps them in the archive, and still makes no new version", () => {
+    writePersonNotes("maya", { text: "same\n", by: "operator-agent@kernel", kind: "distill", reason: "first" }, home);
+    const paths = personNotesPaths("maya", home);
+    const before = readFileSync(paths.archive, "utf8");
+    const again = writePersonNotes("maya", { text: "same\n", by: "operator-agent@kernel", kind: "distill", reason: "nothing worth a line",
+      archive: "- 12-27: two nightly build updates left unread; watch." }, home);
+    expect(again).toMatchObject({ ok: true, changed: false });
+    const after = readFileSync(paths.archive, "utf8");
+    expect(after.startsWith(before)).toBe(true);
+    expect(after.slice(before.length)).toMatch(/observed by operator-agent@kernel .*\(notes unchanged\)[\s\S]*two nightly build updates left unread/);
+    const n = readPersonNotes("maya", home);
+    expect(n.ok && n.history.length).toBe(0);
+    expect(n.ok && n.last?.reason).toBe("first");
+  });
+
   it("undo of a change puts back the version before it, as a new version; only the current change can be undone", () => {
     const a = writePersonNotes("maya", { text: "before\n", by: "maya@external", kind: "person", reason: "" }, home);
     const b = writePersonNotes("maya", { text: "after\n", by: "operator-agent@kernel", kind: "distill", reason: "stop bringing PR edits" }, home);

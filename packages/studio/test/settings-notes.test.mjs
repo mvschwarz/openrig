@@ -103,3 +103,16 @@ test("editing keeps the person's words after a refused save, with why", () => {
   assert.match(h, /role="alert" data-bring-said>Your notes changed since you opened them/);
   assert.match(h, /data-bring-save/); assert.doesNotMatch(h, /data-bring-undo/, "no Undo while editing");
 });
+
+test("on this computer's own page the host acts as its configured person (actorSession): they edit and undo their own notes, nobody else's", async () => {
+  // The host's real local viewer: no signed-in actor, the configured customer seat as the actor, the pick as the view.
+  const local = (view, session = "maya@external") => ({ entityId: view, viewEntityId: view, actorEntityId: null, actorSession: session, actorLocal: true, name: view });
+  const mine = await run("GET", "/notes", { viewer: local("maya") });
+  assert.equal(mine.body.canEdit, true, "Maya at her own computer edits her own notes");
+  const saved = await run("POST", "/notes/save", { viewer: local("maya"), body: { person: "maya", text: "- Refunds over $1000.\n", expect: "abc123" } });
+  assert.equal(saved.code, 200); assert.deepEqual(saved.calls.find((c) => c[0] === "PUT")?.[3], "maya@external");
+  assert.equal((await run("POST", "/notes/undo", { viewer: local("maya"), body: { person: "maya", of: "abc123" } })).code, 200);
+  assert.equal((await run("GET", "/notes/rosa", { viewer: local("rosa") })).body.canEdit, false, "viewing as Rosa doesn't make the configured person Rosa");
+  assert.equal((await run("POST", "/notes/save", { viewer: local("rosa"), body: { person: "rosa", text: "x", expect: "" } })).code, 403);
+  assert.equal((await run("GET", "/notes", { viewer: local("maya", "human@host") })).body.canEdit, false, "Core's unattributed person is nobody's notes");
+});

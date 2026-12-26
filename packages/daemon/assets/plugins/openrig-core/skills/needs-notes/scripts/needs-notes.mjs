@@ -113,12 +113,24 @@ export function activeReminders(run = rig) {
     .map((j) => ({ jobId: j.jobId, target: j.targetSession }));
 }
 
+/** Whether a person turned the reminder off: the newest stopped needs-notes reminder was stopped with no reason (Core records
+ *  operator_stopped; this script never stops one), as Studio's Press duties read a stop. { jobId } or null; null too when unreadable. */
+export function stoppedByPerson(run = rig) {
+  let jobs; try { const d = run(["watchdog", "list", "--all", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
+  if (!Array.isArray(jobs)) return null;
+  const newest = jobs.filter((j) => j?.policy === "periodic-reminder" && j?.state !== "active" && REMINDER_SPEC.test(String(j.specYaml ?? "")))
+    .sort((a, b) => (Date.parse(b.registeredAt) || 0) - (Date.parse(a.registeredAt) || 0))[0];
+  return newest?.terminalReason === "operator_stopped" ? { jobId: newest.jobId } : null;
+}
+
 /** Make sure one daily reminder is active: { ok, existing?, jobId?, target } or { ok: false, why }. Registers nothing when one is active
- *  (whoever it names) or when the watchdog list can't be read (a second reminder would ask twice a day). */
-export function ensureReminder(run = rig, { target = null, by = null, specDir = path.join(process.env.OPENRIG_HOME || path.join(os.homedir(), ".openrig"), "needs-notes"), write = (f, t) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, t); } } = {}) {
+ *  (whoever it names) or when the watchdog list can't be read (a second reminder would ask twice a day). With unlessStopped (Studio's
+ *  check at each start), nothing either when a person stopped the last one: { ok: true, optedOut: true, jobId }. By hand, it registers. */
+export function ensureReminder(run = rig, { target = null, by = null, unlessStopped = false, specDir = path.join(process.env.OPENRIG_HOME || path.join(os.homedir(), ".openrig"), "needs-notes"), write = (f, t) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, t); } } = {}) {
   const active = activeReminders(run);
   if (active === null) return { ok: false, why: "the watchdog list couldn't be read, so nothing was registered" };
   if (active.length) return { ok: true, existing: true, jobId: active[0].jobId, target: active[0].target };
+  if (unlessStopped) { const off = stoppedByPerson(run); if (off) return { ok: true, existing: false, optedOut: true, jobId: off.jobId, target: null }; }
   let to = target;
   if (!to) { try { const v = run(["config", "get", "agents.operator_session", "--json"]); to = typeof v === "string" ? v : (v?.value ?? null); } catch { to = null; } }
   to = to || OPERATOR;
@@ -133,7 +145,7 @@ if (isMain) {
   const argv = process.argv.slice(2), flags = {}, rest = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith("--")) { const k = a.slice(2); if (["json", "register"].includes(k)) flags[k] = true; else flags[k] = argv[++i]; } else rest.push(a);
+    if (a.startsWith("--")) { const k = a.slice(2); if (["json", "register", "unless-stopped"].includes(k)) flags[k] = true; else flags[k] = argv[++i]; } else rest.push(a);
   }
   const [cmd = "gather", arg] = rest;
   if (cmd === "gather") {
@@ -143,9 +155,9 @@ if (isMain) {
   } else if (cmd === "setup") {
     if (!flags.register) { console.log(`Registers one daily reminder for the Operator: node ${SCRIPT} setup --register [--target <session>] [--registered-by <name>]`); }
     else {
-      const got = ensureReminder(rig, { target: flags.target ?? null, by: flags["registered-by"] ?? null });
+      const got = ensureReminder(rig, { target: flags.target ?? null, by: flags["registered-by"] ?? null, unlessStopped: !!flags["unless-stopped"] });
       if (flags.json) console.log(JSON.stringify(got));
-      else console.log(!got.ok ? `needs-notes: ${got.why}` : got.existing ? `The daily reminder is already set (job ${got.jobId}, for ${got.target}).` : `Registered the daily reminder for ${got.target} (job ${got.jobId}).`);
+      else console.log(!got.ok ? `needs-notes: ${got.why}` : got.optedOut ? `Someone stopped the daily reminder (job ${got.jobId}), so it stays off; run setup --register without --unless-stopped to turn it back on.` : got.existing ? `The daily reminder is already set (job ${got.jobId}, for ${got.target}).` : `Registered the daily reminder for ${got.target} (job ${got.jobId}).`);
       if (!got.ok) process.exitCode = 1;
     }
   } else {

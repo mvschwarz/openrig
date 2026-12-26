@@ -1,6 +1,7 @@
 // The daily reminder that keeps each person's Needs you notes up to date (Core's packaged needs-notes skill): this Studio makes sure it's
 // registered with Core's watchdog, for the Operator, when it starts listening, and again every hour until it is. The skill's own setup
-// does the work and never registers it twice (it looks for its own job first). The config's needsNotes: false turns this off.
+// does the work and never registers it twice (it looks for its own job first), and leaves it off when a person stopped the last one
+// (operator_stopped). The config's needsNotes: false stops Studio registering it; one already registered stays as it is.
 // Like Press duties, it only starts with the listening server, so a test's host never runs it.
 //
 // The skill: Core's own plugin copy, OPENRIG_CORE_PLUGIN_DIR/skills/needs-notes/scripts/needs-notes.mjs, else $OPENRIG_HOME (default
@@ -24,20 +25,21 @@ export function findNotesSkill(env = process.env, exists = (/** @type {string} *
 /** @param {{ cfg?: any, env?: NodeJS.ProcessEnv, skill?: ReturnType<typeof skillCli>, findSkill?: () => string | null, everyMs?: number,
  *   log?: (line: string) => void }} [o] */
 export function needsNotesReminder({ cfg = {}, env = process.env, skill = skillCli(), findSkill = () => findNotesSkill(env), everyMs = RETRY_MS, log = () => {} } = {}) {
-  /** @type {{ state: "off" | "unknown" | "registered" | "present" | "no-skill" | "failed", jobId?: string, why?: string }} */
+  /** @type {{ state: "off" | "opted-out" | "unknown" | "registered" | "present" | "no-skill" | "failed", jobId?: string, why?: string }} */
   let last = { state: cfg?.needsNotes === false ? "off" : "unknown" };
   /** @type {ReturnType<typeof setInterval> | null} */ let timer = null;
   /** @type {Promise<void> | null} */ let flight = null;
-  const done = () => last.state === "registered" || last.state === "present" || last.state === "off";
+  const done = () => last.state === "registered" || last.state === "present" || last.state === "off" || last.state === "opted-out";
   async function check() {
     if (cfg?.needsNotes === false) { last = { state: "off" }; return last; }
     if (flight) { await flight; return last; }
     flight = (async () => {
       const file = findSkill();
       if (!file) { last = { state: "no-skill" }; return; }
-      const r = await skill(file, ["setup", "--register", "--registered-by", REGISTRAR, "--json"], { env });
+      // --unless-stopped: a reminder a person stopped stays off, even after a restart (as Press duties keep a stopped duty off).
+      const r = await skill(file, ["setup", "--register", "--unless-stopped", "--registered-by", REGISTRAR, "--json"], { env });
       let got = null; try { got = JSON.parse(r.out); } catch { got = null; }
-      if (r.code === 0 && got?.ok) last = { state: got.existing ? "present" : "registered", ...(typeof got.jobId === "string" ? { jobId: got.jobId } : {}) };
+      if (r.code === 0 && got?.ok) last = { state: got.optedOut ? "opted-out" : got.existing ? "present" : "registered", ...(typeof got.jobId === "string" ? { jobId: got.jobId } : {}) };
       else { last = { state: "failed", why: String(got?.why || r.err || "the skill didn't answer").slice(0, 300) }; log(`needs-notes reminder: ${last.why}`); }
     })().finally(() => { flight = null; });
     await flight;

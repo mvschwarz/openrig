@@ -50,8 +50,8 @@ is never a reason to assume a policy.
 
 Before you raise a card for a person, read their notes too, when they have
 any: `notes` beside their policy in `participants --json`, or `rig gateway
-human notes <entityId>`. They're what OpenRig learned from what the person did
-with earlier cards: what to bring them, how, and what not to, each with its
+human notes show <entityId>`. They're what OpenRig learned from what the person
+did with earlier cards: what to bring them, how, and what not to, each with its
 evidence. Follow them like the policy. Their own policy and Project World win
 over a learned note, and a note never makes a decision theirs or not theirs.
 

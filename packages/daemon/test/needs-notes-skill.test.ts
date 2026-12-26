@@ -20,7 +20,8 @@ function fakeRig(o: { people?: unknown[]; notes?: Record<string, unknown>; signa
     if (a === "gateway participants --json") return { participants: o.people ?? [] };
     if (a.startsWith("gateway human notes show ")) return o.notes?.[args[4]!] ?? { ok: true, text: "", revision: "", bytes: 0, last: null, history: [] };
     if (a.startsWith("gateway human signals ")) return o.signals?.[args[3]!] ?? read([]);
-    if (a === "watchdog list --json --full") { if (o.jobs === "fail") throw new Error("daemon down"); return o.jobs ?? []; }
+    if (a === "watchdog list --json --full") { if (o.jobs === "fail") throw new Error("daemon down"); return (Array.isArray(o.jobs) ? o.jobs : []).filter((j) => (j as { state?: string }).state === "active"); }
+    if (a === "watchdog list --all --json --full") { if (o.jobs === "fail") throw new Error("daemon down"); return o.jobs ?? []; }
     if (a === "config get agents.operator_session --json") return { value: o.operator ?? null, source: "default" };
     if (args[0] === "watchdog" && args[1] === "register") { o.registered?.push(args); return { jobId: "job-1" }; }
     throw new Error(`unexpected rig ${a}`);
@@ -79,6 +80,15 @@ describe("needs-notes: gather", () => {
   });
 });
 
+describe("messaging-the-human names the notes command as the CLI has it", () => {
+  it("rig gateway human notes show <entityId> (a bare `notes <entityId>` is an unknown command)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const text = readFileSync(new URL("../assets/plugins/openrig-core/skills/messaging-the-human/SKILL.md", import.meta.url), "utf8").replace(/\s+/g, " ");
+    expect(text).toContain("rig gateway human notes show <entityId>");
+    expect(text).not.toMatch(/human notes <entityId>/);
+  });
+});
+
 describe("needs-notes: the daily reminder", () => {
   it("registers one for the Operator (agents.operator_session, else operator-agent@kernel), and nothing when one is active", () => {
     const registered: string[][] = [], written: Array<[string, string]> = [];
@@ -94,6 +104,23 @@ describe("needs-notes: the daily reminder", () => {
     expect(activeReminders(fakeRig({ jobs }))).toEqual([{ jobId: "job-9", target: "operator-agent@kernel" }]);
     expect(ensureReminder(fakeRig({ jobs, registered }), { specDir: "/s", write })).toEqual({ ok: true, existing: true, jobId: "job-9", target: "operator-agent@kernel" });
     expect(ensureReminder(fakeRig({ jobs: "fail", registered }), { specDir: "/s", write })).toMatchObject({ ok: false });
+    expect(registered).toHaveLength(2);
+  });
+
+  it("Studio's check (unlessStopped) leaves it off when a person stopped the last one; by hand it registers again", () => {
+    const write = () => {};
+    const spec = 'message: "node /x/needs-notes.mjs gather, then ..."';
+    const stopped = (reason: string, at: string) => ({ jobId: `job-${reason}`, policy: "periodic-reminder", state: "stopped", terminalReason: reason, registeredAt: at, specYaml: spec });
+    const registered: string[][] = [];
+    const byPerson = [stopped("replaced", "2026-12-20T00:00:00.000Z"), stopped("operator_stopped", "2026-12-25T00:00:00.000Z")];
+    expect(ensureReminder(fakeRig({ jobs: byPerson, registered }), { specDir: "/s", write, unlessStopped: true }))
+      .toEqual({ ok: true, existing: false, optedOut: true, jobId: "job-operator_stopped", target: null });
+    expect(registered).toHaveLength(0);
+    expect(ensureReminder(fakeRig({ jobs: byPerson, registered }), { specDir: "/s", write })).toMatchObject({ ok: true, existing: false, jobId: "job-1" });
+    expect(registered).toHaveLength(1);
+    // A newer stop that wasn't a person's (a reason given) doesn't keep it off.
+    const notAPerson = [stopped("operator_stopped", "2026-12-20T00:00:00.000Z"), stopped("replaced", "2026-12-25T00:00:00.000Z")];
+    expect(ensureReminder(fakeRig({ jobs: notAPerson, registered }), { specDir: "/s", write, unlessStopped: true })).toMatchObject({ existing: false, jobId: "job-1" });
     expect(registered).toHaveLength(2);
   });
 

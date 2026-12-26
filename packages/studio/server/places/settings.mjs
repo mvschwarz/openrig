@@ -96,7 +96,11 @@ export const NOTES_WORDS = Object.freeze({
 });
 const PERSON = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 /** Who's acting, as a person id: a signed-in person, or on this computer's own route the chosen person; never a visitor. @param {any} v */
-export const notesActor = (v) => !v ? null : "actorEntityId" in v ? (v.actorEntityId || null) : (typeof v.entityId === "string" && v.entityId ? v.entityId : null);
+export const notesActor = (v) => !v ? null : "actorEntityId" in v ? (v.actorEntityId || ownSession(v.actorSession))
+  : (typeof v.entityId === "string" && v.entityId ? v.entityId : null);
+/** On this computer's own route the host acts as its configured customer seat (actorSession, <id>@external): that person. Core's
+ *  unattributed person (human@host) or an agent's seat is nobody's notes. @param {unknown} s */
+const ownSession = (s) => typeof s === "string" && /^[a-z0-9][a-z0-9._-]{0,63}@external$/i.test(s) ? s.slice(0, -"@external".length) : null;
 
 /** @param {any} daemon @param {any} viewer @param {string | null} id @returns {Promise<[number, any]>} */
 async function notesRead(daemon, viewer, id) {
