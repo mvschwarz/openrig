@@ -1030,6 +1030,9 @@ export interface NodeInventoryEntry {
   latestError: string | null;
   /** The stage of this session's own startup failure, read only while startup needs attention (`harness_not_started`: no harness). */
   latestErrorStage?: string | null;
+  /** This session's own startup failure's error, when that failure is the node's newest startup event and the start failed or
+   *  needs attention; null otherwise. Unlike latestError, never an earlier session's. */
+  startupError?: string | null;
   /** When the current session began (its session row, ISO UTC): a startup error from before it belongs to an earlier session. */
   sessionStartedAt?: string | null;
   /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): the route's first

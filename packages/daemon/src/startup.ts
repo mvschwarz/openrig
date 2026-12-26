@@ -253,6 +253,7 @@ import { restoreExistingRigUnattended } from "./domain/existing-rig-restore.js";
 import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
+import { watchOperatorDown } from "./domain/operator-down-notice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
 import {
   getCompatibleOpenRigPath,
@@ -1770,6 +1771,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     requireCurrentOccupant: true,
     ...(standby ? { standby } : {}),
   });
+  // The kernel's Operator whose start fails or ends needing attention is told to its person once per episode, in Needs you.
+  // Watched from before the kernel boots, so a first boot's failure is told too. Nothing here retries or changes the start.
+  watchOperatorDown({ db, eventBus, queue: queueRepoInstance, onOutcome: (o) => {
+    if (o.outcome === "raised") console.log(`operator-down: told ${o.to} in Needs you (${o.qitemId})`);
+    else if (o.outcome === "no-person" || o.outcome === "failed") console.warn(`operator-down: not told (${o.outcome}): ${o.why}`);
+  } });
   let kernelBootTracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker | undefined;
   // Whether a kernel was here before this start: one left running or restored keeps its first-launch guidance.
   let kernelExisted = false;

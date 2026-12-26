@@ -163,6 +163,8 @@ export function getLatestStartupFailedEvent(db: Database.Database, nodeId: strin
   forkContextPending?: { parentToken: string; isRestore: boolean };
   hasPendingWork?: boolean;
   stage?: StartupFailureStage;
+  /** The failure's error text, as the event recorded it. */
+  error?: string;
   notContinuable?: string;
   requestedResumeToken?: string | null;
   requestedResumeType?: string | null;

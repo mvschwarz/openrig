@@ -1294,6 +1294,9 @@ function buildInventoryItem(
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
+  // This session's own startup failure, when it's the node's newest startup event: read once, for its stage and its error.
+  const ownFailure = (row.startup_status === "attention_required" || row.startup_status === "failed") && row.session_id
+    ? getLatestStartupFailedEvent(db, row.node_id, row.session_id) : null;
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
     ...(row.runtime === "claude-code" && recordedLaunch?.statusLineDecision
@@ -1360,8 +1363,11 @@ function buildInventoryItem(
     latestError: row.startup_status === "ready" ? null : getLatestError(db, row.rig_id, row.node_id),
     // The stage of this session's own startup failure, when it is the node's newest startup event: a later launch's
     // attention never inherits an earlier session's stage.
-    latestErrorStage: row.startup_status === "attention_required" && row.session_id
-      ? getLatestStartupFailedEvent(db, row.node_id, row.session_id)?.stage ?? null : null,
+    latestErrorStage: row.startup_status === "attention_required" ? ownFailure?.stage ?? null : null,
+    // That failure's error, for a start that failed or ended needing attention: null when this session has none of its own (a
+    // restore's check can leave a start needing attention without one), so a reader never shows an earlier start's error as
+    // this one's. latestError stays the node's newest recorded error, whichever session wrote it.
+    startupError: typeof ownFailure?.error === "string" && ownFailure.error ? ownFailure.error : null,
     sessionStartedAt: row.session_created_at ? isoUtc(row.session_created_at) : null,
     // The effective session status, as reported above: a stored running whose tmux session the identity check found
     // missing reads detached, and an exited pane reads exited, so neither is offered as continuable.

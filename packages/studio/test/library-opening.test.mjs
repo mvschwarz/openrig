@@ -51,7 +51,9 @@ function fixture({ library = true, second = false, machines = { machines: [] }, 
     if (url.startsWith("/api/places/work/")) {
       let body; const u = new URL(url, "http://x");
       await handle({ method: "GET", url: u.href }, {}, { path: u.pathname.slice("/api/places/work".length), cfg, viewer: { owner: true, entityId: "maya" },
-        json: (_req, _res, value) => { body = value; return true; }, daemon: async () => ({ status: 200, body: [] }) });
+        json: (_req, _res, value) => { body = value; return true; },
+        // Core's catalog answers with its project list, as Core does (none here); every other read, an empty list.
+        daemon: async (p) => (p === "/api/scopes/projects" ? { status: 200, body: { projects: [] } } : { status: 200, body: [] }) });
       return body;
     }
     return { ok: false, status: 404 };
