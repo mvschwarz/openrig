@@ -51,7 +51,7 @@ interface SelectionOptions {
   inspect?: (socket: string) => Promise<ServerInspection>;
 }
 
-function canonical(file: string): string {
+export function canonical(file: string): string {
   try { return process.platform === "win32" ? fs.realpathSync.native(file) : fs.realpathSync(file); }
   catch (error) {
     const absolute = path.resolve(file), parent = path.dirname(absolute);

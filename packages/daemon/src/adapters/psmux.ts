@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, NativeSwitchError, psmuxPaneAddress, releaseHolds, type NativeSwitch } from "./psmux-switch.js";
+import { randomUUID } from "node:crypto";
+import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, NativeSwitchError, psmuxPaneAddress, releaseHolds, switchHomeNames, type NativeSwitch } from "./psmux-switch.js";
 import { mkdir as fsMkdir } from "node:fs/promises";
-import { basename as pathBaseName, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path";
+import { basename as pathBaseName, dirname as pathDirname, join as pathJoin } from "node:path";
 import { promisify } from "node:util";
 import { isProcessAlive } from "../domain/crash-cart-probes.js";
 import { observeCodexPaneProcess } from "../domain/native-process-lineage.js";
@@ -52,10 +52,8 @@ export function defaultPsmuxFileOps(): PsmuxFileOps {
 const SCOPED_TARGET = /^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/;
 const CONSOLE_INPUT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-input.ps1");
 
-/** Names this OpenRig home's psmux switch holds: two homes of one Windows user share psmux's data folder. */
-function switchHome(): string {
-  return createHash("sha256").update(pathResolve(getOpenRigHome()).toLowerCase()).digest("hex").slice(0, 16);
-}
+/** This OpenRig home's names for its psmux switch holds. */
+const switchHomes = () => switchHomeNames(getOpenRigHome());
 
 // 3 s: about 40 times the slowest whole psmux command measured beside four others (72 ms), and 60 passes of an idle
 // psmux server's loop (it waits 50 ms for a request), where a rename psmux answered before making it lands.
@@ -87,7 +85,7 @@ export class PsmuxAdapter extends TmuxAdapter {
    * was replaced. */
   async dropLeakedSwitchHolds(): Promise<void> {
     const registry = psmuxDataDir(process.env);
-    if (registry) await dropLeakedHolds(registry, isProcessAlive, switchHome());
+    if (registry) await dropLeakedHolds(registry, isProcessAlive, switchHomes());
   }
 
   /** Before a recovery reads the sessions of the switch whose staging session is `staging`: waits while its holds
@@ -95,7 +93,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   async awaitSwitchRenames(staging: string): Promise<void> {
     const registry = psmuxDataDir(process.env);
     // Without a known data folder the exchange refuses before it holds anything or renames.
-    if (registry) await awaitPendingRenames(registry, staging, switchHome(), settleRenames);
+    if (registry) await awaitPendingRenames(registry, staging, switchHomes(), settleRenames);
   }
 
   /** Releases the psmux holds of the switch whose staging session is `staging`, which its recovery settled without
@@ -103,7 +101,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   async releaseSwitchHolds(staging: string) {
     try {
       const registry = psmuxDataDir(process.env);
-      if (registry) await releaseHolds(registry, staging, switchHome());
+      if (registry) await releaseHolds(registry, staging, switchHomes());
       return { ok: true as const };
     } catch (error) {
       return { ok: false as const, message: (error as Error).message };
@@ -130,7 +128,7 @@ export class PsmuxAdapter extends TmuxAdapter {
         address: (name, pane) => this.paneAddress(name, pane),
         // psmux commands run in the daemon's environment, and so find their data folder in it.
         registry: psmuxDataDir(process.env),
-        owner: switchHome(),
+        owners: switchHomes(),
         settle: settleRenames,
       });
       if (result.retiring) this.freshManaged.set(pair.staging, { nodeId: pair.node, pane: result.retiring });

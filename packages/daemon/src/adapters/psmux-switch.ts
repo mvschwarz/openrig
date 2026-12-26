@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { bindNativeSessionName } from "../domain/terminal/native-session-name.js";
+import { canonical } from "../domain/tmux-server-selection.js";
 
 // Native psmux has one server per session. A rename preserves the server,
 // processes and launch environment. A cross-server swap-pane is unsupported.
@@ -30,8 +32,9 @@ interface Transport {
   address(name: string, pane: string): string;
   /** psmux's data folder, or null where psmux itself refuses to start. */
   registry: string | null;
-  /** Unique to this OpenRig home: with the staging name, it names this exchange's owner files. */
-  owner: string;
+  /** This OpenRig home's names (`switchHomeNames`): with the staging name, they name this exchange's owner files. It
+   * holds under the first, and finds and releases holds under any. */
+  owners: readonly string[];
   /** Outlasts a rename psmux answered before making it, and a psmux command that read the data folder during a rename
    * and hasn't yet read its server claims. */
   settle(): Promise<void>;
@@ -108,33 +111,43 @@ async function unhold(servers: string, pid: string, owner: string) {
   await retry(() => rmdir(join(servers, pid))).catch(() => {});
 }
 
-/** The servers whose folder may have owner file `owner`: one that can't be read counts, since a hold missed costs a
- * lost server and one counted costs a wait or a release that finds nothing. `null` when the servers can't be listed. */
-async function heldBy(servers: string, owner: string) {
+/** The servers whose folder may have one of owner files `owners`: one that can't be read counts, since a hold missed
+ * costs a lost server and one counted costs a wait or a release that finds nothing. `null` when the servers can't be
+ * listed. */
+async function heldBy(servers: string, owners: readonly string[]) {
   const pids = await retry(() => readdir(servers))
     .then(names => names.filter(pid => /^\d+$/.test(pid)), error => code(error) === "ENOENT" ? [] : null);
   if (!pids) return null;
-  const held = await Promise.all(pids.map(pid => retry(() => stat(join(servers, pid, owner)))
-    .then(() => true, error => !["ENOENT", "ENOTDIR"].includes(code(error) ?? ""))));
+  const held = await Promise.all(pids.map(pid => Promise.all(owners.map(owner => retry(() => stat(join(servers, pid, owner)))
+    .then(() => true, error => !["ENOENT", "ENOTDIR"].includes(code(error) ?? "")))).then(found => found.includes(true))));
   return pids.filter((_, i) => held[i]);
+}
+
+/** An OpenRig home's names for its switch holds, current first: two homes of one Windows user share psmux's data
+ * folder. The current name comes from the home's physical folder, as the server selection finds it, so a junction,
+ * symlink or short-name spelling of the home gives the same one. The second, while it differs, is the name the home as
+ * spelled gave holds before. Both ignore case, as Windows does. */
+export function switchHomeNames(home: string): string[] {
+  const name = (path: string) => createHash("sha256").update(path.toLowerCase()).digest("hex").slice(0, 16);
+  return [...new Set([name(canonical(home)), name(resolve(home))])];
 }
 
 /** Waits for a rename psmux answered before making it while the exchange whose staging session is `staging` holds a
  * server, or may: a recovery reads the sessions only after it. */
-export async function awaitPendingRenames(registry: string, staging: string, home: string, settle: () => Promise<void>) {
-  const held = await heldBy(join(registry, "servers"), staging + "." + home);
+export async function awaitPendingRenames(registry: string, staging: string, homes: readonly string[], settle: () => Promise<void>) {
+  const held = await heldBy(join(registry, "servers"), homes.map(home => staging + "." + home));
   if (!held || held.length) await settle();
 }
 
 /** Releases every hold of the exchange whose staging session is `staging`, once its recovery settled the pair without
  * it. A hold already gone counts as released. Fails when the servers can't be listed or another hold can't be removed,
  * after trying each. */
-export async function releaseHolds(registry: string, staging: string, home: string) {
-  const servers = join(registry, "servers"), owner = staging + "." + home;
-  const held = await heldBy(servers, owner);
+export async function releaseHolds(registry: string, staging: string, homes: readonly string[]) {
+  const servers = join(registry, "servers"), owners = homes.map(home => staging + "." + home);
+  const held = await heldBy(servers, owners);
   if (!held) throw new Error("psmux's servers folder couldn't be read.");
   const failed: string[] = [];
-  for (const pid of held) {
+  for (const pid of held) for (const owner of owners) {
     await unhold(servers, pid, owner).catch((error: unknown) => {
       if (!["ENOENT", "ENOTDIR"].includes(code(error) ?? "")) failed.push(`${pid}: ${(error as Error).message}`);
     });
@@ -146,7 +159,7 @@ export async function releaseHolds(registry: string, staging: string, home: stri
  * whose process number psmux now gives a different server, then each folder left with none. Another home's daemon may
  * be mid-rename, between psmux's removal of its `.pid` and the new one. A crashed exchange's hold on a live server it
  * still names stays until a recovery of that pair releases it. */
-export async function dropLeakedHolds(registry: string, alive: (pid: number) => boolean, home: string) {
+export async function dropLeakedHolds(registry: string, alive: (pid: number) => boolean, homes: readonly string[]) {
   const servers = join(registry, "servers"), bodies = await pidBodies(registry);
   for (const pid of (await readdir(servers).catch(() => [] as string[])).filter(pid => /^\d+$/.test(pid))) {
     const owners = await readdir(join(servers, pid)).catch(() => null);
@@ -154,7 +167,7 @@ export async function dropLeakedHolds(registry: string, alive: (pid: number) => 
     const named = bodies.filter(body => body.split(":")[0] === pid);
     for (const owner of owners) {
       const record = await text(join(servers, pid, owner));
-      const mine = owner.endsWith("." + home);
+      const mine = homes.some(home => owner.endsWith("." + home));
       if (!alive(Number(pid)) || (mine && record && named.length > 0 && !named.includes(record)))
         await retry(() => unlink(join(servers, pid, owner))).catch(() => {});
     }
@@ -209,7 +222,7 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
   const want = direction === "rollback" ? 0 : 3;
   let expected = direction === "commit" ? 0 : undefined;
   if (!io.registry) throw new NativeSwitchError("psmux's data folder isn't an absolute path, so its servers couldn't be kept through the exchange.", false);
-  const registry = io.registry, servers = join(registry, "servers"), owner = staging + "." + io.owner;
+  const registry = io.registry, servers = join(registry, "servers"), owners = io.owners.map(home => staging + "." + home);
   let final = false, renamed = false, settled = false;
   try {
     // Each rename, and a read after each wait, with room to undo a rename that lands during one.
@@ -228,7 +241,7 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
       if (index === want || alone) {
         // A rename psmux answered before making it may still land, sent here or for an earlier call: while this pair
         // holds a server, or may, wait, then read again.
-        const held = settled ? [] : await heldBy(servers, owner);
+        const held = settled ? [] : await heldBy(servers, owners);
         if (held === null || held.length) {
           // A wait voids the read before it.
           await io.settle(); settled = true; final = false; continue;
@@ -252,7 +265,7 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
         .reduceRight((right, left) => "#{&&:" + left + "," + right + "}");
       const bodies = await pidBodies(registry);
       for (const pid of new Set(slots.flatMap(slot => slot ? [slot.values[2]!] : [])))
-        await hold(servers, pid, owner, recordFor(bodies, pid));
+        await hold(servers, pid, owners[0]!, recordFor(bodies, pid));
       io.check(parking);
       final = false;
       const before = renamed;
@@ -274,14 +287,14 @@ export async function arrangeSessions(pair: NativeSwitch, direction: "commit" | 
     // final order they go, including any this call placed before a hold or the lease failed.
     if (final) {
       // Servers that can't be listed keep their holds, for this pair's recovery or the daemon's next start.
-      const held = await heldBy(servers, owner) ?? [];
+      const held = await heldBy(servers, owners) ?? [];
       // Even with no rename sent here: one psmux queued for an earlier call may still be landing, so after the wait
       // the order is read again, and a rename that landed in it keeps the holds.
       if (held.length && !settled) {
         await io.settle();
         final = await Promise.all(names.map(read)).then(slots => ends.includes(slots.map(s => s?.role ?? "-").join("")), () => false);
       }
-      if (final) for (const pid of held) await unhold(servers, pid, owner).catch(() => {});
+      if (final) for (const pid of held) for (const owner of owners) await unhold(servers, pid, owner).catch(() => {});
     }
   }
 }

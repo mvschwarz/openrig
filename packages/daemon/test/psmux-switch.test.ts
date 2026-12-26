@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { readdir, rmdir, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, releaseHolds, type NativeSwitch } from "../src/adapters/psmux-switch.js";
+import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, releaseHolds, switchHomeNames, type NativeSwitch } from "../src/adapters/psmux-switch.js";
 
 // The switch deletes psmux's server claims with node's unlink and its folders with rmdir; some tests have something
 // hold one open.
@@ -54,7 +55,7 @@ function fixture(seat = canonical) {
       : readFileSync(at, "utf8")];
   }));
   const io = {
-    registry: registry as string | null, owner: "home-a", check() {}, address,
+    registry: registry as string | null, owners: ["home-a"] as readonly string[], check() {}, address,
     settle: async () => { flags.settled.push(markers()); flags.landing?.(); flags.landing = undefined; },
     exists: async (name: string) => {
       if (flags.count) flags.readHeld.push(markers());
@@ -241,7 +242,7 @@ describe("Windows session exchange", () => {
       writeFileSync(join(servers, pid, mine), pid + ":" + born);
     }
     writeFileSync(join(servers, "102", theirs), "102:" + born);
-    await releaseHolds(registry, staging, "home-a");
+    await releaseHolds(registry, staging, ["home-a"]);
     expect(markers()).toEqual({ "102": { [theirs]: "102:" + born } });
   });
   it("releases every hold it can, counting one already gone as released", async () => {
@@ -257,25 +258,25 @@ describe("Windows session exchange", () => {
     const real = vi.mocked(stat).getMockImplementation()!;
     vi.mocked(stat).mockImplementation((path, options) => String(path).startsWith(join(servers, "101"))
       ? Promise.reject(Object.assign(new Error("EIO: i/o error"), { code: "EIO" })) : real(path, options));
-    try { await releaseHolds(registry, staging, "home-a"); } finally { vi.mocked(stat).mockImplementation(real); }
+    try { await releaseHolds(registry, staging, ["home-a"]); } finally { vi.mocked(stat).mockImplementation(real); }
     expect(markers()).toEqual({ "101": { "other.home-c": "101:" + born } });
   });
   it("waits for a late rename while the pair holds a server or can't tell, and releases nothing it can't list", async () => {
     const { registry } = fixture();
     const settle = vi.fn(async () => {});
-    await awaitPendingRenames(registry, staging, "home-a", settle);
+    await awaitPendingRenames(registry, staging, ["home-a"], settle);
     expect(settle).not.toHaveBeenCalled();
     const folder = join(registry, "servers", "101");
     rmSync(folder);
     mkdirSync(folder);
     writeFileSync(join(folder, staging + ".home-a"), "101:" + born);
-    await awaitPendingRenames(registry, staging, "home-a", settle);
+    await awaitPendingRenames(registry, staging, ["home-a"], settle);
     expect(settle).toHaveBeenCalledTimes(1);
     rmSync(join(registry, "servers"), { recursive: true });
     writeFileSync(join(registry, "servers"), "");
-    await awaitPendingRenames(registry, staging, "home-a", settle);
+    await awaitPendingRenames(registry, staging, ["home-a"], settle);
     expect(settle).toHaveBeenCalledTimes(2);
-    await expect(releaseHolds(registry, staging, "home-a")).rejects.toThrow("servers");
+    await expect(releaseHolds(registry, staging, ["home-a"])).rejects.toThrow("servers");
   });
   it("refuses before renaming when psmux's data folder isn't known", async () => {
     const { io, flags } = fixture();
@@ -448,7 +449,7 @@ describe("holds a crashed exchange left", () => {
     session(registry, "f", "204:134000000000000000");
     leave(205, {}); // a release stopped between the owner file and the folder
     leave(206, { [a]: "206:" + born }); // running, and no .pid names it now (a rename's gap)
-    await dropLeakedHolds(registry, pid => pid !== 201, "home-a");
+    await dropLeakedHolds(registry, pid => pid !== 201, ["home-a"]);
     expect(markers()).toEqual({ ...bothClaimed, "203": { [a]: "203:" + born }, "204": { [a]: "" }, "206": { [a]: "206:" + born } });
   });
   it("drops another home's owner only once its server ended: that home may be mid-rename, between psmux's .pid writes", async () => {
@@ -457,7 +458,7 @@ describe("holds a crashed exchange left", () => {
     leave(207, { [b]: "207:" + born }); // live; the only .pid naming 207 is an earlier server's
     session(registry, "g", "207:134000000000000000");
     leave(208, { [b]: "208:" + born }); // its server ended
-    await dropLeakedHolds(registry, pid => pid !== 208, "home-a");
+    await dropLeakedHolds(registry, pid => pid !== 208, ["home-a"]);
     expect(markers()).toEqual({ ...bothClaimed, "207": { [b]: "207:" + born } });
   });
   it("counts a .pid only beside its .port, as psmux does: one psmux left behind doesn't keep an ended server's hold", async () => {
@@ -465,7 +466,7 @@ describe("holds a crashed exchange left", () => {
     leaveIn(registry)(209, { [a]: "209:" + born }); // process 209 is a new server now
     session(registry, "ended", "209:" + born, false);
     session(registry, "h", "209:134000000000000000");
-    await dropLeakedHolds(registry, () => true, "home-a");
+    await dropLeakedHolds(registry, () => true, ["home-a"]);
     expect(markers()).toEqual(bothClaimed);
   });
   it("finds a .pid's .port whatever the case of either name, as Windows does", async () => {
@@ -473,14 +474,130 @@ describe("holds a crashed exchange left", () => {
     leaveIn(registry)(210, { [a]: "210:" + born }); // process 210 is a new server now
     writeFileSync(join(registry, "test__Case.pid"), "210:134000000000000000");
     writeFileSync(join(registry, "test__case.PORT"), "6000");
-    await dropLeakedHolds(registry, () => true, "home-a");
+    await dropLeakedHolds(registry, () => true, ["home-a"]);
     expect(markers()).toEqual(bothClaimed);
   });
   it("tries again to remove a folder something has open", async () => {
     const { registry, markers } = fixture();
     leaveIn(registry)(201, { [a]: "201:" + born });
     vi.mocked(rmdir).mockRejectedValueOnce(busy()).mockRejectedValueOnce(busy());
-    await dropLeakedHolds(registry, pid => pid !== 201, "home-a");
+    await dropLeakedHolds(registry, pid => pid !== 201, ["home-a"]);
+    expect(markers()).toEqual(bothClaimed);
+  });
+});
+
+describe("the names an OpenRig home's holds go under", () => {
+  /** A home folder and a junction to it (a directory symlink outside Windows): two spellings of one home. */
+  function spellings() {
+    const base = realpathSync.native(mkdtempSync(join(tmpdir(), "openrig-home-")));
+    registries.push(base);
+    const home = join(base, "home"), alias = join(base, "alias");
+    mkdirSync(home);
+    symlinkSync(home, alias, "junction");
+    return { home, alias };
+  }
+  /** The name holds had before this one: the home as spelled, resolved and without case. */
+  const spelled = (home: string) => createHash("sha256").update(resolve(home).toLowerCase()).digest("hex").slice(0, 16);
+  /** The owner files an exchange leaves on both servers under `home`'s name. */
+  const heldUnder = (home: string) => {
+    const owner = staging + "." + home;
+    return { "101": { [owner]: "101:" + born }, "102": { [owner]: "102:" + born } };
+  };
+
+  it("names a home by its physical folder, then as spelled while that differs", () => {
+    const { home, alias } = spellings();
+    expect(switchHomeNames(home)).toEqual([spelled(home)]);
+    expect(switchHomeNames(alias)).toEqual([spelled(home), spelled(alias)]);
+  });
+  it.skipIf(process.platform !== "win32")("names a home the same whatever the case it is spelled in, as Windows finds it", () => {
+    const { home } = spellings();
+    expect(switchHomeNames(home.toUpperCase())).toEqual([spelled(home)]);
+  });
+  it.skipIf(process.platform !== "win32")("names a home not made yet after its parent's physical folder, as the server selection does", () => {
+    const { home, alias } = spellings();
+    expect(switchHomeNames(join(alias, "new"))).toEqual([spelled(join(home, "new")), spelled(join(alias, "new"))]);
+  });
+  it("finds, waits for and releases an interrupted exchange's holds when the home is next spelled through a junction", async () => {
+    const { home, alias } = spellings();
+    const { io, flags, markers, registry } = fixture();
+    io.owners = switchHomeNames(home);
+    flags.fail = 1;
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("reply lost");
+    expect(markers()).toEqual(heldUnder(spelled(home)));
+    // The daemon starts again with its home spelled through the junction.
+    io.owners = switchHomeNames(alias);
+    const settle = vi.fn(async () => {});
+    await awaitPendingRenames(registry, staging, io.owners, settle);
+    expect(settle).toHaveBeenCalledTimes(1);
+    flags.settled.splice(0);
+    await arrangeSessions(pair, "rollback", io);
+    expect(flags.settled).toEqual([heldUnder(spelled(home))]);
+    expect(markers()).toEqual({});
+  });
+  it("a recovery waits for and releases holds under the home's earlier name, and holds under its current one", async () => {
+    const { io, flags, markers, registry } = fixture();
+    flags.fail = 1;
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("reply lost");
+    expect(markers()).toEqual(heldUnder("home-a"));
+    // Upgraded: "home-a" is now the home's earlier name.
+    io.owners = ["home-b", "home-a"];
+    const settle = vi.fn(async () => {});
+    await awaitPendingRenames(registry, staging, io.owners, settle);
+    expect(settle).toHaveBeenCalledTimes(1);
+    flags.settled.splice(0);
+    await arrangeSessions(pair, "rollback", io);
+    // The rollback's rename put this home's current name beside the earlier one, and the wait came after it.
+    const both = heldUnder("home-a");
+    for (const [pid, owners] of Object.entries(heldUnder("home-b"))) Object.assign(both[pid as "101"], owners);
+    expect(flags.settled).toEqual([both]);
+    expect(markers()).toEqual({});
+  });
+  it("a finish that renames nothing waits for and releases holds under the home's earlier name", async () => {
+    const { io, flags, markers } = fixture();
+    flags.fail = 3;
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("reply lost");
+    expect(markers()).toEqual(heldUnder("home-a"));
+    io.owners = ["home-b", "home-a"];
+    flags.settled.splice(0);
+    const renames = flags.count;
+    await arrangeSessions(pair, "finish", io);
+    expect(flags.count).toBe(renames);
+    expect(flags.settled).toEqual([heldUnder("home-a")]);
+    expect(markers()).toEqual({});
+  });
+  it("a rollback that finds the first order waits under the home's earlier name for a rename still landing, then undoes it", async () => {
+    const { entries, io, flags, markers } = fixture();
+    // psmux answered the first rename before making it, and its reply was lost: it lands during the next wait.
+    flags.late = 1;
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toThrow("reply lost");
+    expect(markers()).toEqual(heldUnder("home-a"));
+    io.owners = ["home-b", "home-a"];
+    await arrangeSessions(pair, "rollback", io);
+    expect(entries.get(canonical)!.gen).toBe("first");
+    expect(entries.get(staging)!.gen).toBe("second");
+    expect(markers()).toEqual({});
+  });
+  it("a settled pair's release takes the holds under the home's earlier name too", async () => {
+    const { markers, registry } = fixture();
+    const servers = join(registry, "servers");
+    for (const [pid, owners] of Object.entries(heldUnder("home-a"))) {
+      rmSync(join(servers, pid));
+      mkdirSync(join(servers, pid));
+      for (const [owner, body] of Object.entries(owners)) writeFileSync(join(servers, pid, owner), body);
+    }
+    writeFileSync(join(servers, "102", "other.home-c"), "102:" + born);
+    await releaseHolds(registry, staging, ["home-b", "home-a"]);
+    expect(markers()).toEqual({ "102": { "other.home-c": "102:" + born } });
+  });
+  it("at daemon start counts a hold under the home's earlier name as this home's", async () => {
+    const { registry, markers } = fixture();
+    const folder = join(registry, "servers", "202");
+    mkdirSync(folder);
+    writeFileSync(join(folder, staging + ".home-a"), "202:" + born);
+    // Process 202 is another server now: a hold of this home's goes, another home's would stay.
+    writeFileSync(join(registry, "test__d.pid"), "202:134000000000000000");
+    writeFileSync(join(registry, "test__d.port"), "6000");
+    await dropLeakedHolds(registry, () => true, ["home-b", "home-a"]);
     expect(markers()).toEqual(bothClaimed);
   });
 });
