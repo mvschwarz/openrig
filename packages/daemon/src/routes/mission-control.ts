@@ -326,6 +326,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         destinationSession?: string;
         body?: string;
         annotation?: string;
+        signal?: string;
         reason?: string;
         decision?: string;
         questionId?: string;
@@ -438,6 +439,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         destinationSession: body.destinationSession,
         body: body.body,
         annotation: body.annotation,
+        signal: typeof body.signal === "string" ? body.signal : undefined,
         reason: body.reason,
         decision: body.decision,
         ...(typeof body.questionId === "string" ? { questionId: body.questionId } : {}),

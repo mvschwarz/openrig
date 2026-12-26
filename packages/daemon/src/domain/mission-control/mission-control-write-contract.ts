@@ -48,6 +48,7 @@ import { humanAnswerId, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATT
 import { askBackRoute, terminalAnswerMeaning } from "../receiver-context.js";
 import type { PersistedEvent } from "../types.js";
 import {
+  FEEDBACK_SIGNALS,
   MissionControlActionLog,
   MissionControlActionLogError,
   type MissionControlVerb,
@@ -98,8 +99,10 @@ export interface MissionControlActionInput {
   destinationSession?: string;
   /** Body for the new packet on `route`/`handoff`; defaults to source body. */
   body?: string;
-  /** Required for `annotate`. */
+  /** Required for `annotate`; for `feedback`, the person's own words, when they gave any. */
   annotation?: string;
+  /** Required for `feedback`: one of FEEDBACK_SIGNALS. */
+  signal?: string;
   /** Required for `hold` and `drop`; optional advisory text otherwise. */
   reason?: string;
   /** OPR.0.4.4.19 FR-7 — required for `resolve`: the human's non-empty
@@ -254,6 +257,9 @@ export class MissionControlWriteContract {
   private async actOn(input: MissionControlActionInput): Promise<MissionControlActionResult> {
     if (input.verb === "annotate") {
       return this.annotateOnly(input);
+    }
+    if (input.verb === "feedback") {
+      return this.feedbackOnly(input);
     }
     if (input.verb === "resolve") {
       return this.resolveParked(input);
@@ -453,6 +459,35 @@ export class MissionControlWriteContract {
       notifyResult,
       auditedAt: evaluatedAt,
     };
+  }
+
+  /** A person's signal about a card (feedback): an audit record and an event, no queue mutation. Unlike annotate, a closed card takes
+   *  it: most signals come as or after the card closes (answered, declined, already done). */
+  private async feedbackOnly(input: MissionControlActionInput): Promise<MissionControlActionResult> {
+    const signal = input.signal;
+    if (!signal || !(FEEDBACK_SIGNALS as readonly string[]).includes(signal)) {
+      throw new MissionControlWriteContractError("signal_required", `verb=feedback requires a signal: ${FEEDBACK_SIGNALS.join(", ")}`, { verb: input.verb });
+    }
+    const source = this.queueRepo.getById(input.qitemId);
+    if (!source) throw new MissionControlWriteContractError("qitem_not_found", `qitem ${input.qitemId} not found`, { qitemId: input.qitemId });
+    input = this.asActor(input, null, source).input;
+    const snapshot = snapshotQitem(source);
+    const evaluatedAt = this.now().toISOString();
+    const words = typeof input.annotation === "string" && input.annotation.trim() ? input.annotation.trim().slice(0, 600) : null;
+    let actionEntry: ReturnType<MissionControlActionLog["record"]> | null = null;
+    const persistedEvents: PersistedEvent[] = [];
+    this.db.transaction(() => {
+      actionEntry = this.actionLog.record({
+        actionVerb: "feedback", qitemId: input.qitemId, actorSession: input.actorSession, actedAt: evaluatedAt,
+        beforeState: snapshot, afterState: snapshot, annotation: words, auditNotes: { ...(input.auditNotes ?? {}), signal },
+        identityProvenance: input.identityProvenance ?? null,
+      });
+      persistedEvents.push(this.eventBus.persistWithinTransaction({ type: "mission_control.action_executed", actionId: actionEntry.actionId,
+        actionVerb: "feedback", qitemId: input.qitemId, actorSession: input.actorSession }));
+    })();
+    for (const e of persistedEvents) this.eventBus.notifySubscribers(e);
+    return { actionId: actionEntry!.actionId, verb: "feedback", qitemId: input.qitemId, closedQitem: this.queueRepo.getById(input.qitemId),
+      createdQitemId: null, notifyAttempted: false, notifyResult: null, auditedAt: evaluatedAt };
   }
 
   /**
@@ -1461,6 +1496,8 @@ function verbToClosure(input: MissionControlActionInput): ClosureMapping {
         closureTarget: input.destinationSession!,
         handedOffTo: input.destinationSession!,
       };
+    case "feedback":
+      throw new MissionControlWriteContractError("internal_invariant", "feedback verb should have been routed to feedbackOnly");
     case "annotate":
       // Should never reach here — annotate is handled by annotateOnly().
       throw new MissionControlWriteContractError(
