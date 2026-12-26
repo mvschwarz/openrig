@@ -15,6 +15,7 @@ import { InvalidArgumentError } from "commander";
 import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
+import { DaemonGuardError } from "./daemon-reachability.js";
 
 /**
  * Commander option parser — a positive integer (>= 1). Rejects negative, zero,
@@ -74,6 +75,26 @@ export function formatCliError(err: unknown): { ok: false; error: { code: string
   return { ok: false, error: { code: e?.code ?? "cli_error", message } };
 }
 
+/** A command's own error, the way runProgram renders an error that reaches it: under --json one
+ *  `{ ok: false, error: { code, message } }` object on stdout, so a script reading stdout gets JSON; otherwise the message
+ *  on stderr, as before. A caller that says nothing about json follows the command line. Sets the exit code. */
+export function printCommandError(message: string, code: string, json?: boolean, exitCode = 1): void {
+  if (json ?? wantsJsonOutput(process.argv.slice(2))) console.log(JSON.stringify({ ok: false, error: { code, message } }));
+  else console.error(message);
+  process.exitCode = exitCode;
+}
+
+/** A DaemonGuardError, printed as the shared daemon guard prints its refusal: under --json (the caller's, else the command
+ *  line's) one `{ ok: false, error: { code, outcome: "not_delivered", message, fact, consequence, action } }` object on
+ *  stdout; otherwise its three lines on stderr. Returns false for any other error, which the caller reports as before. */
+export function renderDaemonGuardError(e: unknown, json?: boolean, io?: { out: (l: string) => void; err: (l: string) => void }): boolean {
+  if (!(e instanceof DaemonGuardError)) return false;
+  const out = io?.out ?? ((l: string) => console.log(l)); const err = io?.err ?? ((l: string) => console.error(l));
+  if (json ?? wantsJsonOutput(process.argv.slice(2))) out(JSON.stringify({ ok: false, error: { code: e.code, outcome: "not_delivered", message: e.guard.fact, ...e.guard } }));
+  else { err(`Error: ${e.guard.fact}`); err(`  ${e.guard.consequence}`); err(`  ${e.guard.action}`); }
+  return true;
+}
+
 /** Recursively give every command exitOverride so parse errors throw instead of exiting. */
 export function applyExitOverride(program: Command): void {
   const walk = (cmd: Command) => {
@@ -103,6 +124,7 @@ export function renderDaemonTransportError(
   e: unknown,
   io: { out: (l: string) => void; err: (l: string) => void; json: boolean },
 ): boolean {
+  if (e instanceof DaemonGuardError) return renderDaemonGuardError(e, io.json || undefined, io);
   let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
   if (e instanceof DaemonHttpRefusalError) {

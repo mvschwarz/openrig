@@ -24,6 +24,7 @@ import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-inpu
 import { queueExportCommand } from "./queue-export.js";
 import { queueImportCommand, queueStagingCommand } from "./queue-import.js";
 import { queueTransferCommand } from "./queue-transfer.js";
+import { printCommandError } from "../cli-error.js";
 
 /**
  * `rig queue` — coordination primitive L3/inbox/outbox commands (PL-004 Phase A).
@@ -1607,8 +1608,7 @@ function resolveCurrentSession(explicit: string | undefined, optionName: string)
   const session = explicit ?? resolveSenderSession();
   if (session) return session;
 
-  console.error(`--${optionName} is required when OPENRIG_SESSION_NAME is not set and reconciled tmux pane metadata does not resolve a session`);
-  process.exitCode = 1;
+  printCommandError(`--${optionName} is required when OPENRIG_SESSION_NAME is not set and reconciled tmux pane metadata does not resolve a session`, "session_required");
   return undefined;
 }
 

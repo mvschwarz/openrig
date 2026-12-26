@@ -10,6 +10,7 @@
 // M3: real read + validate implementations replacing the stubs.
 
 import { Command } from "commander";
+import { printCommandError } from "../cli-error.js";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath, join as joinPath } from "node:path";
 import { DaemonClient } from "../client.js";
@@ -389,10 +390,7 @@ export function restorePacketCommand(depsOverride?: RestorePacketDeps): Command 
       const dir = resolvePath(packetDir);
       const summaryPath = joinPath(dir, "restore-summary.json");
       if (!existsSync(summaryPath)) {
-        console.error(
-          `rig restore-packet read: restore-summary.json not found at ${summaryPath}.`,
-        );
-        process.exitCode = 2;
+        printCommandError(`rig restore-packet read: restore-summary.json not found at ${summaryPath}.`, "restore_summary_not_found", opts.json, 2);
         return;
       }
       let summary: Record<string, unknown>;

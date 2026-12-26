@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { printCommandError } from "../cli-error.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -429,11 +430,15 @@ type Waiter = { left: boolean; leave: () => void };
 
 export function execCommand(deps: ExecDeps = {}): Command {
   const cmd = new Command("exec").description("Run a queue row's task on a named harness (Claude Code or Codex over ACP) in a connector that outlives the command, with the outcome kept on the row");
-  const queueFor = deps.queue ?? (async () => {
+  const queueWith = (guard?: { json: boolean }) => deps.queue ?? (async () => {
     const d = deps.status ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
     const status = await getDaemonStatus(d.lifecycleDeps);
-    return daemonStatusGuard(status) ? daemonAcpQueue(d.clientFactory(getDaemonUrl(status))) : undefined;
+    return daemonStatusGuard(status, guard) ? daemonAcpQueue(d.clientFactory(getDaemonUrl(status))) : undefined;
   });
+  const queueFor = queueWith();
+  // Settling a run notes its row on the side. When the daemon can't answer that note, the guard's words go to stderr, so
+  // `rig exec status --json` (and its --wait) keep the run as the one JSON document on stdout.
+  const noteQueue = queueWith({ json: false });
   const connectorCommand = deps.connectorCommand
     ?? ((runId: string) => [process.execPath, fileURLToPath(new URL("../index.js", import.meta.url)), "exec", "connector", runId]);
   const pollMs = deps.pollMs ?? 1000;
@@ -454,7 +459,7 @@ export function execCommand(deps: ExecDeps = {}): Command {
       if (!run) throw new Error(`the record of ${runId} is gone`);
       if (run.endedAt) return run;
       if (waiter.left) return "left";
-      if (polls % 5 === 0) { const checked = await reconcileRun(run, queueFor); if (checked.endedAt) return checked; }
+      if (polls % 5 === 0) { const checked = await reconcileRun(run, noteQueue); if (checked.endedAt) return checked; }
       await sleep(pollMs);
     }
   };
@@ -656,8 +661,7 @@ Guide: rig context get reference/acp-agents.md`)
       const seat = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
       const rig = opts.rig ?? (seat && sessionRigOf(seat));
       if (!rig) {
-        console.error("No current rig. Use rig exec history --rig <name> outside a managed seat.");
-        process.exitCode = 1;
+        printCommandError("No current rig. Use rig exec history --rig <name> outside a managed seat.", "no_current_rig", opts.json);
         return;
       }
       let files: string[];
@@ -683,10 +687,10 @@ Guide: rig context get reference/acp-agents.md`)
     .action(async (target: string, opts: { json?: boolean; wait?: boolean }) => {
       const runId = readRun(target) ? target : rowRun(target);
       const run = runId ? readRun(runId) : undefined;
-      if (!run) { console.error(`No rig exec run for ${target} on this machine`); process.exitCode = 1; return; }
+      if (!run) { printCommandError(`No rig exec run for ${target} on this machine`, "exec_run_not_found", opts.json); return; }
       const waiter = armWait(opts.wait);
       try {
-        const current = await reconcileRun(run, queueFor);
+        const current = await reconcileRun(run, noteQueue);
         if (!waiter) {
           printRun(current, opts.json);
           return;
