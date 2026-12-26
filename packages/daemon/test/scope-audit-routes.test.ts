@@ -248,6 +248,29 @@ describe("GET /api/scope/audit", () => {
     expect(body.slices.find((s) => s.name === "02-only-here")!.findings.some((f) => f.kind === "slice_name_shared")).toBe(false);
   });
 
+  it("names the slices of one mission that share an ID, closed/ included", async () => {
+    const missionDir = path.join(missionsRoot, "alpha");
+    // A valid ID and a PROGRESS.md each, so the audit succeeds apart from the shared ID.
+    for (const [folder, id] of [
+      [".", "OPR.0.3.2"],
+      ["slices/01-login", "OPR.0.3.2.1"],
+      ["slices/02-logout", "OPR.0.3.2.2"],
+      ["closed/03-signup", "OPR.0.3.2.1"],
+    ]) {
+      fs.mkdirSync(path.join(missionDir, folder!), { recursive: true });
+      fs.writeFileSync(path.join(missionDir, folder!, "SPEC.md"), `---\nid: ${id}\n---\n# node\n`, "utf8");
+      fs.writeFileSync(path.join(missionDir, folder!, "PROGRESS.md"), "# progress\n", "utf8");
+    }
+    const res = await app.request("/api/scope/audit?mission=alpha");
+    expect(res.status).toBe(200);
+    const body = await res.json() as { ok: boolean; mission: { findings: Array<{ kind: string; severity: string; message: string }> } };
+    expect(body.ok).toBe(true);
+    expect(body.mission.findings.filter((f) => f.kind === "slice_id_shared")).toEqual([expect.objectContaining({
+      severity: "low",
+      message: 'Slices closed/03-signup, slices/01-login share the ID "OPR.0.3.2.1".',
+    })]);
+  });
+
   it("says nothing about a node that has only ONE authored file", async () => {
     const missionDir = path.join(missionsRoot, "single-mission");
     fs.mkdirSync(missionDir, { recursive: true });

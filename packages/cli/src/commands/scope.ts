@@ -1808,6 +1808,7 @@ function buildAuditCommand(): Command {
         const missionShadow = shadowedNodeFileFinding(missionDir, "mission");
         if (missionShadow) missionResult.findings.push(missionShadow);
         missionResult.findings.push(...capabilityDeltaExpiryFindings(missionDir));
+        missionResult.findings.push(...sharedSliceIdFindings(missionDir));
 
         const slicesDir = path.join(missionDir, "slices");
         const dogfoodEvidenceRoot = defaultDogfoodEvidenceRoot(missionsRoot);
@@ -2882,6 +2883,30 @@ function sharedSliceNameFinding(missionsRoot: string, missionName: string, slice
     message: `Mission ${others.join(", ")} also ${others.length === 1 ? "has" : "have"} a slice named "${sliceName}". The slice list (GET /api/slices) and the routes that find a slice by name keep one slice per name, so all but one of these slices are hidden there.`,
     remediation: "Rename one of the slice folders so each slice name is unique across missions. Advisory only — nothing is blocked.",
   };
+}
+
+/**
+ * Advisory-only: slice folders of this mission (slices/ and closed/) that declare the same ID.
+ * Twin of the daemon's finding of the same name.
+ */
+function sharedSliceIdFindings(missionDir: string): Array<{
+  kind: "slice_id_shared"; severity: "low"; path: string; message: string; remediation: string;
+}> {
+  const refsById = new Map<string, string[]>();
+  for (const { id, absPath, name } of listSlices({ name: path.basename(missionDir), absPath: missionDir }, "all")) {
+    if (id === null) continue;
+    refsById.set(id, [...(refsById.get(id) ?? []), `${path.basename(path.dirname(absPath))}/${name}`]);
+  }
+  return [...refsById]
+    .filter(([, refs]) => refs.length > 1)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, refs]) => ({
+      kind: "slice_id_shared",
+      severity: "low",
+      path: missionDir,
+      message: `Slices ${refs.sort().join(", ")} share the ID "${id}".`,
+      remediation: "Give each slice its own ID by editing its frontmatter. Advisory only — nothing is changed or blocked.",
+    }));
 }
 
 /** Show the inherited workspace route because Commander lists a parent option only in the parent's help. */

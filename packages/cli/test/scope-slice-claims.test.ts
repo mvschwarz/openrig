@@ -441,4 +441,81 @@ describe("public slice creation ordinal claims", () => {
     }
     expect(successful([await create("retry")])[0]!.id).toBe("OPR.0.3.2.2");
   });
+
+  // A sibling's authored ID need not match its folder number.
+  function sibling(folder: string, id: string, missionDir: string = mission) {
+    const dir = path.join(missionDir, folder);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "README.md"), `---\nid: ${id}\n---\n# sibling\n`);
+  }
+
+  it.each(["slices", "closed"])("an ID ahead of its folder number under %s/ is not reused", async (bucket) => {
+    sibling(`${bucket}/02-ahead`, "OPR.0.3.2.3");
+    const slice = successful([await create("next")])[0]!;
+    expect(slice.name).toBe("04-next");
+    expect(slice.id).toBe("OPR.0.3.2.4");
+  });
+
+  it("creates running at once all pass an ID ahead of its folder number", async () => {
+    sibling("slices/02-ahead", "OPR.0.3.2.4");
+    const results = await Promise.all(Array.from({ length: 4 }, (_, index) => create(`at-once-${index}`)));
+    const slices = successful(results);
+    expect(slices.map((slice) => slice.id).sort())
+      .toEqual(["OPR.0.3.2.5", "OPR.0.3.2.6", "OPR.0.3.2.7", "OPR.0.3.2.8"]);
+    for (const slice of slices) expect(Number(slice.name.split("-")[0])).toBe(Number(slice.id.split(".").pop()));
+  }, batchesTimeout(1));
+
+  it("the number at the end of any recorded ID counts, whatever its prefix", async () => {
+    sibling("slices/02-moved-in", "OPR.0.3.9.40");
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "41-next", id: "OPR.0.3.2.41" });
+  });
+
+  it.each([
+    ["ten digits", "1234567890"],
+    ["past the safe integers", "9007199254740992"],
+    ["too long for a number", "9".repeat(400)],
+  ])("an ID ending in %s is not counted as a slice number", async (_length, tail) => {
+    sibling("slices/02-long", `OPR.0.3.2.${tail}`);
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "03-next", id: "OPR.0.3.2.3" });
+  });
+
+  function cli(args: string[]) {
+    return JSON.parse(execFileSync(process.execPath, [
+      fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+      "scope", ...args, "--workspace", workspace, "--json",
+    ], { env: ownedEnv, encoding: "utf8", timeout: CREATE_LIMIT_MS }));
+  }
+
+  it("a second slice gets a free ID after the first one's ID is edited ahead (issue 5525 steps)", () => {
+    cli(["mission", "create", "demo"]);
+    const first = cli(["slice", "create", "demo", "first"]).slice;
+    expect(first.name).toBe("01-first");
+    expect(first.id).toMatch(/\.1$/);
+    const spec = path.join(workspace, "missions", "demo", "slices", "01-first", "SPEC.md");
+    const edited = first.id.replace(/\.1$/, ".2");
+    fs.writeFileSync(spec, fs.readFileSync(spec, "utf8").replace(first.id, edited));
+    expect(readFrontmatter(spec).id).toBe(edited);
+    const second = cli(["slice", "create", "demo", "second"]).slice;
+    expect(second.id).toBe(first.id.replace(/\.1$/, ".3"));
+    expect(second.name).toBe("03-second");
+  });
+
+  it.each([
+    ["move", "moved"],
+    ["ship", "shipped"],
+  ])("a %s into a mission with an ID ahead of its folder number does not reuse it", (verb, result) => {
+    const destination = path.join(workspace, "missions", "release-0.3.3");
+    fs.mkdirSync(destination, { recursive: true });
+    fs.writeFileSync(path.join(destination, "README.md"), "---\nid: OPR.0.3.3\n---\n# destination\n");
+    sibling("slices/01-ahead", "OPR.0.3.3.2", destination);
+    execFileSync("git", ["-C", root, "add", "internal-docs"], { env: ownedEnv });
+    execFileSync("git", [
+      "-C", root, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base",
+    ], { env: ownedEnv });
+    const output = cli(["slice", verb, "01-existing", "release-0.3.3", "--mission", "release-0.3.2"]);
+    expect(output[result].to).toMatchObject({ name: "03-existing", id: "OPR.0.3.3.3" });
+    expect(readFrontmatter(path.join(destination, "slices", "03-existing", "README.md")).id).toBe("OPR.0.3.3.3");
+  });
 });
