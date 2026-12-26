@@ -29,6 +29,9 @@ export const MISSION_CONTROL_VERBS = [
   // dismiss: the person closes an open informational update addressed to them (state=done, no-follow-on). Not approval,
   // proof of delivery or a reply: the update's body and history stay inspectable.
   "dismiss",
+  // retract: a person takes back the answer given to an ask after it went back to the asker. The ask reopens unanswered,
+  // the reply that carried the answer is withdrawn, and the asker is told at once.
+  "retract",
 ] as const;
 
 export type MissionControlVerb = (typeof MISSION_CONTROL_VERBS)[number];

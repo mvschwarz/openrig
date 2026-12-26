@@ -120,7 +120,7 @@ import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { parseSessionName, isHumanSeatSessionRef } from "./session-name.js";
 import { isEpisodeRelay, isIssuedConversationAddress, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, splitRoute } from "./return-route.js";
 import { isSelfRoutedAddress } from "./issued-conversation-address.js";
-import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, nativeWordsForConversation, plainYesOrNo, runnerAnswerPassedNoticeId, runnerPermissionOrigin, stagedSuccessorGeneration, WORDS_PASSED_NOTE } from "./runner-permissions.js";
+import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, nativeWordsForConversation, nativeWordsQitemId, plainYesOrNo, runnerAnswerKeptNoticeId, runnerAnswerPassedNoticeId, runnerPermissionOrigin, stagedSuccessorGeneration, WORDS_PASSED_NOTE } from "./runner-permissions.js";
 import { isHostPairingAsk } from "./hosts/pairing-ask.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { renderRelayedAnswers, type DirectAnswer, type RelayJournal, type RelayAnswerWrite, type RelayedAnswerReceipt, type ReturnedRelayAnswer } from "./relayed-answers.js";
@@ -646,6 +646,11 @@ const keptForPark = (key: string): string => ` (park ${key})`;
 /** Recorded on an ask whose unplaced words are kept on it because its source's rig isn't known here (returnUnplacedReply).
  *  Not an answer: it never completes the set or stands in for one, as ANSWER_NOT_RETURNED_PREFIX's kept answer does. */
 export const UNPLACED_REPLY_KEPT_PREFIX = "human-reply-unplaced kept:";
+/** Recorded on an ask when a person takes back its answer (withdrawHumanAnswer), followed by the id of the reply row that
+ *  carried it. Only the daemon's own note counts, with answerNotReturned's trust rule. */
+export const ANSWER_WITHDRAWN_PREFIX = "human-answer withdrawn:";
+/** On a reply row whose answer was taken back, and on the notice that tells the asking seat so. */
+export const ANSWER_WITHDRAWN_TAG = "answer-withdrawn";
 
 /**
  * #165: a claim is the destination acting on the row, which is stronger evidence than
@@ -3852,12 +3857,120 @@ export class QueueRepository {
     const ask = this.getById(qitemId);
     if (!this.hasReplyToColumn || !ask || this.isSharedChannel(actorSession) || (!this.answersAsk(ask, actorSession) && !opts.primaryUser)
       || ask.humanIntent === "update" || !this.isPersonAddress(ask.destinationSession)) return null;
-    const row = this.db.prepare(`SELECT qitem_id FROM queue_items
+    const rows = this.db.prepare(`SELECT qitem_id FROM queue_items
       WHERE reply_to = ? AND source_session = ? AND destination_session = ?
         AND (EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer')
           OR (qitem_id LIKE 'qitem-slack-inbound-%' AND COALESCE(summary, '') NOT LIKE '[Recovered after gap] %'))
-      ORDER BY ts_created, rowid LIMIT 1`).get(qitemId, actorSession, ask.sourceSession) as { qitem_id: string } | undefined;
+      ORDER BY ts_created, rowid`).all(qitemId, actorSession, ask.sourceSession) as Array<{ qitem_id: string }>;
+    // An answer the person took back isn't their answer any more.
+    const withdrawn = rows.length ? this.withdrawnAnswerIds(qitemId) : new Set<string>();
+    const row = rows.find((candidate) => !withdrawn.has(candidate.qitem_id));
     return row ? this.getById(row.qitem_id) : null;
+  }
+
+  /** The daemon's own notes on an ask that an answer was taken back (withdrawHumanAnswer), oldest first, each naming the
+   *  answer: the reply row that carried it, or an answer kept on the ask itself (activeAnswer's `answer:` id). A queue note
+   *  anyone adds can carry the same words, so only the daemon's counts. */
+  private answerWithdrawals(qitemId: string): Array<{ transitionId: number; answerId: string }> {
+    return this.transitionLog.listForQitem(qitemId).flatMap((t) => t.actorSession === "daemon@system" && t.identityProvenance === null
+      && t.transitionNote?.startsWith(ANSWER_WITHDRAWN_PREFIX)
+      ? [{ transitionId: t.transitionId, answerId: t.transitionNote.slice(ANSWER_WITHDRAWN_PREFIX.length).trim() }] : []);
+  }
+
+  /** The latest withdrawal noted on an ask, or null when none of its answers was taken back. */
+  lastAnswerWithdrawal(qitemId: string): { transitionId: number; answerId: string } | null {
+    return this.answerWithdrawals(qitemId).at(-1) ?? null;
+  }
+
+  /** The withdrawal of this one answer, if it was taken back. */
+  answerWithdrawal(qitemId: string, answerId: string): { transitionId: number; answerId: string } | null {
+    return this.answerWithdrawals(qitemId).find((withdrawal) => withdrawal.answerId === answerId) ?? null;
+  }
+
+  /** The row carrying the person's words on a seat's prompt to their conversation's agent, for the current answer episode:
+   *  after an answer was taken back, the next words are a new row (nativeWordsQitemId's round). */
+  nativeWordsRowId(qitemId: string): string {
+    return nativeWordsQitemId(qitemId, this.lastAnswerWithdrawal(qitemId)?.transitionId);
+  }
+
+  /** The answers of an ask that were taken back (reply rows among them): no reader counts them as an answer. */
+  withdrawnAnswerIds(qitemId: string): Set<string> {
+    return new Set(this.answerWithdrawals(qitemId).map((withdrawal) => withdrawal.answerId));
+  }
+
+  /** The latest Mission Control act by a person that answered this row (answer, approve or deny) after `since`, if any. */
+  private lastPersonAnswerAct(qitemId: string, since: string | null): { actionId: string; actorSession: string; actedAt: string; reason: string | null } | null {
+    try {
+      const rows = this.db.prepare(`SELECT action_id, actor_session, acted_at, reason FROM mission_control_actions
+        WHERE qitem_id = ? AND action_verb IN ('answer', 'approve', 'deny') ORDER BY acted_at DESC, rowid DESC LIMIT 20`)
+        .all(qitemId) as Array<{ action_id: string; actor_session: string; acted_at: string; reason: string | null }>;
+      const row = rows.find((candidate) => (since === null || candidate.acted_at > since)
+        && (candidate.actor_session === UNATTRIBUTED_ACTOR || this.isPersonAddress(candidate.actor_session)));
+      return row ? { actionId: row.action_id, actorSession: row.actor_session, actedAt: row.acted_at, reason: row.reason } : null;
+    } catch { return null; }
+  }
+
+  /**
+   * The answer an ask holds now, which a person may take back (Mission Control's retract), with the id that names it: the
+   * reply row that carried it back to the asker, or for an answer kept on the ask itself (a runner's permission request, a
+   * pairing request with no receiving agent, an answer kept because the asker's rig isn't known, a conversation question
+   * closed with no reply row) `answer:<ask>:<withdrawals so far>:<digest of what it holds>`. Null when it holds none: still
+   * unanswered, closed some other way, or a kind whose answers live elsewhere (relayed answers). A different answer gets a
+   * different id, so a retract naming one answer never takes back another.
+   */
+  activeAnswer(ask: QueueItem): { answerId: string; replyQitemId: string | null; by: string; at: string; text: string } | null {
+    if (ask.humanIntent === "update" || ask.relayedAnswers
+      || (!this.isPersonAddress(ask.destinationSession) && !this.isConversationQuestion(ask))) return null;
+    const transitions = this.transitionLog.listForQitem(ask.qitemId);
+    const withdrawals = transitions.filter((t) => t.actorSession === "daemon@system" && t.identityProvenance === null
+      && t.transitionNote?.startsWith(ANSWER_WITHDRAWN_PREFIX)).length;
+    const inPlace = (by: string, at: string, text: string) => ({ replyQitemId: null, by, at, text,
+      answerId: `answer:${ask.qitemId}:${withdrawals}:${createHash("sha256").update(JSON.stringify([ask.humanAnswers ?? null,
+        this.keptAnswer(ask.qitemId)?.words ?? null, ask.resolution ?? null])).digest("hex").slice(0, 16)}` });
+    const answersText = () => formatHumanAnswers(ask.humanQuestions ?? [], ask.humanAnswers ?? {}).join("\n");
+    if (runnerPermissionOrigin(ask)) {
+      // Its answer stays on the request while it's kept, handed to a receiving agent, or closed with it or with the agent's
+      // decision on it; a request its runner withdrew, or that went stale, holds none that counts.
+      if (!ask.humanAnswers || Object.keys(ask.humanAnswers).length === 0 || ask.state === "canceled" || ask.state === "failed" || ask.state === "denied") return null;
+      // Only a person's answer since the latest withdrawal is theirs to take back; an agent's decision alone isn't. It's named
+      // by its own record (the transition or Mission Control act that took it), so a later decision on it doesn't rename it.
+      const since = withdrawals ? transitions.filter((t) => t.actorSession === "daemon@system" && t.identityProvenance === null
+        && t.transitionNote?.startsWith(ANSWER_WITHDRAWN_PREFIX)).at(-1)! : null;
+      const person = (actor: string) => actor === UNATTRIBUTED_ACTOR || this.isPersonAddress(actor);
+      const recorded = [...transitions].reverse().find((t) => (!since || t.transitionId > since.transitionId) && (
+        (t.transitionNote?.startsWith("human-answer-recorded") && person(t.actorSession))
+        || t.ownerNotificationKind === "human-decision-resolved" || t.transitionNote?.startsWith("runner-permission-answer-passed")));
+      const act = this.lastPersonAnswerAct(ask.qitemId, since?.ts ?? null);
+      if (!recorded && !act) return null;
+      const anchor = act ? `a${act.actionId}` : `t${recorded!.transitionId}`;
+      return { replyQitemId: null, by: act?.actorSession ?? recorded!.actorSession, at: act?.actedAt ?? recorded!.ts,
+        text: act?.reason || answersText(), answerId: `answer:${ask.qitemId}:${withdrawals}:${anchor}` };
+    }
+    if (ask.state !== "done" || ask.closureReason !== "no-follow-on") return null;
+    const close = this.closingTransition(ask.qitemId, ask.state);
+    if (!close) return null;
+    if (this.isConversationQuestion(ask)) {
+      const answer = this.conversationAnswer(ask);
+      if (!answer) return null;
+      const reply = this.getById(humanAnswerId(ask.qitemId, this.answerRoundKey(ask.qitemId)));
+      return reply?.replyTo === ask.qitemId && !this.withdrawnAnswerIds(ask.qitemId).has(reply.qitemId)
+        ? { answerId: reply.qitemId, replyQitemId: reply.qitemId, by: answer.by, at: answer.at, text: answer.words ?? humanAnswerText(reply.body) }
+        : inPlace(answer.by, answer.at, answer.words ?? "");
+    }
+    if (close.ownerNotificationKind !== "human-decision-resolved") return null;
+    const kept = this.keptAnswer(ask.qitemId);
+    if (kept) return inPlace(kept.actorSession, close.ts, kept.words);
+    if (isHostPairingAsk(ask)) return inPlace(close.actorSession, close.ts, answersText() || (ask.resolution ?? ""));
+    const reply = this.answersForAsk(ask.qitemId).filter((answer): answer is Extract<typeof answer, { episode: string | null }> =>
+      "episode" in answer && answer.qitemId !== ask.qitemId).at(-1);
+    return reply ? { answerId: reply.qitemId, replyQitemId: reply.qitemId, by: reply.by, at: reply.at, text: reply.text } : null;
+  }
+
+  /** The episode key an ask's next answer row is made with once an earlier answer was taken back (humanAnswerId), so that
+   *  answer is a new row with a new id. Undefined while no answer was taken back: the row's id comes from the ask alone. */
+  answerRoundKey(qitemId: string): string | undefined {
+    const last = this.answerWithdrawals(qitemId).at(-1);
+    return last ? `${qitemId}:withdrawn:${last.transitionId}` : undefined;
   }
 
   /** The lookup and create's insert run synchronously before its first delivery await.
@@ -3875,8 +3988,10 @@ export class QueueRepository {
     // A kept answer is already committed, even if its source rig has become known since the interrupted close.
     // For a park, only that park's kept answer: an earlier park's stays in the history, and doesn't answer this one.
     if (ask && this.keptAnswer(ask.qitemId, episodeKey)) return ask;
-    const qitemId = humanAnswerId(input.inboundReplyTo, episodeKey);
-    const existing = episodeKey ? this.getById(qitemId) : this.getHumanAnswer(input.inboundReplyTo, input.sourceSession);
+    // After an answer was taken back, the next one is a new row: its id carries the withdrawal, as a park's carries the park.
+    const key = episodeKey ?? this.answerRoundKey(input.inboundReplyTo);
+    const qitemId = humanAnswerId(input.inboundReplyTo, key);
+    const existing = key ? this.getById(qitemId) : this.getHumanAnswer(input.inboundReplyTo, input.sourceSession);
     if (existing) return existing;
     // One reply per ask: another person's answer already returned is the answer, so it comes back, and the caller says so.
     const answered = this.getById(qitemId);
@@ -3909,7 +4024,10 @@ export class QueueRepository {
    *  words, and it isn't a person's answer. With `park` (a park's key), only the note kept for that park: an earlier park's
    *  kept answer isn't a later park's. Without it, the ask's first kept answer, whichever park it answered. */
   answerNotReturned(qitemId: string, park?: string): string | null {
-    return this.transitionLog.listForQitem(qitemId).find((t) => t.actorSession === "daemon@system" && t.identityProvenance === null
+    // A kept answer taken back (withdrawHumanAnswer) is history: only one kept since the latest withdrawal counts.
+    const since = this.lastAnswerWithdrawal(qitemId)?.transitionId ?? 0;
+    return this.transitionLog.listForQitem(qitemId).find((t) => t.transitionId > since
+      && t.actorSession === "daemon@system" && t.identityProvenance === null
       && t.transitionNote?.startsWith(ANSWER_NOT_RETURNED_PREFIX)
       && (park === undefined || t.transitionNote.split("\n", 1)[0]!.endsWith(keptForPark(park))))?.transitionNote ?? null;
   }
@@ -3927,11 +4045,12 @@ export class QueueRepository {
   listHumanAnswers(qitemId: string, actorSession: string): Array<{ qitemId: string; body: string }> {
     const ask = this.getById(qitemId);
     if (!this.hasReplyToColumn || !ask || ask.destinationSession !== actorSession) return [];
-    return (this.db.prepare(`SELECT qitem_id, body FROM queue_items
+    const rows = this.db.prepare(`SELECT qitem_id, body FROM queue_items
       WHERE reply_to = ? AND source_session = ? AND destination_session = ?
         AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer')
-      ORDER BY ts_created, rowid`).all(qitemId, actorSession, ask.sourceSession) as Array<{ qitem_id: string; body: string | null }>)
-      .map((row) => ({ qitemId: row.qitem_id, body: row.body ?? "" }));
+      ORDER BY ts_created, rowid`).all(qitemId, actorSession, ask.sourceSession) as Array<{ qitem_id: string; body: string | null }>;
+    const withdrawn = rows.length ? this.withdrawnAnswerIds(qitemId) : new Set<string>();
+    return rows.filter((row) => !withdrawn.has(row.qitem_id)).map((row) => ({ qitemId: row.qitem_id, body: row.body ?? "" }));
   }
 
   /** Every answer returned to this ask, oldest first, under getHumanAnswer's rule for whoever answered: an ask to a person
@@ -3951,6 +4070,7 @@ export class QueueRepository {
       const { relays, corrections, directAnswers = [], unplacedReplies = [], returnId } = ask.relayedAnswers;
       return [...[...directAnswers, ...relays].map(answer => ({ ...answer, qitemId: returnId })), ...corrections, ...unplacedReplies].sort((a, b) => a.at.localeCompare(b.at));
     }
+    let withdrawn: Set<string> | undefined;
     const candidates = (this.db.prepare(`SELECT qitem_id, source_session, ts_created,
         EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer') AS tagged
       FROM queue_items
@@ -3958,6 +4078,8 @@ export class QueueRepository {
         AND (EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer')
           ${this.hasSummaryColumn ? "OR (qitem_id LIKE 'qitem-slack-inbound-%' AND COALESCE(summary, '') NOT LIKE '[Recovered after gap] %')" : ""})
       ORDER BY ts_created, rowid`).all(askId, ask.sourceSession) as Array<{ qitem_id: string; source_session: string; ts_created: string; tagged: number }>)
+      // An answer that was taken back isn't an answer any more (withdrawHumanAnswer).
+      .filter((row) => !(withdrawn ??= this.withdrawnAnswerIds(askId)).has(row.qitem_id))
       .filter((row) => !this.isSharedChannel(row.source_session)
         && (this.answersAsk(ask, row.source_session) || (row.tagged === 1 && row.source_session === UNATTRIBUTED_ACTOR)
           // A member's agent's recorded answer stays in the history after its binding ends: admission is for a new answer.
@@ -4071,7 +4193,7 @@ export class QueueRepository {
         }
         // A kept answer (its source's rig wasn't known) is the ask's committed answer, as a returned answer's row is.
         if (!fenced && (ask.state !== "pending" || ask.blockedOn || (named && Object.hasOwn(direct, named.id))
-          || this.getById(humanAnswerId(ask.qitemId)) || (!ask.relayedAnswers && this.answersForAsk(ask.qitemId).length > 0)
+          || this.getById(humanAnswerId(ask.qitemId, this.answerRoundKey(ask.qitemId))) || (!ask.relayedAnswers && this.answersForAsk(ask.qitemId).length > 0)
           || this.keptAnswer(ask.qitemId))) {
           refuse("This question is not waiting for a relayed answer.");
         }
@@ -4278,6 +4400,98 @@ export class QueueRepository {
       events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, ...identity,
         transitionNote: `Typed reply returned without placing it, as ${qitemId}` }).persistedEvents);
       return { qitemId, created: true };
+    })();
+    this.announceAnswerRows(events, wakes, envelope);
+    return result;
+  }
+
+  /**
+   * Take back the answer a person gave to an ask, in one transaction. The ask reopens to pending (a closed or handed-off
+   * one; an open one stays as it is) and its active answer reads as none: no answers, resolution, closure or handoff on the
+   * row. The history keeps the answer: its transitions, the rows that carried it and the caller's audit. The daemon notes
+   * the withdrawal on the ask, naming the answer (`answerId`, activeAnswer's), so no reader counts it again and the next
+   * answer is a new row with a new id (answerRoundKey). Rows that carried the answer (its reply, or the row a receiving
+   * agent was handed to decide on) are tagged answer-withdrawn and closed as canceled while still open; the person's own
+   * receipts about it (`staleReceipts`) close. Each notice goes to its seat, woken unless its `nudge` is false. A notice
+   * that can't be recorded (its seat names a rig or address this daemon doesn't know) doesn't hold the withdrawal back: it
+   * comes back `undelivered` with why, and the ask's history says so. Whether the answer may be taken back is the
+   * caller's to decide; this writes nothing unless the ask is still in the state the caller read (`qitem_state_changed`).
+   */
+  withdrawHumanAnswer(input: { qitemId: string; answerId: string; expectState: QueueState; actorSession: string; transitionNote: string;
+    carriers: readonly string[]; staleReceipts?: readonly string[];
+    notices: ReadonlyArray<{ to: string; key: string; summary: string; body: string; tags: string[]; nudge?: boolean }>;
+    identityProvenance?: string | null; writerRuntime?: string }, envelope?: {
+    readonly register: NotifyRegister;
+    readonly afterCommit: (wake: () => void) => void;
+  }): { notices: Array<{ to: string; qitemId: string | null; delivered: boolean; wakeRequested: boolean; wakeNotRetained: boolean; why?: string }> } {
+    // A notice reaches only a seat this OpenRig can reach, by the classification its wake delivery uses. A row to an address
+    // nothing holds (an unknown rig the queue still records) is kept for the record and reported undelivered; one to a seat
+    // that reads its own queue (a hosted member, a conversation, a stopped seat) waits there with no wake sent.
+    const events: PersistedEvent[] = [];
+    const wakes: QueueCreateInput[] = [];
+    const identity = { identityProvenance: input.identityProvenance ?? null, writerRuntime: input.writerRuntime };
+    const result = this.db.transaction(() => {
+      const ask = this.getByIdOrThrow(input.qitemId);
+      const reopen = ask.state === "done" || ask.state === "handed-off";
+      events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, ...identity,
+        expectState: input.expectState, transitionNote: input.transitionNote,
+        ...(reopen ? { state: "pending" as const, reopen: true } : {}) }).persistedEvents);
+      // A reopen keeps the closure and the answers on the row; a withdrawn answer leaves it reading as it did before it was
+      // answered. The answer itself stays in the history.
+      this.db.prepare(`UPDATE queue_items SET closure_reason = NULL, closure_target = NULL, handed_off_to = NULL, resolution = NULL${
+        this.hasHumanQuestionsColumn ? ", human_answers = NULL" : ""} WHERE qitem_id = ?`).run(ask.qitemId);
+      this.transitionLog.append({ qitemId: ask.qitemId, state: reopen ? "pending" : ask.state, actorSession: "daemon@system",
+        transitionNote: `${ANSWER_WITHDRAWN_PREFIX} ${input.answerId}` });
+      for (const carrierId of input.carriers) {
+        const carrier = this.getById(carrierId);
+        if (!carrier) continue;
+        if (isBlockerLive(carrier.state)) {
+          events.push(...this.updateInTransactionalContext({ qitemId: carrier.qitemId, actorSession: input.actorSession, ...identity,
+            state: "done", closureReason: "canceled", closureTarget: `answer withdrawn by ${input.actorSession}`,
+            transitionNote: `Answer withdrawn by ${input.actorSession}: the answer this row carried was taken back.` }).persistedEvents);
+        }
+        events.push(...this.addTagsWithinTransaction({ qitemId: carrier.qitemId, actorSession: input.actorSession,
+          tags: [ANSWER_WITHDRAWN_TAG], identityProvenance: identity.identityProvenance, writerRuntime: input.writerRuntime }).persistedEvents);
+      }
+      for (const receiptId of input.staleReceipts ?? []) {
+        const receipt = this.getById(receiptId);
+        if (!receipt || !isBlockerLive(receipt.state)) continue;
+        events.push(...this.updateInTransactionalContext({ qitemId: receipt.qitemId, actorSession: input.actorSession, ...identity,
+          state: "done", closureReason: "no-follow-on", transitionNote: `The answer this note was about was taken back by ${input.actorSession}.` }).persistedEvents);
+      }
+      const notices: Array<{ to: string; qitemId: string | null; delivered: boolean; wakeRequested: boolean; wakeNotRetained: boolean; why?: string }> = [];
+      const route = (to: string): { unreachable?: string; readsOwnQueue?: string } => {
+        const destination = this.classifyDestinationOf(to);
+        if (destination.class !== "unroutable") return {};
+        return destination.teaching.startsWith("unroutable:")
+          ? { unreachable: `nothing on this OpenRig can reach ${to}: no terminal, hosted wake or registered person holds that address; the note is kept in its queue for the record` }
+          : { readsOwnQueue: `${to} reads its own queue, so no wake is sent to it; the note waits there` };
+      };
+      for (const notice of input.notices) {
+        const qitemId = humanAnswerId(ask.qitemId, `withdrawn:${notice.key}`);
+        const create: QueueCreateInput = { qitemId, sourceSession: input.actorSession, destinationSession: notice.to,
+          summary: notice.summary, body: notice.body, tags: [...new Set([ANSWER_WITHDRAWN_TAG, ...notice.tags])],
+          inboundReplyTo: ask.qitemId, nudge: notice.nudge, identityProvenance: input.identityProvenance ?? null };
+        try {
+          // Its own savepoint: a notice that can't be recorded is undone alone, and the withdrawal still commits.
+          const created = this.eventBus.discardOnThrow(() => this.db.transaction(() => this.createWithinTransaction(create))());
+          events.push(created.persistedEvent);
+          if (this.outbox) this.stageHandoffWake(qitemId, create.sourceSession, create.destinationSession, sideEffectProvenance(input.identityProvenance), notice.nudge);
+          wakes.push(create);
+          // What's durable here: the row, and whether its wake was asked for. Delivery comes after the commit; a recipient
+          // whose held messages are full has its wake recorded as not retained (wakeNotRetained), so it isn't notified.
+          const { unreachable, readsOwnQueue } = route(notice.to);
+          notices.push({ to: notice.to, qitemId, delivered: !unreachable, wakeRequested: notice.nudge !== false && !readsOwnQueue,
+            wakeNotRetained: this.wakeNotRetained(qitemId), ...(unreachable || readsOwnQueue ? { why: unreachable ?? readsOwnQueue } : {}) });
+        } catch (error) {
+          if (!(error instanceof QueueRepositoryError) || !/^(unknown_destination|human_registry_unavailable)/.test(error.code)) throw error;
+          const why = `${notice.to} can't be reached from this daemon (${error.message})`;
+          this.transitionLog.append({ qitemId: ask.qitemId, state: reopen ? "pending" : ask.state, actorSession: "daemon@system",
+            transitionNote: `answer-withdrawn notice undelivered: ${why}` });
+          notices.push({ to: notice.to, qitemId: null, delivered: false, wakeRequested: false, wakeNotRetained: false, why });
+        }
+      }
+      return { notices };
     })();
     this.announceAnswerRows(events, wakes, envelope);
     return result;
@@ -6955,7 +7169,7 @@ export class QueueRepository {
       AND destination_session IN (${askerAddresses.map(() => "?").join(", ")})`)
       .all(question.qitemId, ...askerAddresses) as Array<{ qitemId: string }>;
     if (parked.some(({ qitemId }) => !this.transferFence(qitemId))) return [];
-    const answerId = humanAnswerId(question.qitemId);
+    const answerId = humanAnswerId(question.qitemId, this.answerRoundKey(question.qitemId));
     if (this.getById(answerId)) return [];
     const by = !outside ? conversation : this.isPersonAddress(input.actorSession) ? `${input.actorSession} in Studio`
       : this.isNetworkMember(input.actorSession) ? `${input.actorSession}, a network member's agent,` : input.actorSession;
@@ -7071,7 +7285,7 @@ export class QueueRepository {
       if (!words || !this.placeTypedReply(ask, words)) {
         throw new QueueRepositoryError("answer_not_placed", `The person's words couldn't be kept on ${ask.qitemId}; nothing was written.`);
       }
-      const message = nativeWordsForConversation(ask, input.actorSession, words);
+      const message = nativeWordsForConversation(ask, input.actorSession, words, this.nativeWordsRowId(ask.qitemId));
       events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, state: "done",
         closureReason: "no-follow-on", resolution: words, expectState: input.expectState,
         transitionNote: `${WORDS_PASSED_NOTE}: ${input.actorSession} answered ${ask.sourceSession}'s permission prompt in Studio in their own words, `
@@ -7827,7 +8041,7 @@ export class QueueRepository {
   private keepRunnerAnswer(item: QueueItem, person: string, decision: string, requester: string, unreachable?: string): boolean {
     this.db.transaction(() => { this.placeTypedReply(item, decision); })();
     const options = (this.permissionQuestionsFor(item) ?? [])[0]?.options ?? [];
-    const receiptId = `qitem-runner-permission-kept-${item.qitemId.replace(/^qitem-runner-permission-/, "")}`;
+    const receiptId = runnerAnswerKeptNoticeId(item.qitemId);
     // After the answer's own write settles: one receipt per request (its id is the request's), told to who answered.
     setImmediate(() => {
       void this.create({ qitemId: receiptId, sourceSession: requester, destinationSession: person, humanIntent: "update",
@@ -7841,11 +8055,11 @@ export class QueueRepository {
     return true;
   }
 
-  /** Another person's committed return to this ask: its shared reply (for a park's question, `episodeKey`'s). It's the
-   *  answer, so a different person's later attempt settles with it rather than their own. Null when there's none, or it's
-   *  this actor's. */
+  /** Another person's committed return to this ask: its shared reply (for a park's question, `episodeKey`'s; after an answer
+   *  was taken back, the next answer's, answerRoundKey). It's the answer, so a different person's later attempt settles with
+   *  it rather than their own. Null when there's none, or it's this actor's. */
   committedAnswerFromAnother(qitemId: string, actorSession: string, episodeKey?: string): QueueItem | null {
-    const row = this.getById(humanAnswerId(qitemId, episodeKey));
+    const row = this.getById(humanAnswerId(qitemId, episodeKey ?? this.answerRoundKey(qitemId)));
     return row && row.replyTo === qitemId && row.sourceSession !== actorSession ? row : null;
   }
 

@@ -54,14 +54,20 @@ import {
 } from "./mission-control-action-log.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
-import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
-import { isHostPairingAsk } from "../hosts/pairing-ask.js";
+import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, plainYesOrNo, runnerAnswerKeptNoticeId,
+  runnerAnswerPassedNoticeId, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
+import { isHostPairingAsk, PAIR_SOURCE_SESSION } from "../hosts/pairing-ask.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
  *  unattributed, never a person. */
 export const UNNAMED_PRIMARY_USER = UNATTRIBUTED_ACTOR;
 /** Verbs that settle what a person was asked. */
 const SETTLING_VERBS = new Set<MissionControlVerb>(["approve", "deny", "resolve", "answer"]);
+/** Verbs whose record names the person asked when someone else acts on their ask: the settling ones, and `retract`, which
+ *  takes an answer back. (`retract` names the answer it takes back, so it compares no revision.) */
+const ON_ASKED_VERBS = new Set<MissionControlVerb>([...SETTLING_VERBS, "retract"]);
+/** Settling verbs that record an answer an ask can hold (activeAnswer): their receipt names it, for a later retract. */
+const ANSWERING_VERBS = new Set<MissionControlVerb>(["approve", "deny", "answer"]);
 /** The route a network member's agent answers by (rig_question_answer's audit notes): such a request is admitted again at
  *  commit (admitMember). */
 const NETWORK_MEMBER_ROUTE = "network-member";
@@ -116,6 +122,9 @@ export interface MissionControlActionInput {
   /** For `answer` with `decision`: close the whole ask with these words now, even with questions unanswered (the words go
    *  under the first unanswered one, as before). */
   closeAsk?: boolean;
+  /** Required for `retract`: the answer it takes back, as the ask's `activeAnswer` and the answering act's receipt name it.
+   *  A retract of an answer already taken back returns that withdrawal; one the ask no longer holds is refused. */
+  answerId?: string;
   /** Operator-supplied audit context. */
   auditNotes?: Record<string, unknown>;
   /** `primary-user`: the person at the terminal acts (the TUI), whoever was asked. The terminal's claimed actor is the
@@ -157,6 +166,13 @@ export interface MissionControlActionResult {
   answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true; judging?: true; notNotified?: true;
     /** kept: the asker's rig isn't known here, so the unplaced words are kept on the ask, not delivered. */
     kept?: true };
+  /** For a verb that records an answer the ask now holds: the id that names it, for a later retract. */
+  answerId?: string;
+  /** For `retract`: the answer taken back, and what each seat it concerns was told, as RetractNoticeOutcome names it
+   *  (`wake_requested`, `not_woken`, `wake_not_retained` or `undelivered`, with why where there is one); `message` says
+   *  it in words for the person. */
+  retract?: { answerId: string; notices: Array<{ to: string; qitemId: string | null; outcome: RetractNoticeOutcome; why?: string }>;
+    message: string };
   /** With expectedRevision only: the decision's revision as saved. */
   decisionRevision?: string;
   /** With expectedRevision only: this retry is the caller's own committed operation, answered from its record. */
@@ -200,7 +216,7 @@ export class MissionControlWriteContract {
     if (input.expectedRevision === undefined) return this.actOn(input);
     // Only the settling verbs compare it. Another verb acts as today, and says the revision wasn't checked.
     if (!SETTLING_VERBS.has(input.verb)) {
-      return { ...await this.actOn(input), revisionNote: `expectedRevision isn't checked for ${input.verb}; only answer, resolve, approve and deny compare it.` };
+      return { ...await this.actOn(input), revisionNote: `expectedRevision isn't checked for ${input.verb}; only answer, resolve, approve and deny compare it.${input.verb === "retract" ? " A retract names the answer it takes back (answerId)." : ""}` };
     }
     // #2446: the act runs only on the decision its caller read. No await separates this check from the act's first
     // write, so no other request in this daemon changes the decision in between. The one path whose first write follows
@@ -221,7 +237,7 @@ export class MissionControlWriteContract {
         // Its receipt is the first answer's, from what Core recorded: the words' row, and whether its agent was notified.
         const judging = input.verb === "answer" && nativePermissionHook(item) !== null
           && this.queueRepo.closingTransition(item.qitemId, item.state)?.transitionNote?.startsWith(WORDS_PASSED_NOTE) === true;
-        const delivered = judging ? nativeWordsQitemId(item.qitemId) : null;
+        const delivered = judging ? this.queueRepo.nativeWordsRowId(item.qitemId) : null;
         return { actionId: last.actionId, verb: input.verb, qitemId: input.qitemId, closedQitem: item, createdQitemId: null,
           notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current!,
           ...(delivered ? { answer: wordsPassedAnswer(delivered, this.queueRepo.wakeNotRetained(delivered)) } : {}) };
@@ -251,7 +267,16 @@ export class MissionControlWriteContract {
         lastAction: last ? { actionId: last.actionId, verb: last.actionVerb, actorSession: last.actorSession, actedAt: last.actedAt, auditNotes: last.auditNotes } : null });
   }
 
+  /** One verb, and for one that records an answer, the answer its ask holds now (activeAnswer), which names it for a retract. */
   private async actOn(input: MissionControlActionInput): Promise<MissionControlActionResult> {
+    const result = await this.actOnVerb(input);
+    if (!ANSWERING_VERBS.has(result.verb)) return result;
+    const ask = this.queueRepo.getById(input.qitemId);
+    const active = ask ? this.queueRepo.activeAnswer(ask) : null;
+    return active ? { ...result, answerId: active.answerId } : result;
+  }
+
+  private async actOnVerb(input: MissionControlActionInput): Promise<MissionControlActionResult> {
     if (input.verb === "annotate") {
       return this.annotateOnly(input);
     }
@@ -260,6 +285,9 @@ export class MissionControlWriteContract {
     }
     if (input.verb === "answer") {
       return this.answerAsk(input);
+    }
+    if (input.verb === "retract") {
+      return this.retractAnswer(input);
     }
 
     const source = this.requireMutableQitem(input.qitemId);
@@ -944,6 +972,181 @@ export class MissionControlWriteContract {
   }
 
   /**
+   * Take back the answer a person gave to an ask, after it went back to the asker: a wrong click, or a list that moved
+   * under the pointer. Taking an answer back records who withdrew which answer, reopens the question and tells the seats
+   * it concerns; it never undoes what the answer set off. No rollback, no revoked permission, no decision made up in its
+   * place, and no claim that anything was reversed.
+   *
+   * The caller names the answer (`answerId`, as the ask's activeAnswer and the answering act's receipt name it). In one
+   * transaction (QueueRepository.withdrawHumanAnswer) the ask reopens and its active answer reads as none everywhere; the
+   * rows that carried it (its reply, or the row a receiving agent was handed to decide a permission request on) are
+   * withdrawn; the history and this audit keep the answer, who gave it and who took it back; and the asker, a receiving
+   * agent it went to, and a conversation it was asked in each get a notice that something may already have happened. A
+   * seat's own permission prompt gets its notice woken through the ordinary delivery, which never types into an open
+   * prompt: a wake refused there is retried when the prompt clears. A notice that can't
+   * be recorded doesn't hold the withdrawal back: the receipt says who wasn't told, and why. The next answer is a new row.
+   * Anyone who may answer the ask may take its answer back, recorded as themselves, never as the person who answered.
+   *
+   * The same answer taken back again (a retry, however late) returns its recorded withdrawal and writes nothing. An answer
+   * the ask no longer holds is refused (`answer_superseded`), so a retry never takes back a later answer. Relayed answers
+   * are refused: their journal is their own record of what's current.
+   */
+  private retractAnswer(input: MissionControlActionInput): MissionControlActionResult {
+    const ask = this.queueRepo.getById(input.qitemId);
+    if (!ask) {
+      throw new MissionControlWriteContractError("qitem_not_found", `qitem ${input.qitemId} not found`, { qitemId: input.qitemId });
+    }
+    const id = ask.qitemId;
+    const refuse = (code: string, why: string, details: Record<string, unknown> = {}) =>
+      new MissionControlWriteContractError(code, `${why} Nothing was changed.`, { qitemId: id, state: ask.state, ...details });
+    const primaryUser = input.authority === "primary-user";
+    // A shared channel never acts, and a network member's agent is admitted by its room as it is now (asActor).
+    const acting = this.asActor(input, ask.destinationSession, ask);
+    input = acting.input;
+    const actor = input.actorSession;
+    if (ask.humanIntent === "update" || (!this.queueRepo.isPersonAddress(ask.destinationSession) && !this.queueRepo.isConversationQuestion(ask))) {
+      throw refuse("not_answered", `${id} isn't an ask to a person, so it has no answer to take back.`);
+    }
+    if (!primaryUser && !this.queueRepo.answersAsk(ask, actor)) {
+      throw refuse("retract_not_permitted", `${actor} can't answer ${id}, so it can't take back its answer.`);
+    }
+    const answerId = input.answerId?.trim() ?? "";
+    if (!answerId) {
+      throw refuse("answer_required", `A retract must name the answer it takes back: pass answerId (${id}'s activeAnswer).`);
+    }
+    // The same answer taken back before (a retry, or a second click): its recorded withdrawal, found by that answer.
+    if (this.queueRepo.answerWithdrawal(id, answerId)) {
+      const entry = this.actionLog.findOperation(id, retractOperation(answerId));
+      const receipt = entry?.auditNotes?.retract as MissionControlActionResult["retract"] | undefined;
+      return { actionId: entry?.actionId ?? "", verb: "retract", qitemId: id, closedQitem: ask,
+        createdQitemId: receipt?.notices.find((notice) => notice.to === ask.sourceSession)?.qitemId ?? null,
+        notifyAttempted: false, notifyResult: null, auditedAt: entry?.actedAt ?? ask.tsUpdated, reconciled: true,
+        ...(receipt ? { retract: receipt } : {}) };
+    }
+    if (ask.relayedAnswers) {
+      throw refuse("relayed_answer_not_retractable",
+        `${id}'s answers were relayed, and their journal is the record of which is current, so they can't be taken back here yet.`);
+    }
+    const active = this.queueRepo.activeAnswer(ask);
+    if (!active) throw refuse("not_answered", `${id} holds no answer to take back now (it's ${ask.state}).`);
+    if (active.answerId !== answerId) {
+      throw refuse("answer_superseded", `${id} holds a different answer now than the one named (${answerId}), so it wasn't taken back.`,
+        { answerId, currentAnswerId: active.answerId });
+    }
+    const permission = runnerPermissionOrigin(ask) !== null;
+    // A permission request handed to a receiving agent to decide: the rows along that handoff carried the answer.
+    const handedTo = permission ? this.handoffSuccessors(ask) : [];
+    // A seat's own prompt answered in words from Needs you: the row that carried them to the conversation's agent.
+    const wordsRow = nativePermissionHook(ask) ? this.queueRepo.getById(this.queueRepo.nativeWordsRowId(id)) : null;
+    const carriers = [...(active.replyQitemId ? [active.replyQitemId] : []), ...handedTo.map((row) => row.qitemId),
+      ...(wordsRow?.replyTo === id ? [wordsRow.qitemId] : [])];
+    const words = active.text.split("\n").map((line) => line.trim()).filter(Boolean).join("; ").replace(/[.;\s]+$/, "") || "(no words)";
+    const whose = active.by === actor ? "their" : `${active.by}'s`;
+    const summary = ask.summary ?? id;
+    const happened = "Something may already have happened because of it: stop what's left and check what already happened.";
+    const tags = (ask.tags ?? []).filter((tag) => /^(project|mission|slice):/.test(tag));
+    const notices: Array<{ to: string; key: string; summary: string; body: string; tags: string[]; nudge?: boolean }> = [];
+    // A pairing request with no receiving agent comes from no seat: its poll reads the request itself.
+    if (ask.sourceSession !== PAIR_SOURCE_SESSION) {
+      notices.push({ to: ask.sourceSession, key: answerId, summary: `${actor} took back ${whose} answer: ${summary}`, tags,
+        body: `${actor} took back ${whose} answer to "${summary}" (${id}): ${words}. ${happened} `
+          + (permission ? `The request is open again; read ${id} again for its answer.`
+            : "The question is open again; a new answer will come as a new message."),
+        // Its wake goes through the ordinary delivery, which never types into an open prompt: a wake refused at a seat's
+        // permission prompt is retried when the prompt clears (retryPromptWakesOnClear).
+        ...(input.notify === false ? { nudge: false } : {}) });
+    }
+    for (const decider of [...new Set(handedTo.map((row) => row.destinationSession))].filter((to) => to !== actor && to !== ask.sourceSession)) {
+      const decided = handedTo.some((row) => row.destinationSession === decider && !isBlockerLive(row.state));
+      notices.push({ to: decider, key: `${answerId}:${decider}`, summary: `${actor} took back the answer you were handed to decide: ${summary}`, tags,
+        body: `${actor} took back ${whose} answer to ${ask.sourceSession}'s permission request "${summary}" (${id}), which was handed to you to decide: ${words}. ${happened} `
+          + (decided ? "Your decision stays recorded; nothing was revoked. " : "Your row for it is closed: there's no answer to decide on now. ")
+          + `The request is open again and waits for a new answer.`,
+        ...(input.notify === false ? { nudge: false } : {}) });
+    }
+    // A question asked in the person's conversation: that conversation showed it answered, so it's told too.
+    if (this.queueRepo.isConversationQuestion(ask) && ask.destinationSession !== actor && ask.destinationSession !== ask.sourceSession) {
+      notices.push({ to: ask.destinationSession, key: `${answerId}:conversation`, summary: `${actor} took back ${whose} answer: ${summary}`, tags,
+        body: `${actor} took back ${whose} answer to ${ask.sourceSession}'s question "${summary}" (${id}): ${words}. ${happened} The question is open again.`,
+        ...(input.notify === false ? { nudge: false } : {}) });
+    }
+    const before = snapshotQitem(ask);
+    const evaluatedAt = this.now().toISOString();
+    // An agent's decision on the answer (a permission request kept, then decided) stays its own, in the history.
+    const close = ask.state === "done" ? this.queueRepo.closingTransition(id, ask.state) : null;
+    const decision = permission && close?.transitionNote?.startsWith("runner-permission-decided")
+      ? { by: close.actorSession, at: close.ts, note: close.transitionNote } : null;
+    const withdrawn = { answerId, replyQitemId: active.replyQitemId, answeredBy: active.by, answeredAt: active.at, text: active.text,
+      ...(decision ? { permissionDecision: decision } : {}),
+      ...(handedTo.length ? { handedTo: handedTo.map((row) => ({ qitemId: row.qitemId, to: row.destinationSession, state: row.state })) } : {}),
+      ...(ask.humanAnswers && Object.keys(ask.humanAnswers).length ? { humanAnswers: ask.humanAnswers } : {}),
+      ...(ask.resolution ? { resolution: ask.resolution } : {}) };
+    try {
+      return this.withWakesAfterCommit((register, afterCommit) => {
+        const written = this.queueRepo.withdrawHumanAnswer({
+          qitemId: id,
+          answerId,
+          expectState: ask.state,
+          actorSession: actor,
+          transitionNote: `mission-control:retract; ${actor} took back ${whose} answer${active.replyQitemId ? ` (${active.replyQitemId})` : ""}: ${words}${acting.note}`,
+          carriers,
+          staleReceipts: permission ? [runnerAnswerPassedNoticeId(id), runnerAnswerKeptNoticeId(id)] : [],
+          notices,
+          identityProvenance: input.identityProvenance ?? null,
+          writerRuntime: input.writerRuntime,
+        }, { register, afterCommit });
+        const told = written.notices.map((notice) => ({ to: notice.to, qitemId: notice.qitemId,
+          outcome: !notice.delivered ? "undelivered" as const : !notice.wakeRequested ? "not_woken" as const
+            : notice.wakeNotRetained ? "wake_not_retained" as const : "wake_requested" as const,
+          ...(notice.why ? { why: notice.why } : {}) }));
+        const receipt = { answerId, notices: told, message: retractMessage(told) };
+        const after = this.queueRepo.getById(id);
+        const entry = this.actionLog.record({
+          actionVerb: "retract",
+          qitemId: id,
+          actorSession: actor,
+          actedAt: evaluatedAt,
+          beforeState: before,
+          afterState: after ? snapshotQitem(after) : null,
+          reason: active.text,
+          auditNotes: { ...input.auditNotes, operation: retractOperation(answerId), withdrawn, retract: receipt },
+          identityProvenance: input.identityProvenance ?? null,
+        });
+        register(this.eventBus.persistWithinTransaction({
+          type: "mission_control.action_executed", actionId: entry.actionId, actionVerb: "retract", qitemId: id, actorSession: actor,
+        }));
+        const notifyAttempted = told.some((notice) => notice.outcome === "wake_requested");
+        return { actionId: entry.actionId, verb: "retract" as const, qitemId: id, closedQitem: after,
+          createdQitemId: told.find((notice) => notice.to === ask.sourceSession)?.qitemId ?? null,
+          notifyAttempted, notifyResult: notifyAttempted ? "attempted-best-effort" : "skipped", auditedAt: evaluatedAt, retract: receipt };
+      });
+    } catch (err) {
+      if (err instanceof MissionControlActionLogError) throw new MissionControlWriteContractError(err.code, err.message, err.details);
+      if (err instanceof QueueRepositoryError && err.code === "qitem_state_changed") {
+        throw refuse("answer_changed", `${id} changed while its answer was being taken back.`);
+      }
+      throw err;
+    }
+  }
+
+  /** The rows a permission request was handed along to be decided on, oldest first (each the newest handed from the one before,
+   *  as the runner's read follows them). */
+  private handoffSuccessors(ask: QueueItem): QueueItem[] {
+    const rows: QueueItem[] = [];
+    let current = ask;
+    for (let hops = 0; hops < 10 && current.handedOffTo
+      && (current.state === "handed-off" || (current.state === "done" && current.closureReason === "handed_off_to")); hops++) {
+      const next = this.db.prepare(`SELECT qitem_id FROM queue_items WHERE destination_session = ? AND handed_off_from = ?
+        ORDER BY ts_created DESC, rowid DESC LIMIT 1`).get(current.handedOffTo, current.qitemId) as { qitem_id: string } | undefined;
+      const successor = next ? this.queueRepo.getById(next.qitem_id) : null;
+      if (!successor) break;
+      rows.push(successor);
+      current = successor;
+    }
+    return rows;
+  }
+
+  /**
    * The person's answer, from Needs you, to a question a team asked them in their own conversation. Their words, exactly
    * as given, or their answers to its parts once every part has one, settle it once, as the conversation's own close
    * would (settleConversationQuestion): the question closes with them, and the seat that asked gets them back. Whichever
@@ -1010,7 +1213,7 @@ export class MissionControlWriteContract {
         this.queueRepo.settleConversationQuestion({ qitemId: ask.qitemId, actorSession: input.actorSession, words, expectState: ask.state,
           identityProvenance: input.identityProvenance ?? null });
         // No reply row when the asker's own work was parked on the question: its release is the return.
-        const reply = this.queueRepo.getById(humanAnswerId(ask.qitemId));
+        const reply = this.queueRepo.getById(humanAnswerId(ask.qitemId, this.queueRepo.answerRoundKey(ask.qitemId)));
         const replyId = reply?.replyTo === ask.qitemId ? reply.qitemId : null;
         return this.recordAnswer(input, before, words, { outcome: "answered", unanswered: [],
           message: `${replyId ? `Your answer went to ${ask.sourceSession} as ${replyId}` : `Your answer is on ${ask.qitemId}, where ${ask.sourceSession} reads it`}, and ${this.queueRepo.isPersonAddress(input.actorSession) ? "your" : "the person's"} conversation shows it answered.` },
@@ -1322,7 +1525,7 @@ export class MissionControlWriteContract {
         return { input: { ...input, auditNotes: { ...input.auditNotes, asked: forAsked, association } },
           note: forAsked ? `; by ${input.actorSession}, a network member's agent${association ? ` associated with ${association}` : ""}, on ${forAsked}'s ask` : "" };
       }
-      const someoneElse = SETTLING_VERBS.has(input.verb) ? this.queueRepo.askedSomeoneElse(input.actorSession, asked) : null;
+      const someoneElse = ON_ASKED_VERBS.has(input.verb) ? this.queueRepo.askedSomeoneElse(input.actorSession, asked) : null;
       if (!someoneElse) return { input, note: "" };
       return { input: { ...input, auditNotes: { ...input.auditNotes, asked: someoneElse } },
         note: `; by ${input.actorSession}, a registered person, on ${someoneElse}'s ask` };
@@ -1404,13 +1607,37 @@ interface ClosureMapping {
   blockedOn?: string;
 }
 
+/** The operation a retract of one answer is recorded under, so a retry finds that withdrawal by the answer it named. */
+function retractOperation(answerId: string): string {
+  return `retract:${answerId}`;
+}
+
+/** What became of one of a retract's notices, as recorded when it committed: `wake_requested` (the row is in the seat's
+ *  queue and its wake was asked for; delivery follows, and a wake refused at an open prompt is retried when it clears),
+ *  `not_woken` (the row is queued, and no wake was asked for: the caller passed notify false, or, with why, the seat reads
+ *  its own queue and takes no wake), `wake_not_retained` (the row
+ *  is queued, but its wake couldn't be kept: too many messages already wait for that seat, so it wasn't notified), or
+ *  `undelivered` (with why: no row could be recorded for that seat, or nothing on this OpenRig can reach it, its row then
+ *  kept for the record). */
+export type RetractNoticeOutcome = "wake_requested" | "not_woken" | "wake_not_retained" | "undelivered";
+
+/** What a retract's notices came to, in words for the person who took the answer back. Only what's known: a requested wake
+ *  isn't a seat that was told. */
+function retractMessage(notices: ReadonlyArray<{ to: string; outcome: RetractNoticeOutcome; why?: string }>): string {
+  const parts = notices.map((notice) => notice.outcome === "wake_requested" ? `A note went to ${notice.to}'s queue, with a wake.`
+    : notice.outcome === "not_woken" ? `A note went to ${notice.to}'s queue, without a wake${notice.why ? ` (${notice.why})` : ""}.`
+    : notice.outcome === "wake_not_retained" ? `A note went to ${notice.to}'s queue, but it wasn't woken: too many messages are already waiting for it.`
+    : `${notice.to} wasn't told (${notice.why ?? "it couldn't be reached"}) and may already have acted on it.`);
+  return `Answer taken back; the question is open again.${parts.length ? ` ${parts.join(" ")}` : " There was no agent to tell."} Nothing it set off was undone.`;
+}
+
 /** One logical operation (#2446): the caller's operationId with the verb, who sent it and what it carries, so a retry
  *  matches only itself, never another verb or payload sent under the same ID. */
 export function operationFingerprint(input: MissionControlActionInput): string {
   const sent = [input.auditNotes?.operationId, input.verb, input.actorSession, input.authority ?? null, input.questionId ?? null,
     input.optionId ?? null, input.decision ?? null, input.reason ?? null, input.destinationSession ?? null, input.body ?? null, input.annotation ?? null,
     // Appended only when set, so every earlier operation keeps its fingerprint.
-    ...(input.closeAsk ? [{ closeAsk: true }] : [])];
+    ...(input.closeAsk ? [{ closeAsk: true }] : []), ...(input.answerId ? [{ answerId: input.answerId }] : [])];
   return createHash("sha256").update(JSON.stringify(sent)).digest("hex").slice(0, 24);
 }
 
@@ -1479,6 +1706,11 @@ function verbToClosure(input: MissionControlActionInput): ClosureMapping {
       throw new MissionControlWriteContractError(
         "internal_invariant",
         "answer verb should have been routed to answerAsk",
+      );
+    case "retract":
+      throw new MissionControlWriteContractError(
+        "internal_invariant",
+        "retract verb should have been routed to retractAnswer",
       );
   }
 }
