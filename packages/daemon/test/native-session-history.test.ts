@@ -299,6 +299,36 @@ describe("native session history", () => {
       expect(await (await get("not-a-session")).json()).toMatchObject({ error: "session_not_for_node" });
     });
 
+    it.each([["é", 1], ["漢", 1], ["漢", 2], ["😀", 1], ["😀", 2], ["😀", 3],
+      ["é", 2], ["漢", 3], ["😀", 4], ["x", 1]] as const)(
+      "keeps %s intact when the suffix cap falls after byte %i", async (character, split) => {
+        const cap = 8 * 1024 * 1024;
+        const header = `{"sessionId":"conv-a","type":"user","message":{"content":"question"}}\n`
+          + `{"sessionId":"conv-a","type":"assistant","message":{"content":"`;
+        const prefix = header + "a".repeat(cap - split - Buffer.byteLength(header));
+        const record = prefix + character + `"}}\n`;
+        fs.mkdirSync(path.join(home, "projects", "-p"), { recursive: true });
+        fs.writeFileSync(path.join(home, "projects", "-p", "conv-a.jsonl"), record);
+        const { row, get } = seat();
+        const id = row("conv-a", "superseded");
+        row("conv-b", "running");
+        const firstResponse = await get(id, "&sinceBytes=0");
+        expect(firstResponse.status).toBe(200);
+        const first = await firstResponse.json() as { suffix: string; truncated: boolean; totalBytes: number };
+        expect(first.truncated).toBe(true);
+        expect(first.totalBytes).toBe(Buffer.byteLength(record));
+        expect(first.suffix.includes("\uFFFD")).toBe(false);
+        const splitCharacter = split < Buffer.byteLength(character);
+        const cursor = Buffer.byteLength(first.suffix);
+        expect(cursor).toBe(Buffer.byteLength(prefix) + (splitCharacter ? 0 : Buffer.byteLength(character)));
+        const secondResponse = await get(id, `&sinceBytes=${cursor}`);
+        expect(secondResponse.status).toBe(200);
+        const second = await secondResponse.json() as { suffix: string; truncated: boolean };
+        expect(second).toMatchObject({ suffix: (splitCharacter ? character : "") + `"}}\n`, truncated: false });
+        expect(Buffer.from(first.suffix + second.suffix).equals(Buffer.from(record))).toBe(true);
+      },
+    );
+
     it("says a gone record is gone, and refuses a file that names another conversation", async () => {
       fs.mkdirSync(path.join(home, "projects", "-p"), { recursive: true });
       fs.writeFileSync(path.join(home, "projects", "-p", "conv-x.jsonl"), `{"sessionId":"someone-else"}\n`);
