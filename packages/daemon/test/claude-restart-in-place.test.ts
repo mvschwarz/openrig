@@ -146,6 +146,10 @@ interface WorldOptions {
     | { startedAt: "changesAfterPathRead" | "sameAfterPathRead"; osPath: string };
   /** Building the restart command throws (before anything is stopped). */
   buildThrows?: boolean;
+  /** The seat's own account home (nodes.account_home), as a provider switch records it. */
+  accountHome?: string;
+  /** tmux's default shell, which runs a direct Claude pane's relaunch ("" when it can't be read). */
+  defaultShell?: string;
 }
 
 const dbs: Database.Database[] = [];
@@ -177,6 +181,7 @@ function world(options: WorldOptions = {}) {
   const rig = rigRepo.createRig("r");
   const node = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: options.managedCwd ?? "/work", ...(options.savedModel ? { model: options.savedModel } : {}) });
   if (options.managedCwd) new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: "auto" } as never, "test", "a managed seat");
+  if (options.accountHome !== undefined) db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(options.accountHome, node.id);
   if (options.sibling) {
     const other = rigRepo.addNode(rig.id, "dev.other", { runtime: "claude-code", cwd: "/work" });
     const otherSession = sessionRegistry.registerSession(other.id, "dev-other@r");
@@ -237,7 +242,8 @@ function world(options: WorldOptions = {}) {
   let paneChecked = false;
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
-  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
+  const respawnOpts: Array<Record<string, unknown> | undefined> = [];
+  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string; launchShell?: string }> = [];
   /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
   const launchGenerations: Array<[string, string | undefined]> = [];
 
@@ -287,7 +293,7 @@ function world(options: WorldOptions = {}) {
     },
     getPanePid: async (target: string) => (target === "%2" && siblingReads.push("panePid %2"), panePidFails) ? (() => { throw new Error("injected display-message failure"); })() : target === "%2" ? (options.sibling ? 500 : null) : (shape === "shell_backed" ? 100 : rows.find((row) => row.ppid === 1 && row.executableName === "claude" && row.pid !== 600)?.pid ?? null),
     getPaneCommand: async () => paneCommand,
-    getDefaultShell: async () => "/bin/bash",
+    getDefaultShell: async () => options.defaultShell ?? "/bin/bash",
     getSessionEnv: async () => undefined,
     // Every signal of the stop: the guard resolves the seat's pane (%1), the restart's check runs there, then the kill.
     signalPaneRuntime: async (_target: string, pid: number, signal: string, still: (pane: string) => Promise<boolean>, attempt?: () => void): Promise<TmuxResult> => {
@@ -347,8 +353,8 @@ function world(options: WorldOptions = {}) {
     restorePaneOption: async (_pane: string, _option: string, value: string | null): Promise<TmuxResult> => {
       calls.push(`restore remain-on-exit ${value}`); remainOnExit = value; return { ok: true };
     },
-    respawnPane: async (_pane: string, command?: string): Promise<TmuxResult> => {
-      calls.push(`respawn ${command}`);
+    respawnPane: async (_pane: string, command?: string, opts?: Record<string, unknown>): Promise<TmuxResult> => {
+      calls.push(`respawn ${command}`); respawnOpts.push(opts);
       runningAtDispatch.push(claudePids());
       if (options.respawnFails) return { ok: false, code: "unknown", message: "injected respawn failure" } as TmuxResult;
       relaunch();
@@ -362,7 +368,7 @@ function world(options: WorldOptions = {}) {
       calls.push("restartSelections");
       return options.selection ?? { hookBridge: { on: false } };
     },
-    async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; liveArgs?: readonly string[]; configDir: string | null | undefined }) {
+    async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }) {
       if (options.buildThrows) throw new Error("injected build failure");
       if (options.changesBeforeStop === "process") {
         const verifiedPid = shape === "shell_backed" ? 200 : 100;
@@ -450,7 +456,7 @@ function world(options: WorldOptions = {}) {
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
-  return { db, eventBus, service, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
+  return { db, eventBus, service, node, session, sessionRegistry, calls, respawnOpts, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; }, setAuthFile: (file: string) => { authFile = file; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; },
     failPanePid: () => { panePidFails = true; }, versionAsks, siblingReads };
@@ -666,6 +672,47 @@ describe("rig seat restart --keep-conversation, Claude: nothing to change", () =
     const w = world({ launchRecord: {}, selection: { hookBridge: { on: true } } });
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true }))
       .toMatchObject({ change: { applies: true, reasons: [expect.stringContaining("hook_bridge")] } });
+  });
+});
+
+describe("rig seat restart --keep-conversation, Claude: a seat on its own account home", () => {
+  // The relaunch is built while the running Claude is the pane's foreground. Asked which shell runs the relaunch, the pane
+  // names Claude, so a seat on its own account home (whose launch needs a POSIX shell) was stopped, then refused.
+  it.each([["shell_backed", "bash"], ["direct_native", "/bin/bash"]] as const)(
+    "a %s pane's relaunch is built for the shell that will run it, not the Claude in the foreground", async (shape, shell) => {
+      const w = world({ shape, accountHome: "/home/u/.claude-seat", launchRecord: {} });
+      expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ ok: true, outcome: "restarted" });
+      expect(w.builds).toHaveLength(1);
+      expect(w.builds[0]).toMatchObject({ launchShell: shell });
+    });
+
+  // tmux runs a one-argument respawn with the session's default shell, which a session can set apart from the global one
+  // the restart command was checked against before Claude was stopped.
+  it("a direct_native pane's respawn runs the restart command with the shell it was built for", async () => {
+    const w = world({ shape: "direct_native", accountHome: "/home/u/.claude-seat", launchRecord: {} });
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ ok: true, outcome: "restarted" });
+    expect(w.respawnOpts).toEqual([expect.objectContaining({ shell: "/bin/bash" })]);
+  });
+
+  it("a direct_native pane with no account home and no launch wrapper is respawned with no shell named, as before", async () => {
+    const w = world({ shape: "direct_native", launchRecord: {} });
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ ok: true, outcome: "restarted" });
+    expect(w.respawnOpts).toHaveLength(1);
+    expect(w.respawnOpts[0]).not.toHaveProperty("shell");
+  });
+
+  it("when the shell that will run it can't be read, it's refused before anything is stopped", async () => {
+    const w = world({ shape: "direct_native", accountHome: "/home/u/.claude-seat", defaultShell: "", launchRecord: {} });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "relaunch_unavailable",
+      message: "The shell that will run the relaunch on the seat's account home could not be determined. Nothing was stopped." });
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.builds).toEqual([]);
+  });
+
+  it("a seat with no account home and no launch wrapper is built as before, with no shell named", async () => {
+    const w = world({ launchRecord: {} });
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ ok: true, outcome: "restarted" });
+    expect(w.builds[0]).not.toHaveProperty("launchShell");
   });
 });
 

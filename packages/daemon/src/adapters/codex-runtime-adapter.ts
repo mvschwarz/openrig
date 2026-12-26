@@ -1832,8 +1832,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     try {
       command = await this.seatCommand(binding, core, opts.launchShell);
     } catch (error) {
-      // Only a branded refusal carries its (pre-sanitized) reason through; anything else may hold values read
-      // from the pane or session, so it keeps the generic message.
+      // Only a branded refusal carries its (pre-sanitized) reason through: the account-home or launch-wrapper refusal,
+      // with an unsupported env shebang's reason when there is one (seat-launch-environment.ts). Anything else may hold
+      // values read from the pane or session, so it keeps the generic message.
       return { ok: false, error: error instanceof SeatLaunchRefusalError ? error.message : "launch_wrapper unavailable; no agent started." };
     }
     const resumeWarnings = this.codexRootAndVersionWarnings("resume", opts.resumeToken, binding, prepared);

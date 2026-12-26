@@ -334,4 +334,15 @@ describe("a restart in place's bare respawn joins the rig's slice too", () => {
     expect(await off.adapter.respawnPane("%1", "codex resume x", { cwd: "/work", groupSeatOf: "node-a" })).toEqual({ ok: true });
     expect(off.tmuxCalls("respawn-pane")[0]).not.toContain("systemd-run");
   });
+
+  // tmux runs a one-argument command with the session's default shell, which a session can set apart from the global one
+  // the restart checked, so a restart that names the shell it checked has its command run with that shell.
+  it("outside a grouping rig, a respawn that names its shell runs the command with it; one that doesn't is one argument, as before", async () => {
+    const pinned = makeAdapter({ sliceRigs: {} });
+    expect(await pinned.adapter.respawnPane("%1", "codex resume x", { cwd: "/work", groupSeatOf: "node-a", shell: "/bin/bash" })).toEqual({ ok: true });
+    expect(pinned.argvCalls.find(a => a.includes("respawn-pane"))).toEqual(["tmux", "respawn-pane", "-t", "%1", "-c", "/work", "/bin/bash", "-c", "codex resume x"]);
+    const bare = makeAdapter({ sliceRigs: {} });
+    expect(await bare.adapter.respawnPane("%1", "codex resume x", { cwd: "/work", groupSeatOf: "node-a" })).toEqual({ ok: true });
+    expect(bare.argvCalls.find(a => a.includes("respawn-pane"))).toEqual(["tmux", "respawn-pane", "-t", "%1", "-c", "/work", "codex resume x"]);
+  });
 });
