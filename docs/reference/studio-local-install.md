@@ -75,9 +75,13 @@ These are Studio apps that ship with Studio, off until you turn them on. Asking 
 Rig Architect in Studio means the Studio app: change Studio's apps, not install the program. (The Herdr program is a
 separate thing, for **Herdr in the browser** above.)
 
-1. Keep a copy of `$OPENRIG_HOME/studio/studio.json` (by default `~/.openrig/studio/studio.json`).
+1. Keep a copy of `$OPENRIG_HOME/studio/studio.json` (by default `~/.openrig/studio/studio.json`, or `$OPENRIG_STUDIO_DIR/studio.json`
+   if you set that).
 2. Add the app's id, `herdr`, `observatory` or `rig-architect`, to both its `apps` and `profileKeep` lists.
-3. Restart OpenRig: `rig daemon stop && rig daemon start`. Until then the app is listed but its page doesn't open.
+3. Restart the daemon the way it was started. If a service manager runs it, restart it through that:
+   `systemctl --user restart openrig-daemon`, or `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`. Otherwise run
+   `rig daemon stop && rig daemon start` with the options it was started with, such as `--db`. Until then the app is listed but its
+   page doesn't open.
 
 The app is then in Studio's rail under Machine. To remove one, take its id out of both lists and restart the same way.
 Restarting keeps `studio.json` as it is, so an app you removed stays removed; in testing it also stayed removed after an
