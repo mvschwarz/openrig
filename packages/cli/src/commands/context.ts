@@ -940,12 +940,14 @@ Examples:
         const targetRoot = new ConfigStore().resolve().context.root;
         let targetDir: string;
         let gitSelection: ReturnType<typeof addGitContext>["selected"] | undefined;
+        let alreadyPresent = false;
         if ((opts.pack || opts.checkout) && !opts.git) throw new Error("--pack and --checkout require --git.");
         if (opts.git) {
           const gitClient = await getClient(true);
           assertLocalGitClient(gitClient);
           const added = addGitContext(source, { ...opts, onWarning: (message) => console.error(`Warning: ${message}`) }, targetRoot);
           ({ installedAt: targetDir, selected: gitSelection } = added);
+          alreadyPresent = "alreadyPresent" in added && added.alreadyPresent === true;
         } else if (isHttpUrl(source)) {
           // R4 — URL install: fetch → validate → atomic stage+rename (no partial pack).
           ({ targetDir } = await installPackFromUrl(source, opts.name, targetRoot));
@@ -1003,9 +1005,11 @@ Examples:
           throw new Error(`Git selection retained at ${targetDir}, but this daemon does not serve it. Check context.root and workspace ref precedence before using it.`);
         }
         if (opts.json) {
-          console.log(JSON.stringify({ installedAt: targetDir, count: syncRes.data.count, ...(gitSelection ? { gitSource: gitSelection } : {}) }, null, 2));
+          console.log(JSON.stringify({ installedAt: targetDir, ...(alreadyPresent ? { alreadyPresent: true } : {}), count: syncRes.data.count, ...(gitSelection ? { gitSource: gitSelection } : {}) }, null, 2));
         } else {
-          console.log(`Installed at ${targetDir}. Library now has ${syncRes.data.count} context pack(s).`);
+          console.log(alreadyPresent
+            ? `Already present at ${targetDir} (the same pack from the same repository); nothing new installed. Library has ${syncRes.data.count} context pack(s).`
+            : `Installed at ${targetDir}. Library now has ${syncRes.data.count} context pack(s).`);
           if (gitSelection) console.log(`Git ${gitSelection.revision} from ${gitSelection.checkout}; inspect/update with rig context source.`);
         }
       } catch (err) {
