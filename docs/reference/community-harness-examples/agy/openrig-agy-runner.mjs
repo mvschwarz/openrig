@@ -401,7 +401,7 @@ async function main() {
   }
   const pinnedModel = argValue("--model");
   const rigPath = argValue("--rig-path");
-  if (rigPath) agentEnv.PATH = `${rigPath}:${env.PATH ?? ""}`; // so the agent can run `rig`
+  if (rigPath) agentEnv.PATH = [rigPath, env.PATH].filter(Boolean).join(delimiter); // so the agent can run `rig`
 
   // --agy, or OPENRIG_AGY, names the agy executable; otherwise `agy` on the pane's PATH.
   const bin = argValue("--agy") || env.OPENRIG_AGY || "agy";

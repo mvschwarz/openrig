@@ -3,7 +3,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import { Hono } from "hono";
@@ -22,6 +22,8 @@ import { waitForLaunchResult } from "../src/domain/community-harness-launch-resu
 const EXAMPLE = resolve(__dirname, "../../../docs/reference/community-harness-examples/agy");
 const RUNNER = join(EXAMPLE, "openrig-agy-runner.mjs");
 const KEY = "test-gemini-key-not-real";
+// A Windows pane names the variable Path; Node reads either spelling there.
+const PATH_KEY = process.platform === "win32" ? "Path" : "PATH";
 
 const FAKE_AGY = `#!${process.execPath}
 import { appendFileSync } from "node:fs";
@@ -189,7 +191,7 @@ async function realOpenRig(options: { policy?: string; deny?: boolean; legacy?: 
     OPENRIG_OCCUPANT_GENERATION: sessions.currentOccupantTenure(node.id)!.generationUuid } };
 }
 
-function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
+function start(openrig: { url: string }, opts: { args?: string[]; rigPath?: string; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agy-example-"));
   const fake = join(dir, "fake-agy.mjs");
   writeFileSync(fake, FAKE_AGY);
@@ -207,13 +209,14 @@ function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.P
   const nodeAgy = process.platform === "win32";
   if (nodeAgy) writeFileSync(join(dir, "acp.js"), `import { basename } from "node:path";\nprocess.argv.splice(2, 0, basename(process.argv[1]));\nawait import("./fake-agy.mjs");\n`);
   const args = opts.args ?? ["--agy-home", agyHome, "--agy", nodeAgy ? process.execPath : fake, "--key-file", keyFile, "--model", "gemini-4-neon-high"];
+  if (opts.rigPath) args.push("--rig-path", opts.rigPath);
   if (opts.mcp || opts.mcpRaw !== undefined) {
     const config = join(dir, ".mcp.json");
     writeFileSync(config, opts.mcpRaw ?? JSON.stringify(opts.mcp?.(dir)));
     args.push("--mcp-config", config);
   }
   const child: ChildProcess = spawn(process.execPath, [RUNNER, ...args], { cwd: dir, stdio: "pipe", env: {
-    PATH: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
+    [PATH_KEY]: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
     OPENRIG_URL: openrig.url, OPENRIG_ACTIVITY_HOOK_TOKEN: "test-token",
     OPENRIG_SESSION_NAME: deriveCanonicalSessionName("dev", "agy", "test-rig"), OPENRIG_NODE_ID: "node-1", OPENRIG_OCCUPANT_GENERATION: "gen-1", OPENRIG_RUNTIME: "agy",
     OPENRIG_LAUNCH_RESULT: launchResult, OPENRIG_LAUNCH_ATTEMPT: "attempt-1", ...opts.env,
@@ -751,6 +754,23 @@ describe("the documented agy example runner", () => {
     expect(seat.out()).toContain("rerun without --mcp-config to see agy's output");
     expect(seat.out()).not.toContain(secret);
     expect(seat.launch()).toBeUndefined();
+  });
+
+  it("puts --rig-path first on agy's one PATH, with the platform's separator", async () => {
+    const rigPath = EXAMPLE;
+    const inherited = [join(EXAMPLE, "first"), join(EXAMPLE, "second")];
+    const seat = start(await fakeOpenRig(), { rigPath, env: { FAKE_INSPECT_ENV: "1", [PATH_KEY]: inherited.join(delimiter) } });
+    const environment = (await waitFor(() => seat.log().find((entry) => entry.environment), "agy's environment")).environment as Record<string, string>;
+    const paths = Object.entries(environment).filter(([key]) => key.toUpperCase() === "PATH");
+    expect(paths).toHaveLength(1);
+    expect(paths[0]![1].split(delimiter)).toEqual([rigPath, ...inherited]);
+  });
+
+  // An empty PATH entry reads as the working folder, to a POSIX shell and to OpenRig's own Windows lookup.
+  it("puts --rig-path alone on agy's PATH when the pane's PATH is empty", async () => {
+    const seat = start(await fakeOpenRig(), { rigPath: EXAMPLE, env: { FAKE_INSPECT_ENV: "1", [PATH_KEY]: "" } });
+    const environment = (await waitFor(() => seat.log().find((entry) => entry.environment), "agy's environment")).environment as Record<string, string>;
+    expect(Object.entries(environment).filter(([key]) => key.toUpperCase() === "PATH")).toEqual([["PATH", EXAMPLE]]);
   });
 
   it("gives agy the key in its environment only, pins the model, then writes the launch record and reports the model", async () => {
