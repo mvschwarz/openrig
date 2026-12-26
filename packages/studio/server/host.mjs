@@ -3262,7 +3262,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const ea = earlierAnswer(code, c);
           // Its own words: box-chat's reason names an earlier session (a paired Core refusing the read: 401).
           // Except a read too slow for the link: box-chat's own words say that, and what fixes it.
-          if (ea.ok === false && ea.why && ea.error !== "older_core_too_slow" && ea.error !== "read_too_slow") ea.why = "This agent's conversation couldn't be read.";
+          if (ea.ok === false && ea.why && ea.error !== "older_core_too_slow" && ea.error !== "read_too_slow" && ea.error !== "conversation_too_slow") ea.why = "This agent's conversation couldn't be read.";
           return json(res, 200, { ...ea, current: true });
         }
         const sid = url.searchParams.get("session") ?? "";

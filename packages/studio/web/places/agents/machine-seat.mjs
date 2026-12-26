@@ -210,11 +210,13 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
   const talk = `/api/places/machinetalk/${enc(who.machine)}/${enc(who.seat)}/talk`;
   let canSend = /** @type {boolean | null} */ (null), session = /** @type {string | null} */ (null), typedAs = /** @type {string | null} */ (null);
   return {
+    machineName: who.machineName ?? who.machine,   // the page names it in a slow link's words
     read: async (/** @type {any} */ o) => {
       const [c, t] = await Promise.all([Promise.resolve(ctx.api(`${base}/current`, o)).catch(() => null),
         canSend !== true ? Promise.resolve(ctx.api(`${talk}?only=typing`, o)).catch(() => null) : null]);
       if (t) { canSend = t.typing === "on"; if (typeof t.typedAs === "string") typedAs = t.typedAs; }
-      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine) };
+      // box-chat's code passes on (a read too slow for the link has its own words on the page).
+      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine), ...(typeof c?.error === "string" ? { error: c.error } : {}) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
       const now = c.none === true ? "none" : "live";
       if (session !== null && session !== now) onSession?.();

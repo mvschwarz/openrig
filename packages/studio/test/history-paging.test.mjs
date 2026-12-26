@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import { createHost, forgetPairedSessions } from "../server/host.mjs";
-import { SESSION_WORDS, EARLIER_FOR_GOOD, OLDER_READS, earlierSaid, olderPage, olderWords, skippedMessageWords, gapPages, GAP_PAGES, foldThread, SEARCH_WORDS, SEARCH_ON_MS, sizeWords } from "../web/places/agents/index.mjs";
+import { readFailWords, CONV_LINK_SLOW_LONG_MS, SESSION_WORDS, EARLIER_FOR_GOOD, OLDER_READS, earlierSaid, olderPage, olderWords, skippedMessageWords, gapPages, GAP_PAGES, foldThread, SEARCH_WORDS, SEARCH_ON_MS, sizeWords } from "../web/places/agents/index.mjs";
 import { pageQuery, pairedConversationApi } from "../web/places/agents/machine-seat.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {} };
@@ -368,4 +368,12 @@ test("a search that hasn't matched goes on by itself for SEARCH_ON_MS, saying ho
   assert.match(run, /if \(asked !== search\.asked\) return;/, "new words drop a scan's answer");
   assert.match(src, /if \(search\.q\.trim\(\) !== search\.asked\) search\.on = false;/, "typing new words stops it");
   assert.match(src, /data-search-close @click=\$\{\(\) => \{ search\.open = false; search\.on = false;/, "closing stops it");
+});
+
+test("a first read cut by a slow link names the machine and says it's trying again, and after a minute that it can take a while", () => {
+  const slow = { ok: false, why: "x", error: "conversation_too_slow" };
+  assert.equal(readFailWords(slow, "Studio Mac", 1000, 2000), "The link to Studio Mac is too slow to read this conversation just now. Trying again…");
+  assert.equal(readFailWords(slow, "Studio Mac", 1000, 1000 + CONV_LINK_SLOW_LONG_MS), "The link to Studio Mac is too slow to read this conversation just now. Trying again… This can take a while over a slow link. Studio keeps trying.");
+  assert.equal(readFailWords(slow, undefined, null, 5), "The link to that machine is too slow to read this conversation just now. Trying again…");
+  assert.equal(readFailWords({ ok: false, why: "Core refused it." }, "Studio Mac", null, 5), "The conversation couldn't be read: Core refused it.", "anything else, as before");
 });

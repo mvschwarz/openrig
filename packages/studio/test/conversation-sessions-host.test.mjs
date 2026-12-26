@@ -77,7 +77,7 @@ test("a paired agent's conversation now: the current session's record through bo
   const chat = { handle: async (req, verb) => { verbs.push(verb); return verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
     : verb === "remote/peer/work-builder@peerwork/sessions" ? (mode === "older" ? [200, { supported: false }]
       : [200, { supported: true, host: "peer", sessions: [...(mode === "none" ? [] : [{ id: "01PNEW", current: true, startedAt: "2026-12-04T23:00:00.000Z", continuity: "fresh", recap: "consumed" }]), { id: "01POLD", current: false, startedAt: "2026-12-04T20:00:00.000Z", endedAt: "2026-12-04T23:00:00.000Z", readable: true }] }])
-    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (mode === "slow" ? [503, { supported: true, result: "unavailable", error: "read_too_slow", reason: "Couldn't read further back on this machine: the link was too slow for that read." }] : mode === "refused" ? [200, { supported: false }] : mode === "401" ? [502, { supported: true, result: "unavailable", reason: "This agent's earlier session couldn't be read. Existing work is kept." }]
+    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (mode === "firstslow" ? [503, { supported: true, result: "unavailable", error: "conversation_too_slow", reason: "The link to that machine is too slow to read this conversation just now. Trying again…" }] : mode === "slow" ? [503, { supported: true, result: "unavailable", error: "read_too_slow", reason: "Couldn't read further back on this machine: the link was too slow for that read." }] : mode === "refused" ? [200, { supported: false }] : mode === "401" ? [502, { supported: true, result: "unavailable", reason: "This agent's earlier session couldn't be read. Existing work is kept." }]
       : [200, { windowed: true, messages: [{ from: "user", text: "What's next?", at: "2026-12-04T23:01:00.000Z" }, { from: "agent", text: "The test run.", at: "2026-12-04T23:01:05.000Z" }] }])
     : [200, { messages: [] }]; } };
   const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }),
@@ -113,6 +113,9 @@ test("a paired agent's conversation now: the current session's record through bo
   // A press too slow for the link keeps box-chat's own words and code (Studio's page shows them with Try again), never the generic why.
   mode = "slow";
   assert.deepEqual(await press(), { ok: false, why: "Couldn't read further back on this machine: the link was too slow for that read.", error: "read_too_slow", current: true }, "a too-slow press: its own words");
+  // A first open too slow for the link: its own words and code too, never "further back" and never the generic why.
+  mode = "firstslow";
+  assert.deepEqual(await cur(), { ok: false, why: "The link to that machine is too slow to read this conversation just now. Trying again…", error: "conversation_too_slow", current: true }, "a too-slow first open: its own words");
   mode = "current";
   forgetPairedSessions(); mode = "older";
   assert.deepEqual(await cur(), { ok: true, supported: false }, "an older Core on either machine: said, so the page keeps its line");

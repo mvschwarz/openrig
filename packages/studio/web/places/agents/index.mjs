@@ -584,6 +584,17 @@ export function threadFlow(entries, asks = [], now = new Date()) {
 export const CONV_FULL_MS = 30_000, CONV_PLAIN_MS = 2_000;   // the plain read keeps the old 2 s clock: the same cost as before the full read
 /** A conversation read that hasn't answered in this long is said as not read just now; the next poll reads again. */
 export const CONV_READ_MS = 15_000, CONV_SLOW = "This machine took too long to answer.";
+/** A first read cut by a slow link to the agent's machine (box-chat's conversation_too_slow): the link, the machine, and that it's trying
+ *  again; after CONV_LINK_SLOW_LONG_MS of it, that it can take a while. */
+export const CONV_LINK_SLOW = (/** @type {string} */ machine) => `The link to ${machine} is too slow to read this conversation just now. Trying again…`,
+  CONV_LINK_SLOW_MORE = "This can take a while over a slow link. Studio keeps trying.", CONV_LINK_SLOW_LONG_MS = 60_000;
+/** The line for a conversation read that failed: a slow link's own words (naming the machine), else "couldn't be read" with the reason.
+ *  @param {any} r @param {string | undefined} machine @param {number | null} since when the slow answers began @param {number} now */
+export function readFailWords(r, machine, since, now) {
+  if (r?.error !== "conversation_too_slow") return `The conversation couldn't be read: ${r?.why ?? ""}`;
+  const first = CONV_LINK_SLOW(machine || "that machine");
+  return since !== null && now - since >= CONV_LINK_SLOW_LONG_MS ? `${first} ${CONV_LINK_SLOW_MORE}` : first;
+}
 /** The Conversation tab with no conversation: one honest line and, where the agent has a Terminal, the way there. @param {any} a @param {any} ctx */
 export function convWhyTpl(a, ctx) {
   const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a.name);
@@ -886,6 +897,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     search: /** @type {null | ((ask: any, o: any) => Promise<any>)} */ ((ask, o) => ctx.api(`${base}/conversation?${searchQuery(ask)}`, o)),
     later: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${forwardQuery(page)}`, o)),
     firstPage: /** @type {number | undefined} */ (undefined),   // how many exchanges the first page fills to (FIRST_PAGE_EXCHANGES); 0: never
+    machineName: /** @type {string | undefined} */ (undefined),   // the agent's machine, for a slow link's words (another machine's agent)
     latest: /** @type {null | ((cursor: string, o: any) => Promise<any>)} */ ((cursor, o) => ctx.api(`/api/studio/agents/latest?ids=${encA(a.id)}&c=${encA(cursor)}`, o)),
     pathLinks: true, localFiles: true, appLinks: true, maxText: /** @type {number | undefined} */ (undefined), oneDelivery: true,
     plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
@@ -1448,17 +1460,20 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       again && !shown.some((m) => m?.from === "me") ? html`<p class="sub" role="status" data-ask-again>${ASK_AGAIN.why(a.name)} <button class="or-link" type="button" @click=${askAgain}>${ASK_AGAIN.go(a.name)}</button></p>` : nothing}`, earlierEl);
     paint(); findAgain();
   })();
+  let slowSince = /** @type {number | null} */ (null);
   const draw = async ({ local = false } = {}) => {
     const thisDraw = ++drawId;
     if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
     const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
+    // When a slow link's answers began (readFailWords adds that it can take a while once they've gone on a minute); any other answer ends it.
+    if (!local) slowSince = r?.ok === false && r.error === "conversation_too_slow" ? (slowSince ?? Date.now()) : null;
     if (r.ok !== false) canSend = r.canSend === true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
     // Terminal, where its work shows. The link only where the agent HAS a Terminal tab (tabsFor); otherwise the sentence alone.
     render(r.ok === false && r.terminal === true
       ? html`${r.why}${a.capabilities?.terminal ? html` <a class="lnk" href=${ctx.href({ agent: a.id, tab: "term" })}>Terminal →</a>` : nothing}`
-      : (r.ok === false ? `The conversation couldn't be read: ${r.why}` : r.why || ""), readStatus);
+      : (r.ok === false ? readFailWords(r, api.machineName, slowSince, Date.now()) : r.why || ""), readStatus);
     }
     controls();
     if (r.ok === false) { if (previous === null && !opts.seedHtml) { unread = true; unreadView(); } return; }
