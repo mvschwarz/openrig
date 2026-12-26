@@ -2,7 +2,7 @@
 // the card's own words, so the person can answer it on the network or here.
 // - The copy: the card's body, summary, questions and work tags; Studio sends none of its own (mirrorCopy). Only an ordinary ask
 //   to a person is copied, by the same rule that lets a relayed answer land on it. The hub routes it as it routes any question
-//   to the seat's person; the copy names whom the card asks, so whoever sees it there knows, and nothing claims that person saw it.
+//   to the seat's person; the copy names whom the card asks (by name, never by address), and nothing claims that person saw it.
 // - An answer on the network is recorded on the card through the queue's relay path, on the channel "network" with Core's network
 //   record: credited to the person who answered when they're registered here, else to the recording seat with the network's name
 //   for them, never to the card's own person. All of its questions or none; it never replaces an answer already there, and a card
@@ -25,15 +25,17 @@ export interface MirrorCopy { body: string; summary: string | null; humanQuestio
 
 const refuse = (code: string, message: string, status: 400 | 404 | 409 = 409): never => { throw new NetworkBindingError(code, message, status); };
 
-/** Whom the card asks, as the copy says it: their registered name with the card's address, or the address alone when names
- *  can't be read. */
-function askedOf(card: QueueItem, registry: () => LoadResult): string {
+/** Whom the card asks, as the copy's first line says it: their registered name, never their address (on a Hosted machine a
+ *  person's address carries the account's id, which goes only to the machine that registered it), and "a person on this
+ *  computer" when no name can be read. */
+function askedOfLine(card: QueueItem, registry: () => LoadResult): string {
   let name: string | null = null;
   try {
     const loaded = registry();
     if (loaded.ok) name = loaded.entities.find((entity) => entity.address === card.destinationSession)?.displayName?.trim() || null;
   } catch { name = null; }
-  return name ? `${name} (${card.destinationSession})` : card.destinationSession;
+  if (name && name.includes("@")) name = null;
+  return name ? `Asked of ${name} in this computer's Needs you.` : "Asked of a person on this computer, in its Needs you.";
 }
 
 /** The network copy of a card, from the card itself, led by a line naming whom the card asks: refused with the reason when it
@@ -50,7 +52,7 @@ export function mirrorCopy(queueRepo: QueueRepository, mirrorOf: unknown, regist
   if (!opts.retry && (FINAL.has(card.state) || card.state === HANDED_ON)) refuse("mirror_closed", `${card.qitemId} is already closed, so it isn't put on the network.`);
   const words = typeof card.body === "string" ? card.body : "";
   if (!words.trim()) refuse("mirror_not_person_ask", `${card.qitemId} has no words to ask, so it has no network copy.`);
-  const body = `Asked of ${askedOf(card, registry)} in this computer's Needs you.\n\n${words}`;
+  const body = `${askedOfLine(card, registry)}\n\n${words}`;
   return { body, summary: card.summary ?? null, humanQuestions: card.humanQuestions?.length ? card.humanQuestions : null,
     tags: (card.tags ?? []).filter((tag) => WORK_TAG.test(tag)).slice(0, 8) };
 }

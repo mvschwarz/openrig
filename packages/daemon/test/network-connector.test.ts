@@ -3264,16 +3264,18 @@ describe("network connector", () => {
         expect(await code({ askPerson: true, requestId: "qitem-20261226050100-5555555555555555", mirrorOf: "qitem-20261226050000-cccccccccccccccc" })).toBe("mirror_closed");
       });
 
-      it("the copy names the card's own person: their registered name and address, or the address alone when names can't be read", async () => {
+      it("the copy names the card's own person by their registered name, never their address, and says only 'a person' when names can't be read", async () => {
         await setup();
         await repo.create({ qitemId: CARD, sourceSession: "advisor-lead@kernel", destinationSession: MAYA, body: "Ship the release notes today?", humanIntent: "decision", nudge: false });
         const named = mirrorCopy(repo, CARD);
-        expect(named.body.startsWith("Asked of Maya (maya@external) in this computer's Needs you.\n\n")).toBe(true);
+        expect(named.body.startsWith("Asked of Maya in this computer's Needs you.\n\n")).toBe(true);
         expect(named.body).toContain("Ship the release notes today?");
         // The name lookup unavailable: the card's destination, and only what's known.
         const bare = mirrorCopy(repo, CARD, () => { throw new Error("participants file unreadable"); });
-        expect(bare.body.startsWith("Asked of maya@external in this computer's Needs you.\n\n")).toBe(true);
-        expect(bare.body).not.toContain("Maya (");
+        expect(bare.body.startsWith("Asked of a person on this computer, in its Needs you.\n\n")).toBe(true);
+        // A person's address never goes on the network (on a Hosted machine it carries the account's id).
+        expect(named.body).not.toContain("@external");
+        expect(bare.body).not.toContain("@external");
       });
 
       it("a network answer is recorded on the card as the person's, channel network with Core's network record; the request closes and says so", async () => {
@@ -3372,7 +3374,8 @@ describe("network connector", () => {
         expect(sent.status).toBe(201);
         const r = await sent.json();
         const copy = hub.items.get(r.hubQitemId)?.body ?? "";
-        expect(copy).toContain("Asked of Robin (robin@external) in this computer's Needs you.");
+        expect(copy).toContain("Asked of Robin in this computer's Needs you.");
+        expect(copy).not.toContain("@external");
         expect(copy).toContain("Robin's call");
         // The network's own person answers: credited to them, never to the card's person.
         Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them", humanAnswers: { ship: "yes" },
@@ -3386,7 +3389,8 @@ describe("network connector", () => {
         const { binding, post, card } = await setup();
         await card(CARD, { humanQuestions: questions });
         const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
-        expect(hub.items.get(r.hubQitemId)?.body ?? "").toContain("Asked of Maya (maya@external) in this computer's Needs you.");
+        expect(hub.items.get(r.hubQitemId)?.body ?? "").toContain("Asked of Maya in this computer's Needs you.");
+        expect(hub.items.get(r.hubQitemId)?.body ?? "").not.toContain("@external");
         Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Not yet", humanAnswers: { ship: "no" },
           answeredByPersonId: "maya", answeredBy: "Maya" });
         await pass(binding.id);
