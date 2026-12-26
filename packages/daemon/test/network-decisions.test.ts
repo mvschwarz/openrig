@@ -157,7 +157,7 @@ describe("a network's decisions in this machine's stream", () => {
     const tight = record(1, { source: { via: "x".repeat(room - 4), app: "claude" } } as Partial<HubDecision>);
     const lines: string[] = [];
     await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([tight]), () => true, (l) => lines.push(l));
-    expect(lines).toEqual([`network decision ${tight.id} from ${NET} wasn't copied: another network's decision has its id, and the copy under this network's id is longer than the stream keeps whole`]);
+    expect(lines).toEqual([`network decision ${tight.id} from ${NET} wasn't copied: the stream already has a different item with its id, and the copy under this network's id is longer than the stream keeps whole`]);
     expect(stream.getById(networkDecisionId(tight.id, NET))).toBeNull();
   });
 

@@ -116,7 +116,7 @@ export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick
         const rec = networkRecord(decision, networkId);
         const ownFit = bodyWithin({ ...rec, id: own, source: { ...(rec.source as object), decision: decision.id } });
         if (ownFit === null) {
-          log?.(`network decision ${decision.id} from ${networkId} wasn't copied: another network's decision has its id, and the copy under this network's id is longer than the stream keeps whole`);
+          log?.(`network decision ${decision.id} from ${networkId} wasn't copied: the stream already has a different item with its id, and the copy under this network's id is longer than the stream keeps whole`);
           continue;
         }
         const keptOwn = emit(own, ownFit.body);
