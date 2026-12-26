@@ -208,6 +208,18 @@ describe("applying an assignment", () => {
     expect(d.switchSeat).not.toHaveBeenCalled();
   });
 
+  // #5311: a Claude seat whose token didn't take effect still reads switched, and its result carries that, so the CLI's
+  // exit can say so.
+  it("a Claude seat's result carries whether its token took effect, as its switch reported it", async () => {
+    const relaunched = (seat: string, tokenApplied: boolean | null): ProviderSwitchResult => ({ outcome: "rebind_in_progress", message: `relaunched ${seat}`,
+      seat: { seat, account: "max-2", loginChanged: true, peers: [], tokenApplied } } as ProviderSwitchResult);
+    const { d } = deps({ "off@fleet": relaunched("off@fleet", false), "maybe@fleet": relaunched("maybe@fleet", null), "on@fleet": relaunched("on@fleet", true) });
+    const report = await applyAssignment(plan(CLAUDE, [change("off@fleet"), change("maybe@fleet"), change("on@fleet"), change("plain@fleet")]), CLAUDE, d);
+    expect(report.results.map((r) => [r.seat, r.kind, r.tokenApplied])).toEqual([
+      ["off@fleet", "switched", false], ["maybe@fleet", "switched", null], ["on@fleet", "switched", true], ["plain@fleet", "switched", undefined]]);
+    expect("tokenApplied" in report.results[3]!).toBe(false);
+  });
+
   it("maps the successor's outcomes", () => {
     expect(successorKind("s", { ok: true, changed: true, recoveryPending: true })).toEqual(["unknown", expect.any(String), "rig seat set-runtime s --recover"]);
     expect(successorKind("s", { ok: false, code: "runtime_switch_unsupported", message: "no pane" })).toEqual(["failed_before_effect", "runtime_switch_unsupported: no pane", undefined]);

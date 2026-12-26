@@ -595,7 +595,12 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
   it("the session check a switch reads before it relaunches a seat gives the launch's own reason, and says when it couldn't check", async () => {
     const sessionWith = (identity: Record<string, string>) => ({ getSessionEnv: async (_session: string, key: string) => identity[key] });
     const leak = "session-value-not-for-the-report";
-    expect(await claudeTokenStepSessionProblem(sessionWith({}), "seat@rig", "node")).toEqual({
+    // #5311: the relaunch writes the identity a session lacks before its launch reads it, so that's no problem to forecast.
+    for (const identity of [{}, { OPENRIG_SESSION_NAME: "seat@rig" }, { OPENRIG_NODE_ID: "node" }]) {
+      expect(await claudeTokenStepSessionProblem(sessionWith(identity), "seat@rig", "node")).toBeNull();
+    }
+    // One it won't write, because the name it would complete holds another value, is still forecast.
+    expect(await claudeTokenStepSessionProblem(sessionWith({ OPENRIG_SESSION_NAME: leak }), "seat@rig", "node")).toEqual({
       problem: "the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's" });
     expect(await claudeTokenStepSessionProblem(sessionWith({ OPENRIG_NODE_ID: leak, OPENRIG_SESSION_NAME: "seat@rig" }), "seat@rig", "node"))
       .toEqual({ problem: "the tmux session's OPENRIG_NODE_ID names another seat, so the pane wasn't proven to be this seat's" });
@@ -605,6 +610,22 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
     expect(failed).toEqual({ unchecked: true });
     expect(JSON.stringify(failed)).not.toContain(leak);
     expect(await claudeTokenStepSessionProblem(undefined, "seat@rig", "node")).toEqual({ unchecked: true });
+  });
+
+  // #5311: "Fix the file" sent the person to a token file that was fine when the seat's session was the problem.
+  it("a not-applied notice gives the remedy its reason needs: the token file's, or the seat's session's", () => {
+    const ref = { label: "work", tokenFile: "/fixture/work.token" };
+    const fileRemedy = "Fix the file, or choose another with rig provider switch --seat.";
+    // The notice ends with the file's remedy, compared as text: no pattern, so nothing in it needs escaping.
+    const fileNotice = claudeSeatTokenFallbackNotice(ref, "/fixture/work.token couldn't be read or was empty when Claude started");
+    expect(fileNotice.slice(-fileRemedy.length)).toBe(fileRemedy);
+    for (const why of ["the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset)",
+      "the tmux session's OPENRIG_NODE_ID names another seat", "the seat's pane shell couldn't be read"]) {
+      const notice = claudeSeatTokenFallbackNotice(ref, `${why}, so the pane wasn't proven to be this seat's`);
+      expect(notice).not.toContain("Fix the file");
+      expect(notice).toContain("The token file isn't the problem. Switch the seat again with rig provider switch --seat");
+      expect(isClaudeSeatTokenFallback(notice)).toBe(true);
+    }
   });
 
   it("a resume in a pane whose session doesn't name this seat says so in its not-applied warning", async () => {
@@ -631,7 +652,9 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
       expect((result as { warnings?: string[] }).warnings).toContain(
         `This seat's Claude subscription token (work) wasn't applied: ${reason}. Claude started without it, on whatever credential it would `
         + "otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one in the seat's env:), which may be "
-        + "another account. Fix the file, or choose another with rig provider switch --seat.");
+        + "another account. The token file isn't the problem. Switch the seat again with rig provider switch --seat: its relaunch "
+        + "writes the seat's OpenRig identity into a tmux session that has none. A session that names another seat is left as it "
+        + "is, so check which seat it belongs to first.");
       expect(sendShellCommand.mock.calls[0]![1]).not.toContain(fixtureStep);
     } finally { warn.mockRestore(); }
   });

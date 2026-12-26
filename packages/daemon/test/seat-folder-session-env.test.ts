@@ -13,7 +13,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
-import { SEAT_LAUNCH_DIR_ENV, launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "../src/domain/seat-launch-environment.js";
+import { SEAT_LAUNCH_DIR_ENV, SeatLaunchEnvironment, launchDirEnv, recordSeatFolderEnvInSession, recordSeatIdentityInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "../src/domain/seat-launch-environment.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
 import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 
@@ -334,6 +334,82 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     for (let i = 0; i < 100 && !existsSync(splitOut); i++) await sleep(50);
     expect(readFileSync(splitOut, "utf8")).toBe("absent");
   }, 60_000);
+
+  // #5311: a seat resumed by hand can leave its tmux session without its OpenRig identity, which a Claude launch reads before
+  // it stages the seat's token step. A kept-pane relaunch (a token switch's) gave the identity only to the new pane, with -e,
+  // so every switch left the token out. The relaunch now writes what the session lacks, and never replaces another value.
+  const TOKEN_STEP = "{ __openrig_token_step_fixture; }";
+  const claudeLaunch = (seat: { tmuxAdapter: TmuxAdapter; session: string; node: { id: string } }) => {
+    const cli = join(root, "rig-cli");
+    if (!existsSync(cli)) writeFileSync(cli, "#!/bin/sh\n", { mode: 0o700 });
+    return new SeatLaunchEnvironment(seat.tmuxAdapter, { PATH: `${bin}:/usr/bin:/bin`, HOME: home, OPENRIG_HOME: state }, root, cli)
+      .command(seat.session, "claude --resume abc", { runtime: "claude-code", nodeId: seat.node.id, claudeTokenStep: TOKEN_STEP });
+  };
+
+  it.runIf(available)("#5311: a kept-pane relaunch writes the seat's identity into a session that lost it, and the Claude launch after it keeps the token step", async () => {
+    const seat = await codexSeat(seatFolder("identity A"));
+    await tmux(["set-environment", "-t", `=${seat.session}`, "-u", "OPENRIG_NODE_ID"]);
+    await tmux(["set-environment", "-t", `=${seat.session}`, "-u", "OPENRIG_SESSION_NAME"]);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await claudeLaunch(seat)).not.toContain(TOKEN_STEP);
+    await seat.graceful();
+    const relaunched = await seat.launcher.launchNode(seat.rigId, "dev.impl", { sessionName: seat.session, keepPane: seat.pane, pluginPaths: [vendored] });
+    expect(relaunched.ok, JSON.stringify(relaunched)).toBe(true);
+    expect(await sessionValue(seat.session, "OPENRIG_NODE_ID")).toBe(`OPENRIG_NODE_ID=${seat.node.id}`);
+    expect(await sessionValue(seat.session, "OPENRIG_SESSION_NAME")).toBe(`OPENRIG_SESSION_NAME=${seat.session}`);
+    // The next Claude launch in that pane, a second switch's included, keeps the token step.
+    expect(await claudeLaunch(seat)).toContain(TOKEN_STEP);
+  }, 60_000);
+
+  it.runIf(available)("#5311: a kept-pane relaunch replaces no identity value that isn't the seat's own, and so writes nothing", async () => {
+    const seat = await codexSeat(seatFolder("identity B"));
+    await tmux(["set-environment", "-t", `=${seat.session}`, "OPENRIG_NODE_ID", "another-node"]);
+    await tmux(["set-environment", "-t", `=${seat.session}`, "-u", "OPENRIG_SESSION_NAME"]);
+    await seat.graceful();
+    const relaunched = await seat.launcher.launchNode(seat.rigId, "dev.impl", { sessionName: seat.session, keepPane: seat.pane, pluginPaths: [vendored] });
+    expect(relaunched.ok, JSON.stringify(relaunched)).toBe(true);
+    expect(await sessionValue(seat.session, "OPENRIG_NODE_ID")).toBe("OPENRIG_NODE_ID=another-node");
+    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, "OPENRIG_SESSION_NAME")).toBeUndefined();
+  }, 60_000);
+});
+
+describe("recordSeatIdentityInSession (#5311)", () => {
+  const launch = { OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig", OTHER: "x" };
+  const sessionWith = (stored: Record<string, string>) => {
+    const sets: string[] = [];
+    return { sets, tmux: { getSessionEnv: async (_session: string, name: string) => stored[name],
+      async setSessionEnv(session: string, name: string, value: string) { sets.push(`${session} ${name}=${value}`); } } };
+  };
+
+  it("writes the identity names the session lacks, from the launch, and only those", async () => {
+    for (const [stored, written] of [
+      [{}, ["seat@rig OPENRIG_NODE_ID=node", "seat@rig OPENRIG_SESSION_NAME=seat@rig"]],
+      [{ OPENRIG_NODE_ID: "node" }, ["seat@rig OPENRIG_SESSION_NAME=seat@rig"]],
+      [{ OPENRIG_SESSION_NAME: "seat@rig" }, ["seat@rig OPENRIG_NODE_ID=node"]],
+      [{ OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" }, []],
+    ] as Array<[Record<string, string>, string[]]>) {
+      const s = sessionWith(stored);
+      await recordSeatIdentityInSession(s.tmux, "seat@rig", launch);
+      expect(s.sets).toEqual(written);
+    }
+  });
+
+  it("writes nothing when a name holds another seat's or another session's value", async () => {
+    for (const stored of [{ OPENRIG_NODE_ID: "other" }, { OPENRIG_SESSION_NAME: "other@rig" }, { OPENRIG_NODE_ID: "other", OPENRIG_SESSION_NAME: "seat@rig" }]) {
+      const s = sessionWith(stored);
+      await recordSeatIdentityInSession(s.tmux, "seat@rig", launch);
+      expect(s.sets).toEqual([]);
+    }
+  });
+
+  it("leaves a session it can't read or write as it is, and never fails the launch", async () => {
+    const sets: string[] = [];
+    await expect(recordSeatIdentityInSession({ getSessionEnv: async () => { throw new Error("busy"); },
+      async setSessionEnv(session: string, name: string) { sets.push(`${session} ${name}`); } }, "seat@rig", launch)).resolves.toBeUndefined();
+    expect(sets).toEqual([]);
+    await expect(recordSeatIdentityInSession({ getSessionEnv: async () => undefined, setSessionEnv: async () => { throw new Error("busy"); } },
+      "seat@rig", launch)).resolves.toBeUndefined();
+  });
 });
 
 describe("recordSeatFolderEnvInSession", () => {

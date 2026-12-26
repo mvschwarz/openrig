@@ -28,6 +28,9 @@ export interface ApplySeatResult {
   /** What the seat was doing when it was switched (or when it was reached). */
   activity: string;
   at: string;
+  /** A Claude seat's switch onto its token, as the switch reports it: false when the token didn't take effect (the seat
+   *  still reads switched), null when that couldn't be told. Absent when the switch reported neither. */
+  tokenApplied?: boolean | null;
 }
 
 export interface AssignmentApplyReport {
@@ -84,9 +87,11 @@ export async function applyAssignment(plan: AssignmentPlan, account: AccountRef,
     if ("outcome" in r ? (r.outcome === "failed_safely" || r.outcome === "unknown") && r.reasons.includes("seat_name_shared") : !r.ok && r.code === "seat_name_shared") unnamed.add(row.seat);
   };
   const recoveryOf = (seat: string) => (unnamed.has(seat) ? undefined : restartCommand(seat));
-  const record = (row: PlanRow, kind: AssignmentResultKind, detail: string, recovery?: string, activity = row.activity as string) => {
+  const record = (row: PlanRow, kind: AssignmentResultKind, detail: string, recovery?: string, activity = row.activity as string,
+    tokenApplied?: boolean | null) => {
     if (kind === "unknown" && unnamed.has(row.seat)) detail = `${detail.replace(/\.$/, "")}. ${NO_NAME}.`;
-    const result: ApplySeatResult = { seat: row.seat, kind, detail, ...(recovery ? { recovery } : {}), activity, at: deps.now() };
+    const result: ApplySeatResult = { seat: row.seat, kind, detail, ...(recovery ? { recovery } : {}), activity, at: deps.now(),
+      ...(tokenApplied !== undefined ? { tokenApplied } : {}) };
     // A seat whose own switch failed before effect is recorded again, as unknown, once another seat changes its home:
     // the later result, which names the earlier failure, replaces it in the report.
     const earlier = results.findIndex((r) => r.seat === row.seat);
@@ -141,7 +146,7 @@ export async function applyAssignment(plan: AssignmentPlan, account: AccountRef,
     const switched = await deps.switchSeat(row.seat);
     refusedByName(row, switched);
     const [kind, detail, recovery] = switchKind(row.seat, switched);
-    record(row, kind, detail, recovery, activity);
+    record(row, kind, detail, recovery, activity, switched.seat?.tokenApplied);
   }
 
   /** One switch per home: the first seat that can switches it, and this rig's other seats on it restart on its new login.
@@ -177,7 +182,7 @@ export async function applyAssignment(plan: AssignmentPlan, account: AccountRef,
       const result = await deps.switchSeat(row.seat);
       refusedByName(row, result);
       const [kind, detail, recovery] = switchKind(row.seat, result);
-      record(row, kind, detail, recovery, activity);
+      record(row, kind, detail, recovery, activity, result.seat?.tokenApplied);
       if (kind === "switched") {
         state = "switched"; switcher = row.seat;
         const after = deps.homeSwitches?.(home);

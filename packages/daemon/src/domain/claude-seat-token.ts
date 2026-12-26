@@ -99,12 +99,23 @@ export function claudeSeatTokenFileProblem(ref: ClaudeSeatTokenRef): string | nu
   return null;
 }
 
+/** How every reason a launch gives for a pane it couldn't prove is this seat's ends (seat-launch-environment's
+ *  notProvenSeat): the seat's tmux session, not its token file, is what to fix. */
+export const SEAT_NOT_PROVEN = ", so the pane wasn't proven to be this seat's";
+
+/** What to do about a session that wasn't proven this seat's (#5311): a switch's relaunch writes the seat's identity into
+ *  a session that has none, and leaves another seat's alone. */
+const SEAT_NOT_PROVEN_REMEDY = "The token file isn't the problem. Switch the seat again with rig provider switch --seat: its "
+  + "relaunch writes the seat's OpenRig identity into a tmux session that has none. A session that names another seat is left "
+  + "as it is, so check which seat it belongs to first.";
+
 /** What a launch that couldn't apply the seat's token says, wherever it's reported. */
 export function claudeSeatTokenFallbackNotice(ref: ClaudeSeatTokenRef, problem: string): string {
   if (ref.kind === "api-key") return `This seat's Claude API key (${ref.label}) is unavailable: ${problem}. No Claude process will start; fix its file or switch back to a subscription.`;
   return `This seat's Claude subscription token (${ref.label}) wasn't applied: ${problem}. Claude started without it, on whatever `
     + "credential it would otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one in the "
-    + "seat's env:), which may be another account. Fix the file, or choose another with rig provider switch --seat.";
+    + "seat's env:), which may be another account. "
+    + (problem.endsWith(SEAT_NOT_PROVEN) ? SEAT_NOT_PROVEN_REMEDY : "Fix the file, or choose another with rig provider switch --seat.");
 }
 
 /** What a switch says, before it relaunches a running seat, about what one read of the seat's tmux session found: an
