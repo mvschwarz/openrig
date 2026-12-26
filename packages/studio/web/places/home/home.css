@@ -418,6 +418,7 @@ openrig-shell[narrow] .press-steps ol .press-now{display:none}
 @media (max-width:640px){.press-ask{flex-direction:column;align-items:stretch}}
 /* A Press piece that did not reach its writer (missedTpl): one plain line, never silent. */
 .press-missed{margin:0 0 12px;padding:8px 12px;border-left:3px solid var(--or-wait);background:var(--or-panel);border-radius:var(--or-radius-control);color:var(--or-text);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+.press-missed-past{border-left-color:var(--or-line);color:var(--or-muted)}
 
 /* Workstreams (streams.mjs): the list, one workstream, and its New / Edit form, on the kit's tokens. */
 .ws-page{max-width:760px}
