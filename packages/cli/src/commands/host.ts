@@ -33,6 +33,12 @@ import { DaemonClient, RemoteOutcomeUnconfirmedError, homeDaemonUrl, operatorAut
 import { readOwnHostName, readSelectedHost } from "../host-selection.js";
 import { parseFeedHostSubscriptionKey } from "../config-store.js";
 
+/** rig host dial-home turned away by Cloudflare's own refusal in front of the home (lastLink.blocked): who can let this computer through. */
+export function dialBlockedWords(home: string | undefined): string {
+  const h = home || "the home machine", H = home || "The home machine";   // an address keeps its own case
+  return `${H} turned this computer away before OpenRig could answer: the web protection in front of it blocked the connection, which can happen from some data-center addresses. Nothing on this computer is wrong. If ${h} is a Hosted machine, ask support at https://app.openrig.ai/account#help and we'll let this computer through. If it's a server you run, allow this computer in its web protection.`;
+}
+
 // ---------------------------------------------------------------------------
 // rig host pair — the approval wait is BOUNDED.
 // ---------------------------------------------------------------------------
@@ -1213,7 +1219,7 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string; attempt?: string; why?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string; attempt?: string };
+        lastLink?: { outcome: string; at: string; attempt?: string; why?: string; blocked?: true; home?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string; attempt?: string };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
@@ -1296,6 +1302,7 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
               // The connection never opened: what answered instead, and that the link command wasn't used (nothing reached the home).
+              : outcome === "unreached" && st.lastLink?.blocked ? dialBlockedWords(st.lastLink.home)
               : outcome === "unreached" && st.lastLink?.why
                 ? `The link didn't start: ${st.lastLink.why}`
               : outcome === "not-opened" && st.lastLink?.why ? `The link didn't start: ${st.lastLink.why}`
