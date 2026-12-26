@@ -403,8 +403,9 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
       if ("file" in src) {
         const fileText = read(src.file);
         const fixed = ref.replace(base, sameName[0]!);
-        // IyK-c: only a replacement that loads whole, its #heading included, is offered; else the person says which.
-        const loads = fixed === sameName[0] || env.resolveLibrary(fixed, /^rig context profile\b/.test(command) ? "profile" : "get").ok;
+        // IyK-c: only a replacement that loads whole, its #heading included, is offered; else the person says which. Checked even with
+        // no #heading: a file the pack lists may still not load.
+        const loads = env.resolveLibrary(fixed, /^rig context profile\b/.test(command) ? "profile" : "get").ok;
         if (!loads) decide = `${sameName[0]} is the one file by that name in the pack, but ${fixed} doesn't load. Say which part it should load, or remove the line.`;
         const sourceLine = fileText === null ? null : teller.kind === "startup-text" ? lineInSource(fileText, ref, lineInPiece) : src.offset + lineInPiece;
         if (loads && fileText !== null && sourceLine) repair = oneLineRepair(src.file, fileText, sourceLine, ref, fixed, `Use ${fixed}, the one file by that name in the pack.`) ?? undefined;
