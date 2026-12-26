@@ -335,6 +335,22 @@ export function writeDraft(i, text, choices = {}, now = Date.now()) {
     st.setItem(draftKey(i), JSON.stringify({ text: String(text ?? ""), choices: choices ?? {}, at: now }));
   } catch { /* storage full or refused: the page still holds it */ }
 }
+/** Words kept apart from a card's answer box (an answer went without them, or they were changed while it was on its way and their
+ *  question is answered now): beside its draft, so a reload keeps them, until the person dismisses them or DRAFT_DAYS pass.
+ *  @returns {Array<{ text: string, sure: boolean, edited?: boolean }>} */
+export function readKept(i) {
+  try {
+    const v = JSON.parse(draftStorage()?.getItem(`${draftKey(i)}|kept`) ?? "null");
+    return Array.isArray(v?.kept) ? v.kept.filter((/** @type {any} */ w) => w && typeof w.text === "string" && w.text.trim()) : [];
+  } catch { return []; }
+}
+/** @param {any} i @param {Array<{ text: string, sure: boolean, edited?: boolean }>} kept */
+export function writeKept(i, kept, now = Date.now()) {
+  try {
+    const st = draftStorage(); if (!st) return;
+    if (!kept.length) st.removeItem(`${draftKey(i)}|kept`); else st.setItem(`${draftKey(i)}|kept`, JSON.stringify({ kept, at: now }));
+  } catch { /* storage full or refused: the page still holds them */ }
+}
 /** The answer was confirmed received: its draft goes. */
 export function clearDraft(i) { try { draftStorage()?.removeItem(draftKey(i)); } catch { /* nothing kept */ } }
 /** Drop drafts older than DRAFT_DAYS (and any that can't be read). */
@@ -500,8 +516,9 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
   : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
   : pickLabels(i, body).join(", ") + ".";
 /** Words a person's earlier answer took without (an older server, or it can't tell): said, kept to copy, on the open card and its receipt.
- *  @param {Array<{ text: string, sure: boolean }> | undefined} off */
-const wordsOffHtml = (off) => (off ?? []).map((w) => html`<p class="warn" role="status" data-words-dropped>${w.sure ? ANSWER_WORDS.wordsDropped : ANSWER_WORDS.wordsUnknown}</p><blockquote class="nd-unsent">${w.text}</blockquote><button class="or-link" type="button" data-copy=${w.text}>${NWORDS.copyAnswer}</button>`);
+ *  @param {Array<{ text: string, sure: boolean, edited?: boolean }> | undefined} off @param {string} [k] */
+const wordsOffHtml = (off, k = "") => (off ?? []).map((w) => html`<p class="warn" role="status" data-words-dropped>${w.edited ? ANSWER_WORDS.wordsEdited : w.sure ? ANSWER_WORDS.wordsDropped : ANSWER_WORDS.wordsUnknown}</p><blockquote class="nd-unsent">${w.text}</blockquote><button class="or-link" type="button" data-copy=${w.text}>${NWORDS.copyAnswer}</button>${
+  k ? html` <button class="or-link" type="button" data-kept-dismiss=${k} data-kept-text=${w.text}>${ANSWER_WORDS.keptDismiss}</button>` : nothing}`);
 // "Answered · just now" (the card turns in place the moment the answer is in).
 const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${
   n.wordsDropped ? html`<p class="warn" role="status" data-words-dropped>${ANSWER_WORDS.wordsDropped}</p><blockquote class="nd-unsent">${n.wordsDropped}</blockquote><button class="or-link" type="button" data-copy=${n.wordsDropped}>${NWORDS.copyAnswer}</button>` : nothing}${wordsOffHtml(n.wordsOff)}${
@@ -518,6 +535,9 @@ export const ANSWER_WORDS = Object.freeze({ sending: "Sending…",
   reloadForWords: "Your words can't go with a choice from this page any more. Reload the page, then answer again; your words are kept.",
   wordsDropped: "Your choice was recorded, but your words didn't go with it. Copy them and send them as a reply.",
   wordsUnknown: "Your choice was recorded. Studio can't tell yet whether your words went with it, so they're here to copy.", notSent: "Not sent. Try again.",
+  // Words changed while their answer was on its way: that question is answered now, so they're never sent as another one's answer.
+  wordsEdited: "You changed these words while your answer was on its way. Their question is answered now, so they weren't sent. Copy them to send them as a reply.",
+  keptDismiss: "Dismiss",
   // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
   answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo",
   // Picks and the person's own words, on a card with several questions: the words answer one of them (Core holds a pick or words per
@@ -894,7 +914,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const note = n?.outcome === "ended" ? endedLine(n, ctx)
     : n && n.outcome !== "recorded" ? html`<p class=${n.outcome === "unknown" || n.outcome === "refused" || n.outcome === "unread" ? "warn" : "muted"} role="status">${n.why ?? ""}${n.outcome === "unknown" ? html` <button class="or-link" type="button" data-check=${keyOf(i)}>Check</button>` : nothing}</p>` : nothing;
   // Words an earlier part's answer went without: kept apart from the status, which the next answer replaces, until the card closes.
-  const offNote = wordsOffHtml(notes.get(`off:${keyOf(i)}`));
+  const offNote = wordsOffHtml(notes.get(`off:${keyOf(i)}`), keyOf(i));
   const long = why && isLong(sp ? sp.mainText : why), full = showAll.has(keyOf(i));
   const noNetwork = !!ctx.has && !ctx.has("network");
   // A Studio-in-Core has no `network` module, yet Core serves its agents' conversations, so
@@ -955,6 +975,7 @@ function restoreDrafts({ notes, chosen, restored }, items, keepPicks = (/** @typ
     const k = keyOf(i);
     if (restored.has(k)) continue;
     restored.add(k);
+    if (!notes.has(`off:${k}`)) { const kept = readKept(i); if (kept.length) notes.set(`off:${k}`, kept); }
     if (notes.has(`own:${k}`) || chosen.has(k)) continue;
     const dr = readDraft(i); if (!dr) continue;
     if (dr.text) notes.set(`own:${k}`, dr.text);
@@ -1632,12 +1653,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // proxy can cut a long request, and its error read as 'refused'). Now a write gives up after answerTiming.writeMs and says it isn't confirmed;
     // the page then checks once on its own (recheckMs later) by sending the same answer again (same operation id and revision: Core takes it at most once,
     // and an answer that already landed comes back closed), and says plainly whether it was saved. The choice is kept throughout.
-    const answer = async (i, body, { quick = false, again = false, done = false } = {}) => {
+    const answer = async (i, body, { quick = false, again = false, done = false, decided = undefined } = {}) => {
       unhold(keyOf(i));   // an answer sent another way (Decide) replaces a held one; the hold's own send has already let go
       // One operation id per intended answer at this revision: re-opening a changed item makes a new one.
       const key = `op:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
       const op = ctx.store.get(key) ?? opId(); ctx.store.set(key, op);
-      const dec0 = decisionOf(i, notes, body.choices ?? {});
+      // A held press sends what its hold line said at the press (decided), never what a read that landed during the hold would make it.
+      const dec0 = decided !== undefined ? decided : decisionOf(i, notes, body.choices ?? {});
       const dec = dec0 && quick && !notes.has(`dkind:${keyOf(i)}`) ? { ...dec0, kind: "one-time" } : dec0;
       const sent = await writeApi("/api/places/needs/answer", { method: "POST", signal: AbortSignal.timeout(answerTiming.writeMs), body: { id: i.id, revision: i.revision, operationId: op, viewKey: viewOf(i), ...body,
         ...(dec ? { decision: { ...(dec.title ? { title: dec.title } : {}), kind: dec.kind, ...(dec.kind === "standing" && dec.reach ? { reach: dec.reach.level } : {}) } } : {}), ...(i.machine ? { machine: i.machine } : {}) } });
@@ -1696,12 +1718,16 @@ export default /** @satisfies {import("../../types").Place} */ ({
       { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick } }); }
       // Words a part's answer went without stay apart from its status (the next answer replaces that), until the card closes; then
       // they go on its receipt. Words that land later (sent again) leave the list.
+      // They're kept in this browser too (writeKept), so a reload keeps them, until the person dismisses them.
+      const keepOff = (/** @type {Array<{ text: string, sure: boolean, edited?: boolean }>} */ off) => {
+        if (off.length) notes.set(`off:${keyOf(i)}`, off); else notes.delete(`off:${keyOf(i)}`);
+        writeKept(i, off); };
       { const k = keyOf(i), n = notes.get(k);
         const off = [...(notes.get(`off:${k}`) ?? [])].filter((w) => !(wordsLanded && w.text === sentWithPick));
         if (n?.outcome === "partial" && sentWithPick && !wordsLanded && !off.some((w) => w.text === sentWithPick)) off.push({ text: sentWithPick, sure: !!dropped });
         const receipt = closed || n?.answerNotSent === true || n?.outcome === "elsewhere";
         if (receipt && off.length && n) notes.set(k, { ...n, wordsOff: off });
-        if (receipt || !off.length) notes.delete(`off:${k}`); else notes.set(`off:${k}`, off); }
+        keepOff(off); }
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
       // A partial answer that carried the person's words leaves the box, so they're never sent again as another question's answer: gone
       // with the answer when Core holds them, else to the card's note with Copy (didn't go, or can't tell). The picks that went leave too,
@@ -1710,7 +1736,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const k = keyOf(i), now = String(notes.get(`own:${k}`) ?? ""), left = { ...(chosen.get(k) ?? {}) };
         const went = [...Object.keys(body.choices ?? {}), ...(wordsLanded && body.textFor ? [body.textFor] : [])];
         for (const q of went) { if (left[q] === body.choices?.[q]) delete left[q]; answeredHere.add(`${k}\n${q}`); }
-        const kept = now.trim() === body.text.trim() ? "" : now;
+        const changed = now.trim() === body.text.trim() ? "" : now;
+        // Words changed on their way were for the answer's own question (textFor). Answered now (its pick landed), they're kept apart,
+        // with Copy: left in the box, the next Decide would send them as the remaining question's answer. Its question still open, they stay.
+        const theirs = typeof body.textFor === "string" && (Object.hasOwn(body.choices ?? {}, body.textFor) || wordsLanded);
+        if (changed.trim() && theirs) keepOff([...(notes.get(`off:${k}`) ?? []), { text: changed.trim(), sure: true, edited: true }]);
+        const kept = theirs ? "" : changed;
         chosen.set(k, left);
         if (kept) notes.set(`own:${k}`, kept); else notes.delete(`own:${k}`);
         writeDraft(i, kept, left);
@@ -1790,9 +1821,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (own && d?.wordsWithPicks !== true) { notes.set(k, { outcome: "refused", why: ANSWER_WORDS.reloadForWords }); draw(); return; }
       const body = own ? { choices: { [q]: o }, text: own, textFor: q } : { choices: { [q]: o } };
       // The hold has ended: Sending… in its place (no Undo), the answers locked, until the reply settles.
+      // What it saves as, fixed at the press, as the hold line says it: Standing only with the reach shown then.
+      const carries = foldCarries(it, notes, shown), at = decisionOf(it, notes, body.choices);
+      const decided = at && at.kind === "standing" && !carries.standing ? { ...at, kind: "one-time", reach: null } : at;
       const send = async () => { before(); pressWith.delete(k); deciding.add(k); sendingNow.add(k); liveDraw?.();
-        try { await act(() => answer(it, body, { quick: !shown })); } finally { deciding.delete(k); sendingNow.delete(k); pressing.delete(k); } };
-      pressing.set(k, o); pressWith.set(k, foldCarries(it, notes, shown));
+        try { await act(() => answer(it, body, { quick: !shown, decided })); } finally { deciding.delete(k); sendingNow.delete(k); pressing.delete(k); } };
+      pressing.set(k, o); pressWith.set(k, carries);
       if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
     };
     el.addEventListener("click", async (e) => {
@@ -1895,6 +1929,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
         return;
       }
       // Undo on a held answer (an open card's A): nothing is sent, and the card is as it was, its head focused.
+      // Kept words the person is done with: they go from the card and this browser.
+      if (ds.keptDismiss) { const it = find(ds.keptDismiss), off = (/** @type {any[]} */ (notes.get(`off:${ds.keptDismiss}`) ?? [])).filter((w) => w.text !== ds.keptText);
+        if (off.length) notes.set(`off:${ds.keptDismiss}`, off); else notes.delete(`off:${ds.keptDismiss}`); if (it) writeKept(it, off); draw(); return; }
       if (ds.undo) { if (unhold(ds.undo)) { pressing.delete(ds.undo); pressWith.delete(ds.undo); draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
       // A closed card's option: one click answers, as a one-time answer. When the card holds the person's words, the option opens the
       // card instead (the words show, and go with a press there): never an answer that leaves them behind.

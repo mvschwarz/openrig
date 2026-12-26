@@ -299,4 +299,24 @@ test("a press from an open fold whose Standing can't be saved (no reach to name)
   await s2.open({ open: id2 }, e2);
   await click(e2, { press: id2, q: "q1", o: "yes" }); await settle();
   assert.ok(heldWith(e2.innerHTML).includes(MORE_WORDS.standing), `a Standing answer that will be saved Standing says so: ${heldWith(e2.innerHTML)}`);
+  t.mock.timers.tick(5000); await settle();
+  assert.deepEqual(s2.posts[0]?.decision, { title: "Ship on weekdays", kind: "standing", reach: "mission" }, "and it's sent Standing, with the reach shown");
+});
+
+test("a held press sends the Standing setting its hold line showed: names that arrive during the hold don't turn it Standing", async (t) => {
+  fake(t);
+  const standing = (id) => ({ ...decision(id), project: "importer", ask: { ...decision(id).ask, proposal: { title: "Ship on weekdays", kind: "standing" } } });
+  let arrive = (/** @type {any} */ _v) => {};
+  const late = new Promise((r) => { arrive = r; });
+  const id = "qitem-standing-late", s = studio("v-standing-late", [standing(id)], { read: { names: late } });
+  const e = await s.open({ open: id });
+  await click(e, { moreFold: id }); await settle();
+  await click(e, { press: id, q: "q1", o: "yes" }); await settle();
+  const heldWith = (/** @type {string} */ h) => /data-held-with>([^<]*)</.exec(h)?.[1] ?? "";
+  assert.ok(!heldWith(e.innerHTML).includes(MORE_WORDS.standing), "the names aren't read yet: no Standing on the hold line");
+  // The names land while the answer is held.
+  arrive({ ok: true, names: { project: "importer", mission: "m1" }, reaches: ["mission", "project"], reach: "mission" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1);
+  assert.ok(!(s.posts[0].decision?.kind === "standing" && s.posts[0].decision?.reach), `sent as the hold line said, never Standing with a reach: ${JSON.stringify(s.posts[0].decision)}`);
 });

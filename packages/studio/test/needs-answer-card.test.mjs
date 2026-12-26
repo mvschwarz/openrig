@@ -5,6 +5,7 @@
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import needs, { answerTiming, holdsAnswer, answerWords, ANSWER_WORDS, readDraft, decisionOf } from "../web/places/needs/index.mjs";
+import * as needsPage from "../web/places/needs/index.mjs";
 import { fakeEl } from './browser/tpl-string.mjs';   // Needs draws with lit-html; this keeps its HTML as text
 
 let saved;
@@ -452,8 +453,8 @@ test("the receipt names each pick by its own question's option, when two questio
 
 // A pick with words on a card with more questions open: the reply is partial (the item stays open). What Core holds for the words'
 // question says whether the words landed (a current server keeps "Label: words"), and the box is cleared only for words that went.
-async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAnswer = null } = {}) {
-  const it = itemOf(viewKey, { ask: { intent: "decision", questions: [q1, q2], answers: {} } });
+async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAnswer = null, title = null, proposal = null, rename = null, reloadAs = null } = {}) {
+  const it = itemOf(viewKey, { ...(title ? { title } : {}), ask: { intent: "decision", questions: [q1, q2], answers: {}, ...(proposal ? { proposal } : {}) } });
   const box = { value: "Only after the review.", focus() {} };
   const e = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
     querySelector: (/** @type {string} */ s) => (s.startsWith("textarea[data-own=") ? box : null) });
@@ -467,12 +468,22 @@ async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAns
   const ctx = { ...ctxOf(viewKey, [it], null), api: async (_u, o) => (o?.method === "POST" ? (posts.push(o.body), new Promise((r) => { land = r; }))
     : { ...body(viewKey, listed), wordsWithPicks: true }) };
   await needs.main(e, route, ctx, signal);
+  // The person renames what the decision saves as (the card's title field).
+  if (rename !== null) e.listeners.input({ target: { closest: (s) => (s === "input[data-dtitle]" ? { dataset: { dtitle: it.id }, value: rename } : null) } });
   await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "yes" } }) } });
   const sent = e.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: it.id, wq: "q1" } }) } });
   for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r));
   if (typedMeanwhile !== null) { box.value = typedMeanwhile; e.listeners.input({ target: { closest: (s) => (s === "textarea[data-own]" ? Object.assign(box, { dataset: { own: it.id } }) : null) } }); }
   land(reply(it)); await sent;
   await needs.main(e, route, ctx, signal);
+  const between = e.innerHTML;
+  // A reload: a new page (its own view state) over the same browser's storage, the item as Core holds it now.
+  let reloaded = "", dismissed = "", keptAfter = null;
+  if (reloadAs) { const r2 = el(), now = reply(it).item, c2 = { ...ctxOf(reloadAs, [now], null), api: async () => ({ ...body(reloadAs, [now]), wordsWithPicks: true }) };
+    await needs.main(r2, { ...route }, c2, signal); reloaded = r2.innerHTML;
+    // Dismiss: the person is done with them; they go from the card and from this browser.
+    await r2.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { keptDismiss: it.id, keptText: WORDS2 } }) } });
+    await needs.main(r2, { ...route }, c2, signal); dismissed = r2.innerHTML; keptAfter = typeof needsPage.readKept === "function" ? needsPage.readKept(it) : null; }
   // Then the next question's answer, which may close the ask (thenAnswer: Core's reply to it).
   if (thenAnswer) {
     // The box shows what the card kept for it (the draft), as a redraw puts it back.
@@ -486,7 +497,7 @@ async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAns
   }
   const draft = readDraft(it);
   if (was === undefined) delete globalThis.localStorage; else globalThis.localStorage = was;
-  return { html: e.innerHTML, posts, it, box: draft?.text ?? "" };
+  return { html: e.innerHTML, between, reloaded, dismissed, keptAfter, posts, it, box: draft?.text ?? "" };
 }
 const WORDS2 = "Only after the review.";
 
@@ -507,13 +518,41 @@ test("a partial reply that can't show the words' question (an older snapshot): t
   assert.equal(r.box, "");
 });
 
-test("words that landed leave the box; words typed while the answer was on its way stay", async () => {
+test("words that landed leave the box; words changed while the answer was on its way are kept apart, with Copy, not left in the box", async () => {
   const landed = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` } } } } });
   const went = await partialWithWords("ask-partial-landed", landed);
   assert.equal(went.box, "", "sent words leave the box");
   assert.ok(!went.html.includes(ANSWER_WORDS.wordsDropped));
   const newer = await partialWithWords("ask-partial-newer", landed, { typedMeanwhile: "And tell the team on Monday." });
-  assert.equal(newer.box, "And tell the team on Monday.", "newer words are kept");
+  assert.equal(newer.box, "", "words changed on their way were for the question that's answered now: not left in the box for another one");
+  assert.match(newer.html, /data-copy="And tell the team on Monday\.">/, "kept on the card, with Copy");
+});
+
+// Words edited while their answer was on its way were meant for that answer's question. When it lands, the next question's Decide never
+// sends them as its own answer, whatever the Saves as line shows: a renamed decision, a proposed title with a colon in it ("02:00"), or a
+// title long enough to be clipped can all leave the words out of that line.
+for (const [name, opts] of [
+  ["a renamed decision", { rename: "Backup window" }],
+  ["a proposed title with a colon and no space", { proposal: { title: "Nightly backup at 02:00" } }],
+  ["a long title that's clipped", { title: `Choose when the nightly backup runs ${"and which disks it covers ".repeat(6)}` }],
+]) test(`edited words stay with their question, never sent as the next question's answer: ${name}`, async () => {
+  const landed = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` } } } } });
+  const r = await partialWithWords(`ask-edited-${name.length}`, landed, { ...opts, typedMeanwhile: "Only after the review, and tell ops.",
+    thenAnswer: (it) => ({ ok: true, outcome: "recorded", item: { ...it, open: false, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` }, q2: "now" } } } }) });
+  assert.ok(!("text" in r.posts[1]) && !("textFor" in r.posts[1]), `the next question's answer carries none of them: ${JSON.stringify(r.posts[1])}`);
+  assert.equal(r.posts.length, 2);
+  assert.match(r.between, /data-copy="Only after the review, and tell ops\.">/, "before the next Decide, the card shows them apart, with Copy");
+  assert.match(r.html, /data-copy="Only after the review, and tell ops\.">/, "still there to copy after it");
+});
+
+test("words an older server didn't keep are still on the card, with Copy, after a reload", async () => {
+  const dropped = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
+  const r = await partialWithWords("ask-partial-reload", dropped, { reloadAs: "ask-partial-reload-2" });
+  assert.ok(r.reloaded.includes(ANSWER_WORDS.wordsDropped), "said after the reload");
+  assert.match(r.reloaded, /data-copy="Only after the review\.">/, "with Copy");
+  assert.equal(r.box, "", "and never back in the box");
+  assert.ok(!r.dismissed.includes(ANSWER_WORDS.wordsDropped) && !/data-copy="Only after the review\.">/.test(r.dismissed), "Dismiss takes them off the card");
+  assert.deepEqual(r.keptAfter, [], "and out of this browser");
 });
 
 const droppedQ1 = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
