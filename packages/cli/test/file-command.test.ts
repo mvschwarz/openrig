@@ -94,7 +94,7 @@ describe("rig file copy — success + dry-run rendering", () => {
       dryRun: true,
       transport: "sftp",
       rsyncArgv: null,
-      sshArgv: ["-o", "ConnectTimeout=10", "-l", "openrig", "-s", "--", "vps-a.tail.net", "sftp"],
+      sshArgv: ["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes", "-l", "openrig", "-s", "--", "vps-a.tail.net", "sftp"],
     });
   });
 
