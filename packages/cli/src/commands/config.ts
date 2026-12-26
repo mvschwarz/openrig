@@ -133,8 +133,8 @@ Keys:
   ui.preview.*           refresh_interval_seconds, max_pins, default_lines
   ui.terminal.max_live_terminals
                          cap on simultaneously-live web-client terminals (effective default 2)
-  studio.environment_file  a sign-in door's settings file for Studio; this release has no sign-in door, so a set value
-                         keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
+  studio.environment_file  a JSON file that puts a door (a server hooks module) in front of Studio; a file that fails
+                         its checks keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
   recovery.*             auto_drive_provider_prompts, provider_auth_env_allowlist
   agents.*               advisor_session, operator_session
   feed.subscriptions.*   action_required, approvals, shipped, progress, audit_log

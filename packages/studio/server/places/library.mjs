@@ -265,7 +265,7 @@ export const NWORDS = Object.freeze({
 });
 /** Who the correction goes as, and who actually sent it (needs.mjs's rule): the verified person; else anyone signed in writes as the viewed
  *  person or Core's person at the terminal (human@host), with their verified email carried in the row ("Sent by"). @param {any} v */
-export const senderOf = (v) => { const c = { person: personOf(v), actor: actingAs(v, { person: personOf(v) }), actedBy: actedByOf(v) }; return { actor: writerFor(c), actedBy: c.actedBy }; };
+export const senderOf = (v) => { const c = { person: personOf(v), actor: actingAs(v, { person: personOf(v) }), actedBy: actedByOf(v), door: v?.actorLocal === false }; return { actor: writerFor(c), actedBy: c.actedBy }; };
 /** Whether the request comes from someone signed in (the host's sign-in already ran; this names who it found). @param {any} v */
 export const signedIn = (v) => !!v && !!(v.actorEntityId || v.actorSession || (typeof v.admittedEmail === "string" && v.admittedEmail) || v.actorLocal === true
   || (typeof v.entityId === "string" && v.entityId));
