@@ -220,7 +220,11 @@ export type RigEvent =
   | { type: "node.codex_permissions_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; replaced?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.codex_profile_changed"; rigId: string; nodeId: string; from: string | null; to: string | null; observation?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.policy_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; launchPosture: "floor" | "full_bypass" | "auto"; reason: string; operator: string }
-  | { type: "session.stopped"; rigId: string; nodeId: string; sessionName: string; sessionId?: string; reason: string; operator: string | null; standbyPane?: string }
+  // #2319: `requestedBy` is who asked for the stop, as the caller stated it (rig down: the transport sender or
+  // the body's operator) — a stated identity, never an authenticated one, kept distinguishable from `operator`,
+  // which names the acting component (`rig-teardown`, `daemon:seat-reaper`, a CLI operator…). Absent on
+  // pre-#2319 emitters and readers; null says no requester was given.
+  | { type: "session.stopped"; rigId: string; nodeId: string; sessionName: string; sessionId?: string; reason: string; operator: string | null; requestedBy?: string | null; standbyPane?: string }
   | import("./seat-reaper-events.js").SeatReapedEvent
   // #2940: the keep_alive supervisor's recovery of a fallen seat. `attempted` is persisted with the attempt's count before
   // its launch starts; `exhausted` once per incident, when the attempts ran out or a launch outcome needs a person.

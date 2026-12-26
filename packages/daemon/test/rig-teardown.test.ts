@@ -226,7 +226,7 @@ describe("RigTeardownOrchestrator", () => {
     try {
       expect(await buildTeardown(tmux).teardown(rigId)).toEqual({
         rigId, sessionsKilled: live ? 1 : 0, snapshotId: live ? "snap-1" : null,
-        deleted: false, deleteBlocked: false, alreadyStopped: !live, errors: [],
+        deleted: false, deleteBlocked: false, alreadyStopped: !live, requestedBy: null, errors: [],
       });
       expect(sessionRegistry.getBindingForNode(nodeId) === null).toBe(live);
       expect(tmux.killSession).toHaveBeenCalledTimes(live ? 1 : 0);
