@@ -740,6 +740,7 @@ openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:no
 .v2a-search:empty{display:none}
 .v2a-search{display:flex;flex-direction:column;gap:6px;padding:8px 24px 0}
 .v2a-search-open{margin:0;text-align:right}
+.v2a-search-bar{margin:0}
 .v2a-search-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .v2a-search-form input[type=search]{flex:1 1 12em;min-width:0;font:inherit;padding:4px 8px;border:1px solid var(--edge);border-radius:var(--r4);background:transparent;color:var(--ink)}
 .v2a-search-hits{list-style:none;margin:0;padding:0;max-height:30vh;overflow:auto;display:flex;flex-direction:column;gap:2px}

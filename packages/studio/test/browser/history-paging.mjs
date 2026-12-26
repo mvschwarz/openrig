@@ -103,6 +103,9 @@ window.harness = { run: async () => {
   check("a search lists its hit with who said it", searches === 1 && document.querySelectorAll("[data-search-hit]").length === 1 && document.querySelector("[data-search-count]")?.textContent === "1 match", document.querySelector("[data-search-count]")?.textContent);
   document.querySelector("[data-search-hit]").click(); await until(() => numbers().includes(37));
   check("the hit opens in place: its page forward, then the newest window", numbers().join() === [37, 38, 39, 40, 41, 42, 43, 44, 45, 46, ...Array.from({ length: 20 }, (_, i) => 100 + i)].join(), numbers().join());
+  check("after a hit opens, the search folds to one line with Show results and Back", !!document.querySelector("[data-search-folded]") && !document.querySelector("[data-search-hits]") && !!document.querySelector("[data-search-show]") && !!document.querySelector("[data-search-back]"), document.querySelector("#csearch")?.textContent);
+  document.querySelector("[data-search-show]").click(); await until(() => document.querySelector("[data-search-hits]"));
+  check("Show results opens the list again", !document.querySelector("[data-search-folded]"));
   const hitRow = document.querySelector('[data-mid="qa-37"]');
   check("the hit is marked", hitRow?.classList.contains("v2a-hit") && !!hitRow.querySelector("mark[data-hit]"), hitRow?.outerHTML.slice(0, 200));
   check("Show later messages and Show earlier messages are both offered", !!document.querySelector("[data-later-show]") && !!document.querySelector("[data-older-show]"));

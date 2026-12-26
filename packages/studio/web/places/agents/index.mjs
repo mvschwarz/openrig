@@ -607,6 +607,8 @@ export const SEARCH_WORDS = Object.freeze({
   // While nothing has matched yet, the search goes on by itself (up to SEARCH_ON_MS): how far back it has looked, and Stop.
   further: (/** @type {string} */ day, /** @type {string} */ done, /** @type {string} */ of) => `Searching further back${day ? ` to ${day}` : ""}${done ? ` · ${done}${of ? ` of ${of}` : ""}` : ""}…`,
   stop: "Stop",
+  // After a hit opens, the search folds to one line so the thread has the room; this opens the list again.
+  show: "Show results",
 });
 /** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
 export const SEARCH_ON_MS = 30_000;
@@ -1130,11 +1132,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const search = { open: false, q: "", tools: false, asked: "", hits: /** @type {any[]} */ ([]), gen: "", until: /** @type {number | undefined} */ (undefined),
     done: false, busy: false, err: "", hitId: "", saved: /** @type {any} */ (null),
     // Going on by itself while nothing has matched (until SEARCH_ON_MS from the first scan); where it has got to, and the record's size.
-    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined) };
+    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined), folded: false };
   const searchEl = /** @type {HTMLElement | null} */ (root.querySelector("#csearch"));
   const searchRun = async (/** @type {boolean} */ more, /** @type {boolean} */ itself = false) => {
     if (!searching || search.busy) return;
-    if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false, on: true, onUntil: Date.now() + SEARCH_ON_MS, at: "", total: undefined }); }
+    if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false, on: true, onUntil: Date.now() + SEARCH_ON_MS, at: "", total: undefined, folded: false }); }
     else if (!itself) search.on = false;   // the person's own "keep going": one scan, then it waits again
     const asked = search.asked;
     search.busy = true; search.err = ""; renderSearch();
@@ -1186,7 +1188,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!searching || older.busy || older.frontier === undefined) return;
     search.err = ""; search.hitId = hit.id ?? "";
     // Already on the page: the newest window, or a loaded page that holds it.
-    if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { renderSearch(); markHit(hit); return; }
+    if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { search.folded = true; renderSearch(); markHit(hit); return; }
     const epoch = older.epoch, frontier = older.frontier;
     older.busy = "later"; older.v++; renderSearch(); draw({ local: true });
     const p = await Promise.resolve(api.later?.({ forward: hit.offset, forwardUntil: frontier, ...(older.gen ? { generation: older.gen } : {}) }, { signal })).catch(() => null);
@@ -1199,13 +1201,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const gone = older.pages.filter((x) => !search.saved.pages.includes(x));
     Object.assign(older, jumpHistory(frontier, mint(hit.offset, to, p.messages ?? [])), { err: "", retry: false, laterErr: "", reading: null, epoch: older.epoch + 1, v: older.v + 1 });
     forget(gone);
+    search.folded = true;
     renderSearch();
     await draw({ local: true });
     markHit(hit);
   };
   const backFromJump = async () => {
     const was = search.saved; if (!was || older.busy) return;
-    search.saved = null; search.hitId = ""; marked = null;
+    search.saved = null; search.hitId = ""; marked = null; search.folded = false;
     const gone = older.pages;
     // What the newest window moved on over while the person was away stays to be read (Show later messages), never a silent hole.
     const below = older.frontier !== undefined && was.frontier < older.frontier ? joinWindows(was.below, [{ from: was.frontier, to: older.frontier, n: 0, open: true }]) : was.below;
@@ -1219,6 +1222,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   function renderSearch() {
     if (!searchEl || !searching) return;
     if (!search.open) { render(html`<p class="sub v2a-search-open"><button class="or-link" type="button" data-search-open @click=${() => { search.open = true; renderSearch(); /** @type {HTMLInputElement | null} */ (searchEl.querySelector("[data-search-q]"))?.focus(); }}>${SEARCH_WORDS.open}</button></p>`, searchEl); return; }
+    if (search.folded) {
+      // Folded after a hit opened: one line, so the thread around the hit has the room.
+      render(html`<p class="sub v2a-search-bar" data-search-folded>${SEARCH_WORDS.count(search.hits.length, search.done)} · <button class="or-link" type="button" data-search-show @click=${() => { search.folded = false; renderSearch(); }}>${SEARCH_WORDS.show}</button>${search.saved ? html` · <button class="or-link" type="button" data-search-back ?disabled=${!!older.busy} @click=${backFromJump}>${SEARCH_WORDS.back}</button>` : nothing} · <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; search.folded = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></p>`, searchEl);
+      return;
+    }
     const list = search.hits.map((h) => html`<li><button class="or-link v2a-search-hit" type="button" data-search-hit=${h.offset} @click=${() => jumpTo(h)}><span class="sub">${who(h)}${h.at ? ` · ${when(h.at)}` : ""}</span> ${h.skipped === "too_long" ? SEARCH_WORDS.tooLong : h.snippet}</button></li>`);
     render(html`<form class="v2a-search-form" role="search" @submit=${(/** @type {Event} */ e) => { e.preventDefault(); searchRun(false); }}>
       <input type="search" data-search-q maxlength="100" aria-label=${SEARCH_WORDS.label} placeholder=${SEARCH_WORDS.label} .value=${search.q} @input=${(/** @type {any} */ e) => { search.q = e.target.value; if (search.q.trim() !== search.asked) search.on = false; }}>
