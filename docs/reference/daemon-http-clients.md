@@ -627,6 +627,16 @@ Detail reads remain separate; clients need not fetch every body just to label co
   shrinks. The first segment of a read that starts mid-record and a last line with no newline yet are served as they are.
   The answer then has `omit`, the types left out. A malformed value, or one without `sinceBytes`, returns 400
   `invalid_omit`. A daemon from before this option ignores the parameter and serves every line, without `omit`.
+- **Finding a literal in a record:** add `&find=<text>` beside `sinceBytes` (and optionally `untilBytes`) on the same three
+  routes to scan the record's raw bytes from its end (or `untilBytes`) back toward `sinceBytes` for lines holding the literal,
+  ASCII letters matched either case, newest first. Each scan is bounded: at most 60 lines, about 2 s, and 4 MiB of lines in one
+  answer. The answer echoes `find` (so a caller can tell a daemon that scans from one that served a suffix) and carries `hits`,
+  `scannedFrom` and `done`, plus `scannedAt`, the time of the line where the scan stopped, when one is dated. Each hit is
+  `{ offset, bytes, line }`; a line longer than 256 KiB comes back as `{ offset, bytes, head, long: true }`, with its first
+  4 KiB. While `done` is false, ask again with `untilBytes=<scannedFrom>` to scan on. `find` must be 1-256 characters with no
+  line break, needs `sinceBytes`, and can't be combined with `omit` (400 `invalid_find`). At most two scans run at once; a
+  third that finds no slot within about 10 s returns 503 `find_busy`. A daemon from before this option ignores `find` and
+  serves bytes instead, without echoing it.
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
   the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
   returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).
