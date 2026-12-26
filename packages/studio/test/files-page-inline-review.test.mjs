@@ -257,7 +257,7 @@ test("a viewer who leaves stops the assembly: no file read starts after their co
 const servePage = async (t, files, { delay = {}, headers = {}, timeoutMs = 300, assetType = "" } = {}) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-r6-"));
   for (const [f, b] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true }); fs.writeFileSync(path.join(root, f), b); }
-  const started = [], aborted = [];
+  const started = [], aborted = [], cancelled = [];
   const fetchImpl = async (u, init = {}) => {
     const p = new URL(u).searchParams.get("path"), b = fs.readFileSync(p), name = path.relative(root, p);
     started.push([name, Date.now()]);
@@ -267,14 +267,14 @@ const servePage = async (t, files, { delay = {}, headers = {}, timeoutMs = 300, 
     const type = p.endsWith(".html") ? "text/html" : assetType || (p.endsWith(".css") ? "text/css" : "application/octet-stream");
     const h = { "content-type": type, "content-length": String(b.length), ...(p.endsWith(".html") ? headers : {}) };
     // A body that stalls after its headers: it never ends, unless the reader gives up.
-    if (delay[`${name}:body`]) return new Response(new ReadableStream({ start(c) { c.enqueue(b.subarray(0, 1)); } }), { status: 200, headers: h });
+    if (delay[`${name}:body`]) return new Response(new ReadableStream({ start(c) { c.enqueue(b.subarray(0, 1)); }, cancel() { cancelled.push(name); } }), { status: 200, headers: h });
     return new Response(b, { status: 200, headers: h });
   };
   const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl, { timeoutMs });
   const http = (await import("node:http")).default;
   const srv = http.createServer((req, res) => bridge(req, res, new URL(req.url, "http://x")));
   await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => { srv.closeAllConnections?.(); srv.close(); });
-  return { started, aborted, url: (f) => `http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/${f}` };
+  return { started, aborted, cancelled, url: (f) => `http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/${f}` };
 };
 
 test("a page under its own Content Security Policy is left as it is: a meta policy, or a policy the file server sent", async (t) => {
@@ -367,4 +367,30 @@ test("the bridge leaves a file whose answer names another charset as a reference
   assert.equal(await (await fetch(s.url("p.html"))).text(), `<style>a{}</style>`, "no charset named: inlined");
   const q = await servePage(t, { "p.html": `<link rel="stylesheet" href="s.css">`, "s.css": "a{}" }, { assetType: "text/css; charset=iso-8859-1" });
   assert.equal(await (await fetch(q.url("p.html"))).text(), `<link rel="stylesheet" href="s.css">`);
+});
+
+test("an import map or speculation rules given by src stays external: the browser ignores them there, so inlined they'd take effect", async () => {
+  const r = reader({ "m.js": `{"imports":{"x":"/y.js"}}`, "a.js": "go()" });
+  for (const tag of [`<script type="importmap" src="m.js"></script>`, `<script type="speculationrules" src="m.js"></script>`, `<script type=" ImportMap " src="m.js"></script>`])
+    assert.equal((await inlinePage(tag, r)).html, tag, tag);
+  assert.equal((await inlinePage(`<script type="text/javascript" src="a.js"></script>`, r)).html, `<script type="text/javascript">go()</script>`, "a classic script still is");
+});
+
+test("a file body still coming when the viewer leaves is given up then, not at the page's deadline", async (t) => {
+  const s = await servePage(t, { "p.html": `<link rel="stylesheet" href="s.css">`, "s.css": "a{}" }, { delay: { "s.css:body": 1 }, timeoutMs: 5000 });
+  const ac = new AbortController(); setTimeout(() => ac.abort(), 150);
+  await fetch(s.url("p.html"), { signal: ac.signal }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(s.cancelled, ["s.css"], "the stalled body was cancelled when the viewer left, well before the 5 s deadline");
+});
+
+test("readBounded gives up a body when its signal aborts (its stream cancelled), as at its deadline", async () => {
+  let cancelled = false;
+  const res = { body: new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); }, cancel() { cancelled = true; } }) };
+  const ac = new AbortController(); setTimeout(() => ac.abort(), 50);
+  const t0 = Date.now();
+  assert.equal(await readBounded(res, 10, Date.now() + 5000, ac.signal), null);
+  assert.ok(Date.now() - t0 < 1000, "not held to the deadline"); assert.equal(cancelled, true);
+  const pre = new AbortController(); pre.abort();
+  assert.equal(await readBounded({ body: new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); } }) }, 10, Infinity, pre.signal), null, "already aborted: nothing read");
 });
