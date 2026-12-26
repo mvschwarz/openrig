@@ -22,11 +22,11 @@ const NET = { network: { id: "net1", name: "Maya's network" }, agents: [
   { id: "t1", name: "twin-a", app: "openrig", place: "Twin", lastCallAt: ago(1) },
   { id: "v1", name: "vps-worker", app: "openrig", place: "Somewhere else", lastCallAt: ago(5) },
   { id: "c1", name: "ChatGPT 1", app: "chatgpt", place: "Hosted machine 1", lastCallAt: ago(3) }] };
-const unrouted = (/** @type {string} */ id, /** @type {string} */ name, extra = {}) => ({ machine: { id: `net-${id}`, name, machineId: id, kind: "hosted", ...extra }, agents: [], unrouted: true });
+const unrouted = (/** @type {string} */ id, /** @type {string} */ name, extra = {}) => ({ machine: { id: `directory:${id}`, name, machineId: id, kind: "hosted", ...extra }, agents: [], unrouted: true });
 
 test("a machine of the network with no route from here is a location of its own, holding the OpenRig agents the network places on it", () => {
   const m = buildModel({ hereName: "Maya's Mac", agents: HERE, net: NET, others: [unrouted("host-aa25b3a4", "Hosted machine 1")] });
-  const box = m.locations.find((l) => l.key === "m:net-host-aa25b3a4");
+  const box = m.locations.find((l) => l.key === "m:directory:host-aa25b3a4");
   assert.ok(box, "the Hosted machine is listed"); assert.equal(box.name, "Hosted machine 1"); assert.equal(box.unrouted, true); assert.equal(box.kind, "machine");
   assert.equal(box.sub, LWORDS.seenThrough, "said as the network's knowledge, never 'not reachable' (nothing tried to reach it)");
   assert.deepEqual(box.rows.map((r) => r.name).sort(), ["studio-builder", "studio-lead"], "its OpenRig agents by name, whatever the case or spacing of the name");
@@ -53,12 +53,12 @@ test("an agent's machine is matched only when exactly one such machine has its n
 test("its page says what the network knows, plainly: talk through the network, not operate from here; no resources and no count from a read that didn't happen", () => {
   const m = buildModel({ hereName: "Maya's Mac", agents: HERE, net: NET, others: [unrouted("host-aa25b3a4", "Hosted machine 1"), unrouted("vps-1", "Rosa's VPS")] });
   const ctx = { lead: "advisor-lead@kernel", has: () => true, cloud: {}, href: () => "/", store: { get: (/** @type {any} */ _k, /** @type {any} */ d) => d, set() {} } };
-  const page = toHtml(locationTpl(m, m.locations.find((l) => l.key === "m:net-host-aa25b3a4"), ctx));
+  const page = toHtml(locationTpl(m, m.locations.find((l) => l.key === "m:directory:host-aa25b3a4"), ctx));
   assert.match(page, /data-network-only/);
   assert.ok(page.includes(LWORDS.networkOnly("Hosted machine 1").replace(/'/g, "&#39;")) || page.includes(LWORDS.networkOnly("Hosted machine 1")), "the plain line");
   assert.match(page, /studio-lead/); assert.match(page, /studio-builder/);
   assert.doesNotMatch(page, /data-metric=|Running|Terminal/, "no resources, no 'Running', no terminal");
-  const empty = toHtml(locationTpl(m, m.locations.find((l) => l.key === "m:net-vps-1"), ctx));
+  const empty = toHtml(locationTpl(m, m.locations.find((l) => l.key === "m:directory:vps-1"), ctx));
   assert.ok(empty.includes(LWORDS.networkOnlyNone("Rosa's VPS").replace(/'/g, "&#39;")) || empty.includes(LWORDS.networkOnlyNone("Rosa's VPS")));
   assert.doesNotMatch(empty, /0 agents|No agents/, "never 'no agents' as if it were read");
 });
@@ -92,8 +92,8 @@ test("the read: the server's unrouted machines come through as machines with not
     return null;
   };
   const out = await otherMachinesAgents({ api }, undefined);
-  assert.deepEqual(out.map((o) => o.machine.id), ["laptop", "net-host-aa25b3a4"]);
-  assert.deepEqual(out[1], { machine: { id: "net-host-aa25b3a4", name: "Hosted machine 1", machineId: "host-aa25b3a4", kind: "hosted" }, agents: [], unrouted: true });
+  assert.deepEqual(out.map((o) => o.machine.id), ["laptop", "directory:host-aa25b3a4"]);
+  assert.deepEqual(out[1], { machine: { id: "directory:host-aa25b3a4", name: "Hosted machine 1", machineId: "host-aa25b3a4", kind: "hosted" }, agents: [], unrouted: true });
   assert.equal(asked.some((p) => p.includes("host-aa25b3a4") || p.includes("vps-1")), false, "nothing read through them");
   forgetMachines();
   const down = await otherMachinesAgents({ api: async (/** @type {string} */ p) => (p === "/api/places/machines/" ? { ok: false, why: "no list", unrouted: [{ id: "a1", name: "A" }] } : null) }, undefined);
@@ -138,5 +138,19 @@ test("the machine's host id comes through the read itself, so the join holds end
   const m = buildModel({ hereName: "lane-home", agents: HERE, others: out, net: { network: { id: "n", name: "N" },
     agents: [{ id: "n1", name: "dev-build", app: "openrig", place: "lane-comp", address: "dev-build@shop@host-8f6866f4", lastCallAt: ago(1) }] } });
   assert.equal(m.locations.find((l) => l.key === "elsewhere"), undefined, "dev-build only under lane-comp, as its service");
+  forgetMachines();
+});
+
+// A network-only machine's location never shares an address with a paired machine's: a paired alias may be any host id ("net-vps-1"
+// included), so the network-only ones live under directory:, which no alias can be (Core's own prefix for directory-only entries).
+test("a network-only machine's location key can't collide with a paired machine's alias", async () => {
+  forgetMachines();
+  const api = async (/** @type {string} */ p) => p === "/api/places/machines/" ? { machines: [{ id: "net-vps-1", name: "Avery's box" }], unrouted: [{ id: "vps-1", machineId: "vps-1", name: "Rosa's VPS", kind: "own" }] }
+    : p === "/api/places/machines/net-vps-1/agents" ? { agents: [] } : null;
+  const out = await otherMachinesAgents({ api }, undefined);
+  const m = buildModel({ hereName: "Maya's Mac", agents: HERE, net: null, others: out });
+  const keys = m.locations.filter((l) => l.kind === "machine").map((l) => l.key);
+  assert.equal(new Set(keys).size, keys.length, `distinct keys: ${keys.join(", ")}`);
+  assert.equal(m.locations.find((l) => l.unrouted)?.key, "m:directory:vps-1");
   forgetMachines();
 });
