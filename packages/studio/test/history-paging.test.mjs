@@ -218,7 +218,7 @@ test("the page: Show earlier messages above the earlier session and the paired t
   assert.match(later, /keepCapped\(capPages\(\[\.\.\.older\.pages, mint\(w\.from, to, p\.messages \?\? \[\]\)\], \{ end: "top", reader: older\.pages\.length \}\)\);/, "past the cap, the top pages go");
   // What the newest window leaves behind as it moves on is read again, stopped at frontier, and joins the pages above (or the windows let
   // go below them): no hole.
-  const sync = src.slice(src.indexOf("const olderSync = (r) => {"), src.indexOf("const olderMore = async () => {"));
+  const sync = src.slice(src.indexOf("const olderSync = ("), src.indexOf("const olderMore = async () => {"));
   assert.match(sync, /const gap = await gapPages\(\(page\) => api\.older\?\.\(page, \{ signal \}\), \{ before: target, after: stop, \.\.\.\(gen \? \{ generation: gen \} : \{\}\) \}\);/, "the gap is read whole by gapPages, or not used");
   assert.match(sync, /if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);\s*else \{\s*Object\.assign\(older, addGap\(older, gap\.pages \?\? \[\], mint, older\.reading\)\); older\.frontier = target; older\.v\+\+;/);
   // A newest window that moves on again while a gap is read is kept and synced once that gap lands, so nothing between them is left as a hole.
@@ -228,7 +228,8 @@ test("the page: Show earlier messages above the earlier session and the paired t
   // Nothing folds or continues across the unread stretch that pages let go below the loaded run leave before the newest window.
   assert.match(draw, /const gap = older\.below\.length && loaded\.length \? loaded\.length : 0, gapAt = gap \? view\[gap\] : null;\s*const entries = foldThread\(view, keys, gap\);/);
   assert.match(draw, /if \(p && m && m !== gapAt && p\.from === "agent"/, "a reply after the gap never reads as continuing the one before it");
-  assert.match(sync, /if \(step\.kind === "reset"\) \{\s*olderReset\(from, gen, r\.messages \?\? \[\]\);\s*if \(waitingHit && older\.frontier !== undefined\) \{ const h = waitingHit; waitingHit = null; queueMicrotask\(\(\) => \{ if \(!signal\.aborted\) jumpTo\(h\); \}\); \}\s*return;\s*\}/, "a new record starts again (syncStep; widening-window retention is exercised in the browser); a hit clicked before it opens then");
+  assert.match(sync, /if \(step\.kind === "reset"\) \{ olderReset\(from, gen, r\.messages \?\? \[\]\); return; \}/, "a new record starts again (syncStep; widening-window retention is exercised in the browser)");
+  assert.match(sync, /olderSyncStep\(r\);\s*older\.loaded = true;\s*if \(waitingHit\) \{/, "after any read (with or without olderFrom), a hit that waited opens");
   // This machine's agents page back through Studio's own conversation route; only the full Conversation does (a wall's tile doesn't).
   assert.match(src, /older: \/\*\* @type \{null \| \(\(page: any, o: any\) => Promise<any>\)\} \*\/ \(\(page, o\) => ctx\.api\(`\$\{base\}\/conversation\?\$\{pageQuery\(page\)\}`, o\)\),/);
   assert.match(src, /const paging = v2 && typeof api\.older === "function";/);

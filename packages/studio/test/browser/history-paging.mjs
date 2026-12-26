@@ -144,6 +144,17 @@ window.harness = { run: async () => {
   await until(() => slowRead); slowRead(); await until(() => numbers().includes(37));
   check("and opens once the thread has loaded", numbers()[0] === 37 && !document.querySelector("[data-search-waiting]"), numbers().slice(0, 3).join());
   api.read = read0;
+  // A short conversation (its newest window is all of it: no olderFrom): a hit is marked in place, a message shown in parts by its first part.
+  const read2 = api.read;
+  api.read = async () => ({ ok: true, canSend: true, generation: "0123456789abcdef", messages: [m(1), m(2), { ...m(3), id: "qa-3:0" }, { ...m(3), id: "qa-3:1", text: "the second part" }, m(4)] });
+  api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 300, id: "qa-3", from: "agent", snippet: "History message 3: …" }], done: true });
+  await open(); await until(() => numbers().length >= 4);
+  document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
+  const q4 = document.querySelector("[data-search-q]"); q4.value = "message 3"; q4.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector(".v2a-hit"));
+  check("in a short conversation a hit is marked in place, by its first part", document.querySelector(".v2a-hit")?.getAttribute("data-mid") === "qa-3:0" && !!document.querySelector(".v2a-hit mark[data-hit]") && !document.querySelector("[data-search-waiting]"), document.querySelector(".v2a-hit")?.getAttribute("data-mid"));
+  api.read = read2;
   delete api.search; delete api.later;
   ctrl.abort();
   return out;

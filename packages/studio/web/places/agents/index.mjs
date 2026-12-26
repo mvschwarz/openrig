@@ -1042,7 +1042,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const older = { pages: /** @type {HistoryPage[]} */ ([]), above: /** @type {HistoryWindow[]} */ ([]), below: /** @type {HistoryWindow[]} */ ([]),
     from: /** @type {number | undefined} */ (undefined), frontier: /** @type {number | undefined} */ (undefined), gen: "",
     busy: /** @type {"" | "earlier" | "later"} */ (""), reading: /** @type {HistoryWindow | null} */ (null),
-    err: "", retry: false, laterErr: "", filling: false, next: /** @type {any} */ (null), epoch: 0, v: 0 };
+    err: "", retry: false, laterErr: "", filling: false, next: /** @type {any} */ (null), epoch: 0, v: 0, loaded: false };
   // Markdown kept for messages no longer loaded goes with them (an earlier session's own, mdKeep, stays).
   const forget = (/** @type {HistoryPage[]} */ gone, /** @type {any[]} */ newest = shown) => {
     if (!gone.length) return;
@@ -1064,14 +1064,17 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   /** After each read of the current conversation: its olderFrom and generation against what the page holds above it. @param {any} r */
   // A search hit clicked before the first read set where the newest window starts: opened once it has (jumpTo).
   let waitingHit = /** @type {any} */ (null);
-  const olderSync = (r) => {
+  // After each read: where the history stands (olderSyncStep), then the conversation counts as loaded, and a hit that waited for it opens,
+  // whether or not this read said where it goes further back (a short conversation's newest window is all of it: no olderFrom).
+  const olderSync = (/** @type {any} */ r) => {
+    olderSyncStep(r);
+    older.loaded = true;
+    if (waitingHit) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
+  };
+  const olderSyncStep = (/** @type {any} */ r) => {
     const from = Number.isSafeInteger(r.olderFrom) ? r.olderFrom : undefined, gen = typeof r.generation === "string" ? r.generation : "";
     const step = syncStep(older, { from, gen, firstId: r.messages?.[0]?.id });
-    if (step.kind === "reset") {
-      olderReset(from, gen, r.messages ?? []);
-      if (waitingHit && older.frontier !== undefined) { const h = waitingHit; waitingHit = null; queueMicrotask(() => { if (!signal.aborted) jumpTo(h); }); }
-      return;
-    }
+    if (step.kind === "reset") { olderReset(from, gen, r.messages ?? []); return; }
     if (step.kind === "trim") { older.pages = step.pages; older.below = step.below; older.frontier = from; older.epoch++; older.v++; return; }
     if (step.kind === "none") return;
     // A newest window that moves on again while a gap is being read is kept, and synced once that gap lands, so the stretch between them
@@ -1175,7 +1178,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     for (const el of cv.querySelectorAll(".v2a-hit")) el.classList.remove("v2a-hit");
     for (const el of cv.querySelectorAll("mark[data-hit]")) el.replaceWith(...el.childNodes);
     const page = older.pages.find((p) => hit.offset >= p.from && hit.offset < p.to);
-    const el = /** @type {HTMLElement | null} */ ((hit.id && cv.querySelector(`[data-mid="${CSS.escape(hit.id)}"]`)) || (page ? blocks.get(page.id)?.el.firstElementChild : null));
+    // A message shown in parts carries its id with a part suffix (id:0, id:1, ...): the first such row.
+    const el = /** @type {HTMLElement | null} */ ((hit.id && cv.querySelector(`[data-mid="${CSS.escape(hit.id)}"], [data-mid^="${CSS.escape(hit.id)}:"]`)) || (page ? blocks.get(page.id)?.el.firstElementChild : null));
     if (!el) return;
     el.classList.add("v2a-hit");
     const needle = search.asked.toLowerCase(), walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), found = [];
@@ -1194,9 +1198,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const remark = () => { if (marked && search.hitId === (marked.id ?? "") && cv.querySelector(".v2a-hit mark[data-hit]") === null) markHit(marked, false); };
   const jumpTo = async (/** @type {any} */ hit) => {
     if (!searching) return;
-    if (older.frontier === undefined) { waitingHit = hit; search.err = ""; renderSearch(); return; }
+    if (!older.loaded) { waitingHit = hit; search.err = ""; renderSearch(); return; }
     if (older.busy) return;
     waitingHit = null;
+    // Loaded with no place further back: the whole conversation is on the page, so the hit is already there.
+    if (older.frontier === undefined) { search.err = ""; search.hitId = hit.id ?? ""; search.folded = true; renderSearch(); markHit(hit); return; }
     search.err = ""; search.hitId = hit.id ?? "";
     // Already on the page: the newest window, or a loaded page that holds it.
     if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { search.folded = true; renderSearch(); markHit(hit); return; }
