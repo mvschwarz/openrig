@@ -101,7 +101,7 @@ test("the read: the server's unrouted machines come through as machines with not
   forgetMachines();
 });
 
-test("a network agent on a machine this Studio reads, whose seat that read shows, is listed once: under its machine, not also in Other computers", () => {
+test("a network agent on a machine this Studio reads, whose seat that read shows live as an agent, is listed once: under its machine, not also in Other computers", () => {
   // The home's Studio reads lane-comp over its link (host id host-8f6866f4): dev-late as an agent, dev-build as a service (a terminal seat).
   // The network also lists dev-build and dev-late at their addresses there, and one seat that machine's read doesn't show.
   const comp = { machine: { id: "lane-comp", name: "lane-comp", machineId: "host-8f6866f4", link: "connected" },
@@ -117,11 +117,13 @@ test("a network agent on a machine this Studio reads, whose seat that read shows
   assert.deepEqual(box?.rows.map((r) => r.name), ["dev-late"], "its live read stands");
   assert.deepEqual(box?.services?.map((s) => s.name), ["dev-build"]);
   const other = m.locations.find((l) => l.key === "elsewhere")?.rows.map((r) => r.address).sort();
-  assert.deepEqual(other, ["dev-build@shop@host-0000aaaa", "dev-gone@late@host-8f6866f4"],
-    "only what no read here shows stays in Other computers: a seat that machine doesn't list, and a same-named seat on another machine");
-  // The same holds while its read is failing and its last good agents are kept: dev-late isn't listed twice.
-  const kept = buildModel({ hereName: "lane-home", agents: HERE, net, others: [{ ...comp, services: undefined, why: MWORDS.cant("lane-comp"), lastSeen: ago(3) }] });
-  assert.ok(!kept.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.address === "dev-late@late@host-8f6866f4"));
+  assert.deepEqual(other, ["dev-build@shop@host-0000aaaa", "dev-build@shop@host-8f6866f4", "dev-gone@late@host-8f6866f4"],
+    "what no live agent row here offers stays in Other computers: a seat that machine doesn't list, a same-named seat elsewhere, and a service (a service row is no conversation)");
+  // Its read failing, with its last good agents kept (or none): the network's live entry for dev-late stays, the one way to talk to it now.
+  for (const failing of [{ ...comp, why: MWORDS.cant("lane-comp"), lastSeen: ago(3) }, { ...comp, agents: [], services: undefined, why: MWORDS.cant("lane-comp") }]) {
+    const kept = buildModel({ hereName: "lane-home", agents: HERE, net, others: [failing] });
+    assert.ok(kept.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.address === "dev-late@late@host-8f6866f4"), "a kept or failed read hides no network entry");
+  }
 });
 
 test("the machine's host id comes through the read itself, so the join holds end to end from the machines list", async () => {
@@ -137,7 +139,10 @@ test("the machine's host id comes through the read itself, so the join holds end
   assert.equal(out.find((o) => o.machine.id === "odd")?.machine.machineId, undefined, "only a host id's shape is carried");
   const m = buildModel({ hereName: "lane-home", agents: HERE, others: out, net: { network: { id: "n", name: "N" },
     agents: [{ id: "n1", name: "dev-build", app: "openrig", place: "lane-comp", address: "dev-build@shop@host-8f6866f4", lastCallAt: ago(1) }] } });
-  assert.equal(m.locations.find((l) => l.key === "elsewhere"), undefined, "dev-build only under lane-comp, as its service");
+  assert.deepEqual(m.locations.find((l) => l.key === "elsewhere")?.rows.map((r) => r.address), ["dev-build@shop@host-8f6866f4"], "a service keeps its network entry: the service row offers no conversation");
+  const live = buildModel({ hereName: "lane-home", agents: HERE, others: [{ ...out.find((o) => o.machine.id === "lane-comp"), agents: [{ id: "m:lane-comp:dev-build@shop", seat: "dev-build@shop", name: "dev-build", rig: "shop", pod: "dev", app: "claude-code", state: "running" }], services: undefined }],
+    net: { network: { id: "n", name: "N" }, agents: [{ id: "n1", name: "dev-build", app: "openrig", place: "lane-comp", address: "dev-build@shop@host-8f6866f4", lastCallAt: ago(1) }] } });
+  assert.equal(live.locations.find((l) => l.key === "elsewhere"), undefined, "as a live agent there: only under lane-comp");
   forgetMachines();
 });
 
