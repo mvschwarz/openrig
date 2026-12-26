@@ -115,6 +115,9 @@ describe("/api/context", () => {
     expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, { incoming: { socket: { remoteAddress: "203.0.113.9" } } })).status).toBe(401);
     expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme@other-host" } }, local)).status).toBe(401);
     expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme", "x-forwarded-for": "203.0.113.9" } }, local)).status).toBe(401);
+    // Nor one its own client marked origin-unknown: a seat on a direct endpoint that couldn't show it's on this machine (a forwarded port
+    // from another machine looks local), which the queue doesn't count as this machine's own either.
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme", "x-openrig-origin-unknown": "true" } }, local)).status).toBe(401);
     // The operator's bearer, with no seat.
     const applied = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { authorization: "Bearer op-secret" } });
     expect(applied.status).toBe(200);
