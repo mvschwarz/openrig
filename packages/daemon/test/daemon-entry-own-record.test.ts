@@ -83,7 +83,8 @@ describe("the daemon run as the entry (#4101)", () => {
       const command = [process.execPath, resolve(HERE, "../../cli/dist/bin-wrapper.js")];
       expect(JSON.parse(readFileSync(file, "utf8")).rigCommand).toEqual(command);
       entry.child.kill("SIGTERM");
-      expect((await entry.exited).code).toBe(0);
+      // A signal exit has code=null: preserve the signal and daemon output if CI sees it again.
+      expect(await entry.exited, entry.output()).toEqual({ code: 0, signal: null });
       expect(JSON.parse(readFileSync(file, "utf8")).rigCommand).toEqual(command);
     }, 120_000);
 

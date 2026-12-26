@@ -2723,12 +2723,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // NodeInventoryEntry → the composer's minimal LiveSeatRow (single-host
     // inventory: the canonical session name IS the tmux session; no host field).
     const toLiveSeatRow = (e: {
+      nodeId: string;
       canonicalSessionName: string | null;
       attachmentType?: "tmux" | "external_cli" | null;
       runtime?: string | null;
       rigName: string;
       logicalId: string;
     }) => ({
+      nodeId: e.nodeId,
       canonicalSessionName: e.canonicalSessionName,
       attachmentType: e.attachmentType ?? null,
       runtime: e.runtime ?? null,
@@ -2827,6 +2829,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         return r.ok ? r.host : null;
       },
       hasSession: (session) => tmuxAdapter.hasSession(session),
+      resolveLocalNodeId: session => {
+        const seat = sessionRegistry.resolveAddress(session);
+        return seat && sessionRegistry.getBindingForNode(seat.nodeId)?.tmuxSession === session ? seat.nodeId : null;
+      },
       // #707: local tiles run the tmux the daemon resolves, not whatever the provider's PATH finds.
       resolveLocalTmux: async () => (await probeRegistry.probeCli("tmux")).detectedPath,
       rigViewersDir: nodePath.join(OPENRIG_HOME, "private", "terminal-rig-viewers"),

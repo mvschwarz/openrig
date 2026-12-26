@@ -150,6 +150,7 @@ export class TerminalViewsStore {
  * testable. Field names match `NodeInventoryEntry`.
  */
 export interface LiveSeatRow {
+  nodeId?: string;
   canonicalSessionName: string | null;
   /** Runtime identity from the live node inventory (for provider-specific agent hints). */
   runtime?: string | null;
@@ -191,6 +192,7 @@ export function deriveViewMembers(
     const label = opts.labelSuffix ? `${agent} · ${opts.labelSuffix}` : agent;
     members.push({
       seat,
+      ...(row.nodeId ? { nodeId: row.nodeId } : {}),
       label,
       ...(row.runtime ? { runtime: row.runtime } : {}),
       tmuxSession,

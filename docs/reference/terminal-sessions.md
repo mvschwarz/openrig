@@ -70,17 +70,55 @@ verified viewer mapping.
 
 ## Replacing a seat's session
 
-New tiles keep their place when a seat's tmux session is replaced. They wait up
-to 30 seconds for the same session name and managed seat identity to return,
-then show the new session with the original read-only setting. This uses the
-shared tile command for Herdr, cmux, Rex and plain tmux, including SSH tiles.
+Tiles can keep their place when a seat's tmux session is replaced. Writable
+tiles outside Herdr's local pinned views wait up to 30 seconds for the same
+session name and managed seat identity to return. The original read-only
+setting stays in effect. This uses the shared tile command for Herdr, cmux,
+Rex and plain tmux, including SSH tiles.
 In-place handover and restart keep showing the same session. The exception is
 an SSH tile when the local tmux server is isolated: it runs
 `rig terminal attach` on the seat's host (`--read-only` for a read-only tile),
 which attaches with tmux once (`tmux attach -r` for a read-only tile). It
 doesn't follow a replaced session or a restarted tmux server; reopen the view.
 
-Writable tiles attach immediately, as in 0.7.10. Their visible terminal sizes
+Herdr's local writable tiles and read-only tiles in every provider (Herdr,
+cmux, Rex and plain tmux) keep waiting when their seat is missing. This also
+applies to SSH read-only tiles using the shared tmux command when the member
+carries a registered node ID. A saved SSH member without that identity requires
+its seat to exist on the first probe; reopen the view after it returns. The isolated
+SSH attach path described above remains one-shot. A restored Herdr tile can
+therefore wait for OpenRig to start and its seat to return.
+Their retry interval grows to at most 30 seconds; it is not an expiry time.
+When a known seat returns, its managed identity must still match. A different
+identity ends the tile. Waiting never launches a seat, and closing the tile
+stops its wait. An ordinary explicit detach while the original writable
+session remains alive still ends that tile.
+
+New local managed views save the registered node identity before dispatching
+their tile command, including local saved views. Restoring that command cannot
+adopt a different node that first appears under the same session name. A session
+whose identity metadata is not ready stays hidden while the tile waits, including
+non-pinned writable tiles. Adopted sessions use their registered `@rigged_node_id`
+when no nonempty managed-launch marker exists; this does not grant lifecycle
+ownership. A nonempty managed marker always takes precedence. After a
+writable attachment ends, the waiting tile releases its pin cleanup responsibility;
+closing it cannot resize a session whose server or session ID was reused.
+
+Herdr keeps these attach commands as its own restart commands. Local runtimes
+without Herdr screen detection report an unknown-state OpenRig tile, so they
+restore the view without claiming the agent is idle or resuming it outside
+OpenRig. Existing views keep their old commands: upgrading does not rewrite
+or close an existing workspace. After inspecting it, close the older workspace
+in Herdr and open that view again once to adopt the new wait policy. This does
+not add an automatic workspace cleaner: modified or
+unconfirmed old workspaces are still kept, and an ordinary open can add a
+numbered copy beside one.
+
+Tiles opened with a registered node ID first wait for their session and matching
+OpenRig identity, including writable cmux, Rex and plain tmux tiles. Finding the
+session name alone does not attach them; a second line says when the session was
+found but its OpenRig identity is still pending. Once both are ready, writable
+tiles attach directly. Their visible terminal sizes
 the agent's PTY under tmux's normal client sizing policy, and resizing the
 terminal reflows new output. A Herdr view's local writable tiles
 (`--provider herdr`, `rig terminal open --all`, and Herdr's following views and
@@ -95,8 +133,8 @@ which OpenRig doesn't change); without it the agent simply keeps its size, and a
 tile smaller than it shows the part around the cursor. Read-only tiles remain observers: they neither
 resize nor type into another seat. An ordinary tmux detach ends the writable
 tile without stopping the agent. A replacement with a different managed seat
-identity is not followed. If no replacement returns in time, or a
-session has no managed identity, reopen the rig view with
+identity is not followed. If a writable tile with the 30-second wait expires,
+or a session has no managed identity, reopen the rig view with
 `rig terminal open rig:<name> --window` (or your explicit provider). Views
 opened before this change must be closed and reopened to get this behavior.
 
@@ -616,6 +654,21 @@ workspace and its scripts; stopping Herdr is not proof that its panes are gone.
 Core removes only an exact, unedited owned script after confirming its viewer
 is absent. Old views that are never reconciled again can therefore accumulate
 scripts; there is no cleanup based only on an unreachable provider.
+
+Before downgrading to a daemon that does not recognize these attachment commands,
+close the owned viewer panes and reconcile their confirmed absence with the
+version that created them. An older daemon refuses unknown saved commands before
+reconciling pane absence, so closing a pane after downgrading is insufficient.
+If already downgraded, return to a version that recognizes the commands to retire
+those records. Do not delete the ownership journal or edit a saved command to
+bypass that refusal.
+
+A following workspace also persists its own tile targets. One target from a newer
+version can prevent the older daemon from reconciling the whole workspace,
+including otherwise healthy members. Retiring an individual owner-viewer record
+does not retire that separate following-workspace record. Return to a recognizing
+version to reconcile or retire it before rollback; an older daemon cannot safely
+interpret a future attachment command.
 
 A lost create reply is reconciled before starting anything else; a lost run
 reply is checked against the actual foreground process, never blindly repeated. Unknown or

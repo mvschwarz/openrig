@@ -24,6 +24,7 @@ import type {
   TerminalProvider,
 } from "../src/domain/terminal/terminal-provider.js";
 import type { LiveSeatRow, SavedView } from "../src/domain/terminal/terminal-views-store.js";
+import { tileAttachmentNodeId } from "../src/domain/terminal/tile-attach.js";
 
 /** A provider that records the composed view it was handed and reports success. */
 class RecordingProvider implements TerminalProvider {
@@ -107,7 +108,11 @@ describe("SSH tiles follow the viewing instance's effective server mode", () => 
         // A read-only tile only views its seat: it never attaches.
         expect(command).toContain('open() { t=$1; shift; stty -echo -isig -ixon 2>/dev/null; view "$t" "" "$@"; };');
         expect(command).not.toMatch(/attach -r|while use/);
-        expect(command).toContain("No replacement for $target; reopen the view with rig terminal open.");
+        // A saved SSH member has no registered node ID. It must exist on the first probe rather than
+        // accepting an unrelated future session by name; an already-known session keeps bounded following.
+        expect(command).not.toContain("Waiting for $target; close this tile to stop waiting.");
+        expect(command).toContain('|| exit 1;');
+        expect(command).toContain("No replacement for $target;");
         expect(command).not.toContain("rig terminal attach");
         expect(herdr.lastView!.opened[0]!.recoveryCommand).toBe("ssh -t 'fixture' 'tmux attach -r -t '\"'\"'worker@edge'\"'\"''");
       }
@@ -146,6 +151,18 @@ function makeDeps(overrides: Partial<TerminalServiceDeps> = {}): {
 }
 
 describe("TerminalService — view resolution + one-shape result", () => {
+  it("binds derived and saved restart commands to registered node IDs before provider dispatch", async () => {
+    const { deps, herdr } = makeDeps({
+      listRigSeats: name => name === "acme-build" || name === "rig-id-1" ? rigRows.map((row, i) => ({ ...row, nodeId: `registered-${i}` })) : null,
+      resolveLocalNodeId: session => `saved-${session}`,
+    });
+    const service = new TerminalService(deps);
+    expect((await service.openView({ view: "acme-build" })).ok).toBe(true);
+    expect(herdr.lastView!.opened.map(pane => tileAttachmentNodeId(pane.attachArgv!))).toEqual(["registered-0", "registered-1"]);
+    expect((await service.openView({ view: "watchtower" })).ok).toBe(true);
+    expect(herdr.lastView!.opened.map(pane => tileAttachmentNodeId(pane.attachArgv!)))
+      .toEqual(savedView.members.map(member => `saved-${member.tmuxSession}`));
+  });
   it("uses the injected tmux server for single, bulk and batched catalog composition", async () => {
     let reads = 0;
     const args = ["-S", "/fixture/injected.sock"];

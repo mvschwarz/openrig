@@ -73,6 +73,15 @@ function herdr(opts: {
 }
 
 describe("Herdr tiles carry their reattach command, so a Herdr restart brings them back", () => {
+  it.each(["terminal", "custom-harness"])("a local %s tile keeps a restart command without claiming to detect its agent", async runtime => {
+    const { adapter, requests } = herdr();
+    await adapter.openView(compose(member("local@r", runtime)));
+    expect(requests.filter(r => r.method === "pane.report_agent").map(r => r.params)).toEqual([{
+      pane_id: "w1:p1", source: "openrig-tile", agent: "openrig-tile", state: "unknown",
+      resume_argv: ["env", "OPENRIG_TILE=w1:p1", ...tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "local@r", false)],
+    }]);
+  });
+
   it("a local Claude tile gets one session-only report with its reattach argv, and no state report", async () => {
     const { adapter, requests, reports } = herdr();
     const res = await adapter.openView(compose(member("dev-impl@r", "claude-code")));

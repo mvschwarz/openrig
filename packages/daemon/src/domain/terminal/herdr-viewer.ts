@@ -6,7 +6,7 @@ import path from "node:path";
 import { getDefaultOpenRigPath } from "../../openrig-compat.js";
 import { resolveOnPath } from "../../adapters/tmux-exec.js";
 import type { ComposedPane } from "./terminal-provider.js";
-import { earlierTileAttachment } from "./tile-attach.js";
+import { earlierTileAttachment, TMUX_MISSING_NODE_MARKER } from "./tile-attach.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { herdrAgent } from "./herdr-adapter.js";
 
@@ -49,9 +49,23 @@ async function inspectSeat(argv: string[]): Promise<{ sessionId: string; nodeId:
   const call = async (args: string[]) => (await runFile(argv[5]!, [...argv.slice(6), ...args], { encoding: "utf8", timeout: 3000 })).stdout.trim();
   const sessionId = await call(["display-message", "-p", "-t", `=${argv[4]}:`, "#{session_id}"]);
   if (!/^\$\d+$/.test(sessionId)) throw new Error("Seat session identity is unknown.");
-  const node = await call(["show-environment", "-t", sessionId, "OPENRIG_NODE_ID"]);
-  if (!node.startsWith("OPENRIG_NODE_ID=")) throw new Error("Seat node identity is unknown.");
-  return { sessionId, nodeId: node.slice("OPENRIG_NODE_ID=".length) };
+  // Adoption records an attachment identity without claiming managed-launch ownership. An existing nonempty
+  // managed marker always wins, so an adopted option cannot mask a different managed node.
+  let node = "";
+  try { node = await call(["show-environment", "-t", sessionId, "OPENRIG_NODE_ID"]); }
+  catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== 1
+      || !("stdout" in error) || error.stdout !== "" || !("stderr" in error)
+      || typeof error.stderr !== "string" || error.stderr.trim() !== TMUX_MISSING_NODE_MARKER) throw error;
+    node = "-OPENRIG_NODE_ID";
+  }
+  if (node.startsWith("OPENRIG_NODE_ID=") && node.length > "OPENRIG_NODE_ID=".length) {
+    return { sessionId, nodeId: node.slice("OPENRIG_NODE_ID=".length) };
+  }
+  if (node !== "-OPENRIG_NODE_ID" && node !== "OPENRIG_NODE_ID=") throw new Error("Seat managed marker is unreadable.");
+  const adopted = await call(["show-options", "-qv", "-t", sessionId, "@rigged_node_id"]);
+  if (!adopted) throw new Error("Seat node identity is unknown.");
+  return { sessionId, nodeId: adopted };
 }
 function body(raw: string): Record<string, unknown> {
   const parsed = JSON.parse(raw) as Record<string, unknown>;

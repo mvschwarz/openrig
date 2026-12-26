@@ -19,7 +19,7 @@
 // (ssh vs http vs unknown) is resolved through the operator's read-only hosts
 // registry via the injected `resolveHost`.
 
-import { pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
+import { existingReadOnlyTileAttachArgv, pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
 import type { HostEntry } from "../hosts/hosts-registry-reader.js";
 import type {
   AbsentSeat,
@@ -42,6 +42,8 @@ export const PANES_PER_PAGE = 9;
  * composer only routes on them. `host` is a structured host id or null (local).
  */
 export interface ViewMemberInput {
+  /** Authoritative managed node, retained in the tile's restart command before its first attach. */
+  nodeId?: string;
   /** Canonical session name of the seat. */
   seat: string;
   /** Runtime recorded for a live seat; absent for saved members without inventory data. */
@@ -181,7 +183,8 @@ export function composeView(
         ? `env OPENRIG_HOST_SELECTED=local rig terminal attach${m.readOnly ? " --read-only" : ""} -- ${shellQuote(m.tmuxSession)}`
         : `tmux attach ${attachFlag}-t ${shellQuote(m.tmuxSession)}`;
       const remoteCommand = isolated ? recoveryCommand
-        : tileAttachArgv("tmux", [], m.tmuxSession, m.readOnly).map(shellQuote).join(" ");
+        : (m.readOnly && !m.nodeId ? existingReadOnlyTileAttachArgv("tmux", [], m.tmuxSession)
+          : tileAttachArgv("tmux", [], m.tmuxSession, m.readOnly, undefined, undefined, m.nodeId)).map(shellQuote).join(" ");
       opened.push({
         seat: m.seat,
         ...(m.runtime ? { runtime: m.runtime } : {}),
@@ -212,8 +215,8 @@ export function composeView(
       continue;
     }
     const attachArgv = ctx.pinWritableSeats && !m.readOnly
-      ? pinnedTileAttachArgv(ctx.localTmux ?? "tmux", ctx.localTmuxServer ?? [], m.tmuxSession)
-      : tileAttachArgv(ctx.localTmux ?? "tmux", ctx.localTmuxServer ?? [], m.tmuxSession, m.readOnly);
+      ? pinnedTileAttachArgv(ctx.localTmux ?? "tmux", ctx.localTmuxServer ?? [], m.tmuxSession, undefined, m.nodeId)
+      : tileAttachArgv(ctx.localTmux ?? "tmux", ctx.localTmuxServer ?? [], m.tmuxSession, m.readOnly, undefined, undefined, m.nodeId);
     opened.push({
       seat: m.seat,
       ...(m.runtime ? { runtime: m.runtime } : {}),

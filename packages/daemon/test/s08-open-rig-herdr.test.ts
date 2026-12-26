@@ -17,6 +17,9 @@ const rows = Array.from({ length: 17 }, (_, i) => {
   return { canonicalSessionName: s, attachmentType: "tmux" as const, tmuxSession: s, rigName: RIG, logicalId: `pod.s${i + 1}` };
 });
 
+// These legacy replies confirm labels but omit layout pane ids, so no restart command can be recorded.
+const noRestartNote = (seats = rows) => `herdr's reply didn't show which pane is which, so these tiles have no restart command: ${seats.map(row => row.canonicalSessionName).join(", ")}; after a Herdr restart, reopen this view.`;
+
 type Req = { method: string; params: Record<string, unknown> };
 /** Every pane leaf's label in a layout.apply root (blank filler panes included). */
 const leafLabels = (root: unknown): string[] => {
@@ -136,7 +139,7 @@ describe("S08 — the rig opens as one Herdr space, 16 cells per tab", () => {
     expect(requests[3]!.params).toEqual({ workspace_id: "w1" });
     expect(requests[6]!.params).toEqual({ tab_id: "w1:t1" });
     expect(requests[7]!.params).toEqual({ tab_id: "w1:t0" });
-    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE]);
+    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, noRestartNote()]);
   });
 
   it("never closes a tab that holds a page, even if herdr reuses the starting tab", async () => {
@@ -158,9 +161,9 @@ describe("S08 — the rig opens as one Herdr space, 16 cells per tab", () => {
     const third = await svc.openView({ view: `rig:${RIG}` });
     const creates = requests.filter((r) => r.method === "workspace.create");
     expect(creates.map((c) => c.params["label"])).toEqual([RIG, `${RIG} (2)`, `${RIG} (3)`]);
-    expect(first.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE]);
-    expect(second.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, `A view named "${RIG}" is already open, so this one is "${RIG} (2)".`]);
-    expect(third.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, `A view named "${RIG}" is already open, so this one is "${RIG} (3)".`]);
+    expect(first.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, noRestartNote()]);
+    expect(second.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, `A view named "${RIG}" is already open, so this one is "${RIG} (2)".`, noRestartNote()]);
+    expect(third.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, `A view named "${RIG}" is already open, so this one is "${RIG} (3)".`, noRestartNote()]);
     expect([first.ok, second.ok, third.ok]).toEqual([true, true, true]);
     const labels = requests.filter((r) => r.method === "layout.apply").map((a) => a.params["tab_label"]);
     expect(new Set(labels).size).toBe(6);
@@ -189,7 +192,7 @@ describe("S08 — the rig opens as one Herdr space, 16 cells per tab", () => {
     const res = await svc.openView({ view: `rig:${RIG}` });
     expect(requests.filter((r) => r.method === "workspace.create").map((c) => c.params["label"])).toEqual([RIG, `${RIG} (3)`]);
     expect(res.ok).toBe(true);
-    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, `A workspace named "${RIG}" already exists, so this one is "${RIG} (3)".`]);
+    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, `A workspace named "${RIG}" already exists, so this one is "${RIG} (3)".`, noRestartNote()]);
   });
 
   it("a refused focus or close is a note; the opened seats are unchanged", async () => {
@@ -209,7 +212,7 @@ describe("S08 — the rig opens as one Herdr space, 16 cells per tab", () => {
     const res = await svc.openView({ view: `rig:${RIG}` });
     expect(res.opened).toHaveLength(17);
     expect(res.degraded).toEqual([]);
-    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, "herdr did not focus the first tab: tab.focus unsupported", "herdr kept the blank starting tab: tab.close unsupported"]);
+    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, "herdr did not focus the first tab: tab.focus unsupported", "herdr kept the blank starting tab: tab.close unsupported", noRestartNote()]);
   });
 
   it("honest partials: a page herdr refuses names its seats as degraded; the tile count never overclaims", async () => {
@@ -253,7 +256,7 @@ describe("S08 correction — the starting tab is kept unless it is known blank",
     expect(requests.find((r) => r.method === "tab.focus")!.params).toEqual({ tab_id: "t2" });
     expect(res.opened).toEqual([rows[16]!.canonicalSessionName]);
     expect(res.degraded.map(d => [d.seat, d.code])).toEqual(rows.slice(0, 16).map(row => [row.canonicalSessionName, "pane_unconfirmed"]));
-    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, HERDR_PANES_UNCONFIRMED_NOTE, KEPT]);
+    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, HERDR_PANES_UNCONFIRMED_NOTE, KEPT, noRestartNote(rows.slice(16))]);
   });
 
   it("no page reports a tab id: no focus or close, with direct attach recovery", async () => {
@@ -292,7 +295,7 @@ describe("S08 correction — the starting tab is kept unless it is known blank",
     expect(closes(requests)).toEqual([]);
     expect(res.opened).toEqual([rows[16]!.canonicalSessionName]);
     expect(res.degraded).toHaveLength(16);
-    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, KEPT]);
+    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, KEPT, noRestartNote(rows.slice(16))]);
   });
 
   it("every page fails: nothing is focused or closed", async () => {
@@ -309,7 +312,7 @@ describe("S08 correction — the starting tab is kept unless it is known blank",
     const { svc } = service(new HerdrAdapter({ transportFactory: () => transport }));
     const res = await svc.openView({ view: `rig:${RIG}` });
     expect(closes(requests).map((r) => r.params)).toEqual([{ tab_id: "w1:t0" }]);
-    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE]);
+    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, noRestartNote()]);
   });
 });
 

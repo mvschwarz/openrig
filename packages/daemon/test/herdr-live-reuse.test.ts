@@ -54,7 +54,15 @@ function herdr(launch?: { socketPath: string }) {
         const tab_id = `${workspace_id}:t${tabs.filter(tab => tab.workspace_id === workspace_id).length}`;
         tabs.push({ workspace_id, tab_id, label: String(params["tab_label"]) });
         for (const label of leafLabels(params["root"])) panes.push({ workspace_id, tab_id, pane_id: `${tab_id}-${label}`, label });
-        return { type: "layout_apply", layout: { workspace_id, tab_id } };
+        const echoed = (node: unknown): unknown => {
+          if (!node || typeof node !== "object") throw new Error("invalid fixture layout");
+          if ("type" in node && node.type === "pane" && "label" in node) {
+            return { ...node, pane_id: `${tab_id}-${node.label}` };
+          }
+          if ("first" in node && "second" in node) return { ...node, first: echoed(node.first), second: echoed(node.second) };
+          throw new Error("invalid fixture branch");
+        };
+        return { type: "layout_apply", layout: { workspace_id, tab_id, root: echoed(params["root"]) } };
       }
       if (method === "pane.list") return { type: "pane_list", panes: panes.filter(pane => pane.workspace_id === params["workspace_id"]) };
       if (method === "tab.close") tabs.splice(tabs.findIndex(tab => tab.tab_id === params["tab_id"]), 1);

@@ -103,6 +103,76 @@ esac
     expect(withPath.opened[0]!.paneCommand).not.toContain("/opt/homebrew");
   });
 
+  it.each([
+    ["missing executable", 127], ["provider execution error", 126], ["missing seat", 1], ["other probe error", 42],
+  ] as const)("an unbound SSH observer preserves %s status without waiting", (failure, status) => {
+    const root = mkdtempSync(join(tmpdir(), "saved-ssh-status-"));
+    try {
+      const waited = join(root, "waited");
+      writeFileSync(join(root, "ssh"), '#!/bin/sh\nshift 2\nexec /bin/sh -c "$1"\n', { mode: 0o755 });
+      writeFileSync(join(root, "sleep"), `#!/bin/sh\necho waited > '${waited}'\nexit 1\n`, { mode: 0o755 });
+      if (failure !== "missing executable") {
+        writeFileSync(join(root, "tmux"), `#!/bin/sh\nexit ${status}\n`, { mode: 0o755 });
+      }
+      const view = composeView("saved:remote", [{ seat: "seat", label: "seat", tmuxSession: "seat", host: "edge", readOnly: true, alive: false }],
+        { resolveHost: () => ({ id: "edge", transport: "ssh", target: "fixture" }) });
+      const result = spawnSync("/bin/sh", ["-c", view.opened[0]!.paneCommand], { encoding: "utf8", timeout: 1000,
+        env: { PATH: root } });
+      expect(result.signal).toBeNull();
+      expect(result.status).toBe(status);
+      expect(result.stdout).toBe("");
+      expect(existsSync(waited)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true])("a saved SSH observer cannot learn a later foreign node after a missing first probe (bound %s)", bound => {
+    const root = mkdtempSync(join(tmpdir(), "saved-ssh-first-node-"));
+    try {
+      const probes = join(root, "probes"), capture = join(root, "capture");
+      writeFileSync(join(root, "ssh"), '#!/bin/sh\nshift 2\nexec /bin/sh -c "$1"\n', { mode: 0o755 });
+      writeFileSync(join(root, "sleep"), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      writeFileSync(join(root, "tmux"), `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*)
+  n=0; [ ! -f '${probes}' ] || read -r n < '${probes}'; n=$((n + 1)); echo "$n" > '${probes}'
+  [ "$n" -gt 1 ] || exit 1
+  echo '123 $1:seat'; exit 0;;
+*'#{pid} #{window_activity}'*) echo capture > '${capture}'; printf '123 1\\nOPENRIG_NODE_ID=foreign-node\\nFOREIGN-REMOTE\\n'; exit 0;; esac
+[ "$1" != show-environment ] || { echo OPENRIG_NODE_ID=foreign-node; exit 0; }
+exit 1
+`, { mode: 0o755 });
+      const remote: ViewMemberInput = { seat: "seat", label: "seat", tmuxSession: "seat", host: "edge", readOnly: true,
+        alive: false, ...(bound ? { nodeId: "intended-node" } : {}) };
+      const view = composeView("saved:remote", [remote], { resolveHost: () => ({ id: "edge", transport: "ssh", target: "fixture" }) });
+      const result = spawnSync("/bin/sh", ["-c", view.opened[0]!.paneCommand], { encoding: "utf8", timeout: 1000,
+        env: { PATH: `${root}:/usr/bin:/bin` } });
+      expect.soft(result.stdout).not.toContain("FOREIGN-REMOTE");
+      expect.soft(existsSync(capture)).toBe(false);
+      expect(result.status).toBe(1);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("a saved SSH observer without a node ID still displays a seat already present on its first probe", () => {
+    const root = mkdtempSync(join(tmpdir(), "saved-ssh-present-"));
+    try {
+      const captured = join(root, "captured");
+      writeFileSync(join(root, "ssh"), '#!/bin/sh\nshift 2\nexec /bin/sh -c "$1"\n', { mode: 0o755 });
+      writeFileSync(join(root, "sleep"), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      writeFileSync(join(root, "tmux"), `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;;
+*'#{pid} #{window_activity}'*)
+  [ ! -f '${captured}' ] || exit 1
+  echo captured > '${captured}'; printf '123 1\\nEXISTING-REMOTE\\n'; exit 0;; esac
+exit 1
+`, { mode: 0o755 });
+      const view = composeView("saved:remote", [{ seat: "seat", label: "seat", tmuxSession: "seat", host: "edge", readOnly: true, alive: false }],
+        { resolveHost: () => ({ id: "edge", transport: "ssh", target: "fixture" }) });
+      const result = spawnSync("/bin/sh", ["-c", view.opened[0]!.paneCommand], { encoding: "utf8", timeout: 1000,
+        env: { PATH: `${root}:/usr/bin:/bin` } });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("EXISTING-REMOTE");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("without a resolved path the composed view is byte-identical to before", () => {
     const members = [local("a"), local("b", true)];
     const before = composeView("v", members, { resolveHost: () => null });

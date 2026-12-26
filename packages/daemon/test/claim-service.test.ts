@@ -10,6 +10,12 @@ import { vi } from "vitest";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { pinnedTileAttachArgv, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 
 
 describe("ClaimService", () => {
@@ -171,6 +177,46 @@ describe("ClaimService", () => {
     // An adopted session never gets the seat's OPENRIG_NODE_ID marker: OpenRig didn't launch it, so rig down releases it.
     expect(setSessionEnvSpy).not.toHaveBeenCalled();
   });
+
+  it.each(["pinned", "observer", "writable"].flatMap(kind => [false, true].map(foreign => ({ kind, foreign }))))(
+    "tiles consume bind's actual adoption metadata without granting lifecycle ownership ($kind, foreign $foreign)", async ({ kind, foreign }) => {
+      const rig = seedRig();
+      const node = rigRepo.addNode(rig.id, "orch.lead", { runtime: "claude-code", cwd: "/projects/myapp" });
+      const discovered = seedDiscovery({ tmuxSession: "adopted-seat" });
+      expect((await claimService.bind({ discoveredId: discovered.id, rigId: rig.id, logicalId: "orch.lead" })).ok).toBe(true);
+      const marker = setSessionOptionSpy.mock.calls.find(call => call[1] === "@rigged_node_id")?.[2];
+      expect(marker).toBe(node.id);
+      expect(setSessionEnvSpy).not.toHaveBeenCalled();
+      const dir = mkdtempSync(path.join(tmpdir(), "adopted-tile-"));
+      let child: ReturnType<typeof execFile> | undefined;
+      try {
+        const provider = path.join(dir, "tmux"), visible = path.join(dir, "visible");
+        writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:adopted-seat'; exit 0;; esac
+case "$*" in *'#{pid} #{session_id}'*) echo '123 $1'; exit 0;; esac
+case "$*" in *'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
+[ "$1" != show-environment ] || { ${foreign ? 'echo OPENRIG_NODE_ID=foreign-node; exit 0' : 'echo \"unknown variable: OPENRIG_NODE_ID\" >&2; exit 1'}; }
+case "$*" in *'@rigged_node_id'*) printf '%s\\n' '${marker}'; exit 0;; esac
+case "$*" in *capture-pane*|*attach*) echo visible > '${visible}'; printf 'adopted output\\n'; exit 0;; esac
+exit 1
+`, { mode: 0o755 });
+        const argv = kind === "pinned" ? pinnedTileAttachArgv(provider, [], discovered.tmuxSession, 1, node.id)
+          : tileAttachArgv(provider, [], discovered.tmuxSession, kind === "observer", 1, 30, node.id);
+        const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 6000 }); child = execution.child;
+        let stdout = ""; child.stdout?.on("data", chunk => { stdout += String(chunk); });
+        const completed = execution.then(result => ({ code: 0, stdout: result.stdout }), error => ({ code: error.code, stdout: String(error.stdout) }));
+        if (foreign) {
+          expect(await completed).toMatchObject({ code: 1 });
+          expect(() => readFileSync(visible)).toThrow();
+        } else {
+          await expect.poll(() => { try { return readFileSync(visible, "utf8").trim(); } catch { return ""; } }, { timeout: 2000 }).toBe("visible");
+          await expect.poll(() => stdout, { timeout: 2000 }).toContain("adopted output");
+          child.kill("SIGTERM");
+          expect(await completed).toMatchObject({ code: 0, stdout: expect.stringContaining("adopted output") });
+        }
+      } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
+    },
+  );
 
   // T16: createAndBindToPod sets tmux metadata
   it("createAndBindToPod sets @rigged_* tmux metadata on the adopted session", async () => {
