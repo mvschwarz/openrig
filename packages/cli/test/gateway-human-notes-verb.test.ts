@@ -78,6 +78,14 @@ describe("rig gateway human notes", () => {
     expect(logs).toEqual(["maya notes: changed (revision def456, was abc123); maya was told (qitem-1)"]);
   });
 
+  // The needs-notes skill's distill says it's one (anyone else's set is a hand edit), and its first distill expects no notes yet ("").
+  it("set --distill says it's a distill, and --expect \"\" is sent as an expectation", async () => {
+    const file = join(home, "notes.md"); writeFileSync(file, "- x\n");
+    reply = { status: 200, body: { ok: true, entityId: "maya", changed: true, revision: "def456", previous: "", kind: "distill", told: null } };
+    await run("notes", "set", "maya", "--distill", "--file", file, "--expect", "", "--actor", "operator-agent@kernel");
+    expect(requests[0]?.body).toEqual({ text: "- x\n", kind: "distill", expect: "", actor: "operator-agent@kernel" });
+  });
+
   it("undo names the change it undoes; a refusal says why and fails", async () => {
     reply = { status: 409, body: { ok: false, error: "stale", message: "that change isn't the current one any more; read the notes again" } };
     await run("notes", "undo", "maya", "--of", "abc123", "--actor", "maya@external");

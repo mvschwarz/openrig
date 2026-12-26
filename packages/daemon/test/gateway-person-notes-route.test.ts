@@ -43,7 +43,7 @@ describe("/api/gateway/human/:id/notes", () => {
   });
 
   it("a distill writes the notes and tells the person once, as an update in Needs you that names the change", async () => {
-    const r = await as("operator-agent@kernel", { text: "- Group routine build updates into one.\n", reason: "I'll group routine build updates: you acknowledged 5 of 5 without replying." });
+    const r = await as("operator-agent@kernel", { text: "- Group routine build updates into one.\n", kind: "distill", reason: "I'll group routine build updates: you acknowledged 5 of 5 without replying." });
     expect(r.status).toBe(200);
     const body = await r.json();
     expect(body).toMatchObject({ ok: true, changed: true, kind: "distill", told: "qitem-1" });
