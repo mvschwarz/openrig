@@ -1104,21 +1104,36 @@ describe("SuccessorSessionLauncher", () => {
       expect(launchHarness).not.toHaveBeenCalled();
     });
 
-    it("with Windows PowerShell as default-shell, a pane named powershell may be the loader itself: it waits for the shell", async () => {
+    describe("default-shell powershell, as psmux's own documentation sets it", () => {
       const windowsPowerShellPath = String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`;
-      getDefaultShell.mockResolvedValue(windowsPowerShellPath);
       vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
-      const ownLaunch = windowsScopedLaunch(`"${windowsPowerShellPath}"`, "", {}, String.raw`C:\Users\a\AppData\Local\Temp\openrig-tmux-send-13-0123abcd-0123-4567-89ab-0123456789ab.txt`,
+      const ownLaunch = windowsScopedLaunch("powershell", "", {}, String.raw`C:\Users\a\AppData\Local\Temp\openrig-tmux-send-13-0123abcd-0123-4567-89ab-0123456789ab.txt`,
         true, `OPENRIG_LAUNCH_RECOVERY_${"b".repeat(32)}`);
       vi.unstubAllEnvs();
       const ownLoader = row(400, 4, ownLaunch.argv[0]!, 0, " " + ownLaunch.argv.slice(1).join(" "));
-      tables = [[ownLoader], [ownLoader], [ownLoader, row(500, 400, windowsPowerShellPath, 1)]];
-      getPanePid.mockResolvedValue(400);
-      consoleProcesses.mockResolvedValue([400, 500]);
-      const res = await stage();
-      expect(res.ok).toBe(true);
-      expect(sleep).toHaveBeenCalledWith(500);
-      expect(launchHarness).toHaveBeenCalledTimes(1);
+      // The loader starts the shell by the name default-shell gives, and Windows resolves it on PATH.
+      const started = (pid: number, name: string) => ({ ...row(pid, 400, windowsPowerShellPath, 1), command: `"${name}"` });
+
+      beforeEach(() => {
+        getDefaultShell.mockResolvedValue("powershell");
+        getPanePid.mockResolvedValue(400);
+        consoleProcesses.mockResolvedValue([400, 500]);
+      });
+
+      it("a pane named powershell may be the loader itself: the successor waits for the shell the loader starts", async () => {
+        tables = [[ownLoader], [ownLoader], [ownLoader, started(500, "powershell")]];
+        const res = await stage();
+        expect(res.ok).toBe(true);
+        expect(sleep).toHaveBeenCalledWith(500);
+        expect(launchHarness).toHaveBeenCalledTimes(1);
+      });
+
+      it("a child the loader started under another program's name isn't its shell: refused", async () => {
+        tables = [[ownLoader, started(500, "pwsh")]];
+        const res = await stage();
+        expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+        expect(launchHarness).not.toHaveBeenCalled();
+      });
     });
 
     it("a pane whose name matches a bare default-shell is still accepted by name, on either read, as before", async () => {
