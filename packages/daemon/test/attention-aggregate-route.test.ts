@@ -72,6 +72,32 @@ describe("GET /api/queue/attention-aggregate", () => {
     expect(data.hosts[1]).toMatchObject({ hostId: "vps-b", status: "unsupported-transport" });
   });
 
+  // A machine that dials in has no address: the reverse channel projects it as an http entry at a reserved .invalid URL, and only the
+  // request's own fetch (remoteFetchImpl, which the channel supplies) reaches it. Its open asks reach the aggregate, and so Needs you.
+  it("a machine that dials in is read over the request's own fetch (its channel), so its asks arrive and it reads ok", async () => {
+    const url = "http://laptop-1.reverse.openrig.invalid";
+    const ask = { qitemId: "q-laptop", state: "pending", destinationSession: "owner@external", humanIntent: "decision" };
+    const sent: string[] = [];
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      const set = c.set.bind(c) as (key: string, value: unknown) => void;
+      set("queueRepo", { listAttention: () => [] });
+      set("settingsStore", { listFeedHostSubscriptions: () => [{ hostId: "laptop-1", enabled: true }] });
+      set("hostRegistryLoader", () => ({ ok: true, registry: { hosts: [{ id: "laptop-1", transport: "http", url }] } }));
+      set("remoteFetchImpl", (async (input: string | URL | Request) => {
+        const u = String(input instanceof Request ? input.url : input);
+        sent.push(u);
+        return u.startsWith(url) ? new Response(JSON.stringify([ask]), { status: 200, headers: { "content-type": "application/json" } }) : new Response("no", { status: 599 });
+      }) as typeof fetch);
+      await next();
+    });
+    app.route("/api/queue", queueRoutes());
+    const data = (await (await app.request("/api/queue/attention-aggregate")).json()) as { items: Array<Record<string, unknown>>; hosts: Array<Record<string, unknown>> };
+    expect(sent).toEqual([`${url}/api/queue/list?attention=1`]);
+    expect(data.items).toEqual([{ ...ask, hostId: "laptop-1" }]);
+    expect(data.hosts).toEqual([{ hostId: LOCAL_HOST_ID, status: "ok" }, { hostId: "laptop-1", status: "ok" }]);
+  });
+
   it("ZERO-CONFIG WIRE PARITY: /list?attention=1 stays the bare array — no hostId, no hosts[] (byte-preserved route)", async () => {
     const { app } = makeApp({ subscriptions: [] });
     const res = await app.request("/api/queue/list?attention=1");

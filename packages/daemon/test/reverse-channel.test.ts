@@ -11,6 +11,7 @@ import { createNodeWebSocket } from "@hono/node-ws";
 import { serve, type ServerType } from "@hono/node-server";
 import { hostReadThrough } from "../src/domain/hosts/read-through.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { queueRoutes } from "../src/routes/queue.js";
 import { registerTerminalWs } from "../src/routes/terminal-ws.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -62,7 +63,9 @@ async function peerDaemon(): Promise<number> {
     await next();
   });
   app.get("/api/ps", async (c) => { if (holdRead) await holdRead; return c.json([{ rigId: "peer-rig", name: "peer-rig", nodeCount: 2 }]); });
-  app.get("/api/queue/list", (c) => c.json({ rows: [{ qitemId: "q1", destinationSession: c.req.query("destinationSession") }] }, 200,
+  // The attention read (`?attention=1`) answers as Core's does: the bare array of open asks.
+  app.get("/api/queue/list", (c) => c.req.query("attention") === "1" ? c.json([{ qitemId: "q-ask", state: "pending", destinationSession: "owner@external" }])
+    : c.json({ rows: [{ qitemId: "q1", destinationSession: c.req.query("destinationSession") }] }, 200,
     { "X-OpenRig-Limit": c.req.query("limit") ?? "", "X-OpenRig-Truncated": "true" }));
   app.get("/api/admin-only", (c) => c.json({ secret: "should never cross" }));
   app.get("/api/files/asset", (c) => {
@@ -124,6 +127,9 @@ async function homeDaemon(): Promise<number> {
     c.set("remoteSocketImpl" as never, ((url: string) => { homeDialsOut.push(url); throw new Error("home must not open sockets out"); }) as never);
     // This home's local transport must never be used for the peer's seats.
     c.set("sessionTransport" as never, { resolveSessions: vi.fn(async () => ({ ok: false, code: "not_found", error: "not here" })), send: vi.fn(), capture: vi.fn() } as never);
+    // Needs you's read of the other machines: this home has no asks of its own and follows the peer's feed.
+    c.set("queueRepo" as never, { listAttention: () => [] } as never);
+    c.set("settingsStore" as never, { listFeedHostSubscriptions: () => [{ hostId: "mini", enabled: true }] } as never);
     await next();
   });
   app.use("*", reverseChannelContext(hub));
@@ -134,6 +140,7 @@ async function homeDaemon(): Promise<number> {
   });
   registerTerminalWs(app, upgradeWebSocket as never, { bearerToken: null, remoteOpenTimeoutMs: 2_000 });
   app.route("/api/transport", transportRoutes());
+  app.route("/api/queue", queueRoutes());
   return listen(app, injectWebSocket as never);
 }
 
@@ -183,6 +190,19 @@ function openTerminal(path: string, send: string[] = [], stop?: (f: Array<string
 }
 
 describe("reverse channel: what rides it", () => {
+  it("Needs you's read of the other machines: the aggregate reads the peer's open asks over its channel, and the home dials nothing", async () => {
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    const before = homeDialsOut.length;
+    const res = await home("/api/queue/attention-aggregate");
+    expect(res.status).toBe(200);
+    const data = await res.json() as { items: Array<Record<string, unknown>>; hosts: Array<Record<string, unknown>> };
+    expect(data.items).toEqual([{ qitemId: "q-ask", state: "pending", destinationSession: "owner@external", hostId: "mini" }]);
+    expect(data.hosts).toEqual([{ hostId: "local", status: "ok" }, { hostId: "mini", status: "ok" }]);
+    expect(homeDialsOut.slice(before)).toEqual([]);
+    expect(peerCalls.at(-1)).toMatchObject({ path: "/api/queue/list?attention=1", authorization: `Bearer ${PEER_LOCAL_TOKEN}` });
+  });
+
   it("reads: GET /api/ps and /api/queue/list for the peer are served over its channel, verbatim, with the page markers", async () => {
     startDialer();
     await until(() => hub.isConnected("mini"));
