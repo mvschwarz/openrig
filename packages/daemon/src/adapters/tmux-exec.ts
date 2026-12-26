@@ -89,6 +89,18 @@ function fencedWrite(argv: string[]): string[] {
   return [...argv.slice(0, at), "load-buffer", "-b", buffer, fence, ";", "delete-buffer", "-b", buffer, ";", ...argv.slice(at)];
 }
 
+/** A failed fenced write's error names the write it was asked for, as an unfenced or control-mode write's does: the fence's
+ *  buffer steps (its buffer name, the fence file's path) are OpenRig's own and say nothing to the caller. tmux's own
+ *  output (execStderr) is kept as it is. */
+function withoutFence(err: unknown, sent: readonly string[], asked: readonly string[]): void {
+  if (sent === asked || !(err instanceof Error)) return;
+  const at = commandIndex(asked);
+  const steps = `${sent.slice(at, at + sent.length - asked.length).join(" ")} `;
+  err.message = err.message.replace(steps, "");
+  const failed = err as { cmd?: unknown };
+  if (typeof failed.cmd === "string") failed.cmd = failed.cmd.replace(steps, "");
+}
+
 /**
  * The first regular executable `name` on `pathEnv`, in execvp order. Null when there is none, or when an
  * entry before it is relative or empty: those depend on the cwd, so the bare name is left to the shell.
@@ -232,6 +244,7 @@ export const execArgvCommand: ArgvExecFn = async (asked, options): Promise<strin
   } catch (err) {
     reportTmuxServerLimit((err as { stderr?: unknown }).stderr);
     warnTmuxDeadline(err, started, asked, opts.timeout);
+    withoutFence(err, argv, asked);
     throw withExecOutput(err);
   }
 };

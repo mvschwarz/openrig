@@ -71,6 +71,22 @@ describe.skipIf(process.platform === "win32")("A: a paste or key write runs only
       expect(tmux.calls()).toEqual([["send-keys", "-t", "%3", "Enter"]]);
     } finally { fs.rmSync(fencePath(), { recursive: true, force: true }); }
   });
+
+  it("a fenced write that fails names the write it was asked for, not the fence's buffer steps, and keeps tmux's own words", async () => {
+    const dir = path.join(root, "fenced-fails");
+    fs.mkdirSync(dir, { recursive: true });
+    const log = path.join(dir, "calls");
+    fs.writeFileSync(path.join(dir, "tmux"), `#!/bin/sh\necho "$*" >> "${log}"\necho "can't find session: seat@rig" >&2\nexit 1\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${dir}:/usr/bin:/bin`);
+    const err = await execArgvCommand(["tmux", "-L", "seats", "send-keys", "-t", "=seat@rig:", "Enter"])
+      .then(() => null, (e: Error & { execStderr?: string }) => e);
+    // The write went out fenced...
+    expect(fs.readFileSync(log, "utf8")).toMatch(/^-L seats load-buffer -b openrig_fence_\S+ \S+ ; delete-buffer -b openrig_fence_\S+ ; send-keys -t =seat@rig: Enter\n$/);
+    // ...and its error says what was asked, as an unfenced write's and a control-mode write's do (tmux-control-native).
+    expect(err?.message).toMatch(/^Command failed: \S*tmux -L seats send-keys -t =seat@rig: Enter\ncan't find session: seat@rig\n?$/);
+    expect(err?.message).not.toContain("openrig_fence_");
+    expect(err?.execStderr).toBe("can't find session: seat@rig\n");
+  });
 });
 
 /** An error as execArgvCommand throws for a client it ended at its deadline. */
