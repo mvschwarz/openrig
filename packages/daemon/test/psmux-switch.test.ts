@@ -356,6 +356,14 @@ describe("psmux reaping during the exchange", () => {
       expect(flags.settled).toEqual([bothHeld]);
       expect(markers()).toEqual({});
     });
+  it("keeps both holds when its lease fails after the wait, before the order is read again", async () => {
+    const { io, flags, markers } = fixture();
+    // A rename may land during the wait, so only a read after it can prove the order final.
+    io.check = () => { if (flags.settled.length) throw new Error("lost lease"); };
+    await expect(arrangeSessions(pair, "commit", io)).rejects.toMatchObject({ message: "lost lease", renamed: true });
+    expect(flags.settled).toEqual([bothHeld]);
+    expect(markers()).toEqual(bothHeld);
+  });
   it("records the server from the .pid beside a .port, not one psmux left behind without its .port", async () => {
     const { io, flags, registry } = fixture();
     writeFileSync(join(registry, "test__ended.pid"), "101:134000000000000000");
