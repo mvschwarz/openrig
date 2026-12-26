@@ -3,8 +3,8 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import type { StudioTeamListener } from "./studio-team-terminal.js";
+import { containWindowsHelper, type WindowsHelperJob } from "./windows-studio-job.js";
 
 /** Internal launch contract. Packaging/configuration supplies pinned entry files and instance data. */
 export interface StudioRuntimeOptions {
@@ -58,13 +58,17 @@ interface Helper {
   /** An optional helper that ended, and whose process group (its ttyd, say) is gone too: another may start in its place. */
   settled?: boolean;
   listeningPorts: Set<number>;
+  job?: WindowsHelperJob;
+  /** True on assignment, false only if Core lets the helper run outside a job. */
+  contained?: boolean;
 }
 
 const STARTUP_MS = 30_000;
 const STOP_MS = 5_000;
 // A team listener that ran at least this long before it ended had been working: it may be started again for the same Herdr.
 const TEAM_STEADY_MS = 60_000;
-const lifecycle = fileURLToPath(new URL("../../assets/studio-child-lifecycle.mjs", import.meta.url));
+// Node's --import treats a Windows drive letter as a URL scheme.
+const lifecycle = new URL("../../assets/studio-child-lifecycle.mjs", import.meta.url).href;
 
 /** Starts only the supplied local Studio composition; it neither changes user config nor enrolls accounts. */
 export async function startStudioRuntime(options: StudioRuntimeOptions): Promise<StudioRuntime> {
@@ -84,7 +88,13 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
       const deadline = Date.now() + STOP_MS;
       for (const helper of targets) {
         // A retry observes retained custody; it never re-signals a possibly reused group id.
-        if (helper.stopRequested) continue;
+        if (helper.stopRequested) {
+          // After both exits, kill-on-close has run and the keeper cannot answer a retry. Its last report still counts: a job it
+          // said processes outlived stays unconfirmed.
+          if (helper.contained && helper.job!.keeperExited && !helper.job!.processesRemained
+            && (helper.child.exitCode !== null || helper.child.signalCode !== null)) helper.stopped = true;
+          continue;
+        }
         helper.stopRequested = true;
         if (process.platform !== "win32" && helper.child.pid) {
           // The group can still hold descendants after its helper root exits.
@@ -97,6 +107,8 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
           }
           continue;
         }
+        // The job can still hold descendants after the Windows helper exits.
+        if (helper.contained) { void helper.job!.stop(); continue; }
         if (helper.child.exitCode !== null || helper.child.signalCode !== null) continue;
         if (helper.child.connected) {
           helper.child.send({ type: "openrig-studio-stop" }, (error) => {
@@ -112,7 +124,19 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
       ]);
       const groups = targets.filter(helper => !helper.stopped).flatMap((helper) => helper.child.pid ? [helper.child.pid] : []);
       if (rootsStopped && process.platform === "win32" && groups.length) {
-        throw new Error("Studio helper shutdown is unconfirmed; descendant completion is unavailable on Windows");
+        const jobs = targets.filter(helper => !helper.stopped && helper.contained);
+        await Promise.race([
+          Promise.all(jobs.map(async (helper) => { if (await helper.job!.stop()) helper.stopped = true; })),
+          delay(Math.max(0, deadline - Date.now()), undefined, { ref: false }),
+        ]);
+        const left = jobs.filter(helper => !helper.stopped);
+        const outside = targets.filter(helper => helper.contained === false).map(helper => helper.child.pid);
+        const errors = [];
+        if (outside.length) errors.push(`Studio helper shutdown is unconfirmed; helpers ${outside.join(", ")} run outside a Windows job, so their descendants can't be confirmed ended`);
+        const why = left.map(helper => helper.job!.failure()).filter(Boolean).join("; ");
+        if (left.length) errors.push(`Studio helper shutdown is incomplete; the Windows jobs of helpers ${left.map(helper => helper.child.pid).join(", ")} did not report empty within 5s${why ? ` (${why})` : ""}`);
+        if (errors.length) throw new Error(errors.join("; "));
+        return;
       }
       while (rootsStopped && Date.now() < deadline) {
         const remaining = groups.filter((group) => {
@@ -148,6 +172,14 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
   const launch = (name: string, entry: string, args: string[], overrides: NodeJS.ProcessEnv = {}, optional = false): Helper => {
     options.signal?.throwIfAborted();
     const environment = { ...options.environment, ...overrides };
+    const windows = process.platform === "win32";
+    if (windows) {
+      // Node preloads would run before the helper waits for job assignment.
+      for (const key of Object.keys(environment)) if (key.toUpperCase() === "NODE_OPTIONS") delete environment[key];
+      environment.OPENRIG_STUDIO_WINDOWS_JOB = "1";
+    }
+    // Inheriting either output lets the helper share a foreground Core's console and Ctrl+C even with windowsHide.
+    const output = windows ? "pipe" : "inherit";
     const child = fork(entry, args, {
       cwd: options.studioDir,
       env: {
@@ -156,9 +188,25 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
         STUDIO_PROFILE: environment.STUDIO_PROFILE ?? "",
       },
       execArgv: ["--import", lifecycle],
-      detached: true,
-      stdio: ["ignore", "inherit", "inherit", "ipc"],
+      ...(windows ? { windowsHide: true } : { detached: true }),
+      stdio: ["ignore", output, output, "ipc"],
     });
+    if (windows) for (const name of ["stdout", "stderr"] as const) {
+      const source = child[name], target = process[name];
+      if (!source) continue;
+      // On Windows a write to a console, a pipe or a device runs on Core's thread until the other end takes it (libuv
+      // src/win/tty.c, uv__tty_write; Node, "A note on process I/O"), so one that stops taking it would freeze Core. Helper
+      // output goes only to a regular file, as `rig daemon start` opens Core's output on daemon.log; anywhere else it is
+      // read and dropped.
+      let file = false;
+      try { file = fs.fstatSync(target.fd).isFile(); } catch { /* not a file Core can see */ }
+      if (!target.writable || !file) { source.resume(); continue; }
+      // A write error breaks the pipe and pauses the source. Keep draining the helper.
+      const drain = () => source.resume();
+      target.once("error", drain);
+      source.once("close", () => target.off("error", drain));
+      source.pipe(target, { end: false });
+    }
     let markExited!: () => void;
     const launchedAt = Date.now();
     const helper: Helper = {
@@ -170,16 +218,20 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
       markExited();
       if (helper.optional && !child.pid) helper.settled = true; // never started: no processes of its own
     });
+    let markWaiting!: () => void;
+    const waiting = new Promise<void>((resolve) => { markWaiting = resolve; });
     child.on("message", (message) => {
       if (!message || typeof message !== "object") return;
       const data = message as { type?: unknown; port?: unknown };
       if (data.type === "openrig-studio-listening" && typeof data.port === "number") {
         helper.listeningPorts.add(data.port);
       }
+      if (data.type === "openrig-studio-waiting") markWaiting();
     });
     child.once("exit", (code, signal) => {
       helper.failure = new Error(`Studio ${name} exited (${signal ?? code})`);
       markExited();
+      if (helper.contained === undefined) void helper.job?.stop(); // Cancel assignment before the PID can be reused.
       // An optional helper ends alone: Studio keeps running, and its start is looked at again (startTeam).
       if (helper.optional) {
         helper.ranMs = Date.now() - launchedAt;
@@ -197,6 +249,24 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
       }
     });
     helpers.push(helper);
+    if (windows && child.pid) {
+      let job: WindowsHelperJob;
+      try { job = helper.job = containWindowsHelper(child.pid); }
+      catch (error) { void stop([helper]).catch(report); throw error; }
+      void job.contained.then(async (contained) => {
+        if (contained) {
+          helper.contained = true;
+          if (helper.stopRequested) return void job.stop();
+        }
+        await waiting;
+        if (child.exitCode !== null || child.signalCode !== null || helper.stopRequested || options.signal?.aborted) return;
+        if (!contained) {
+          helper.contained = false;
+          console.warn(`[studio] ${name} runs outside a Windows job (${job.failure() || "its keeper ended"}); its shutdown can't be confirmed`);
+        }
+        child.send({ type: "openrig-studio-run" }, () => {});
+      });
+    }
     return helper;
   };
 
