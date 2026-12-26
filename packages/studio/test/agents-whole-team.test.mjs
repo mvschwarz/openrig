@@ -240,3 +240,24 @@ test("after the machine list fails, a paired machine's kept rows hide no network
   const ok = buildModel({ hereName: "lane-home", agents: HERE, net, others: [comp] });
   assert.equal(ok.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.address === "dev-late@late@host-8f6866f4") ?? false, false, "a current list: listed once");
 });
+
+// Only a live row is the same seat twice: a stopped, exited or detached one there leaves the network's entry, the way to talk to it now.
+test("a seat the machine's read shows offline hides no network entry; a live one still does", () => {
+  const comp = (/** @type {string} */ state) => ({ machine: { id: "lane-comp", name: "lane-comp", machineId: "host-8f6866f4", link: "connected" },
+    agents: [{ ...seat("dev-late", "late"), id: "m:lane-comp:dev-late@late", seat: "dev-late@late", state }] });
+  const net = { network: { id: "net1", name: "Maya's network" }, agents: [{ id: "n2", name: "dev-late", app: "openrig", place: "lane-comp", address: "dev-late@late@host-8f6866f4", lastCallAt: ago(1) }] };
+  const inOther = (/** @type {any} */ o) => buildModel({ hereName: "lane-home", agents: HERE, net, others: [o] }).locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.address === "dev-late@late@host-8f6866f4") ?? false;
+  for (const state of ["stopped", "exited", "detached"]) assert.equal(inOther(comp(state)), true, `${state}: the network's entry stays`);
+  assert.equal(inOther(comp("running")), false, "running: listed once, under its machine");
+});
+
+// A read that answered without an agents list isn't a good empty read: it says it couldn't read, so the agents shown before are kept.
+test("a machine read with no agents list is a failed read; an empty list is a good one", async () => {
+  for (const [answer, failed] of [[{}, true], [{ ok: true }, true], [{ agents: "x" }, true], [{ agents: [] }, false]]) {
+    forgetMachines();
+    const out = await otherMachinesAgents({ api: async (/** @type {string} */ p) => (p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }] }
+      : p === "/api/places/machines/box-1/agents" ? answer : null) }, undefined);
+    assert.equal(!!out[0].why, failed, JSON.stringify(answer));
+  }
+  forgetMachines();
+});

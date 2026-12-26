@@ -260,16 +260,20 @@ function dataOf(ctx) {
     if (!Array.isArray(d.others) || !o?.machine?.id) return;
     const i = d.others.findIndex((/** @type {any} */ x) => x?.machine?.id === o.machine.id);
     noteGood(o);
-    if (i >= 0 && (d.others[i]?.pending || seeded.has(o.machine.id))) { seeded.delete(o.machine.id); const next = [...d.others]; next[i] = o; d.others = next; bumpAll(); }
+    // A failed first read over a machine seeded from the last page keeps those agents (keepGood), as of their read.
+    if (i >= 0 && (d.others[i]?.pending || seeded.has(o.machine.id))) { seeded.delete(o.machine.id); const next = [...d.others]; next[i] = keepGood(d.others[i], o, goodAt.get(o.machine.id)); d.others = next; bumpAll(); }
   }, (ms, _why, unrouted = []) => {
     if (d.others !== null || !Array.isArray(ms) || (!ms.length && !unrouted.length)) return;
     const cached = new Map((Array.isArray(last.others) ? last.others : []).filter((/** @type {any} */ o) => typeof o?.machine?.id === "string").map((/** @type {any} */ o) => [o.machine.id, o]));
     d.others = ms.filter((m) => typeof m?.id === "string").map((m) => {
       const was = cached.get(m.id);
-      if (was) { seeded.add(m.id); return was; }
+      if (was) { seeded.add(m.id); if (!was.why && !was.pending && !goodAt.has(m.id)) goodAt.set(m.id, goodTimeOf(was)); return was; }
       return { machine: { id: m.id, name: m.name }, agents: [], pending: true };
     }).concat(unrouted); bumpAll();
-  }).then((o) => { for (const x of o) noteGood(x); d.others = o; bumpAll(); }, () => { d.others = []; bumpAll(); });
+  }).then((o) => {
+    const kept = Object.assign(o.map((/** @type {any} */ x) => keepGood(prevOf(x?.machine?.id), x, goodAt.get(x?.machine?.id))), /** @type {any} */ (o).listWhy ? { listWhy: /** @type {any} */ (o).listWhy } : {});
+    for (const x of o) noteGood(x); d.others = kept; bumpAll();
+  }, () => { d.others = []; bumpAll(); });
   if (!noNetwork(ctx)) Promise.resolve(networkList(ctx)).then((v) => { d.net = v; bumpAll(); }, () => { d.net = { ok: false }; bumpAll(); });
   Promise.resolve(ctx.api("/api/places/needs/items")).then((v) => { d.needs = v; bumpAll(); }, () => {});
   // No "<N> waiting for it" on Studio's chat-agent cards in v1: Studio can count only its own requests, and a number

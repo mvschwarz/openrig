@@ -442,6 +442,8 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
   onList?.(ms, listWhy, unrouted);
   const out = await Promise.all(ms.map(async (m) => {
     const r = await read(`/api/places/machines/${encodeURIComponent(m.id)}/agents`), cut = r === null && !!signal?.aborted;
+    // A read that answered without an agents list is a failed read (said, so the agents shown before are kept), never a good empty one.
+    const noList = !!r && !r.why && r.ok !== false && !Array.isArray(r.agents);
     const agents = r && r.ok !== false && Array.isArray(r.agents) ? r.agents : [];
     const rigs = Array.isArray(r?.unreadRigs) ? r.unreadRigs.filter((x) => typeof x === "string" && x).slice(0, 20) : [];
     // Its services (terminal and infrastructure seats): the tree shows them, never counted or listed as agents.
@@ -452,7 +454,7 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     // Its own host id (Core's machineId) rides along too: the network names its seats by it (<seat>@<host id>), so the same seat isn't
     // listed twice, once from this read and once from the network's.
     const own = typeof m.machineId === "string" && DIRECTORY_ID.test(m.machineId) ? { machineId: m.machineId } : {};
-    const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link, ...own }, agents, ...(r?.why || r?.ok === false || cut ? { why: r?.why || MWORDS.cant(m.name) } : {}),
+    const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link, ...own }, agents, ...(r?.why || r?.ok === false || cut || noList ? { why: r?.why || MWORDS.cant(m.name) } : {}),
       ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}),
       ...(r && !r.why && r.ok !== false && typeof r.readTime === "string" && Number.isFinite(Date.parse(r.readTime)) ? { [READ_TIME]: r.readTime } : {}) };
     if (!signal?.aborted) onMachine?.(o);

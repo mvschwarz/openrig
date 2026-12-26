@@ -541,3 +541,16 @@ test("unrouted: a listed machine's networks come from all of its entries, even p
   let out; await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), deskNetwork: async () => "neta", json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
   assert.deepEqual((out.unrouted ?? []).map((/** @type {any} */ m) => m.id), ["b0"]);
 });
+
+// The 20 listed are the shown network's 20: other networks' machines earlier in Core's list never use up its slots.
+test("unrouted: the 20-machine limit applies after the shown network is chosen", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const box = (/** @type {string} */ id, /** @type {string} */ net) => ({ id: `directory:${id}`, machineId: id, name: `Box ${id}`, transport: null, status: "unrouted", directory: [{ networkId: net, kind: "own" }] });
+  const hosts = [...Array.from({ length: 21 }, (_, n) => box(`b${n}`, "netb")), box("a0", "neta"), box("a1", "neta")];
+  const call = async (/** @type {any} */ desk, list = hosts) => { const handle = make({ now: () => 1 }); let out;
+    await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts: list } } : { status: 404, body: null }), deskNetwork: desk, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+    return out; };
+  assert.deepEqual((await call(async () => "neta")).unrouted.map((/** @type {any} */ m) => m.id), ["a0", "a1"], "network A's machines, though B's 21 came first");
+  assert.equal((await call(async () => "netb")).unrouted.length, 20, "still at most 20");
+  assert.equal((await call(undefined, hosts.slice(0, 21))).unrouted.length, 20, "one network: at most 20");
+});

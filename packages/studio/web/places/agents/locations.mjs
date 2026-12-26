@@ -412,7 +412,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   const readByHost = new Map(locations.filter((l) => l.kind === "machine" && !l.unrouted && l.machineId).map((l) => [String(l.machineId), l]));
   const shownByItsMachine = (/** @type {unknown} */ address) => {
     const s = String(address ?? ""), i = s.lastIndexOf("@"), l = i > 0 ? readByHost.get(s.slice(i + 1)) : undefined, seat = s.slice(0, i);
-    return !listFailed && !!l && !l.readAt && !l.unreachable && (!l.link || l.link === "connected") && l.rows.some((r) => String(r.id).endsWith(`:${seat}`));
+    // A live row only: a stopped, exited or detached seat there (rowOf's offline) leaves the network's entry, which may still reach it.
+    return !listFailed && !!l && !l.readAt && !l.unreachable && (!l.link || l.link === "connected") && l.rows.some((r) => String(r.id).endsWith(`:${seat}`) && r.kind !== "offline");
   };
   // A name places an agent under a network-only machine only when it names one machine of every one this Studio knows (this one, paired
   // ones, network-only ones), and never when its address names a machine read here.

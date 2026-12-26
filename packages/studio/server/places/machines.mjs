@@ -43,7 +43,7 @@ const NAME = /(?:^|; )name ([^;\x00-\x1f\x7f]{1,60})(?=$|;)/;
 export const UNNAMED_MACHINE = "Unnamed machine";
 export const nameOf = (notes) => { const m = NAME.exec(String(notes ?? "")); const n = m ? m[1].trim() : ""; return n || null; };
 // The directory's Hosted records and every network Core holds a directory for, kept on the list's value under symbols (JSON never sends them).
-const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), UNROUTED_NETS = Symbol("each unrouted machine's networks");
+const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), UNROUTED_NETS = Symbol("each unrouted machine's networks"), ALL_UNROUTED = Symbol("every unrouted machine, before the limit");
 /** The network's Hosted machines by name. When Core holds directories for several networks and the one this Studio shows is among them,
  *  only that network's (a Mac in network A, with a Hosted machine, and B, without, named A's on B too); otherwise all of them.
  *  @param {{ net: string | null, name: string }[]} recs @param {Set<string>} nets @param {string | null} desk */
@@ -326,13 +326,14 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         const recsOf = Array.isArray(h.directory) ? h.directory.filter((d) => d && typeof d === "object") : [];
         const its = recsOf.map((d) => d.networkId).filter((n) => typeof n === "string" && n);
         if (netsOf.has(h.machineId)) { for (const n of its) netsOf.get(h.machineId).add(n); continue; }
-        // Past the 20 listed, the loop goes on only to gather later entries' networks for a machine already listed.
-        if (routedIds.has(h.machineId) || unrouted.length >= MAX_MACHINES) continue;
+        // Every eligible machine is kept here (Core's list bounds them): the 20 shown are taken after the shown network is chosen (handle),
+        // so other networks' machines earlier in the list never use up its slots.
+        if (routedIds.has(h.machineId)) continue;
         const name = (typeof h.name === "string" ? h.name : "").replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60);
         routedIds.add(h.machineId); netsOf.set(h.machineId, new Set(its));
         unrouted.push({ id: h.machineId, machineId: h.machineId, name: name || UNNAMED_MACHINE, ...(name ? {} : { unnamed: true }), kind: recsOf.some((d) => d.kind === "hosted") ? "hosted" : "own" });
       }
-      const value = { machines: out, ...(unrouted.length ? { unrouted } : {}), ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [UNROUTED_NETS]: netsOf };
+      const value = { machines: out, ...(unrouted.length ? { unrouted: unrouted.slice(0, MAX_MACHINES) } : {}), [ALL_UNROUTED]: unrouted, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [UNROUTED_NETS]: netsOf };
       list = { at: now(), value };
       return value;
     })().finally(() => { listFlight = null; }));
@@ -398,7 +399,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       if (!desk && v?.[NETS]?.size > 1 && v.unrouted) { const { unrouted: _u, ...rest } = v; return json(200, rest), true; }
       if (!desk || !v?.[HOSTED]) return json(200, v), true;
       const { hostedInNetwork: _all, unrouted: _u, ...rest } = v, names = hostedNames(v[HOSTED], v[NETS], typeof desk === "string" ? desk : null);
-      const unrouted = unroutedIn(v.unrouted ?? [], v[UNROUTED_NETS], v[NETS], typeof desk === "string" ? desk : null);
+      const unrouted = unroutedIn(v[ALL_UNROUTED] ?? v.unrouted ?? [], v[UNROUTED_NETS], v[NETS], typeof desk === "string" ? desk : null).slice(0, MAX_MACHINES);
       return json(200, { ...rest, ...(unrouted.length ? { unrouted } : {}), ...(names.length ? { hostedInNetwork: names } : {}) }), true;
     }
     if (!HOST_ID.test(am[1])) return json(404, { ok: false, why: WORDS.unknown }), true;

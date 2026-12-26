@@ -760,6 +760,33 @@ test("a failed refresh of another machine keeps its last good agents; a good emp
   } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
 });
 
+// Back on Agents, each machine starts from the last page's read; a first read that fails keeps those agents (as of their read), never
+// blanking them until a later read succeeds.
+test("returning to Agents with a machine whose read now fails keeps its agents from before", async () => {
+  forgetMachines(); _forgetLast();
+  let mode = "good";
+  const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+  const api = async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+    : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }] }
+    : p === "/api/places/machines/box-1/agents" ? (mode === "good" ? { agents: [box("box-lead")], readTime: new Date().toISOString() } : { ok: false, why: "Studio didn't answer." })
+    : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {};
+  const first = new AbortController(), el1 = fakeEl({});
+  const p1 = agentsMain(el1, { in: "", view: "cards", size: "" }, ctxOf({ api }), first.signal);
+  for (let i = 0; i < 100 && !/box-lead/.test(el1.innerHTML); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.match(el1.innerHTML, /box-lead/);
+  await new Promise((r) => setTimeout(r, 30));
+  first.abort(); await p1.catch(() => {});
+  forgetMachines(); mode = "failing";
+  let reads = 0;
+  const api2 = async (p) => { if (p === "/api/places/machines/box-1/agents") reads++; return api(p); };
+  const again = new AbortController(), el2 = fakeEl({});
+  const p2 = agentsMain(el2, { in: "", view: "cards", size: "" }, ctxOf({ api: api2 }), again.signal);
+  for (let i = 0; i < 100 && reads < 1; i++) await new Promise((r) => setTimeout(r, 5));
+  await new Promise((r) => setTimeout(r, 60));
+  try { assert.ok(reads >= 1, "the machine was read again"); assert.match(el2.innerHTML, /box-lead/, "its agents from before stay after a failed first read"); }
+  finally { again.abort(); await p2.catch(() => {}); forgetMachines(); _forgetLast(); }
+});
+
 // The machine list's failure is held apart from the machines (the tree says it): it's there when the list fails (the machines shown stay),
 // and goes once the list reads again, even when it then lists no machines.
 test("a machine list that fails, then reads again, says so and then stops saying so, whatever the machines", async () => {
@@ -827,7 +854,7 @@ test("multi-machine regressions: an added machine's page adds no location; anoth
   assert.match(toHtml(drillTpl(drillTop(model(), []))), /data-key="add"/);
   const v = fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8");
   assert.match(v, /onMachinePage\(ctx\) \? nothing : row\(0, \{ key: "add"/);
-  assert.match(v, /if \(was\) \{ seeded\.add\(m\.id\); return was; \}/, "a machine the last page read starts from that read, not 'still reading'");
+  assert.match(v, /if \(was\) \{ seeded\.add\(m\.id\);[^}]*return was; \}/, "a machine the last page read starts from that read, not 'still reading'");
   assert.match(v, /: l\.why \? nothing : html`<p class="v2-none">\$\{VWORDS\.none\}<\/p>`/);
 });
 
