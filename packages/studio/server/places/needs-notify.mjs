@@ -260,14 +260,22 @@ export async function notifyPass({ cfg, get, net, now = Date.now, store = storeF
 }
 // ---- The box's questions on the network's Needs you ----
 // A question an agent here asks this machine's person (a box Needs-you card) is also filed to the network, so it waits in the network's
-// Needs you on the web and the phone, as a plain request to the owner's network person seat: its text carries the asker, the question and
-// its numbered choices. One answer comes back on Core's row for that request, which Studio records on the card through Core's relayed answer
-// (channel "network-request"), so a card with several questions stays here. Core's row says only which seat it was addressed to, so this
-// runs only while the network lists one person (that seat's): with more, the answer couldn't be credited truthfully. A copy can't be closed
-// from here: a card answered here leaves its network copy open.
+// Needs you on the web and the phone. Two ways to file it, by what this machine's Core takes:
+// - "ask" (Core's askPerson with mirrorOf, in a newer Core): Studio names the card and nothing else. Core makes the copy from the card itself (its
+//   summary, its questions as the network's buttons, and who asks), and only for an open ordinary ask to a person. When the
+//   copy is answered on the network, Core records that answer on the card itself, as whoever the network says answered (a person here only
+//   when exactly one has that name; else the binding's seat, with the network's name beside it), then closes the copy. Studio never relays
+//   it. Once the card closes HERE instead, Studio asks Core to close the network copy from its own record (answeredElsewhere: answered
+//   here, or withdrawn), so the network's Needs you never keeps a question that's settled.
+// - "seat" (an older Core): a plain request to the owner's person seat, its text carrying the asker, the question and its numbered choices;
+//   one answer back, which Studio records on the card as the owner's (Core's relayed answer, channel "network-request": "network" is Core's own once it takes askPerson), so a card with several
+//   questions stays here; a copy can't be closed from here.
 // Once per card (records in "mirror"); MIRROR_SETTLE_MS first, so a question answered here at once never goes. Later and Withdrawn cards
 // stay here.
 export const MIRROR_SETTLE_MS = 60_000, MIRROR_RETRY_MS = 30 * 60_000, MIRROR_MAX_ATTEMPTS = 3, RELAY_MAX_TRIES = 3;
+/** How long a close the network didn't answer (out of reach, no answer) keeps being tried, every MIRROR_RETRY_MS after the first few: a hub
+ *  outage longer than a few passes never leaves the network's copy open for good (a copy once stayed open after 3 quick tries). */
+export const CLOSE_GIVE_UP_MS = 24 * 60 * 60_000;
 /** The request id for one card's network copy: the card and the attempt alone (and the card's own time), so a re-send after lost records is
  *  Core's "already sent", never a second copy. */
 export const mirrorIdOf = (/** @type {string} */ card, /** @type {number} */ attempt) => {
@@ -336,13 +344,27 @@ export function seatCopies(cfg) {
   if (r.ok) for (const [card, c] of Object.entries(r.data.cards ?? {})) if (c?.sent?.how === "seat" && typeof c.sent.req === "string") out.set(card, c.sent.req);
   return out;
 }
+/** The box cards this Studio copied the "ask" way (its own record), by card id: where Core records a network answer on the card itself
+ *  (a relay, with no answer row of the person's own), so History finds them here. @param {any} cfg */
+export function askCopies(cfg) {
+  const r = storeFor(cfg).read("mirror");
+  return r.ok ? Object.entries(r.data.cards ?? {}).filter(([, c]) => c?.sent?.how === "ask").map(([id]) => id) : [];
+}
 // Things said once a process (an older Core is the same every pass).
 const saidOnce = new Set();
 export const _resetMirrorSaid = () => saidOnce.clear();
+// Core refusing the card itself as a copy (its questions; the card isn't an open ordinary ask to a person; its words differ from
+// the card's; another live copy Core didn't name): it stays here, never tried again.
+const KEEP_CODES = new Set(["invalid_human_questions", "invalid_mirror", "mirror_not_found", "mirror_not_person_ask", "mirror_closed", "invalid_request_route",
+  "mirror_words_differ", "mirror_taken"]);
+// A card still open in Core while it's left this person's open list (mirror_still_open) isn't a failure: asked again every pass a few
+// times, then every MIRROR_RETRY_MS, until it closes.
+const OPEN_STATES = new Set(["pending", "in-progress", "blocked"]);
 /**
- * One mirror pass. deps: { cfg, get (Core reads), post (Core's gated writes: the relayed answer), net (ownerPersonSeat,
- * askPerson, boundSeat), now, store }. Returns { skipped } or { person, mirrored: [ids], relayed: [ids] }: relayed, an answer this Studio
- * recorded on its card.
+ * One mirror pass. deps: { cfg, get (Core reads), post (Core's gated writes: the "seat" way's relayed answer), net (askOwnPerson,
+ * answeredElsewhere, ownerPersonSeat, askPerson, boundSeat), now, store }. Returns { skipped } or { person, mirrored: [ids], relayed: [ids],
+ * network: [ids], closed: [ids] }: relayed, an answer this Studio recorded (the "seat" way); network, a card whose copy Core closed after
+ * the card closed (its answer from the network, which Core records itself, or closed here); closed, a copy closed from here.
  */
 export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = storeFor(cfg), mirror = false }) {
   // Opt-in: only where the host turns it on (mirrorOn: the config's needsMirror: true). Elsewhere the person's Needs you here is where they
@@ -364,7 +386,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
   const rec = store.read("mirror"); if (!rec.ok) return { skipped: "unread" };
   noteMirroredFrom(store);
   const cards = { ...(rec.data.cards ?? {}) }, t = now(), iso = new Date(t).toISOString();
-  const mirrored = /** @type {string[]} */ ([]), relayed = /** @type {string[]} */ ([]);
+  const mirrored = /** @type {string[]} */ ([]), relayed = /** @type {string[]} */ ([]), network = /** @type {string[]} */ ([]), closed = /** @type {string[]} */ ([]);
   const log = /** @type {string[]} */ ([]);
   const once = (/** @type {string} */ key, /** @type {string} */ line) => { if (!saidOnce.has(key)) { saidOnce.add(key); log.push(line); } };
   for (const id of open.keys()) cards[id] ??= { person, seen: iso };
@@ -376,7 +398,52 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
   const byCheck = Object.entries(cards).sort((x, y) => String(x[1]?.checkedAt ?? "").localeCompare(String(y[1]?.checkedAt ?? "")));
   for (const [id, c] of byCheck) {
     if (!c?.sent || c.done || checked >= CHECKS_MAX) continue;
-    // Core's row for the copy, closed with the person's words, recorded on the box card while it's still open.
+    if (c.sent.how === "ask") {
+      // The "ask" way: Core brings the network's answer back onto the card itself, so Studio only follows the copy, and closes it when the
+      // card closes here. A card still open in Core but off the list is asked about less often after a few tries (closeAfter).
+      if (!open.has(id) && c.closeAfter && t < Date.parse(c.closeAfter)) continue;
+      const r = await get(`/api/queue/${encodeURIComponent(c.sent.req)}`).catch(() => null); checked++; checkedIds.add(id);
+      const row = r?.status === 200 && r.body?.qitemId === c.sent.req ? r.body : null;
+      if (open.has(id)) {
+        if (!row) { if (r?.status === 404 && t - Date.parse(c.sent.at) >= LOST_MS) cards[id] = again(c); continue; }   // never reached Core: again later
+        if (row.state === "failed") { cards[id] = again(c); continue; }   // the network couldn't take it: again later, as a new attempt
+        if (row.state !== "done") continue;
+        // Core closed the copy while the card looked open here. Core records the network's answer on the card before it closes the copy,
+        // so the card is read again: this pass's list may be from before that.
+        const cr = await get(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), card = cr?.status === 200 && cr.body?.qitemId === id ? cr.body : null;
+        if (!card) continue;   // unread: next pass
+        if (!OPEN_STATES.has(card.state)) { cards[id] = { ...c, done: { at: iso, network: true, ...closedHow(row) } }; network.push(id); continue; }
+        if (["canceled", "denied"].includes(row.closureReason)) { cards[id] = { ...c, done: { at: iso, network: true, ...closedHow(row) } }; continue; }   // withdrawn there: no answer, the card stays
+        // Answered on the network, but Core couldn't record it on this card (a card a person asked, or words that fit no one question):
+        // it stays open here, and the answer is in the network's Work. Never relayed from here.
+        cards[id] = { ...c, done: { at: iso, network: true, unplaced: true, ...closedHow(row) } };
+        log.push("studio-ui: a question answered in the network's Needs you stays open here: this machine's OpenRig couldn't record that answer on it (it's in the network's Work)");
+        continue;
+      }
+      // The card closed. If Core already closed its copy (the network's answer, which Core recorded on the card, or a close from here whose
+      // record was lost), there's nothing to do.
+      if (row?.state === "done") { cards[id] = { ...c, done: { at: iso, network: true, ...closedHow(row) } }; network.push(id); continue; }
+      if (typeof net.answeredElsewhere !== "function") { cards[id] = { ...c, done: { at: iso, here: true } }; continue; }
+      const e = await Promise.resolve(net.answeredElsewhere(c.sent.req)).catch(() => ({ unknown: true }));
+      if (e?.ok) { cards[id] = { ...c, done: { at: iso, here: true, closed: e.outcome ?? "closed" } }; closed.push(id); continue; }
+      if (e?.unsupported) {
+        once("elsewhere-unsupported", `studio-ui: a question answered here stays open in the network's Needs you: this machine's OpenRig can't close it there (${String(e.why ?? "").slice(0, 120)})`);
+        cards[id] = { ...c, done: { at: iso, here: true, closed: "unsupported" } }; continue;
+      }
+      if (e?.code === "mirror_still_open") {
+        const stillOpen = (c.stillOpen ?? 0) + 1;
+        cards[id] = { ...c, stillOpen, ...(stillOpen >= RELAY_MAX_TRIES ? { closeAfter: new Date(t + MIRROR_RETRY_MS).toISOString() } : {}) }; continue;
+      }
+      // The hub out of reach, or no answer: again next pass, a few times. Any other refusal is said once.
+      const later = e?.unknown || !e?.refused, tries = (c.closeTries ?? 0) + 1, since = c.closeSince ?? iso;
+      if (later && tries < RELAY_MAX_TRIES) { cards[id] = { ...c, closeTries: tries, closeSince: since }; continue; }
+      // Past the first few: every MIRROR_RETRY_MS, for up to CLOSE_GIVE_UP_MS from the first try (a real refusal stops at once, below).
+      if (later && t - Date.parse(since) < CLOSE_GIVE_UP_MS) { cards[id] = { ...c, closeTries: tries, closeSince: since, closeAfter: new Date(t + MIRROR_RETRY_MS).toISOString() }; continue; }
+      cards[id] = { ...c, closeTries: tries, done: { at: iso, here: true, closed: later ? "gave up" : "refused", ...(e?.code ? { code: e.code } : {}) } };
+      log.push(`studio-ui: a question answered here couldn't be closed in the network's Needs you (${String(e?.why ?? e?.code ?? "no answer").slice(0, 160)}${later ? "; given up" : ""})`);
+      continue;
+    }
+    // The "seat" way (an older Core): Core's row for the copy, closed with the person's words, recorded on the box card while it's still open.
     // Off the open list: retired only once the card itself reads closed (answered or closed here: nothing to bring back). A card that only
     // dropped off the list (a short or partial read) keeps its copy followed.
     if (!open.has(id)) {
@@ -431,7 +498,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     if (c.retryAt && t - Date.parse(c.retryAt) < MIRROR_RETRY_MS) continue;
     if (t - Date.parse(c.seen) >= MIRROR_SETTLE_MS) due.push(id); }
   if (due.length) {
-    let owner = /** @type {any} */ (null), noSeat = false;
+    let noAsk = typeof net.askOwnPerson !== "function", owner = /** @type {any} */ (null), noSeat = false;
     const machine = typeof cfg?.workspace === "string" ? cfg.workspace.slice(0, 80) : "";
     for (const id of due.slice(0, 10)) {
       const card = await get(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), row = card?.status === 200 ? card.body : null;
@@ -444,8 +511,23 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         return w?.ok !== false;
       };
       let r = /** @type {any} */ (null);
-      {
-        // One answer back, so several questions on one card stay here.
+      if (!noAsk) {
+        if (!await record({ req, at: iso, attempt, how: "ask" })) return { skipped: "unwritable" };
+        // The card's id and nothing else: Core builds the copy's words from the card.
+        r = await Promise.resolve(net.askOwnPerson({ requestId: req, mirrorOf: id })).catch(() => ({ unknown: true }));
+        // Another live copy of this card is already on the network (an earlier attempt Core still counts, or one an agent here made; either
+        // carries the card's own words): this card follows THAT one, so closing the card here closes it.
+        if (r?.code === "mirror_taken" && r.taken) {
+          cards[id] = { ...cards[id], sent: { ...cards[id].sent, req: r.taken, adopted: true }, reqs: [...new Set([...(cards[id].reqs ?? []), r.taken])] };
+          noteMirrored(r.taken); r = { ok: true, id: r.taken };
+        }
+        if (r?.unsupported) {
+          once("ask-unsupported", `studio-ui: the box's questions go to the network as plain requests: this machine's OpenRig can't ask the person there with buttons (${String(r.why ?? "an older version").slice(0, 120)})`);
+          noAsk = true; r = null; cards[id] = { ...cards[id], sent: null };
+        }
+      }
+      if (r === null) {
+        // The older way: one answer back, so several questions on one card stay here.
         if (qs.length > 1) { cards[id] = { ...cards[id], done: { at: iso, kept: "several questions" } }; log.push("studio-ui: a question with several parts stays in this computer's Needs you only"); continue; }
         owner ??= await net.ownerPersonSeat().catch(() => ({ seat: null, why: "unread" }));
         // Not on its network yet (a new machine's first questions come before its team joins): no attempt spent, said once, sent at the first
@@ -457,7 +539,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         }
         if (!owner?.seat) { if (!noSeat) log.push(`studio-ui: the box's questions weren't put on the network's Needs you: ${owner?.why ?? "no person seat"}`); noSeat = true; continue; }
         // This way's answer comes back saying only which seat it was addressed to; with more than one person on the network, it couldn't say who
-        // answered. So it goes only where this machine's person is the network's one person.
+        // answered. So it goes only where this machine's person is the network's one person (a newer Core asks the person itself and knows).
         if (owner.persons !== 1) {
           cards[id] = { ...cards[id], done: { at: iso, kept: "several people" } };
           once("several-people", "studio-ui: a question stays in this computer's Needs you only: more than one person is on this network, and this machine's OpenRig can't say who answered there");
@@ -475,14 +557,17 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         once("not-yet", `studio-ui: the box's questions go on the network's Needs you once this machine's team is on its network (${String(r.why ?? "").slice(0, 120)})`);
         continue;
       }
-      if (r?.ok === false && !r.unknown) { cards[id] = again(cards[id]); log.push(`studio-ui: a question couldn't be put on the network's Needs you: ${String(r.why ?? "refused").slice(0, 200)}`); }
+      if (r?.ok === false && !r.unknown && KEEP_CODES.has(r.code)) {
+        cards[id] = { ...cards[id], sent: null, done: { at: iso, kept: r.code } };
+        once(`kept-${r.code}`, `studio-ui: a question stays in this computer's Needs you only: ${String(r.why ?? r.code).slice(0, 200)}`);
+      } else if (r?.ok === false && !r.unknown) { cards[id] = again(cards[id]); log.push(`studio-ui: a question couldn't be put on the network's Needs you: ${String(r.why ?? "refused").slice(0, 200)}`); }
       else mirrored.push(id);
     }
   }
   for (const id of checkedIds) if (cards[id]) cards[id] = { ...cards[id], checkedAt: iso };
   await store.update("mirror", (d) => ({ data: { ...d, cards: trimMirror({ ...(d.cards ?? {}), ...cards }, new Set(open.keys())) }, result: null }));
   for (const l of log) console.error(l);
-  return { person, mirrored, relayed };
+  return { person, mirrored, relayed, network, closed };
 }
 const trimMirror = (/** @type {Record<string, any>} */ cards, /** @type {Set<string>} */ open = new Set()) => Object.fromEntries(Object.entries(cards)
   .sort((x, y) => Number(open.has(y[0])) - Number(open.has(x[0])) || String(y[1]?.seen ?? "").localeCompare(String(x[1]?.seen ?? ""))).slice(0, CARDS_MAX));

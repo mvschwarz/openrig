@@ -1,7 +1,7 @@
 // The box's questions on the network's Needs you (needs-notify.mjs mirrorPass): a question an agent here asks this machine's person is also
-// filed to the network, once, after a short settle, as a request to the owner's own person seat with the asker, the question and its choices.
-// An answer given there is recorded on the box card as the owner's (Core's relayed answer, channel "network-request", relayed by the bound
-// seat), only while the network lists one person.
+// filed to the network, once, after a short settle. The first tests are the "seat" way (an older Core: a request to the owner's own person
+// seat with the asker, the question and its choices; an answer given there is recorded on the box card as the owner's, Core's relayed
+// answer, channel "network", relayed by the bound seat); the later ones are Core's askPerson contract (a newer Core).
 // Invented people, rows, ids and addresses; a stubbed Core (its relayed-answer refuses a write with no identity, as Core's route does) and a
 // stubbed network, never the real ones. The real route was exercised against Core's own queueRoutes when this was written.
 import test from "node:test";
@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { mirrorPass, mirrorIdOf, mirrorBody, relayOf, questionsOf, answerOfRow, committedVs, MIRROR_SETTLE_MS, MIRROR_RETRY_MS, RELAY_MAX_TRIES } from "../server/places/needs-notify.mjs";
+import { mirrorPass, mirrorIdOf, mirrorBody, relayOf, questionsOf, answerOfRow, committedVs, MIRROR_SETTLE_MS, MIRROR_RETRY_MS, RELAY_MAX_TRIES, CLOSE_GIVE_UP_MS } from "../server/places/needs-notify.mjs";
 import { storeFor, _closeStores } from "../server/places/lib/context.mjs";
 import { workBookkeeping } from "../server/places/lib/housekeeping.mjs";
 import createCoreNetwork from "../modules/network/core.mjs";
@@ -254,17 +254,23 @@ test("the mirror is opt-in: only where the config says needsMirror: true", async
   assert.equal(loadConfig(f, {}, { log: () => {} }).needsMirror, undefined, "only a boolean");
 });
 
-// ---- A stubbed Core with network bindings, reached through the real network module and the host's own write gate, so every write here is
-// one the gate admits.
+// ---- Core's askPerson contract (a newer Core): Studio names the card and nothing else ({ askPerson, requestId, mirrorOf }); Core builds the
+// copy from the card, refuses a card that isn't an ordinary ask to a person (mirror_not_person_ask) or different words
+// (mirror_words_differ), and names another live copy (mirror_taken). When the copy is answered on the network, Core itself records the
+// answer on the card (a relay with its own `network` field) and closes the copy; Studio never relays it (channel "network" is Core's own).
+// A card closed here closes its network copy (answered-elsewhere). A stubbed Core that speaks that contract (and an older Core that
+// doesn't), reached through the real network module and the host's own write gate, so every write here is one the gate admits.
 import { OWNER_NOTICE, ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
-import { _resetMirrorSaid } from "../server/places/needs-notify.mjs";
+import { askCopies, _resetMirrorSaid } from "../server/places/needs-notify.mjs";
 const HOST_SRC = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
 const gate = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT",
-  `${HOST_SRC.slice(HOST_SRC.indexOf("const NET_REQUEST_FIELDS"), HOST_SRC.indexOf("const daemonPost"))}; return { networkRequest, relayedAnswer };`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
+  `${HOST_SRC.slice(HOST_SRC.indexOf("const NET_REQUEST_FIELDS"), HOST_SRC.indexOf("const daemonPost"))}; return { networkRequest, relayedAnswer, askOwnPersonWrite, answeredElsewhereWrite };`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
 const admitted = (p, b) => Object.values(gate).some((f) => f(p, b));
 const Q2 = [...Q, { id: "and", question: "Publish too?", options: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] }];
+const EARLIER = "qitem-20261223040300-ffffffffffffffff";
+const takenMessage = (card, req) => `${card} is already copied to the network by request ${req}. Retry that request with its own id; nothing was recorded.`;
 
-function core(t, { items = [A] } = {}) {
+function core(t, { old = false, items = [A] } = {}) {
   _resetMirrorSaid();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-mirror-ask-"));
   t.after(() => { _closeStores(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -273,7 +279,8 @@ function core(t, { items = [A] } = {}) {
   const NET = "netexample0000000000000000c3", HUB = "lead-agent@my-rig@host-abcd1234", BINDING = "netb-0000example0000000c";
   const card = (id, qs, summary) => ({ qitemId: id, state: "pending", destinationSession: "owner@external", sourceSession: "advisor-lead@kernel", summary, ...(qs ? { humanQuestions: qs } : {}), body: "the conversation around it" });
   const s = { items: [...items], rows: /** @type {Record<string, any>} */ ({ [A]: card(A, Q, "Which opening day?"), [B]: card(B, null, "Publish the menu?"), [C]: card(C, Q2, "Day and publish?") }),
-    writes: /** @type {any[]} */ ([]), refused: /** @type {any[]} */ ([]), unread: "",
+    writes: /** @type {any[]} */ ([]), refused: /** @type {any[]} */ ([]), mirrorOf: /** @type {Record<string, string>} */ ({}), takenSays: /** @type {((card: string, req: string) => string) | null} */ (null),
+    elsewhere: /** @type {any[]} */ ([]), elsewhereStatus: /** @type {any[]} */ ([]), askRefusal: /** @type {any} */ (null), unread: "",
     /** The team's network join: "joined" (the default), "none" (not joined yet: no binding), "waiting" (joined, no network ids yet), "ended". */
     join: "joined", lastError: "" };
   const team = { rig: { id: "01T", name: NET, displayName: "Example team" }, lead: null, seats: [{ session: HUB, whose: { role: "yours" }, label: "Lead" }],
@@ -294,11 +301,35 @@ function core(t, { items = [A] } = {}) {
     if (!admitted(p, b)) { s.refused.push({ p, b }); return { status: 403, body: { error: "not a write this machine makes" } }; }
     s.writes.push({ p, b });
     if (p === `/api/network/bindings/${BINDING}/requests`) {
+      if (old && !b.peer) return { status: 400, body: { error: "invalid_peer", message: "Name the peer as rig network peers lists it." } };
+      if (b.askPerson && s.askRefusal) { const r = s.askRefusal; s.askRefusal = r.again ? r : null; return r; }
+      if (b.askPerson) {
+        const c = s.rows[b.mirrorOf];
+        if (!c) return { status: 404, body: { error: "mirror_not_found", message: `${b.mirrorOf} isn't here.` } };
+        // Failed (or refused) earlier copies no longer block; a live one does, and is named.
+        const live = Object.entries(s.mirrorOf).find(([req, of]) => of === b.mirrorOf && req !== b.requestId && s.rows[req]?.state !== "failed");
+        if (live) return { status: 409, body: { error: "mirror_taken", message: (s.takenSays ?? takenMessage)(b.mirrorOf, live[0]) } };
+        s.mirrorOf[b.requestId] = b.mirrorOf;
+        s.rows[b.requestId] ??= { qitemId: b.requestId, state: "blocked", summary: `To your person via network hub: ${c.summary}`, ...(c.humanQuestions ? { humanQuestions: c.humanQuestions } : {}),
+          tags: ["network-direction:outbound", "network-peer:your person"] };
+        return { status: 201, body: { state: "sent", localQitemId: b.requestId, askPerson: true } };
+      }
       s.rows[b.requestId] ??= { qitemId: b.requestId, state: "blocked", summary: `To ${b.peer} via network hub: ${b.summary}`, tags: ["network-direction:outbound", `network-peer:${b.peer}`] };
       return { status: 201, body: { state: "sent", localQitemId: b.requestId } };
     }
+    const ae = /^\/api\/network\/bindings\/[^/]+\/requests\/([^/]+)\/answered-elsewhere$/.exec(p);
+    if (ae) {
+      const req = decodeURIComponent(ae[1]); s.elsewhere.push(req);
+      if (old) return { status: 404, body: null };
+      if (s.elsewhereStatus.length) return s.elsewhereStatus.shift();
+      if (s.items.includes(s.mirrorOf[req])) return { status: 409, body: { error: "mirror_still_open" } };
+      Object.assign(s.rows[req], { state: "done", closureReason: "canceled" });
+      return { status: 200, body: { outcome: "answered-here", already: s.elsewhere.filter((x) => x === req).length > 1 } };
+    }
     const ra = /^\/api\/queue\/([^/]+)\/relayed-answer$/.exec(p);
     if (ra) {
+      // Core's own channel: the route refuses it on a Core that has askPerson. An older Core takes it (the "seat" way).
+      if (b.channel === "network" && !old) return { status: 400, body: { error: "network_channel_reserved" } };
       const c = s.rows[decodeURIComponent(ra[1])];
       Object.assign(c, { state: "done", closureReason: "relayed-answer" }); s.items = s.items.filter((x) => x !== c.qitemId);
       return { status: 200, body: { item: c } };
@@ -310,8 +341,17 @@ function core(t, { items = [A] } = {}) {
   const pass = () => mirrorPass({ cfg, get, post, net, now: () => now, mirror: true });
   const asks = () => s.writes.filter((w) => w.p.endsWith("/requests"));
   const relays = () => s.writes.filter((w) => w.p.endsWith("/relayed-answer"));
-  /** The person answers the network copy: Core closes its row with the person's words. */
-  const answer = (req, { resolution = "Answered on the network.", closureReason = "no-follow-on" } = {}) => {
+  /** The person answers the network copy. A new Core records the answer on the card itself (one relay per question, with its own network
+   *  field), then closes the copy; placed: false is a card it couldn't record it on (the card stays open). An older Core only closes its
+   *  row with the person's words. */
+  const answer = (req, { by = "owner@external", name = "Rosa Owner", placed = true, resolution = "Answered on the network.", closureReason = "no-follow-on" } = {}) => {
+    const id = s.mirrorOf[req], c = id ? s.rows[id] : null;
+    if (!old && c && placed && closureReason === "no-follow-on") {
+      const qs = Array.isArray(c.humanQuestions) ? c.humanQuestions : [];
+      c.relayedAnswers = { relays: (qs.length ? qs : [{ id: null, options: [{ id: undefined, label: resolution }] }]).map((q) => ({ kind: "relayed-answer", by, recordedBy: BOUND, channel: "network",
+        questionId: q.id, ...(q.options[0].id ? { optionId: q.options[0].id } : {}), text: q.options[0].label, network: { hubQitemId: "qitem-netout-0123456789abcdef", answeredByName: name } })) };
+      Object.assign(c, { state: "done", closureReason: "relayed-answer" }); s.items = s.items.filter((x) => x !== id);
+    }
     Object.assign(s.rows[req], { state: "done", closureReason, resolution, tsUpdated: "2026-12-23T04:09:00.000Z" });
   };
   const settle = async () => { await pass(); now = T0 + MIRROR_SETTLE_MS; await pass(); };
@@ -319,6 +359,315 @@ function core(t, { items = [A] } = {}) {
 }
 const rec = (w, id) => storeFor(w.cfg).read("mirror").data.cards[id];
 
+test("askPerson: the copy names its card and nothing else, whatever the card holds (Core builds its words); two questions go too", async (t) => {
+  const w = core(t, { items: [A, B, C] }); await w.settle();
+  assert.deepEqual(w.s.refused, [], "every write crossed the gate");
+  assert.deepEqual(w.asks().map((x) => x.b), [A, B, C].map((id) => ({ askPerson: true, requestId: mirrorIdOf(id, 1), mirrorOf: id })), "no peer, no summary, body or questions");
+  assert.deepEqual([A, B, C].map((id) => rec(w, id).sent.how), ["ask", "ask", "ask"]);
+  assert.doesNotMatch(JSON.stringify(w.asks()), /conversation around it|Which opening day/);
+  assert.ok(askCopies(w.cfg).includes(A), "History finds the card from this Studio's own record");
+  w.later(); await w.pass(); assert.equal(w.asks().length, 3, "never a second copy");
+});
+
+test("askPerson: answered on the network, Core records it on the card itself; Studio posts no relay and closes nothing there", async (t) => {
+  const w = core(t, { items: [A, C] }); await w.settle();
+  w.answer(mirrorIdOf(C, 1), { by: "sam@external", name: "Sam Lee" }); w.later();
+  const r = await w.pass();
+  assert.deepEqual(r.network, [C]); assert.deepEqual(r.relayed, []);
+  assert.deepEqual(w.relays(), [], "no relay posted"); assert.deepEqual(w.s.elsewhere, [], "nor a close: Core closed the copy");
+  assert.deepEqual(rec(w, C).done, { at: new Date(w.now()).toISOString(), network: true, closed: "no-follow-on" });
+  w.later(); await w.pass(); w.later(); await w.pass();
+  assert.deepEqual(w.relays(), []); assert.deepEqual(w.s.elsewhere, []); assert.deepEqual(w.s.refused, []);
+});
+
+test("askPerson: a network answer Core couldn't record on the card leaves it open here, said once, never relayed; a stale list isn't that", async (t) => {
+  const w = core(t); await w.settle();
+  w.answer(mirrorIdOf(A, 1), { placed: false }); w.later();
+  await w.pass();
+  assert.deepEqual(w.relays(), []); assert.equal(rec(w, A).done.unplaced, true); assert.equal(rec(w, A).done.network, true);
+  assert.equal(w.lines.filter((l) => /couldn't record that answer on it/.test(l)).length, 1);
+  w.later(); await w.pass(); w.s.items = []; w.later(); await w.pass();
+  assert.equal(w.lines.filter((l) => /couldn't record that answer on it/.test(l)).length, 1, "said once");
+  assert.deepEqual(w.s.elsewhere, [], "a copy Core already closed isn't closed again");
+  // The pass's list read from before Core recorded the answer: the card itself, read again, is closed: settled, not "couldn't".
+  const v = core(t); await v.settle();
+  v.answer(mirrorIdOf(A, 1)); v.s.items = [A]; v.later();
+  assert.deepEqual((await v.pass()).network, [A]); assert.equal(rec(v, A).done.unplaced, undefined);
+  assert.equal(v.lines.some((l) => /couldn't record/.test(l)), false);
+  // Its card unread: next pass. A copy withdrawn on the network (canceled) leaves the card here, without a word.
+  const u = core(t); await u.settle(); u.answer(mirrorIdOf(A, 1), { placed: false }); u.s.unread = A; u.later(); await u.pass();
+  assert.equal(rec(u, A).done, undefined);
+  const x = core(t); await x.settle(); x.answer(mirrorIdOf(A, 1), { closureReason: "canceled" }); x.later(); await x.pass();
+  assert.deepEqual([rec(x, A).done.closed, rec(x, A).done.unplaced], ["canceled", undefined]); assert.equal(x.lines.some((l) => /couldn't record/.test(l)), false);
+});
+
+test("answered here: the network copy is closed once, from Core's record, with an empty body; the hub out of reach is tried a few times", async (t) => {
+  const w = core(t); await w.settle();
+  w.s.items = []; w.later();
+  assert.deepEqual((await w.pass()).closed, [A]);
+  assert.deepEqual(w.s.elsewhere, [mirrorIdOf(A, 1)]);
+  assert.deepEqual(w.s.writes.at(-1), { p: `/api/network/bindings/netb-0000example0000000c/requests/${mirrorIdOf(A, 1)}/answered-elsewhere`, b: {} }, "an empty body");
+  assert.deepEqual(rec(w, A).done, { at: new Date(w.now()).toISOString(), here: true, closed: "answered-here" });
+  w.later(); await w.pass(); w.later(); await w.pass();
+  assert.equal(w.s.elsewhere.length, 1, "never again");
+  // The hub out of reach: RELAY_MAX_TRIES passes in a row, then every MIRROR_RETRY_MS (not given up after a few minutes, or a copy
+  // stays open on the network for good); when the hub answers again, the copy closes.
+  const u = core(t); await u.settle(); u.s.items = [];
+  u.s.elsewhereStatus = Array.from({ length: RELAY_MAX_TRIES + 1 }, () => ({ status: 503, body: { error: "hub_unavailable" } }));
+  for (let i = 0; i < 6; i++) { u.later(); await u.pass(); }
+  assert.equal(u.s.elsewhere.length, RELAY_MAX_TRIES, "three quick tries, then it waits");
+  assert.equal(rec(u, A).done, undefined, "not given up"); assert.ok(rec(u, A).closeAfter);
+  u.at(Date.parse(rec(u, A).closeAfter) + 1); await u.pass();
+  assert.equal(u.s.elsewhere.length, RELAY_MAX_TRIES + 1, "tried again after the wait"); assert.equal(rec(u, A).done, undefined);
+  u.at(Date.parse(rec(u, A).closeAfter) + 1); await u.pass();
+  assert.deepEqual([u.s.elsewhere.length, rec(u, A).done?.closed], [RELAY_MAX_TRIES + 2, "answered-here"], "the hub back: closed");
+  // Out of reach for a whole CLOSE_GIVE_UP_MS: then given up, and said.
+  const g = core(t); await g.settle(); g.s.items = [];
+  g.s.elsewhereStatus = Array.from({ length: 200 }, () => ({ status: 503, body: { error: "hub_unavailable" } }));
+  const start = g.now(); g.later(); await g.pass();
+  while (!rec(g, A).done && g.now() - start < CLOSE_GIVE_UP_MS + 2 * MIRROR_RETRY_MS) { g.at(Math.max(g.now() + 120_000, Date.parse(rec(g, A).closeAfter ?? 0) + 1)); await g.pass(); }
+  assert.equal(rec(g, A).done?.closed, "gave up"); assert.ok(g.now() - start >= CLOSE_GIVE_UP_MS, "only after a day");
+  assert.ok(g.lines.some((l) => /couldn't be closed in the network's Needs you .*given up/.test(l)));
+  // Any other refusal: recorded, never asked again.
+  const x = core(t); await x.settle(); x.s.items = []; x.s.elsewhereStatus = [{ status: 409, body: { error: "not_a_mirrored_ask" } }];
+  x.later(); await x.pass(); x.later(); await x.pass();
+  assert.equal(x.s.elsewhere.length, 1); assert.deepEqual([rec(x, A).done.closed, rec(x, A).done.code], ["refused", "not_a_mirrored_ask"]);
+});
+
+test("still open in Core (mirror_still_open) isn't a failure: never given up, asked every pass a few times, then every MIRROR_RETRY_MS", async (t) => {
+  const w = core(t); await w.settle(); w.s.items = [];
+  w.s.elsewhereStatus = Array.from({ length: 20 }, () => ({ status: 409, body: { error: "mirror_still_open" } }));
+  for (let i = 0; i < 8; i++) { w.later(); await w.pass(); }
+  assert.equal(w.s.elsewhere.length, RELAY_MAX_TRIES, "a few passes in a row, then it waits");
+  assert.equal(rec(w, A).done, undefined, "never given up"); assert.equal(rec(w, A).closeTries, undefined, "nor counted as a try");
+  w.later(MIRROR_RETRY_MS / 120_000); await w.pass();
+  assert.equal(w.s.elsewhere.length, RELAY_MAX_TRIES + 1, "asked again after MIRROR_RETRY_MS");
+  w.later(); await w.pass(); assert.equal(w.s.elsewhere.length, RELAY_MAX_TRIES + 1, "and then waits again");
+  w.s.elsewhereStatus = []; w.later(MIRROR_RETRY_MS / 120_000);
+  assert.deepEqual((await w.pass()).closed, [A], "closed once the card closes in Core");
+  assert.equal(w.lines.some((l) => /given up/.test(l)), false);
+});
+
+test("mirror_taken: the card follows the live copy Core names, and closing the card here closes THAT copy", async (t) => {
+  const w = core(t); w.s.mirrorOf[EARLIER] = A; w.s.rows[EARLIER] = { qitemId: EARLIER, state: "blocked", tags: ["network-peer:your person"] };
+  await w.settle();
+  assert.deepEqual(w.asks().map((x) => x.b), [{ askPerson: true, requestId: mirrorIdOf(A, 1), mirrorOf: A }], "asked once, never again without naming the card");
+  assert.deepEqual([rec(w, A).sent.req, rec(w, A).sent.adopted], [EARLIER, true]);
+  assert.ok(rec(w, A).reqs.includes(EARLIER));
+  assert.equal(workBookkeeping({ qitemId: EARLIER, sourceSession: BOUND, destinationSession: BOUND, tags: ["network-direction:outbound", "network-peer:your person"] }), "relay", "on Work it's the mirror's");
+  w.s.items = []; w.later(); assert.deepEqual((await w.pass()).closed, [A]);
+  assert.deepEqual(w.s.elsewhere, [EARLIER], "the copy on the network is the one closed");
+  // An earlier copy that failed doesn't block (Core): the new one goes under its own id.
+  const v = core(t); v.s.mirrorOf[EARLIER] = A; v.s.rows[EARLIER] = { qitemId: EARLIER, state: "failed" }; await v.settle();
+  assert.equal(rec(v, A).sent.req, mirrorIdOf(A, 1));
+  // A message that names no request (or only the card itself): kept here, said, never asked again.
+  const u = core(t, { items: [A, B] }); u.s.mirrorOf[EARLIER] = A; u.s.rows[EARLIER] = { qitemId: EARLIER, state: "blocked" };
+  u.s.takenSays = (card) => `${card} is already copied to the network.`;
+  await u.settle(); u.later(); await u.pass();
+  assert.equal(u.asks().filter((x) => x.b.mirrorOf === A).length, 1); assert.equal(rec(u, A).done.kept, "mirror_taken"); assert.equal(rec(u, B).sent.req, mirrorIdOf(B, 1));
+  assert.ok(u.lines.some((l) => /stays in this computer's Needs you only: Core refused it \(409 mirror_taken\)/.test(l)));
+});
+
+test("a card Core won't copy (not an ordinary ask to a person, or words that differ) stays here, said once; never re-sent", async (t) => {
+  const w = core(t, { items: [A, B] }); w.s.askRefusal = { status: 409, body: { error: "mirror_not_person_ask", message: "a permission request, not an ordinary ask to a person" }, again: true };
+  await w.settle(); w.later(); await w.pass(); w.later(); await w.pass();
+  assert.equal(w.asks().length, 2, "each card asked once"); assert.deepEqual([rec(w, A).done.kept, rec(w, B).done.kept], ["mirror_not_person_ask", "mirror_not_person_ask"]);
+  assert.equal(w.lines.filter((l) => /mirror_not_person_ask/.test(l)).length, 1, "said once");
+  const v = core(t); v.s.askRefusal = { status: 400, body: { error: "mirror_words_differ", message: "the summary given differs" } };
+  await v.settle(); v.later(); await v.pass();
+  assert.equal(v.asks().length, 1); assert.equal(rec(v, A).done.kept, "mirror_words_differ");
+  const x = core(t); x.s.askRefusal = { status: 409, body: { error: "mirror_not_person_ask", message: "isn't an ask to a person" } };
+  await x.settle(); x.later(); await x.pass();
+  assert.equal(x.asks().length, 1, "never again"); assert.deepEqual(rec(x, A).done.kept, "mirror_not_person_ask");
+});
+
+test("an older Core: the box's questions go the old way, unchanged (its relay too); several questions stay here; said once; nothing closed there", async (t) => {
+  const w = core(t, { old: true, items: [A, B, C] }); await w.settle();
+  assert.deepEqual(w.s.refused, []);
+  const old = w.asks().filter((x) => !x.b.askPerson).map((x) => x.b);
+  assert.deepEqual(old.map((x) => x.peer), [SEAT, SEAT], "A and B to the owner's person seat; C stays here");
+  assert.equal(old[0].body, "Advisor asks:\n\nWhich opening day?\n1. Friday\n2. Saturday\n3. Sunday\nAnswer with one of these, or in your own words.\n\nYou can also answer it in Needs you on Rosa's machine.");
+  assert.deepEqual(old.map((x) => x.requestId), [mirrorIdOf(A, 1), mirrorIdOf(B, 1)], "the same ids the ask would have had");
+  assert.deepEqual([rec(w, A).sent.how, rec(w, B).sent.how, rec(w, C).done.kept], ["seat", "seat", "several questions"]);
+  assert.equal(w.lines.filter((l) => /can't ask the person there with buttons/.test(l)).length, 1, "said once");
+  w.answer(mirrorIdOf(A, 1), { resolution: "2" }); w.later(); await w.pass();
+  assert.deepEqual(w.relays().map((x) => x.b), [{ attributedTo: "owner@external", channel: "network-request", text: "Saturday", questionId: "day", optionId: "sat", answeredAt: "2026-12-23T04:09:00.000Z", actor: BOUND }],
+    "today's relay from the words, as the owner's, with no network field of Core's");
+  w.s.items = [C]; w.s.rows[B].state = "done"; w.later(); await w.pass();
+  assert.deepEqual(w.s.elsewhere, [], "a copy sent the old way is never closed from here");
+  assert.equal(rec(w, B).done.here, true);
+  // The same with a new Core whose hub can't: ask_person_unsupported.
+  const v = core(t); v.s.askRefusal = { status: 409, body: { error: "ask_person_unsupported", message: "This network's hub doesn't take a question to your person" }, again: true };
+  await v.settle(); assert.deepEqual(v.asks().map((x) => x.b.peer ?? "ask"), ["ask", SEAT]);
+  v.s.items.push(B); v.later(); await v.pass(); v.later(MIRROR_SETTLE_MS / 60_000); await v.pass();
+  assert.deepEqual(v.asks().map((x) => x.b.peer ?? "ask"), ["ask", SEAT, "ask", SEAT], "each new card tries the ask first (Core may have been upgraded)");
+  assert.equal(v.lines.filter((l) => /can't ask the person there with buttons/.test(l)).length, 1, "said once a process, not once a pass");
+  // Its answer still lands: the old way's relay names its own channel, never "network" (a new Core keeps that word for itself).
+  v.answer(mirrorIdOf(A, 1), { resolution: "2" }); v.later(); await v.pass();
+  assert.deepEqual(v.relays().map((x) => [x.b.channel, x.b.optionId]), [["network-request", "sat"]]);
+  assert.equal(rec(v, A).done?.relayed, true, "recorded on the card, not refused as network_channel_reserved");
+});
+
+test("the write gate admits the ask and the close by their exact shapes, nothing looser", () => {
+  const { askOwnPersonWrite: ask, answeredElsewhereWrite: closeIt, networkRequest } = gate;
+  const P = "/api/network/bindings/netb-1/requests", ok = { askPerson: true, requestId: "qitem-20261223040400-0123456789abcdef", mirrorOf: A };
+  assert.equal(ask(P, ok), true);
+  for (const bad of [{ ...ok, body: "Advisor asks:\n\nDay?" }, { ...ok, summary: "Day?" }, { ...ok, humanQuestions: Q }, (({ mirrorOf, ...x }) => x)(ok),
+    { ...ok, extra: 1 }, { ...ok, peer: SEAT }, { ...ok, askPerson: "true" }, { ...ok, askPerson: false }, { ...ok, requestId: "qitem-x" }, { ...ok, mirrorOf: "../x" }, { ...ok, mirrorOf: 7 },
+    { ...ok, body: "Advisor asks:", summary: "Day?", humanQuestions: Q }, [], null])
+    assert.equal(ask(P, bad), false, JSON.stringify(bad)?.slice(0, 120));
+  assert.equal(ask("/api/network/bindings/netb-1/requests/x", ok), false);
+  assert.equal(networkRequest(P, ok), false, "the agent request's check doesn't take it either");
+  const E = "/api/network/bindings/netb-1/requests/qitem-20261223040400-0123456789abcdef/answered-elsewhere";
+  assert.equal(closeIt(E, {}), true);
+  for (const bad of [{ resolution: "Yes" }, { answeredBy: "sam" }, { x: 1 }, [], null]) assert.equal(closeIt(E, bad), false, JSON.stringify(bad));
+  for (const p of ["/api/network/bindings/netb-1/requests/qitem-x/answered-elsewhere", "/api/network/bindings/netb-1/requests/qitem-20261223040400-0123456789abcdef/answered", "/api/network/bindings/a/b/requests/qitem-20261223040400-0123456789abcdef/answered-elsewhere"])
+    assert.equal(closeIt(p, {}), false, p);
+});
+
+test("the network module: askOwnPerson and answeredElsewhere through Core's binding, mirror_taken's named copy, and an older Core read as unsupported", async () => {
+  const posts = [], replies = [];
+  const n = createCoreNetwork({}, { get: async (p) => p === "/api/network/bindings" ? { status: 200, body: { bindings: [{ id: "netb-1", nodeId: "n1", localSession: BOUND, hubSeat: "lead-agent@my-rig@host-abcd1234", connectionId: "c", networkId: "netexample0000000000000000c3", state: "active" }] } } : { status: 404, body: null },
+    post: async (p, b) => { posts.push({ p, b }); return replies.shift(); }, lead: BOUND, ownSeats: () => [], secret: Buffer.alloc(32, 7), log: () => {} });
+  const req = "qitem-20261223040400-0123456789abcdef", args = { requestId: req, mirrorOf: A };
+  const taken = (message) => [{ status: 409, body: { error: "mirror_taken", message } }];
+  const cases = [[{ status: 201, body: { state: "sent" } }, { ok: true, id: req }],
+    [{ status: 409, body: { error: "ask_person_unsupported", message: "This network's hub doesn't take a question to your person" } }, "unsupported"],
+    [{ status: 400, body: { error: "invalid_peer", message: "Name the peer as rig network peers lists it." } }, "unsupported"],
+    [{ status: 400, body: { error: "unknown_field", message: "askPerson isn't a field this route takes" } }, "unsupported"],
+    [{ status: 409, body: { error: "mirror_closed", message: "already done" } }, { ok: false, refused: true, why: "Core refused it (409 mirror_closed).", code: "mirror_closed" }],
+    [{ status: 400, body: { error: "mirror_words_differ", message: "A copy of x carries that ask's own words; the summary given differs. Leave it out." } }, { ok: false, refused: true, why: "Core refused it (400 mirror_words_differ).", code: "mirror_words_differ" }],
+    [taken(takenMessage(A, EARLIER))[0], { ok: false, refused: true, why: "Core refused it (409 mirror_taken).", code: "mirror_taken", taken: EARLIER }],
+    [taken(`${A} is already copied to the network.`)[0], { ok: false, refused: true, why: "Core refused it (409 mirror_taken).", code: "mirror_taken", taken: null }],
+    [taken(`${A} is already copied to the network by request ${A}. Retry …`)[0], { ok: false, refused: true, why: "Core refused it (409 mirror_taken).", code: "mirror_taken", taken: null }],
+    [taken(`${A} is already copied to the network by request ${EARLIER}0. Retry …`)[0], { ok: false, refused: true, why: "Core refused it (409 mirror_taken).", code: "mirror_taken", taken: null }],
+    [{ status: 503, body: { error: "hub_unavailable" } }, { unknown: true, id: req }]];
+  for (const [reply, want] of cases) {
+    replies.push(reply); const r = await n.askOwnPerson(args);
+    if (want === "unsupported") assert.equal(r.unsupported, true, JSON.stringify(reply)); else assert.deepEqual(r, want, JSON.stringify(reply));
+  }
+  assert.deepEqual(posts[0], { p: "/api/network/bindings/netb-1/requests", b: { askPerson: true, requestId: req, mirrorOf: A } }, "exactly these three");
+  assert.equal(posts.every((x) => Object.keys(x.b).length === 3), true);
+  assert.equal((await n.askOwnPerson({ ...args, mirrorOf: "nope" })).ok, false); assert.equal((await n.askOwnPerson({ requestId: req })).ok, false, "a copy names its card");
+  const ends = [[{ status: 200, body: { outcome: "withdrawn-here", already: true } }, { ok: true, id: req, outcome: "withdrawn-here", already: true }],
+    [{ status: 409, body: { error: "mirror_still_open" } }, { ok: false, why: "The card is still open here.", code: "mirror_still_open" }],
+    [{ status: 404, body: null }, "unsupported"], [{ status: 405, body: null }, "unsupported"],
+    [{ status: 404, body: { error: "request_not_found" } }, { ok: false, refused: true, why: "Core refused it (404 request_not_found).", code: "request_not_found" }],
+    [{ status: 503, body: { error: "hub_unavailable" } }, { unknown: true, id: req }]];
+  for (const [reply, want] of ends) { replies.push(reply); const r = await n.answeredElsewhere(req); if (want === "unsupported") assert.equal(r.unsupported, true); else assert.deepEqual(r, want); }
+  assert.deepEqual(posts.at(-1), { p: `/api/network/bindings/netb-1/requests/${req}/answered-elsewhere`, b: {} });
+});
+
+test("on the box's Work, a copy sent as a question to the person (Core's askPerson tags) is the mirror's bookkeeping too", async (t) => {
+  const w = core(t); await w.settle();
+  const tags = ["network-direction:outbound", "network-peer:your person", "network-hub-item:qitem-netout-x"];
+  assert.equal(workBookkeeping({ qitemId: mirrorIdOf(A, 1), sourceSession: BOUND, destinationSession: BOUND, tags }), "relay");
+  assert.equal(workBookkeeping({ qitemId: "qitem-20261223050000-dddddddddddddddd", sourceSession: BOUND, destinationSession: BOUND, tags }), null, "an agent's own ask stays work");
+});
+
+// History and the card's recorded line. Core records the network's answer on the card as a RELAY (closureReason relayed-answer; answers[]
+// carries { kind: "relayed-answer", channel: "network", network: { hubQitemId, answeredByName }, by }), with no answer row of the person's
+// own. `by` is the one registered person here with the network's name, else the binding's seat (crediting no one here). The card says it
+// was answered on the network, by whom; the person Core credited finds it in their History (from this Studio's own record of its copies), and
+// nobody else is credited. Only Core's own `network` field says "network": a relay whose channel merely says so is an ordinary relay.
+// The row is Core's own shape (that Core's queue routes: GET /api/queue/<id> serves answersForAsk's relays as they're journaled).
+import { handle as needsPlace, _resetNeedsCache } from "../server/places/needs.mjs";
+import { _resetAgents } from "../server/places/lib/context.mjs";
+import { toItem } from "../server/places/lib/items.mjs";
+import { recordedAnswerAttribution, endedWhoHtml } from "../web/places/work/view.mjs";
+import { choseWords } from "../web/places/needs/filters.mjs";
+import { toHtml } from "./browser/tpl-string.mjs";
+const AT = new Date(Date.now() - 3600_000).toISOString();
+const PEOPLE = [{ entityId: "owner", displayName: "Rosa Owner" }, { entityId: "sam", displayName: "Sam Lee" }, { entityId: "kai", displayName: "Kai Park" }];
+const netRelay = (by, name, extra = {}) => ({ kind: "relayed-answer", by, at: AT, recordedBy: BOUND, questionId: "day", channel: "network", text: "Saturday", optionId: "sat",
+  network: { hubQitemId: "qitem-netout-0123456789abcdef", answeredByName: name }, qitemId: "qitem-human-answer-25f22375f25fda17ac3b", ...extra });
+const answeredRow = (relay) => ({ qitemId: A, sourceSession: "advisor-lead@kernel", destinationSession: "owner@external", humanIntent: "decision", state: "done", closureReason: "relayed-answer",
+  summary: "Which opening day?", body: "x", humanQuestions: Q, humanAnswers: null, relayedAnswers: { relays: [relay], corrections: [], returnId: relay.qitemId },
+  resolution: "RELAYED answer", tags: [], tsCreated: AT, tsUpdated: AT, answers: [relay] });
+const WHO = { person: { entityId: "owner" }, people: PEOPLE.map((p) => ({ id: p.entityId, name: p.displayName })) };
+
+test("the card's recorded answer says \"network\" only from Core's own field, and by whom the network named, never the seat or the owner", () => {
+  // A relay whose channel says "network" but that Core didn't record (no network field: any relayer can write a channel): not "network".
+  const { network, ...forged } = netRelay("sam@external", "Sam Lee", { recordedBy: "rogue-agent@other-rig" });
+  const f = toItem(answeredRow(forged), { who: WHO });
+  assert.equal(f.ask.recorded.via, undefined); assert.doesNotMatch(recordedAnswerAttribution(f), /network/);
+  // Core's own relay for a person here: "on the network by Sam Lee".
+  const s = toItem(answeredRow(netRelay("sam@external", "Sam Lee")), { who: WHO });
+  assert.equal(s.ask.recorded.via, "network");
+  assert.match(recordedAnswerAttribution(s), /answered on the network by Sam Lee$/);
+  // The network's answerer is no one here: Core records the binding's seat with the network's name. The line names them, from the network.
+  const p = toItem(answeredRow(netRelay(BOUND, "Pat Doe")), { who: WHO });
+  assert.deepEqual([p.ask.recorded.via, p.ask.recorded.networkName], ["network", "Pat Doe"]);
+  const line = recordedAnswerAttribution(p);
+  assert.equal(line, "For Rosa Owner · answered on the network by Pat Doe", "the card was Rosa's; Pat answered it there"); assert.doesNotMatch(line, /someone|lead-agent|by you|as you/i);
+  assert.equal(recordedAnswerAttribution({ ask: { recorded: { via: "network", by: { kind: "unknown", address: BOUND }, networkName: "Pat Doe", text: "x" } } }), "on the network by Pat Doe");
+  assert.equal(recordedAnswerAttribution({ ask: { recorded: { via: "network", by: { kind: "unknown", address: BOUND }, text: "x" } } }), "on the network", "the network named no one: no name, never someone");
+  assert.equal(recordedAnswerAttribution({ ask: { recorded: { via: "network", by: { kind: "you" }, text: "x" } } }), "on the network by you", "the person's own answer, given there");
+  // Work's ended line and Needs you's "chose" line say the same.
+  assert.equal(toHtml(endedWhoHtml(p)).replace(/<[^>]+>/g, ""), "Pat Doe · answered on the network");
+  assert.equal(choseWords(p), "Pat Doe chose: Saturday");
+  // A two-question card answered on the network: one relay per question; the card's answer is both, in its questions' order
+  // (History once showed only "Paper").
+  const Q2 = [{ id: "crust", question: "Crust?", options: [{ id: "light", label: "Light" }, { id: "change", label: "Change" }] }, { id: "bag", question: "Bag?", options: [{ id: "paper", label: "Paper" }, { id: "none", label: "None" }] }];
+  const two = { ...answeredRow(netRelay("owner@external", "Rosa Owner")), humanQuestions: Q2,
+    answers: [netRelay("owner@external", "Rosa Owner", { questionId: "bag", optionId: "paper", text: "Paper" }), netRelay("owner@external", "Rosa Owner", { questionId: "crust", optionId: "change", text: "Change" })] };
+  assert.equal(toItem(two, { who: WHO }).ask.recorded.text, "Change, Paper");
+  // Relays from two different network answers aren't joined: the last stands.
+  const apart = { ...two, answers: [two.answers[0], netRelay("owner@external", "Rosa Owner", { questionId: "crust", text: "Change", network: { hubQitemId: "qitem-netout-ffffffffffffffff", answeredByName: "Rosa Owner" } })] };
+  assert.equal(toItem(apart, { who: WHO }).ask.recorded.text, "Change");
+  assert.equal(choseWords(s), "Sam Lee chose: Saturday");
+  assert.equal(toItem(answeredRow(netRelay(BOUND, "Pat\u0007  Doe ")), { who: WHO }).ask.recorded.networkName, "Pat Doe", "the name as plain words");
+});
+
+test("History: a card answered on the network is in the answering person's History and its own person's, never credited to anyone else", async (t) => {
+  const w = core(t); await w.settle();   // this Studio copied a card the "ask" way (History only then reads Core's copies)
+  t.after(() => { _resetAgents(); _resetNeedsCache(); });
+  const copy = { qitemId: mirrorIdOf(A, 1), state: "done", sourceSession: BOUND, destinationSession: BOUND, summary: "To your person via network hub: Which opening day?", tags: ["network-direction:outbound", "network-peer:your person"], tsUpdated: AT };
+  const history = async (/** @type {any} */ row, /** @type {any} */ viewer) => {
+    const { answers, ...listRow } = row;
+    const daemon = async (/** @type {string} */ p) => { const u = new URL(p, "http://d");
+      if (u.pathname === "/api/rigs") return { status: 200, body: [] };
+      if (u.pathname === "/api/team-operations/capabilities") return { status: 200, body: { capabilities: { "needs-me.read": "supported" } } };
+      if (u.pathname === "/api/attention") return { status: 200, body: { scope: "instance", items: [], sources: [{ source: "queue", state: "available" }] } };
+      if (u.pathname === "/api/gateway/connections") return { status: 200, body: { humans: PEOPLE } };
+      if (u.pathname === "/api/queue/list") {
+        return { status: 200, body: u.searchParams.get("destinationSession") === "owner@external" && u.searchParams.get("state") === "done" ? [listRow] : [] };
+      }
+      if (u.pathname === `/api/queue/${A}/transitions`) return { status: 200, body: [] };
+      if (u.pathname === `/api/queue/${A}`) return { status: 200, body: { ...row, answers } };
+      return { status: 404, body: null }; };
+    /** @type {any} */ (daemon).get = daemon; /** @type {any} */ (daemon).post = async () => ({ status: 500, body: null });
+    const r = { code: 0, body: /** @type {any} */ (null) };
+    _resetNeedsCache();
+    await needsPlace({ method: "GET", url: "http://x/api/places/needs/items?layer=decided", headers: {} }, {}, { path: "items", viewer, daemon,
+      cfg: { ...w.cfg, daemon: "http://f-mirror", daemonId: "daemon-mirror-01", roots: { work: w.cfg.dataDir } },
+      json: (/** @type {any} */ _r, /** @type {number} */ c, /** @type {any} */ b) => { r.code = c; r.body = b; return true; }, readBody: async () => "{}" });
+    assert.equal(r.code, 200); return r.body.items;
+  };
+  const people = PEOPLE.map((p) => ({ id: p.entityId, name: p.displayName }));
+  const owner = { owner: true, entityId: "owner", people }, sam = { entityId: "sam", people }, kai = { entityId: "kai", people };
+  // Answered on the network by Sam, a person here: Sam's History has it (a card for Rosa, answered by Sam); Rosa's has it as hers, by Sam.
+  const bySam = answeredRow(netRelay("sam@external", "Sam Lee"));
+  const own = await history(bySam, owner);
+  assert.deepEqual(own.map((/** @type {any} */ i) => i.id), [A], "in the card's person's History");
+  assert.equal(own[0].ask.recorded.via, "network");
+  assert.equal(recordedAnswerAttribution(own[0]), "For Rosa Owner · answered on the network by Sam Lee", "never \"as you\": Sam answered it, on the network");
+  const samSees = await history(bySam, sam);
+  assert.deepEqual(samSees.map((/** @type {any} */ i) => i.id), [A], "and in the answerer's own History, found from Core's copy");
+  assert.equal(recordedAnswerAttribution(samSees[0]), "For Rosa Owner · answered on the network by you");
+  assert.deepEqual((await history(bySam, kai)).map((/** @type {any} */ i) => i.id), [], "never anyone else's");
+  // Answered on the network by someone who's no one here: no one here is credited. Rosa's History (her card) says who the network named;
+  // nobody else's has it.
+  const byPat = answeredRow(netRelay(BOUND, "Pat Doe"));
+  const own2 = await history(byPat, owner);
+  assert.deepEqual(own2.map((/** @type {any} */ i) => i.id), [A]);
+  assert.equal(recordedAnswerAttribution(own2[0]), "For Rosa Owner · answered on the network by Pat Doe", "not Rosa's own answer, and not someone");
+  assert.notEqual(own2[0].ask.recorded.by?.kind, "you");
+  assert.deepEqual((await history(byPat, sam)).map((/** @type {any} */ i) => i.id), []);
+});
+
+// A new box's first questions come during setup, before its team has joined the network (once, two cards failed just before
+// the join, and the mirror waited MIRROR_RETRY_MS, spending an attempt each time).
 test("a card raised before the team joins its network goes at the first pass after the join: no attempt spent, no long wait, said once", async (t) => {
   // waiting, with Core's words for its last pass: still waiting (matched by a flag, never by its words).
   for (const before of ["none", "waiting", "waiting with Core's words"]) {
@@ -335,22 +684,22 @@ test("a card raised before the team joins its network goes at the first pass aft
     w.s.join = "joined"; w.later(3);
     const r = await w.pass();
     assert.deepEqual(r.mirrored, [A], before);
-    assert.deepEqual(w.asks().map((x) => [x.b.peer, x.b.requestId]), [[SEAT, mirrorIdOf(A, 1)]]);
+    assert.deepEqual(w.asks().map((x) => x.b), [{ askPerson: true, requestId: mirrorIdOf(A, 1), mirrorOf: A }]);
   }
 });
 
-test("a network connection that ended: nothing is sent and nothing is spent; it's said; the card goes once the team is on the network again", async (t) => {
+test("a network connection that ended (revoked) is still a refused attempt, tried again after MIRROR_RETRY_MS", async (t) => {
   const w = core(t, { items: [A] }); w.s.join = "ended";
   await w.settle();
-  assert.equal(w.asks().length, 0); assert.equal(rec(w, A).failed, undefined, "no attempt spent");
-  assert.ok(w.lines.some((l) => /weren't put on the network's Needs you/.test(l)));
+  assert.equal(rec(w, A).failed, 1);
+  assert.ok(w.lines.some((l) => /couldn't be put on the network's Needs you: This Studio's network connection isn't active/.test(l)));
   w.s.join = "joined"; w.later(3); await w.pass();
+  assert.equal(w.asks().length, 0, "not before MIRROR_RETRY_MS");
+  w.at(w.now() + MIRROR_RETRY_MS); await w.pass();
   assert.equal(w.asks().length, 1);
 });
 
 // The answer the mirror brought back reads as given on the network, by the network's one person, never as a declaration made here.
-import { toItem } from "../server/places/lib/items.mjs";
-import { recordedAnswerAttribution } from "../web/places/work/view.mjs";
 test("a card answered through the mirror reads 'answered on the network by <name>'; any other relay reads as before", () => {
   const AT = "2026-12-23T04:09:00.000Z", WHO = { person: { entityId: "sam" }, people: [{ id: "owner", name: "Rosa Owner" }, { id: "sam", name: "Sam Lee" }] };
   const relay = (channel) => ({ kind: "relayed-answer", by: "owner@external", at: AT, recordedBy: BOUND, questionId: "day", channel, text: "Saturday", optionId: "sat", qitemId: "qitem-human-answer-0123456789abcdef0123" });

@@ -372,9 +372,14 @@ export const systemRow = (row) => {
     // title named both: "Stuck sweep: unclaimed-backlog on <seat>, for its delegation parent <parent> (<n> row…)".
     || (backlog[1].includes("=>") && summary.startsWith(`Stuck sweep: unclaimed-backlog on ${backlog[1].split("=>")[0]}, for its delegation parent ${backlog[1].split("=>").slice(1).join("=>")} (`));
 };
+/** A relay Core recorded itself from a network hub's answer (relayed-answers.ts: `network: { hubQitemId, answeredByName }`, only on Core's
+ *  own network relays; the relayed-answer route refuses channel "network" from anyone else). @param {any} a */
+const networkRelay = (a) => a?.kind === "relayed-answer" && !!a.network && typeof a.network === "object" && typeof a.network.hubQitemId === "string" && !!a.network.hubQitemId;
 /** A relay this Studio's mirror wrote from a network copy's answer (needs-notify mirrorPass, channel "network-request"): given on the network,
  *  by the one person the network lists (the mirror files there only then). @param {any} a */
 const mirrorRelay = (a) => a?.kind === "relayed-answer" && a.channel === "network-request";
+/** The name the network showed for who answered, as words: no control characters, at most 120; "" when none. @param {unknown} n */
+const netName = (n) => (typeof n === "string" ? n.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) : "");
 /**
  * @param {any} row a Core queue row
  * @param {{ who?: Parameters<typeof classify>[1], refs?: (id: string, tags: string[]) => any, layer?: (id: string, row: any) => string }} [opts]
@@ -405,6 +410,11 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
   const assignee = out ? /** @type {const} */ ({ kind: "agent", address: "", name: out.to ?? "a network agent", rig: "", ...(out.toAddress ? { networkAddress: out.toAddress } : {}) })
     : classify(row.destinationSession, who);
   const lastAnswer = Array.isArray(row.answers) ? row.answers.at(-1) : null;
+  // One answer given in the network's Needs you comes back as one relay per question (Core's carryAnswerToAsk): the card's answer is all of
+  // them, in its questions' order ("Change, Paper"), never only the last question's.
+  const netParts = networkRelay(lastAnswer) ? row.answers.filter((a) => networkRelay(a) && a.network.hubQitemId === lastAnswer.network.hubQitemId && typeof a.text === "string") : [];
+  const order = (a) => { const i = Array.isArray(row.humanQuestions) ? row.humanQuestions.findIndex((x) => x?.id === a.questionId) : -1; return i < 0 ? Infinity : i; };
+  const recordedText = netParts.length > 1 ? [...netParts].sort((x, y) => order(x) - order(y)).map((a) => a.text.trim()).filter(Boolean).join(", ") : lastAnswer?.text;
   const delegated = row.delegatedDecision;
   return {
     id: row.qitemId,
@@ -447,11 +457,15 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
       // What the asking agent proposed for the decision record ('Decision title:' / 'Standing:' lines); the card prefills it.
       ...(row.humanIntent !== "update" ? { proposal: proposalOf(row.humanDetail, row.body) } : {}),
       recorded: lastAnswer && typeof lastAnswer.text === "string" ? {
-        text: lastAnswer.text, at: typeof lastAnswer.at === "string" ? lastAnswer.at : null,
+        text: recordedText, at: typeof lastAnswer.at === "string" ? lastAnswer.at : null,
         by: classify(lastAnswer.by, who), provenance: lastAnswer.recordedIdentity?.provenance ?? null,
         reply: typeof lastAnswer.qitemId === "string" && ID.test(lastAnswer.qitemId) ? lastAnswer.qitemId : null,   // its own reply row
-        // An answer this Studio's mirror brought back from the network's Needs you (channel "network-request"): said as given on the network.
-        ...(mirrorRelay(lastAnswer) ? { via: "network" } : {}),
+        // An answer given in the network's Needs you, which Core itself recorded on the card (its relay's own `network` field, which no
+        // relayer can set): said as given on the network, by whom; when Core credited no one here (the binding's seat), the name the network
+        // showed beside it (networkName), never "someone" and never the card's own person. An answer this Studio's mirror brought back the
+        // seat way (channel "network-request") reads as given on the network too.
+        ...(networkRelay(lastAnswer) ? { via: "network", ...(netName(lastAnswer.network.answeredByName) ? { networkName: netName(lastAnswer.network.answeredByName) } : {}) }
+          : mirrorRelay(lastAnswer) ? { via: "network" } : {}),
       } : null,
     },
     delegatedDecision: delegated && typeof delegated.decidedBy === "string" ? {

@@ -10,7 +10,7 @@ import nodePath from "node:path";
 import { windowOf } from "./lib/window.mjs";
 import machinesPlace, { UNNAMED_MACHINE } from "./machines.mjs";
 import { askedAlready, signinAskFolded } from "./recovery.mjs";
-import { answerOfRow, mailsOf, seatCopies } from "./needs-notify.mjs";
+import { answerOfRow, askCopies, mailsOf, seatCopies } from "./needs-notify.mjs";
 import { coversOf, fieldsOf, LIMITS as WS_LIMITS, SEAT as WS_SEAT } from "./lib/workstreams.mjs";
 import { keptOn, readStreams, publishStreams } from "./lib/press-streams.mjs";
 import { pressDir } from "./lib/press.mjs";
@@ -919,7 +919,11 @@ export async function handle(req, res, args) {
       let own; try { own = await daemon(`/api/queue/list?${new URLSearchParams({ sourceSession: me, tag: "human-answer", sort: "updated", limit: String(HISTORY_MAX), ...since })}`); } catch { own = null; }
       const ownRows = own?.status === 200 && Array.isArray(own.body) ? own.body.filter((r) => r?.sourceSession === me && Array.isArray(r.tags) && r.tags.includes("human-answer")) : [];
       if (own && own.status !== 200) extra = { ...extra, answeredForUnread: true };
-      const cands = [...new Set([...ownRows.map((r) => (typeof r.replyTo === "string" && r.replyTo) || (r.tags.find((t) => typeof t === "string" && t.startsWith("reply-to:")) ?? "").slice(9))])].filter((id) => ID.test(id) && !seen.has(id));
+      const cands = [...new Set([...ownRows.map((r) => (typeof r.replyTo === "string" && r.replyTo) || (r.tags.find((t) => typeof t === "string" && t.startsWith("reply-to:")) ?? "").slice(9)),
+        // And the box cards answered in the network's Needs you: Core records that answer on the card itself, as a relay (no answer row of
+        // the person's own to find it by). Found from this Studio's own record of the cards it copied the "ask" way; each is kept below only
+        // when Core's recorded answer is this person's, never from Studio's own record of who answered.
+        ...askCopies(cfg)])].filter((id) => ID.test(id) && !seen.has(id));
       const fkey = (id) => [cfg?.dataDir, cfg?.daemon, c.daemonId, id].map((x) => x ?? "").join("\n");
       const known = (id) => { const e = followed.get(fkey(id)); return e && Date.now() - e.at < FOLLOW_TTL ? e.row : null; };
       const forOthers = [];

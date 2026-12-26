@@ -1326,7 +1326,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // its question (300), several are up to 11 lines of "<name>\t<question>" (a 120-character cap refused owner notices with longer questions).
     && b.summary.length <= (personNotice(b.peer) ? OWNER_NOTICE_SUMMARY_MAX : 120);
   // A person's answer given on the network to a box question mirrored there (needs-notify mirrorPass): Core's relayed answer, exactly
-  // { attributedTo: <that person>@external, channel: "network-request", text, questionId?, optionId?, answeredAt? }, on one queue item.
+  // { attributedTo: <that person>@external, channel: "network-request", text, questionId?, optionId?, answeredAt? }, on one queue item
+  // (the older Core's way; a Core with askPerson records the network's answer itself, and keeps "network" for that).
   // actor: the bound seat that relays it (Core records a relay's writer; with no session header, its body claim, verified as Core does).
   const RELAY_FIELDS = new Set(["attributedTo", "channel", "text", "questionId", "optionId", "answeredAt", "actor"]);
   const relayedAnswer = (p, b) => /^\/api\/queue\/qitem-[A-Za-z0-9-]{8,80}\/relayed-answer$/.test(p) && !!b && typeof b === "object"
@@ -1336,9 +1337,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && ["questionId", "optionId"].every((k) => b[k] === undefined || (typeof b[k] === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(b[k])))
     && (b.answeredAt === undefined || (typeof b.answeredAt === "string" && Number.isFinite(Date.parse(b.answeredAt))))
     && typeof b.actor === "string" && /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}$/.test(b.actor);
+  // A box card's copy on the network, as a question to this machine's own person (needs-notify mirrorPass through core.mjs askOwnPerson;
+  // Core's askPerson with mirrorOf): Core's POST /api/network/bindings/<id>/requests, exactly { askPerson: true, requestId, mirrorOf }, no
+  // peer and no words. Core builds the copy's summary, body and questions from the card itself (it refuses different words), so nothing
+  // from here can say something the card doesn't.
+  const ASK_PERSON_FIELDS = JSON.stringify(["askPerson", "mirrorOf", "requestId"]);
+  const askOwnPersonWrite = (p, b) => /^\/api\/network\/bindings\/[A-Za-z0-9._-]{1,80}\/requests$/.test(p) && !!b && typeof b === "object" && !Array.isArray(b)
+    && JSON.stringify(Object.keys(b).sort()) === ASK_PERSON_FIELDS && b.askPerson === true
+    && typeof b.requestId === "string" && /^qitem-[0-9]{14}-[0-9a-f]{16}$/.test(b.requestId) && typeof b.mirrorOf === "string" && /^qitem-[A-Za-z0-9-]{8,80}$/.test(b.mirrorOf);
+  // Its network copy closed from Core's own record once that box card closed here (core.mjs answeredElsewhere): Core's POST
+  // /api/network/bindings/<id>/requests/<request id>/answered-elsewhere, with an empty body (Core takes no words or answerer from here).
+  const answeredElsewhereWrite = (p, b) => /^\/api\/network\/bindings\/[A-Za-z0-9._-]{1,80}\/requests\/qitem-[0-9]{14}-[0-9a-f]{16}\/answered-elsewhere$/.test(p)
+    && !!b && typeof b === "object" && !Array.isArray(b) && Object.keys(b).length === 0;
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body) && !askOwnPersonWrite(p, body) && !answeredElsewhereWrite(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;

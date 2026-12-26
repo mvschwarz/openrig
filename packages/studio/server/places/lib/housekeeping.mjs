@@ -64,7 +64,8 @@ export function workBookkeeping(row, who = {}) {
     && tags.some((t) => t.startsWith("network-peer:person:"))) return "relay";
   // The network copy of one of the box's questions (needs-notify mirrorPass, by its own request id): the box's card is the question, here
   // and on the network; this outbound row only records that it went. A request a team agent sends a person's seat itself stays work.
-  if (tags.includes("network-direction:outbound") && tags.some((t) => PERSON_PEER.test(t)) && isMirrored(id)) return "relay";
+  // A copy sent as a question to the bound seat's own person (Core's askPerson: tagged network-peer:your person) is the same bookkeeping.
+  if (tags.includes("network-direction:outbound") && (tags.some((t) => PERSON_PEER.test(t)) || tags.includes("network-peer:your person")) && isMirrored(id)) return "relay";
   if (tags.includes("studio-correction") && String(row.summary ?? "").startsWith("Not right: ")) return "correction";
   return null;
 }
