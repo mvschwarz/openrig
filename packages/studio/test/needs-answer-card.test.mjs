@@ -475,6 +475,8 @@ async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAns
   await needs.main(e, route, ctx, signal);
   // Then the next question's answer, which may close the ask (thenAnswer: Core's reply to it).
   if (thenAnswer) {
+    // The box shows what the card kept for it (the draft), as a redraw puts it back.
+    box.value = readDraft(it)?.text ?? "";
     await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q2", o: "now" } }) } });
     const next = e.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: it.id } }) } });
     for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r));
@@ -514,13 +516,19 @@ test("words that landed leave the box; words typed while the answer was on its w
   assert.equal(newer.box, "And tell the team on Monday.", "newer words are kept");
 });
 
-test("words that didn't go stay on the card, with Copy, after the next answer, and on its receipt when that answer closes the ask", async () => {
-  const dropped = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
-  const open = await partialWithWords("ask-partial-then", dropped, { thenAnswer: (it) => ({ ok: false, outcome: "refused", why: "OpenRig didn't take that answer." }) });
+const droppedQ1 = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
+test("words that didn't go stay on the card, with Copy, after the next answer replaces its status", async () => {
+  const open = await partialWithWords("ask-partial-then", droppedQ1, { thenAnswer: () => ({ ok: false, outcome: "refused", why: "OpenRig didn't take that answer." }) });
   assert.equal(open.posts.length, 2);
+  assert.ok(!("text" in open.posts[1]) && !("textFor" in open.posts[1]), "the next answer carries no words: the card kept them");
   assert.ok(open.html.includes(ANSWER_WORDS.wordsDropped), "still said on the open card");
   assert.match(open.html, /data-copy="Only after the review\.">/, "still with Copy");
-  const closed = await partialWithWords("ask-partial-closed", dropped, { thenAnswer: (it) => ({ ok: true, outcome: "recorded", item: { ...it, open: false, ask: { ...it.ask, answers: { q1: "yes", q2: "now" } } } }) });
+});
+
+test("words that didn't go move to the receipt, with Copy, when a later answer closes the ask", async () => {
+  const closed = await partialWithWords("ask-partial-closed", droppedQ1, { thenAnswer: (it) => ({ ok: true, outcome: "recorded", item: { ...it, open: false, ask: { ...it.ask, answers: { q1: "yes", q2: "now" } } } }) });
+  assert.equal(closed.posts.length, 2);
+  assert.ok(!("text" in closed.posts[1]) && !("textFor" in closed.posts[1]), "the closing answer carries no words: only the card kept them");
   assert.match(closed.html, /data-answered-line/);
   assert.ok(closed.html.includes(ANSWER_WORDS.wordsDropped), "on the receipt");
   assert.match(closed.html, /data-copy="Only after the review\.">/, "with Copy");
