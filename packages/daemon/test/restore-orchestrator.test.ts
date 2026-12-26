@@ -5438,6 +5438,58 @@ describe("RestoreOrchestrator", () => {
     expect(running).toHaveLength(1);
   });
 
+  // OpenRig's own kernel agents come back with the computer: a whole-rig restore (the one a daemon start runs for a kernel it found
+  // down) starts one fresh, with its saved startup files and actions, when its runtime itself finds no conversation to resume.
+  // Left at a shell, the kernel's queue worker never runs again. Any other rig's seat in the same case still waits for a decision.
+  it.each([
+    ["kernel", "fresh-primed", 2],
+    ["test-rig", "awaiting-decision", 1],
+  ] as const)("a whole-rig restore of %s whose seat's conversation is missing: %s", async (rigName, status, launches) => {
+    const token = "00000000-0000-4000-8000-00000000c0de";
+    const rig = rigRepo.createRig(rigName);
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run(`pod-${rigName}-qw`, rig.id, "Queue");
+    const node = rigRepo.addNode(rig.id, "queue.worker", { runtime: "claude-code", podId: `pod-${rigName}-qw` });
+    const session = sessionRegistry.registerSession(node.id, `queue-worker@${rigName}`);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", token, "scrape");
+    const role = { path: "role.md", absolutePath: "/tmp/openrig-kernel-fresh-role.md", ownerRoot: "/tmp", deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] };
+    const action = { type: "send_text", value: "the queue worker's role text", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true };
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, ?, 'claude-code')")
+      .run(node.id, JSON.stringify([role]), JSON.stringify([action]));
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const deliverStartup = vi.fn(async () => ({ delivered: 0, failed: [] }));
+    const adapter = { runtime: "claude-code", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup, checkReady: vi.fn(async () => ({ ready: true })), launchHarness };
+    const tmux = mockTmux();
+    const result = await createOrchestrator({ tmux, listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(launches);
+    expect(launchHarness.mock.calls[0]![1].resumeToken).toBe(token);
+    const nodeResult = result.result.nodes.find((n) => n.nodeId === node.id)!;
+    expect(nodeResult.status).toBe(status);
+    const said = "queue.worker is one of OpenRig's own kernel agents, and its runtime found no conversation to resume, so it was started fresh with its startup files.";
+    if (rigName === "kernel") {
+      expect(launchHarness.mock.calls[1]![1].resumeToken).toBeUndefined();
+      expect(nodeResult.error).toBeUndefined();
+      expect(result.result.warnings).toContain(said);
+      const delivered = deliverStartup.mock.calls.flatMap((call) => (call as unknown as [Array<{ path: string }>])[0].map((file) => file.path));
+      expect(delivered).toContain("role.md");
+      expect(vi.mocked(tmux.sendText).mock.calls.map((call) => call[1])).toContain("the queue worker's role text");
+      expect(db.prepare("SELECT status FROM sessions WHERE node_id = ? AND status = 'running'").all(node.id)).toHaveLength(1);
+    } else {
+      expect(result.result.warnings).not.toContain(said);
+      expect(result.result.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("started fresh")]));
+    }
+  });
+
   // #4527: that fresh start gets the seat's saved startup context, as a fresh launch of it would. Its resume replayed none of
   // it, and a seat that never started never received it.
   it("the fresh start of a never-started seat gets its saved startup files and actions, which its resume replayed none of", async () => {
