@@ -38,8 +38,10 @@ test("no conversation yet: the tab says why with the one useful action, and the 
   assert.match(h, /<a class="or-link" href="\/agents\/lead%40harbor\?tab=term">Open its terminal →<\/a>/);
   assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "not-running", capabilities: { conversation: false, terminal: false } }), ctx))), /lead isn't running, so there's no conversation to show/);
   assert.doesNotMatch(toHtml(convWhyTpl(lead({ conversationWhy: "not-running", capabilities: { conversation: false, terminal: false } }), ctx)), /Open its terminal/, "no Terminal: no link to one");
+  assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record", app: "pi" }), ctx))), /lead's app \(pi\) keeps no conversation Studio can show/);
+  assert.doesNotMatch(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record", app: "pi" }), ctx))), /couldn't be read|can't confirm/, "an unsupported runtime is said as such, never as a provenance failure");
   assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record" }), ctx))), /lead's app keeps no conversation Studio can show/);
-  assert.match(unent(toHtml(convWhyTpl(lead({}), ctx))), new RegExp(CONV_WHY.unknown("lead").replace(/[.']/g, ".")), "an older host sends no reason");
+  assert.match(unent(toHtml(convWhyTpl(lead({}), ctx))), new RegExp(CONV_WHY.unknown({ name: "lead" }).replace(/[.']/g, ".")), "an older host sends no reason");
 });
 
 test("a network agent gets Conversation, Work and About, never a Terminal", () => {

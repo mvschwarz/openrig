@@ -7,9 +7,9 @@ const M = globalThis.marked;
 // The same places as a Press page's frame (server/places/lib/press-read.mjs, the registry's places), so a post and a page link the same.
 export const STUDIO_PATH = /^\/(?:home|needs|work|agents|people|files|apps|accounts|settings)(?=[/?#]|$)[^\s\\]*$/;
 // studioFallback (an agent's text: Needs you's card body, Work's How it ended) links only addresses a place really opens: a Work item or
-// decision, a Needs you ref, an app, an agent, a Press piece. Any other path that isn't a file reads "(not available)", never a dead Studio
+// decision, a code result's change (/work/change/<repo>@<base>..<revision>), a Needs you ref, an app, an agent, a Press piece. Any other path that isn't a file reads "(not available)", never a dead Studio
 // page (e.g. /home/ubuntu/app/report.md used to link Home's "nothing at this address").
-export const FALLBACK_PATH = /^\/(?:work\/(?:item|decision)\/[A-Za-z0-9][\w.:-]{0,160}|needs(?:\/[A-Za-z0-9][\w-]{0,160})?(?:\?ref=[\w#-]{1,40})?|apps\/[A-Za-z0-9][\w-]{0,80}|agents\/[^\s/?#]{1,200}|home\/\d{4}-\d{2}-\d{2}(?:\/(?:front-page|journals\/[\w-]{1,80}|posts\/[\w.-]{1,120}))?)(?:[?#][^\s\\]*)?$/;
+export const FALLBACK_PATH = /^\/(?:work\/(?:item|decision)\/[A-Za-z0-9][\w.:-]{0,160}|work\/change\/[A-Za-z0-9][\w.\/-]{0,200}@(?:[0-9a-f]{7,64}\.\.)?[0-9a-f]{7,64}|needs(?:\/[A-Za-z0-9][\w-]{0,160})?(?:\?ref=[\w#-]{1,40})?|apps\/[A-Za-z0-9][\w-]{0,80}|agents\/[^\s/?#]{1,200}|home\/\d{4}-\d{2}-\d{2}(?:\/(?:front-page|journals\/[\w-]{1,80}|posts\/[\w.-]{1,120}))?)(?:[?#][^\s\\]*)?$/;
 /** One app in Apps (/apps/<id>): a Studio link wherever a lead's Markdown is drawn (Conversation, Needs you, Work), since the hand-over
  *  skill tells leads to link what they made this way. No file path starts with /apps/, so it never shadows a file. */
 export const APP_PATH = /^\/apps\/[a-z0-9][a-z0-9-]{0,63}(?:[/?#][^\s\\]*)?$/;

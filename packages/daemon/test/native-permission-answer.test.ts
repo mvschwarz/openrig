@@ -577,6 +577,23 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
   });
 
+  // A route that names a seat (a front door's own seat) makes the ask a task for that seat, not a card in Needs you, so it
+  // isn't told the card exists: it asks its person, as it does without Studio.
+  it("with Studio ready, a route that names a seat isn't told the prompt is a card: it asks its person", async () => {
+    const f = fixture({ people: [], studioUrl: "http://127.0.0.1:35701" });
+    // The front door's own seat, a seat of the team, as the route, as a front door's create records it (basis caller).
+    const rigId = (f.db.prepare("SELECT id FROM rigs WHERE name = 'perm-rig'").get() as { id: string }).id;
+    const frontNode = new RigRepository(f.db).addNode(rigId, "front.door", { runtime: "claude-code" });
+    new SessionRegistry(f.db).registerSession(frontNode.id, "front-door@perm-rig");
+    const work = await f.queueRepo.create({ sourceSession: "front-door@perm-rig", destinationSession: SEAT, body: "Update the docs",
+      returnRoute: "front-door@perm-rig", returnRouteBasis: "caller", nudge: false });
+    f.queueRepo.update({ qitemId: work.qitemId, actorSession: SEAT, state: "in-progress" });
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    expect(ask.destinationSession).toBe("front-door@perm-rig");
+    expect(ask.body).not.toContain("Studio's Needs you already shows this prompt");
+    expect(ask.body).toContain("Ask your person, showing them the action above, unless they've already told you how to handle actions like it.");
+  });
+
   it("with Studio behind a sign-in door, links its Needs you at the door's address with no local-only warning", async () => {
     const f = fixture({ people: [], studioUrl: "https://studio.example.com" });
     await f.routedWork();
