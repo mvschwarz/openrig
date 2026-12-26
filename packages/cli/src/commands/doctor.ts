@@ -10,6 +10,7 @@ import { DaemonClient, ForeignLocalDaemonError, formatDaemonHostForUrl } from ".
 import { ConfigStore } from "../config-store.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { buildWritableHomeCheck } from "../system-preflight.js";
+import { sqliteBinaryCheck, type SqliteOpenResult } from "../sqlite-binary-check.js";
 import {
   CMUX_SETTINGS_DISCLOSURE_PATH,
   isCmuxSocketControlCompatible,
@@ -58,6 +59,8 @@ export interface DoctorDeps {
   callerUid?: number | null;
   /** How long each part of /healthz and the cmux status response may take (default 2000 ms). */
   ownerReportTimeoutMs?: number;
+  /** Opens an in-memory database with the CLI's better-sqlite3 (default: in a child process, with check-abi.mjs's probe). */
+  openSqlite?: () => Promise<SqliteOpenResult & { missingPackage?: true; unchecked?: string }>;
   /**
    * Build B — path to a rig spec to check against the RUNNING rig of the same name (`--spec`).
    *
@@ -450,6 +453,9 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
     return { name: "daemon_exposure", status: exposure.status, message: exposure.message, ...(exposure.fix ? { fix: exposure.fix } : {}) };
   }));
   asyncChecks.push(portCheck.then(() => terminalServerCheck(healthBody)));
+  // The SQLite binary, which an installer that skips the postinstall check never checked. It starts a Node process, so it
+  // waits for the port read, whose daemon reads are timed.
+  asyncChecks.push(portCheck.then(() => sqliteBinaryCheck(deps.openSqlite, deps.platform)));
   asyncChecks.push(buildSpecConformanceCheck(deps));
 
   return { checks, portCheck, asyncChecks };
