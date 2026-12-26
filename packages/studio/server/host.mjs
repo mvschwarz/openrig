@@ -1142,6 +1142,10 @@ export function deliveredBlocks(text, { person = null } = {}) {
   return out;
 }
 
+/** Live's viewer read: at most this long, so the open requests never wait on a slow people read. */
+const LIVE_VIEWER_MS = 2_000;
+/** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
+const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
 export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
@@ -1889,6 +1893,24 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return actorOf(req);
   };
   const personId = async (req) => (await personOf(req)).id;
+  // Live's viewer ("waiting on you" is the person looking): their person address and every person's name by address, so a
+  // request to someone else reads "waiting on Maya". With no one registered, this machine's one person is the viewer of every person
+  // request (Core's unattributed view); with people registered but none resolved for this browser, the viewer is unknown: neutral words.
+  // One short budget for all of it (LIVE_VIEWER_MS): the open requests never wait on a slow people read; the read goes on and fills the
+  // cache for next time. A list that can't be read is an unknown viewer at once (its null isn't cached, so resolving the person would read it
+  // twice more); a list read is cached, and the pick, the config person and the only person resolve from it.
+  const liveViewer = (req) => soonOr(liveViewerOf(req), LIVE_VIEWER_MS, { viewer: { known: false }, people: {} });
+  const liveViewerOf = async (req) => {
+    let list = null, id = null;
+    try { list = await humans(); if (!Array.isArray(list)) return { viewer: { known: false }, people: {} }; id = await personId(req); } catch { return { viewer: { known: false }, people: {} }; }
+    // People the config hides (routing-only) are never published; whether anyone is registered still counts them.
+    const hidden = new Set(cfg.hiddenPeople ?? []);
+    const people = Object.fromEntries(list.filter((h) => !hidden.has(h.id)).map((h) => [`${h.id}@external`, h.name || h.id]));
+    // No one registered (a configured person who isn't registered included): the machine's one person.
+    if (list.length === 0) return { viewer: { known: true, everyone: true }, people };
+    const me = id && !hidden.has(id) && list.some((h) => h.id === id) ? `${id}@external` : null;
+    return { viewer: me ? { known: true, address: me, name: people[me] ?? null } : { known: false }, people };
+  };
   const actorId = async (req) => (await actorOf(req)).id;
   // The place servers: server/places/<id>.mjs, loaded once; a missing file is simply no server for that place.
   const placeServer = new Map();
@@ -1999,12 +2021,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       ...(stale.has(a.seat.split("@")[1]) ? { readAt: stale.get(a.seat.split("@")[1]) } : {}),
       state: ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
       // Agents wall: Core's terminal needs only the seat's session, not a Chat record, so a running agent without one
-      // (Pi) still has its own Terminal.
-      capabilities: { conversation: !!(a.available && a.conversation), terminal: !!a.available, work: true, requests: false },
-      // Why there's no Conversation, so the tab says so instead of vanishing: not running; a runtime
-      // whose conversation Studio can't read (no record, e.g. Pi); or its conversation isn't recorded yet (Core records the resume token
-      // after launch, a Codex one sometimes only at its next snapshot).
-      ...(a.available && a.conversation ? {} : { conversationWhy: !a.available ? "not-running" : CHAT_RUNTIMES.has(a.runtime) ? "pending" : "no-record" }),
+      // (Pi) still has its own Terminal. #5102: a Conversation is offered only for a runtime whose conversation box-chat can
+      // read (CHAT_RUNTIMES): a Pi seat carries a resume token, but a token alone doesn't make its conversation readable here,
+      // so the tab says why instead of offering a read that can only fail.
+      capabilities: { conversation: !!(a.available && a.conversation && CHAT_RUNTIMES.has(a.runtime)), terminal: !!a.available, work: true, requests: false },
+      // Why there's no Conversation, so the tab says so instead of vanishing: not running; a runtime whose conversation
+      // Studio can't read (no record — e.g. Pi, even one holding a resume token); or a chat runtime whose conversation isn't
+      // recorded yet (Core records the resume token after launch, a Codex one sometimes only at its next snapshot).
+      ...(a.available && a.conversation && CHAT_RUNTIMES.has(a.runtime) ? {} : { conversationWhy: !a.available ? "not-running" : CHAT_RUNTIMES.has(a.runtime) ? "pending" : "no-record" }),
     })) };
   };
 
@@ -2751,7 +2775,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (p === "/api/live/stream" && req.method === "GET") return serveLive(req, res, live);
     if (p === "/api/live/usual" && req.method === "GET") { const r = await liveReads.usual(); return json(res, r.status, r.body); }
     if (p === "/api/live/page" && req.method === "GET") { const r = await liveReads.page(new URL(req.url, "http://studio").searchParams); return json(res, r.status, r.body); }
-    if (p === "/api/live/open" && req.method === "GET") { const r = await liveReads.open(); return json(res, r.status, r.body); }
+    if (p === "/api/live/open" && req.method === "GET") {
+      const r = await liveReads.open();
+      return json(res, r.status, r.status === 200 && r.body && typeof r.body === "object" ? { ...r.body, ...(await liveViewer(req)) } : r.body);
+    }
     if (p === "/api/live/stuck" && req.method === "GET") { const r = await liveReads.stuck(); return json(res, r.status, r.body); }
     if (p === "/api/live/seen" && req.method === "GET") return json(res, 200, liveReads.seen());
     if (p === "/api/live/seen" && req.method === "PUT") {

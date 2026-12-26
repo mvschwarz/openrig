@@ -217,7 +217,12 @@ For an artifact subject, `rig proof judge --subject artifact:artifacts/page.html
 captures a SHA-256 of that whole file under the selected project root. Absolute
 paths inside that root also work. The receipt's optional `subjectHash` records
 the project-relative file and digest; callers do not supply it. Every
-proof read recomputes `subjectCoverage` for the item's and each judge's latest
+new capture leaves an explicit or inherited subject pathname with a literal `..`
+segment unhashed. Evidence keeps its normal relative-path resolution; a stored
+subject ref inferred from evidence uses that evidence's canonical pathname.
+When a correction supplies no subject and the preceding receipt has no subject
+hash, it also records no hash; an explicit subject can establish a new baseline.
+Every proof read recomputes `subjectCoverage` for the item's and each judge's latest
 receipt: `covered`, `changed`, `missing`, `unknown` (unreadable or recorded for a different scope), or `not-recorded`
 (no baseline, including older receipts and non-file subjects). A subject outside
 the project is not read. Failure to hash a subject never prevents recording a
@@ -250,9 +255,10 @@ workflow file, `project.yaml` for a project profile, `mission.yaml` for mission
 steps (extend, override or legacy), or `slice.yaml` for slice execution steps.
 Compilation resolves each step's paths at that boundary; inherited profile
 steps retain their project base when a mission extends them.
-Slice execution uses the shared acceptance validator only when `proof_subject`
-is declared. Without it, slice acceptance keeps its existing unchecked copy;
-standalone, project-profile and mission workflow validation stays unchanged.
+All authored acceptance contracts share the required candidate, verdicts and
+evidence_ref check. The same check validates `proof_subject` when declared.
+Slice contracts without `proof_subject` keep extra keys allowed; standalone,
+project-profile, mission workflow and opted-in slice contracts reject them.
 
 The instance's `scope.stepSlices` selects the slice under its recorded mission
 source first; `proof_subject.scope` is only a fallback for steps without that
@@ -260,8 +266,9 @@ binding, including ordinary workflows. The subject must resolve within that
 slice's owning project. A non-slice directory, missing readable proof contract,
 unresolved ref, missing scope binding, unreadable ledger or invalid slice read
 reports `unknown`, never a positive result or an assertion that no judgments exist.
-A bound member's real directory must still match its recorded member path;
-a changed location reports unknown even when it remains within the mission.
+A bound member's real directory and `slice.yaml` must still match their recorded
+paths; a missing or linked manifest, or a changed location, reports unknown even
+when it remains within the mission.
 
 The existing workflow projection response and frontier inspection add
 `proofSubject` only for an opted-in step. The read reuses that slice's readiness:

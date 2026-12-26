@@ -467,7 +467,9 @@ export function recordJudgment(missionsRoot: string, input: JudgeInput, actor: s
   const latest = receipts.filter(r => r.itemId === item.id).at(-1);
   if (input.expectedRevision !== item.revision || input.expectedPrevious !== (latest?.id ?? null)) throw new JudgmentError("revision_conflict", "Item or correction changed; inspect rig proof show and judge the current evidence", 409);
   // Keep the inferred/inherited hash's named path; receipt refs and retry intent stay canonical.
-  const subjectHash = captureSubject(root, !input.subject && item.judgment?.subjectHash
+  const skipSubjectHash = subject.ref.split("#", 1)[0]!.split(/[\\/]/).includes("..")
+    || (!input.subject && item.judgment !== null && !item.judgment.subjectHash);
+  const subjectHash = skipSubjectHash ? undefined : captureSubject(root, !input.subject && item.judgment?.subjectHash
     ? { ...subject, ref: item.judgment.subjectHash.ref }
     : !input.subject && !item.judgment && input.evidence?.length
       ? { kind: "artifact", ref: namedEvidenceFile(root, dir, parseAddress(input.evidence[0]!).ref) } : subject);

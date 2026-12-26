@@ -102,6 +102,26 @@ describe("workflow acceptance proof subject (advisory)", () => {
     expect(result.proofSubject).toMatchObject({ state: "covered", scope: f.slice, judgment: original });
   });
 
+  it.each(["review", "TRI.1.0.0.1"])("retains a bound subject when a sibling depends on %s", async dependency => {
+    const f = fixture(), missionPath = join(f.mission, "mission.yaml"), sibling = join(f.mission, "slices/02-check");
+    f.write(join(f.slice, "SPEC.md"), "---\nid: TRI.1.0.0.1\n---\n## Proof contract\n- [ ] The page is usable.\n");
+    f.write(join(f.slice, "slice.yaml"), { kind: "slice", metadata: { id: "review", status: "active" },
+      composition: { mission: "../../mission.yaml" }, execution: { actor_role: "reviewer", preferred_targets: ["judge@rig"],
+        allowed_exits: ["done"], acceptance: { ...f.acceptance, proof_subject: { ref: f.page } } } });
+    f.write(join(sibling, "slice.yaml"), { kind: "slice", metadata: { id: "check", status: "active" },
+      composition: { mission: "../../mission.yaml" }, execution: { actor_role: "reviewer", preferred_targets: ["judge@rig"],
+        allowed_exits: ["done"], depends_on: [dependency] } });
+    f.write(missionPath, { kind: "mission", metadata: { name: "trial", status: "active" }, composition: { slices: [
+      { ref: "slices/01-build/slice.yaml", order: 1, active: true }, { ref: "slices/02-check/slice.yaml", order: 2, active: true }] } });
+    const original = f.judge().judgment;
+    const run = await f.runtime.instantiateLifecycle({ missionPath, operationKey: "dependency-proof",
+      rootObjective: "Review", createdBySession: "owner@rig" });
+    const expected = { state: "covered", scope: f.slice, judgment: original };
+    expect(f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject).toMatchObject(expected);
+    expect((await f.project(run)).proofSubject).toMatchObject(expected);
+    expect(f.runtime.trailLog.listForInstance(run.instance.instanceId)).toHaveLength(1);
+  });
+
   it.each(["nested/slices", "work"])("reads the recorded member under %s instead of rebuilding its path", async location => {
     const f = fixture(), slice = join(f.mission, location, "01-build"), missionPath = join(f.mission, "mission.yaml");
     fs.mkdirSync(dirname(slice), { recursive: true }); fs.renameSync(f.slice, slice);
@@ -157,6 +177,24 @@ describe("workflow acceptance proof subject (advisory)", () => {
     expect({ inspected, projected }).toMatchObject({ inspected: { state: "unknown", judgment: null },
       projected: { instance: { status: "completed" }, proofSubject: { state: "unknown", judgment: null } } });
     expect(reads.mock.calls.some(([file]) => file === ledger)).toBe(false);
+  });
+
+  it.each(["linked", "missing"])("reports a %s bound manifest as unknown before reading proof", async mode => {
+    const f = fixture(), manifest = join(f.slice, "slice.yaml");
+    f.write(manifest, { kind: "slice", metadata: { id: "review", status: "active" }, composition: { mission: "../../mission.yaml" },
+      execution: { actor_role: "reviewer", preferred_targets: ["judge@rig"], allowed_exits: ["done"],
+        acceptance: { ...f.acceptance, proof_subject: { ref: f.page } } } });
+    const run = await f.runtime.instantiateLifecycle({ missionPath: join(f.mission, "mission.yaml"), operationKey: "manifest-identity",
+      rootObjective: "Review", createdBySession: "owner@rig" });
+    // No judgment is recorded: this checks the bound file's identity, independently of any proof policy or verdict.
+    const saved = join(f.slice, "saved-slice.yaml");
+    fs.renameSync(manifest, saved);
+    if (mode === "linked") fs.symlinkSync(saved, manifest, "file");
+    const reads = vi.spyOn(fs, "readdirSync");
+    const inspected = f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject, projected = await f.project(run);
+    expect({ inspected, projected }).toMatchObject({ inspected: { state: "unknown", judgment: null },
+      projected: { instance: { status: "completed" }, proofSubject: { state: "unknown", judgment: null } } });
+    expect(reads.mock.calls.some(([file]) => file === join(f.slice, "proof/judgments"))).toBe(false);
   });
 
   it("refreshes coverage on an absorbed waiting replay without another trail row", async () => {
@@ -312,14 +350,26 @@ describe("workflow acceptance proof subject (advisory)", () => {
     expect(() => f.runtime.compileLifecycle(join(f.mission, "mission.yaml"), "invalid-subject")).toThrow();
   });
 
-  it.each([false, null, {}, { candidate: "page-v1", verdicts: [], evidence_ref: "review.md" },
-    { candidate: "page-v1", verdicts: ["CLEAR"], evidence_ref: "review.md", extra: true }, { candidate: "page-v1" }])("preserves slice acceptance without the opt-in: %j", async acceptance => {
+  it.each([false, null, { candidate: "page-v1", verdicts: ["CLEAR"], evidence_ref: "review.md", extra: true }])("preserves optional and extra slice acceptance fields without the opt-in: %j", async acceptance => {
     const f = fixture();
     const slicePath = join(f.slice, "slice.yaml"), slice = YAML.parse(fs.readFileSync(slicePath, "utf8"));
     slice.execution = { actor_role: "reviewer", preferred_targets: ["judge@rig"], allowed_exits: ["done"], acceptance }; f.write(slicePath, slice);
     const compiled = f.runtime.compileLifecycle(join(f.mission, "mission.yaml"), "legacy-acceptance");
     expect(compiled.eligible).toBe(true);
     expect(compiled.workflowSpec!.steps[0]!.acceptance).toEqual(acceptance || undefined);
+  });
+
+  it.each([{}, { candidate: "page-v1", verdicts: [], evidence_ref: "review.md" }, { candidate: "page-v1" }])("rejects incomplete slice acceptance without the opt-in: %j", acceptance => {
+    const f = fixture(), slicePath = join(f.slice, "slice.yaml"), slice = YAML.parse(fs.readFileSync(slicePath, "utf8"));
+    slice.execution = { actor_role: "reviewer", preferred_targets: ["judge@rig"], allowed_exits: ["done"], acceptance }; f.write(slicePath, slice);
+    expect(() => f.runtime.compileLifecycle(join(f.mission, "mission.yaml"), "incomplete-acceptance")).toThrow();
+  });
+
+  it("rejects extra acceptance keys on an opted-in slice", () => {
+    const f = fixture(), slicePath = join(f.slice, "slice.yaml"), slice = YAML.parse(fs.readFileSync(slicePath, "utf8"));
+    slice.execution = { actor_role: "reviewer", preferred_targets: ["judge@rig"], allowed_exits: ["done"],
+      acceptance: { ...f.acceptance, extra: true, proof_subject: { ref: f.page } } }; f.write(slicePath, slice);
+    expect(() => f.runtime.compileLifecycle(join(f.mission, "mission.yaml"), "extra-acceptance")).toThrow(expect.objectContaining({ code: "spec_unknown_key" }));
   });
 
   it.each([[{}, "spec_field_invalid"], [{ ref: "" }, "spec_field_invalid"], [{ ref: "page.html", scope: 7 }, "spec_field_invalid"],

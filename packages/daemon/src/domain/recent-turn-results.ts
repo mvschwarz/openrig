@@ -136,8 +136,8 @@ function storeRecoveredReport(db: Database.Database, report: Report & { readonly
   const below = db.prepare(`SELECT episode, observed_at AS at FROM seat_turn_results WHERE node_id = ? AND generation = ?
     AND sequence < ? ORDER BY sequence DESC LIMIT 1`).get(nodeId, generation, next.sequence) as
     { episode: number | null; at: string } | undefined;
-  const episode = next.episode !== null && !separatedBySuccess ? next.episode
-    : outcome === "succeeded" ? null
+  const episode = outcome === "succeeded" ? null
+    : next.episode !== null && !separatedBySuccess ? next.episode
     : outcome === "failed"
       ? below?.episode != null && !usageSuccessSince(db, nodeId, generation, below.at)
         ? below.episode

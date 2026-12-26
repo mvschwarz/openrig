@@ -2241,6 +2241,39 @@ describe("deliberate override preserves existing input", () => {
     expect(f.db.serialize().includes(Buffer.from("R1-existing-draft"))).toBe(false);
   });
 
+  it("a broadcast override with no reason is recorded at the input check as having no reason", async () => {
+    const f = fixture();
+    const response = await f.post("/api/transport/broadcast", { sessions: ["worker@test"], text: "outgoing", dangerouslyInteract: true, verify: false });
+    expect(response.status).toBe(200);
+    const { results } = await response.json();
+    expect(results[0]).toMatchObject({ ok: true, sent: true, existingInput: { classification: "empty" } });
+    expect(results[0].warning).toContain("No reason was given for --dangerously-interact.");
+    const audit = (f.db.prepare("SELECT payload FROM events WHERE type='transport.prompt_override'").all() as Array<{ payload: string }>)
+      .map(row => JSON.parse(row.payload) as Record<string, unknown>);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ actorSession: "human@test", overrideReason: null, noReasonGiven: true, input: { choice: "inspect", outcome: "proceed" } });
+  });
+
+  it("a broadcast override with no reason keeps its no-reason note when the record can't be written at the input check", async () => {
+    const f = fixture();
+    const emit = EventBus.prototype.emit;
+    const failing = vi.spyOn(EventBus.prototype, "emit").mockImplementation(function (this: EventBus, event) {
+      if (event.type === "transport.prompt_override") throw new Error("fixture audit failure");
+      return emit.call(this, event);
+    });
+    try {
+      const response = await f.post("/api/transport/broadcast", { sessions: ["worker@test"], text: "outgoing", dangerouslyInteract: true, verify: false });
+      expect(response.status).toBe(200);
+      const { results } = await response.json();
+      expect(results[0]).toMatchObject({ ok: true, sent: true, existingInput: { classification: "empty" } });
+      expect(results[0].warning).toContain("No reason was given for --dangerously-interact.");
+      expect(results[0].warning).toContain("prompt-override: audit unavailable (audit_persist_failed).");
+      expect(f.writes).toEqual(["paste:a:outgoing"]);
+    } finally {
+      failing.mockRestore();
+    }
+  });
+
   it("unchecked API requests require explicit interaction and a reason", async () => {
     const f = fixture();
     for (const [route, dangerouslyInteract] of [["send", false], ["broadcast", true]] as const) {

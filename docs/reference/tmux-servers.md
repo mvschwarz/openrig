@@ -32,6 +32,50 @@ The `tmux` object reports `requestedMode` (read at the last startup), effective
 The settings browser shows the configured value; terminal status shows what the
 running daemon actually uses.
 
+## What OpenRig sets in tmux, and how to undo it
+
+Two parts of OpenRig change tmux, in different places.
+
+**`rig setup` writes a block to your tmux config** (`~/.tmux.conf`; on Windows, the psmux config file):
+
+```
+# OpenRig managed block
+set -g mouse on
+set -g history-limit 10000
+# End # OpenRig managed block
+```
+
+The history limit is `terminal.history_limit` (default 10000). A later `rig setup` replaces the block in place and
+leaves the rest of the file alone. tmux reads the file when a server starts, or when you run
+`tmux source-file ~/.tmux.conf`.
+
+**The daemon sets options on the tmux server it uses.** On each seat session it creates, it sets `mouse on`,
+`status` (from `terminal.status_bar`, default off) and `detach-on-destroy on`, for that session only. Once per daemon
+start, when it launches its first seat, it also sets two server-wide options: `set-clipboard on`, and a
+`copy-command` (`pbcopy` on macOS; on Linux `wl-copy` or `xclip -selection clipboard -i` when one is installed).
+With neither installed it leaves `copy-command` as it is: a command you set yourself keeps running, and with none set,
+tmux copies through OSC 52. With the default `terminal.tmux_server inherit` that server is your own default
+one (or the one whose `TMUX` the daemon started under), so these two apply to your own tmux sessions on it too. With
+`isolated`, they stay on OpenRig's own server. (On Windows, psmux gets `set-clipboard on` on each new seat session
+instead, and no `copy-command`.)
+
+**To remove the config block,** delete the lines from `# OpenRig managed block` through its `# End` line in
+the file setup wrote it to. That's `~/.tmux.conf`. On Windows it's the file psmux reads: `PSMUX_CONFIG_FILE` when that's
+set, otherwise the first of `~/.psmux.conf`, `~/.psmuxrc`, `~/.tmux.conf` and `~/.config/psmux/psmux.conf` that exists
+(`~/.tmux.conf` when none does). That changes what a tmux server reads at its next start; it doesn't change a server that's already
+running. A later `rig setup` writes the block back: setup has no option to leave it out. A running server keeps
+`mouse` and `history-limit` until it restarts, or until you set them yourself (for example `tmux set -g mouse off`;
+before tmux 3.7 a new `history-limit` reaches new panes only). `set -g` changes the server's default only: each seat
+session carries its own `mouse on` from the daemon, which the default doesn't override. To turn it off in one seat, run
+`tmux set-option -t <session> mouse off` on the seat's own server: from inside the seat, or from another shell with the
+server arguments `rig terminal status --json` reports (`tmux.serverArgs`, for example
+`tmux -S <socketPath> set-option -t <session> mouse off`). A plain `tmux` in another shell reaches your default server,
+which with `isolated` isn't the seat's: it can miss the session, or change a session of yours with the same name. The
+daemon sets it on again for each new seat session. The daemon's `set-clipboard` and `copy-command` don't
+come from the file, so removing the block doesn't affect them. They're set again after each daemon restart, so a
+change you make to them lasts until then. There's no setting that turns them off: to keep them off your own server,
+use `terminal.tmux_server isolated` for a new instance.
+
 ## Server identity and configuration
 
 In `inherit` mode, a new instance uses the launching shell's `TMUX` socket, or the

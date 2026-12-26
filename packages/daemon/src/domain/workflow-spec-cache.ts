@@ -184,8 +184,8 @@ function rejectUnknownKeys(
   }
 }
 
-/** Shared shape check for standalone, profile/mission and slice-authored acceptance. */
-export function validateWorkflowAcceptance(value: unknown, sourcePath: string, field: string): asserts value is WorkflowAcceptanceSpec {
+/** The shared acceptance contract for standalone, profile/mission and slice-authored steps. */
+export function assertAcceptanceFields(value: unknown, field: string, sourcePath: string, options: { allowExtraKeys?: boolean } = {}): asserts value is WorkflowAcceptanceSpec {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new WorkflowSpecError(
       "spec_field_invalid",
@@ -193,7 +193,7 @@ export function validateWorkflowAcceptance(value: unknown, sourcePath: string, f
       { sourcePath, path: field },
     );
   }
-  rejectUnknownKeys(value, WORKFLOW_ACCEPTANCE_KEYS, field, sourcePath);
+  if (!options.allowExtraKeys) rejectUnknownKeys(value, WORKFLOW_ACCEPTANCE_KEYS, field, sourcePath);
   const acceptance = value as Record<string, unknown>;
   if (typeof acceptance.candidate !== "string" || acceptance.candidate.length === 0) {
     throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: ${field}.candidate is required.`, { sourcePath, field: `${field}.candidate` });
@@ -577,7 +577,7 @@ export function parseWorkflowSpec(rawYaml: string, sourcePath: string): Workflow
           );
         }
       }
-      if (s.acceptance !== undefined) validateWorkflowAcceptance(s.acceptance, sourcePath, `workflow.steps[${idx}].acceptance`);
+      if (s.acceptance !== undefined) assertAcceptanceFields(s.acceptance, `workflow.steps[${idx}].acceptance`, sourcePath);
     }
   });
 

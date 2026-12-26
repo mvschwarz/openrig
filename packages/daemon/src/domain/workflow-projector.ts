@@ -58,6 +58,7 @@ import {
 import { requiredLifecycleSteps } from "./lifecycle-obligations.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import * as path from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
 import { readProofSubject, resolveProofScope, type ProofSubjectRead } from "./proof/judgments.js";
 
 const WORKFLOW_CONTEXT_SHORTCUT =
@@ -2245,9 +2246,11 @@ export function readWorkflowProofSubject(step: WorkflowStepSpec, instance: Workf
       const sources: unknown = instance.lifecycleBinding?.sources;
       const members = Array.isArray(sources) ? sources.filter((s: unknown): s is { kind: "slice"; path: string } =>
         s !== null && typeof s === "object" && "kind" in s && s.kind === "slice" && "path" in s && typeof s.path === "string" && path.isAbsolute(s.path)) : [];
-      const directories = [...new Set(members.map(s => path.dirname(s.path)).filter(dir => path.basename(dir) === slices[step.id]))];
-      if (directories.length !== 1) return unknown("The mapped slice has no unique recorded member path");
-      scope = directories[0]!;
+      const manifests = [...new Set(members.map(s => path.dirname(s.path)).filter(dir => path.basename(dir) === slices[step.id]))]
+        .map(dir => path.join(dir, "slice.yaml"));
+      if (manifests.length !== 1) return unknown("The mapped slice has no unique recorded member path");
+      const manifest = manifests[0]!;
+      scope = path.dirname(manifest);
       const mission = Array.isArray(sources) ? sources.find((s: unknown): s is { kind: "mission"; path: string } =>
         s !== null && typeof s === "object" && "kind" in s && s.kind === "mission" && "path" in s && typeof s.path === "string" && path.isAbsolute(s.path)) : undefined;
       if (!mission) return unknown("The mapped slice has no recorded mission source");
@@ -2257,6 +2260,9 @@ export function readWorkflowProofSubject(step: WorkflowStepSpec, instance: Workf
       // Reuse the proof resolver's real-path containment check before reading the bound slice's ledger.
       if (resolveProofScope(missionDir, scope) !== scope)
         return unknown("The mapped slice no longer has its recorded path");
+      const currentManifest = path.join(scope, "slice.yaml");
+      if (lstatSync(currentManifest).isSymbolicLink() || realpathSync(currentManifest) !== manifest)
+        return unknown("The mapped slice manifest no longer has its recorded path");
     } else if (subject.scope) scope = path.resolve(path.dirname(sourcePath), subject.scope);
     else return unknown("No slice binding or explicit proof subject scope is recorded");
     return readProofSubject(scope, ref);

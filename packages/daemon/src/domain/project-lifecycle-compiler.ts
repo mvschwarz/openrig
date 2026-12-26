@@ -5,7 +5,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml, stringify } from "yaml";
 import type { WorkflowAcceptanceSpec, WorkflowSpec, WorkflowStepSpec } from "./workflow-types.js";
-import { WorkflowSpecError, parseWorkflowSpec, validateWorkflowAcceptance } from "./workflow-spec-cache.js";
+import { WorkflowSpecError, assertAcceptanceFields, parseWorkflowSpec } from "./workflow-spec-cache.js";
 import { WorkflowValidator } from "./workflow-validator.js";
 import { isNodeId, lifecycleScopeAdvisories } from "./workflow-scope.js";
 import {
@@ -217,13 +217,8 @@ export function compileProjectLifecycle(input: {
     let acceptance: WorkflowAcceptanceSpec | undefined;
     if (execution.acceptance) {
       const value = asMapping(execution.acceptance, `${slicePath}: execution.acceptance`);
-      if (Object.hasOwn(value, "proof_subject") && value.proof_subject !== undefined) {
-        validateWorkflowAcceptance(value, slicePath, "execution.acceptance");
-        acceptance = resolveAcceptanceSubject(value, dirname(slicePath));
-      } else {
-        // Preserve the legacy unchecked slice contract when the proof read is not selected.
-        acceptance = value as unknown as WorkflowAcceptanceSpec;
-      }
+      assertAcceptanceFields(value, "execution.acceptance", slicePath, { allowExtraKeys: value.proof_subject === undefined });
+      acceptance = resolveAcceptanceSubject(value, dirname(slicePath));
     }
     const step: WorkflowStepSpec = {
       id: stepId,

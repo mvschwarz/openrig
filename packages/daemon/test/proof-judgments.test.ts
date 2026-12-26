@@ -140,6 +140,57 @@ describe("attributed proof judgments and derived readiness", () => {
       subjectCoverage: { state: "changed", ref: "missions/trial/slices/01-alpha/proof/current.md" } });
   });
 
+  it("leaves an explicit parent-segment subject unhashed before resolving its link", () => {
+    const f = fixture(), link = join(f.root, "current");
+    for (const name of ["first", "second"]) {
+      f.write(join(f.root, name, "page.html"), `${name} page`);
+      fs.mkdirSync(join(f.root, name, "nested"));
+    }
+    f.write(join(f.root, "page.html"), "Collapsed path page");
+    fs.symlinkSync(join(f.root, "first/nested"), link, "junction");
+    const accepted = f.judge({ ...f.input(), subject: { kind: "artifact", ref: "current/../page.html" } });
+    fs.unlinkSync(link); fs.symlinkSync(join(f.root, "second/nested"), link, "junction");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", judgment: accepted.judgment,
+      subjectCoverage: { state: "not-recorded" } });
+    expect(accepted.judgment).not.toHaveProperty("subjectHash");
+    const correction = f.judge({ ...f.input(), reason: "Corrected explanation" });
+    expect(correction.judgment.subject.ref).toBe("current/../page.html");
+    expect(correction.judgment).not.toHaveProperty("subjectHash");
+  });
+
+  it("keeps legitimate parent-segment evidence and its canonical inferred subject", () => {
+    const f = fixture(), file = join(f.root, "page.html"); f.write(file, "Reviewed page");
+    const accepted = f.judge({ ...f.input(), evidence: ["../../../../page.html"] });
+    expect(accepted.judgment).toMatchObject({ evidence: [{ ref: "page.html" }],
+      subject: { kind: "artifact", ref: "page.html" }, subjectHash: { ref: "page.html" } });
+    expect(accepted.readiness.items[0]).toMatchObject({ state: "accepted", subjectCoverage: { state: "covered" } });
+  });
+
+  it("hashes double dots in a filename when they are not a parent segment", () => {
+    const f = fixture(); f.write(join(f.root, "page..html"), "Reviewed page");
+    expect(f.judge({ ...f.input(), subject: { kind: "artifact", ref: "page..html" } }).judgment.subjectHash).toMatchObject({ ref: "page..html" });
+  });
+
+  it("leaves an inherited hash off after a hash-free correction until a subject is explicit", () => {
+    const f = fixture(), first = join(f.alpha, "proof/first.md"), second = join(f.alpha, "proof/second.md"), link = join(f.alpha, "proof/current.md");
+    f.write(first, "Reviewed evidence"); f.write(second, "Replacement evidence"); fs.symlinkSync(first, link, "file");
+    expect(f.judge({ ...f.input(), evidence: ["proof/current.md"] }).judgment.subjectHash).toMatchObject({
+      ref: "missions/trial/slices/01-alpha/proof/current.md" });
+    fs.unlinkSync(link);
+    const withdrawal = f.judge({ ...f.input(undefined, "withdraw"), evidence: undefined, reason: "Path unavailable" });
+    expect(withdrawal.judgment).not.toHaveProperty("subjectHash");
+    fs.symlinkSync(first, link, "file");
+    const corrected = f.judge({ ...f.input(), evidence: ["proof/current.md"], reason: "Path restored" });
+    fs.unlinkSync(link); fs.symlinkSync(second, link, "file");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", judgment: corrected.judgment,
+      subjectCoverage: { state: "not-recorded" } });
+    expect(corrected.judgment).not.toHaveProperty("subjectHash");
+    const explicit = f.judge({ ...f.input(), evidence: ["proof/current.md"], subject: { kind: "artifact", ref: link }, reason: "Re-establish named subject" });
+    expect(explicit.judgment.subjectHash).toMatchObject({ ref: "missions/trial/slices/01-alpha/proof/current.md" });
+    f.write(second, "Another replacement");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ judgment: explicit.judgment, subjectCoverage: { state: "changed" } });
+  });
+
   it("keeps unreadable subjects unknown and hashing failures advisory when recording", () => {
     const f = fixture(), file = join(f.root, "page.html"); f.write(file, "reviewed");
     const accepted = f.judge({ ...f.input(), subject: { kind: "artifact", ref: file } });
