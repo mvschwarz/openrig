@@ -32,7 +32,8 @@ export function launcherMismatches(root) {
 // also link the install script, at a release tag, so a copied command fetches that release's skill or install script
 // (the script itself installs the latest published CLI): never a placeholder, a stale tag or main's unreleased skill.
 // build:package copies docs/reference into the assembled CLI, and npm packs that copy, so both copies are checked.
-const INSTALL_PAGES = ['README.md', 'docs/reference/getting-started.md', 'docs/reference/quickstart.md',
+// skills/README.md links the rigs skill for skills.sh users.
+const INSTALL_PAGES = ['README.md', 'docs/reference/getting-started.md', 'docs/reference/quickstart.md', 'skills/README.md',
   'packages/cli/daemon/docs/reference/getting-started.md', 'packages/cli/daemon/docs/reference/quickstart.md'];
 const INSTALL_LINK = /github(?:usercontent)?\.com\/mvschwarz\/openrig\/(?:tree\/)?([^/\s"'`]+)\/(skills\/rigs|scripts\/install\.sh)/g;
 
