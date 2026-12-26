@@ -182,6 +182,118 @@ describe("transcript redaction keeps identifiers", () => {
   });
 });
 
+describe("transcript redaction masks more credential shapes", () => {
+  // Synthetic credentials assembled at run time; NOT real. Each shape leaked in plain text before this change.
+  const stripeLive = "sk_live_" + "Ab3Kd9Pq2Rs7Tu1Vw5Xy";
+  const stripeRestricted = "rk_live_" + "Mn4Op8Qr2St6Uv0Wx";
+  const stripeTest = "sk_test_" + "Gh5Ij9Kl3Mn7Op1Qr";
+
+  it("masks Stripe secret and restricted keys in the underscore form", () => {
+    const cases: Array<[string, string]> = [
+      [`STRIPE_SECRET_KEY=${stripeLive}`, "STRIPE_SECRET_KEY=[REDACTED]"],
+      [`key: ${stripeRestricted}`, "key: [REDACTED]"],
+      [`${stripeTest} trailing`, "[REDACTED] trailing"],
+    ];
+    for (const [text, masked] of cases) {
+      expect(redactTranscriptContent(text), text).toBe(masked);
+      expect(hasTranscriptSecret(text), text).toBe(true);
+    }
+    // The hyphen form (sk-...) is still covered by its own rule, and a bare id is still left alone.
+    expect(hasTranscriptSecret("sk-" + "Fake".repeat(5))).toBe(true);
+    expect(redactTranscriptContent("rk_only_" + "a".repeat(20))).toBe("rk_only_" + "a".repeat(20));
+  });
+
+  it("masks a bearer token whatever the case of the scheme word", () => {
+    const token = "Fake".repeat(8);
+    for (const scheme of ["Bearer", "bearer", "BEARER", "authorization: bearer"]) {
+      const text = `${scheme} ${token}`;
+      expect(redactTranscriptContent(text), scheme).toContain("[REDACTED]");
+      expect(redactTranscriptContent(text), scheme).not.toContain(token);
+      expect(hasTranscriptSecret(text), scheme).toBe(true);
+    }
+  });
+
+  it("masks a password in a URL of any scheme, keeping the scheme visible", () => {
+    const pw = "hunter2hunter2";
+    const cases: Array<[string, string]> = [
+      [`postgres://app:${pw}@db.internal:5432/main`, "postgres://[REDACTED]@db.internal:5432/main"],
+      [`postgresql://app:${pw}@db/main`, "postgresql://[REDACTED]@db/main"],
+      [`mongodb+srv://user:${pw}@cluster0.example.net`, "mongodb+srv://[REDACTED]@cluster0.example.net"],
+      [`redis://:${pw}@cache.internal:6379/0`, "redis://[REDACTED]@cache.internal:6379/0"],
+      [`https://deploy:${pw}@git.example.com/r.git`, "https://[REDACTED]@git.example.com/r.git"],
+    ];
+    for (const [text, masked] of cases) {
+      expect(redactTranscriptContent(text), text).toBe(masked);
+      expect(hasTranscriptSecret(text), text).toBe(true);
+    }
+    // #3837 behaviour stays: a bare path, a commit and a 64-hex hash are not URLs and are left as they are.
+    for (const id of ["/Users/example/code/rigs/lab/seats/security", "a".repeat(40), "b".repeat(64)]) {
+      expect(redactTranscriptContent(id), id).toBe(id);
+      expect(hasTranscriptSecret(id), id).toBe(false);
+    }
+  });
+
+  it("masks a URL password that holds an unencoded '@', through the last '@' in the authority", () => {
+    // The password runs to the last '@' before the authority ends (first /, ?, # or whitespace).
+    const masked: Array<[string, string]> = [
+      ["postgres://app:p@ss@db/main", "postgres://[REDACTED]@db/main"],
+      ["postgres://app:p@ss@db.internal:5432/main", "postgres://[REDACTED]@db.internal:5432/main"],
+      ["redis://:p@w0rd@cache.internal:6379/0", "redis://[REDACTED]@cache.internal:6379/0"],
+      ["mongodb+srv://u:a@b@c@cluster0.example.net", "mongodb+srv://[REDACTED]@cluster0.example.net"],
+    ];
+    for (const [text, out] of masked) {
+      expect(redactTranscriptContent(text), text).toBe(out);
+      expect(hasTranscriptSecret(text), text).toBe(true);
+    }
+    // Controls: an '@' after the authority (in the path, query or fragment) is not a credential, so nothing is masked.
+    for (const id of ["https://example.com:8080/a@b", "https://example.com/path@v2", "https://example.com?x=a:b@other#f", "https://example.com:8080#a@b", "redis://cache.internal:6379/0"]) {
+      expect(redactTranscriptContent(id), id).toBe(id);
+      expect(hasTranscriptSecret(id), id).toBe(false);
+    }
+  });
+
+  it("masks a URL password when the username holds an unencoded '@'", () => {
+    // The username may itself contain an unencoded '@' (non-conformant, but seen in the wild). The
+    // user part now runs to the ':', so the whole credential, username and password, is masked.
+    const masked: Array<[string, string]> = [
+      ["postgres://alice@example.com:hunter2@db:5432/main", "postgres://[REDACTED]@db:5432/main"],
+      ["https://alice@corp.com:s3cret@host/db", "https://[REDACTED]@host/db"],
+      ["redis://user@h:p@w0rd@cache.internal:6379/0", "redis://[REDACTED]@cache.internal:6379/0"],
+      ["mongodb+srv://u@tenant:pw@cluster0.example.net/db", "mongodb+srv://[REDACTED]@cluster0.example.net/db"],
+      ["postgres://a@b:c@d@host/main", "postgres://[REDACTED]@host/main"], // '@' in both the username and the password
+    ];
+    for (const [text, out] of masked) {
+      expect(redactTranscriptContent(text), text).toBe(out);
+      expect(hasTranscriptSecret(text), text).toBe(true);
+    }
+    // Controls: a URL with no password is not masked, even when the username holds an '@' or an '@' sits in the path.
+    for (const id of ["https://u:p/x@host/path", "https://alice@example.com/path", "postgres://user@db:5432/main"]) {
+      expect(redactTranscriptContent(id), id).toBe(id);
+      expect(hasTranscriptSecret(id), id).toBe(false);
+    }
+  });
+
+  it("stays linear on a long scheme-shaped run with no credential, and on a long authority with many '@'", () => {
+    const noCred = "a".repeat(200_000) + "://" + "b".repeat(200_000);
+    let started = performance.now();
+    expect(redactTranscriptContent(noCred)).toBe(noCred);
+    expect(performance.now() - started).toBeLessThan(100);
+    // A long password full of '@' that never reaches a host-then-boundary still resolves quickly.
+    const manyAt = "postgres://u:" + "a@".repeat(100_000) + "host/x";
+    started = performance.now();
+    const out = redactTranscriptContent(manyAt);
+    expect(out).toBe("postgres://[REDACTED]@host/x");
+    expect(performance.now() - started).toBeLessThan(200);
+    // Worst case for the user class now that it accepts '@': a long '@'-filled authority with no ':'
+    // forces the user class to consume the whole run and then fail; it must stay linear. The bound is
+    // generous so a slow or loaded CI runner does not flag a non-fault.
+    const longUser = "http://" + "a@".repeat(100_000) + "/x";
+    started = performance.now();
+    expect(redactTranscriptContent(longUser)).toBe(longUser);
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+});
+
 describe("GET /api/transcripts/:session/full through createApp", () => {
   let db: Database.Database;
   let root: string;
