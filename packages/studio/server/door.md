@@ -91,8 +91,12 @@ export default async function install(ctx) {
   `doorTimeoutMs`), the request gets `503` and the upgrade a `503` and a closed socket. Nothing is served on a failure. The
   bound is the UI host's, the public entry; on the SDK's own loopback port a door that never answers leaves that request
   waiting.
-- **Every request** goes through admission, static files and API included, except `GET`/`HEAD /healthz`, which a
-  supervisor must always be able to ask, and requests on the local socket and the agent socket (below).
+- **Every request** goes through admission, static files and API included, with these exceptions. `GET`/`HEAD /healthz`
+  is answered first, because a supervisor must always be able to ask. Requests on the local socket and the agent socket
+  (below) skip it. An agent's drive, focus or annotation request (`rig studio drive`, `focus` and `annotate`) that this
+  machine's OpenRig carries, with the key it gave Studio at start, is taken before the door: your door never sees it or
+  the key. Studio passes it to the apps over their agent socket with the seat OpenRig checked, so it reaches the app
+  behind a door too. It is still refused when a Funnel relayed it or while the machine is exposed.
 - **Cookies and renewal are yours.** Studio keeps no session of its own. Headers you set on `res` before calling
   `next` stay on the answer the UI host sends, so set or renew your cookie there.
 - **Check that a change came from your own pages.** Server hooks replace the SDK's loopback gate, so a door that admits
