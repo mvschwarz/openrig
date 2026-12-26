@@ -1263,6 +1263,7 @@ export const TWORDS = Object.freeze({
   // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
   // ("Send or clear your message to answer"), in any terminal. So the line says how to choose.
   typingPrompt: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, use ↑ ↓ and Enter; a number types into its message box.`,
+  leave: "F6 leaves the terminal.",
   watching: "Watching. Choose Type to take part.",
   /** While it waits at a prompt: where to answer, and the same question's ref in Needs you when it has one. */
   answer: (/** @type {string} */ ref) => `Watching. Choose Type to answer in the terminal${ref ? `; the same question is ${ref} in Needs you` : ""}.`,
@@ -1349,7 +1350,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span class="v2a-watching"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tleave" hidden> ${TWORDS.leave}</span></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
@@ -1381,6 +1382,16 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       const tw = el.querySelector("#twatch");
       if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "unknown" ? WATCH_WORDS.unchecked(paired?.machine || "that machine") : WATCH_WORDS.off(a.name)}</span>`
         : html`<span>${WATCH_WORDS.line(a.name)}</span><button class="or-btn small" type="button" data-watch-type @click=${toType}>${WATCH_WORDS.type}</button>`, tw); tw.hidden = false; }, signal);
+    }
+    if (mode === "type") {
+      // Type sends every other key to the agent, so F6 is the keyboard's way out (#5353). It goes back to the Type button, beside Watch,
+      // because nothing on this tab comes after the terminal. With a modifier, F6 is still the agent's.
+      el.querySelector("#tleave").hidden = false;
+      term.attachCustomKeyEventHandler((/** @type {KeyboardEvent} */ e) => {
+        if (e.key !== "F6" || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return true;
+        if (e.type === "keydown") { e.preventDefault(); el.querySelector('[data-wm="type"]').focus(); }
+        return false;
+      });
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
     // box, 1280x720: 15.25 px drew 18 px rows, 432 px in a 401 px box, and Claude Code's prompt row fell out of view). So measure what was
