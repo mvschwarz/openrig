@@ -22,6 +22,7 @@ import { DispatchBuffer } from "../domain/gateway/dispatch-buffer.js";
 import { OPENRIG_HOME, getOpenRigHome } from "../openrig-compat.js";
 import { loadHumanRegistry } from "../domain/gateway/human-registry.js";
 import { readPersonNotes, undoPersonNotes, writePersonNotes } from "../domain/gateway/person-notes.js";
+import { personSignals } from "../domain/gateway/person-signals.js";
 import { participantsJsonView, sharedChannelAddresses } from "../domain/gateway/participants.js";
 import { resolvePrimaryRelayBinding, type RelayPayloadCarry } from "../domain/gateway/relay-outbound.js";
 import { resolveSecret } from "../domain/gateway/slack/secrets.js";
@@ -337,6 +338,24 @@ export function gatewayRoutes(opts: {
   }));
   app.post("/human/:entityId/notes/undo", notesRoute("undoing a change to a person's notes", ({ entityId, actor, body, home }) =>
     undoPersonNotes(entityId, { of: typeof body.of === "string" ? body.of : "", by: actor }, home)));
+
+  // What a person did with their cards (person-signals.ts), for the distill of their notes: since `since`, else since the notes last
+  // changed (what's new since the last distill), else the last 30 days. Titles and the person's own words, never a card's body.
+  app.get("/human/:entityId/signals", (c) => {
+    const entityId = c.req.param("entityId") ?? "";
+    const db = c.get("db" as never) as Database.Database | undefined;
+    if (!db) return c.json({ error: "signals_unavailable", message: "The daemon's database isn't available to this route." }, 503);
+    const home = opts.home ?? OPENRIG_HOME;
+    const registry = loadHumanRegistry(home);
+    if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
+    if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId }, 404);
+    const asked = c.req.query("since");
+    const notes = readPersonNotes(entityId, home);
+    const since = asked ?? (notes.ok && notes.last?.at ? notes.last.at : new Date(now().getTime() - 30 * 86_400_000).toISOString());
+    const result = personSignals(db, entityId, { since, now: now() });
+    if (!result.ok) return c.json({ error: result.code, message: result.error }, 400);
+    return c.json(result);
+  });
 
   // Operating modes for a person: saved modes and the record of applying one. Same person check and actor as quiet
   // hours; applying or ending touches only the person's availability, their quiet window and the modes' own records.

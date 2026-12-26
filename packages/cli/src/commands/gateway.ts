@@ -456,6 +456,29 @@ Examples:
         (d) => console.log(`${entityId} notes: undone (revision ${d.revision}, was ${d.previous})`));
     });
 
+  human
+    .command("signals <entityId>")
+    .description("What a person did with their cards: answers, closes, and their signals (more or fewer like this, Later, Declined, Already done). Read by the distill of their notes; titles and their own words, never a card's body")
+    .option("--since <time>", "From this time (ISO). Default: since their notes last changed, else the last 30 days")
+    .option("--json", "The daemon's answer as JSON")
+    .action(async (entityId: string, opts: { since?: string; json?: boolean }) => {
+      await daemonCall("get", `/api/gateway/human/${encodeURIComponent(entityId)}/signals${opts.since ? `?since=${encodeURIComponent(opts.since)}` : ""}`, undefined, opts.json, (d) => {
+        const n = d.counts ?? {};
+        const sig = ["more", "fewer", "later", "declined", "already-done"].filter((k) => n[k]).map((k) => `${k} ${n[k]}`).join(", ");
+        console.log(`${entityId} since ${d.since}: ${n.cards} cards, ${n.answered} answered, ${n.open} open${n.stale ? ` (${n.stale} stale)` : ""}${sig ? `; ${sig}` : ""}${d.truncated ? "; more than shown" : ""}`);
+        for (const c of (d.cards ?? []) as Array<Record<string, any>>) {
+          const tags = Object.entries(c.tags ?? {}).map(([k, v]) => `${k}:${v}`).join(" ");
+          const did: string[] = [];
+          if (c.answer?.choices?.length) did.push(`answer ${c.answer.choices.map((x: string) => JSON.stringify(x)).join(", ")}${c.answeredAfterSeconds !== undefined ? ` after ${c.answeredAfterSeconds}s` : ""}`);
+          if (c.answer?.words) did.push(`said ${JSON.stringify(c.answer.words)}`);
+          if (!c.answer && c.closed) did.push(`closed${c.closed.as ? ` (${c.closed.as})` : ""}${c.acts?.length ? ` by ${c.acts.join(", ")}` : ""}`);
+          if (c.open) did.push(c.stale ? "open, stale" : "open");
+          for (const g of c.signals ?? []) did.push(`${g.signal}${g.words ? `: ${JSON.stringify(g.words)}` : ""}`);
+          console.log(`  ${c.title}  (${c.kind ?? "card"} from ${c.asker}${tags ? `, ${tags}` : ""}): ${did.join("; ")}`);
+        }
+      });
+    });
+
   const unresolvedLines = (data: Record<string, any>) => ((data.unresolved ?? []) as Array<Record<string, any>>)
     .map((u) => `  still ${u.effect.state} from ${u.modeName} (ended ${u.endedAt}): ${u.effect.consumer}${u.effect.detail ? ` (${u.effect.detail})` : ""}`);
   mode

@@ -87,4 +87,28 @@ describe("/api/gateway/human/:id/notes", () => {
     const r = await app.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "x" }) });
     expect(r.status).toBe(400);
   });
+
+  it("signals: what the person did since the notes last changed (else 30 days), from the daemon's database; 404 for anyone else", async () => {
+    const { cloneAllMigrationsTestDb } = await import("./helpers/test-db-template.js");
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const insert = db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body, summary, human_intent)
+        VALUES (?, ?, ?, 'dev-build@lab', 'maya@external', 'pending', 'routine', 'BODY', ?, 'update')`);
+      const old = new Date(Date.now() - 40 * 86_400_000).toISOString(), recent = new Date(Date.now() - 86_400_000).toISOString();
+      insert.run("q-old", old, old, "Old card");
+      insert.run("q-new", recent, recent, "New card");
+      const withDb = new Hono();
+      withDb.use("*", async (c, next) => { c.set("db" as never, db as never); await next(); });
+      withDb.route("/", gatewayRoutes({ home }));
+      const all = await (await withDb.request("/human/maya/signals")).json();
+      expect(all.cards.map((c: { title: string }) => c.title)).toEqual(["New card"]);
+      expect(JSON.stringify(all)).not.toContain("BODY");
+      // After a distill, only what's newer than it.
+      await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "maya@external" }, body: JSON.stringify({ text: "- x\n" }) });
+      expect((await (await withDb.request("/human/maya/signals")).json()).cards).toEqual([]);
+      expect((await (await withDb.request(`/human/maya/signals?since=${encodeURIComponent(old)}`)).json()).cards).toHaveLength(2);
+      expect((await withDb.request("/human/maya/signals?since=yesterday")).status).toBe(400);
+      expect((await withDb.request("/human/nobody/signals")).status).toBe(404);
+    } finally { db.close(); }
+  });
 });

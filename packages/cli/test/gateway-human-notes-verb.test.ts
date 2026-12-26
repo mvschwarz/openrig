@@ -90,4 +90,22 @@ describe("rig gateway human notes", () => {
     await run("notes", "show", "maya", "--json");
     expect(JSON.parse(logs[0]!)).toMatchObject({ personId: "maya", revision: "abc123" });
   });
+
+  it("signals prints one line per card (what they did, their words, their signals) and the counts; --since passes through", async () => {
+    reply = { status: 200, body: { ok: true, personId: "maya", since: "2026-12-20T00:00:00.000Z", truncated: false,
+      counts: { cards: 2, answered: 1, open: 1, stale: 1, more: 0, fewer: 1, later: 0, declined: 0, "already-done": 0 },
+      cards: [
+        { qitemId: "q1", title: "README edit", asker: "dev-build@lab", kind: "decision", tags: { project: "shop" }, open: false, stale: false,
+          closed: { state: "done", as: null, at: "x" }, answer: { choices: ["Merge it"] }, answeredAfterSeconds: 40, acts: ["answer"],
+          signals: [{ signal: "fewer", words: "README edits never need me", at: "x" }] },
+        { qitemId: "q2", title: "Old ask", asker: "dev-build@lab", kind: "update", tags: {}, open: true, stale: true, acts: [], signals: [] },
+      ] } };
+    await run("signals", "maya", "--since", "2026-12-20T00:00:00Z");
+    expect(requests[0]).toMatchObject({ method: "GET", url: "/api/gateway/human/maya/signals?since=2026-12-20T00%3A00%3A00Z" });
+    expect(logs).toEqual([
+      "maya since 2026-12-20T00:00:00.000Z: 2 cards, 1 answered, 1 open (1 stale); fewer 1",
+      "  README edit  (decision from dev-build@lab, project:shop): answer \"Merge it\" after 40s; fewer: \"README edits never need me\"",
+      "  Old ask  (update from dev-build@lab): open, stale",
+    ]);
+  });
 });
