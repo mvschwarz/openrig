@@ -789,6 +789,32 @@ test("a machine list that fails, then reads again, says so and then stops saying
   }
 });
 
+// One machine whose read never answers doesn't hold the others' refresh: the reads of a refresh are bounded (OTHERS_READ_MS), so the next
+// tick reads the rest again.
+test("a machine whose read never answers doesn't stop the other machines from refreshing", async () => {
+  forgetMachines();
+  let clock = 0, started = false;
+  const ac = new AbortController(), realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : ms === 45_000 ? realSet(() => { clock += 46_000; fn(...a); }, 30) : realSet(fn, ms, ...a);
+  try {
+    const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }, { id: "stuck", name: "Stuck box" }] }
+      : p === "/api/places/machines/box-1/agents" ? { agents: [box("box-lead"), ...(started ? [box("box-newcomer")] : [])] }
+      : p === "/api/places/machines/stuck/agents" ? new Promise(() => {})
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({});
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/box-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /box-lead/);
+    started = true;
+    for (let i = 0; i < 400 && !/box-newcomer/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    ac.abort(); await p.catch(() => {});
+    assert.match(el.innerHTML, /box-newcomer/, "Rosa's box refreshed though Stuck box never answered");
+  } finally { ac.abort(); Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+});
+
 test("multi-machine regressions: an added machine's page adds no location; another machine's unread rigs are named; a failed machine list is said", async () => {
   const { buildModel } = await import("../web/places/agents/locations.mjs");
   const m = buildModel({ hereName: "desk", agents: [], others: [{ machine: { id: "m2", name: "box two" }, agents: [], unreadRigs: ["research", "ops"] }] });
