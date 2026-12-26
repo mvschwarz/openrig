@@ -86,14 +86,19 @@ export const WKWORDS = Object.freeze({
 });
 
 /** The roster (/api/studio/agents) as what Work needs of each agent: its app, whether Core says it needs input in its terminal, and
- *  whether Studio can open its terminal. @param {any} roster @returns {Map<string, { name: string, app: string, prompt: boolean, terminal: boolean }>} */
+ *  whether Studio can open its terminal. @param {any} roster @returns {Map<string, { name: string, app: string, prompt: boolean, terminal: boolean, working: boolean }>} */
+const UP_STATES = new Set(["running", "working", "idle"]), UP_ACTIVITY = new Set(["working", "idle", "running"]);
 export function agentsOf(roster) {
   const m = new Map();
   for (const a of Array.isArray(roster?.agents) ? roster.agents : []) if (a && typeof a.id === "string")
   {
     const r = recoveryOf(a);
     m.set(a.id, { name: String(a.name ?? a.id.split("@")[0]), app: String(a.app ?? ""), prompt: (a.about?.activity ?? a.activity) === "needs-input" && a.state !== "stopped", terminal: a.capabilities?.terminal === true, conversation: a.capabilities?.conversation === true,
-      held: r?.reason === "stopped" || (r?.reason === "signin" && !r.checking) ? r : null });   // a sign-in being checked holds nothing
+      held: r?.reason === "stopped" || (r?.reason === "signin" && !r.checking) ? r : null,   // a sign-in being checked holds nothing
+      // Working now, by a positive reading only: a known running state, a known working or idle activity, and nothing holding it
+      // (recoveryOf: no sign-in, prompt, usage limit or stop). Unknown, missing, waiting, starting or at a usage limit is never "working"
+      // (Home folds a missed piece's line only on this).
+      working: UP_STATES.has(String(a.state ?? "")) && UP_ACTIVITY.has(String(a.about?.activity ?? a.activity ?? "")) && r === null });
   }
   // Two seats of this machine's rigs with one short name read apart (Live's one rule), in the notices and wherever the roster names them.
   const nm = namesOf([...m.keys()]); for (const [id, a] of m) { const n = nm(id); if (n.includes(" · ")) a.name = n; }

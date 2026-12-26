@@ -205,3 +205,56 @@ test("Today (before the first piece) shows the line under the team's name", () =
   const h = toHtml(todayTpl({ name: "Starter", lead: "", talk: "", apps: [], done: [], needs: 0, foot: "", ctx, missed: missedTpl({ missed: [M] }, ctx, undefined, NOW) }));
   assert.match(h, /<h2>Starter<\/h2><p class="press-missed"/);
 });
+
+// A Home whose writer is working again after a prompt held it opened under two "wasn't written" lines: true, but they read as a fault.
+// Over, with its writer working now: one quiet past line per writer.
+test("misses that are over, whose writer is working now, fold into one quiet past line; still retried or still stuck keep their own lines", () => {
+  const Y = { ...M, at: "2026-12-11T06:45:01.186Z" }, POSTY = { ...Y, piece: "post", at: "2026-12-11T05:00:00Z" };
+  const roster = (o = {}) => new Map([["dev-build@starter", { name: "Advisor", app: "claude", prompt: false, held: null, working: true, ...o }]]);
+  const nm = (/** @type {string} */ s) => (s === "dev-build@starter" ? "Advisor" : s);
+  const calm = toHtml(missedTpl({ missed: [Y, POSTY] }, ctx, nm, NOW, roster()));
+  assert.match(calm, /Yesterday's front page and post weren't written while Advisor was waiting at a prompt in its terminal\. It's working again\./);
+  assert.match(calm, /class="press-missed press-missed-past"/); assert.doesNotMatch(calm, /role="status"/, "history, not a status banner");
+  assert.equal((calm.match(/<p /g) ?? []).length, 1, "one line for the writer"); assert.match(calm, /href="\/agents\/dev-build@starter"[^>]*>Open Advisor →/);
+  assert.match(toHtml(missedTpl({ missed: [M] }, ctx, nm, NOW, roster())), /This morning's front page wasn't written while Advisor was waiting at a prompt in its terminal\. It's working again\./);
+  assert.match(toHtml(missedTpl({ missed: [M, POSTY] }, ctx, nm, NOW, roster())), /This morning's front page and yesterday's post weren't written/);
+  assert.match(toHtml(missedTpl({ missed: [{ ...Y, why: "down" }] }, ctx, nm, NOW, roster())), /wasn't written while Advisor was not running\. It's working again\./);
+  // Still at a prompt, held, not on the roster, no roster, or still being retried: the lines as before.
+  for (const [r, why] of [[roster({ prompt: true }), "at a prompt"], [roster({ held: { reason: "signin" } }), "held"], [new Map(), "not on the roster"], [null, "no roster"],
+    [roster({ working: false }), "a state the roster can't read as working"], [roster({ working: undefined }), "no working reading at all"]]) {
+    const h = toHtml(missedTpl({ missed: [Y, POSTY] }, ctx, nm, NOW, r));
+    assert.equal((h.match(/role="status"/g) ?? []).length, 2, why); assert.doesNotMatch(h, /working again/, why);
+  }
+  const live = toHtml(missedTpl({ missed: [{ ...M, ended: false }, POSTY] }, ctx, nm, NOW, roster()));
+  assert.match(live, /This morning's front page hasn't been written yet: Advisor is waiting at a prompt in its terminal\..*See it in Needs you/s, "an occurrence still being retried keeps its banner");
+  assert.match(live, /Yesterday's post wasn't written while Advisor was waiting at a prompt in its terminal\. It's working again\./, "the ended one beside it folds");
+});
+
+test("agentsOf's working is a positive reading only: a known running state and a known working or idle activity; anything unknown isn't", async () => {
+  const { agentsOf } = await import("../web/places/work/list.mjs");
+  const one = (/** @type {any} */ a) => agentsOf({ agents: [{ id: "x@y", name: "x", ...a }] }).get("x@y").working;
+  assert.equal(one({ state: "running", about: { activity: "idle" } }), true);
+  assert.equal(one({ state: "running", about: { activity: "working" } }), true);
+  for (const [a, why] of [[{ state: "unknown", about: { activity: "idle" } }, "unknown state"], [{ state: "running", about: { activity: "unknown" } }, "unknown activity"],
+    [{ state: "running" }, "no activity"], [{}, "nothing"], [{ state: "running", about: { activity: "needs-input" } }, "at a prompt"],
+    [{ state: "waiting", about: { activity: "idle" } }, "waiting"], [{ state: "starting", about: { activity: "idle" } }, "starting"], [{ state: "stopped", about: { activity: "idle" } }, "stopped"],
+    // At its usage limit: Core reads the activity unknown with a reset, and a limit on an idle-looking seat still holds it.
+    [{ state: "running", about: { activity: "unknown", usageLimit: { resetsAt: "2026-12-12T09:40:00Z" } } }, "usage limit, activity unknown"],
+    [{ state: "running", about: { activity: "idle", usageLimit: { resetsAt: null } } }, "usage limit, idle"],
+    [{ state: "running", about: { activity: "idle", signinNeeded: "claude" } }, "needs a sign-in"]]) {
+    assert.equal(one(a), false, why);
+  }
+});
+
+test("a writer at its usage limit keeps the miss's own line: it's still stuck, never 'working again'", async () => {
+  const { agentsOf } = await import("../web/places/work/list.mjs");
+  const Y = { ...M, at: "2026-12-11T06:45:01.186Z" };
+  for (const about of [{ activity: "unknown", usageLimit: { resetsAt: "2026-12-12T09:40:00Z" } }, { activity: "idle", usageLimit: { resetsAt: null } }]) {
+    const agents = agentsOf({ agents: [{ id: "dev-build@starter", name: "Advisor", state: "running", about }] });
+    const h = toHtml(missedTpl({ missed: [Y] }, ctx, () => "Advisor", NOW, agents));
+    assert.match(h, /role="status"/); assert.doesNotMatch(h, /working again/);
+  }
+  // The same seat working again, through the real agentsOf: it folds.
+  const back = agentsOf({ agents: [{ id: "dev-build@starter", name: "Advisor", state: "running", about: { activity: "idle" } }] });
+  assert.match(toHtml(missedTpl({ missed: [Y] }, ctx, () => "Advisor", NOW, back)), /It's working again\./);
+});
