@@ -472,3 +472,22 @@ test("unrouted: absent when every network machine has a route (or there's no dir
   const { get } = await serve(t, state());
   assert.equal("unrouted" in (await get("/api/places/machines/")).body, false);
 });
+
+// The unrouted list follows the same network rule as the Hosted names: with directories for several networks, only the machines of the
+// network this Studio shows (a machine in that network and another is listed); one network, or the shown one unknown: all, as before.
+test("unrouted: only the shown network's machines when Core holds directories for several; otherwise all", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const hosts = [{ id: "directory:h1", machineId: "h1", name: "Hosted machine 1", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "hosted", displayName: "Hosted machine 1" }] },
+    { id: "directory:m2", machineId: "m2", name: "June's mac", transport: null, status: "unrouted", directory: [{ networkId: "netb", kind: "own", displayName: "June's mac" }] },
+    { id: "directory:both", machineId: "both", name: "Shared box", transport: null, status: "unrouted", directory: [{ networkId: "netb", kind: "own" }] },
+    { id: "directory:both", machineId: "both", name: "Shared box", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "own" }] },
+    { id: "directory:loose", machineId: "loose", name: "No network said", transport: null, status: "unrouted", directory: [] }];
+  const handle = make({ now: () => 1 });
+  const call = async (deskNetwork) => { let out; await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), deskNetwork, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } }); return out; };
+  const ids = (/** @type {any} */ v) => (v.unrouted ?? []).map((/** @type {any} */ m) => m.id);
+  assert.deepEqual(ids(await call(async () => "neta")), ["h1", "both"], "network A's machines only: never B's, nor one no network claims");
+  assert.deepEqual(ids(await call(async () => "netb")), ["m2", "both"]);
+  assert.deepEqual(ids(await call(async () => null)), ["h1", "m2", "both", "loose"], "unknown: as before");
+  assert.deepEqual(ids(await call(async () => "other")), ["h1", "m2", "both", "loose"], "an id not among them: all");
+  assert.deepEqual(ids(await call(undefined)), ["h1", "m2", "both", "loose"]);
+});
