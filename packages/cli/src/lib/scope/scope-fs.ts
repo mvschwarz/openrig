@@ -807,7 +807,17 @@ export function nextSliceNN(missionAbsPath: string): number {
     }
   }
   let next = max + 1;
-  while (recorded.has(String(next))) next++;
+  while (recorded.has(String(next))) {
+    next++;
+    // Past the safe integers next++ can stop advancing, so the loop would never end.
+    if (!Number.isSafeInteger(next)) {
+      throw new ScopeCliError({
+        fact: `No safe slice number is left in mission "${path.basename(missionAbsPath)}".`,
+        consequence: "Nothing was changed.",
+        action: "Renumber the slice folder, claim or ID that ends in a very long number.",
+      });
+    }
+  }
   return next;
 }
 

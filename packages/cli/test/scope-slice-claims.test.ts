@@ -489,6 +489,13 @@ describe("public slice creation ordinal claims", () => {
     expect(slice).toMatchObject({ name: "1000000002-next", id: "OPR.0.3.2.1000000002" });
   });
 
+  it("stops with an error instead of looping when no safe number is left", async () => {
+    sibling("slices/9007199254740991-long", "OPR.0.3.2.9007199254740992");
+    const result = await create("next");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout + result.stderr).toContain("No safe slice number is left");
+  });
+
   function cli(args: string[]) {
     return JSON.parse(execFileSync(process.execPath, [
       fileURLToPath(new URL("../dist/index.js", import.meta.url)),
