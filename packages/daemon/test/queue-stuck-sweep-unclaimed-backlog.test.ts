@@ -13,6 +13,7 @@ import type { NetworkBinding } from "../src/domain/network/network-bindings.js";
 import type { HubSession } from "../src/domain/network/hub-client.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { holdWake, releaseWake } from "./helpers/typing-hold.js";
 
 describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)", () => {
   let db: Database.Database;
@@ -263,10 +264,10 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     const expected = dismissed ? "done" : "pending";
     const before = queue.getById(row.qitemId)!;
     const sent = sends;
-    db.prepare("UPDATE queue_items SET last_nudge_result = 'retained:typing_guard' WHERE qitem_id = ?").run(row.qitemId);
+    holdWake(db, row.qitemId);
     await sweep();
     expect(queue.getById(finding!.qitemId)?.state).toBe(expected);
-    db.prepare("UPDATE queue_items SET last_nudge_result = NULL WHERE qitem_id = ?").run(row.qitemId);
+    releaseWake(db, row.qitemId);
     await sweep();
     await sweep();
     expect(findingsTo("desk@ops").map((f) => ({ id: f.qitemId, state: f.state })))
@@ -462,8 +463,7 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
       return line ? (JSON.parse(line.slice(prefix.length)) as string[]).sort() : [];
     };
     /** The seat's typing guard holds the row's wake, or lets it go, recorded as the typing-hold test above records it. */
-    const typingHold = (qitemId: string, held: boolean) =>
-      db.prepare("UPDATE queue_items SET last_nudge_result = ? WHERE qitem_id = ?").run(held ? "retained:typing_guard" : null, qitemId);
+    const typingHold = (qitemId: string, held: boolean) => (held ? holdWake(db, qitemId) : releaseWake(db, qitemId));
     /** The notice's owner parks it to decide later, with a timed wake unless `wakeAfterSeconds` is null; the wake's job. */
     function park(qitemId: string, owner = "root@front", wakeAfterSeconds: number | null = 3600): string | undefined {
       queue.update({ qitemId, actorSession: owner, state: "blocked", blockedOn: "external:decision",

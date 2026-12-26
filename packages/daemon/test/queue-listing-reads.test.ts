@@ -11,6 +11,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany } from "../src/domain/queue-waiting.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { holdWake, releaseWake } from "./helpers/typing-hold.js";
 
 let db: Database.Database;
 const at = (s: number) => new Date(Date.UTC(2026, 10, 7, 9, 0, s)).toISOString();
@@ -287,7 +288,7 @@ describe("a listed row's waiting view reads the row in hand instead of reading i
   it("prepares none of the waiting view's own-row reads, and projects what the per-row read projects", async () => {
     const plain = await make("worker@r");
     const held = await make("worker@r");
-    db.prepare("UPDATE queue_items SET last_nudge_result = 'retained:typing_guard' WHERE qitem_id = ?").run(held);
+    holdWake(db, held);
     const claimed = await make("worker@r");
     repo.update({ qitemId: claimed, actorSession: "worker@r", state: "in-progress" } as never);
     const prepare = db.prepare.bind(db);
