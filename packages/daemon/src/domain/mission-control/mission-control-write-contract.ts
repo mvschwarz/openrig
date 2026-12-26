@@ -44,7 +44,7 @@ import type { NotifyRegister } from "../event-bus.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { EventBus } from "../event-bus.js";
-import { humanAnswerId, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
+import { humanAnswerId, isStepQuestion, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
 import { askBackRoute, terminalAnswerMeaning } from "../receiver-context.js";
 import type { PersistedEvent } from "../types.js";
 import {
@@ -53,7 +53,7 @@ import {
   type MissionControlVerb,
 } from "./mission-control-action-log.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
-import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
+import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers, type HumanQuestion } from "@openrig/work-rules/human-questions";
 import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
 import { isHostPairingAsk } from "../hosts/pairing-ask.js";
 
@@ -821,9 +821,10 @@ export class MissionControlWriteContract {
               { qitemId: input.qitemId, reason: recorded.reason });
           }
           const [just] = formatHumanAnswers(recorded.questions.filter(q => q.id === recorded.questionId), recorded.answers);
+          const progress = this.stepProgress(input, recorded, { register, afterCommit });
           return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
             outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map(q => q.question),
-          }, null, undefined, register);
+          }, progress, undefined, register);
         });
       }
       // Only an app submission verifies, checkpoints and commits under one transaction and envelope; the ordinary
@@ -848,8 +849,10 @@ export class MissionControlWriteContract {
       wrote = JSON.stringify(recorded.answers) !== JSON.stringify(ask.humanAnswers ?? {});
       const [just] = formatHumanAnswers(recorded.questions.filter((q) => q.id === recorded.questionId), recorded.answers);
       if (!recorded.complete) {
+        // A step marked done with others still open: the asker hears now (stepProgress); any other partial answer waits for the set.
+        const progress = wrote ? this.stepProgress(input, recorded) : null;
         return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
-          outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map((q) => q.question) });
+          outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map((q) => q.question) }, progress);
       }
       reply = answersReply(recorded.answers);
     } else if (resume) {
@@ -1173,6 +1176,17 @@ export class MissionControlWriteContract {
    * Typed words no question of the ask can take (#3556) go back to the asker whole, as an unplaced reply that changes no
    * answer, with the audit under the same envelope. The person is told they weren't placed, and why.
    */
+  /** A step (a question offering "done") just answered done, others still open: one progress reply to the asker, which wakes it; the
+   *  ask stays open. Its row id, or null when this answer isn't a step's done or nothing new went (a retry). */
+  private stepProgress(input: MissionControlActionInput, recorded: { questionId?: string; questions: HumanQuestion[]; answers: HumanAnswers },
+    envelope?: { register: NotifyRegister; afterCommit: (wake: () => void) => void }): string | null {
+    const id = recorded.questionId, q = id ? recorded.questions.find((x) => x.id === id) : undefined;
+    if (!id || !q || !isStepQuestion(q) || recorded.answers[id] !== "done" || input.optionId !== "done") return null;
+    const sent = this.queueRepo.returnStepProgress({ qitemId: input.qitemId, actorSession: input.actorSession, questionId: id,
+      nudge: input.notify, identityProvenance: input.identityProvenance ?? undefined }, envelope);
+    return sent.created ? sent.qitemId : null;
+  }
+
   private returnUnplacedWords(input: MissionControlActionInput, before: Record<string, unknown>, ask: QueueItem, words: string,
     reason: string, register: NotifyRegister, afterCommit: (wake: () => void) => void): MissionControlActionResult {
     const why = reason === "unknown-question" || reason === "no-questions" ? `The ask has no question ${JSON.stringify(input.questionId)}.`
