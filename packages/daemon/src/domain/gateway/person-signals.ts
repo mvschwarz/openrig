@@ -1,0 +1,122 @@
+// What a person did with the cards addressed to them, read from Core's own records: the queue rows (title, asker, tags, how each
+// closed), the answers on them, and the person's mission-control acts, feedback included ("more like this", "fewer", Later, Declined,
+// Already done). The distiller of their Needs you notes reads this to learn what to bring them. It carries titles and the person's own
+// words (a typed answer, a reason, a note on a signal), never a card's body.
+
+import type Database from "better-sqlite3";
+import { ENTITY_ID_PATTERN } from "./human-registry.js";
+import { FEEDBACK_SIGNALS, type FeedbackSignal } from "../mission-control/mission-control-action-log.js";
+
+/** An open card nobody touched for this long reads as stale: a weak "didn't need this". */
+export const STALE_AFTER_MS = 7 * 86_400_000;
+const CARD_LIMIT = 500;
+const WORDS_MAX = 600;
+const OPEN_STATES = new Set(["pending", "in-progress", "blocked"]);
+
+export interface PersonSignalCard {
+  qitemId: string;
+  title: string;
+  asker: string;
+  kind: "decision" | "update" | null;
+  /** Its key:value tags (project, mission, workstream ...), the last value for a repeated key. */
+  tags: Record<string, string>;
+  createdAt: string;
+  open: boolean;
+  stale: boolean;
+  /** How it closed, when it did: its state and closure (dismissed, no-follow-on ...). */
+  closed?: { state: string; as: string | null; at: string };
+  /** What the person answered: the options they chose, and their own typed words. */
+  answer?: { choices?: string[]; words?: string };
+  /** Seconds from the card's creation to the person's first act on it. */
+  answeredAfterSeconds?: number;
+  /** The person's acts on it, oldest first (answer, dismiss, approve, deny ...), feedback apart. */
+  acts: string[];
+  signals: Array<{ signal: FeedbackSignal; words?: string; at: string }>;
+}
+
+export type PersonSignalsResult =
+  | { ok: true; personId: string; address: string; since: string; readAt: string; cards: PersonSignalCard[];
+      counts: { cards: number; answered: number; open: number; stale: number } & Record<FeedbackSignal, number>; truncated: boolean }
+  | { ok: false; code: "bad_id" | "bad_since"; error: string };
+
+const parse = <T>(raw: unknown, fallback: T): T => {
+  if (typeof raw !== "string" || !raw) return fallback;
+  try { return JSON.parse(raw) as T; } catch { return fallback; }
+};
+const words = (s: unknown) => (typeof s === "string" && s.trim() ? s.trim().slice(0, WORDS_MAX) : undefined);
+
+/** The person's signals on cards created since `since`, or that they acted on since then, newest first. */
+export function personSignals(db: Database.Database, personId: string, opts: { since: string; now?: Date }): PersonSignalsResult {
+  if (typeof personId !== "string" || !ENTITY_ID_PATTERN.test(personId)) return { ok: false, code: "bad_id", error: `"${personId}" isn't a person id` };
+  if (!Number.isFinite(Date.parse(opts.since))) return { ok: false, code: "bad_since", error: `"${opts.since}" isn't a time` };
+  const since = new Date(opts.since).toISOString();
+  const now = opts.now ?? new Date();
+  const address = `${personId}@external`;
+  const rows = db.prepare(`SELECT qitem_id, summary, source_session, human_intent, human_questions, human_answers, tags, state, closure_reason,
+      ts_created, ts_updated FROM queue_items
+    WHERE destination_session = ? AND (ts_created >= ? OR ts_updated >= ?
+      OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?))
+    ORDER BY ts_created DESC LIMIT ?`).all(address, since, since, address, since, CARD_LIMIT + 1) as Array<Record<string, string | null>>;
+  const truncated = rows.length > CARD_LIMIT;
+  const actsOf = db.prepare(`SELECT action_verb, acted_at, annotation, audit_notes_json FROM mission_control_actions
+    WHERE qitem_id = ? AND actor_session = ? ORDER BY acted_at, rowid`);
+  const closingOf = db.prepare(`SELECT ts, state, closure_target, actor_session FROM queue_transitions
+    WHERE qitem_id = ? AND state IN ('done', 'failed', 'handed-off', 'denied', 'canceled') ORDER BY transition_id DESC LIMIT 1`);
+  const firstByPerson = db.prepare("SELECT MIN(ts) AS ts FROM queue_transitions WHERE qitem_id = ? AND actor_session = ? AND transition_note != 'created'");
+
+  const cards: PersonSignalCard[] = rows.slice(0, CARD_LIMIT).map((r) => {
+    const id = String(r.qitem_id);
+    const tags: Record<string, string> = {};
+    for (const t of parse<unknown[]>(r.tags, [])) {
+      if (typeof t !== "string") continue;
+      const i = t.indexOf(":");
+      if (i > 0 && i < t.length - 1) tags[t.slice(0, i)] = t.slice(i + 1);
+    }
+    const acts = actsOf.all(id, address) as Array<{ action_verb: string; acted_at: string; annotation: string | null; audit_notes_json: string | null }>;
+    const signals: PersonSignalCard["signals"] = [];
+    const did: string[] = [];
+    for (const a of acts) {
+      if (a.action_verb !== "feedback") { did.push(a.action_verb); continue; }
+      const signal = parse<{ signal?: unknown }>(a.audit_notes_json, {}).signal;
+      if (!(FEEDBACK_SIGNALS as readonly unknown[]).includes(signal)) continue;
+      const w = words(a.annotation);
+      signals.push({ signal: signal as FeedbackSignal, ...(w ? { words: w } : {}), at: a.acted_at });
+    }
+    // The answer: chosen options by their labels, and typed words, from the answers kept on the row.
+    const questions = parse<Array<{ id?: string; options?: Array<{ id?: string; label?: string }> }>>(r.human_questions, []);
+    const answers = parse<Record<string, unknown>>(r.human_answers, {});
+    const choices: string[] = [];
+    let typed: string | undefined;
+    for (const [qid, v] of Object.entries(answers ?? {})) {
+      if (typeof v === "string") {
+        const label = questions.find((q) => q.id === qid)?.options?.find((o) => o.id === v)?.label;
+        choices.push(label ?? v);
+      } else if (v && typeof v === "object" && (v as { kind?: unknown }).kind === "typed-reply") {
+        typed = words((v as { text?: unknown }).text) ?? typed;
+      }
+    }
+    const answer = choices.length || typed ? { ...(choices.length ? { choices } : {}), ...(typed ? { words: typed } : {}) } : undefined;
+    const state = String(r.state);
+    const open = OPEN_STATES.has(state);
+    const created = String(r.ts_created);
+    const lastTouch = Date.parse(String(r.ts_updated ?? created));
+    const closing = open ? undefined : closingOf.get(id) as { ts: string; state: string; closure_target: string | null } | undefined;
+    const firstAct = [acts.find((a) => a.action_verb !== "feedback")?.acted_at, (firstByPerson.get(id, address) as { ts: string | null } | undefined)?.ts]
+      .filter((t): t is string => typeof t === "string").sort()[0];
+    return {
+      qitemId: id, title: String(r.summary ?? ""), asker: String(r.source_session ?? ""),
+      kind: r.human_intent === "decision" || r.human_intent === "update" ? r.human_intent : null,
+      tags, createdAt: created, open,
+      stale: open && Number.isFinite(lastTouch) && now.getTime() - lastTouch >= STALE_AFTER_MS,
+      ...(open ? {} : { closed: { state, as: closing?.closure_target ?? r.closure_reason ?? null, at: closing?.ts ?? String(r.ts_updated ?? created) } }),
+      ...(answer ? { answer } : {}),
+      ...(firstAct ? { answeredAfterSeconds: Math.max(0, Math.round((Date.parse(firstAct) - Date.parse(created)) / 1000)) } : {}),
+      acts: did, signals,
+    };
+  });
+
+  const counts = { cards: cards.length, answered: cards.filter((c) => c.answer).length, open: cards.filter((c) => c.open).length,
+    stale: cards.filter((c) => c.stale).length } as { cards: number; answered: number; open: number; stale: number } & Record<FeedbackSignal, number>;
+  for (const s of FEEDBACK_SIGNALS) counts[s] = cards.reduce((n, c) => n + c.signals.filter((x) => x.signal === s).length, 0);
+  return { ok: true, personId, address, since, readAt: now.toISOString(), cards, counts, truncated };
+}
