@@ -1,4 +1,4 @@
-import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { captureClaudeContinuation, resolveContinuationModel, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
 import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
@@ -2708,8 +2708,13 @@ export class RestoreOrchestrator {
     let restoreModel: string | null | undefined;
     const modelForRestore = (): string | null => {
       if (restoreModel === undefined) {
-        const otherwise = this.liveModel(rigId, node, selected?.nodeId, opts?.snapshotId, warnings);
+        // Captured Claude arguments decide the model only on a resume: the adapter uses them only with a resume token.
+        const captured = resumeRequested && resumeToken ? opts?.claudeLaunch?.args : undefined;
+        const saved = this.liveModel(rigId, node, selected?.nodeId, opts?.snapshotId, warnings);
         const kept = opts?.keepModel;
+        // A kept model is in place of what this launch would otherwise run: on that resume, the captured --model, else the
+        // seat's saved one (resolveContinuationModel).
+        const otherwise = kept && captured ? resolveContinuationModel({ captured, saved }).model : saved;
         restoreModel = kept ?? otherwise;
         if (kept) {
           if (kept !== otherwise) {
@@ -2719,8 +2724,8 @@ export class RestoreOrchestrator {
           opts?.onKeptModel?.({ model: kept, insteadOf: otherwise });
         } else if (node.model && restoreModel === null) {
           warnings?.push(`Restore: ${node.logicalId}: the seat's saved model was cleared after the snapshot, so this restore doesn't bring back ${node.model} from it.`);
-        } else if (node.model && restoreModel !== node.model && !opts?.claudeLaunch?.args) {
-          // Captured Claude arguments decide their own --model (resolveContinuationModel), and the launch's notes say which.
+        } else if (node.model && restoreModel !== node.model && !captured) {
+          // On a resume, captured Claude arguments decide their own --model (resolveContinuationModel), and the launch's notes say which.
           warnings?.push(`Restore: ${node.logicalId}: this restore launched the seat's saved model ${restoreModel}, not ${node.model} from the snapshot.`);
         }
       }

@@ -2377,8 +2377,9 @@ path: the claude its launch went through, a wrapper or shim the pane's shell fou
 first included. A claude that is a shell alias or function can't be run this way;
 the plan says so. It doesn't choose an account: the relaunch uses
 the seat's current auth reference, shown in the plan by name. It never installs an
-update, changes the model or retries. Afterwards only the new Claude's hooks are
-accepted for the seat. Linux and macOS.
+update or retries. It keeps the running --model, and a launch with none carries
+the seat's saved model (the plan's Model line says which). Afterwards only the new
+Claude's hooks are accepted for the seat. Linux and macOS.
 
 Results: restarted and nothing_to_change exit 0. not_started, incomplete and
 native_unknown exit 1. incomplete and native_unknown give a recovery command where
