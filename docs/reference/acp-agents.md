@@ -196,6 +196,102 @@ Older records without a session ID remain in the history.
 
 `rig acp run` stays in your terminal for the length of the turn.
 
+## Following a run's events
+
+Both `rig acp run` and `rig exec` report what the run does to their own daemon, numbered per run from 1, so a client
+can follow a run live and resume where it left off. Reporting acts on nothing: the agent, its permission answers, the
+transcript and the row's notes are as they were. The agent's stderr, the connector log and the environment aren't sent.
+
+Every event's data carries the run's `runId` and its time `at`; the table lists the rest.
+
+| Event | When | Data |
+|---|---|---|
+| `run.state` | at each state the run record has | `{qitemId, state}`: `requested` (when `rig exec run` recorded it) and `started`, then `finished`, or `interrupted` when a check recorded the run's end before its connector did. `rig acp run` has no request: `started`, then `finished`. |
+| `session.bound` | after `session/load` or `session/new` | `{sessionId, loaded}` |
+| `prompt.started` | as the run's one `session/prompt` is sent | `{promptId}` |
+| `session.update` | every `session/update` for the run's session, any kind, as received | `{sessionId, update}` |
+| `permission.requested` | right after the permission row is created | `{requestId, toolCall, options: [{optionId, name, kind}], permissionQitemId}` |
+| `permission.answered` | where the answer goes back to the agent | `{requestId, optionId, permissionQitemId, outcome: "selected"}`, or `{requestId, outcome: "cancelled"}` with `permissionQitemId` once its row exists |
+| `run.outcome` | last: the run's terminal event | `{outcome, stopReason?, error?: {code, message}, usage?}`; `outcome` is `completed`, `stopped`, `cancelled`, `failed` or `unknown`. `error` is the agent's own JSON-RPC code and message; any other failure has a fixed code and message, never local text: `agent_not_started`, `session_missing` (the session to load doesn't exist), `load_session_unsupported` or `run_failed`. The run record and the row's note keep the full summary. From the daemon: `{outcome: "unknown", endedBy: "daemon"}` (below). |
+
+A re-ask after an answer that isn't one of the offered options is a new `permission.requested`, with its new row id.
+An event is capped at 64 KiB and 200 levels of nesting: a larger one has its longest strings shortened, a deeper one has
+`…` for what's nested below, and either carries `truncated: true`. That's the connector's cut; the daemon keeps one over
+either cap from any other client as an empty event, marked the same.
+
+**Reading it:** `GET /api/exec/runs/<runId>/events` on the daemon, as server-sent events. It takes a client on this
+machine, any seat's or yours, with no token. A request from another machine, or one a proxy or another host's daemon
+passed on, is refused (403 `exec_run_local_client_required`), whether or not the run exists; a forwarder that adds no
+header, such as an SSH tunnel, can't be told apart. An app, or a reader on another machine, reads the same stream with
+an app credential that has the run-read grant ([Core app](core-app.md#run-read-grant)).
+
+- Each event is named for its type (`event: session.update`), with `id: <seq>` and the data in the table as JSON.
+- By default (`?replay=all`) the stream sends everything kept, then live events. `Last-Event-ID` resumes after that
+  number; `?replay=none` sends only what arrives from now on. Live events are sent once, never repeated after a replay.
+- What isn't there is said in place, as `event: gap` with `{runId, fromSeq, toSeq, reason}`, and the stream goes on:
+  - `trimmed`: dropped by the run's bound (below);
+  - `not-received`: they never arrived: the connector's buffer overflowed while the daemon was away, the daemon refused
+    them because the run's row was claimed again or released, or the run ended without them;
+  - `mixed`: some were dropped by the run's bound and some never arrived;
+  - `erased`: the run's row was erased. A stream open on it ends with this gap, and a new one sends it and ends.
+
+  Between two kept events there's at most one gap: missing numbers next to each other are joined. A joined gap keeps the
+  reason they share, and says `mixed` when they don't, so a loss never reads as `trimmed` alone.
+
+  A connector never skips a number. If one did, a reader already past it wouldn't hear of it: it's a gap only for those
+  who read from before it, once the run ends or a gap next to it is recorded.
+- An idle stream sends a comment every 15 s, which an SSE client ignores. A reader that falls behind isn't waited for:
+  each event is read as its turn comes, so what the run's bound drops before then is a gap to it. If the daily sweep
+  removes the run meanwhile, its stream ends there.
+- The stream ends after `run.outcome`. A plain `EventSource` reconnects after a close, so close it yourself on
+  `run.outcome`; a reconnect from there gets nothing and ends again. A run never seen is 404 with no content.
+- **A connector that's gone** (killed, or crashed) reports no outcome. The daemon ends its run once the run's row leaves
+  the claim the run started under: released (by a seat's handover or fresh launch too), closed, parked, handed off,
+  moved to another seat or claimed again. It appends a `not-received` gap from the next number, for anything the
+  connector may have sent that didn't arrive, then `run.outcome` with `outcome: "unknown"` and `endedBy: "daemon"`, and
+  the stream ends. The old connector's later batches are refused (`run_ended`). It means the same for a connector that's
+  still there: park a row while its agent works, and the run's stream ends, though the agent may work on. A run whose
+  row stays claimed stays open until someone acts on the row, since its connector may still be running: `rig exec
+  status` says when a connector is gone.
+
+**What's kept:**
+
+- **Per run:** at most 5,000 events and 8 MiB of their data, counting every type; each event at most 64 KiB. Over
+  either total, events are removed until the run is within both, in this order, each oldest first:
+  1. `session.update`;
+  2. the run's states and session events (`run.state`, `session.bound`, `prompt.started`);
+  3. its permission history (`permission.requested`, `permission.answered`).
+
+  The `run.outcome` is never removed, and a run has one at most: its last event.
+  - The first one the daemon takes ends the run. Any number before it that never arrived is in a gap from then on, as
+    `not-received`, so nothing more is stored, whatever its number. A batch with a number after it is refused
+    (`run_ended`); in the batch that carries the outcome, anything else with its number or a later one is dropped.
+  - An outcome numbered before an event or gap the run already has is refused (`outcome_not_last`), so it can't hide
+    what's kept. The run stays open.
+
+  Every removed range is reported in place, in a `trimmed` or `mixed` gap. A run never has more gaps than kept events
+  and one, so its gap records stay bounded too.
+- **By age:** a run's events are removed `retention.exec_run_events_days` days after the run ends, at its `run.outcome`
+  (the connector's, or the daemon's for a run whose connector is gone). The default is 30. Set it to `0` to keep them.
+  The daily retention sweep removes them. A run that hasn't ended is kept, however quiet, since its row still holds the
+  claim it began under; the daemon ends it once that changes, and its days count from then. A run whose row was erased
+  keeps only its id (no events, seat or claim) and reads as erased. That id goes once either its end or its erasure is
+  past the window, whichever comes first. The old connector's late reports stay refused either way, by the row's own
+  erasure. Once a run is removed, its stream answers 404, as for a run never seen.
+- **Erasure:** erasing the run's row deletes its events, scrub and delete alike; erasing a permission row removes the
+  tool call and options from the run events that name it ([queue erasure](queue-erasure.md)). Both hold for a stream
+  that's open: a reader behind the run isn't sent what was erased before its turn came, though what was already handed to
+  its connection can't be called back. The transcript files aren't touched.
+
+**How the connector reports:** it sends batches to `POST /api/exec/runs/<runId>/events` with the seat's own client,
+once the run holds its row; a run that never held it reports nothing. Each batch names the claim the run took (the row's
+`claimedAt`). The daemon accepts it only from the seat holding the run's row, and only while that claim stands, so a
+report held up past a release isn't taken under a later claim, even by the same seat. A run whose first report comes too
+late is never recorded, and reads as a run never seen. A seat's runtime switch keeps the claim. While the daemon is away
+the connector keeps up to 1,000 events and tries again; whatever it has to drop is reported as `not-received`, never
+skipped silently (`mixed`, once events next to it are trimmed). At the run's end it waits a few seconds at most for
+what's left, so a run never hangs on its report. An event's number can be 1,000,000,000 at most.
+
 ## Limits
 
 - One run is one turn for one row.
@@ -204,8 +300,8 @@ Older records without a session ID remain in the history.
 
 ## OpenRig as an agent in ACP apps
 
-The other direction: `rig acp serve`. An app that speaks ACP and can launch a custom agent command can offer your OpenRig team as its agent. The app starts
-`rig acp serve` and talks to it on stdin and stdout:
+The other direction: `rig acp serve`. An app that speaks ACP and can launch a custom agent command can offer your
+OpenRig team as its agent. The app starts `rig acp serve` and talks to it on stdin and stdout:
 
 ```sh
 rig acp serve --to <member@rig>

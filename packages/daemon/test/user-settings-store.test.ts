@@ -50,6 +50,7 @@ function clearEnv(): () => void {
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
     "OPENRIG_RETENTION_EVENTS_DAYS",
     "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
+    "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS",
     "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED",
     "OPENRIG_OUTPUT_REBUILD_RECAPS",
     "OPENRIG_BUNDLE_SERVICES_ENABLED",
@@ -290,6 +291,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "retention.watchdog_keep_per_job",
       "retention.stream_days", // slice 22 outcome 9: stream retention
       "retention.stream_max_items",
+      "retention.exec_run_events_days", // #4903: exec run events, by age after the run's outcome
       "stream.intake",
       "retention.batch_size",
       "queue.pickup_stall_threshold_minutes",
@@ -391,6 +393,11 @@ describe("SettingsStore (User Settings v0)", () => {
       delete process.env.OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS;
     }
     for (const raw of ["-1", "2.5", "90days"]) expect(() => store.set("retention.send_log_text_days", raw)).toThrow(/retention\.send_log_text_days/);
+  });
+
+  it("retention.exec_run_events_days: a setting saved as 1e21 days reads back from the file as saved, never as the 30-day default", () => {
+    new SettingsStore(configPath).set("retention.exec_run_events_days", "1000000000000000000000");
+    expect(new SettingsStore(configPath).resolveOne("retention.exec_run_events_days")).toMatchObject({ value: 1e21, source: "file" });
   });
 
   it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {

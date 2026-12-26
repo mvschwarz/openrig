@@ -22,7 +22,9 @@ A queue row is erased in one of two ways:
 **The row's own copies go with it:**
 - its transitions;
 - events whose payload names it;
-- its mission-control audit rows.
+- its mission-control audit rows;
+- the events an exec run reported for it ([following a run's events](acp-agents.md#following-a-runs-events)), scrub and
+  delete alike. For a permission row, the tool call and options are removed from the run events that name it.
 
 **Copies held with someone else go only when they're the owner's.** These are outbox and inbox entries that point at the row or wake for it, and stream reader actions and dispositions that name it (including `duplicate_of`). For account deletion, the owner is the account: both of a copy's sessions must be members. Otherwise the owner is the row's own source and destination. OpenRig's own sessions (`daemon@kernel`, and any session starting `system:`), which send its wakes and notices, aren't counted when a copy has another session, so OpenRig's wake to the owner is the owner's. Any other copy is kept and listed under `keptCopies`:
 - `mixed`: one of its sessions is the owner's;
@@ -82,11 +84,12 @@ Otherwise it's refused (`erase_rig_mismatch`, `erase_rig_had_sessions` or `erase
 |---|---|---|
 | `retention.closed_content_days` | `0` (off) | Scrub closed rows this many days after they closed |
 | `retention.closed_metadata_days` | `0` (off) | Delete closed rows, keeping only their ids, this many days after they closed |
+| `retention.exec_run_events_days` | `30` | Remove an exec run (its record, events and gaps) this many days after the run ends, or after its row was erased if that's earlier, so an erased run that never ended goes too (`0` keeps them). Its stream then answers 404. Only the daily sweep and the daemon-start sweep run it, not `--routine` |
 | `retention.erasure_ledger` | empty (none) | An absolute file path, on local disk, since each batch appends to it while it holds the daemon. Every applied erasure, by the sweep or the command, appends each row's id, action, record, erased-id origin (`originHostId`), erased-id record kind (`markerKind`) and batch id there, one JSON line each, before anything in its batch changes, then a commit line once the batch commits (an abort line if it rolls back). A path that can't be written stops the run before it changes anything |
 
 - **Closed** means `done`, `canceled`, `denied` or `handed-off`. `failed` and open work are never touched by the windows.
 - **Age:** a row's age counts from when it entered its final closed state. A note on a closed row doesn't restart it, and a row reopened and closed again counts from its latest close.
-- **Running them now:** `rig queue erase --routine --apply` runs the windows immediately. `retention.enabled false` turns off the whole sweep, these windows included.
+- **Running them now:** `rig queue erase --routine --apply` runs the closed-row windows immediately. It doesn't run `retention.exec_run_events_days`, which only the sweep runs. `retention.enabled false` turns off the whole sweep, these windows included.
 - **When the sweep's erasure stops on an error,** that's logged, and the sweep's other passes still run.
 
 ## Account deletion, in order
@@ -186,6 +189,8 @@ A restored database can bring erased content back: rows, copies, rig records and
    - **What's left:** a batch with neither line, which the restored database doesn't record either, is reported as `ledger-unresolved` and not replayed. The run isn't clean until an operator decides it.
 3. **Replay account deletions:** rerun `rig queue erase --members <file> --rig <id> --apply` for each account deleted since the backup, from its membership list and rig id. Keep those outside the backed-up data until every backup taken before the deletion has expired. This also covers the copies and rig records the ledger doesn't list.
 4. **Rerun the windows:** `rig queue erase --routine --apply`.
+   - Exec run events past `retention.exec_run_events_days` aren't removed by this. The sweep at daemon start removes them, in the background, so a restored run's expired events can still be read until it reaches that pass.
+   - The events of a run whose row was erased go with the row in the ledger replay (step 2).
 
 Backup expiry is the deployment's own schedule. Content erased from the live database stays in backups until they expire.
 

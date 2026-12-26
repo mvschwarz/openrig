@@ -26,6 +26,7 @@ function clearEnv(): () => void {
     "OPENRIG_CONTEXT_ROOT", "OPENRIG_CONTEXT_PACKS_ROOT",
     "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER", "OPENRIG_RETENTION_RECAPS_KEEP",
     "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
+    "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_BUNDLE_SERVICES_ENABLED", "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
@@ -160,9 +161,10 @@ describe("config routes (User Settings v0)", () => {
     // + 1 skills.core_leave_out (openrig-core skills this machine leaves out of its plugin copy; default none).
     // + 1 retention.recaps_keep (#4690).
     // + 1 policies.claude_compaction.live_conversation_max_delay_minutes (#4839 opt-in live-conversation delay; default 0, off).
+    // + 1 retention.exec_run_events_days (#4903 exec run events kept after the run ends; default 30, 0 = keep).
     // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
     // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
-    expect(Object.keys(body.settings).length).toBe(128); // + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.send_log_text_days
+    expect(Object.keys(body.settings).length).toBe(129); // + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.exec_run_events_days + retention.send_log_text_days
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });
@@ -180,6 +182,7 @@ describe("config routes (User Settings v0)", () => {
     expect(body.settings["stream.intake"]).toMatchObject({ value: "queue.worker", source: "default", defaultValue: "queue.worker" });
     expect(body.settings["retention.stream_days"]).toMatchObject({ value: 30, source: "default", defaultValue: 30 });
     expect(body.settings["retention.stream_max_items"]).toMatchObject({ value: 20000, source: "default", defaultValue: 20000 });
+    expect(body.settings["retention.exec_run_events_days"]).toMatchObject({ value: 30, source: "default", defaultValue: 30 });
     expect(body.settings["decisions.enabled"]).toMatchObject({ value: false, source: "default", defaultValue: false });
     expect(body.settings["provider.selected"]).toMatchObject({ value: "", source: "default", defaultValue: "" });
     expect(body.settings["terminal.history_limit"]).toMatchObject({ value: 10000, source: "default", defaultValue: 10000 });

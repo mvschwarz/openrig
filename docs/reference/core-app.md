@@ -1,8 +1,8 @@
 # Core app human-answer job (v1)
 
-`/api/apps/v1` is an instance-local, versioned facade for one job: see a structured
-human question, answer as a registered person, recover that submission, and follow
-its actual recorded answer and linked work. Internal attention, queue, Mission
+`/api/apps/v1` is an instance-local, versioned facade for two jobs. The human-answer job is to see a structured human
+question, answer as a registered person, recover that submission, and follow its actual recorded answer and linked
+work. The [run-read grant](#run-read-grant) is to read exec runs' event streams. Internal attention, queue, Mission
 Control, activity and event routes remain internal interfaces. This facade does
 not change their existing authentication or local-client behavior.
 
@@ -222,3 +222,40 @@ rotation, lost POST response or partial/unavailable source, reread discovery,
 needs-me and all saved IDs. Keep tracked IDs independently of attention membership.
 Unknown event kinds require refresh; offline data is stale. Never invent a revision
 or infer completion from an absent card.
+
+## Run-read grant
+
+A credential can also read exec runs' events ([following a run's events](acp-agents.md#following-a-runs-events)), for
+the rigs it's granted. It's issued on the same owner route, with `run-read` alone or with `human-answer`:
+
+```
+POST /api/apps/v1/credentials
+{"appId":"example","actors":["human-example@external"],"job":"run-read","runs":{"rigs":["example-rig"]},"attribution":"app-attributed"}
+{"appId":"example","actors":["human-example@external"],"job":["human-answer","run-read"],"runs":{"rigs":["example-rig"]},"attribution":"app-attributed"}
+```
+
+- `runs.rigs` comes with `run-read` and only with it: 1 to 32 rig names. Without it, or with it but no `run-read`, the
+  answer is 422 `invalid_runs`. An unknown or repeated job is 422 `unsupported_job`.
+- The 201 `scope` names the job (or both), the actors, `read` when it has `human-answer`, and `runs`. The grant is
+  stored with the credential.
+- **What a rig grant covers.** It names rigs, not runs, so it can be given before any run exists, and a read doesn't
+  depend on a run being linked to a human question. It covers every run that ran in a named rig:
+  - other people's and other apps' runs in that rig, not only the actors';
+  - earlier runs still retained, including ones from before the credential was issued;
+  - runs of a rig since removed, while they're retained; and, since the grant is by name, a rig recreated under the same
+    name, whose runs it reads like the old rig's;
+  - a run whose row was moved to another rig since, under the same id (a fallback or `rig seat move-work`). The run ends
+    when its row moves, and stays readable by the rig it ran in, not by the row's new one.
+
+  Revoke the credential to end it.
+- A credential issued for `human-answer` alone, or before grants were stored, is exactly as it was. A `run-read`-only
+  credential reads no human questions: every human-answer route answers 403 `job_outside_scope`. Capabilities list
+  each credential's own jobs, with `links.runEvents` for `run-read`.
+
+`GET /api/apps/v1/runs/<runId>/events` is the run's stream, as the local route sends it (ids, `Last-Event-ID`,
+`?replay=all`, gaps, and the end after `run.outcome`). It answers only while the credential has `run-read`, the run ran
+in one of its rigs (rigs on this daemon: the rig of the seat that held the run's row), and neither the row nor the run
+is erased. Anything else, including a run that never existed, is the same 404 with no content, so run ids can't be
+probed. As with `/v1/events`, the credential, its actors and the grant are checked again as events go out (at most once
+a second) and every 15 s, and the stream ends once it no longer may read the run: within a second of a revocation while
+events flow. Nothing here writes, and internal reads are unchanged.

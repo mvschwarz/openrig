@@ -8,7 +8,8 @@ import { DaemonClient } from "../client.js";
 import { daemonStatusGuard, getDaemonStatus, getDaemonUrl } from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf } from "../session-name.js";
-import { describeUsage, runAcpAssignment, type AcpOutcomeKind, type AcpQueue, type AcpUsage } from "../acp/connector.js";
+import { describeUsage, runAcpAssignment, type AcpOutcome, type AcpOutcomeKind, type AcpQueue, type AcpUsage } from "../acp/connector.js";
+import { runOutcome } from "../acp/run-events.js";
 import type { JsonRpcErrorObject } from "../acp/json-rpc-stdio.js";
 import { CONNECTOR_MARKER, findRunProcesses, RUN_MARKER } from "../acp/run-processes.js";
 import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
@@ -345,6 +346,10 @@ export function describeRun(run: ExecRun): string {
   ].filter((line) => line !== undefined).join("\n");
 }
 
+/** #4903: a run's terminal event, from how it ended (and the turn's stop reason or error, which the record doesn't keep). */
+const outcomeEvent = (ended: Partial<ExecRun>, turn: Pick<AcpOutcome, "stopReason" | "error"> = {}) =>
+  runOutcome({ kind: ended.outcome ?? "unknown", summary: ended.summary, usage: ended.usage, ...turn });
+
 /** Tests only: points where a test acts as a concurrent reconciler would. */
 export interface ConnectorHooks { afterGuard?: () => Promise<void>; afterStart?: () => Promise<void>; beforeEnd?: () => Promise<void> }
 
@@ -375,17 +380,33 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
   }
   const started = readRun(runId)!;
   writeRun(started);
+  // #4903: the run's events, from its start slot to its end slot.
+  const events = queue?.runEvents?.(runId, run.qitemId);
+  // The run record's states, as the issue has them: requested when rig exec run recorded it, then started.
+  events?.emit("run.state", { state: "requested" }, run.requestedAt);
+  events?.emit("run.state", { state: "started" });
   await hooks.afterStart?.();
   /** Records the end only if nothing recorded one first; a reconciler's record stands, and the row hears what happened. */
-  const end = async (ended: Partial<ExecRun>): Promise<void> => {
+  const end = async (ended: Partial<ExecRun>, turn: Pick<AcpOutcome, "stopReason" | "error"> = {}): Promise<void> => {
     await hooks.beforeEnd?.();
-    if (publishOnce(slotPath(runId, "end"), { by: "connector", ended } satisfies EndSlot)) { writeRun(readRun(runId)!); return; }
+    if (publishOnce(slotPath(runId, "end"), { by: "connector", ended } satisfies EndSlot)) {
+      writeRun(readRun(runId)!);
+      events?.emit("run.state", { state: ended.state ?? "finished" });
+      events?.emit("run.outcome", outcomeEvent(ended, turn));
+      await events?.close();
+      return;
+    }
+    // Recorded first by a reconciler: its record stands, and the run's stream ends with what this connector saw.
     const recorded = readRun(runId);
+    if (recorded && recorded.state !== "started") events?.emit("run.state", { state: recorded.state });
+    events?.emit("run.outcome", outcomeEvent(ended, turn));
+    await events?.close();
     console.error(`${runId} was recorded ${recorded?.state} before this connector finished; its own outcome was ${ended.outcome}`);
     await queue?.update(run.qitemId, { note: `rig exec run ${runId}: its connector finished with outcome ${ended.outcome} (${ended.summary}) after the run had been recorded ${recorded?.state}; that record stands` }).catch(() => {});
   };
   if (!queue) {
-    await end({ state: "finished", outcome: "failed", summary: "the OpenRig daemon couldn't be reached, so no turn was sent", endedAt: now() });
+    await end({ state: "finished", outcome: "failed", summary: "the OpenRig daemon couldn't be reached, so no turn was sent", endedAt: now() },
+      { error: { code: "daemon_unreachable", message: "the OpenRig daemon couldn't be reached, so no turn was sent" } });
     return 1;
   }
   let settle: string | undefined;
@@ -396,10 +417,11 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     const outcome = await runAcpAssignment(queue, {
       qitemId: run.qitemId, agent: run.agent, cwd: run.cwd, self: run.self, permissionsTo: run.permissionsTo,
       loadSession: run.loadSession, runId, logPath: run.transcript, pollMs: run.pollMs,
-      progress: (text) => process.stdout.write(text), cancelRequested, detachRequested,
+      progress: (text) => process.stdout.write(text), cancelRequested, detachRequested, events,
       missingSession: HARNESSES[run.harness]?.missingSession, onSettled: (report) => { settle = report; },
     });
-    await end({ state: "finished", outcome: outcome.kind, summary: outcome.summary, sessionId: outcome.sessionId, usage: outcome.usage, settle, endedAt: now() });
+    await end({ state: "finished", outcome: outcome.kind, summary: outcome.summary, sessionId: outcome.sessionId, usage: outcome.usage, settle, endedAt: now() },
+      { stopReason: outcome.stopReason, error: outcome.error });
     return outcome.kind === "completed" ? 0 : 2;
   } catch (error) {
     await end({ state: "finished", outcome: "failed", summary: (error as Error).message, settle, endedAt: now() });

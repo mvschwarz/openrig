@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
+import { pruneExecRunEvents } from "./exec-run-events.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { TERMINAL_QUEUE_STATES } from "./queue-repository.js";
 import { eraseQueue } from "./queue-erasure.js";
@@ -100,6 +101,8 @@ export const RETENTION_DEFAULTS = {
   closedContentDays: 0,
   /** delete closed rows, keeping only their ids, this many days after they closed; 0 keeps them */
   closedMetadataDays: 0,
+  /** #4903: remove an exec run's stored events this many days after its outcome; 0 keeps them */
+  execRunEventsRetentionDays: 30,
   /** remove a completed send-log message's text this many days after it was sent, keeping who, to whom, when and the outcome;
    *  0 keeps the text */
   sendLogTextDays: 90,
@@ -147,6 +150,7 @@ export interface RetentionOptions {
   batchSize?: number;
   maxBatchesPerTable?: number;
   eventsRetentionDays?: number;
+  execRunEventsRetentionDays?: number;
   eventsWindow?: number;
   eventsPauseMs?: number;
   closedContentDays?: number;
@@ -698,6 +702,8 @@ export interface RetentionSweepSummary {
   watchdogDeleted: number;
   usageSamplesDeleted: number;
   streamDeleted: number;
+  /** #4903: exec runs whose stored events were removed by age */
+  execRunsDeleted: number;
   transitionBatches: number;
   watchdogBatches: number;
   usageSamplesBatches: number;
@@ -739,6 +745,7 @@ export async function runQueueRetentionSweep(
     watchdogDeleted: 0,
     usageSamplesDeleted: 0,
     streamDeleted: 0,
+    execRunsDeleted: 0,
     transitionBatches: 0,
     watchdogBatches: 0,
     usageSamplesBatches: 0,
@@ -837,6 +844,14 @@ export async function runQueueRetentionSweep(
     if (batch.deletedRows === 0) break;
     summary.streamDeleted += batch.deletedRows;
     summary.streamBatches++;
+    await yieldToLoop();
+  }
+
+  for (let i = 0; i < maxBatches; i++) {
+    const removed = pruneExecRunEvents(db, opts.nowIso, opts.execRunEventsRetentionDays ?? RETENTION_DEFAULTS.execRunEventsRetentionDays,
+      opts.batchSize ?? RETENTION_DEFAULTS.batchSize);
+    if (removed === 0) break;
+    summary.execRunsDeleted += removed;
     await yieldToLoop();
   }
 

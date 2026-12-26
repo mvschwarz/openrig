@@ -150,6 +150,8 @@ import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute }
 import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
 import { createLinkToken, HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
 import { authBearerTokenMiddleware } from "./middleware/auth-bearer-token.js";
+import { execRunRoutes } from "./routes/exec-runs.js";
+import { ExecRunEvents } from "./domain/exec-run-events.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -1141,6 +1143,9 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());
   app.route("/api/queue", queueRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
+  // #4903: exec run events: the connector's report, on its queue writes' terms, and the run's stream for clients on this machine.
+  const execRunEvents = deps.queueRepo ? new ExecRunEvents(deps.rigRepo.db, deps.queueRepo, {}, deps.eventBus) : undefined;
+  app.route("/api/exec", execRunRoutes({ events: execRunEvents }));
   app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,
     bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/workspace", workspaceRoutes());
@@ -1149,7 +1154,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/watchdog", watchdogRoutes());
   app.route("/api/workflow", workflowRoutes());
   const coreAppAccess = deps.queueRepo ? new CoreAppAccess(deps.queueRepo.db, deps.queueRepo) : undefined;
-  app.route("/api/apps", coreAppRoutes({ access: coreAppAccess, operatorToken: deps.missionControlBearerToken,
+  app.route("/api/apps", coreAppRoutes({ access: coreAppAccess, operatorToken: deps.missionControlBearerToken, runEvents: execRunEvents,
     job: coreAppAccess && deps.queueRepo && deps.missionControlWriteContract
       ? new CoreAppJob(coreAppAccess, deps.queueRepo, deps.eventBus, deps.missionControlWriteContract, new MissionControlActionLog(deps.queueRepo.db)) : undefined }));
   app.route(

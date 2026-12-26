@@ -1,5 +1,6 @@
 import { OutboxHandler } from "./outbox-handler.js";
 import { redactCoreAppSubmissions } from "./core-app-access.js";
+import { eraseExecRunEvents } from "./exec-run-events.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync, readSync, statSync } from "node:fs";
 import type Database from "better-sqlite3";
@@ -1287,6 +1288,9 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           conversationKeys = rows.map(row => row.conversation_key);
         }
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
+        // #4903: an exec run's stored events go with its row (scrub and delete alike); a permission row's erasure strips its
+        // tool call and options from the run events that name it.
+        if (scrub.length > 0 || remove.length > 0) eraseExecRunEvents(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
         if (remove.length > 0) retireDeletedParkTimers(db, st, remove, heldTimers);
         if (remove.length > 0) deleteRows(st, remove, opts.nowIso, reason, originOf, (qitemId) => carried.has(qitemId), rowKind);
