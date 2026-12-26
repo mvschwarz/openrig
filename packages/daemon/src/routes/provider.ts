@@ -28,6 +28,7 @@ import type { PlanCheck } from "../domain/provider/assignment-plan.js";
 import { checkMoveReport, credentialRefusal, findCredential, MOVE_REPORT_TAG, readMoveReport, renderMoveReport, type MoveReport } from "../domain/provider/subscription-move-report.js";
 import { QueueRepositoryError, type QueueRepository } from "../domain/queue-repository.js";
 import { requireSenderIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { requestedSeat } from "./requested-seat.js";
 import { resolveQueueWriterProvenance } from "./queue-writer-runtime.js";
 import { seatLifecycleService, runtimeSwitchService } from "./seat.js";
 import {
@@ -561,7 +562,7 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     // A Claude seat's own token file, or `storedLogin=1` for its config dir's stored login.
     const tokenFile = c.req.query("storedLogin") === "1" ? null : c.req.query("tokenFile");
     // An unsafe verdict is a valid 200 response, not an error.
-    return c.json(await svc.precheck({ seat, toAccount, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(c.req.query("apiKeyFile") !== undefined ? { apiKeyFile: c.req.query("apiKeyFile") } : {}) }, seatRestartOf(c), claudeSeatOf(c)), 200);
+    return c.json(await svc.precheck({ seat: requestedSeat(c, seat), toAccount, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(c.req.query("apiKeyFile") !== undefined ? { apiKeyFile: c.req.query("apiKeyFile") } : {}) }, seatRestartOf(c), claudeSeatOf(c)), 200);
   });
 
   router.post("/switch", async (c) => {
@@ -590,6 +591,8 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     if (typeof seat !== "string" || seat.trim() === "" || typeof toAccount !== "string" || toAccount.trim() === "") {
       return c.json({ error: "seat and toAccount are required" }, 400);
     }
+    // The seat as seat status and set-runtime read it (requestedSeat), so this switch reaches the seat its preflight read.
+    const seatRef = requestedSeat(c, seat);
     if (typeof forceUnsafe !== "boolean") {
       return c.json({ error: "forceUnsafe must be a boolean" }, 400);
     }
@@ -603,9 +606,9 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
       const rigRepo = c.get("rigRepo" as never) as RigRepository;
       const custody = runtimeSwitchCustodyRefusal(rigRepo.db, transportSenderSession(c), c.req.header(OCCUPANT_GENERATION_HEADER));
       if (custody) return c.json(custody.body, custody.status);
-      const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
+      const resolved = new SeatStatusService({ rigRepo }).getStatus(seatRef);
       if (!resolved.ok) return c.json(resolved, 404);
-      const result = await runtimeSwitchService(c).setRuntime({ seatRef: seat, runtime: resolved.status.runtime ?? "",
+      const result = await runtimeSwitchService(c).setRuntime({ seatRef, runtime: resolved.status.runtime ?? "",
         ...(clearAccountHome ? { clearAccountHome: true } : { accountHome: body["accountHome"] as string }), reason: body["reason"], dryRun: body["dryRun"] === true,
         ...(typeof body["tokenFile"] === "string" ? { accountToken: { label: toAccount, tokenFile: body["tokenFile"] } } : {}),
         requestedBy: transportSenderSession(c) ?? null,
@@ -626,7 +629,7 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
       return c.json({ error: "apiKeyFile must be a path and cannot be combined with tokenFile" }, 400);
     }
     // Business outcome (incl. failed_safely / rebind_in_progress) is an explicit 200 payload.
-    return c.json(await svc.switchAccount({ seat, toAccount, forceUnsafe, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(typeof apiKeyFile === "string" ? { apiKeyFile } : {}),
+    return c.json(await svc.switchAccount({ seat: seatRef, toAccount, forceUnsafe, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(typeof apiKeyFile === "string" ? { apiKeyFile } : {}),
       requestedBy: transportSenderSession(c) ?? null }, seatRestartOf(c), claudeSeatOf(c)), 200);
   });
 

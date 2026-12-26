@@ -53,8 +53,10 @@ export interface SeatStatus {
    *  stop, restart and clean refuse; null with no session or an unreadable record. */
   origin: "launched" | "claimed" | null;
   current_occupant: string | null;
-  /** The session record's own status. A pane OpenRig can't confirm as the seat's runtime (a bare shell) keeps it
-   *  `running`; `lifecycle_state` says how the seat reads. */
+  /** The session status node inventory serves (its sessionStatus, as rig ps --nodes reads it): the record's own status, except
+   *  `exited` for a running record whose pane is verified exited, `detached` for a running record whose session is confirmed
+   *  missing, and `attached` for a running or detached record of a seat joined from an outside program (`rig attach`). A pane
+   *  OpenRig can't confirm as the seat's runtime (a bare shell) keeps it `running`; `lifecycle_state` says how the seat reads. */
   session_status: string | null;
   /** The same capture-free activity projection served by rig ps --nodes. */
   activityState?: NodeInventoryEntry["activityState"];
@@ -167,6 +169,12 @@ export class SeatStatusService {
     return { ok: true, status: this.projectStatus(ref, matches[0]!.entry) };
   }
 
+  /** Whether a reference names a seat here (one or several), by getStatus's own match, without reading any seat's status. */
+  namesSeat(seatRef: string): boolean {
+    const ref = seatRef.trim();
+    return ref !== "" && this.findMatches(ref).length > 0;
+  }
+
   getStatusByNodeId(nodeId: string): SeatStatusResult {
     const id = nodeId.trim();
     if (!id) return { ok: false, code: "seat_ref_required", message: "node ID is required", guidance: SEAT_LOOKUP_GUIDANCE };
@@ -208,7 +216,10 @@ export class SeatStatusService {
     );
   }
 
-  private currentSeat(ref: string): NodeInventoryEntry | null {
+  /** The seat a name reaches through a current binding, as delivery reaches it: a current session's exact tmux name, then the
+   *  derived address (resolveCurrentSessionAddress). Null when none or several. Status reads it first; the lifecycle verbs read
+   *  it for a name their member@rig parse places nowhere (seat-lifecycle-service.ts resolveSeat). */
+  currentSeat(ref: string): NodeInventoryEntry | null {
     let current: ReturnType<typeof resolveCurrentSessionAddress>;
     // A read model without bindings or sessions has no current binding to resolve.
     try { current = resolveCurrentSessionAddress(this.rigRepo.db, ref); } catch { return null; }
