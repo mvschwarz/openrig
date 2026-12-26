@@ -128,6 +128,22 @@ window.harness = { run: async () => {
   scans = -100; q2.value = "never"; q2.dispatchEvent(new Event("input")); document.querySelector(".v2a-search-form").requestSubmit();
   await until(() => document.querySelector("[data-search-stop]")); document.querySelector("[data-search-stop]").click(); const at = scans; await wait(300);
   check("Stop stops it", scans <= at + 1 && !document.querySelector("[data-search-further]") && !!document.querySelector("[data-search-more]"), `${scans - at} scans after Stop`);
+  // A hit clicked before the thread's first read has come back: said, and opened as soon as it has.
+  let slowRead = null;
+  const read0 = api.read;
+  api.read = () => new Promise((r) => { slowRead = () => r(read0()); });
+  api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 3700, id: "qa-37", from: "agent", snippet: "History message 37: …" }], done: true });
+  ctrl?.abort(); _forgetConversations(); document.querySelector("#host").replaceChildren(); ctrl = new AbortController();
+  conversation(document.querySelector("#host"), { id: "qa-agent", name: "QA agent", capabilities: { terminal: true } }, {}, ctx, ctrl.signal, { canSend: true, api });
+  await until(() => document.querySelector("[data-search-open]")); document.querySelector("[data-search-open]").click();
+  await until(() => document.querySelector("[data-search-q]"));
+  const q3 = document.querySelector("[data-search-q]"); q3.value = "message 37"; q3.dispatchEvent(new Event("input"));
+  document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
+  document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector("[data-search-waiting]"));
+  check("a hit clicked before the thread loads says it will open", !!document.querySelector("[data-search-waiting]"));
+  await until(() => slowRead); slowRead(); await until(() => numbers().includes(37));
+  check("and opens once the thread has loaded", numbers()[0] === 37 && !document.querySelector("[data-search-waiting]"), numbers().slice(0, 3).join());
+  api.read = read0;
   delete api.search; delete api.later;
   ctrl.abort();
   return out;

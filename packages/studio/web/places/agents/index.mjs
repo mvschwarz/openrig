@@ -609,6 +609,8 @@ export const SEARCH_WORDS = Object.freeze({
   stop: "Stop",
   // After a hit opens, the search folds to one line so the thread has the room; this opens the list again.
   show: "Show results",
+  // A hit clicked before the thread's first read has come back: it opens as soon as it does.
+  waiting: "Opening it once the conversation has loaded…",
 });
 /** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
 export const SEARCH_ON_MS = 30_000;
@@ -1060,10 +1062,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     forget([...c.top, ...c.bottom]);
   };
   /** After each read of the current conversation: its olderFrom and generation against what the page holds above it. @param {any} r */
+  // A search hit clicked before the first read set where the newest window starts: opened once it has (jumpTo).
+  let waitingHit = /** @type {any} */ (null);
   const olderSync = (r) => {
     const from = Number.isSafeInteger(r.olderFrom) ? r.olderFrom : undefined, gen = typeof r.generation === "string" ? r.generation : "";
     const step = syncStep(older, { from, gen, firstId: r.messages?.[0]?.id });
-    if (step.kind === "reset") { olderReset(from, gen, r.messages ?? []); return; }
+    if (step.kind === "reset") {
+      olderReset(from, gen, r.messages ?? []);
+      if (waitingHit && older.frontier !== undefined) { const h = waitingHit; waitingHit = null; queueMicrotask(() => { if (!signal.aborted) jumpTo(h); }); }
+      return;
+    }
     if (step.kind === "trim") { older.pages = step.pages; older.below = step.below; older.frontier = from; older.epoch++; older.v++; return; }
     if (step.kind === "none") return;
     // A newest window that moves on again while a gap is being read is kept, and synced once that gap lands, so the stretch between them
@@ -1185,7 +1193,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // A redraw (the row's Markdown arriving, a poll) replaces its text: the mark is put back, where the row still is, without moving the reader.
   const remark = () => { if (marked && search.hitId === (marked.id ?? "") && cv.querySelector(".v2a-hit mark[data-hit]") === null) markHit(marked, false); };
   const jumpTo = async (/** @type {any} */ hit) => {
-    if (!searching || older.busy || older.frontier === undefined) return;
+    if (!searching) return;
+    if (older.frontier === undefined) { waitingHit = hit; search.err = ""; renderSearch(); return; }
+    if (older.busy) return;
+    waitingHit = null;
     search.err = ""; search.hitId = hit.id ?? "";
     // Already on the page: the newest window, or a loaded page that holds it.
     if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { search.folded = true; renderSearch(); markHit(hit); return; }
@@ -1235,6 +1246,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></form>
       ${search.saved ? html`<p class="sub"><button class="or-link" type="button" data-search-back ?disabled=${!!older.busy} @click=${backFromJump}>${SEARCH_WORDS.back}</button></p>` : nothing}
       ${search.err ? html`<p class="sub" role="status" data-search-cant>${search.err}</p>` : nothing}
+      ${waitingHit ? html`<p class="sub" role="status" data-search-waiting>${SEARCH_WORDS.waiting}</p>` : nothing}
       ${search.asked && !search.err && !search.on && !(search.busy && !search.hits.length) ? html`<p class="sub" role="status" data-search-count>${search.hits.length ? SEARCH_WORDS.count(search.hits.length, search.done) : search.done ? SEARCH_WORDS.none : search.busy ? SEARCH_WORDS.searching : SEARCH_WORDS.noneSoFar}</p>` : nothing}
       ${search.hits.length ? html`<ul class="v2a-search-hits" data-search-hits>${list}</ul>` : nothing}
       ${search.on && !search.err ? html`<p class="sub" role="status" data-search-further>${SEARCH_WORDS.further(search.at ? when(search.at) : "", search.total !== undefined && search.until !== undefined ? sizeWords(search.total - search.until) : "", search.total !== undefined ? sizeWords(search.total) : "")} <button class="or-link" type="button" data-search-stop @click=${() => { search.on = false; renderSearch(); }}>${SEARCH_WORDS.stop}</button></p>`

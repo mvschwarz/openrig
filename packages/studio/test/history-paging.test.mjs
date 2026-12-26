@@ -228,7 +228,7 @@ test("the page: Show earlier messages above the earlier session and the paired t
   // Nothing folds or continues across the unread stretch that pages let go below the loaded run leave before the newest window.
   assert.match(draw, /const gap = older\.below\.length && loaded\.length \? loaded\.length : 0, gapAt = gap \? view\[gap\] : null;\s*const entries = foldThread\(view, keys, gap\);/);
   assert.match(draw, /if \(p && m && m !== gapAt && p\.from === "agent"/, "a reply after the gap never reads as continuing the one before it");
-  assert.match(sync, /if \(step\.kind === "reset"\) \{ olderReset\(from, gen, r\.messages \?\? \[\]\); return; \}/, "a new record starts again (syncStep; widening-window retention is exercised in the browser)");
+  assert.match(sync, /if \(step\.kind === "reset"\) \{\s*olderReset\(from, gen, r\.messages \?\? \[\]\);\s*if \(waitingHit && older\.frontier !== undefined\) \{ const h = waitingHit; waitingHit = null; queueMicrotask\(\(\) => \{ if \(!signal\.aborted\) jumpTo\(h\); \}\); \}\s*return;\s*\}/, "a new record starts again (syncStep; widening-window retention is exercised in the browser); a hit clicked before it opens then");
   // This machine's agents page back through Studio's own conversation route; only the full Conversation does (a wall's tile doesn't).
   assert.match(src, /older: \/\*\* @type \{null \| \(\(page: any, o: any\) => Promise<any>\)\} \*\/ \(\(page, o\) => ctx\.api\(`\$\{base\}\/conversation\?\$\{pageQuery\(page\)\}`, o\)\),/);
   assert.match(src, /const paging = v2 && typeof api\.older === "function";/);
