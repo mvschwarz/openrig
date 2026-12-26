@@ -1,5 +1,6 @@
 version: "0.2"
 name: kernel
+seat_slice: rig
 summary: >
   Library preview of the default dual-runtime template, not the running kernel.
   Automatic first boot selects the Claude-only, Codex-only or dual-runtime variant
