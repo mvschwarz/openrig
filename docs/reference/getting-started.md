@@ -51,9 +51,9 @@ Don't copy credentials into a project to get around them.
 > **What OpenRig changes on your machine**
 > - **Install:** `@openrig/cli` goes in globally with npm.
 > - **Setup:** `rig setup` adds an OpenRig block to `~/.tmux.conf`. It can install tmux (with Homebrew on macOS), and
->   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs, checks both
->   Claude Code and Codex and may install a missing one; `rig setup --providers claude` (or `codex`) limits it to
->   yours.
+>   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs unless you give it
+>   `--providers`, checks both Claude Code and Codex and may install a missing one; `rig setup --providers claude`
+>   (or `codex`), or the same option on the one-command install, limits it to yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
 >   - Codex: hooks, workspace trust and team-selected config fragments (including MCP) in the selected
 >     `CODEX_HOME/config.toml`, default `~/.codex/config.toml`. These affect other Codex sessions using that home.
@@ -114,7 +114,7 @@ that same install where it is, then stop and start its daemon, or use `OPENRIG_R
 `node_modules`, update that project's dependency with its own package manager; for any other install, use its own way
 of updating. A warning there gives the daemon step, the line for your
 shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
-Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
+Reconnect): Claude Code before 2.1.345 doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -238,6 +238,9 @@ but complete setup from OMP has not been verified. OMP isn't a kernel provider; 
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
 
+skills.sh may show a rating or an install count while it installs. Neither is a trust check, good or bad: check that
+the source is `github.com/mvschwarz/openrig` at the release tag in the commands above.
+
 If OpenRig is already installed, use the release tag matching your installed `rig --version` instead: replace the tag
 after `tree/` with it, including its `v` prefix. `rig --version` prints the version and a commit, for example
 `0.6.11 (379f0a0d)`; the tag is `v0.6.11`. The skill is in the repository from v0.6.6; on an older install, use the
@@ -265,14 +268,15 @@ curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/in
 The same command without `--dry-run`,
 `curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
-present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
-Codex and may install a missing one, as described below. A failed step prints
+present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. On its own,
+`rig setup` checks both Claude Code and Codex and may install a missing one, as described below. To set up only the
+selected providers, add `--providers claude` (or `codex`, or `claude,codex`) after `sh -s --`, with or without
+`--dry-run`; the script passes it to both setup steps, and setup skips the providers not selected. A failed step prints
 `FAILED [n/4] <command or check> (exit <code>)` for steps 1–3. If step 4 is not ready, it reports
 `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any Fix, then rerun
-`rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider
-sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
-[Start the kernel](#start-the-kernel-and-check-its-state). To install only what the selected providers need, go step
-by step instead:
+`rig setup` with the same `--providers`, if you gave one; the CLI does not need reinstalling. If the only remaining
+failures are provider sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
+[Start the kernel](#start-the-kernel-and-check-its-state). To run each step yourself instead:
 
 ### Choose your providers
 
@@ -1076,12 +1080,16 @@ What it costs:
 ## Stop your teams
 
 `rig down <rig-name>` ends that rig's agent sessions and work in progress.
-A terminal OpenRig didn't start, such as a seat joined with `rig attach --self`
-from a tmux pane, is left running: `rig down` names it with the commands to stop it by hand, and
-exits 2.
+A terminal OpenRig didn't start, such as a seat `rig attach --self` recorded as a tmux pane, is left running as its
+owner's: `rig down` releases its seat, as `rig unclaim` does, and names it ("Released, not stopped"). A seat recorded
+as an external CLI (joined outside tmux, or from a pane whose tmux details OpenRig couldn't read) is left running and
+keeps its claim ("Not stopped"); `rig unclaim` releases it.
 Read `rig ps --nodes --rig <rig-name>` first so you can see who will stop;
 `rig down` also prints the rig's recorded agent sessions and their activity
-before stopping them.
+before stopping them, then what still depends on those seats: open rows routed or
+addressed to them, the receiving agent, and escalations that go to them, each with
+a possible action. That part only reports; the stop goes ahead either way, and
+`rig doctor` shows the same for seats already stopped ([edge types](edge-types.md)).
 For example, to stop starter:
 
 ```sh
@@ -1129,6 +1137,27 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
 | OpenRig's home moved (a new `HOME`, account or machine), and restoring an existing rig reports that no rig was found | A shell that exports `OPENRIG_HOME` (legacy `RIGGED_HOME`) or `OPENRIG_DB` still points `rig` and any daemon it starts at the old home, and a daemon started there makes an empty home at that path. Run `rig daemon stop` from that shell first. Then point `OPENRIG_HOME` at the new home folder and `OPENRIG_DB` at the database file in it, or unset them (an unset `OPENRIG_HOME` follows `HOME`), and start the daemon again. A seat whose saved folder isn't on this machine starts in another folder, which the restore names when it can read the seat's terminal; to choose the folder, run `rig up <rig> --existing --cwd <dir>`. |
 | Launch reports no usable snapshot | Inspect the existing rig and retained project files, then follow the same-seat recovery below. |
 | Work is waiting on a prompt or decision | Read the row, transition and named prompt; preserve the obligation until the missing decision arrives. |
+
+**After a hard kill** (the machine lost power, or every process was killed): bring the seats back on the safe path first.
+
+1. `rig up <rig> --existing`. It restores the rig as a whole from its latest usable snapshot, resuming each seat's
+   conversation where its restore policy allows: `resume_if_possible`, an agent seat's default. A seat set to
+   `relaunch_fresh` or `checkpoint_only` starts fresh without trying.
+2. For any seat it can't bring back, `rig launch <rig> <seat>`, one seat per command. It resumes that seat's current
+   recorded conversation under the same policy; after a hard kill, the same conversations came back. It needs a
+   usable snapshot too: if the rig has none, take one with `rig snapshot <rig>` first (launch's refusal says the same).
+3. Only for a seat with no conversation to resume: `rig seat launch <seat> --fresh --recap --reason "<why>"`, which starts a new
+   conversation. It needs the seat's saved startup context and refuses without it; then the original session has to be
+   restored by hand. `--recap` adds a recap of the seat's earlier session when its record can be read (Claude Code and Codex);
+   when it can't, the seat still starts fresh, with a warning that no recap was sent.
+
+None of these starts a second copy of a seat that's still running. `rig up --existing` refuses a rig with live sessions
+("has live sessions"), `rig launch` leaves a running seat as it is, and `rig seat launch --fresh` refuses a live seat
+unless you add `--stop`.
+
+A fresh Claude seat on the same home and folder can still recall things on its own: Claude Code keeps an automatic
+memory per project folder (under `~/.claude/projects/<folder>/memory/`, as Claude Code 2.1.330 does), apart from the
+recap OpenRig gives it. What it recalls from there may be older than the recap.
 
 **When the shared kernel dashboard is missing.** The dashboard runs in the
 kernel's `operator.human` terminal seat. Restoring the Operator, your Advisor and

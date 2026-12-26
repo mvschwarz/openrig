@@ -73,6 +73,25 @@ export interface EnvelopeMeta {
   /** True when the existing issued-return-route lookup records this sender as a person's conversation.
    *  Absent means unknown: keep the existing reply line rather than infer from the address's spelling. */
   senderIssuedConversation?: boolean;
+  /** Twin of pane-envelope's field: for a sender with no session, the default person's address or "none-registered".
+   *  ABSENT ⇒ unknown, and the line only points to the list. */
+  personDiscovery?: PersonDiscovery;
+}
+
+export type PersonDiscovery = { defaultAddress: string } | "none-registered";
+
+/** Twin of pane-envelope's noSessionReplyLine (byte-identity contract). */
+export function noSessionReplyLine(senderLabel: string, discovery?: PersonDiscovery): string {
+  const head = `↩ No reply by rig send: ${senderLabel} has no session.`;
+  if (discovery === "none-registered") {
+    return `${head} If a person sent it, rig gateway human list --json shows nobody registered here yet, so there's no reply route. `
+      + `Registering a person is the operator's setup step (rig gateway human add <id> --display-name "<name>" --delivery-class <A|B|C|D> --default), not a way to reach ${senderLabel}.`;
+  }
+  if (discovery) {
+    return `${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses; `
+      + `the default person is ${discovery.defaultAddress}, which finds a recipient but doesn't prove ${senderLabel} is them).`;
+  }
+  return `${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`;
 }
 
 /** The To-line projection + anti-storm scale (header-alone distinguishability). */
@@ -146,7 +165,7 @@ export function wrapSendBody(
     : isHumanSeatSessionRef(personAddress)
       ? `↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination ${senderLabel} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`
       : meta?.senderReachable === false
-        ? `↩ No reply by rig send: ${senderLabel} has no session.`
+        ? noSessionReplyLine(senderLabel, meta.personDiscovery)
         : `↩ Reply: rig send ${senderLabel} "..."`;
   return [...header, "---", body, "---", reply].join("\n");
 }

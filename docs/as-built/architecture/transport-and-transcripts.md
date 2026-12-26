@@ -161,7 +161,9 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    whose hooks aren't known to report gets one look, and keeps its earlier result unless its own text
    was still in the box. Text still in the box after that is kept in the transport's memory, and the next
    send to the same occupant submits it before its own paste, in either `transport.draft_delivery` mode
-   (`ownPasteSubmitted`). A send that preserves the input box (`preserveInput`) never does, and refuses
+   (`ownPasteSubmitted`). Only text drawn in full counts there: a collapsed label of its size gets no Enter from a
+   later send, keeps the record, and the send is refused under `refuse` or joins it under `deliver`, saying why.
+   A send that preserves the input box (`preserveInput`) never does, and refuses
    as before. The caller's cancellation is read in the tmux adapter's last step before that Enter, and before
    each retry of it. When the send returns `caller_cancelled` after that Enter, the result carries
    `ownPasteSubmitted` once the earlier message is confirmed (Claude's report, or a clear box), and its error
@@ -518,7 +520,12 @@ remote daemon's ordinary local routes; the cross-host logic is in the CLI.
    routes check capture health first and can start capture lazily for a seat
    that has none.
 4. `rig transcript <session> --tail N / --grep "pattern"` provides
-   agent-facing access.
+   agent-facing access. With `--json`, a `--grep` read puts its hits in
+   `matches[]`, and a `--tail` read (the default without `--grep`) puts its
+   text in `content`. A read from another machine (by `--host`, an
+   `agent@rig@host` target, or the selected host) nests the same body under
+   `result.data`. A grep's JSON also echoes your pattern, so a scan of the
+   whole output will match it.
 5. On restore: a `--- SESSION BOUNDARY: … ---` marker is written before
    re-launch (`RestoreOrchestrator`); each rotation tick keeps each
    distinct boundary line once, as a header above the fresh capture
