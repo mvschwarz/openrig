@@ -618,6 +618,8 @@ export const SEARCH_WORDS = Object.freeze({
   toolAfter: "Tool output isn't shown in the thread; this is the message just after it.",
   toolOnly: "Tool output isn't shown in the thread.",
 });
+/** About this many exchanges make the first page: a newest window with fewer fills itself once with one page back. */
+export const FIRST_PAGE_EXCHANGES = 20;
 /** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
 export const SEARCH_ON_MS = 30_000;
 /** A size as a person reads it: 1.2 GB, 340 MB. @param {number} n */
@@ -883,7 +885,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     later: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${forwardQuery(page)}`, o)),
     latest: /** @type {null | ((cursor: string, o: any) => Promise<any>)} */ ((cursor, o) => ctx.api(`/api/studio/agents/latest?ids=${encA(a.id)}&c=${encA(cursor)}`, o)),
     pathLinks: true, localFiles: true, appLinks: true, maxText: /** @type {number | undefined} */ (undefined), oneDelivery: true,
-    plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
+    plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined),
+    firstPage: /** @type {number | undefined} */ (undefined),   // how many exchanges the first page fills to (FIRST_PAGE_EXCHANGES); 0: never
+    ...(opts.api ?? {}) };
   render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
     // The chat box: one rounded box, its bar inside: the request option where there is one, how to send, then Send.
     v2 ? html`<div class="v2a-cbar">${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
@@ -1071,7 +1075,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   /** After each read of the current conversation: its olderFrom and generation against what the page holds above it. @param {any} r */
   // A search hit clicked before the first read set where the newest window starts: opened once it has (jumpTo).
-  let waitingHit = /** @type {any} */ (null);
+  let waitingHit = /** @type {any} */ (null), firstFill = false;
   // After each read: where the history stands (olderSyncStep), then the conversation counts as loaded, and a hit that waited for it opens,
   // whether or not this read said where it goes further back (a short conversation's newest window is all of it: no olderFrom).
   const olderSync = (/** @type {any} */ r) => {
@@ -1440,6 +1444,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     unread = false;
     const messages = r.messages ?? [];
     if (!local && paging) olderSync(r);
+    // The first page is a screenful too (about FIRST_PAGE_EXCHANGES): when the newest window holds fewer, it fills itself once with the
+    // same read a press of Show earlier messages makes, right after it paints, so the first paint stays as fast as before.
+    if (!local && paging && !firstFill && older.from !== undefined && !older.pages.length) {
+      firstFill = true;
+      if (messages.filter((m) => m?.from === "me").length < (api.firstPage ?? FIRST_PAGE_EXCHANGES)) setTimeout(() => { if (!signal.aborted && !older.pages.length) olderMore(); }, 0);
+    }
     // What the thread shows: the pages read above the newest window, then the window. Send matching keeps to the window (messages).
     const loaded = older.pages.length ? older.pages.flatMap((p) => p.messages) : [];
     const view = loaded.length ? [...loaded, ...messages] : messages;

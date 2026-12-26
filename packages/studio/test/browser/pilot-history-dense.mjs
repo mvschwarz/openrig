@@ -7,7 +7,7 @@ const TOP=(PRESSES+2)*PER;
 const m=i=>({id:'d-'+i,from:i%2?'agent':'me',text:`Message ${i}: a paragraph with **some** Markdown, a \`code span\` and a list:\n- one\n- two\n${'words '.repeat(40)}`,at:'2026-12-19T10:00:00.000Z'});
 let start=TOP-PER,end=TOP,reads=0,readAt=0;
 const ctx={workspace:'dense',lead:null,href:()=> '#',store:{get:(_k,d)=>d,set:()=>{}},api:async()=>({ok:false})};
-const api={plainMs:100,read:async()=>{reads++;readAt=performance.now();return {ok:true,canSend:true,messages:Array.from({length:end-start},(_,i)=>m(start+i)),olderFrom:start*100,generation:'0123456789abcdef'};},
+const api={plainMs:100,firstPage:0,read:async()=>{reads++;readAt=performance.now();return {ok:true,canSend:true,messages:Array.from({length:end-start},(_,i)=>m(start+i)),olderFrom:start*100,generation:'0123456789abcdef'};},
  sessions:async()=>({ok:true,supported:false}),
  older:async p=>{const floor=(p.after??0)/100,hi=p.before/100,lo=Math.max(floor,hi-PER);return {ok:true,messages:Array.from({length:hi-lo},(_,i)=>m(lo+i)),...(lo>floor?{olderFrom:lo*100}:{}),generation:'0123456789abcdef'};}};
 const count=()=>document.querySelectorAll('#cv .msg').length;

@@ -17,7 +17,7 @@ const window_ = (p, per) => {
   return { ok: true, messages: Array.from({ length: hi - lo }, (_, i) => m(lo + i)), ...(lo > (p.after ?? 0) / 100 ? { olderFrom: lo * 100 } : {}), generation: GEN };
 };
 const api = {
-  latest: null, plainMs: 100,
+  latest: null, plainMs: 100, firstPage: 0,   // the first page as read (its own case turns the fill on)
   read: async () => { reads++; return { ok: true, canSend: true, messages: Array.from({ length: end - start }, (_, i) => m(start + i)), ...(mode === "old" ? {} : { olderFrom: start * 100, generation: readGen }) }; },
   sessions: async () => (mode === "refusal" || mode === "earlier" ? { ok: true, supported: true, current: { continuity: "resumed" }, earlier: [{ id: "01OLD" }] } : { ok: true, supported: false }),
   // An earlier session of 30 messages: its newest window holds 20-29, and it pages back ten at a time.
@@ -182,6 +182,14 @@ window.harness = { run: async () => {
   document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector(".v2a-hit"));
   check("a tool-output hit on the page outlines the message just before it, and says so", document.querySelector(".v2a-hit")?.getAttribute("data-mid") === "qa-2" && /isn't shown in the thread/.test(document.querySelector("[data-search-note]")?.textContent ?? ""), document.querySelector(".v2a-hit")?.getAttribute("data-mid"));
   api.read = read3;
+  // The first page is a screenful: a newest window with fewer than ~20 exchanges fills itself once, right after it paints.
+  mode = "paging"; start = 100; end = 120; api.firstPage = undefined;
+  const reads0 = olderCalls;
+  await open(); await until(() => numbers().length > 20);
+  check("the first page fills itself once to a screenful, after its first paint", numbers()[0] === 90 && numbers().length === 30 && olderCalls === reads0 + 1, `${numbers()[0]}..${numbers().at(-1)}, ${olderCalls - reads0} page reads`);
+  await wait(300);
+  check("and only once", olderCalls === reads0 + 1 && numbers()[0] === 90, `${olderCalls - reads0} page reads`);
+  api.firstPage = 0;
   // A wake event and an early hit: a wake event just before a tool hit is the row outlined; a hit before every shown message outlines the first one,
   // "just after it"; a hit with no time outlines nothing and says only that tool output isn't shown.
   const readBefore = api.read;
