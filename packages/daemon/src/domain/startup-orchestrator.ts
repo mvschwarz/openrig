@@ -2046,6 +2046,11 @@ export class StartupOrchestrator {
       const textResult = beforePaste
         ? await this.tmuxAdapter.sendText(tmuxSession, text, undefined, { beforePaste })
         : await this.tmuxAdapter.sendText(tmuxSession, text);
+      // A new paste of startup's own that went in, or may have: text it left staged before is no longer the box's only text
+      // (#14). One refused or failed before any input (its temp file or tmux buffer, say) leaves that text, and its record.
+      if (input.adapter.runtime === "claude-code" && (textResult.ok || textResult.inputIssued === true)) {
+        this.sessionTransport.noteStartupInput(input.nodeId, text, pastedAt, false);
+      }
       if (!textResult.ok) {
         const error = (textResult as { message?: string }).message ?? "unknown";
         if (received) input.inputDeliveryFailure = `${error} Input may be staged; inspect it before retrying.`;
@@ -2107,6 +2112,10 @@ export class StartupOrchestrator {
     const unverified = (reason: string, operatorReason: string): null => {
       input.lastSubmissionUnconfirmedReason = operatorReason;
       this.recordSubmissionWarning(input, reason);
+      // OpenRig's own text may still be in the box, as it can be at the staged exit below: a message sent to the seat next
+      // submits it first and is typed as its own input, once #14's own checks find exactly this text there. A box that's
+      // empty or shows anything else is left alone (#14).
+      this.sessionTransport.noteStartupInput(input.nodeId, text, pastedAt, true);
       return null; // An unavailable observation is not a failed delivery.
     };
     // tmux accepting Enter does not prove the TUI submitted a large bracketed paste.
@@ -2198,6 +2207,9 @@ export class StartupOrchestrator {
         input.lastSubmissionUnconfirmedReason = UNCONFIRMED_STAGED;
         this.recordSubmissionWarning(input, warning);
         if (!retry.ok) this.recordSubmissionWarning(input, `Guarded retry did not submit: ${retry.error ?? retry.reason}`);
+        // This staged text is OpenRig's own: a message sent to the seat meanwhile, waiting for startup to finish, submits it
+        // first and is typed as its own input, never joined onto it as a person's draft (#14).
+        this.sessionTransport.noteStartupInput(input.nodeId, text, pastedAt, true);
         return null;
       }
       if (observed === "unverified") {
