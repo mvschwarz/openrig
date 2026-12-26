@@ -2115,7 +2115,9 @@ export function workflowHumanGateGuidance(person: string): string[] {
 /** The steps whose latest done or handoff completion is newer than each of their prerequisites' latest completion,
  *  under `spec`'s dependencies. Ranked by trail append order, not closed_at, so a clock step-back can't reorder
  *  completions; a completion older than a prerequisite's latest one no longer counts, so a step re-run through a routed
- *  exit sends the steps that depend on it round again. `justCompleted` counts as the latest completion of all. */
+ *  exit sends the steps that depend on it round again. A completion that no longer counts doesn't hold up the steps
+ *  after it either, so the re-run reaches every step downstream, not only the next one. `justCompleted` counts as the
+ *  latest completion of all. */
 export function completedStepIds(spec: WorkflowSpec, trail: ReadonlyArray<{ stepId: string; closureReason: string }>,
   justCompleted?: string): Set<string> {
   const latestCompletion = new Map<string, number>();
@@ -2123,12 +2125,23 @@ export function completedStepIds(spec: WorkflowSpec, trail: ReadonlyArray<{ step
     if (entry.closureReason === "done" || entry.closureReason === "handoff") latestCompletion.set(entry.stepId, index + 1);
   });
   if (justCompleted !== undefined) latestCompletion.set(justCompleted, trail.length + 1);
-  return new Set(
-    [...latestCompletion]
-      .filter(([stepId, rank]) => (spec.steps.find((step) => step.id === stepId)?.depends_on ?? [])
-        .every((dependency) => (latestCompletion.get(dependency) ?? 0) < rank))
-      .map(([stepId]) => stepId),
-  );
+  const counts = new Map<string, boolean>();
+  const visiting = new Set<string>();
+  const stillCounts = (stepId: string): boolean => {
+    const known = counts.get(stepId);
+    if (known !== undefined) return known;
+    if (visiting.has(stepId)) return false;
+    visiting.add(stepId);
+    const rank = latestCompletion.get(stepId)!;
+    const result = (spec.steps.find((step) => step.id === stepId)?.depends_on ?? []).every((dependency) => {
+      const dependencyRank = latestCompletion.get(dependency);
+      return dependencyRank === undefined || (dependencyRank < rank && stillCounts(dependency));
+    });
+    visiting.delete(stepId);
+    counts.set(stepId, result);
+    return result;
+  };
+  return new Set([...latestCompletion.keys()].filter(stillCounts));
 }
 
 function workflowHandoffBody(input: {

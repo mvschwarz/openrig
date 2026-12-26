@@ -286,4 +286,51 @@ describe("dependency graph re-entry through a routed exit", () => {
     expect(afterC.instance.status).toBe("waiting");
     expect(afterC.emittedEventTypes).not.toContain("workflow.completed");
   });
+
+  it("holds a join until a re-run reaches it through every step between", async () => {
+    const run = await start(`workflow:
+  id: transitive-reentry
+  version: 1
+  entry: {role: owner}
+  loop_guards: {max_hops: 9}
+  roles:
+    owner: {preferred_targets: [owner@rig]}
+  steps:
+    - id: implement
+      actor_role: owner
+      depends_on: []
+      allowed_exits: [handoff]
+    - id: build
+      actor_role: owner
+      depends_on: [implement]
+      allowed_exits: [handoff]
+    - id: package
+      actor_role: owner
+      depends_on: [build]
+      allowed_exits: [handoff]
+    - id: docs
+      actor_role: owner
+      depends_on: [implement]
+      allowed_exits: [handoff, failed]
+      next_hop: {on: {failed: implement}}
+    - id: release
+      actor_role: owner
+      depends_on: [package, docs]
+      allowed_exits: [done]
+`);
+    const first = await project(run.id, run.entry, "handoff");
+    const built = await project(run.id, packetFor(first, "build"), "handoff");
+    expect((await project(run.id, packetFor(built, "package"), "handoff")).nextStepIds).toEqual([]);
+    const sentBack = await project(run.id, packetFor(first, "docs"), "failed");
+    const second = await project(run.id, packetFor(sentBack, "implement"), "handoff");
+    expect(second.nextStepIds).toEqual(["build", "docs"]);
+
+    // package completed after the first build, but that build is older than the re-run of implement.
+    const docsAgain = await project(run.id, packetFor(second, "docs"), "handoff");
+    expect(docsAgain.nextStepIds).toEqual([]);
+    const rebuilt = await project(run.id, packetFor(second, "build"), "handoff");
+    expect(rebuilt.nextStepIds).toEqual(["package"]);
+    const repackaged = await project(run.id, packetFor(rebuilt, "package"), "handoff");
+    expect(repackaged.nextStepIds).toEqual(["release"]);
+  });
 });
