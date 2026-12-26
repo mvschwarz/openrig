@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createHost } from "../server/host.mjs";
 import { createMachines, agentOf, serviceOf, stepText, sshOf, nodeState, pageOf, nameOf, WORDS, AGENTS_MS, KEEP_MS } from "../server/places/machines.mjs";
+// A slow machine's first wait and the longest (machines.mjs SLOW_FIRST_MS, SLOW_MAX_MS).
+const SLOW_FIRST_MS = 30_000, SLOW_MAX_MS = 5 * 60_000;
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "operator-test-token", workspace: "Northwind", lead: "lead@team", customer: null, owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [], dataDir: null };
 const HOSTS = [
@@ -104,18 +106,36 @@ test("a machine's agents through the read-through: each rig's nodes, agents only
   const n = remote(); await get("/api/places/machines/laptop/agents"); assert.equal(remote(), n, "reused within 5 s");
 });
 
-test("a slow machine reads as slow, never as unreachable: its last good agents while kept, then slow with none; Core's own unreachable still says so", async (t) => {
-  const s = state(), { get } = await serve(t, s);
+test("a slow machine reads as slow, never as unreachable: its last good agents however old, read again only after a growing wait, then fresh once it answers", async (t) => {
+  const s = state(), { get, seen } = await serve(t, s);
+  const remote = () => seen.filter((x) => x.path.startsWith("/api/ps?host=laptop")).length;
+  const settle = () => new Promise((r) => setTimeout(r, 50));   // a background read lands
   await get("/api/places/machines/laptop/agents");
   s.slow = new Map([["laptop", "core"]]); s.t += AGENTS_MS + 1;
   const a = await get("/api/places/machines/laptop/agents");
   assert.equal(a.body.agents.length, 3, "its last good agents stay");
-  assert.doesNotMatch(String(a.body.why), /couldn't be reached/, "slow, never unreachable"); assert.equal(a.body.why, WORDS.slowLastSeen("laptop")); assert.equal(a.body.slow, true); assert.match(a.body.readAt, /^\d{4}-\d\d-\d\dT/);
-  s.slow.set("laptop", "studio"); s.t += KEEP_MS;
-  const b = await get("/api/places/machines/laptop/agents");
-  assert.deepEqual(b.body.agents, []); assert.doesNotMatch(String(b.body.why), /couldn't be reached/, "this Studio's own wait ran out: slow, not unreachable"); assert.equal(b.body.why, WORDS.slow("laptop")); assert.equal(b.body.slow, true);
-  // A machine Core's own check says is unreachable reads as couldn't be reached, even when the read only timed out.
-  s.slow.set("hosted-2", "core"); s.t += AGENTS_MS + 1;
+  assert.doesNotMatch(String(a.body.why), /couldn't be reached/, "slow, never unreachable"); assert.equal(a.body.why, WORDS.slowLastSeen("laptop")); assert.equal(a.body.slow, true);
+  assert.match(a.body.readAt, /^\d{4}-\d\d-\d\dT/);
+  // Past the 10 minutes an unreachable machine keeps its agents, and with this Studio's own wait running out: still its agents, still slow.
+  s.slow.set("laptop", "studio"); s.t += KEEP_MS + SLOW_FIRST_MS;
+  const b = await get("/api/places/machines/laptop/agents"); await settle();
+  assert.equal(b.body.agents.length, 3, "a slow machine's agents stay past 10 minutes"); assert.equal(b.body.why, WORDS.slowLastSeen("laptop"));
+  // Backing off: before its (doubled) wait is over, no new read reaches it.
+  const n = remote(); s.t += SLOW_FIRST_MS;
+  const c = await get("/api/places/machines/laptop/agents"); await settle();
+  assert.equal(remote(), n, "no read piles onto a slow machine"); assert.equal(c.body.agents.length, 3);
+  // It answers again: once its wait is over, a read in the background finds it, and the next look is fresh.
+  s.slow.delete("laptop"); s.t += SLOW_MAX_MS;
+  await get("/api/places/machines/laptop/agents"); await settle();
+  const d = await get("/api/places/machines/laptop/agents");
+  assert.equal(d.body.why, undefined, "fresh again"); assert.equal(d.body.slow, undefined); assert.equal(d.body.agents.length, 3);
+});
+
+test("a slow machine never read before says it's slow, with none; a machine Core itself can't reach still says so", async (t) => {
+  const s = state(), { get } = await serve(t, s);
+  s.slow = new Map([["laptop", "studio"], ["hosted-2", "core"]]);
+  const a = await get("/api/places/machines/laptop/agents");
+  assert.deepEqual(a.body.agents, []); assert.doesNotMatch(String(a.body.why), /couldn't be reached/); assert.equal(a.body.why, WORDS.slow("laptop")); assert.equal(a.body.slow, true);
   const c = await get("/api/places/machines/hosted-2/agents");
   assert.match(c.body.why, /couldn't be reached just now\.$/); assert.equal(c.body.slow, undefined);
 });

@@ -52,6 +52,8 @@ export const hostedNames = (recs, nets, desk) => {
 export const LIST_MS = 15_000;          // home's list is reused this long (Core probes each machine on every list read)
 export const AGENTS_MS = 15_000;        // a machine's agents are reused this long (5 s missed on every tab switch; the list is 15 s too)
 export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
+// A slow machine is read again at most this often, doubling while it stays slow (no reads piling onto a struggling machine).
+export const SLOW_FIRST_MS = 30_000, SLOW_MAX_MS = 5 * 60_000;
 export const KEEP_MS = 10 * 60_000;     // a machine that can't be read shows its last good agents this long, marked with when
 const MAX_MACHINES = 20, MAX_RIGS = 50, MAX_AGENTS = 300, AT_ONCE = 4;
 export const WORDS = {
@@ -214,6 +216,8 @@ export function agentOf(n, machineId) {
 export function createMachines({ now = Date.now, keepFile = null } = {}) {
   let list = null, listFlight = null;
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
+  // slowness: a machine whose last agents read was only slow, and when it may be read again ({ wait, until }); gone once it answers or can't be reached.
+  const slowness = new Map();
 
   // One machine, one name. A name the person gave always wins, in every state: a machine linked without Tailscale
   // is linked under the name they typed (its entry id). Where nobody typed one, the rule (Core's name or the entry note's, else its one
@@ -357,12 +361,33 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // Its shell connection too (ssh, from the entry's notes): the agent page's exact step reads this machine object, never the list's.
     const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: nameFor(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
     if (kept && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
-    let flight = flights.get(id);
-    if (!flight) { flight = readAgents(daemon, m).finally(() => flights.delete(id)); flights.set(id, flight); }
-    const got = await flight;
-    if (got && !got.slow) { byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, true), ...got } }; }
-    // Slow (above) reads as slow, with its last good agents while they're kept; only a machine Core can't reach reads as couldn't be reached.
+    // One read in flight per machine. What it found is kept as it lands: good agents (and the machine isn't slow), slow (read again only
+    // after a wait that doubles while it stays slow), or can't be reached.
+    const start = () => {
+      let f = flights.get(id);
+      if (!f) {
+        f = readAgents(daemon, m).catch(() => null).then((r) => {
+          if (r && !r.slow) { byMachine.set(id, { at: now(), value: r }); slowness.delete(id); }
+          else if (r?.slow) { const wait = Math.min(slowness.has(id) ? slowness.get(id).wait * 2 : SLOW_FIRST_MS, SLOW_MAX_MS); slowness.set(id, { wait, until: now() + wait }); }
+          else slowness.delete(id);
+          return r;
+        }).finally(() => flights.delete(id));
+        flights.set(id, f);
+      }
+      return f;
+    };
+    const lastSeen = (/** @type {(name: string) => string} */ words, slow = false) => { const machine = machineOf(kept.value.agents);
+      return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: words(machine.name), ...(slow ? { slow: true } : {}) } }; };
+    // A slow machine: its last good agents at once, however old, never waiting on it; a read again only once its wait is over, in the
+    // background. With none kept, it says it's slow, and isn't read again until its wait is over either.
+    const was = slowness.get(id);
+    if (was && kept) { if (now() >= was.until) void start(); return lastSeen(WORDS.slowLastSeen, true); }
+    if (was && now() < was.until) return { status: 200, body: { machine: machineOf([]), agents: [], why: WORDS.slow(machineOf([]).name), slow: true } };
+    const got = await start();
+    if (got && !got.slow) return { status: 200, body: { machine: machineOf(got.agents, true), ...got } };
+    // Slow (above) reads as slow, with its last good agents however old; only a machine Core can't reach reads as couldn't be reached.
     const slow = got?.slow === true;
+    if (kept && slow) return lastSeen(WORDS.slowLastSeen, true);
     if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: (slow ? WORDS.slowLastSeen : WORDS.lastSeen)(machine.name), ...(slow ? { slow: true } : {}) } }; }
     const machine = machineOf([]);
     return { status: 200, body: { machine, agents: [], why: (slow ? WORDS.slow : WORDS.unreachable)(machine.name), ...(slow ? { slow: true } : {}) } };
