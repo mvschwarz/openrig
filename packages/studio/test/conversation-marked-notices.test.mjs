@@ -273,13 +273,14 @@ test("two overlapping reads of one notice's row in the same millisecond: the one
   assert.equal(after.messages.find((m) => m.from === "other")?.notice, "instructions", "the older read didn't replace it");
 });
 
-test("a card read while a notice's row was still being read gets it marked on the next poll, even at the same cursor; once per view", async (t) => {
+test("a card read while a notice's row was still being read gets it marked on the next poll, even at the same cursor; every view holding that cursor gets it", async (t) => {
   const http = (await import("node:http")).default;
   const { createHost } = await import("../server/host.mjs");
   const AGENTS = [{ key: "agent-aaa", seat: "advisor@kernel", runtime: "claude-code", available: true, conversation: "c1", state: "running" }];
   const id = "qitem-network-instructions-fedcba9876543210-76543210", summary = "OpenRig: your standing instructions for the network Acme (acme)";
   const text = `[from daemon@kernel]\nFrom: daemon@kernel\nTo: advisor@kernel\n---\nQueue handoff: ${id} - check your queue. Summary: ${summary}\n---\n↩ Sent by OpenRig itself, not by an agent.`;
-  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : verb === "agent-aaa" ? [200, { messages: [{ from: "user", text, at: "2026-12-25T10:00:00Z" }] }] : [403, {}]) };
+  let roster = AGENTS;
+  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: roster }] }] : verb === "agent-aaa" ? [200, { messages: [{ from: "user", text, at: "2026-12-25T10:00:00Z" }] }] : [403, {}]) };
   let looked = null; const lookedUp = new Promise((r) => { looked = r; });
   const fetchImpl = async (url) => {
     const u = String(url);
@@ -291,7 +292,8 @@ test("a card read while a notice's row was still being read gets it marked on th
     return new Response("{}", { status: 404 });
   };
   const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "W", lead: "advisor@kernel", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [] };
-  const h = await createHost(cfg, { boxChat: chat, fetchImpl }); const s = http.createServer(h);
+  let clock = Date.now();
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl, now: () => clock }); const s = http.createServer(h);
   await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
   await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
   const latest = async (c = "") => (await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/latest?ids=${encodeURIComponent("advisor@kernel")}${c ? `&c=${encodeURIComponent(c)}` : ""}`)).json()).agents[0].chat;
@@ -300,9 +302,53 @@ test("a card read while a notice's row was still being read gets it marked on th
   assert.equal(first.messages.find((m) => m.from === "other")?.notice, undefined, "the lookup outlived the batch: unmarked for now");
   await lookedUp; await new Promise((r) => setTimeout(r, 20));
   const second = await latest(first.cursor);
-  assert.equal(second.cursor, first.cursor, "the same cursor");
+  assert.equal(second.cursor, `${first.cursor}.m`, "the marked copy goes with its own cursor");
   assert.equal(second.changed, true, "the finished lookup is applied without waiting for the conversation to move");
   assert.equal(second.messages.find((m) => m.from === "other")?.notice, "instructions");
-  const third = await latest(first.cursor);
-  assert.equal(third.changed, false, "once per view: then no change again");
+  // A second tab (the same viewer), or a poll whose earlier response never arrived, still holds the plain cursor: it gets the copy too.
+  const otherTab = await latest(first.cursor);
+  assert.equal(otherTab.changed, true); assert.equal(otherTab.messages.find((m) => m.from === "other")?.notice, "instructions");
+  const third = await latest(second.cursor);
+  assert.equal(third.changed, false, "a view that has it: no change again");
+  assert.equal(third.cursor, second.cursor);
+  // The binding leaves the roster and comes back at the same seat, generation and length: its late copy isn't replayed (a new incarnation).
+  // A kept roster is served at once and refreshed behind it: each refresh is let finish.
+  const reread = async () => { clock += 10 * 60_000; await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json(); await new Promise((r) => setTimeout(r, 100)); };
+  roster = [{ ...AGENTS[0], key: "agent-bbb", seat: "operator@kernel", conversation: "c2" }]; await reread(); roster = AGENTS; await reread();
+  const back = await latest(first.cursor);
+  assert.ok(!(back.changed && back.cursor === `${first.cursor}.m`), "a retired binding's late copy is never served to its return");
+});
+
+// A notice row whose lookup FAILED (not merely slow) is looked up again from an unchanged-cursor poll, so polling alone converges.
+test("a notice row lookup that failed is tried again from an unchanged-cursor poll, and the card gets it marked", async (t) => {
+  const http = (await import("node:http")).default;
+  const { createHost } = await import("../server/host.mjs");
+  const AGENTS = [{ key: "agent-aaa", seat: "advisor@kernel", runtime: "claude-code", available: true, conversation: "c1", state: "running" }];
+  const id = "qitem-network-instructions-fedcba9876543210-76543210", summary = "OpenRig: your standing instructions for the network Acme (acme)";
+  const text = `[from daemon@kernel]\nFrom: daemon@kernel\nTo: advisor@kernel\n---\nQueue handoff: ${id} - check your queue. Summary: ${summary}\n---\n↩ Sent by OpenRig itself, not by an agent.`;
+  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : verb === "agent-aaa" ? [200, { messages: [{ from: "user", text, at: "2026-12-25T10:00:00Z" }] }] : [403, {}]) };
+  let lookups = 0;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (/\/generation-record$/.test(u)) return new Response(JSON.stringify({ generationId: "g1", totalBytes: 100 }), { status: 200 });
+    const m = /\/api\/queue\/([^/?]+)$/.exec(u);
+    // The first lookup fails outright; later ones answer.
+    if (m && decodeURIComponent(m[1]) === id) {
+      if (++lookups === 1) return new Response("{}", { status: 500 });
+      return new Response(JSON.stringify({ qitemId: id, sourceSession: "daemon@kernel", tags: ["openrig-notice:network-instructions"], summary }), { status: 200 });
+    }
+    return new Response("{}", { status: 404 });
+  };
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "W", lead: "advisor@kernel", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [] };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  const latest = async (c = "") => (await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/latest?ids=${encodeURIComponent("advisor@kernel")}${c ? `&c=${encodeURIComponent(c)}` : ""}`)).json()).agents[0].chat;
+  const first = await latest();
+  assert.equal(first.messages.find((m) => m.from === "other")?.notice, undefined, "the lookup failed: unmarked for now");
+  let got = null;
+  for (let i = 0; i < 4 && !got; i++) { const r = await latest(first.cursor); if (r.changed) got = r; else await new Promise((res) => setTimeout(res, 50)); }
+  assert.ok(got, "an unchanged-cursor poll brought the marked copy");
+  assert.equal(got.messages.find((m) => m.from === "other")?.notice, "instructions");
+  assert.ok(lookups >= 2, "looked up again");
 });

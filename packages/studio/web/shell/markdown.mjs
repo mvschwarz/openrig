@@ -123,7 +123,9 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
       // localFiles false (another machine's text): its paths name that machine's files, never this Studio's, so a link or image path is its
       // words, unchecked and never loaded (a path that also existed here opened this machine's file).
       if (!localFiles) { links.set(href, { text: true, target: href }); continue; }
-      const key = JSON.stringify([file?.root, file?.path, href, file ? null : seat]);
+      // The entry mode (a folder, by its shape or as a bare path in this message) changes the check, so it's part of the key: a cache shared by
+      // several messages never answers a folder check with a file check.
+      const key = JSON.stringify([file?.root, file?.path, href, file ? null : seat, isFolder(href)]);
       if (!cache.has(key) && cache.size >= 128) { links.set(href, { unchecked: true }); continue; }
       if (!cache.has(key)) cache.set(key, (async () => {
         // A check that doesn't answer within resolveMs leaves the link as plain text (SLOW). One hung check used to hold the whole render,

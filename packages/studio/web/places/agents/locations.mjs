@@ -294,6 +294,10 @@ export function saysOf(/** @type {any[] | null | undefined} */ messages) {
 }
 /** Queue bookkeeping in an agent's words: a queue id is never what it's doing for the person. */
 const BOOKKEEPING = /\bqitem-[A-Za-z0-9-]{6,}/;
+/** A turn that's only queue bookkeeping: it names a queue id, and what's left once its sentences that name one are set aside is a word or
+ *  two at most ("Done."). A turn that also tells the person something ("I closed qitem-…. Your site is ready; please approve the import.")
+ *  isn't. @param {string} s */
+const bookkeepingOnly = (s) => BOOKKEEPING.test(s) && s.split(/(?<=[.!?;])\s+|\n+/).filter((x) => !BOOKKEEPING.test(x)).join(" ").trim().split(/\s+/).filter((w) => /[A-Za-z0-9]/.test(w)).length < 3;
 /** The one line OpenRig's upkeep notices ask an agent to answer with ("Got it: <skill>.", the guidance adopter's closing), exactly. */
 export const GOT_IT = /^\s*Got it: [A-Za-z0-9][\w.-]{0,79}\.\s*$/;
 /** An agent introducing itself by its seat address ("I'm workshop-lead@hosted, the lead of …", its startup self-introduction): who it is,
@@ -306,7 +310,7 @@ export const IDENTITY_CHECK = /^\s*I['’]ve (?:confirmed|checked|verified) (?:m
 export const OPENS_AS_SELF = /^\s*(?:(?:Hi|Hello|Hey)[,!]?\s+)?(?:I['’]m|I am)\s+(?:[A-Za-z0-9]+[.@-][\w.@-]+|(?:the|your)\s+[A-Z][\w-]*)/;
 /** A line that's upkeep, never what the agent is doing for the person: the notice answer, its self-introduction, or queue bookkeeping.
  *  @param {unknown} t */
-export const isUpkeepLine = (t) => { const s = String(t ?? ""); return GOT_IT.test(s) || introOnly(s) || BOOKKEEPING.test(s) || (TOOL_TALK.test(s) && !TOOL_NEWS.test(s)); };
+export const isUpkeepLine = (t) => { const s = String(t ?? ""); return GOT_IT.test(s) || introOnly(s) || bookkeepingOnly(s) || (TOOL_TALK.test(s) && !TOOL_NEWS.test(s)); };
 /** Words that make a command's line news the person needs ("git push failed…", "npm test: 2 failures…"); digits alone don't, since a
  *  command's arguments carry them. */
 const TOOL_NEWS = /\b(?:fail(?:ed|s|ing|ures?)?|errors?|broke(?:n)?|expired?|blocked|can't|cannot|couldn't|denied|refused|missing|down)\b/i;
