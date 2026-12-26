@@ -17,7 +17,7 @@ const window_ = (p, per) => {
   return { ok: true, messages: Array.from({ length: hi - lo }, (_, i) => m(lo + i)), ...(lo > (p.after ?? 0) / 100 ? { olderFrom: lo * 100 } : {}), generation: GEN };
 };
 const api = {
-  latest: null, plainMs: 100, firstPage: 0,   // the first page as read (its own case turns the fill on)
+  latest: null, plainMs: 100,
   read: async () => { reads++; return { ok: true, canSend: true, messages: Array.from({ length: end - start }, (_, i) => m(start + i)), ...(mode === "old" ? {} : { olderFrom: start * 100, generation: readGen }) }; },
   sessions: async () => (mode === "refusal" || mode === "earlier" ? { ok: true, supported: true, current: { continuity: "resumed" }, earlier: [{ id: "01OLD" }] } : { ok: true, supported: false }),
   // An earlier session of 30 messages: its newest window holds 20-29, and it pages back ten at a time.
@@ -182,15 +182,11 @@ window.harness = { run: async () => {
   document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector(".v2a-hit"));
   check("a tool-output hit on the page outlines the message just before it, and says so", document.querySelector(".v2a-hit")?.getAttribute("data-mid") === "qa-2" && /isn't shown in the thread/.test(document.querySelector("[data-search-note]")?.textContent ?? ""), document.querySelector(".v2a-hit")?.getAttribute("data-mid"));
   api.read = read3;
-  // The first page is a screenful: a newest window with fewer than ~20 exchanges fills itself once, right after it paints.
-  mode = "paging"; start = 100; end = 120; api.firstPage = undefined;
+  // The first page is the newest window as read: opening a conversation reads no earlier page by itself (Show earlier does, on a press).
+  mode = "paging"; start = 100; end = 120;
   const reads0 = olderCalls;
-  await open(); await until(() => numbers().length >= 40);
-  // Pages of 10 messages, 5 of them the person's: 10 in the newest window, then two presses reach 20.
-  check("the first page fills itself to ~20 exchanges after its first paint, pressing again while short", numbers()[0] === 80 && numbers().length === 40 && olderCalls === reads0 + 2, `${numbers()[0]}..${numbers().at(-1)}, ${olderCalls - reads0} page reads`);
-  await wait(300);
-  check("and stops there", olderCalls === reads0 + 2 && numbers()[0] === 80, `${olderCalls - reads0} page reads`);
-  api.firstPage = 0;
+  await open(); await until(() => numbers().length === 20); await wait(300);
+  check("the first page is the newest window, with no earlier page read on open", numbers()[0] === 100 && numbers().length === 20 && olderCalls === reads0, `${numbers()[0]}..${numbers().at(-1)}, ${olderCalls - reads0} page reads`);
   // A wake event and an early hit: a wake event just before a tool hit is the row outlined; a hit before every shown message outlines the first one,
   // "just after it"; a hit with no time outlines nothing and says only that tool output isn't shown.
   const readBefore = api.read;
@@ -213,7 +209,7 @@ window.harness = { run: async () => {
   check("a tool hit with no time outlines nothing and says only that tool output isn't shown", r.mid === null && r.note === "Tool output isn't shown in the thread.", JSON.stringify(r));
   api.read = readBefore;
   // Folded and too-long hits: a too-long hit opened far back outlines its own notice row, with no tool words; a hit inside a closed fold
-  // opens the fold and outlines that row; a hit clicked while the first page's fill is reading opens once it lands.
+  // opens the fold and outlines that row; a hit clicked while a press is reading opens once it lands.
   mode = "paging"; start = 100; end = 120; api.read = readBefore;
   const later0 = api.later;
   api.later = async (p) => p.forward === 3500 ? { ok: true, messages: [{ from: "agent", text: "", skipped: "too_long", bytes: 2000000 }, m(36), m(37)], laterFrom: 3800 } : later0(p);
@@ -238,21 +234,20 @@ window.harness = { run: async () => {
   const hit12 = document.querySelector(".v2a-hit");
   check("a hit on an OpenRig notice opens its fold and outlines that line", hit12?.getAttribute("data-mid") === "qa-notice" && !!hit12?.closest("details[open]"), hit12?.outerHTML.slice(0, 80));
   api.read = readBefore;
-  // A hit clicked while the first page's fill is reading: held, then opened when the read lands.
-  // Only the fill's first read is held; once released, the fill's further presses read at once.
+  // A hit clicked while a press of Show earlier is reading: held, then opened when the read lands.
   let releaseFill, held = true; const older0 = api.older;
   api.older = (p) => (held ? new Promise((res) => { releaseFill = () => { held = false; res(older0(p)); }; }) : older0(p));
-  api.firstPage = undefined;
   api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 11000, id: "qa-110", from: "agent", snippet: "History message 110: …" }], done: true });
-  await open(); await until(() => numbers().length === 20 && releaseFill);
+  await open(); await until(() => numbers().length === 20);
+  document.querySelector("[data-older-show]").click(); await until(() => releaseFill);
   document.querySelector("[data-search-open]").click(); await until(() => document.querySelector("[data-search-q]"));
   const q11 = document.querySelector("[data-search-q]"); q11.value = "message 110"; q11.dispatchEvent(new Event("input"));
   document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector("[data-search-hit]"));
   document.querySelector("[data-search-hit]").click(); await until(() => document.querySelector("[data-search-waiting]"));
-  check("a hit clicked during the first page's fill says it will open", !!document.querySelector("[data-search-waiting]"));
+  check("a hit clicked while a press is reading says it will open", !!document.querySelector("[data-search-waiting]"));
   releaseFill(); await until(() => document.querySelector(".v2a-hit"));
-  check("and opens once the fill lands", document.querySelector(".v2a-hit")?.getAttribute("data-mid") === "qa-110" && !document.querySelector("[data-search-waiting]"), document.querySelector(".v2a-hit")?.getAttribute("data-mid"));
-  api.older = older0; api.firstPage = 0;
+  check("and opens once the read lands", document.querySelector(".v2a-hit")?.getAttribute("data-mid") === "qa-110" && !document.querySelector("[data-search-waiting]"), document.querySelector(".v2a-hit")?.getAttribute("data-mid"));
+  api.older = older0;
   // A tool-output hit far back: the page opens at it, and its first message (never a day line) is outlined, "just after it".
   mode = "paging"; start = 100; end = 120;
   api.search = async () => ({ ok: true, generation: "0123456789abcdef", hits: [{ offset: 3500, from: "tool", at: "2026-12-19T09:00:00.000Z", snippet: "wombat.txt" }], done: true });

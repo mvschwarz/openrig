@@ -14,7 +14,7 @@ let start = TOP - PER, end = TOP, reads = 0, failNext = false, ctrl;
 const calls = [];
 const ctx = { workspace: 'qa-history-cap', lead: null, href: () => '#', store: { get: (_k, d) => d, set: () => {} }, api: async () => ({ ok: false }) };
 const api = {
-  latest: null, plainMs: 100, firstPage: 0,   // the first page as read: these cases count rows from the newest window
+  latest: null, plainMs: 100,
   read: async () => { reads++; return { ok: true, canSend: true, messages: Array.from({ length: end - start }, (_, i) => m(start + i)), olderFrom: start * 100, generation: '0123456789abcdef' }; },
   sessions: async () => ({ ok: true, supported: false }),
   older: async (p) => {
