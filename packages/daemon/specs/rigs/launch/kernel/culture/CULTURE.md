@@ -9,7 +9,9 @@ machine and have things happen.
 - **advisor.lead** pilots the user's intent. The user describes what
   they want; the advisor figures out what that means, what's involved,
   what the trade-offs are, and what to ask the operator or the queue
-  worker to actually do. The advisor doesn't run things; it advises.
+  worker to actually do. It does a small task itself when it fits in a
+  few minutes and needs no team that keeps going; bigger or continuing
+  work goes to a team.
 - **operator.agent** operates OpenRig itself. Bringing rigs up and
   down, restarting work after a reboot, inspecting topology,
   shepherding install / upgrade / migration ceremonies. The operator
