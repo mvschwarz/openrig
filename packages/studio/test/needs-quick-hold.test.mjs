@@ -28,6 +28,7 @@ function studio(view, items, { read = {}, post = /** @type {any} */ (null) } = {
   const posts = [];
   const closed = { ...items[0], open: false, ask: { ...items[0].ask, recorded: { text: "Ship it", by: { kind: "you" } } } };
   const ctx = { api: async (/** @type {string} */ u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), post ? await post(o.body) : { ok: true, outcome: "recorded", item: closed })
+    : u.startsWith("/api/places/decisions/names") && read.names ? read.names
     : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true, wordsWithPicks: true, ...read }),
     href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } };
   let ac = null;
@@ -275,4 +276,27 @@ test("a page whose server doesn't say it sends words with picks (an older one, a
   t.mock.timers.tick(5000); await settle();
   assert.equal(s.posts.length, 0, "never the pick alone, with the words left behind");
   assert.ok(e.innerHTML.includes(ANSWER_WORDS.reloadForWords), "the card says to reload");
+});
+
+test("a press from an open fold whose Standing can't be saved (no reach to name) never says agents follow it from now on", async (t) => {
+  fake(t);
+  const standing = (id) => ({ ...decision(id), project: "importer", ask: { ...decision(id).ask, proposal: { title: "Ship on weekdays", kind: "standing" } } });
+  // The names can't be read: Decide saves it one-time (no reach), so the hold line can't promise more.
+  const id = "qitem-standing-noreach", s = studio("v-standing-noreach", [standing(id)]);
+  const e = await s.open({ open: id });
+  await click(e, { moreFold: id }); await settle();
+  assert.match(e.innerHTML, new RegExp(`data-more-in="${id}"(?! hidden)`), "the fold is open");
+  await click(e, { press: id, q: "q1", o: "yes" }); await settle();
+  assert.match(e.innerHTML, /data-answering=/, "held");
+  const heldWith = (/** @type {string} */ h) => /data-held-with>([^<]*)</.exec(h)?.[1] ?? "";
+  assert.ok(!heldWith(e.innerHTML).includes(MORE_WORDS.standing), `no promise the save won't keep: ${heldWith(e.innerHTML)}`);
+  t.mock.timers.tick(5000); await settle();
+  // With the names read and a reach to show, the same press says it.
+  const names = { ok: true, names: { project: "importer", mission: "m1" }, reaches: ["mission", "project"], reach: "mission" };
+  const id2 = "qitem-standing-reach", s2 = studio("v-standing-reach", [standing(id2)], { read: { names } });
+  const e2 = await s2.open({ open: id2 });
+  await click(e2, { moreFold: id2 }); await settle();
+  await s2.open({ open: id2 }, e2);
+  await click(e2, { press: id2, q: "q1", o: "yes" }); await settle();
+  assert.ok(heldWith(e2.innerHTML).includes(MORE_WORDS.standing), `a Standing answer that will be saved Standing says so: ${heldWith(e2.innerHTML)}`);
 });

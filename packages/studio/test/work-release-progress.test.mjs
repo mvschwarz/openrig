@@ -76,3 +76,12 @@ test('a page repainted many times (Live, a replay) listens for resize once, and 
     added[0].fn();assert.deepEqual(fitted,[3],'the newest paint is fitted, once');
     fitOnResize(new AbortController().signal,()=>{});assert.equal(added.length,2,'another page has its own');
   }finally{if(was===undefined)delete globalThis.addEventListener;else globalThis.addEventListener=was;}});
+
+test('a slice whose proof can\'t be read (and no Core scope or execution view) is Not known, never Planned; a proof not written yet still counts',()=>{
+  const unreadable={key:'u',title:'u',column:0,stage:{key:'unknown'},proofWhy:'EACCES',deps:[]};
+  const p=missionProgress(rel([unreadable]));
+  assert.equal(p.known,false);assert.equal(p.done,null);assert.equal(p.line,'1 Not known');
+  assert.ok(progressHtml(rel([unreadable])).includes('Not known yet (1 slice)'));
+  // Core's scope decides when there is one; a missing proof is a slice not proven yet, counted.
+  assert.equal(missionProgress(rel([{...unreadable,scope:{total:2,paired:2}}])).done,1);
+  assert.equal(missionProgress(rel([{...unreadable,proofWhy:'missing'}])).known,true);});

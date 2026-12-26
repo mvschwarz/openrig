@@ -882,8 +882,10 @@ export function missionProgress(d) {
   if (x && Number.isFinite(x.total) && x.total > 0 && Number.isFinite(x.complete)) return { done: x.complete, total: x.total, known: true, line: EXEC_WORDS.progressLine(x) };
   const slices = (d?.slices ?? []).filter((/** @type {any} */ s) => !s.proposed);
   if (!slices.length) return null;
-  // A slice whose plan can't be read is Not known, never Planned (one with no plan yet is still counted).
-  const words = slices.map((/** @type {any} */ s) => (s.specWhy && s.specWhy !== "missing" ? "Not known" : whereWords(s))), tally = new Map();
+  // A slice whose plan can't be read is Not known, never Planned, and so is one whose proof can't be read when Core has no scope to
+  // say where it is (one with no plan or proof written yet is still counted).
+  const unreadable = (/** @type {any} */ s) => (s.specWhy && s.specWhy !== "missing") || (!s.scope && s.proofWhy && s.proofWhy !== "missing");
+  const words = slices.map((/** @type {any} */ s) => (unreadable(s) ? "Not known" : whereWords(s))), tally = new Map();
   for (const w of words) tally.set(w, (tally.get(w) ?? 0) + 1);
   const line = [...tally].map(([w, n]) => `${n} ${w}`).join(" · ");
   if (words.includes("Not known")) return { done: null, total: slices.length, known: false, line };

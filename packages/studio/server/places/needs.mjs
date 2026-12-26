@@ -1542,7 +1542,7 @@ async function decide(c, daemon, it, body, actor) {
   // Who decided: the verified actor by name; anyone with no person of their own here, by the email they signed in with.
   const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : c.person?.entityId ?? actor;
   const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
-  return recordFromAnswer(daemon, { it, choices: body.choices, text: body.text, edit: body.decision, person: { entityId: actorId }, name, actor })
+  return recordFromAnswer(daemon, { it, choices: body.choices, text: body.text, textFor: body.textFor, edit: body.decision, person: { entityId: actorId }, name, actor })
     .catch(() => ({ ok: false, why: "This decision couldn't be saved to Decisions." }));
 }
 /** Home's Core relays a write on another machine and, when that fails, answers 502 remote_action_failed {failureClass,

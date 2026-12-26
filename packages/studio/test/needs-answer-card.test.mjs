@@ -4,7 +4,7 @@
 // same-session redraw.
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import needs, { answerTiming, holdsAnswer } from "../web/places/needs/index.mjs";
+import needs, { answerTiming, holdsAnswer, answerWords, ANSWER_WORDS, readDraft, decisionOf } from "../web/places/needs/index.mjs";
 import { fakeEl } from './browser/tpl-string.mjs';   // Needs draws with lit-html; this keeps its HTML as text
 
 let saved;
@@ -439,4 +439,75 @@ test("a To-do gets a one-click Done, sent to the asker as the answer 'Done.'", a
   const o = el();
   await needs.main(o, { layer: "current", stream: "all", open: t2.id }, { ...ctxOf("maya-td2", [t2], null) }, signal);
   assert.match(o.innerHTML, /data-done="qitem-todo-open">Done</);
+});
+
+test("the receipt names each pick by its own question's option, when two questions share an option id", () => {
+  const qa = { id: "qa", question: "Ship it?", options: [{ id: "yes", label: "Ship it" }, { id: "no", label: "Not yet" }] };
+  const qb = { id: "qb", question: "Tell the beta list?", options: [{ id: "yes", label: "Tell them" }, { id: "no", label: "Keep quiet" }] };
+  const it = itemOf("ask-shared-ids", { ask: { intent: "decision", questions: [qa, qb], answers: {} } });
+  assert.equal(answerWords(it, { choices: { qb: "yes" } }), "Tell them.");
+  assert.equal(answerWords(it, { choices: { qa: "no", qb: "yes" } }), "Not yet, Tell them.");
+  assert.match(answerWords(it, { choices: { qb: "yes" }, text: "Only the beta list.", textFor: "qb" }), /^Tell them\. /);
+});
+
+// A pick with words on a card with more questions open: the reply is partial (the item stays open). What Core holds for the words'
+// question says whether the words landed (a current server keeps "Label: words"), and the box is cleared only for words that went.
+async function partialWithWords(viewKey, reply, { typedMeanwhile = null } = {}) {
+  const it = itemOf(viewKey, { ask: { intent: "decision", questions: [q1, q2], answers: {} } });
+  const box = { value: "Only after the review.", focus() {} };
+  const e = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
+    querySelector: (/** @type {string} */ s) => (s.startsWith("textarea[data-own=") ? box : null) });
+  const route = { layer: "current", stream: "all", open: it.id };
+  let land = (/** @type {any} */ _v) => {};
+  const posts = [];
+  // The box's text is a DOM property, so the test reads what the card keeps for it: its draft (what a redraw or a reload puts back).
+  const kept = new Map(), was = globalThis.localStorage;
+  globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  const ctx = { ...ctxOf(viewKey, [it], null), api: async (_u, o) => (o?.method === "POST" ? (posts.push(o.body), new Promise((r) => { land = r; }))
+    : { ...body(viewKey, [it]), wordsWithPicks: true }) };
+  await needs.main(e, route, ctx, signal);
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "yes" } }) } });
+  const sent = e.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: it.id, wq: "q1" } }) } });
+  for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r));
+  if (typedMeanwhile !== null) { box.value = typedMeanwhile; e.listeners.input({ target: { closest: (s) => (s === "textarea[data-own]" ? Object.assign(box, { dataset: { own: it.id } }) : null) } }); }
+  land(reply(it)); await sent;
+  await needs.main(e, route, ctx, signal);
+  const draft = readDraft(it);
+  if (was === undefined) delete globalThis.localStorage; else globalThis.localStorage = was;
+  return { html: e.innerHTML, posts, it, box: draft?.text ?? "" };
+}
+const WORDS2 = "Only after the review.";
+
+test("a pick with words that an older server took alone, the ask still open: the words leave the box for the card, which says they didn't go, with Copy", async () => {
+  const r = await partialWithWords("ask-partial-dropped", (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } }));
+  assert.equal(r.posts[0].textFor, "q1");
+  assert.ok(r.html.includes(ANSWER_WORDS.wordsDropped), "said plainly");
+  assert.match(r.html, /data-copy="Only after the review\.">/, "with Copy");
+  assert.match(r.html, /<blockquote class="nd-unsent">Only after the review\.<\/blockquote>/, "kept on the card");
+  assert.equal(r.box, "", "out of the box, so the next Decide can't send them as another question's answer");
+});
+
+test("a partial reply that can't show the words' question (an older snapshot): the words are kept to copy, with no claim they were dropped", async () => {
+  const r = await partialWithWords("ask-partial-unknown", (it) => ({ ok: true, outcome: "recorded", item: { ...it } }));
+  assert.ok(!r.html.includes(ANSWER_WORDS.wordsDropped), "unknown isn't dropped");
+  assert.ok(r.html.includes(ANSWER_WORDS.wordsUnknown), "it says it can't tell");
+  assert.match(r.html, /data-copy="Only after the review\.">/, "the words, to copy");
+  assert.equal(r.box, "");
+});
+
+test("words that landed leave the box; words typed while the answer was on its way stay", async () => {
+  const landed = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` } } } } });
+  const went = await partialWithWords("ask-partial-landed", landed);
+  assert.equal(went.box, "", "sent words leave the box");
+  assert.ok(!went.html.includes(ANSWER_WORDS.wordsDropped));
+  const newer = await partialWithWords("ask-partial-newer", landed, { typedMeanwhile: "And tell the team on Monday." });
+  assert.equal(newer.box, "And tell the team on Monday.", "newer words are kept");
+});
+
+test("the Saves as line shows words with a pick at their question, as the Decision saves them; with more open questions, the picks until Decide asks", () => {
+  const one = itemOf("ask-saves-words", { ask: { intent: "decision", questions: [q1], answers: {}, proposal: { title: "Release", topicOnly: true } } });
+  const notes = new Map([["own:ask-saves-words", "Only weekdays"]]);
+  assert.equal(decisionOf(one, notes, { q1: "yes" }).decision, "Yes: Only weekdays");
+  const two = itemOf("ask-saves-two", { ask: { intent: "decision", questions: [q1, q2], answers: {} } });
+  assert.equal(decisionOf(two, new Map([["own:ask-saves-two", "Only weekdays"]]), { q1: "yes" }).decision, "Yes");
 });

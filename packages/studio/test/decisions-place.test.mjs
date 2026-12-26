@@ -866,3 +866,17 @@ test("a card read that failed once, then a Decide read that succeeds: Standing s
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
   assert.equal(rec.kind, "one-time");
 });
+
+test("words sent with a pick are saved at their own question, as Core holds them (\"Label: words\"), whichever request carried them", async () => {
+  const core = fakeCore();
+  const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
+    { id: "who", question: "Who?", options: [{ id: "me", label: "Me" }, { id: "team", label: "The team" }] }];
+  const it = { id: ASK, title: "Release timing", from: { address: "builder@importer" }, project: "importer", ask: { intent: "decision", questions: qs, answers: {} } };
+  const r = await recordFromAnswer(core.d, { it, choices: { when: "change", who: "team" }, text: "Only weekdays", textFor: "when", person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.decision.decision, "Change: Only weekdays; The team", "the same line as when an earlier request carried them");
+  assert.equal(r.decision.words, "Change: Only weekdays", "the words name the option they qualify, once");
+  // Words for a question with no pick of its own stand alone at its place.
+  const alone = await recordFromAnswer(core.d, { it: { ...it, id: "q-alone" }, choices: { who: "team" }, text: "Only weekdays", textFor: "when", person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(alone.decision.decision, "Only weekdays; The team");
+});
