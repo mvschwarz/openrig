@@ -151,6 +151,10 @@ const LIVE_WORKING_ROW_PATTERN = new RegExp(String.raw`^(?:\S\s+)?Working(?:\s*$
   String.raw`|\s*(?:…|\.{3})\s*(?:${LIVE_TIMER_PAREN}|$)|\s*$|\b.*${LIVE_TIMER_PAREN})`);
 const MID_WORK_PATTERNS_UNDER_IDLE_PROMPT = MID_WORK_PATTERNS.map(pattern =>
   pattern === WORKING_WORD_PATTERN ? LIVE_WORKING_ROW_PATTERN : pattern);
+// A flush-left row that could be Codex's running status: cut to fit ("Exploring (…", "• Exploring (6m 1"), or holding a
+// timer ("• Exploring (6m 12s)"). Not proof of work, but it keeps a box found above the last three rows from reading idle.
+// A row starting with the prompt glyph is a submitted message, which Codex also cuts to one row.
+const CODEX_POSSIBLE_STATUS_ROW = /^[^\s›»].*(?:…|\((?:\d+[hms]?(?:\s+\d+[hms]?)*)?(?:\s*•.*)?|\(\d+[hms](?:\s+\d+[hms])*\)(?:\s+·.*)?)$/;
 
 // Idle-prompt patterns: empty prompt line (no typed text after the char).
 // Lines like '❯ Working on a task.' have text after the prompt char and
@@ -474,6 +478,8 @@ export interface ClassifyPaneOptions {
   currentClaudeDialogueOnly?: boolean;
   /** Opted-in typing guards retain styling and cursor evidence for this read. */
   composerSnapshot?: ComposerSnapshot;
+  /** A styled probe can distinguish Codex's placeholder from the same words typed by hand. */
+  codexPlaceholderFaint?: boolean;
   runtime?: string | null;
   /** Only the managed compaction's post-compaction turn boundary: see SendOptions.postCompactTurnBoundary. */
   postCompactTurnBoundary?: boolean;
@@ -973,11 +979,15 @@ function endsAtOmpApproval(linesBelowHints: string[]): boolean {
 }
 
 export function classifyPaneActivity(paneContent: string, options: ClassifyPaneOptions = {}): PaneActivityClassification {
+  let drawnInputRow: { line: number; text: string } | null = null;
+  let boxHoldsInput = false;
   if (options.composerSnapshot) {
     const snapshot = options.composerSnapshot;
-    const { ghost } = inspectComposerInput(snapshot, options.runtime);
+    const { ghost, state } = inspectComposerInput(snapshot, options.runtime);
+    boxHoldsInput = state !== "empty";
     const lines = styledTextLines(snapshot.screen).map(line => line.text);
     if (ghost) {
+      drawnInputRow = { line: ghost.line, text: lines[ghost.line]! };
       lines[ghost.line] = lines[ghost.line]!.slice(0, ghost.offset);
       lines.splice(ghost.line + 1, ghost.continuationRows);
     }
@@ -1035,6 +1045,9 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const idlePromptLine = trailingNonBlank.find((line) =>
     IDLE_PROMPT_PATTERNS.some((pattern) => pattern.test(line))
   );
+  // A wrapped status line or a closing rule can put Codex's prompt above the last three rows.
+  const boxPrompt = options.runtime === "codex" && !boxHoldsInput
+    ? codexEmptyBoxPromptRow(paneContent, drawnInputRow) : undefined;
   const idleStatusBarLine = IDLE_STATUS_BAR_PATTERNS.some((pattern) => pattern.test(lastLine))
     ? lastLine
     : null;
@@ -1146,7 +1159,7 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   }
 
   const midWorkEvidence = findPatternEvidence(recentLines, [
-    ...(idlePromptLine ? MID_WORK_PATTERNS_UNDER_IDLE_PROMPT : MID_WORK_PATTERNS),
+    ...((idlePromptLine ?? boxPrompt) ? MID_WORK_PATTERNS_UNDER_IDLE_PROMPT : MID_WORK_PATTERNS),
     CLAUDE_LIVE_STATUS_PATTERN,
     ...(options.timerlessStatusIsLive ? [CLAUDE_TIMERLESS_STATUS_PATTERN] : []),
   ]);
@@ -1163,9 +1176,11 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   // message blocks come in between. So under the placeholder, that row anywhere in the capture is
   // the turn still running. Only the status-row signature counts at that range: completed prose
   // ("Working tree is clean.") further up is history, and the 8-line generic check below still applies.
+  // Over a box found above the last three rows or read with the cursor, a live working row or queued input anywhere
+  // also counts.
   const placeholderMidWork = idlePromptLine && CODEX_EMPTY_COMPOSER_PATTERN.test(idlePromptLine)
     ? findPatternEvidence(lastNonBlank, [CODEX_TURN_STATUS_PATTERN])
-    : null;
+    : boxPrompt ? findPatternEvidence(lastNonBlank, [CODEX_LIVE_WORKING_FRAME_PATTERN, CODEX_PENDING_INPUT_ROW]) : null;
   if (placeholderMidWork) {
     return {
       state: "agent_active",
@@ -1189,11 +1204,13 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     };
   }
 
-  if (idlePromptLine) {
+  // Codex shows "<key> to interrupt" under the box for as long as it works, whatever key is bound.
+  if (boxPrompt && options.codexPlaceholderFaint !== false
+    && !paneContent.split("\n").some(line => CODEX_POSSIBLE_STATUS_ROW.test(line.trimEnd()) || /\bto interrupt\b/.test(line))) {
     return {
       state: "agent_idle",
       reason: "idle_prompt",
-      evidence: truncateEvidence(idlePromptLine),
+      evidence: truncateEvidence(boxPrompt),
     };
   }
 
@@ -1220,6 +1237,8 @@ export async function probeSessionActivity(input: {
   currentClaudeDialogueOnly?: boolean;
   /** Supplied only by an active draft-aware send; ordinary observations stay unchanged. */
   composerSnapshot?: () => Promise<ComposerSnapshot | null>;
+  /** Require a faint Codex placeholder before a tall footer can unlock an idle wait. */
+  verifyCodexPlaceholder?: boolean;
   /** The seat's community harness (`communityHarnessOf`): its idle-looking screen reads unknown. */
   communityHarness?: string | null;
   /** Ordinary sends keep existing community idle readings; an OpenClaw turn error is advisory, not a picker. */
@@ -1346,7 +1365,9 @@ export async function probeSessionActivity(input: {
       ? opts ? tmuxAdapter.capturePaneScreen(readTarget, opts) : tmuxAdapter.capturePaneScreen(readTarget)
       : opts ? tmuxAdapter.capturePaneContent(readTarget, 20, opts) : tmuxAdapter.capturePaneContent(readTarget, 20);
     const snapshot = input.composerSnapshot ? await input.composerSnapshot().catch(() => null) : null;
-    const paneContent = snapshot?.screen ?? await capture();
+    const styledCodex = input.verifyCodexPlaceholder && !snapshot;
+    const captured = snapshot?.screen ?? await capture(styledCodex ? { escapeSequences: true } : undefined);
+    const paneContent = styledCodex && captured ? styledTextLines(captured).map(line => line.text).join("\n") : captured;
     const capturedAt = new Date().toISOString();
     const classifyOptions = {
       timerlessStatusIsLive: input.timerlessStatusIsLive === true,
@@ -1354,6 +1375,7 @@ export async function probeSessionActivity(input: {
       postCompactTurnBoundary: input.postCompactTurnBoundary === true,
     };
     const paneClassification = classifyPaneActivity(paneContent ?? "", { ...classifyOptions,
+      codexPlaceholderFaint: styledCodex ? promptTextIsFaint(captured ?? "") : undefined,
       composerSnapshot: snapshot ?? undefined, runtime });
     let classification = communityHarnessPaneActivity(paneClassification, input.communityHarness, paneContent ?? "");
     if (input.communityHarnessSendProbe) {
@@ -1796,6 +1818,14 @@ function codexInputBox(pane: string, allowNativePath = true): { text: string; ro
     return { text: "", rows: [], lines, inputAt, frameAt };
   }
   return { text: rows.join("\n").trimStart().slice(1).replace(/\s+/g, ""), rows: stripBoxGlyph(rows), lines, inputAt, frameAt };
+}
+
+/** A bare glyph can be a draft of spaces. Keep the placeholder as evidence even when a cursor read stripped it. */
+export function codexEmptyBoxPromptRow(pane: string, drawn: { line: number; text: string } | null = null): string | undefined {
+  const box = codexInputBox(pane);
+  if (box?.text !== "") return undefined;
+  const row = drawn?.line === box.inputAt ? drawn.text : box.lines[box.inputAt]!;
+  return CODEX_EMPTY_COMPOSER_PATTERN.test(row) ? row.trim() : undefined;
 }
 
 /** A box's rows with the prompt glyph taken off the first row (`❯`, `›`), as composerRegion does for its body. */
@@ -5690,6 +5720,7 @@ export class SessionTransport {
     const readPane = () => probeSessionActivity({
       communityHarness, communityHarnessSendProbe: true,
       composerSnapshot,
+      verifyCodexPlaceholder: input.runtime === "codex",
       sessionName: input.sessionName,
       runtime: input.runtime,
       attachmentType: input.attachmentType as "tmux" | "external_cli" | null | undefined,

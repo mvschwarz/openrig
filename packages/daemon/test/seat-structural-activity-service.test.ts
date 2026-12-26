@@ -5,6 +5,7 @@
 //   MF2 — sweeps are SINGLE-FLIGHT and held until settle: in-flight captures never exceed one sweep
 //         (N seats) across many ticks with held captures, then resume on release.
 
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi } from "vitest";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -21,6 +22,19 @@ function mkTmux(content: string | null, counter?: { captures: number }) {
 }
 
 describe("SeatStructuralActivityService — classification", () => {
+  it("reads a ruled idle Codex box above its shortcuts", async () => {
+    const rule = "─".repeat(80);
+    const pane = `${rule}\n› Ask Codex to do anything\n${rule}\n  GPT-6.3-Astra default · C:\\work\n  ? for shortcuts`;
+    const svc = new SeatStructuralActivityService(mkTmux(pane));
+    expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+  });
+
+  it("reads an idle Codex 0.171.0 box above its wrapped status line", async () => {
+    const pane = readFileSync(new URL("./fixtures/input-box/codex-0.171.0/idle.J.txt", import.meta.url), "utf8");
+    const svc = new SeatStructuralActivityService(mkTmux(pane));
+    expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+  });
+
   it("classifies a mid-work spinner pane (incl. a 'Drizzling' gerund) as agent_active + caches it", async () => {
     const svc = new SeatStructuralActivityService(mkTmux("some output\n⠋ Drizzling… (esc to interrupt)"));
     expect((await svc.pollSeat("dev@rig"))?.state).toBe("agent_active"); // structural markers, NOT a verb allowlist

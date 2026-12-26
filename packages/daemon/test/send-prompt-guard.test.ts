@@ -46,7 +46,7 @@ function mockTmux(overrides?: Partial<{
   hasSession: (name: string) => Promise<boolean>;
   sendText: (target: string, text: string) => Promise<TmuxResult>;
   sendKeys: (target: string, keys: string[]) => Promise<TmuxResult>;
-  capturePaneContent: (paneId: string, lines?: number) => Promise<string | null>;
+  capturePaneContent: TmuxAdapter["capturePaneContent"];
   getPaneCommand: (paneId: string) => Promise<string | null>;
 }>): TmuxAdapter {
   return {
@@ -1178,6 +1178,98 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
     expect(r.ok).toBe(true);
     expect(sendText).toHaveBeenCalled();
+  });
+
+  // Codex 0.177.3 draws its box between two rules (recorded frame). Edit: its status line wrapped onto a second row, as Codex
+  // wraps it in a narrower pane, so the prompt row stays above the last three rows even where the rules read as blank rows.
+  const tallFooter = (frame: string) => frame.replace(/^.*GPT-6\.3-Astra default.*$/m, "$&\n  identity context (not a project task)");
+  const CODEX_0177_IDLE = tallFooter(readFileSync(new URL("./fixtures/input-box/codex-0.177.3/idle.J.txt", import.meta.url), "utf8"));
+  const CODEX_0177_STYLED = tallFooter(readFileSync(new URL("./fixtures/input-box/codex-0.177.3/idle.styled.txt", import.meta.url), "utf8"));
+  const captureCodexIdle: TmuxAdapter["capturePaneContent"] = async (_pane, _lines, opts) =>
+    opts?.escapeSequences ? CODEX_0177_STYLED : CODEX_0177_IDLE;
+
+  it("Codex 0.177.3: --wait-for-idle sends to an idle seat with no hook on record", async () => {
+    const seat = seedCodexSeat();
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: captureCodexIdle, sendText }));
+    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(r).toMatchObject({ ok: true, activity: { state: "idle", evidenceSource: "pane_heuristic" } });
+    expect(sendText).toHaveBeenCalled();
+  });
+
+  it("Codex 0.177.3: --wait-for-idle does not send to the empty box while a running hook is display-fresh", async () => {
+    const fixedNow = new Date("2026-06-27T12:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "UserPromptSubmit", 90_000, seat);
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: captureCodexIdle, sendText }), { now: () => fixedNow });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(r).toMatchObject({ ok: false, reason: "wait_for_idle_timeout", activity: { state: "running" } });
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it("waits for queued Codex input even without styling", async () => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const pane = CODEX_0177_IDLE.replace(/^─+/m, "• Queued follow-up inputs\n  ↳ check the tests\n$&");
+    const t = makeTransport(mockTmux({ sendText, sendKeys, capturePaneContent: async () => pane }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(result).toMatchObject({ ok: false, reason: "wait_for_idle_timeout", activity: { state: "running" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  // Bug: a status row clipped before its ")" far above the ruled box (any header) didn't count, so the seat read idle.
+  it.each([
+    ["• Exploring the test fixtures (6m 1", false],
+    ["◦ Working (6m 12s • esc to interrupt", false],
+    // Codex 0.177.3 cuts a long row with "…" and, with animations off, draws no bullet (status_indicator_widget.rs).
+    ["• Exploring the test fix…", false],
+    ["• Working on the test fixtures (…", false],
+    ["Working on the test fixtures (6m 12s…", false],
+    ["Exploring (6m 12s • esc to interrupt)", false],
+    ["• Exploring (6m 12s)", false],
+    ["• All tests passed (123 unit", true],
+    ["• Ran 12 tests (all green)", true],
+    ["  └ a long tool result…", true],
+  ] as const)("a --wait-for-idle send with %j far above the ruled box sends: %s", async (row, sends) => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const t = makeTransport(mockTmux({ sendText, sendKeys, capturePaneContent: async (...args) => `${row}\n${await captureCodexIdle(...args)}` }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    if (sends) {
+      expect(result).toMatchObject({ ok: true, activity: { state: "idle" } });
+    } else {
+      expect(result).toMatchObject({ ok: false, reason: "target_activity_unknown", activity: { reason: "no_activity_signal" } });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    }
+  });
+
+  // Bug: a clipped "• Working … (6m 12s" row far above the ruled box read running, so a send skipped a pending permission.
+  it("refuses at a send-stale pending Codex permission when a clipped status row sits far above the ruled box", async () => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "PermissionRequest", 90_000, seat);
+    const { sendText, sendKeys } = spies();
+    const t = makeTransport(mockTmux({ sendText, sendKeys,
+      capturePaneContent: async (...args) => `• Working on the test fixtures (6m 12s\n${await captureCodexIdle(...args)}` }), { now: () => fixedNow });
+    expect(await t.send(seat, "follow up")).toMatchObject({ ok: false, reason: "target_needs_input",
+      activity: { reason: "permission_request_unverified" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each(["normal", "missing"])("waits on the typed Codex placeholder with %s styling", async (style) => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const typed = CODEX_0177_STYLED.replace("\x1b[0;2mAsk Codex", "Ask Codex");
+    const t = makeTransport(mockTmux({ sendText, sendKeys,
+      capturePaneContent: async (_pane, _lines, opts) => opts?.escapeSequences && style === "normal" ? typed : CODEX_0177_IDLE }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(result).toMatchObject({ ok: false, reason: "target_activity_unknown", activity: { reason: "no_activity_signal" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
   });
 
   it("--wait-for-idle sends to an idle Codex seat whose finished turn ended with 'Working tree is clean' right above the prompt (#3544)", async () => {

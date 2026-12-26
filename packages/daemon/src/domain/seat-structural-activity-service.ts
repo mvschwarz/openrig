@@ -5,9 +5,11 @@ import { communityHarnessOf } from "./built-in-runtimes.js";
 import { detectCodexLimitBanner, type CodexLimitBanner } from "./provider/codex-limit-banner.js";
 import { IDLE_FULL_CAPTURE_MS, windowSnapshot } from "./transcript-rotation.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
+import { codexBoxTop } from "./codex-pane-patterns.js";
 import { looksLikeCodexHookReviewPrompt } from "./native-resume-probe.js";
 import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { currentCodexCommandApproval } from "./codex-command-approval.js";
+import { codexEmptyBoxPromptRow } from "./session-transport.js";
 
 /** A cached STRUCTURAL pane observation: the classifyPaneActivity verdict plus WHEN the pane was read
  *  as motion. observedAt is a LIVENESS timestamp (last time we saw the pane), NOT a hook-arrival age —
@@ -56,7 +58,7 @@ export function codexIdleEvidence(content: string, sessionName?: string): boolea
   const lines = content.split("\n").map((row) => row.trimEnd());
   let composer = -1;
   for (let i = lines.length - 1; i >= 0; i--) if (/^›(?:\s|$)/.test(lines[i]!)) { composer = i; break; }
-  let row = composer - 1;
+  let row = codexBoxTop(lines, composer) - 1;
   while (row >= 0 && lines[row]!.trim() === "") row--;
   // A notice cell wraps onto two-space-indented continuation rows; its first row leads with the marker.
   while (row >= 0 && /^ {2}\S/.test(lines[row]!)) row--;
@@ -171,11 +173,13 @@ export class SeatStructuralActivityService {
       return null;
     }
     // A community seat's screen is read as its runtime's, as `rig send` reads it, so an answered dialog in its scrollback
-    // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification,
-    // and Claude's MCP approval prompt on a Codex, Pi or OMP seat, which is that agent's output, as `rig send` reads it.
+    // is history here too. Only Codex's hook-review menu, command approval and empty input box change the built-in structural
+    // classification, and Claude's MCP approval prompt on a Codex, Pi or OMP seat, which is that agent's output, as `rig send`
+    // reads it.
     const c = communityHarnessPaneActivity(classifyPaneActivity(content,
       communityHarness ? { runtime: communityHarness }
-        : (runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null))
+        : (runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null
+          || codexEmptyBoxPromptRow(content) !== undefined))
           || ((runtime === "codex" || runtime === "pi" || runtime === "omp" || runtime === "omp-tui") && currentClaudeMcpMenu(content) !== null)
           ? { runtime } : {}), communityHarness, content);
     // Redraws from an unrecorded Codex layout cannot establish work or completed idle.

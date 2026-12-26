@@ -15,6 +15,7 @@ repository) running in a psmux 3.4.0 pane of 120x40 with a pwsh shell, on a priv
 - `cleared-without-enter`: the box cleared with C-c, never submitted.
 - `after-enter-0.4s`, `after-enter-1s`, `after-enter-15s`: `submit-staged` after one Enter (`send-keys Enter`): the turn
   running ("Working") above an empty box, then finished.
-- Each frame is kept as `.raw` (`capture-pane -p`) and `.J` (`-p -J`).
+- Each frame is kept as `.raw` (`capture-pane -p`) and `.J` (`-p -J`). `idle` also has `.styled` (`-p -e`), where Codex
+  draws its placeholder faint, and the cursor (`cursor_x|cursor_y|pane_width|pane_height`) in `.cursor.txt`.
 - An OpenRig seat's staged frame on the same Codex drew no hint row under the status line; the tests cover that by
   editing `staged-short`.
