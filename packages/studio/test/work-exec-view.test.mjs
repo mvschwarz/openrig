@@ -108,3 +108,29 @@ test("what a slice waits on reads in Work's words, never a raw address or id", (
   assert.equal(f("gate:qa"), "waits on qa");
   for (const v of ["coord-lead@team-x", "qitem-20261216033131-0000000000000012"]) assert.doesNotMatch(f(v), /@|qitem-/);
 });
+
+test("a card's After names the slices it comes after, with the id only where the mission has no slice by it", () => {
+  const ctx = { href: (t) => JSON.stringify(t) };
+  const row = { ...ROW, q2_sequencing: ROW.q2_sequencing.map((s) => (s.dir === "04-launch" ? { ...s, depends_on: ["M.2", "03-fonts", "OTHER.9"] } : s)) };
+  const slices = [{ key: "01-menu", id: "M.1", title: "Menu" }, { key: "02-prices", id: "M.2", title: "Slice 2: Prices on a phone" }, { key: "03-fonts", id: "M.3", title: "Fonts" },
+    { key: "04-launch", id: "M.4", title: "Launch", scope: { paired: 2, total: 2 } }, { key: "05-old", id: "M.5", title: "Old one" }];
+  const h = toHtml(plan.executionHtml({ mission: { id: "m", title: "Menu", project: "p", execution: reduceExecution(row) }, slices }, ctx));
+  const card = h.slice(h.indexOf('data-step-slice="04-launch"'));
+  const t = card.slice(0, card.indexOf("</div></div>") + 12).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  assert.match(t, /After Prices on a phone, Fonts, OTHER\.9/, "by id, by folder, and an id no slice here has");
+  assert.doesNotMatch(t, /After M\.2/);
+});
+
+test("After names a slice only when exactly one is meant: an exact folder wins over an id, and an id two slices share stays as written", () => {
+  const ctx = { href: (t) => JSON.stringify(t) };
+  const row = { ...ROW, q2_sequencing: ROW.q2_sequencing.map((s) => (s.dir === "04-launch" ? { ...s, depends_on: ["03-fonts", "M.9"] } : s)) };
+  // Slice "02-prices" carries id "03-fonts" (an id that is another slice's folder), and two slices share id M.9.
+  const slices = [{ key: "01-menu", id: "M.9", title: "Menu" }, { key: "02-prices", id: "03-fonts", title: "Prices on a phone" }, { key: "03-fonts", id: "M.3", title: "Fonts" },
+    { key: "04-launch", id: "M.4", title: "Launch", scope: { paired: 2, total: 2 } }, { key: "05-old", id: "M.9", title: "Old one" }];
+  const h = toHtml(plan.executionHtml({ mission: { id: "m", title: "Menu", project: "p", execution: reduceExecution(row) }, slices }, ctx));
+  const card = h.slice(h.indexOf('data-step-slice="04-launch"'));
+  const t = card.slice(0, card.indexOf("</div></div>") + 12).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  assert.match(t, /After Fonts, M\.9/, "the exact folder 03-fonts is Fonts, never the slice whose id is 03-fonts; M.9 is two slices, so it stays");
+  assert.doesNotMatch(t, /Prices on a phone|Menu|Old one/);
+});
+

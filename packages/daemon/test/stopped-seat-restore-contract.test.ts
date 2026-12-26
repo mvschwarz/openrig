@@ -3,13 +3,15 @@ import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { createDefaultRestoreRig } from "../src/domain/crash-cart-conductor.js";
 import { restoreExistingRigUnattended } from "../src/domain/existing-rig-restore.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const databases: ReturnType<typeof createFullTestDb>[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 /** Build an isolated restore fixture with saved seat history and mocked terminal effects. */
-function fixture(opts: { status?: string; noRow?: boolean; token?: string | null; policy?: string; kind?: string; intentional?: boolean; fresh?: boolean } = {}) {
-  const db = createFullTestDb(); databases.push(db);
+function fixture(opts: { status?: string; noRow?: boolean; token?: string | null; policy?: string; kind?: string; intentional?: boolean; fresh?: boolean; fullSchema?: boolean } = {}) {
+  const db = opts.fullSchema ? cloneAllMigrationsTestDb() : createFullTestDb(); databases.push(db);
   const live = new Set<string>();
   const tmux = {
     hasSession: vi.fn(async (name: string) => live.has(name)),
@@ -63,6 +65,75 @@ function fixture(opts: { status?: string; noRow?: boolean; token?: string | null
 // (launch-plan, POST /api/up plan, rig status, restore-check), while the fresh controls still launch.
 // Derived from dev-review's contract probe of 3c0f2cb3.
 describe("stopped-seat restore contract", () => {
+  it("the no-snapshot retry cannot launch a recreated logical seat", async () => {
+    const h = fixture({ token: null, policy: "relaunch_fresh" });
+    h.db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(h.node.id);
+    h.db.prepare("DELETE FROM snapshots WHERE rig_id=?").run(h.rig.id);
+    const response = await h.post(`/api/rigs/${h.rig.id}/nodes/${h.node.id}/launch`);
+    const result = await response.json();
+    expect(result).toMatchObject({ ok: false, code: "no_usable_snapshot" });
+    expect(result.message).toContain(`rig snapshot ${h.rig.id}`);
+    const retry = /then run rig launch (\S+) (\S+) again/.exec(result.message);
+    expect(retry).not.toBeNull();
+    const [, rigRef, nodeRef] = retry!;
+    expect((await h.rigLifecycleService.removeNode(h.rig.id, h.node.id)).ok).toBe(true);
+    const replacement = h.rigRepo.addNode(h.rig.id, h.node.logicalId, { runtime: "terminal", podId: "pod", cwd: h.node.cwd });
+    h.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'terminal')").run(replacement.id);
+    const row = h.sessionRegistry.registerSession(replacement.id, "dev-worker@stopped-review");
+    h.sessionRegistry.markDetached(row.id);
+    h.db.prepare("UPDATE sessions SET restore_policy='relaunch_fresh' WHERE id=?").run(row.id);
+    h.eventBus.emit({ type: "topology.roster_recorded", rigId: h.rig.id,
+      intendedNodeIds: [replacement.id], source: "materialized_topology" });
+    h.db.prepare("DELETE FROM snapshots WHERE rig_id=?").run(h.rig.id);
+    const snapshot = h.snapshotCapture.captureSnapshot(h.rig.id, "manual");
+    expect(h.snapshotRepo.selectRestoreUsable(h.rig.id, snapshot.id).ok).toBe(true);
+    const before = h.db.prepare("SELECT * FROM sessions WHERE node_id=?").all(replacement.id);
+    const retried = await h.post(`/api/rigs/${rigRef}/nodes/${nodeRef}/launch`);
+    expect(retried.status).toBe(404);
+    expect(h.tmux.createSession).not.toHaveBeenCalled();
+    expect(h.db.prepare("SELECT * FROM sessions WHERE node_id=?").all(replacement.id)).toEqual(before);
+    expect(nodeRef).toBe(h.node.id);
+  });
+
+  it.each(["before-selection", "under-lifecycle"] as const)("a node-ID launch refuses a recreated seat %s", async phase => {
+    const h = fixture({ token: null, policy: "relaunch_fresh", fullSchema: true });
+    h.db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(h.node.id);
+    const guard = new SeatDeliveryGuard(h.db, name => resolveGuardTarget(h.db, name));
+    h.tmux.deliveryGuard = guard;
+    let replacementId = "";
+    let before: unknown;
+    const replace = async () => {
+      expect((await h.rigLifecycleService.removeNode(h.rig.id, h.node.id)).ok).toBe(true);
+      const node = h.rigRepo.addNode(h.rig.id, h.node.logicalId, { runtime: "terminal", podId: "pod", cwd: h.node.cwd });
+      replacementId = node.id;
+      h.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'terminal')").run(node.id);
+      const row = h.sessionRegistry.registerSession(node.id, "dev-worker@stopped-review");
+      h.sessionRegistry.markDetached(row.id);
+      h.db.prepare("UPDATE sessions SET restore_policy='relaunch_fresh' WHERE id=?").run(row.id);
+      h.eventBus.emit({ type: "topology.roster_recorded", rigId: h.rig.id,
+        intendedNodeIds: [node.id], source: "materialized_topology" });
+      h.db.prepare("DELETE FROM snapshots WHERE rig_id=?").run(h.rig.id);
+      const snapshot = h.snapshotCapture.captureSnapshot(h.rig.id, "manual");
+      expect(h.snapshotRepo.selectRestoreUsable(h.rig.id, snapshot.id).ok).toBe(true);
+      before = h.db.prepare("SELECT * FROM sessions WHERE node_id=?").all(node.id);
+    };
+    const launch = h.restoreOrchestrator.launchSingleNode.bind(h.restoreOrchestrator);
+    const lifecycle = guard.lifecycle.bind(guard);
+    vi.spyOn(h.restoreOrchestrator, "launchSingleNode").mockImplementationOnce(async (...args) => {
+      if (phase === "before-selection") await replace();
+      else vi.spyOn(guard, "lifecycle").mockImplementationOnce((ids, next, custody, options) =>
+        lifecycle(ids, async () => { await replace(); return next(); }, custody, options));
+      return launch(...args);
+    });
+    const response = await h.post(`/api/rigs/${h.rig.id}/nodes/${h.node.id}/launch`);
+    expect(replacementId).not.toBe("");
+    const result = await response.json();
+    expect({ status: response.status, result }).toMatchObject({ status: 409, result: { ok: false, code: "selection_changed" } });
+    expect(h.tmux.createSession).not.toHaveBeenCalled();
+    expect(h.tmux.sendText).not.toHaveBeenCalled();
+    expect(h.db.prepare("SELECT * FROM sessions WHERE node_id=?").all(replacementId)).toEqual(before);
+  });
+
   it.each([false, true])("decision guidance names a per-seat fresh command when other seats run: %s", async otherSeatRunning => {
     const h = fixture();
     if (otherSeatRunning) {
@@ -420,7 +491,10 @@ describe("up --existing keeps proved current stops", () => {
     const pausedPlan = plan.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker");
     const pausedResult = result.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker");
     expect(pausedPlan).toMatchObject({ intendedAction: "kept-down", reason: expect.stringContaining("deliberately stopped") });
-    expect(pausedPlan.reason).toContain("rig seat launch 'dev.worker@stopped-review' --fresh --reason");
+    expect(pausedPlan.restoreCommand).toBe(`rig launch ${h.rig.id} ${h.node.id}`);
+    expect(pausedPlan.reason).toContain(pausedPlan.restoreCommand);
+    expect(pausedPlan.reason).toContain("inspect the current seat");
+    expect(pausedPlan.reason).not.toContain("rig seat launch 'dev.worker@stopped-review'");
     expect(pausedResult).toBeUndefined();
     expect(result.keptDown).toEqual([expect.objectContaining({ logicalId: "dev.worker", restoreCommand: pausedPlan.restoreCommand })]);
     expect(result.snapshotKind).toBe("auto-rehydrate");

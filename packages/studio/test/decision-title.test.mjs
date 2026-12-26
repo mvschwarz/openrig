@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { savedTitle, subjectOf, decisionText } from "../web/places/needs/decision-title.mjs";
-import { decisionOf, reachOf, namesNote } from "../web/places/needs/index.mjs";
+import { decisionOf, reachOf, namesNote, onceWhy, ONCE_WORDS } from "../web/places/needs/index.mjs";
 
 test("savedTitle: the server's rule: a topic is completed, a full title or the person's edit is kept, else '<subject>: <answer>'", () => {
   // No proposal; the subject loses its trailing '?'.
@@ -101,4 +101,28 @@ test("a long title is cut at a word boundary with an ellipsis, never mid-word; a
   assert.equal(clip("short", 10), "short");
   assert.equal(clip("Pick the menu typeface for the website", 30), "Pick the menu typeface for…", "never mid-word ('the w…')");
   assert.equal(clip("x".repeat(70) + ": " + "y".repeat(80), 120).length, 120, "one long word: cut at the cap");
+});
+
+// A kernel's ask: a mission and slice, no project. The card keeps the server's reach (askReach, the one the Decide saves with) and starts there.
+test("namesNote keeps the server's default reach, and reachOf starts on it (a kernel's mission, no project)", () => {
+  const names = { mission: "Booking", slice: "Classes page" };
+  const note = namesNote({ ok: true, names, reaches: ["slice", "mission"], reach: "mission" });
+  assert.deepEqual(note, { names, reaches: ["slice", "mission"], reach: "mission" });
+  const notes = new Map(), i = { id: "queue:qitem-20261123044100-aaaaaaaa", mission: "m1", slice: "s1" };
+  notes.set(`dnames:${i.id}`, namesNote({ ok: true, names, reaches: ["slice", "mission", "project"], reach: "slice" }));
+  assert.equal(reachOf(i, notes)?.level, "slice", "the server's default, not the card's own");
+});
+
+// A card that can't name where a Standing answer applies saves it one-time (recordFromAnswer); it says so, never "Agents follow this".
+test("onceWhy: once the names are read and name no reach, the card says the answer is saved for this question only, and why", () => {
+  const k = "qitem-20261123000009-cccccccc";
+  const read = (o) => notesOf({ [`dnames:${k}`]: o });
+  assert.equal(onceWhy(item(), notesOf()), null, "not read yet: nothing said");
+  assert.equal(onceWhy(item(), read(Promise.resolve())), null, "while the read is out: nothing said");
+  assert.equal(onceWhy(item(), read({ names: { project: "Shop" }, reaches: ["project"] })), null, "a reach is shown");
+  assert.equal(onceWhy(item(), read({ names: { rig: "shop" }, reaches: [], reach: "rig" })), null, "the rig is shown");
+  assert.equal(onceWhy(item(), read("noarea")), ONCE_WORDS.noArea);
+  assert.equal(onceWhy(item(), read("none")), ONCE_WORDS.unread, "a failed read");
+  assert.equal(onceWhy(item(), read(namesNote({ ok: true, names: {}, reaches: [], area: null, unread: true }))), ONCE_WORDS.unread, "the asker's work couldn't be read");
+  assert.equal(onceWhy(item(), read({ names: {}, reaches: [] })), ONCE_WORDS.unnamed);
 });

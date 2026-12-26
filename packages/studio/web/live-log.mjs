@@ -50,7 +50,9 @@ export function stepOf(e, { isPerson = () => false } = {}) {
         ...(e.scopeInherited ? { inherited: { from: Array.isArray(e.scopeInherited.from) ? e.scopeInherited.from : [], basis: e.scopeInherited.basis ?? null } } : {}) };
     }
     case "queue.claimed": return { ...base, k: "claim", to: e.destinationSession, ...(e.opening ? { opening: true } : {}) };
-    case "qitem.fallback_routed": return { ...base, k: "route", to: e.rerouteDestination ?? null };
+    // Rerouted: who has it now, and whether that's a person (a request to a person, as its ask was classed), so a request moved from a
+    // person to an agent stops waiting on a person, and the other way round.
+    case "qitem.fallback_routed": return { ...base, k: "route", to: e.rerouteDestination ?? null, ...(e.rerouteDestination ? { need: isPerson(e.rerouteDestination) } : {}) };
     case "queue.unclaimed": return { ...base, k: "back", to: e.destinationSession, by: e.actorSession ?? e.destinationSession ?? null };
     case "queue.handed_off": return { ...base, k: "pass", from: e.fromSession, to: e.toSession };
     case "queue.answer_recorded": return e.complete ? { ...base, k: "answer", by: e.actorSession } : null;
@@ -111,7 +113,7 @@ export function applyLog(steps, upTo = Infinity, { doneHoldMs = 0 } = {}) {
     // When the log last saw it change hands or state (claimed, sent back, held, let go, rerouted; an event, not today's snapshot): a
     // judgement made of it before then (Core's stuck reading) no longer describes it.
     if (!s.opening && ["claim", "back", "hold", "unhold", "route"].includes(s.k)) r.movedAt = s.t;
-    if (s.k === "route") { if (s.to) { r.to = s.to; r.known = true; } continue; }
+    if (s.k === "route") { if (s.to) { r.to = s.to; r.known = true; if (typeof s.need === "boolean") r.need = s.need; } continue; }
     if (s.k === "gate") { r.gates = s.gates; continue; }
     if (s.k === "file") {   // filed: it moves into its mission's row (a new lane there), keeping its state
       free(r); if (s.project !== undefined) r.project = s.project; if (s.mission !== undefined) r.mission = s.mission; if (s.slice !== undefined) r.slice = s.slice; if (s.placeKnown) r.placed = true;

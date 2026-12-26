@@ -27,9 +27,13 @@ unavailable (`null` in JSON), not zero.
 
 ## Reduce idle capture cost
 
-Transcript rotation still captures the bounded trailing buffer. When successive
-captures are unchanged and tmux exposes an unchanged current-window activity
-hint, capture backs off exponentially to a derived ceiling. With the default
+Transcript rotation still captures the bounded trailing buffer. A due tick skips
+the capture, and records no capture attempt, when tmux's current-window activity
+hint and pane key (window and pane size, pane id and pid, history size and bytes,
+cursor) are unchanged since the last capture, the hint predates that capture's
+start second, the transcript file is unchanged, and the last full capture was
+under 10 seconds ago. Skipped ticks, and captures during which the activity hint
+did not change, back off exponentially to a derived ceiling. With the default
 2-second active interval and 1-second settings timer, the effective ceiling is
 3 seconds: the 10-second freshness window minus the 1-second activity-hint
 deadline, 5-second capture-result deadline and 1-second timer spacing. The

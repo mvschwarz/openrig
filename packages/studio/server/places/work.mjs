@@ -20,8 +20,9 @@ import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
+import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
-import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef } from "./lib/items.mjs";
+import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef, displaySummary } from "./lib/items.mjs";
 import { windowOf, windowed } from "./lib/window.mjs";
 import { coversAny } from "./lib/workstreams.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
@@ -1043,7 +1044,13 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
       attentionMore: Math.max(0, svcItems.filter((i) => i.open && ((i.assignee?.kind === "you" && !i.fyi) || i.stuck)).length - 20),
       attention: svcItems.filter((i) => i.open && ((i.assignee?.kind === "you" && !i.fyi) || i.stuck)).slice(0, 20)
         .map((i) => ({ id: i.id, title: i.title, kind: i.stuck ? "stuck" : "you", stuck: i.stuck ?? null, from: i.from ?? null, createdAt: i.createdAt, area: areaOf(i) })),
-      docs: dir ? [] : await docsAt(roots, mdir.real, SERVICE_DOCS) };   // The project list (dir) never shows them
+      docs: dir ? [] : await docsAt(roots, mdir.real, SERVICE_DOCS),   // The project list (dir) never shows them
+      // Its schedule, on its own page: each standing duty's clock from the reminder whose id SPEC.md names, and what its agents finished
+      // in the last day. A paired machine's Core holds its own jobs (this read doesn't relay watchdog reads), so its page names that machine.
+      // Handled is counted only from a complete work read; an incomplete one is said as unknown, never "0 handled".
+      ...(dir ? {} : { ...(missionItemsKnown ? { handled: handledOf(svcItems) } : { handledUnknown: true }),
+        ...(onMachine ? { scheduleOn: machineNames.get(onMachine) ?? onMachine }
+          : await dutiesOf(mspec.text, daemon).then((d) => (d.unread ? { scheduleUnread: true } : { duties: d.list, ...(d.more ? { dutiesMore: d.more } : {}) }))) }) };
   }
   // Each slice as OpenRig projects it (Core's scopes view: stage, status, proof-contract pairing), and who's on it from the queue (owner,
   // next step and who it waits on, last movement, "No one on this"). Work's mission table, overview and sidebar read these.
@@ -1547,6 +1554,87 @@ export async function handle(req, res, args) {
     await stepsFor(at, [it], [one.body], c).catch(() => {});
     const tr = await at(`/api/queue/${encodeURIComponent(arg)}/transitions`);
     const hist = tr.status === 200 ? (Array.isArray(tr.body) ? tr.body : Array.isArray(tr.body?.transitions) ? tr.body.transitions : null) : null;
+    // Timeline: the item's chain (chainOfRecord, handedOffFrom) as one record — every transition in time order,
+    // each naming its row. replyTo only says where an update posts (a Slack thread), so it's shown as related, never
+    // as a chain step. Rows whose history can't be read are said, not silently dropped; steps missing a time are said too.
+    // A row with no steps to show (on another host, or unread) is said where it sits in the chain, between the steps around it.
+    // Capped so a week of rows can't fan out unbounded.
+    let timeline = null, timelineBounded = false, timelineRowsTrimmed = false, timelineOrderFuzzy = false;
+    // The page's poll (followItem) only compares the item's state, so it asks with ?timeline=0: no chain reads every 15 to 60s.
+    const wantTimeline = url.searchParams.get("timeline") !== "0";
+    // pushed:<host>:<id> names the host; pulled:<entry>:<id> names the pull entry it came through, which is not a host.
+    const remoteOf = (id) => { const m = /^(pulled|pushed):([^:]+):(.+)$/.exec(id); return m ? { via: m[1], [m[1] === "pushed" ? "on" : "entry"]: m[2], id: m[3], raw: id } : null; };
+    const refsOf = (b) => [...(Array.isArray(b?.chainOfRecord) ? b.chainOfRecord : []), ...(typeof b?.handedOffFrom === "string" ? [b.handedOffFrom] : [])]
+      .filter((x) => typeof x === "string" && ID.test(x));
+    let chainIds = [arg];
+    const ownRefs = refsOf(one.body);
+    if (wantTimeline && ownRefs.length) {
+      // Walked back from the item, one hop at a time: each row read names its own references, since a workflow packet records only
+      // the packet before it. Each row is read once (a loop ends), a row on another host ends its branch unread, and at most 30 rows
+      // in all are kept, the nearest ones.
+      const reads = [{ id: arg, row: one.body, summary: one.body.summary, trans: hist ?? [], gap: one.body.contentErasedAt ? "erased" : hist ? null : "unread", refs: ownRefs }]; // just read from this host: only its history failed
+      const seenIds = new Set([arg]);
+      let next = ownRefs;
+      while (next.length) {
+        const fresh = [...new Set(next)].filter((id) => !seenIds.has(id)), room = 30 - seenIds.size;
+        if (fresh.length > room) timelineRowsTrimmed = true;
+        const take = room > 0 ? fresh.slice(-room) : []; // the most recent references of this hop
+        for (const id of take) seenIds.add(id);
+        const got = await Promise.all(take.map(async (id) => {
+          if (remoteOf(id)) return { id, remote: true, refs: [] };
+          const [r, t] = await Promise.all([at(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), at(`/api/queue/${encodeURIComponent(id)}/transitions`).catch(() => null)]);
+          const rowOk = r?.status === 200 && r.body?.qitemId === id, transOk = t?.status === 200;
+          // A 200 whose history body is null or malformed is not an empty history: the stretch is said, not shown as complete.
+          const tb = transOk ? (Array.isArray(t.body) ? t.body : Array.isArray(t.body?.transitions) ? t.body.transitions : null) : null;
+          return { id, row: rowOk ? r.body : null, summary: rowOk && typeof r.body?.summary === "string" ? r.body.summary : null,
+            trans: tb ?? [],
+            gap: rowOk && r.body?.contentErasedAt ? "erased" : rowOk ? (tb ? null : "unread") : r?.status === 404 ? "not-on-host" : "unread", // only a 404 says the row isn't here
+            refs: rowOk ? refsOf(r.body) : [] };
+        }));
+        reads.push(...got);
+        next = got.flatMap((x) => x.refs);
+      }
+      // Chain order: each row after the rows it names, the item last.
+      const refsBy = new Map(reads.map((x) => [x.id, x.refs])), placed = new Set();
+      chainIds = [];
+      const place = (id) => { if (placed.has(id) || !refsBy.has(id)) return; placed.add(id); for (const p of refsBy.get(id)) place(p); chainIds.push(id); };
+      place(arg);
+      for (const x of reads) place(x.id); // a row reached only through a loop still gets a place
+      chainIds = [...chainIds.filter((id) => id !== arg), arg];
+      const byId = new Map(reads.map((x) => [x.id, x]));
+      // Which rows are network requests: their relayed steps never name Core's relay as the doer (historyRuns suppresses the same).
+      const netRows = new Set(reads.filter((x) => x.row && c.item(x.row)?.network).map((x) => x.id));
+      // Row labels go through the shared formatter: external person IDs become display names, hub addresses are redacted.
+      const labels = new Map(reads.map((x) => { const s = displaySummary(x.row ?? {}, c.who); return [x.id, typeof s === "string" && s.trim() ? s.trim().slice(0, 80) : null]; }));
+      const all = reads.flatMap((x) => (x.trans ?? []).map((t) => ({ ...t, ord: chainIds.indexOf(x.id) })));
+      timelineBounded = all.length > 300;
+      const disp = (t) => String(t.ts ?? t.at ?? ""); // sort on the value the page shows
+      const kept = all.sort((a, b) => disp(a).localeCompare(disp(b)) || a.ord - b.ord).slice(-300);
+      // Another host's rows are never read, so their clocks never enter the order; history a local row imported from another host
+      // (importedFrom.hostId) does, so steps timed by more than one host's clock are said too.
+      timelineOrderFuzzy = kept.some((t, i) => disp(t) === "" || (i > 0 && disp(t) === disp(kept[i - 1])))
+        || new Set(kept.map((t) => (typeof t.importedFrom?.hostId === "string" ? t.importedFrom.hostId : ""))).size > 1;
+      const stepOf = (t) => ({ kind: "step", row: chainIds[t.ord], rowLabel: labels.get(chainIds[t.ord]) ?? null, at: t.ts ?? t.at ?? null,
+        state: t.state ?? null, by: t.actorSession ?? null, actor: classify(t.actorSession, c.who), provenance: t.identityProvenance ?? null, net: netRows.has(chainIds[t.ord]),
+        note: typeof t.transitionNote === "string" ? t.transitionNote.slice(0, 300) : null });
+      // another host's row names its origin, never fetched, never linked; an unread row says why
+      const markers = chainIds.flatMap((id, ord) => { const rem = remoteOf(id), x = byId.get(id);
+        return rem ? [{ ord, m: { kind: "remote", ...rem } }] : x?.gap ? [{ ord, m: { kind: "gap", id, gap: x.gap } }] : []; });
+      timeline = [];
+      let mi = 0;
+      for (const t of kept) { while (mi < markers.length && markers[mi].ord < t.ord) timeline.push(markers[mi++].m); timeline.push(stepOf(t)); }
+      while (mi < markers.length) timeline.push(markers[mi++].m);
+    }
+    // An erased item with no chain references still marks its gap, so the page says the content is erased instead of hiding the section.
+    if (wantTimeline && !timeline && one.body.contentErasedAt) timeline = [{ kind: "gap", id: arg, gap: "erased" }];
+    // replyTo: which earlier item's Slack thread this item's updates post into. Related, never a chain step.
+    let related = [];
+    const replyTo = typeof one.body.replyTo === "string" && ID.test(one.body.replyTo) && !chainIds.includes(one.body.replyTo) ? one.body.replyTo : null;
+    if (wantTimeline && replyTo) {
+      const rel = await at(`/api/queue/${encodeURIComponent(replyTo)}`).catch(() => null);
+      const rl = rel?.status === 200 ? displaySummary(rel.body ?? {}, c.who) : null;
+      related = [{ id: replyTo, label: typeof rl === "string" && rl.trim() ? rl.trim().slice(0, 80) : null }];
+    }
     let waitingOn = null;
     const blocker = blockerOf(it.blockedOn);
     if (blocker?.kind === "item") {
@@ -1570,6 +1658,8 @@ export async function handle(req, res, args) {
         actor: classify(t.actorSession, c.who), provenance: t.identityProvenance ?? null, ...(slackStep && t === slackStep ? { via: "slack" } : {}),
         note: typeof t.transitionNote === "string" ? t.transitionNote.slice(0, 300) : null })) : null,
       historyBounded: !!hist && hist.length > 50,
+      // Read from a paired machine (from): its rows are that machine's, and an item link opens this machine's first, so the page doesn't link them.
+      ...(timeline || related.length ? { timeline, timelineBounded, timelineOrderFuzzy, related, timelineRowsTrimmed, ...(from ? { timelineOn: from } : {}) } : {}),
       // An item read from a paired machine whose Core doesn't relay its history (today's read-through): said, never a bare "can't be read".
       ...(!hist && from ? { historyWhy: `This item's history is on ${from} and can't be shown here yet.` } : {}),
     });
