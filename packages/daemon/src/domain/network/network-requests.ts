@@ -532,8 +532,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags">;
     /** The caller's own check of a new request, run again inside the local commit that records it, before anything is
      *  written, since the hub's peer lookup is awaited first. What it throws reaches the caller as thrown, and nothing is
-     *  recorded. */
-    beforeRecord?: () => void }): Promise<NetworkRequestResult> {
+     *  recorded. It's also run, with `existing` true, when a competing call recorded the same id while the hub was asked,
+     *  before that receipt is answered: a check that holds for that receipt too says so by throwing; one that only guards a
+     *  new record returns. The other call's receipt is left as it recorded it. */
+    beforeRecord?: (existing: boolean) => void }): Promise<NetworkRequestResult> {
   const now = deps.now ?? (() => new Date());
   if (input.requesterOf !== undefined && !text(input.requesterOf)) {
     throw new NetworkBindingError("invalid_request_route", "--requester-of needs a non-empty work id; it never falls back to a named peer.");
@@ -697,12 +699,15 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       // A caller may have completed preparation while requester discovery awaited the hub. Keep its original receipt.
       const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
       const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
-      if (raced) return { existing: raced, events };
+      if (raced) {
+        try { input.beforeRecord?.(true); } catch (error) { callerRefusal = error; throw error; }
+        return { existing: raced, events };
+      }
       // A hosted member is checked again here, before anything is written: a roster that stopped listing it, or a local seat
       // that took its name, while the hub was asked records no new request. A recorded one (raced, above) is still answered.
       if (member !== null && !bindingAddress(deps.db, binding, deps.queueRepo)) throw unaddressed(member);
       // What may have changed for the caller while the hub was asked is checked where the request is recorded.
-      try { input.beforeRecord?.(); } catch (error) { callerRefusal = error; throw error; }
+      try { input.beforeRecord?.(false); } catch (error) { callerRefusal = error; throw error; }
       let requesterHub: string | null = null;
       let firstWaitVersion: string | undefined;
       let firstWaitPrior: string | undefined;

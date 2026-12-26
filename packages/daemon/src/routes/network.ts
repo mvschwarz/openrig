@@ -229,7 +229,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       // moves a binding to another seat while the hub is asked), or nothing is recorded.
       const expectedNode = typeof body.expectedNode === "string" && body.expectedNode ? body.expectedNode : null;
       const moved = (): NetworkBindingError => new NetworkBindingError("binding_moved",
-        `${target.id} moved to another seat after this request was checked, so nothing was recorded. Check it again (rig network status) and resend with the same id.`, 409);
+        `${target.id} moved to another seat after this request was checked, so nothing was recorded. Send it again with the same requestId: it's checked against the seat the binding is on now.`, 409);
       if (expectedNode && target.nodeId !== expectedNode) throw moved();
       // The same issued-address and attribution rules as queue create. Nothing changes the request's owner:
       // OpenRig keeps it until the hub answers; the caller reads that same id, not a second answer item.
@@ -240,6 +240,8 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
       const result = await originateNetworkRequest(deps, target, {
         peer: body.peer, peerConnection: body.peerConnection, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
+        // Checked for a new record and for a same-id receipt a competing call recorded meanwhile: neither is read or answered
+        // for this caller once the binding is on another node.
         ...(expectedNode ? { beforeRecord: () => { if (deps.bindings.get(target.id)?.nodeId !== expectedNode) throw moved(); } } : {}),
         caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
           ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },

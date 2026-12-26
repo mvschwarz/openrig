@@ -23,7 +23,7 @@ import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { NetworkBindingStore, type NetworkBinding } from "../../daemon/src/domain/network/network-bindings.js";
 import { networkRoutes } from "../../daemon/src/routes/network.js";
-import { reconcileNetworkRequests } from "../../daemon/src/domain/network/network-requests.js";
+import { originateNetworkRequest, reconcileNetworkRequests } from "../../daemon/src/domain/network/network-requests.js";
 import { HubError, type HubItem, type HubSession } from "../../daemon/src/domain/network/hub-client.js";
 import { DaemonClient } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
@@ -40,7 +40,7 @@ describe("MCP network request through the existing daemon route", () => {
   let server: ServerType, url: string, hub: HubSession;
   let hubRefusal: HubError | null, loseReply: boolean, requesterQuestions: boolean;
   /** Runs while the hub is asked whom a peer name is, between the caller's check and the request's record. */
-  let duringTeamRead: (() => void) | null;
+  let duringTeamRead: (() => void | Promise<void>) | null;
   const items = new Map<string, HubItem>();
   const closers: Array<() => Promise<void>> = [];
   let creates: number;
@@ -67,7 +67,7 @@ describe("MCP network request through the existing daemon route", () => {
     hub = {
       offers: async (_tool, property) => property !== "requesterOf" || requesterQuestions,
       listOwned: async () => [], claim: async () => {}, note: async () => {}, close: async () => {}, end: async () => {},
-      team: async () => { duringTeamRead?.(); return { you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }; },
+      team: async () => { const during = duringTeamRead; duringTeamRead = null; await during?.(); return { you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }; },
       show: async (id) => { const item = items.get(id); if (!item) throw new HubError("refused", "No such item", "qitem_not_found"); return item; },
       create: async (input) => {
         if (hubRefusal) throw hubRefusal;
@@ -344,6 +344,29 @@ describe("MCP network request through the existing daemon route", () => {
     expect(moved.data.code).toBe("binding_moved");
     expect(creates).toBe(0);
     expect(queue.getById(request.requestId)).toBeNull();
+  });
+
+  // The same, when a caller for the seat the binding moved to records the same request id first: the first caller's check
+  // covers that receipt too, which is left as that caller recorded it.
+  it("records and reads nothing for the first caller when the binding moves and another caller records the same id first", async () => {
+    const setup = createTestApp(db, { appDeps: { queueRepo: queue } });
+    const beta = setup.rigRepo.createRig("beta");
+    const other = setup.rigRepo.addNode(beta.id, "agent", { runtime: "codex" });
+    setup.sessionRegistry.registerSession(other.id, "agent@beta");
+    duringTeamRead = async () => {
+      db.prepare("UPDATE network_bindings SET node_id = ?, local_session = ? WHERE id = ?").run(other.id, "agent@beta", binding.id);
+      // The new seat's own request under the same id, recorded and sent while the first caller's lookup is pending.
+      await originateNetworkRequest({ db, queueRepo: queue, bindings, home, connect: async () => hub }, bindings.get(binding.id)!,
+        { peer: PEER, requestId: request.requestId, body: request.body, summary: request.summary });
+    };
+    const { call } = await connect({ seat: "caller@lab", access: { principal: "scoped", owner: false, rigs: ["lab"], roots: [], workspace: false } });
+    const moved = await call("rig_network_request", { ...request, binding: SEAT });
+    expect(moved.error).toBe(true);
+    expect(moved.data.code).toBe("binding_moved");
+    expect(creates).toBe(1);
+    // The other caller's receipt and request stay as it recorded them.
+    expect(queue.getById(request.requestId)).toMatchObject({ qitemId: request.requestId, state: "blocked" });
+    expect(db.prepare("SELECT node_id FROM network_requests WHERE local_qitem_id = ?").get(request.requestId)).toEqual({ node_id: other.id });
   });
 
   it("keeps an unknown binding in the caller's scope readable as not found", async () => {
