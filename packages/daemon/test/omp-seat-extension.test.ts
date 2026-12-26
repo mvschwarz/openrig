@@ -487,11 +487,23 @@ describe("OMP seat extension: wired into OMP", () => {
       await new Promise(resolve => setTimeout(resolve, 250));
       expect(state().inputReceipt).toBeUndefined();
       dispatch(`\x1b[200~${text}\x1b[201~`);
-      expect(editor).toBe("OPENRIG_INPUT_one");
+      expect(editor).toBe("openrig input one");
       expect(state().inputReceipt).toBeUndefined();
       await new Promise(resolve => setImmediate(resolve));
       expect(editor).toBe(text);
       expect(state().inputReceipt).toMatchObject({ requestId: "one", sha256: createHash("sha256").update(text).digest("hex") });
+
+      // A UUID request id must not produce a single high-entropy token (OMP v19+ flags `PREFIX_<uuid>` as a secret).
+      const uuid = "d3daedcd-06de-4bbc-8b04-4c062744c26a";
+      editor = "";
+      arm(uuid, "uuid probe");
+      const probe = dispatch(`\x1b[200~uuid probe\x1b[201~`);
+      expect(probe?.data).toBe(`\x1b[200~openrig input ${uuid}\x1b[201~`);
+      expect(editor).toBe(`openrig input ${uuid}`);
+      expect(editor).toMatch(/\s/);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(editor).toBe("uuid probe");
+      expect(state().inputReceipt).toMatchObject({ requestId: uuid, sha256: createHash("sha256").update("uuid probe").digest("hex") });
 
       expect(state().inputReceipt).not.toHaveProperty("stagedSha256");
       const original = "first\r\n\tsecond\rthird";
