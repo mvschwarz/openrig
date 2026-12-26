@@ -91,12 +91,12 @@ test("the earlier routes take before, after and generation to box-chat, and carr
   assert.equal(earlierCalls(), before, "nothing malformed was passed on");
   // A paired agent's earlier session and its current one: the same.
   r = await get(`/api/studio/machines/peer/agents/${SEAT}/earlier?session=01POLD&before=5000&generation=0123456789abcdef`);
-  assert.deepEqual([calls.at(-1).verb, calls.at(-1).options], ["remote/peer/work-builder@peerwork/earlier/01POLD", { before: 5000, generation: "0123456789abcdef" }]);
+  { const { pressMs: pm, ...opts } = calls.at(-1).options; assert.ok(pm > 0 && pm <= 9500, `a paired read carries the time its answer has left (${pm})`); assert.deepEqual([calls.at(-1).verb, opts], ["remote/peer/work-builder@peerwork/earlier/01POLD", { before: 5000, generation: "0123456789abcdef" }]); }
   assert.equal(r.body.olderFrom, 1000);
   r = await get(`/api/studio/machines/peer/agents/${SEAT}/current`);
   assert.deepEqual([r.body.current, r.body.olderFrom, r.body.generation], [true, 5000, "0123456789abcdef"], "the current conversation says where it goes further back");
   r = await get(`/api/studio/machines/peer/agents/${SEAT}/current?before=5000&after=10&generation=0123456789abcdef`);
-  assert.deepEqual([calls.at(-1).verb, calls.at(-1).options], ["remote/peer/work-builder@peerwork/earlier/01PCUR", { before: 5000, after: 10, generation: "0123456789abcdef" }], "the current session's id, paged back");
+  { const { pressMs: pm, ...opts } = calls.at(-1).options; assert.ok(pm > 0 && pm <= 9500, `a paired read carries the time its answer has left (${pm})`); assert.deepEqual([calls.at(-1).verb, opts], ["remote/peer/work-builder@peerwork/earlier/01PCUR", { before: 5000, after: 10, generation: "0123456789abcdef" }], "the current session's id, paged back"); }
   assert.equal((await get(`/api/studio/machines/peer/agents/${SEAT}/current?before=x`)).status, 400);
   // Only a well-formed olderFrom and token pass on.
   const odd = await serve(t, (verb) => (/\/earlier\//.test(verb) ? [200, { olderFrom: -4, generation: "not a token", messages: [] }] : null));
