@@ -397,12 +397,19 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         continue;
       }
       try {
-        this.fs.mkdirp(nodePath.dirname(target));
+        if (previous === null) this.fs.mkdirp(nodePath.dirname(target));
         const content = JSON.stringify(merged, null, 2);
         if (this.fs.replaceFragment) this.fs.replaceFragment(target, content, previous, binding.cwd);
-        else this.fs.writeFile(target, content);
-      } catch {
-        keep("the replacement file couldn't be written safely");
+        else {
+          if (previous !== null && this.hasReadOnlyMode(target)) throw new ReadOnlyFragmentTargetError("EACCES", target);
+          this.fs.writeFile(target, content);
+        }
+      } catch (error) {
+        const readOnly = previous !== null && (
+          error instanceof ReadOnlyFragmentTargetError
+          || (!this.fs.replaceFragment && isReadOnlyFileError(error))
+        );
+        keep(readOnly ? "it is read-only" : "the replacement file couldn't be written safely");
         continue;
       }
       projected.push(...ids);
@@ -1680,9 +1687,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
   }
 
-  /** Merge a JSON fragment into a project file. An existing target that can't be read, or isn't a JSON object (it
-   *  doesn't parse, or it holds an array or a single value), belongs to its owner: it's left as it is, nothing is
-   *  merged, and a warning says so. Returns whether the fragment was applied. */
+  /** Merge a JSON fragment into a project file. An existing target that can't be read, is read-only, or isn't a JSON
+   *  object (it doesn't parse, or it holds an array or a single value), belongs to its owner: it's left as it is,
+   *  nothing is merged, and a warning says so. Returns whether the fragment was applied. */
   private mergeJsonFragment(sourcePath: string, targetPath: string, type: ClaudeJsonFragmentType, warnings: string[], skipUnavailableSource: boolean): boolean {
     let fragment: Record<string, unknown>;
     try {
@@ -1697,8 +1704,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       warnings.push(`Left ${targetPath} as it is: ${reason}. The fragment ${sourcePath} wasn't applied; once the file is fixed, the next fresh launch applies it (resuming or restoring the session doesn't).`);
       return false;
     };
+    const existed = this.fs.exists(targetPath);
     let existing: Record<string, unknown> = {};
-    if (this.fs.exists(targetPath)) {
+    if (existed) {
       let text: string;
       try { text = this.fs.readFile(targetPath); } catch { return leave("it couldn't be read"); }
       if (text.trim() !== "") {
@@ -1709,12 +1717,27 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         }
         existing = parsed as Record<string, unknown>;
       }
+      if (this.hasReadOnlyMode(targetPath)) return leave("it is read-only");
     }
     const merged = mergeJsonObjects(existing, fragment);
-    this.fs.mkdirp(nodePath.dirname(targetPath));
-    this.fs.writeFile(targetPath, JSON.stringify(merged, null, 2));
+    if (!existed) this.fs.mkdirp(nodePath.dirname(targetPath));
+    try {
+      this.fs.writeFile(targetPath, JSON.stringify(merged, null, 2));
+    } catch (error) {
+      if (existed && isReadOnlyFileError(error)) return leave("it is read-only");
+      throw error;
+    }
     this.recordFragmentProjection(targetPath, fragmentRecordContent(type, merged), warnings);
     return true;
+  }
+
+  private hasReadOnlyMode(path: string): boolean {
+    if (!this.fs.statMode) return false;
+    try {
+      return isReadOnlyMode(this.fs.statMode(path));
+    } catch {
+      return false;
+    }
   }
 
   private recordFragmentProjection(target: string, content: string, warnings: string[]): void {
@@ -2070,6 +2093,36 @@ function hashContent(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
+export class ReadOnlyFragmentTargetError extends Error {
+  readonly code: string;
+  constructor(code: string, target: string) {
+    super(`Fragment target is read-only (${code}): ${target}`);
+    this.name = "ReadOnlyFragmentTargetError";
+    this.code = code;
+  }
+}
+
+function isReadOnlyFileError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === "EACCES" || code === "EPERM" || code === "EROFS";
+}
+
+function isReadOnlyMode(mode: number): boolean {
+  return (mode & 0o222) === 0;
+}
+
+function assertWritableFragmentTarget(target: string, stat: fs.Stats): void {
+  try {
+    fs.accessSync(target, fs.constants.W_OK);
+  } catch (error) {
+    if (isReadOnlyFileError(error)) {
+      throw new ReadOnlyFragmentTargetError((error as NodeJS.ErrnoException).code!, target);
+    }
+    throw error;
+  }
+  if (isReadOnlyMode(stat.mode)) throw new ReadOnlyFragmentTargetError("EACCES", target);
+}
+
 function claudeFragmentTarget(cwd: string, type: ClaudeJsonFragmentType): string {
   return nodePath.resolve(cwd, type === "claude_mcp_fragment" ? ".mcp.json" : ".claude/settings.local.json");
 }
@@ -2084,6 +2137,10 @@ export function replaceClaudeFragment(path: string, content: string, previous: s
   const target = nodePath.join(directory, nodePath.basename(path));
   const previousFile = fs.lstatSync(target, { throwIfNoEntry: false });
   if (previousFile && (!previousFile.isFile() || previousFile.nlink !== 1)) throw new Error("Fragment target is not a private regular file");
+  // Refuse to replace a read-only target before staging: POSIX rename(2) in a writable directory would otherwise
+  // clobber a 0444 file, a root daemon passes access(W_OK) on 0444, and a read-only bind mount would stage and
+  // delete a temp file before failing with EBUSY.
+  if (previousFile) assertWritableFragmentTarget(target, previousFile);
   const temporary = nodePath.join(directory, `.openrig-fragment-${randomUUID()}`);
   const fd = fs.openSync(temporary, "wx", 0o600);
   try {
@@ -2096,7 +2153,13 @@ export function replaceClaudeFragment(path: string, content: string, previous: s
         || (current ? fs.readFileSync(target, "utf8") : null) !== previous) {
       throw new Error("Fragment target changed before replacement");
     }
-    // The check and rename are separate operations. An external edit between them can be overwritten.
+    if (current) {
+      assertWritableFragmentTarget(target, current);
+      if (previousFile && previousFile.mode !== current.mode) {
+        throw new Error("Fragment target changed before replacement");
+      }
+    }
+    // Best-effort: the check and rename are separate operations, so an external edit or chmod between them can still race.
     fs.renameSync(temporary, target);
   } catch (error) {
     try { fs.rmSync(temporary, { force: true }); } catch { /* The original error explains why the refresh failed. */ }
