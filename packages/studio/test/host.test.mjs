@@ -217,9 +217,38 @@ test("the app is served for every place path; assets only from web/; nothing out
     assert.doesNotMatch(await r.text(), /<!doctype html>/i, "Live's imported modules must not fall through to the app page");
   }
   assert.equal((await get("/shell/missing.mjs")).status, 404);
+  assert.equal((await get("/missing.mjs")).status, 404, "a root module that doesn't exist is a 404, as in the shell's folder");
   // A path that tries to climb out is just a place path: the app page, never the file it names.
   for (const p of ["/..%2fserver/host.mjs", "/%2e%2e/package.json", "/shell/..%2f..%2fserver/host.mjs"]) {
     const body = await (await get(p)).text(); assert.doesNotMatch(body, /createHost|"name": "@openrig\/studio-ui"/, p);
+  }
+});
+
+// Every module the app imports, from its entry and every place, followed import by import: each is served as JavaScript, never the
+// app page (a fresh install's shell never loaded when one shared module wasn't served: Studio stayed blank).
+test("every module the app imports is served as JavaScript", async (t) => {
+  const get = await serve(t, CFG, { boxChat: fakeChat() });
+  const web = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../web");
+  const seen = new Set(), queue = [path.join(web, "shell/app.mjs")];
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.endsWith(".mjs") ? [path.join(dir, e.name)] : []);
+  queue.push(...walk(path.join(web, "places")), ...walk(path.join(web, "shell")));
+  while (queue.length) {
+    const file = queue.shift();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const m of fs.readFileSync(file, "utf8").matchAll(/(?:^|[\s;])(?:import|export)\s[^"'`;]*?from\s*["'](\.{1,2}\/[^"']+)["']|import\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)/gm)) {
+      const target = path.resolve(path.dirname(file), m[1] ?? m[2]);
+      if (target.startsWith(web + path.sep) && target.endsWith(".mjs")) queue.push(target);
+    }
+  }
+  const roots = [...seen].filter((f) => path.dirname(f) === web).map((f) => path.basename(f));
+  assert.ok(roots.includes("live.mjs") && roots.includes("live-log.mjs"), `the walk reaches the shared root modules: ${roots.join(", ")}`);
+  for (const file of seen) {
+    const url = "/" + path.relative(web, file).split(path.sep).join("/");
+    const r = await get(url);
+    assert.equal(r.status, 200, url);
+    assert.match(r.headers.get("content-type") ?? "", /javascript/, url);
+    assert.doesNotMatch(await r.text(), /^\s*<!doctype html>/i, `${url} fell through to the app page`);
   }
 });
 

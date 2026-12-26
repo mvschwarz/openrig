@@ -8,10 +8,10 @@ import { localStudioComposition, localStudioInitialConfig, type LocalStudioCompo
 import { prepareStudioWorkspace, type StudioWorkspaceExplanation } from "./studio-workspace.js";
 import { startStudioRuntime, type StudioRuntime } from "./studio-runtime.js";
 import { studioTeamPlan } from "./studio-team-terminal.js";
-import { NO_SERVED_ORIGINS, type ServedOrigins } from "./studio-origins.js";
+import { NO_SERVED_ORIGINS, previewSlotPorts, type ServedOrigins } from "./studio-origins.js";
 import { studioMovedLine } from "./operator-guidance-notice.js";
 import type { AppDeps } from "../server.js";
-import type { StudioEnvironment } from "./studio-environment.js";
+import { agentPortRefusal, type StudioEnvironment } from "./studio-environment.js";
 
 type StudioEntry = NonNullable<AppDeps["studioEntry"]>;
 
@@ -99,8 +99,10 @@ const randomStudioPort = () => STUDIO_PORT_RANGE.low + Math.floor(Math.random() 
 // A fixed UI port (an environment file's `port`: a stable, declared endpoint a fixed tunnel or proxy points at) is never moved: taken,
 // it throws StudioStaysOff and Studio stays off saying so, where a saved port would move. Only that port is held for the UI (its Files
 // child is on a private socket now, not port + 1), and the SDK's pair is chosen away from it.
+// An environment file's agent port (`avoid`), which the UI listens on beside its own, is kept out of the ports and children chosen here: a
+// pick near it is passed over, and a saved UI port whose children would reach it moves once, as a taken one does.
 export async function helperPorts(preferred?: number, open: (port: number) => Promise<HeldPort> = holdLoopback,
-  pick: () => number = randomStudioPort, fixed?: number): Promise<{ ui: number; sdk: number; moved?: number }> {
+  pick: () => number = randomStudioPort, fixed?: number, avoid?: number): Promise<{ ui: number; sdk: number; moved?: number }> {
   const held: HeldPort[] = [];
   const listen = async (port: number): Promise<number> => { const at = await open(port); held.push(at); return at.port; };
   const free = async (port: number): Promise<boolean> => {
@@ -111,6 +113,7 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
     for (let attempt = 0; attempt < 50; attempt++) {
       const first = pick();
       if (away !== undefined && Math.abs(first - away) < CHILD_SPAN) continue;
+      if (avoid !== undefined && Math.abs(first - avoid) < CHILD_SPAN) continue;
       if (await free(first) && await free(first + 1)) return first;
     }
     throw new Error("Could not allocate Studio's ports");
@@ -121,7 +124,8 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
       return { ui: fixed, sdk: await pair(fixed) };
     }
     if (preferred !== undefined) {
-      if (await free(preferred) && await free(preferred + 1)) return { ui: preferred, sdk: await pair(preferred) };
+      const clear = avoid === undefined || avoid < preferred || avoid >= preferred + CHILD_SPAN;
+      if (clear && await free(preferred) && await free(preferred + 1)) return { ui: preferred, sdk: await pair(preferred) };
       const ui = await pair();
       return { ui, sdk: await pair(ui), moved: preferred };
     }
@@ -133,7 +137,7 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
 }
 
 export interface ManagedStudioOptions extends Omit<LocalStudioCompositionOptions,
-  "uiEntry" | "uiConfigFile" | "uiPort" | "sdkPort" | "sdkRoot" | "appsRoot" | "served"> {
+  "uiEntry" | "uiConfigFile" | "uiPort" | "sdkPort" | "sdkRoot" | "appsRoot" | "served" | "agentHooksModule"> {
   payload: PackagedStudio;
   coreVersion: string;
   /** The owner's Serve addresses in front of the UI's port, read once that port is chosen. Absent: loopback only. */
@@ -250,6 +254,18 @@ export async function serverHooksRefusal(studioJson: string, serverHooks: unknow
   return new StudioStaysOff(`This Studio's studio.json (${studioJson}) names a server hooks module (serverHooks: ${serverHooks}) that isn't the door in studio.environment_file, so Studio stays off rather than run an admission Core hasn't checked. Name it as the environment file's door, or remove serverHooks from that file`);
 }
 
+/** Core's agent hooks for the SDK (agent-hooks.mjs, beside the UI's host.mjs), for a Studio behind a door with a local socket and an agent
+ *  port: the SDK loads them in place of the bare door, and agents on this machine open the apps through them. `none` for any other
+ *  Studio (nothing changes); `why` when such a Studio can't have them: its studio.json names serverHooks (the SDK reads those first) or
+ *  the file isn't there. Agents then find no apps to open; people are unaffected either way. */
+export async function studioAgentHooks(door: StudioEnvironment | undefined, serverHooks: unknown, uiEntry: string,
+  present: (file: string) => Promise<boolean> = exists): Promise<{ none: true } | { module: string } | { why: string }> {
+  if (!door?.localSocket || door.agentPort === undefined) return { none: true };
+  if (typeof serverHooks === "string" && serverHooks.trim()) return { why: "studio.json names serverHooks, which the SDK loads in place of Core's agent hooks" };
+  const file = path.join(path.dirname(uiEntry), "agent-hooks.mjs");
+  return await present(file) ? { module: file } : { why: `Core's agent hooks (${file}) aren't there` };
+}
+
 /** Core's health entry for a ready Studio: `url` is where a person opens it (studioAddress), and `upstream` is the running UI's own
  *  loopback address. Only a ready entry names them, so a starting, failed or stopping one never points at an address that may be gone. */
 export function studioReadyEntry(uiUrl: string, launched: { mode: "local" | "door"; apps: { version: string | null } }): StudioEntry {
@@ -277,7 +293,11 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   // Keep the browser origin through daemon restarts while its pair is free; a taken pair moves the UI once (helperPorts), and
   // the person is told the new address.
   const door = options.environmentFile;
-  const ports = await helperPorts(preferred, undefined, undefined, door?.port);
+  const ports = await helperPorts(preferred, undefined, undefined, door?.port, door?.agentPort);
+  // The agent port beside a declared UI port may still be one of the UI's default preview slots: said here, before anything starts.
+  const agentClash = door ? agentPortRefusal(door, { ui: ports.ui, sdk: ports.sdk,
+    previews: (door.previews ?? previewSlotPorts(ports.ui).map((port) => ({ port }))).map((s) => s.port) }) : undefined;
+  if (agentClash) throw agentClash;
   const moved = ports.moved !== undefined ? studioMovedLine(`http://127.0.0.1:${ports.ui}`) : undefined;
   if (moved) console.log(`[studio] ${moved} (its saved port ${ports.moved} was in use)`);
   // A new Studio also gets its writing folder among its roots; an existing one keeps the roots it has.
@@ -327,10 +347,16 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
     // Herdr in the browser (/team/): the listener Core starts beside the SDK when this computer has Herdr and ttyd.
     const team = await studioTeamPlan({ sdkRoot, studioDir: options.studioDir, environment: options.environment });
     if ("absent" in team) console.info(`[studio] Herdr in the browser: ${team.absent}`);
+    const agentHooks = await studioAgentHooks(door, config.serverHooks, options.payload.uiEntry);
+    const agentHooksModule = "module" in agentHooks ? agentHooks.module : undefined;
     const composition = localStudioComposition({ ...options, uiEntry: options.payload.uiEntry, uiConfigFile,
+      ...(agentHooksModule ? { agentHooksModule } : {}),
       ...("listener" in team ? { team: team.listener } : {}),
       uiPort: ports.ui, sdkPort: ports.sdk, sdkRoot, appsRoot: config.appsRoot,
       roots: config.roots ?? seedRoots, versioned: await studioVersionedRoots(config.roots ?? seedRoots, options.writingRoot), served });
+    const noAgentApps = "why" in agentHooks ? agentHooks.why
+      : agentHooksModule && !("agentAppsSocket" in composition.uiConfig) ? "the agent socket beside the local socket would be longer than a socket path can be" : undefined;
+    if (noAgentApps) console.info(`[studio] agents on this machine find no apps to open: ${noAgentApps}`);
     await writeStudioUiConfig(uiConfigFile, composition.uiConfig);
     const apps = await launchedApps(config.appsRoot, options.studioDir);
     const runtime = await startStudioRuntime({ ...composition.runtime, signal: options.signal });

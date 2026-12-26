@@ -4,6 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import path from "node:path";
 // The module whole, so each test fails on its own assertion where an export is missing.
 import * as hostModule from "../server/host.mjs";
 const { createHost } = hostModule;
@@ -11,7 +12,7 @@ const { createHost } = hostModule;
 const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
-async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, door = null } = {}) {
+async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, door = null, agentSocket = null } = {}) {
   const seen = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
@@ -24,6 +25,8 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
     });
   });
   await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => sdk.close());
+  // Behind a door the apps runtime is reached over its agent socket: the same runtime, listening there too.
+  if (agentSocket) { const a = http.createServer((req, res) => sdk.emit("request", req, res)); await new Promise((r) => a.listen(agentSocket, r)); t.after(() => a.close()); }
   // Core's own record of which seats run here: /api/ps, then a rig's nodes.
   const fetchImpl = async (u) => {
     const p = new URL(String(u)).pathname;
@@ -33,7 +36,7 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
   };
   const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Harbor", lead: null, owner: { name: "Owner" }, writes: true, appsRoot: null,
     roots: {}, origins: [], dataDir: null, studioDir: null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, daemonKey,
-    apps, ...(door ? { door } : {}) };
+    apps, ...(door ? { door } : {}), ...(agentSocket ? { agentAppsSocket: agentSocket, localSocket: path.join(path.dirname(agentSocket), "studio.sock"), agentPort: 1 } : {}) };
   const h = await createHost(cfg, { fetchImpl }); const s = http.createServer(h);
   await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
   const send = async (path, { method = "POST", body, key = KEY, seat = SEAT, origin } = {}) => {
@@ -126,11 +129,11 @@ test("a browser page's own app calls are unchanged: an agent claim on that path 
 });
 
 test("behind a door that sends everyone to its sign-in, OpenRig's key-carrying request reaches the app, never the door's redirect", async (t) => {
-  const fs = (await import("node:fs")).default, os = (await import("node:os")).default, path = (await import("node:path")).default;
+  const fs = (await import("node:fs")).default, os = (await import("node:os")).default;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "door-redirect-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const door = path.join(dir, "door.mjs");
   fs.writeFileSync(door, `export default () => ({ admission: { http(req, res) { res.writeHead(302, { location: "https://signin.example.test/start" }); res.end(); }, upgrade(req, socket) { socket.destroy(); } } });\n`);
-  const { send, seen, cfg } = await host(t, { door });
+  const { send, seen, cfg } = await host(t, { door, agentSocket: path.join(dir, "apps.sock") });
   const r = await send("/api/studio/agent-write/quickstart/drive", { body: { action: "open" } });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(seen.length, 1, "the app got the drive");

@@ -37,6 +37,20 @@ export function thisMachineName(deps: {
   });
 }
 
+/** The name this machine's own Studio shows in its header: thisMachineName's order (host.name, else the hostname, else its one rig),
+ *  with the hostname in its short form (before the first dot). When none of those gives a name, the full hostname, as before. */
+export function studioMachineName(deps: {
+  setting: () => Pick<ResolvedSetting, "value" | "source"> | null | undefined;
+  rigNames: () => readonly string[];
+  hostname?: () => string;
+}): string {
+  const full = deps.hostname ?? osHostname;
+  const short = () => { const host = full(); return host.split(".")[0] || host; };
+  const name = thisMachineName({ setting: deps.setting, rigNames: deps.rigNames, hostname: short });
+  if (name) return name;
+  try { return full(); } catch { return ""; }
+}
+
 /** How long the operating system gets to say its display name: the lookup runs once, at enrollment, and never holds it up long. */
 const OS_DISPLAY_NAME_TIMEOUT_MS = 2_000;
 

@@ -567,10 +567,22 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
 
 // ---- what's waiting on people (Needs you) ---------------------------------------------------------------------------------------
 /**
- * The running Studio's open Needs you items: GET /api/places/needs/items?layer=current on the UI's local socket when it has
- * one (~/.studio-ui/local.sock), else 127.0.0.1:<port>. Resolves the parsed JSON or rejects.
+ * How a script reaches the running Studio. A local socket the caller names (Studio's config names one only behind a door, whose TCP port
+ * the door answers) is the only way once it's there: { socket, port: false }, never the port after it. Named but not there, or none named
+ * and the default one (~/.studio-ui/local.sock) not there: the port, { socket: null, port: true }. None named and the default there: that
+ * socket, then the port, as before: { socket, port: true }.
  */
-export function studioGet(pathname, { port, socket = path.join(os.homedir(), ".studio-ui", "local.sock"), timeoutMs = 8000 } = {}) {
+export function studioRouteOf(socket, { exists = fs.existsSync, home = os.homedir() } = {}) {
+  if (socket) return exists(socket) ? { socket, port: false } : { socket: null, port: true };
+  const fallback = path.join(home, ".studio-ui", "local.sock");
+  return exists(fallback) ? { socket: fallback, port: true } : { socket: null, port: true };
+}
+
+/**
+ * The running Studio's open Needs you items: GET /api/places/needs/items?layer=current on the UI's local socket (studioRouteOf), else
+ * 127.0.0.1:<port>, with the port as Host either way. Resolves the parsed JSON or rejects.
+ */
+export function studioGet(pathname, { port, socket, timeoutMs = 8000 } = {}) {
   const once = (opts) => new Promise((resolve, reject) => {
     const req = http.request({ ...opts, path: pathname, method: "GET", headers: { Host: `127.0.0.1:${port}`, Accept: "application/json" }, timeout: timeoutMs }, (res) => {
       let b = ""; res.setEncoding("utf8"); res.on("data", (c) => { b += c; if (b.length > 8 << 20) req.destroy(new Error("too large")); });
@@ -578,14 +590,17 @@ export function studioGet(pathname, { port, socket = path.join(os.homedir(), ".s
     });
     req.on("timeout", () => req.destroy(new Error("Studio didn't answer in time"))); req.on("error", reject); req.end();
   });
-  return (fs.existsSync(socket) ? once({ socketPath: socket }) : Promise.reject(new Error("no local socket"))).catch(() => once({ host: "127.0.0.1", port }));
+  const route = studioRouteOf(socket);
+  if (route.socket && !route.port) return once({ socketPath: route.socket });
+  return (route.socket ? once({ socketPath: route.socket }) : Promise.reject(new Error("no local socket"))).catch(() => once({ host: "127.0.0.1", port }));
 }
 
 /**
  * A write to the running Studio, as this machine's own page makes it (its origin and JSON): POST <pathname> with `body` on the local
- * socket, else 127.0.0.1:<port>. Resolves { status, body } (Studio's answer, its why included); rejects only when Studio can't be reached.
+ * socket (studioRouteOf), else 127.0.0.1:<port>. Resolves { status, body } (Studio's answer, its why included); rejects only when Studio
+ * can't be reached.
  */
-export function studioPost(pathname, body, { port, socket = path.join(os.homedir(), ".studio-ui", "local.sock"), timeoutMs = 8000 } = {}) {
+export function studioPost(pathname, body, { port, socket, timeoutMs = 8000 } = {}) {
   const data = JSON.stringify(body ?? {});
   const once = (opts) => new Promise((resolve, reject) => {
     const req = http.request({ ...opts, path: pathname, method: "POST", timeout: timeoutMs,
@@ -595,7 +610,9 @@ export function studioPost(pathname, body, { port, socket = path.join(os.homedir
     });
     req.on("timeout", () => req.destroy(new Error("Studio didn't answer in time"))); req.on("error", reject); req.end(data);
   });
-  return (fs.existsSync(socket) ? once({ socketPath: socket }) : Promise.reject(new Error("no local socket"))).catch((e) => (e?.message === "no local socket" || e?.code === "ENOENT" || e?.code === "ECONNREFUSED" ? once({ host: "127.0.0.1", port }) : Promise.reject(e)));
+  const route = studioRouteOf(socket);
+  if (route.socket && !route.port) return once({ socketPath: route.socket });
+  return (route.socket ? once({ socketPath: route.socket }) : Promise.reject(new Error("no local socket"))).catch((e) => (e?.message === "no local socket" || e?.code === "ENOENT" || e?.code === "ECONNREFUSED" ? once({ host: "127.0.0.1", port }) : Promise.reject(e)));
 }
 
 /** Open items that carry a Needs you ref: { ref, title, workstream, from (the asking seat), link }. */

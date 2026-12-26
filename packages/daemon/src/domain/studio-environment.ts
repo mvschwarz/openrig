@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { StudioStaysOff } from "./studio-startup.js";
 
@@ -37,12 +38,22 @@ export interface StudioEnvironment {
   /** false: this Studio leaves its Press duties (the scheduled posts and the front page) alone, because another Studio on the same
    *  machine performs them. Absent, the UI's default: it performs them. */
   pressDuties?: boolean;
+  /** The UI's local socket: an absolute path inside the home folder of the user Studio runs as, whose folder the UI makes (or checks)
+   *  mode 0700 and whose socket file it makes 0600, so only processes on this machine running as that user reach it. Requests on it
+   *  skip the door; agents on this machine reach their routes there, and scripts the UI's own page. Only with a door. */
+  localSocket?: string;
+  /** The UI's agent port: a loopback port from 1024 to 65535, never one of the UI's own ports, where an agent on this machine opens
+   *  the link rig studio open gives it. Only with localSocket. */
+  agentPort?: number;
 }
 
-export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "previews", "account", "machinePage", "network", "signOut", "invite", "doorTimeoutMs", "pressDuties"] as const;
+export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "previews", "account", "machinePage", "network", "signOut", "invite", "doorTimeoutMs", "pressDuties", "localSocket", "agentPort"] as const;
 /** The door timeout a file may set, in milliseconds. */
 export const DOOR_TIMEOUT_MIN_MS = 500;
 export const DOOR_TIMEOUT_MAX_MS = 30_000;
+/** The longest local socket path a file may set, in bytes: a unix socket's address holds 104 bytes on macOS (108 on Linux), its last
+ *  one a terminating zero. */
+export const LOCAL_SOCKET_MAX_BYTES = 103;
 const MAX_FILE_BYTES = 64 * 1024;
 const UNSET = 'rig config set studio.environment_file ""';
 
@@ -79,10 +90,10 @@ export async function checkDoorModule(file: string, uid: number | undefined = pr
 /** Reads and checks a Studio environment file. Unknown keys are ignored, each with one log line. A file that can't be read, isn't a
  *  JSON object, has no door, or fails any check throws StudioStaysOff with the reason, so Studio stays off rather than start without
  *  the admission it was set up with. */
-export async function readStudioEnvironment(file: string, { uid = process.getuid?.(), log = (line: string) => console.warn(line) }: {
-  uid?: number; log?: (line: string) => void;
+export async function readStudioEnvironment(file: string, { uid = process.getuid?.(), log = (line: string) => console.warn(line), home = os.homedir() }: {
+  uid?: number; log?: (line: string) => void; home?: string;
 } = {}): Promise<StudioEnvironment> {
-  const off = (why: string) => new StudioStaysOff(`Studio's environment file (${file}) ${why}, so Studio stays off. Fix the file, or unset it to run the local Studio`, UNSET);
+  const off = (why: string) => stayOff(file, why);
   if (!path.isAbsolute(file)) throw off("isn't an absolute path");
   let text: string;
   try {
@@ -174,7 +185,48 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
     if (typeof raw.pressDuties !== "boolean") throw off("has a pressDuties that isn't true or false");
     env.pressDuties = raw.pressDuties;
   }
+  if (raw.localSocket !== undefined) {
+    if (!localSocketPath(raw.localSocket)) {
+      throw off(`has a localSocket that isn't an absolute path of at most ${LOCAL_SOCKET_MAX_BYTES} bytes, with no control characters, ending in a file name`);
+    }
+    // The UI checks the same before it listens (host.mjs prepareLocalSocket); said here, the reason is in Studio's status.
+    const inHome = path.resolve(home) + path.sep;
+    if (!(path.dirname(raw.localSocket as string) + path.sep).startsWith(inHome)) throw off(`has a localSocket outside the home folder of the user Studio runs as (${path.resolve(home)})`);
+    env.localSocket = raw.localSocket as string;
+  }
+  if (raw.agentPort !== undefined) {
+    const p = raw.agentPort;
+    if (!Number.isInteger(p) || (p as number) < 1024 || (p as number) > 65535) throw off("has an agentPort that isn't a whole number from 1024 to 65535");
+    if (env.localSocket === undefined) throw off("has an agentPort without a localSocket, and the agent port's links are made only over the local socket");
+    if (p === env.port) throw off(`has an agentPort that is the UI's own port ${p}`);
+    if (env.previews?.some((s) => s.port === p)) throw off(`has an agentPort that is one of its preview ports (${p})`);
+    env.agentPort = p as number;
+  }
   return env;
+}
+
+/** Why Studio stays off, about this environment file, in the one frame every check uses. */
+function stayOff(file: string, why: string): StudioStaysOff {
+  return new StudioStaysOff(`Studio's environment file (${file}) ${why}, so Studio stays off. Fix the file, or unset it to run the local Studio`, UNSET);
+}
+
+/** A local socket path as a file may give it: absolute and already normal (no "." or ".." parts, no repeated or trailing "/"), at most
+ *  LOCAL_SOCKET_MAX_BYTES bytes, with no control characters; else null. */
+export function localSocketPath(v: unknown): string | null {
+  if (typeof v !== "string" || !v || !path.isAbsolute(v) || /[\u0000-\u001f\u007f]/.test(v)) return null;
+  if (Buffer.byteLength(v) > LOCAL_SOCKET_MAX_BYTES || path.normalize(v) !== v || v.endsWith(path.sep) || path.dirname(v) === v) return null;
+  return v;
+}
+
+/** With an agent port: the refusal when it is one of the ports the UI and SDK Core chose listen on (the UI's port, its preview slots, the
+ *  SDK's port and the runtime's after it), or none. helperPorts chooses around it, so this is a declared port's default slots. */
+export function agentPortRefusal(env: StudioEnvironment, own: { ui: number; sdk: number; previews: number[] }): StudioStaysOff | undefined {
+  const p = env.agentPort;
+  if (p === undefined) return undefined;
+  if (p === own.ui) return stayOff(env.file, `has an agentPort that is the UI's own port ${p}`);
+  if (own.previews.includes(p)) return stayOff(env.file, `has an agentPort that is one of the UI's preview ports (${p}, beside its port ${own.ui})`);
+  if (p === own.sdk || p === own.sdk + 1) return stayOff(env.file, `has an agentPort that is one of the SDK's ports (${p})`);
+  return undefined;
 }
 
 /** A link the door handles (signOut, invite): a path on the Studio's own origin ("/…", never "//…"), or an https URL with no user name or

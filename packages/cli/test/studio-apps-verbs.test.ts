@@ -39,11 +39,13 @@ describe("rig studio drive|focus|annotate", () => {
     await run(f.client, "focus", "quickstart", '{"selection":"row-3"}');
     await run(f.client, "annotate", "quickstart", '{"scope":"quickstart","records":[]}');
     await run(f.client, "focus", "quickstart", "--since", "2");
+    await run(f.client, "open", "quickstart");
     expect(f.calls).toEqual([
       { method: "POST", path: "/api/studio/apps/quickstart/drive", body: { open: { team: "cafe" } } },
       { method: "POST", path: "/api/studio/apps/quickstart/focus", body: { selection: "row-3" } },
       { method: "POST", path: "/api/studio/apps/quickstart/annotations", body: { scope: "quickstart", records: [] } },
       { method: "GET", path: "/api/studio/apps/quickstart/focus?since=2" },
+      { method: "POST", path: "/api/studio/apps/quickstart/open", body: {} },
     ]);
     expect(out.at(-1)).toBe('{"ok":true,"gen":4}');
     expect(process.exitCode).toBeUndefined();

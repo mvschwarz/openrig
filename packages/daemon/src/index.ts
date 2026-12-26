@@ -31,6 +31,7 @@ import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat
 import { recordLaunchingSessionEnv, removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { studioMachineName } from "./domain/hosts/machine-name.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS, type RetentionSweepSummary } from "./domain/queue-retention.js";
 import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
@@ -606,8 +607,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         coreVersion: getDaemonVersion(), environment: { ...process.env },
         // Vendored at startup, before this; Studio's host registers the Press duties with this copy's digests skill.
         corePluginDir: vendoredCorePluginDir(),
-        // Studio's header names the machine: the configured host.name, else the host's short name.
-        workspaceName: (getSelfHostIdSource() === "named" && getSelfHostId()) || os.hostname().split(".")[0] || os.hostname(),
+        // Studio's header names the machine as Core names it (machine-name.ts): the configured host.name, else the host's short
+        // name, else its one rig.
+        workspaceName: studioMachineName({ setting: () => new SettingsStore().resolveOne("host.name"), rigNames: () => deps.rigRepo.listUnarchivedRigNames() }),
         ownerName: os.userInfo().username, ...identity,
         // The person's day for Studio and the Press: a configured ui.timezone, as owner.timeZone (the identity refresh keeps it current).
         ownerTimeZone: studioOwnerZone,
