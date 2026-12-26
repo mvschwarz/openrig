@@ -645,7 +645,8 @@ export const SESSION_WORDS = Object.freeze({
   cant: (/** @type {string} */ n) => `Couldn't read ${n}'s earlier session just now.`, again: "Try again",
   // Paging back through a long record (an earlier session, or another machine's agent's conversation): a window at a time, above.
   older: "Show earlier messages", olderReading: "Reading earlier messages…",
-  olderCant: "Couldn't read the earlier messages just now.", olderCantOpen: "These earlier messages can't be opened here.",
+  olderCant: "Couldn't read the earlier messages just now.",
+  olderTooSlow: "Couldn't read further back on this machine: its OpenRig sends up to 8 MB a read, more than this link carries in time. Updating OpenRig on that machine lets it page back.", olderCantOpen: "These earlier messages can't be opened here.",
   // Below pages read back, when the ones between them and the newest messages were let go to keep the page light: read again on request.
   later: "Show later messages", laterReading: "Reading later messages…", laterCant: "Couldn't read the later messages just now.",
 });
@@ -670,7 +671,7 @@ export function earlierSaid(r, n) {
 // Gone (record_gone, or gone on an older relay) keeps Try again, as earlierSaid does: Core's generation is the file's device, inode and birth
 // time, so a record moved aside and put back reads again under the same generation. A copy is a new record: record_changed.
 export const olderWords = (r) => (typeof r?.error === "string" && EARLIER_FOR_GOOD.has(r.error)
-  ? [SESSION_WORDS.olderCantOpen, false] : [SESSION_WORDS.olderCant, true]);
+  ? [SESSION_WORDS.olderCantOpen, false] : [r?.error === "older_core_too_slow" ? SESSION_WORDS.olderTooSlow : SESSION_WORDS.olderCant, true]);
 /** Windows a press of Show earlier messages reads past ones with no messages in them (one long tool output), before it stops. */
 export const OLDER_READS = 8;
 /** One page back: the window ending at page.before (and any empty ones before it, up to OLDER_READS). read(page) answers as the earlier

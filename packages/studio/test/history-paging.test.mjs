@@ -149,6 +149,7 @@ test("olderPage: the window ending at before goes above; empty windows are read 
 
 test("a page back that fails: 'just now' with Try again, or for good with no Try again", () => {
   assert.deepEqual(olderWords({ ok: false }), ["Couldn't read the earlier messages just now.", true]);
+  assert.deepEqual(olderWords({ ok: false, error: "older_core_too_slow" }), [SESSION_WORDS.olderTooSlow, true], "a slow link to an older OpenRig says so, with Try again");
   assert.deepEqual(olderWords({ ok: false, error: "record_unreadable" }), ["Couldn't read the earlier messages just now.", true]);
   // Gone: a record moved aside and put back keeps its generation (the file's device, inode and birth time), so Try again can help.
   assert.deepEqual(olderWords({ ok: false, error: "record_gone" }), ["Couldn't read the earlier messages just now.", true]);
