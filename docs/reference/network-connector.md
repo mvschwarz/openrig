@@ -35,6 +35,10 @@ sends that participant runs on your seat, under your accounts, and the result go
   rig network connect <new seat> --binding <held binding id>
   ```
 
+  - Carry it before you end the old seat's binding. `rig network disconnect` on it, or unenrolling or replacing the
+    computer, ends the binding here and drops its connection at the account, and the carry then has nothing to move.
+    Removing the old seat from its rig spec, or a rig that's archived, doesn't end the binding: carrying it is how it
+    comes back.
   - You name both: the new seat and the held binding (`rig network status` shows its id). OpenRig never guesses which
     seat a held one became. The new seat's name must keep the rule, and it mustn't be connected already.
   - The binding keeps its id, its connection, its history and its record of each piece of network work. Its open network
