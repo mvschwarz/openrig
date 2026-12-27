@@ -94,6 +94,19 @@ window.harness.run = async () => {
   host().querySelector(`[data-layer="later"][data-id="qitem-still-later-a"]`)?.click(); await wait(1500);
   check("Later by click: the next card doesn't open", !went.slice(goes).some((u) => decodeURIComponent(u).includes('"open":"qitem-still-later-b"')) && current.open !== "qitem-still-later-b", went.slice(goes).map(decodeURIComponent).join(" | "));
   check("Later by click: the page doesn't scroll", Math.abs(vm().scrollTop - before) <= 1, `${before} -> ${vm().scrollTop}`);
+  // Keys still triage: A on an open card answers with its recommendation, and when that sends, the next card opens with its first option
+  // focused.
+  data.items.push(...["a", "b"].map((x, n) => ({ ...clone(proto), id: `qitem-still-key-${x}`, title: `Key ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
+    createdAt: new Date(Date.UTC(2026, 10, 21, 0, 0, 50 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green", recommended: true }, { id: "b", label: "Blue" }] }] } })));
+  await within("opening a card for A", () => open({ layer: "current", stream: "all", open: "qitem-still-key-a" })); await wait(NEEDS_POLL_MS + 1500);
+  host().querySelector("[data-showheld]")?.click(); await wait(400); host().querySelector("[data-more-cards]")?.click(); await wait(400);
+  if (current.open !== "qitem-still-key-a") { await within("opening it again", () => open({ layer: "current", stream: "all", open: "qitem-still-key-a" })); await wait(800); }
+  head("qitem-still-key-a")?.focus(); await wait(1000);
+  head("qitem-still-key-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+  await wait(answerTiming.undoMs + 2500);
+  const fa = document.activeElement, faCard = fa?.closest?.(".ask-card")?.querySelector?.(".hd[data-open]")?.dataset?.open;
+  check("A on an open card: once it sends, the next card opens", current.open === "qitem-still-key-b", `open: ${current.open}`);
+  check("A on an open card: focus is on one of the next card's options", fa?.tagName === "BUTTON" && faCard === "qitem-still-key-b", `${fa?.tagName}.${fa?.className} in ${faCard}`);
   // A closed card's own option (held "Answering in 5 s · Undo", then sent): when the answer lands, its line is where the card was and the
   // page doesn't scroll. The landing draws on a fresh root, which empties the list for a moment, so what was in view is read before it.
   data.items.push(...["a", "b", "c", "d", "e", "f"].map((x, n) => ({ ...clone(proto), id: `qitem-still-quick-${x}`, title: `Quick ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
