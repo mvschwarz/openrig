@@ -1930,6 +1930,48 @@ describe("pane size for a viewer that asked (geometry)", () => {
     expect(sized.sizes).toEqual([[80, 24], [100, 30]]);
   });
 
+  it("after a size change, each live viewer that follows the size gets the screen again, once, after it's told the size", async () => {
+    // The agent redraws for the new size while the viewer's grid still has the old one; without a fresh screen that stays garbled.
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    const plain = makeSub();
+    await broker.attach(sized);
+    await broker.attach(plain);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    await vi.waitFor(() => expect(sized.received.some((d) => d.includes("SCREEN 117x28"))).toBe(true), { timeout: 2000 });
+    const seed = sized.received.find((d) => d.includes("SCREEN 117x28"))!;
+    expect(seed).toContain("\x1b[2J");
+    expect(sized.order.indexOf("size 117x28")).toBeGreaterThanOrEqual(0);
+    expect(sized.order.lastIndexOf("output")).toBeGreaterThan(sized.order.indexOf("size 117x28"));
+    await new Promise((r) => setTimeout(r, 600));
+    expect(sized.received.filter((d) => d.includes("SCREEN 117x28"))).toHaveLength(1);
+    expect(sized.sizes).toEqual([[80, 24], [117, 28]]);
+    // A viewer that doesn't follow the size keeps its own grid: no new screen for it.
+    expect(plain.received.some((d) => d.includes("SCREEN 117x28"))).toBe(false);
+  });
+
+  it("a viewer scrolled back is told the new size but keeps its window: no screen until it returns to live", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      capturePaneContent: async () => Array.from({ length: 60 }, (_, i) => `old ${i}`).join("\n"),
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    await broker.scroll(sized, 5);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    await vi.waitFor(() => expect(sized.sizes).toEqual([[80, 24], [117, 28]]), { timeout: 2000 });
+    await new Promise((r) => setTimeout(r, 600));
+    expect(sized.received.some((d) => d.includes("SCREEN 117x28"))).toBe(false);
+    await broker.scroll(sized, 0);
+    expect(sized.received.some((d) => d.includes("SCREEN 117x28"))).toBe(true);
+  });
+
   it("an unreadable size sends nothing and keeps the viewer attached", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
       capturePaneScreen: async () => "screen",
@@ -2027,6 +2069,21 @@ describe("a fit's sizes: nothing in between (each size costs the agent a redraw)
     expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
     expect(w.events.indexOf("resize 46x30")).toBeGreaterThanOrEqual(0);
     expect(w.events.indexOf("resize 46x30")).toBeLessThan(w.events.indexOf("window-size manual"));
+  });
+
+  it("a fit tells viewers the new size at once, not on the next liveness tick, and then gives them the screen again", async () => {
+    const w = windowTmux([desk]);
+    w.tmux.capturePaneScreen = async () => "screen";
+    const b = track(new TerminalSessionBroker("dev@rig", w.tmux, { pollMs: 10, livenessMs: 60_000 }));
+    const sizes: Array<[number, number]> = [];
+    const received: string[] = [];
+    const phone = { ...makeSub(), send: (d: string) => { received.push(d); }, geometry: (c: number, r: number) => { sizes.push([c, r]); }, fit: () => {} };
+    await b.attach(phone);
+    expect(sizes).toEqual([[150, 45]]);
+    const before = received.length;
+    expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
+    await vi.waitFor(() => expect(sizes).toEqual([[150, 45], [46, 30]]), { timeout: 200 });
+    await vi.waitFor(() => expect(received.slice(before).some((d) => d.includes("\x1b[2J"))).toBe(true), { timeout: 1500 });
   });
 
   it("the give-back leaves the window to an attached client that sizes it: no resize to the size from before the fit", async () => {

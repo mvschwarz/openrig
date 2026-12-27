@@ -27,6 +27,8 @@ const MAX_OUTPUT_BUFFER = 64 * 1024;
 const DEFAULT_LIVENESS_MS = 2000;
 /** Upper bound on a viewer's scroll-back offset in lines; tmux returns no more than its history anyway. */
 const MAX_SCROLL_OFFSET = 1_000_000;
+/** After the pane's size changes, how long to wait (ms) for the agent's redraw before each live viewer gets the screen again. */
+const RESEED_AFTER_RESIZE_MS = 300;
 /** How far back Find reads, in lines above the live screen (the found frame says how many it really searched). */
 export const FIND_LINES = 10_000;
 /** Escape sequences (CSI, OSC, and the two-byte ones) taken out of a captured line before Find matches it, so colour never splits a word. */
@@ -309,6 +311,10 @@ export class TerminalSessionBroker {
   private readonly sentGeometry = new Map<TerminalSubscriber, { key: string; read: number }>();
   private geometryReads = 0;
   private geometryReadInFlight = false;
+  // A size read asked for while one was running (a fit's read during a liveness tick's): it runs again when that one ends.
+  private geometryReadAgain = false;
+  // A pending repaint of every live viewer after a size change (each size change restarts it).
+  private reseedTimer: ReturnType<typeof setTimeout> | null = null;
   // Broker-owned recent-output ring (AC-5): raw fanned-out bytes, bounded,
   // replayed to late subscribers so their scrollback matches the earlier ones.
   private history: string[] = [];
@@ -1006,29 +1012,61 @@ export class TerminalSessionBroker {
     }, this.livenessMs);
   }
 
-  /** On the liveness tick: read the pane's size once and tell each opted-in subscriber whose size changed. */
+  /** On the liveness tick, and at once after a fit: read the pane's size once and tell each opted-in subscriber whose size
+   *  changed. A viewer told a new size then gets the screen again (reseedLive): the agent redrew for the new size while that
+   *  viewer's grid still had the old one, so what it drew there is garbled until it's painted again. */
   private async refreshGeometry(): Promise<void> {
-    if (this.geometryReadInFlight || ![...this.subscribers].some((sub) => sub.geometry)) return;
+    if (![...this.subscribers].some((sub) => sub.geometry)) return;
+    if (this.geometryReadInFlight) { this.geometryReadAgain = true; return; }
     this.geometryReadInFlight = true;
     let size: TmuxCursorPosition | null = null;
     const read = ++this.geometryReads;
     try { size = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { size = null; } finally { this.geometryReadInFlight = false; }
     if (this.torndown) return;
     if (size) this.paneInMode = size.inMode === true;
-    for (const sub of this.subscribers) this.sendGeometry(sub, size, read);
+    let changed = false;
+    for (const sub of this.subscribers) if (this.sendGeometry(sub, size, read)) changed = true;
+    if (changed) this.reseedLive();
+    if (this.geometryReadAgain) { this.geometryReadAgain = false; void this.refreshGeometry(); }
+  }
+
+  /** Once the size has settled (each change restarts the wait), paint the current screen again to every live viewer that follows
+   *  the size, the way a joining viewer is seeded. A viewer scrolled back keeps its window; it gets the screen when it returns. */
+  private reseedLive(): void {
+    if (this.reseedTimer) clearTimeout(this.reseedTimer);
+    this.reseedTimer = setTimeout(() => {
+      this.reseedTimer = null;
+      if (this.torndown) return;
+      for (const sub of this.subscribers) {
+        if (!sub.geometry || this.scrollOffsets.has(sub)) continue;
+        void this.reseed(sub);
+      }
+    }, RESEED_AFTER_RESIZE_MS);
+    this.reseedTimer.unref?.();
+  }
+
+  /** Repaint one live viewer, held out of the fanout while it paints as scroll(sub, 0) does. A scroll the viewer asks for meanwhile
+   *  takes over (it owns the paint), and a repaint that didn't land leaves the viewer live, as it was. */
+  private async reseed(sub: TerminalSubscriber): Promise<void> {
+    const seq = ++this.scrollCount;
+    this.scrollSeq.set(sub, seq);
+    const current = () => this.scrollSeq.get(sub) === seq;
+    this.scrollOffsets.set(sub, 1);
+    try { await this.repaintScreen(sub, current); } finally { if (current()) this.scrollOffsets.delete(sub); }
   }
 
   /** Tell one opted-in subscriber the pane's size when it differs from what it was last told. An unreadable size sends
    *  nothing, and the viewer keeps working without it. `read` numbers the size read, taken before it started: a read
    *  that started before the one this viewer was last told about is stale and sends nothing. */
-  private sendGeometry(sub: TerminalSubscriber, size: TmuxCursorPosition | null, read: number): void {
-    if (!sub.geometry || !size) return;
+  private sendGeometry(sub: TerminalSubscriber, size: TmuxCursorPosition | null, read: number): boolean {
+    if (!sub.geometry || !size) return false;
     const last = this.sentGeometry.get(sub);
-    if (last && last.read > read) return;
+    if (last && last.read > read) return false;
     const key = `${size.width}x${size.height}`;
     this.sentGeometry.set(sub, { key, read });
-    if (last?.key === key) return;
+    if (last?.key === key) return false;
     try { sub.geometry(size.width, size.height); } catch { /* dead subscriber */ }
+    return Boolean(last);   // a first size (at join) comes with the join's own seed
   }
 
   /** FR-5: a dead session closes ALL subscribers honestly - never silent stale-live. */
@@ -1150,6 +1188,8 @@ export class TerminalSessionBroker {
     this.external = null;
     void this.noteFitStart();
     this.notifyFit();
+    // Viewers hear the new size now, not on the next liveness tick: until then their grid draws the agent's redraw at the old size.
+    void this.refreshGeometry();
     return true;
   }
 
@@ -1350,6 +1390,10 @@ export class TerminalSessionBroker {
     if (this.livenessInterval) {
       clearInterval(this.livenessInterval);
       this.livenessInterval = null;
+    }
+    if (this.reseedTimer) {
+      clearTimeout(this.reseedTimer);
+      this.reseedTimer = null;
     }
     if (this.outputPath) {
       this.removeOutput(this.outputPath);
