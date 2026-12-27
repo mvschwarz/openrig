@@ -86,9 +86,9 @@ function setPins(/** @type {any} */ ctx, /** @type {{ root: string, path: string
 }
 const samePlace = (/** @type {{ root: string, path: string }} */ a, /** @type {{ root: string, path: string }} */ b) => a.root === b.root && a.path === b.path;
 const iconOf = (/** @type {string} */ name) => trusted(`<span class="or-tree-icon" aria-hidden="true">${icon(name, { size: 14 })}</span>`);
-/** A row's icon: a folder, a picture, a film, else the kit's document (1.11.0). */
+/** A row's icon: a folder, a picture, a film, a song, else the kit's document (1.11.0). */
 const rowIcon = (/** @type {boolean} */ dir, /** @type {string} */ name) => {
-  const k = dir ? "files" : KIND(name) === "image" ? "image" : KIND(name) === "video" ? "film" : "document";
+  const k = dir ? "files" : KIND(name) === "image" ? "image" : KIND(name) === "video" ? "film" : KIND(name) === "audio" ? "music" : "document";
   return trusted(`<span class="fl-ic" aria-hidden="true">${icon(k, { size: 14 })}</span>`);
 };
 /** This location's line: "<name> · OpenRig hosts" (or "your computer"), as the Agents page names it. @param {any} ctx */
@@ -107,6 +107,10 @@ export function placeWords(path) {
   return parts.slice(-2).join(" \u203a ");
 }
 import { html, render, nothing, repeat, trusted, mount } from "../../shell/tpl.mjs";
+import { attachPlayer, setQueue, placeOf, playAll, step, MUSIC_WORDS } from "./player.mjs";   // a folder of songs plays through
+/** A song's quick look beside its folder, where a folder's rows open (and where Play all and the next song open). */
+const songLook = (/** @type {any} */ ctx, /** @type {{ root: string, path: string }} */ t) =>
+  ctx.href({ file: { root: t.root, path: t.path.split("/").slice(0, -1).join("/") }, peek: { file: { root: t.root, path: t.path } } });
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
 import { markdown, scrollMarkdownAnchor } from "../../shell/markdown.mjs";
 
@@ -116,6 +120,7 @@ export const KIND = (p) => {
   if (["html", "htm"].includes(e)) return "page";
   if (["png", "jpg", "jpeg", "gif", "webp", "svg"].includes(e)) return "image";
   if (["mp4", "webm", "mov"].includes(e)) return "video";
+  if (["mp3", "m4a", "wav", "ogg", "flac"].includes(e)) return "audio";
   if (e === "pdf") return "pdf";
   if (["md", "markdown"].includes(e)) return "markdown";
   if (["txt", "json", "yaml", "yml", "js", "mjs", "ts", "py", "sh", "css", "csv", "log", "toml"].includes(e)) return "text";
@@ -156,11 +161,29 @@ export function pageTpl(name, url, text, truncated = false, { compact = false } 
 async function view(el, root, path, ctx, signal, { compact = false } = {}) {
   const k = KIND(path), name = path.split("/").pop(), mr = machineRoot(root);
   // Another machine's file: text only crosses (no raw bytes), so a picture, film, PDF or page says where it opens.
-  if (mr && (k === "image" || k === "video" || k === "pdf" || k === "page")) {
+  if (mr && (k === "image" || k === "video" || k === "audio" || k === "pdf" || k === "page")) {
     const there = machineName(await pairedMachines(ctx), mr.machine); if (signal.aborted) return;
     draw(el, html`<div class="fprev"><span style="font-size:28px">▣</span><span class="sub">${name} · ${FWORDS.openThere(there)}</span></div>`); return;
   }
   const fallback = (why) => html`<div class="fprev"><span style="font-size:28px">▣</span><span class="sub">${name}${why ? ` · ${why}` : ""}</span><a class="btn ghost sm" href=${rawUrl(root, path)} target="_blank" rel="noopener">Open the file<span class="vh"> (opens in a new tab)</span></a></div>`;
+  if (k === "audio") {
+    // A song plays in Files' one kept player (player.mjs): the next song in its folder follows when it ends, Next and Previous step through
+    // the folder, and the lock screen's skip buttons do the same. In a quick look beside its folder the next song opens there too; on its
+    // own page, the next song's page.
+    draw(el, html`<div class="fprev fl-music"><div data-music></div><div data-music-nav></div></div>`);
+    const dir = path.split("/").slice(0, -1).join("/"), where = dir.split("/").pop() || root;
+    const open = (/** @type {{ root: string, path: string }} */ t) => ctx.go?.(compact ? songLook(ctx, t) : ctx.href({ file: { root: t.root, path: t.path } }));
+    attachPlayer(/** @type {HTMLElement} */ (el.querySelector("[data-music]")), { track: { root, path, name }, url: rawUrl(root, path), urlOf: (t) => rawUrl(t.root, t.path), go: open, signal });
+    // The folder's songs, in its order (as its page lists them): where this one sits, and Next and Previous. A folder that can't be read
+    // leaves the player as it is, with no steps.
+    const t = await ctx.api(filesUrl("tree", root, dir), { signal }); if (signal.aborted) return;
+    const list = Array.isArray(t?.entries) ? t.entries.filter((/** @type {any} */ e) => !e.dir && KIND(String(e.name)) === "audio")
+      .map((/** @type {any} */ e) => ({ root, path: dir ? `${dir}/${e.name}` : String(e.name), name: String(e.name) })) : [];
+    setQueue(list, where);
+    const p = placeOf({ root, path }), nav = el.querySelector("[data-music-nav]");
+    if (p && p.m > 1 && nav) draw(/** @type {HTMLElement} */ (nav), html`<p class="sub fl-music-nav"><button class="or-btn small" type="button" data-music-prev ?disabled=${p.first} @click=${() => step(-1)}>${MUSIC_WORDS.previous}</button> <button class="or-btn small" type="button" data-music-next ?disabled=${p.last} @click=${() => step(1)}>${MUSIC_WORDS.next}</button> <span data-music-place>${MUSIC_WORDS.place(p.n, p.m, where)}</span></p>`);
+    return;
+  }
   if (k === "image" || k === "video") {
     draw(el, k === "image" ? html`<div class="fprev"><img alt=${name} src=${rawUrl(root, path)} style="max-width:100%;height:auto"></div>`
       : html`<div class="fprev"><video controls preload="metadata" src=${rawUrl(root, path)} style="max-width:100%"></video></div>`);
@@ -318,8 +341,13 @@ async function mainOf(el, route, ctx, signal, show, again) {
     const dirs = entries.filter((/** @type {any} */ e) => e.dir).length;
     const me = { root, path }, pinned = () => pinsOf(ctx).some((p) => samePlace(p, me));
     const pinBtn = () => html`<button class="or-btn small fl-pin" type="button" aria-pressed=${String(pinned())} @click=${togglePin}>${trusted(icon("pin", { size: 14 }))}${pinned() ? FWORDS.pinnedOn : FWORDS.pin}</button>`;
+    // A folder with songs plays them all from its first, in its order, from this tap (player.mjs); the first opens beside the folder, as a
+    // row's does, and the rest follow there. Another machine's songs don't play here (their bytes don't cross), so there's no Play all.
+    const songs = mr ? [] : entries.filter((/** @type {any} */ e) => !e.dir && KIND(String(e.name)) === "audio").map((/** @type {any} */ e) => ({ root, path: at(String(e.name)), name: String(e.name) }));
+    const playBtn = () => (songs.length ? html`<button class="or-btn small" type="button" data-music-all @click=${() => playAll(songs, parts.at(-1) ?? root,
+      (t) => rawUrl(t.root, t.path), (t) => ctx.go?.(songLook(ctx, t)))}>${trusted(icon("music", { size: 14 }))}${MUSIC_WORDS.playAll}</button>` : nothing);
     const page = () => html`<div class="v2-page fl-page">${crumbs(parts)}<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${parts.at(-1) ?? (mr ? mr.folder || mr.machine : root)}</h1><p class="v2-sub">${
-      FWORDS.counts(dirs, entries.length - dirs) || FWORDS.empty}</p></div><div class="v2-switches">${pinBtn()}</div></header>${rows.length ? table(rows) : nothing}</div>`;
+      FWORDS.counts(dirs, entries.length - dirs) || FWORDS.empty}</p></div><div class="v2-switches">${playBtn()}${pinBtn()}</div></header>${rows.length ? table(rows) : nothing}</div>`;
     function togglePin() {
       const p = pinsOf(ctx), i = p.findIndex((x) => samePlace(x, me));
       if (i >= 0) p.splice(i, 1); else p.push(me);

@@ -1,0 +1,161 @@
+// @ts-check
+// Files' music: one <audio> element kept across file pages, so a folder of songs plays straight through. When a song ends, the next one
+// in the folder plays (the folder's own order, as its page lists it); Next and Previous step through it; and on a phone the lock screen
+// shows the song with its own skip buttons (Media Session), which follow the same order.
+// Moving to another song is a page change, so its address, tab title and header follow it. The same element carries the sound over: it
+// gets the new song and plays before the page is drawn, and waits in the document (parked) while the page is redrawn, so it never stops,
+// even with the phone locked. On iPhone the element is unlocked by the first tap on play, so later songs need no tap.
+// Every redraw of the page (a soft one too) aborts the view first and then rebuilds it, so on that abort the element is parked at once while
+// the address still shows its song (the same page drawn again, or the next song), and it never leaves the document. Leaving the song (another
+// page, the quick look closed) stops the music and clears the lock screen's buttons. Should a removal ever pause it anyway, the same song
+// shown again plays on.
+
+/** @typedef {{ root: string, path: string, name: string }} Track */
+
+export const MUSIC_WORDS = {
+  next: "Next",
+  previous: "Previous",
+  playAll: "Play all",
+  /** @param {number} n @param {number} m @param {string} folder */
+  place: (n, m, folder) => `${n} of ${m} in ${folder}`,
+};
+
+const keyOf = (/** @type {{ root: string, path: string }} */ t) => `${t.root}\u0000${t.path}`;
+/** @type {{ el: HTMLAudioElement | null, park: HTMLElement | null, cur: string, name: string, folder: string, list: Track[],
+ *  urlOf: (t: Track) => string, go: (t: Track) => void, resume: boolean, gone: boolean }} */
+const S = { el: null, park: null, cur: "", name: "", folder: "", list: [], urlOf: () => "", go: () => {}, resume: false, gone: false };
+
+/** iPhone: a page's sound plays through the silent switch only as "playback". Set before anything plays. */
+function playback() {
+  try { const s = /** @type {any} */ (globalThis.navigator)?.audioSession; if (s && s.type !== "playback") s.type = "playback"; } catch { /* not this browser */ }
+}
+
+function element() {
+  if (S.el) return S.el;
+  playback();
+  const a = document.createElement("audio");
+  a.controls = true; a.preload = "metadata"; a.style.cssText = "width:100%;max-width:480px";
+  // A song that ends: the next in the folder, if there is one. The last song ends the folder.
+  a.addEventListener("ended", () => { step(1); });
+  a.addEventListener("play", () => { playback(); session(); S.resume = false; S.gone = false; playState("playing"); });
+  // Paused by being taken out of the document while it played (not by the person): played on when the same song is shown again.
+  // A song left (left() below) stays "none": its own pause event comes a moment later and mustn't put a play button back.
+  // Its own pause after left() isn't a removal either: a song left waits for a tap when it's opened again.
+  a.addEventListener("pause", () => { if (!a.isConnected && !a.ended && !S.gone) S.resume = true; if (!S.gone) playState("paused"); });
+  S.el = a;
+  return a;
+}
+
+/** Where the element waits while a page is redrawn: in the document, so it keeps playing (a media element taken out of the document
+ *  stops). */
+function park() {
+  if (!S.el) return;
+  if (!S.park?.isConnected) { const d = document.createElement("div"); d.hidden = true; d.dataset.filesMusicPark = ""; document.body.appendChild(d); S.park = d; }
+  S.park.appendChild(S.el);
+}
+
+const at = () => S.list.findIndex((t) => keyOf(t) === S.cur);
+/** The lock screen's play state (Media Session): iPhone's play/pause there follows it more reliably when it's set. */
+function playState(/** @type {"playing" | "paused" | "none"} */ v) {
+  try { const ms = /** @type {any} */ (globalThis.navigator)?.mediaSession; if (ms) ms.playbackState = v; } catch { /* not supported */ }
+}
+
+/** Load a song into the element and play it; then show its page. The element plays first, so the sound goes on while the page is drawn. */
+function playTrack(/** @type {Track} */ t) {
+  const a = element();
+  S.cur = keyOf(t); S.name = t.name;
+  a.src = S.urlOf(t);
+  a.setAttribute("aria-label", t.name);
+  playback();
+  void a.play().catch(() => { /* the browser wants a tap: the page shows the player */ });
+  session();
+  park();
+  S.go(t);
+}
+
+/** The next (1) or previous (-1) song in the folder; false at either end. */
+export function step(/** @type {number} */ d) {
+  const t = S.list[at() + d];
+  if (at() < 0 || !t) return false;
+  playTrack(t);
+  return true;
+}
+
+/** The lock screen's song and its skip buttons (Media Session), from the same list Next and Previous use. */
+function session() {
+  const ms = /** @type {any} */ (globalThis.navigator)?.mediaSession;
+  if (!ms || !S.cur) return;
+  try { ms.metadata = new /** @type {any} */ (globalThis).MediaMetadata({ title: S.name.replace(/\.[^.]+$/, ""), album: S.folder }); } catch { /* no metadata here */ }
+  const i = at();
+  try { ms.setActionHandler("nexttrack", i >= 0 && i < S.list.length - 1 ? () => step(1) : null); } catch { /* not supported */ }
+  try { ms.setActionHandler("previoustrack", i > 0 ? () => step(-1) : null); } catch { /* not supported */ }
+}
+
+/** Does the address now show this song (its page, or the quick look beside its folder)? The shell has set the new address before it
+ *  aborts the old view. */
+function shown(/** @type {string} */ k) {
+  try {
+    const u = new URL(globalThis.location.href);
+    const segs = u.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+    if (segs[0] === "files" && keyOf({ root: segs[1] ?? "", path: segs.slice(2).join("/") }) === k) return true;
+    const pk = u.searchParams.get("peek") ?? "";
+    return pk.startsWith("file:") && (() => { const f = pk.slice(5).split(":"), r = f[0] === "m" && f.length >= 4 ? 3 : 1;
+      return keyOf({ root: f.slice(0, r).join(":"), path: f.slice(r).join(":") }) === k; })();
+  } catch { return false; }
+}
+
+/** The view showing the player went away: parked if its song is still shown (a redraw, or the next song's page), else stopped. */
+function left(/** @type {HTMLElement} */ slot) {
+  const a = S.el; if (!a || !slot.contains(a)) return;
+  if (shown(S.cur)) { park(); return; }
+  a.pause(); S.resume = false; S.gone = true; playState("none");
+  const ms = /** @type {any} */ (globalThis.navigator)?.mediaSession;
+  if (ms) { try { ms.metadata = null; ms.setActionHandler("nexttrack", null); ms.setActionHandler("previoustrack", null); } catch { /* not supported */ } }
+}
+
+/**
+ * A song's page: the player for it, in slot. The element is the one kept across pages: the same song carries on as it was (playing or
+ * not); another song starts when opened by a tap, while that tap's activation is still live. Without a tap (a reload or a link
+ * opened directly), it only loads. Returns the element.
+ * @param {HTMLElement} slot @param {{ track: Track, url: string, urlOf: (t: Track) => string, go: (t: Track) => void, signal?: AbortSignal }} o
+ */
+export function attachPlayer(slot, { track, url, urlOf, go, signal }) {
+  const a = element();
+  S.urlOf = urlOf; S.go = go;
+  const same = S.cur === keyOf(track);
+  if (!same) { S.cur = keyOf(track); S.name = track.name; S.resume = false; a.src = url; a.setAttribute("aria-label", track.name); }
+  slot.replaceChildren(a);
+  if (!same && globalThis.navigator?.userActivation?.isActive) {
+    playback();
+    void a.play().catch(() => { /* the browser wants another tap: the page shows the player */ });
+  }
+  if (same && S.resume) { S.resume = false; void a.play().catch(() => { /* a tap plays it */ }); }
+  signal?.addEventListener("abort", () => left(slot), { once: true });
+  session();
+  return a;
+}
+
+/** The folder's songs, in its order, once its listing is read; and the folder's name for the lock screen. */
+export function setQueue(/** @type {Track[]} */ list, /** @type {string} */ folder) {
+  S.list = list; S.folder = folder;
+  session();
+}
+
+/** Where the current song sits in its folder ({ n, m }), or null when it isn't in the list read. */
+export function placeOf(/** @type {{ root: string, path: string }} */ t) {
+  const i = S.list.findIndex((x) => keyOf(x) === keyOf(t));
+  return i < 0 ? null : { n: i + 1, m: S.list.length, first: i === 0, last: i === S.list.length - 1 };
+}
+
+/** A folder's Play all: its first song, started by this tap (so iPhone lets it play), then its page. */
+export function playAll(/** @type {Track[]} */ list, /** @type {string} */ folder, /** @type {(t: Track) => string} */ urlOf, /** @type {(t: Track) => void} */ go) {
+  if (!list.length) return;
+  S.list = list; S.folder = folder; S.urlOf = urlOf; S.go = go;
+  playTrack(list[0]);
+}
+
+/** For tests: forget the kept element and its state. */
+export function _resetPlayer() {
+  S.el?.pause?.(); S.el?.remove?.(); S.park?.remove?.();
+  Object.assign(S, { el: null, park: null, cur: "", name: "", folder: "", list: [], urlOf: () => "", go: () => {}, resume: false, gone: false });
+}
