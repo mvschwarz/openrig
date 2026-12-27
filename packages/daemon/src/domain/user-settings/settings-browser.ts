@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, isAbsolute } from "node:path";
 import { getOpenRigHome } from "../../openrig-compat.js";
-import { SETTINGS_VALID_KEYS, describeSettingKey, type SettingKeyDescription, type SettingsStore, type ResolvedSetting } from "./settings-store.js";
+import { SETTINGS_VALID_KEYS, allowedListProblem, describeSettingKey, type SettingKeyDescription, type SettingsStore, type ResolvedSetting } from "./settings-store.js";
 import { connectionsProjection, readConnectionConfiguration } from "../gateway/connections-projection.js";
 import { DEFAULT_CONFIG, INHERIT_INBOUND_DESTINATION, LEGACY_INBOUND_DESTINATION } from "../gateway/slack/config.js";
 import { projectionPath } from "../gateway/human-registry.js";
@@ -12,7 +12,7 @@ import { describeDefaultReceiver, type DefaultReceiver } from "../default-receiv
 
 type Value = string | number | boolean | null;
 type State = "available" | "missing" | "malformed" | "unavailable";
-type Kind = "scalar" | "text" | "path" | "identity" | "url" | "names" | "paths" | "withheld";
+type Kind = "scalar" | "text" | "path" | "identity" | "url" | "names" | "paths" | "hosts" | "origins" | "withheld";
 /** Each is optional and separate: the rules a value must meet, whether a write route exists for the key, when a change is
  * known to take effect, and (above, on the entry) whether this caller is shown the value. None implies another. */
 export interface BrowserEntryMetadata extends SettingKeyDescription {
@@ -52,6 +52,9 @@ function kindFor(key: string): Kind {
   if (IDENTITIES.has(key)) return "identity";
   if (INSTRUCTIONS.has(key)) return "withheld";
   if (key === "files.allowlist" || key === "progress.scan_roots") return "paths";
+  // Who can reach this computer: shown when the list is one Core itself would use, so a person can see and change what they set.
+  if (key === "daemon.allowed_hosts") return "hosts";
+  if (key === "daemon.allowed_origins") return "origins";
   if (key === "recovery.provider_auth_env_allowlist" || key === "policies.idle_gate_qitem.opt_in_sessions" || key === "provider.selected") return "names";
   return "scalar";
 }
@@ -90,6 +93,12 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
       return { value: url.origin, reason: url.username || url.password || url.search || url.hash || url.pathname !== "/"
         ? "URL credentials, path, query and fragment withheld." : null };
     } catch { return hidden("Invalid target URL withheld."); }
+  }
+  // The daemon's two allowlists: shown as written when Core's own check of the list finds nothing it couldn't use (an origin
+  // with a path, query or user; a host with a port), else withheld. Credential-bearing text was withheld above.
+  if (kind === "hosts" || kind === "origins") {
+    return allowedListProblem(kind === "hosts" ? "daemon.allowed_hosts" : "daemon.allowed_origins", value) === null
+      ? { value, reason: null } : hidden("Entries this allowlist can't use withheld.");
   }
   if (value.includes("://")) return hidden("URI contents withheld outside the target-address view.");
   if (kind === "path" && (!isAbsolute(value) && !value.startsWith("~/") && !/^[A-Za-z0-9_. /-]+$/.test(value))) {

@@ -56,6 +56,32 @@ describe("a host entry's list", () => {
   });
 });
 
+describe("who can reach this computer", () => {
+  // Studio asks before changing these two lists (a wrong value can shut it out). Once set, the view must still show them, so the person
+  // can see and change what they set: a list Core itself would accept is shown; one it wouldn't (or credential-bearing text) is withheld.
+  // (Before: after one change, daemon.allowed_origins read "Unreviewed string value withheld." with no way to change it back.)
+  const set = (daemon: Record<string, string>) => writeFileSync(join(home, "config.json"), JSON.stringify({ daemon }));
+  const entry = (key: string) => read().entries.find((x) => x.key === key);
+
+  it("shows the origins and host names a person set", () => {
+    set({ allowedOrigins: "https://studio.example, http://127.0.0.1:44989", allowedHosts: "studio.example,127.0.0.1" });
+    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "https://studio.example, http://127.0.0.1:44989", reason: null });
+    expect(entry("daemon.allowed_hosts")).toMatchObject({ visibility: "shown", value: "studio.example,127.0.0.1", reason: null });
+    expect(entry("daemon.allowed_origins")?.writeRoute).toBe(true);
+  });
+
+  it("withholds a list Core wouldn't use, and credential-bearing text (the environment's value, which the file can't hold)", () => {
+    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "https://studio.example/some/path");
+    vi.stubEnv("OPENRIG_ALLOWED_HOSTS", "studio.example:8443");
+    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "withheld", value: null });
+    expect(entry("daemon.allowed_hosts")).toMatchObject({ visibility: "withheld", value: null });
+    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "https://user:pw@studio.example");
+    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "withheld", value: null });
+    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "https://studio.example");
+    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "https://studio.example", source: "env" });
+  });
+});
+
 describe("settings a profile manages", () => {
   const managed = (body: unknown) => writeFileSync(join(home, "profile-managed.json"), typeof body === "string" ? body : JSON.stringify(body));
 
