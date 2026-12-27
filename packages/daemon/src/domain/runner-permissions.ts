@@ -650,7 +650,8 @@ export class RunnerPermissions {
     }
     // Existing runners treat unknown errors as an outage and permit by default. Use their established refusal code
     // even when they have not relaunched with the policy (or do not implement policy-aware mode).
-    if (policy.state === "refused") return { ...diagnostic, ok: false, code: "denied_by_seat", refusalSource: "policy", message: policy.reason };
+    if (policy.state === "refused") return { ...diagnostic, ok: false, code: "denied_by_seat", refusalSource: "policy",
+      message: diagnostic.policyReadFailed ? "This seat's saved permission policy couldn't be read, so the request is refused." : policy.reason };
     if (policy.state === "permitted") {
       const once = request.options.filter((option) => option.kind === "allow_once");
       if (once.length !== 1 || new Set(request.options.map((option) => option.optionId)).size !== request.options.length)

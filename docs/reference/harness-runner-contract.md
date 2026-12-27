@@ -613,8 +613,9 @@ that runs without asking gains no approval step. Ordinary conversation and `rig 
    - **A failed saved-policy read** is logged and adds `"policyReadFailed": true` to the existing reply, without policy
      or environment contents. With no `policyDigest`, the ordinary ask or no-person behavior (including the offered-option
      checks) still applies; the diagnostic says the read failed, not that no policy is selected. A carried digest,
-     including an empty or invalid value, receives the existing `denied_by_seat` policy refusal. Successful reads keep
-     the selected-policy checks. Failed cleanup of an earlier ask is logged and does not stop submission of the new ask;
+     including an empty or invalid value, receives the existing `denied_by_seat` policy refusal, whose message says the
+     policy couldn't be read. Successful reads keep the selected-policy checks. Failed cleanup of an earlier ask is
+     logged and does not stop submission of the new ask;
      if creating the new ask fails, it is not reported as created.
 2. **Read** the answer with `GET <base>/api/activity/permission-requests/<askId>?waitSeconds=25` (25 at most), and read
    again until the agent's turn ends.

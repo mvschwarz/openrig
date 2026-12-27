@@ -147,7 +147,8 @@ describe("#5352 permission request failures", () => {
     try {
       const response = await f.submitResponse({ policyDigest });
       expect(response.status).toBe(409);
-      expect(await response.json()).toMatchObject({ ok: false, code: "denied_by_seat", refusalSource: "policy", policyReadFailed: true });
+      expect(await response.json()).toMatchObject({ ok: false, code: "denied_by_seat", refusalSource: "policy", policyReadFailed: true,
+        error: expect.stringContaining("couldn't be read") });
       expect(policyRead).toHaveBeenCalledOnce();
       expect(f.queueRepo.list({ limit: 100 })).toHaveLength(0);
       expect(log).toHaveBeenCalled();
