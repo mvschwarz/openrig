@@ -99,11 +99,13 @@ describe("who can reach this computer", () => {
       vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", v);
       expect(entry("daemon.allowed_origins"), v).toMatchObject({ visibility: "shown", value: v });
     }
-    for (const v of ["http://fixture-user@[::1]:44989", "http://[::1]:44989/fixture-opaque", "custom://[::1]?fixture-q=1"]) {
+    // A path URL parsing would normalise away (dot segments) is still a path in the text shown: withheld too.
+    for (const v of ["http://fixture-user@[::1]:44989", "http://[::1]:44989/fixture-opaque", "custom://[::1]?fixture-q=1",
+      "custom://studio.example/fixture-private/..", "https://studio.example/fixture-private/../", "custom://studio.example/./"]) {
       vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", v);
       const result = read();
       expect(result.entries.find((x) => x.key === "daemon.allowed_origins"), v).toMatchObject({ visibility: "withheld", value: null });
-      expect(JSON.stringify(result)).not.toMatch(/fixture-(user|opaque|q)/);
+      expect(JSON.stringify(result)).not.toMatch(/fixture-(user|opaque|q|private)/);
     }
   });
 });

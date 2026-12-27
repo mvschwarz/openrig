@@ -99,17 +99,12 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
   if (kind === "hosts" || kind === "origins") {
     if (allowedListProblem(kind === "hosts" ? "daemon.allowed_hosts" : "daemon.allowed_origins", value) !== null) return hidden("Entries this allowlist can't use withheld.");
     // Core's check looks for a user, path, query or fragment only under http(s). Shown, every entry with a scheme is an origin alone under
-    // any scheme: parsed as a URL (so a bracketed IPv6 host reads as Core reads it), a host and nothing more. One carrying a user, a path, a
-    // query or a fragment is withheld with the list. An entry with no scheme is a host name or an address alone (Core's check above).
-    // What can be saved doesn't change.
-    const originAlone = (item: string) => {
-      const e = item.trim();
-      if (!e.includes("://")) return true;
-      try {
-        const u = new URL(e);
-        return !!u.host && !u.username && !u.password && !u.search && !u.hash && (u.pathname === "" || u.pathname === "/");
-      } catch { return false; }
-    };
+    // any scheme, judged on the text that's shown, never on a parsed URL (which normalises dot segments away): a scheme, "://", a host
+    // name or a bracketed IPv6 address, an optional port, an optional final "/", and nothing more. One carrying a user, a path, a query
+    // or a fragment is withheld with the list. An entry with no scheme is a host name or an address alone (Core's check above). What can
+    // be saved doesn't change.
+    const ORIGIN_ALONE = /^[a-z][a-z0-9+.-]*:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::\d{1,5})?\/?$/i;
+    const originAlone = (item: string) => !item.includes("://") || ORIGIN_ALONE.test(item.trim());
     return value.split(",").every(originAlone) ? { value, reason: null } : hidden("Origin entries with more than an origin withheld.");
   }
   if (value.includes("://")) return hidden("URI contents withheld outside the target-address view.");
