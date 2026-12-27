@@ -85,7 +85,7 @@ section.sec .latest-rows .lnkin:hover,section.sec .latest-rows .lnkin:focus-visi
 .ask-card .dedit{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px}
 .ask-card .dedit label.own{flex:1 1 240px}
 /* Each answer's result, under it (card-parts.mjs) */
-.ask-card .opt-res{display:block;margin-top:2px;color:var(--muted);font-weight:400;font-size:.875em;line-height:1.45}
+.ask-card .opt-res{display:block;margin-top:2px;color:var(--muted);font-weight:400;font-size:.875em;line-height:1.45;overflow-wrap:anywhere}
 /* The background, folded: why it's the person's call, the facts, who asked */
 .ask-card .nd-bg summary{display:flex;align-items:center;gap:6px;width:fit-content;padding:4px 0;color:var(--ink);cursor:pointer;list-style:none}
 .ask-card .nd-bg summary::-webkit-details-marker{display:none}
