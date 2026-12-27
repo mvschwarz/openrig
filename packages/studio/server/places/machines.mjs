@@ -250,6 +250,43 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       renameSync(tmp, keepPath);
     } catch { /* kept for this run only */ }
   };
+  // Each machine's last good agents, kept in <dataDir>/machine-agents.json across restarts (written only when they change), so after a
+  // restart a machine that's slow or out of reach shows its agents as last seen, with when, never none while it can't be read.
+  let agentsPath = /** @type {string | null} */ (null), agentsLoaded = false, agentsSaved = "";
+  const loadAgents = () => {
+    if (agentsLoaded || !agentsPath) return;
+    agentsLoaded = true;
+    try {
+      const j = JSON.parse(readFileSync(agentsPath, "utf8"));
+      for (const [id, v] of Object.entries(j?.machines ?? {})) {
+        const e = /** @type {any} */ (v);
+        if (HOST_ID.test(id) && !byMachine.has(id) && Number.isFinite(e?.at) && Array.isArray(e?.value?.agents)) byMachine.set(id, { at: e.at, value: e.value });
+      }
+      // What saveAgents compares (each machine's agents, not when they were read): an unchanged list after a restart writes nothing.
+      agentsSaved = JSON.stringify(Object.fromEntries([...byMachine].map(([id, v]) => [id, v.value])));
+    } catch { /* none kept yet */ }
+  };
+  const saveAgents = () => {
+    if (!agentsPath) return;
+    const machinesNow = Object.fromEntries([...byMachine].map(([id, v]) => [id, { at: v.at, value: v.value }]));
+    const values = JSON.stringify(Object.fromEntries([...byMachine].map(([id, v]) => [id, v.value])));
+    if (values === agentsSaved) return;   // the same agents read again: nothing written
+    try {
+      mkdirSync(path.dirname(agentsPath), { recursive: true });
+      const tmp = `${agentsPath}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify({ machines: machinesNow })}\n`, { mode: 0o600 });
+      renameSync(tmp, agentsPath); agentsSaved = values;
+    } catch { /* kept for this run only */ }
+  };
+  /** This Studio's data directory: the kept names and each machine's last good agents live there. Set at the host's start, and on each
+   *  read of the place. @param {string | null | undefined} dir */
+  const useDataDir = (dir) => {
+    if (!dir) return;
+    useKeepFile(path.join(dir, "machine-names.json"));
+    const f = path.join(dir, "machine-agents.json");
+    if (f !== agentsPath) { agentsPath = f; agentsLoaded = false; }
+    loadAgents();
+  };
   const useKeepFile = (/** @type {string | null} */ f) => {
     if (!f || f === keepPath) return;
     const mem = kept; keepPath = f; kept = null;
@@ -339,27 +376,33 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
 
   async function readAgents(daemon, m) {
     const q = `host=${enc(m.id)}`;
-    // One trip first: every rig's nodes at once (Core's GET /api/rigs/nodes, the same nodes as each rig's own read), so a slow machine
-    // is asked once, not once per rig. Slow: it's slow, and the per-rig read below isn't piled on. An older Core (404), a home that
-    // doesn't forward it (403), or a failed batch (it fails whole when one rig can't be read): the per-rig read, which names that rig.
-    const all = await daemon(`/api/rigs/nodes?${q}`).catch(() => ({ status: 0, body: null }));
+    // One trip first: every rig's nodes at once (Core's GET /api/rigs/nodes, the same nodes as each rig's own read). An older Core (404), a
+    // home that doesn't forward it (403), or a failed batch (it fails whole when one rig can't be read): the per-rig read, which names that
+    // rig. A slow batch too: the whole machine's nodes in one answer can take longer than Core's read-through waits on a loaded machine
+    // with many rigs, while each rig's own answer is small and still comes in time. Only a machine slow on those as well reads slow. The
+    // back-off and one read in flight per machine still bound how often it's asked.
+    // model=false: without each seat's model observation, which nothing here reads (agentOf takes the configured model) and which on a
+    // loaded machine is nearly all of the read's time (a loaded Mac: 6.7 s with it, 0.2 s without). Each rig's own read asks the same.
+    const all = await daemon(`/api/rigs/nodes?${q}&model=false`).catch(() => ({ status: 0, body: null }));
     const byRig = all.status === 200 && all.body && typeof all.body.rigs === "object" && all.body.rigs && !Array.isArray(all.body.rigs) ? all.body.rigs : null;
     if (byRig) {
       const lists = Object.values(byRig);
       return agentsFrom(lists.slice(0, MAX_RIGS).map((n) => (Array.isArray(n) ? n : [])), [], m, Math.max(0, lists.length - MAX_RIGS));
     }
-    if (slowAnswer(all, m)) return { slow: true };
+    const batchSlow = slowAnswer(all, m);
     const ps = await daemon(`/api/ps?${q}`).catch(() => ({ status: 0, body: null }));
-    if (ps.status !== 200 || !Array.isArray(ps.body)) return slowAnswer(ps, m) ? { slow: true } : null;
+    if (ps.status !== 200 || !Array.isArray(ps.body)) return batchSlow || slowAnswer(ps, m) ? { slow: true } : null;
     const listed = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId), rigs = listed.slice(0, MAX_RIGS);
     const groups = new Array(rigs.length); let next = 0;
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, rigs.length) }, async () => {
       while (next < rigs.length) {
         const i = next++;
-        const r = await daemon(`/api/rigs/${enc(rigs[i].rigId)}/nodes?${q}`).catch(() => ({ status: 0, body: null }));
+        const r = await daemon(`/api/rigs/${enc(rigs[i].rigId)}/nodes?${q}&model=false`).catch(() => ({ status: 0, body: null }));
         groups[i] = r.status === 200 && Array.isArray(r.body) ? r.body : null;
       }
     }));
+    // After a slow batch, no rig read either: still slow (its last agents kept), never an empty list.
+    if (batchSlow && rigs.length && groups.every((g) => g === null)) return { slow: true };
     const unreadRigs = rigs.filter((_, i) => groups[i] === null).map((e) => str(e.rigName) ?? str(e.name) ?? e.rigId.slice(0, 80));
     return agentsFrom(groups, unreadRigs, m, listed.length - rigs.length);
   }
@@ -402,7 +445,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       let f = flights.get(id);
       if (!f) {
         f = readAgents(daemon, m).catch(() => null).then((r) => {
-          if (r && !r.slow) { byMachine.set(id, { at: now(), value: r }); slowness.delete(id); }
+          if (r && !r.slow) { byMachine.set(id, { at: now(), value: r }); slowness.delete(id); saveAgents(); }
           else if (r?.slow) {
             const first = !slowness.has(id), wait = Math.min(first ? SLOW_FIRST_MS : slowness.get(id).wait * 2, SLOW_MAX_MS); slowness.set(id, { wait, until: now() + wait });
             // Its load, with this read and never on its own: asked again on each later slow read until it's known, since on a loaded
@@ -440,7 +483,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const am = /^([^/]{1,64})\/agents$/.exec(sub);
     if (sub !== "" && !am) return false;
     if (req.method !== "GET") return json(405, { ok: false, why: "Machines are read-only here." }), true;
-    useKeepFile(cfg?.dataDir ? path.join(cfg.dataDir, "machine-names.json") : null);
+    useDataDir(cfg?.dataDir);
     if (sub === "") {
       const v = await machines(get);
       // The Hosted names of the network this Studio shows (host.mjs: its network binding's id; unknown is null, and then every network's).
@@ -498,11 +541,11 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
   handle.drop = (/** @type {string | undefined} */ id) => {
     list = null; listFlight = null;
-    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); if (keptNames().delete(id)) saveKept(); }
+    if (id) { const had = byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); if (keptNames().delete(id)) saveKept(); if (had) saveAgents(); }
   };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
-  handle.machinesOf = machines; handle.agentsOf = agents;
+  handle.machinesOf = machines; handle.agentsOf = agents; handle.useDataDir = useDataDir;
   return handle;
 }
 

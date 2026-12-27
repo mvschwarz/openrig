@@ -37,6 +37,9 @@ function fakeDaemon(state) {
       if (state.slow?.get(host) === "studio") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
       if (state.slow?.get(host) === "refused") throw new TypeError("fetch failed");
       if (state.batch === "fails") return ok({ error: "remote_read_failed", hostId: host, failureClass: "remote-error" }, 502);
+      // The whole machine's nodes in one answer take longer than Core's read-through waits (a loaded machine with many rigs), while
+      // each rig's own read still answers in time.
+      if (state.batch === "slow") return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 5000ms" }, 502);
       if (!state.batch) return ok({}, 404);
       const rigs = {}; for (const r of state.rigs[host] ?? []) rigs[r.rigId] = state.nodes[`${host}/${r.rigId}`] ?? [];
       return ok({ rigs });
@@ -116,7 +119,7 @@ test("a machine's agents through the read-through: each rig's nodes, agents only
   assert.deepEqual(r.body.services.map((x) => [x.id, x.name, x.rig, x.state]), [["m:laptop:daemon@team", "daemon", "team", "unknown"]]);
   assert.ok(!r.body.agents.some((a) => a.seat === "daemon@team"));
   assert.ok(seen.some((x) => x.path === "/api/ps?host=laptop"));
-  assert.ok(seen.some((x) => x.path === "/api/rigs/r%202%2Fx/nodes?host=laptop"), "a rig id is encoded, never a path of its own");
+  assert.ok(seen.some((x) => x.path === "/api/rigs/r%202%2Fx/nodes?host=laptop&model=false"), "a rig id is encoded, never a path of its own");
   assert.ok(seen.filter((x) => x.path.includes("host=")).every((x) => !/\/(queue|files|transport|sessions)\//.test(x.path)), "reads only the read-through's agent paths");
   const remote = () => seen.filter((x) => x.path.includes("host=")).length;
   const n = remote(); await get("/api/places/machines/laptop/agents"); assert.equal(remote(), n, "reused within 5 s");
@@ -205,23 +208,35 @@ test("one trip: a machine's agents come from Core's read of every rig's nodes at
   assert.equal(a.body.agents.length, 3); assert.equal(a.body.why, undefined);
   const reads = seen.filter((x) => x.path.includes("host=laptop")).map((x) => x.path.split("?")[0]);
   assert.deepEqual(reads, ["/api/rigs/nodes"], "one trip to the machine");
+  // Without each seat's model observation (model=false): the page never uses it, and on a loaded machine it's nearly all of the read's time
+  // (a loaded machine: 6.67 s with it, 0.20 s without). The per-rig read below asks the same.
+  assert.ok(seen.filter((x) => x.path.startsWith("/api/rigs/nodes?")).every((x) => new URL(x.path, "http://x").searchParams.get("model") === "false"), "model=false on the one trip");
   // An older Core (404): the per-rig read, as before.
   const o = state(); const older = await serve(t, o);
   const b = await older.get("/api/places/machines/laptop/agents");
   assert.equal(b.body.agents.length, 3);
   assert.ok(older.seen.some((x) => x.path.startsWith("/api/ps?host=laptop")), "the per-rig read after a 404");
+  const perRig = older.seen.filter((x) => /^\/api\/rigs\/[^/]+\/nodes\?/.test(x.path));
+  assert.ok(perRig.length && perRig.every((x) => new URL(x.path, "http://x").searchParams.get("model") === "false"), "model=false on each rig's read");
 });
 
-test("one trip that fails whole (one rig can't be read) falls back to the per-rig read, which names that rig; one that's slow isn't followed by per-rig reads", async (t) => {
+test("one trip that fails whole (one rig can't be read) falls back to the per-rig read, which names that rig; one that's slow does too, and only a machine slow on those reads as well reads slow", async (t) => {
   const s = state(); s.batch = "fails"; s.badRig = "r1";
-  const { get, seen } = await serve(t, s);
+  const { get } = await serve(t, s);
   const a = await get("/api/places/machines/laptop/agents");
   assert.deepEqual(a.body.unreadRigs, ["team"]);
+  // The batch times out (one big answer, past Core's read-through wait) but each rig answers: its agents show, fresh, not slow. A restart
+  // with nothing kept must never leave a machine that answers per rig with no agents.
+  const y = state(); y.batch = "slow";
+  const big = await serve(t, y);
+  const c = await big.get("/api/places/machines/laptop/agents");
+  assert.equal(c.body.agents?.length, 3, "the per-rig read gives the agents"); assert.equal(c.body.slow, undefined); assert.equal(c.body.why, undefined);
+  assert.ok(big.seen.some((x) => /\/api\/rigs\/[^/]+\/nodes\?host=laptop/.test(x.path)), "the per-rig read after a slow batch");
+  // Slow on every read: slow, as before (the back-off and one read in flight per machine still bound how often it's asked).
   const z = state(); z.batch = true; z.slow = new Map([["laptop", "core"]]);
   const slow = await serve(t, z);
   const b = await slow.get("/api/places/machines/laptop/agents");
   assert.equal(b.body.slow, true);
-  assert.ok(!slow.seen.some((x) => x.path.startsWith("/api/ps?host=laptop") || /\/api\/rigs\/[^/]+\/nodes\?/.test(x.path)), "no per-rig reads piled on a slow machine");
 });
 
 test("a machine with more agents than the bounds: the answer says how many were left out", async (t) => {
@@ -431,6 +446,50 @@ test("one name: where nobody typed one, the latest name Core gives is kept throu
   assert.equal((await restarted.machines(async () => ({ status: 200, body: { hosts: [{ id: "laptop", transport: "http", url: "http://laptop:7433", status: "unreachable" }] } }))).machines[0].name, "renamed-later", "kept across a restart");
   restarted.drop("laptop");
   assert.deepEqual(JSON.parse(readFileSync(keepFile, "utf8")), { names: {} }, "Forget drops it");
+});
+
+// A restart keeps each machine's last good agents (<dataDir>/machine-agents.json, 0600, written only when they change), so a machine that's
+// slow or out of reach after it shows its agents as last seen, with when, never none. Forget drops them.
+test("a restart: a slow machine's last good agents show as last seen, never none; kept in the data directory; Forget drops them", async () => {
+  const { mkdtempSync, readFileSync, statSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "agents-")), file = join(dir, "machine-agents.json");
+  const hosts = [{ id: "laptop", transport: "http", url: "http://laptop:7433", name: "laptop", status: "reachable" }];
+  let slow = false, nodesRead = 0;
+  const daemon = async (p) => {
+    if (p === "/api/hosts") return { status: 200, body: { hosts } };
+    if (slow && p.includes("host=laptop")) return { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable", detail: "remote read timed out after 5000ms" } };
+    if (p.startsWith("/api/rigs/nodes")) return { status: 404, body: null };
+    if (p.startsWith("/api/ps?")) return { status: 200, body: [{ rigId: "r1", name: "team", rigName: "team" }] };
+    if (p.includes("/nodes")) { nodesRead++; return { status: 200, body: [{ nodeId: "n1", canonicalSessionName: "lead@team", nodeKind: "agent", runtime: "claude-code", sessionStatus: "running", logicalId: "x.lead" }] }; }
+    return { status: 404, body: null };
+  };
+  let t = 1_000_000; const m = createMachines({ now: () => t }); m.useDataDir?.(dir);
+  const first = await m.agents(daemon, "laptop");
+  assert.equal(first.body.agents.length, 1);
+  // Restarted; the machine is now too slow to answer. Its agents show as last seen, slow, with when: never none.
+  slow = true; t += 60 * 60_000;
+  const restarted = createMachines({ now: () => t }); restarted.useDataDir?.(dir);
+  const after = await restarted.agents(daemon, "laptop");
+  assert.equal(after.body.slow, true);
+  assert.deepEqual(after.body.agents.map((a) => a.seat ?? a.session ?? a.name), first.body.agents.map((a) => a.seat ?? a.session ?? a.name), "its last good agents, never none");
+  assert.ok(after.body.readAt, "said as of when");
+  // Kept privately, and written only when the agents change.
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const saved = readFileSync(file, "utf8"); slow = false;
+  t += 60 * 60_000; await m.agents(daemon, "laptop");
+  assert.equal(readFileSync(file, "utf8"), saved, "the same agents read again: nothing written");
+  // After a restart too: the same agents read again write nothing (only a change of agents is written).
+  const kept = readFileSync(file, "utf8"); slow = false; t += 60 * 60_000;
+  const reads = nodesRead; await restarted.agents(daemon, "laptop");
+  for (let i = 0; i < 50 && nodesRead === reads; i++) await new Promise((r) => setTimeout(r, 10));   // the fresh read runs in the background
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(nodesRead > reads, "a fresh read ran");
+  assert.equal(readFileSync(file, "utf8"), kept, "an unchanged list after a restart: nothing written");
+  // Forget drops them from the file too.
+  restarted.drop("laptop");
+  assert.ok(!existsSync(file) || !JSON.parse(readFileSync(file, "utf8")).machines.laptop, "Forget drops them");
 });
 
 // A kept fallback (its one rig) gives way to a name Core gives later, so two machines don't share 'kernel' for good.

@@ -1149,6 +1149,9 @@ const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.re
 export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
+  // The machines place's kept names and each machine's last good agents, from <dataDir> at the start, so after a restart a slow machine's
+  // agents show as last seen before anything reads the place itself (a conversation opened first reads the same module).
+  try { machinesPlace.useDataDir?.(cfg.dataDir); } catch { /* kept for this run only */ }
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
   // a host built without loadConfig refuses the same way.
   if (cfg.frontDoor !== undefined && cfg.frontDoor !== null && cfg.frontDoor !== "desk") throw new Error(`${NO_SIGNIN} (frontDoor is ${JSON.stringify(cfg.frontDoor)})`);
