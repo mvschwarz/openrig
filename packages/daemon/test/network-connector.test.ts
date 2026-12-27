@@ -317,7 +317,7 @@ describe("network connector", () => {
   let db: Database.Database;
   let home: string;
   let repo: QueueRepository;
-  /** The queue's event bus, for a writer that joins its notify envelope (Mission Control's). */
+  /** The queue's event bus, for a writer that joins its notify envelope (Research desk's). */
   let bus: EventBus;
   let bindings: NetworkBindingStore;
   let hub: FakeHub;
@@ -4122,6 +4122,16 @@ describe("network connector", () => {
       await pass(b.id);
       expect(hub.createDestinations.slice(-2)).toEqual([contact, contact]);
       expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-out")).toEqual({ peer_connection: null });
+      // The hub decides who may send to it: from a seat that isn't the agent the contact works with, its refusal closes the
+      // request as failed, in the hub's own words, and nothing is tried again.
+      hub.refuseCreate = () => new HubError("refused", "Only release-lead talks with Research desk. release-lead can pass this along.", "outside_designated_agent");
+      const refused = await send(b.id, "req-out-refused", "Draft the launch post", contact);
+      expect(refused).toMatchObject({ state: "refused", message: expect.stringContaining("Only release-lead talks with Research desk. release-lead can pass this along. (outside_designated_agent)") });
+      expect(repo.getById("req-out-refused")).toMatchObject({ state: "failed" });
+      const creates = hub.creates;
+      await pass(b.id);
+      expect(hub.creates).toBe(creates);
+      hub.refuseCreate = null;
       // Only the hub's own shape passes through; anything else is still looked up as a member.
       const malformed = "outside:someone";
       await expect(send(b.id, "req-bad", "Draft the launch post", malformed)).rejects.toMatchObject({ code: "peer_not_found" });

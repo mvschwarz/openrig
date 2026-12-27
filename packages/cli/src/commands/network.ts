@@ -543,7 +543,8 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
           return `  ${p.session}${p.label ? `  ${p.label}` : ""}${note ? `  ${note}` : ""}`;
         }), ...(outside.length ? ["Outside this network (the agent each works with sends to it):", ...outside.map((o) =>
           `  ${o.address}  ${[o.name, o.network ? `from ${o.network}` : "", o.worksWith ? `works with ${o.worksWith}` : ""].filter(Boolean).join(" · ")}`
-          + (o.state && o.state !== "active" ? "  temporarily unavailable; requests wait" : ""))] : [])].join("\n");
+          // The hub's own states: "unavailable" for now (its work stays queued); any other state shows as the hub names it.
+          + (!o.state || o.state === "active" ? "" : o.state === "unavailable" ? "  temporarily unavailable; requests wait" : `  ${o.state}`))] : [])].join("\n");
       });
     });
 
