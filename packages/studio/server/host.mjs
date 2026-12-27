@@ -1329,7 +1329,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // { attributedTo: <that person>@external, channel: "network-request", text, questionId?, optionId?, answeredAt? }, on one queue item.
   // actor: the bound seat that relays it (Core records a relay's writer; with no session header, its body claim, verified as Core does).
   const RELAY_FIELDS = new Set(["attributedTo", "channel", "text", "questionId", "optionId", "answeredAt", "actor"]);
-  // The person's words come back whole: held to the network module's answer limit (core.mjs ANSWER_MAX), not a send's 4,000.
+  // Studio's bound for a relayed answer, well past a send's 4,000: 65,536 characters, the number the network module also shortens an answer
+  // to for display (core.mjs ANSWER_MAX). Core's route sets no length of its own. A longer answer is refused here, so the relay gives up after
+  // its tries and the answer stays on the network.
   const RELAY_TEXT_MAX = 65_536;
   const relayedAnswer = (p, b) => /^\/api\/queue\/qitem-[A-Za-z0-9-]{8,80}\/relayed-answer$/.test(p) && !!b && typeof b === "object"
     && Object.keys(b).every((k) => RELAY_FIELDS.has(k)) && b.channel === "network-request"

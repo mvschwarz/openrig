@@ -42,7 +42,7 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
   const net = { ownerPersonSeat: async () => seat, boundSeat: async () => BOUND, askPerson: async (/** @type {any} */ x) => { state.asks.push(x); return state.ask; } };
   let now = T0;
   const pass = () => mirrorPass({ cfg, get, post, net, now: () => now, mirror: true });
-  return { cfg, state, pass, at: (/** @type {number} */ x) => { now = x; } };
+  return { cfg, state, pass, net, at: (/** @type {number} */ x) => { now = x; } };
 }
 const settled = async (w) => { await w.pass(); w.at(T0 + MIRROR_SETTLE_MS); await w.pass(); };
 
@@ -476,11 +476,11 @@ test("ten new cards that can't be read yet never keep a later card from being co
   assert.equal(w.state.asks.length, 1, "the card behind them is copied within a pass or two");
 });
 
-// A long answer given on the network comes back whole: the relay is held to Core's own answer limit, not a send's 4,000.
-test("a long answer given on the network is admitted for relay, up to Core's answer limit", () => {
+// A long answer given on the network comes back: the relay is held to Studio's 65,536-character bound, not a send's 4,000.
+test("a long answer given on the network is admitted for relay, up to Studio's 65,536-character bound", () => {
   const b = { attributedTo: "owner@external", channel: "network-request", text: "x".repeat(5000), actor: BOUND };
   assert.equal(admitted(`/api/queue/${A}/relayed-answer`, b), true, "5,000 characters");
-  assert.equal(admitted(`/api/queue/${A}/relayed-answer`, { ...b, text: "x".repeat(65_537) }), false, "past Core's 65,536");
+  assert.equal(admitted(`/api/queue/${A}/relayed-answer`, { ...b, text: "x".repeat(65_537) }), false, "past 65,536");
 });
 
 // The mirror's request ids outlive the 500-card trim, so after a restart an old copy's row is still bookkeeping in the box's Work.
@@ -500,3 +500,30 @@ test("a copy's request id stays in the mirror's record after its card is trimmed
   assert.equal(isMirrored(fresh), true, "a restart reads the kept ids");
 });
 
+// Every copy's id outlives any trim, however many copies follow it: no count of later copies makes an old one ordinary work again.
+test("a copy's request id is kept after 5,000 more copies are filed", async (t) => {
+  const w = world(t);
+  const old = "qitem-20261222000000-00000000000000ee";
+  const reqs = [old, ...Array.from({ length: 5000 }, (_, i) => `qitem-20261222000001-${String(i).padStart(16, "0")}`)];
+  await storeFor(w.cfg).update("mirror", (d) => ({ data: { ...d, cards: {}, reqs }, result: null }));
+  await w.pass();
+  assert.ok(storeFor(w.cfg).read("mirror").data.reqs.includes(old), "the oldest id is still recorded");
+});
+
+// The write that records a send trims the cards too, so it keeps their ids first: a stop right after it loses no copy's identity.
+test("recording a send keeps every trimmed card's request ids, before the pass's last write", async (t) => {
+  const ids = Array.from({ length: 501 }, (_, i) => `qitem-20261223040600-${String(i).padStart(16, "0")}`);
+  const w = world(t, { items: ids });
+  const olds = ids.map((_, i) => `qitem-20261222000002-${String(i).padStart(16, "0")}`);
+  const cards = Object.fromEntries(ids.map((id, i) => [id, { seen: "2026-12-23T00:00:00Z", failed: 1, retryAt: "2026-12-23T00:00:00Z", reqs: [olds[i]] }]));
+  for (const id of ids) w.state.rows[id] = { humanQuestions: JSON.stringify(Q) };
+  await storeFor(w.cfg).update("mirror", (d) => ({ data: { ...d, cards }, result: null }));
+  /** What the record holds when the first copy is asked for: what a restart would read if the process stopped there. */
+  let atAsk = null;
+  const ask = (/** @type {any} */ x) => { if (!atAsk) atAsk = structuredClone(storeFor(w.cfg).read("mirror").data); w.state.asks.push(x); return w.state.ask; };
+  w.net.askPerson = async (x) => ask(x);
+  w.at(T0 + MIRROR_SETTLE_MS); await w.pass();
+  assert.ok(atAsk, "a copy was asked for");
+  const kept = new Set([...(atAsk.reqs ?? []), ...Object.values(atAsk.cards).flatMap((c) => c?.reqs ?? [])]);
+  assert.deepEqual(olds.filter((r) => !kept.has(r)), [], "no earlier attempt's id is lost");
+});

@@ -41,7 +41,7 @@ export const relayable = (row, person) => {
     || (Array.isArray(row.tags) && row.tags.some((t) => t === "runner-permission" || t === "wake-prompt-refusal"))) return "never";
   return row.state === "pending" && !row.blockedOn ? "yes" : "later";
 };
-const CARDS_MAX = 500, CHECKS_MAX = 20, REQS_MAX = 5000;   // Core reads per pass for mails not yet settled
+const CARDS_MAX = 500, CHECKS_MAX = 20;   // Core reads per pass for mails not yet settled
 export const LOST_MS = 10 * 60_000;   // a request Core still hasn't written after this never will
 const ID = /^qitem-[A-Za-z0-9-]{8,80}$/, PERSON = /^([A-Za-z0-9][\w.-]{0,120})@external$/;
 /** What the network needs to write the mail, as fields, never a sentence it would parse.
@@ -492,7 +492,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
       // Recorded BEFORE Core is asked: a crash between the two leaves it "sent"; the check above finds Core's row, or past LOST_MS none.
       const record = async (/** @type {any} */ sent) => {
         cards[id] = { ...cards[id], sent, reqs: [...new Set([...(cards[id].reqs ?? []), req])] }; noteMirrored(req);
-        const w = await store.update("mirror", (d) => ({ data: { ...d, cards: trimMirror({ ...(d.cards ?? {}), [id]: cards[id] }) }, result: null }));
+        const w = await store.update("mirror", (d) => ({ data: keptMirror(d, { ...(d.cards ?? {}), [id]: cards[id] }, new Set(open.keys())), result: null }));
         return w?.ok !== false;
       };
       let r = /** @type {any} */ (null);
@@ -532,16 +532,19 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     }
   }
   for (const id of checkedIds) if (cards[id]) cards[id] = { ...cards[id], checkedAt: iso };
-  await store.update("mirror", (d) => {
-    const all = { ...(d.cards ?? {}), ...cards };
-    // Every request id the mirror has filed, kept beside the cards (small strings, newest REQS_MAX), so trimming a card past the cap never
-    // turns its copy back into ordinary work in the box's Work after a restart (noteMirroredFrom).
-    const ids = [...(Array.isArray(d.reqs) ? d.reqs : []), ...Object.values(all).flatMap((c) => [c?.sent?.req, ...(c?.reqs ?? [])])].filter((x) => typeof x === "string" && x);
-    return { data: { ...d, cards: trimMirror(all, new Set(open.keys())), reqs: [...new Set(ids)].slice(-REQS_MAX) }, result: null };
-  });
+  await store.update("mirror", (d) => ({ data: keptMirror(d, { ...(d.cards ?? {}), ...cards }, new Set(open.keys())), result: null }));
   for (const l of log) console.error(l);
   return { person, mirrored, relayed };
 }
+/** The mirror's record with its cards trimmed, every request id any card ever held kept first in `reqs`, beside them. Every write that trims
+ *  goes through here, so no trim and no count of later copies ever drops a copy's id, and a restart still knows each copy as bookkeeping
+ *  in the box's Work (noteMirroredFrom). The ids are short strings, one per copy filed, the same set this process already holds in memory.
+ *  @param {any} d @param {Record<string, any>} all @param {Set<string>} open */
+const keptMirror = (d, all, open) => {
+  const ids = [...(Array.isArray(d?.reqs) ? d.reqs : []), ...Object.values(all).flatMap((c) => [c?.sent?.req, ...(c?.reqs ?? [])])]
+    .filter((x) => typeof x === "string" && x);
+  return { ...d, cards: trimMirror(all, open), reqs: [...new Set(ids)] };
+};
 // Copies still out (sent, not settled) and open cards not yet sent (their first-seen time is their settle clock) are always kept; the cap
 // bounds only the rest: settled records and cards no longer open.
 export const _trimMirror = (/** @type {Record<string, any>} */ c, /** @type {Set<string>} */ o) => trimMirror(c, o);
