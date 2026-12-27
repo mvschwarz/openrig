@@ -82,8 +82,9 @@ export function settingsAnswer(r) {
 export function createSettings({ machines = machinesDefault } = {}) {
   return async function handle(/** @type {any} */ req, /** @type {any} */ _res, /** @type {any} */ { path: p, daemon, json, cfg, readBody, viewer }) {
     const at = String(p ?? "/");
-    // Who makes the change, for Core's record of it: the person this Studio acts as, else nobody.
-    const by = typeof viewer?.actorEntityId === "string" && viewer.actorEntityId ? { person: viewer.actorEntityId } : null;
+    // Who makes the change, for Core's record of it: the person this Studio acts as, else the e-mail a sign-in door verified, else nobody.
+    const by = typeof viewer?.actorEntityId === "string" && viewer.actorEntityId ? { person: viewer.actorEntityId }
+      : typeof viewer?.admittedEmail === "string" && viewer.admittedEmail ? { email: viewer.admittedEmail } : null;
     if ((at === "/set" || at === "/reset") && req.method === "POST") return json(...(await change(at === "/set", daemon, cfg, readBody, by))), true;
     const here = at === "/" || at === "";
     const pm = /^\/m\/([^/]{1,64})\/?$/.exec(at);
@@ -115,7 +116,7 @@ async function entryNow(daemon, key) {
   return raw ? { raw, entry: entryOf(raw) } : null;
 }
 /** Set (or reset) one setting on this computer: checked against Core's own view first, read again after. -> [status, body]
- *  @param {boolean} set @param {any} daemon @param {any} cfg @param {() => Promise<string>} readBody @param {{ person: string } | null} by */
+ *  @param {boolean} set @param {any} daemon @param {any} cfg @param {() => Promise<string>} readBody @param {{ person: string } | { email: string } | null} by */
 async function change(set, daemon, cfg, readBody, by) {
   if (cfg?.writes !== true) return [403, { ok: false, why: SETTINGS_WORDS.noWrites }];
   let b; try { b = JSON.parse(await readBody() || "null"); } catch { b = null; }

@@ -110,6 +110,21 @@ test("a change names who made it to Core (x-openrig-by), and nobody when this St
   assert.equal(writes(core2)[0][3]["x-openrig-by"], undefined);
 });
 
+test("the place names the verified e-mail when no person is known, and never what the browser sent", async () => {
+  const { createSettings } = await import("../server/places/settings.mjs");
+  const view = { status: 200, body: { entries: [{ key: "ui.timezone", value: "UTC", source: "file", visibility: "shown", writeRoute: true, type: "string" }] } };
+  const run = async (viewer) => {
+    const seen = [];
+    const daemon = { get: async () => view, post: async (p, b, by) => (seen.push(by), { status: 200, body: { ok: true } }), del: async () => ({ status: 200, body: { ok: true } }) };
+    let out; await createSettings()({ method: "POST" }, null, { path: "/set", daemon, cfg: { writes: true }, viewer,
+      readBody: async () => JSON.stringify({ key: "ui.timezone", value: "Europe/Berlin", by: { person: "someone-else" } }), json: (...a) => { out = a; } });
+    return { by: seen[0], status: out[0] };
+  };
+  assert.deepEqual((await run({ actorEntityId: "ada", admittedEmail: "ada@example.test" })).by, { person: "ada" });
+  assert.deepEqual((await run({ admittedEmail: "sam@example.test" })).by, { email: "sam@example.test" });
+  assert.equal((await run({})).by, null);
+});
+
 test("an unset Yes/No or choice picks nothing for the person", () => {
   const yesNo = toHtml(inputTpl(entryOf({ key: "ui.compact", value: null, source: "default", visibility: "shown", writeRoute: true, type: "boolean" })));
   assert.doesNotMatch(yesNo, /<option value="false"[^>]*selected/, "not No");
