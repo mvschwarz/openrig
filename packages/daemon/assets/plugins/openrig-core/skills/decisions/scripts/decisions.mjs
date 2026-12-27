@@ -15,6 +15,10 @@ import { fileURLToPath } from "node:url";
 const SCHEMA = "openrig.decision/v1";
 const RIG = process.env.RIG_BIN || "rig";
 const rig = (args) => JSON.parse(execFileSync(RIG, args, { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }));
+// This script by its real path, as node resolved it, in every command it prints: the allow rules OpenRig gives a Claude seat for
+// these commands name that path, and a placeholder or a relative path matches none of them. Quoted only when the path holds a
+// character the shell reads (a path with a space, * or a parenthesis gets no allow rule anyway).
+const SELF = ((p) => /[\s'"\\$`!*?[\](){}<>|&;]/.test(p) ? `'${p.replaceAll("'", "'\\''")}'` : p)(fileURLToPath(import.meta.url));
 
 const PAGES = 50, PAGE = 200, ROWS = 500, HOPS = 8, CITE_READS = 40;
 
@@ -156,7 +160,7 @@ function main(argv) {
     return;
   }
   if (args[0] === "cite") {
-    if (!args[1] || !args[2]) { console.error("cite <decision id> <your queue row>"); process.exit(2); }
+    if (!args[1] || !args[2]) { console.error(`Usage: node ${SELF} cite <decision id> <your queue row>`); process.exit(2); }
     // Cite only a decision that's still in force: one changed or retired meanwhile would be cited after its notice went out, and the
     // row would never hear of it.
     // When its status can't be confirmed (the read failed or stopped short, or it isn't among those read), it's cited as asked and the
@@ -164,12 +168,12 @@ function main(argv) {
     let d = null, unsure = "";
     try { const inc = []; d = readAll(rig, inc).find((x) => x.id === args[1]) ?? null; unsure = !d ? "it isn't among the decisions read" : inc.length ? "the decisions read stopped short" : ""; }
     catch (e) { unsure = `the decisions couldn't be read: ${String(e?.stderr || e?.message || e).trim().split("\n")[0]}`; }
-    if (d?.status === "changed") { console.error(`${args[1]} was changed: read ${d.replacedBy} (node <this skill's folder>/scripts/decisions.mjs show ${d.replacedBy}) and cite that if it applies. Nothing was cited.`); process.exit(1); }
+    if (d?.status === "changed") { console.error(`${args[1]} was changed: read ${d.replacedBy} (node ${SELF} show ${d.replacedBy}) and cite that if it applies. Nothing was cited.`); process.exit(1); }
     if (d?.status === "retired") { console.error(`${args[1]} was retired: agents no longer follow it. Nothing was cited.`); process.exit(1); }
     // Many rows cite one decision, so the stream's "other work is already linked" advice doesn't apply: only the outcome is printed.
     try { execFileSync(RIG, ["stream", "act", args[1], "--work", args[2]], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
     catch (e) { console.error(`Couldn't cite ${args[1]} on ${args[2]}: ${String(e?.stderr || e?.message || e).trim()}`); process.exit(1); }
-    console.log(unsure ? `Cited ${args[1]} on ${args[2]}; its current status couldn't be confirmed (${unsure}), so check \`node <this skill's folder>/scripts/decisions.mjs show ${args[1]}\` later.`
+    console.log(unsure ? `Cited ${args[1]} on ${args[2]}; its current status couldn't be confirmed (${unsure}), so check \`node ${SELF} show ${args[1]}\` later.`
       : `Cited ${args[1]} on ${args[2]}.`);
     return;
   }
@@ -183,14 +187,14 @@ function main(argv) {
   const asked = askedOnly(all, out, me?.session ?? null);
   if (json) { console.log(JSON.stringify({ work: out, asked, incomplete }, null, 2)); return; }
   if (incomplete.length) console.log(`Incomplete: this list may be missing decisions.\n${incomplete.map((x) => `- ${x}`).join("\n")}\n`);
-  if (!out.length && !asked.length) { console.log(`No work in progress${incomplete.length ? " was found" : ""}, so no decisions to show. \`node <this skill's folder>/scripts/decisions.mjs show <id>\` reads one.`); return; }
+  if (!out.length && !asked.length) { console.log(`No work in progress${incomplete.length ? " was found" : ""}, so no decisions to show. \`node ${SELF} show <id>\` reads one.`); return; }
   for (const w of out) {
     console.log(`${w.row}${w.summary ? ` (${w.summary.slice(0, 80)})` : ""}`);
     console.log(w.own.length ? `Decided for this work:\n${w.own.map(line).join("\n")}` : "Decided for this work: none yet.");
     console.log(w.area.length ? `Standing for this area:\n${w.area.map(line).join("\n")}` : "Standing for this area: none.");
   }
   if (asked.length) console.log(`Answers to your own asks (cite one on the row it was for, so it stays with that work through handoffs):\n${asked.map(line).join("\n")}`);
-  console.log(`\nActing on one? Say so in your words ("…, per <title>.") and record it: node <this skill's folder>/scripts/decisions.mjs cite <id> <your row>.`);
+  console.log(`\nActing on one? Say so in your words ("…, per <title>.") and record it: node ${SELF} cite <id> <your row>.`);
 }
 
 // Run as a program when this file is the one node was asked to run: compared as real paths, so a space (a %20 in the URL) or a symlinked

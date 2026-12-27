@@ -17,8 +17,11 @@
   to another seat on this daemon, the wait moves to that seat's new row and
   the wake fires when the new row closes, so no separate watchdog
   is needed. The blocker must be a row ID the queue recognizes as a row, not
-  one shaped like a typed gate (`fold:`, `auth:`, `external:`), and not a row
-  on another daemon. A block on anything else, such as a typed gate or an
+  one shaped like a typed gate (`fold:`, `auth:`, `external:`). To wait on a
+  row another registered host keeps, block on `host:<host>/<qitem-id>`: this
+  daemon polls that host, wakes the row when that item closes and follows a
+  handoff to its successor; add `--wake-after` in case the host can't be
+  reached. A block on anything else, such as a typed gate or an
   outside event, is an event-only hold with no reminder: give it its own wake
   (`--wake-after` or `--wake-watchdog`). Work that can still run is not parked: pass the baton
   durably. Park a lead-level wait that has no native dependency only with a
