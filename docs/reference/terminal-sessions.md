@@ -188,6 +188,15 @@ written, Enter goes only when the box shows exactly them (`words_changed` otherw
 `?geometry=1` hears it as a binary frame `{"type":"input","sent":false,"why":"choice_waiting"}` (or `draft_waiting`, `words_changed`); another hears it as a line of terminal
 text. Keys always go, since they're how a person answers the menu.
 
+**Scrolling back and Find, for one viewer.** `{"type":"scroll","offset":N}` shows this viewer the pane's history `N` lines above the live
+bottom (`0`: live again), read with `capture-pane` so no other viewer's view moves and the pane never enters copy mode. A viewer that
+connected with `?geometry=1` hears where it landed: `{"type":"scroll","offset":N,"top":bool}`, `top` meaning the start of the history.
+`{"type":"find","text":"…","index":K}` finds the words (case-insensitive, colour ignored) in the last 10,000 history lines and the
+screen, newest first, and scrolls this viewer to the `K`th matching line, wrapping either way. It answers
+`{"type":"found","total":T,"index":K,"offset":N,"row":R,"searched":S}`: how many lines matched, which one this is, where the view now
+sits, the match's row in it (`-1` for none), and how many lines were read (`0` when the pane couldn't be read). A match on the live
+screen takes the viewer back to live. Both work when typing is off, since neither writes to the pane.
+
 Kept writable 0.7.8/0.7.9 viewers can retain an old `ignore-size` attach, kept
 writable 0.7.10 viewers (every writable Herdr viewer from before the pin) size
 their seat instead of pinning it, and pre-reflow 0.7.11 viewers can retain the
