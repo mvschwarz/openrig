@@ -202,6 +202,22 @@ export interface TmuxCursorPosition {
 }
 
 /**
+ * The terminal state a program set on its pane that a screen capture doesn't carry: a viewer that joins later needs it to draw what
+ * comes next the way tmux does (a scroll region, a hidden cursor, the alternate screen and the main screen saved behind it).
+ */
+export interface TmuxScreenState {
+  /** The program hid the cursor. */
+  hidden: boolean;
+  /** The program is on the alternate screen; x/y is the cursor saved with the main screen (zero-based). */
+  alternate: { x: number; y: number } | null;
+  /** The scroll region's top and bottom rows (zero-based, inclusive). */
+  region: { top: number; bottom: number };
+  origin: boolean;
+  wrap: boolean;
+  insert: boolean;
+}
+
+/**
  * An attached tmux client — the human's terminal/CMUX tile. `name` is the
  * client identifier accepted by `switch-client -c` (the client tty by default);
  * `session` is the session the client is CURRENTLY viewing (may be the wrong or
@@ -272,6 +288,18 @@ const CLIENT_FORMAT = [
   "#{client_name}",
   "#{client_session}",
 ].join(TMUX_FIELD_SEPARATOR);
+const SCREEN_STATE_FORMAT = [
+  "#{cursor_flag}",
+  "#{alternate_on}",
+  "#{alternate_saved_x}",
+  "#{alternate_saved_y}",
+  "#{scroll_region_upper}",
+  "#{scroll_region_lower}",
+  "#{origin_flag}",
+  "#{wrap_flag}",
+  "#{insert_flag}",
+].join(TMUX_FIELD_SEPARATOR);
+
 const CURSOR_FORMAT = [
   "#{cursor_x}",
   "#{cursor_y}",
@@ -3720,9 +3748,11 @@ export class TmuxAdapter {
    */
   async captureSessionScreen(name: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> { return this.capturePaneScreen(name, opts, true); }
 
-  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }, literalSessionName = false): Promise<string | null> {
+  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean; alternate?: boolean }, literalSessionName = false): Promise<string | null> {
     const target = literalSessionName ? `=${paneId}:` : exactTarget(paneId);
     const flags = [
+      // -a: the screen that isn't showing; while a program is on the alternate screen, the main screen saved behind it.
+      ...(opts?.alternate ? ["-a"] : []),
       ...(opts?.escapeSequences ? ["-e"] : []),
       ...(opts?.joinWrappedLines ? ["-J"] : []),
     ];
@@ -3775,6 +3805,30 @@ export class TmuxAdapter {
       if (![x, y, width, height].every(Number.isFinite)) return null;
       if (x < 0 || y < 0 || width < 1 || height < 1) return null;
       return { x, y, width, height, ...(modeRaw === "1" ? { inMode: true } : {}) };
+    } catch {
+      return null;
+    }
+  }
+
+  /** The terminal state a capture doesn't carry (TmuxScreenState). Null when unavailable or unreadable, so a bad read seeds as before. */
+  async getPaneScreenState(paneId: string): Promise<TmuxScreenState | null> {
+    const exact = exactTarget(paneId);
+    try {
+      const output = await this.run(["tmux", "display-message", "-p", "-t", exact, SCREEN_STATE_FORMAT],
+        `tmux display-message -p -t ${shellQuote(exact)} "${SCREEN_STATE_FORMAT}"`);
+      const [cursor, alt, altX, altY, upper, lower, origin, wrap, insert] = output.trim().split(TMUX_FIELD_SEPARATOR);
+      const n = (v: string | undefined) => (/^\d+$/.test(v ?? "") ? Number(v) : NaN);
+      const top = n(upper), bottom = n(lower);
+      if (!Number.isFinite(top) || !Number.isFinite(bottom) || bottom < top) return null;
+      const x = n(altX), y = n(altY);
+      return {
+        hidden: cursor === "0",
+        alternate: alt === "1" ? { x: Number.isFinite(x) ? x : 0, y: Number.isFinite(y) ? y : 0 } : null,
+        region: { top, bottom },
+        origin: origin === "1",
+        wrap: wrap !== "0",
+        insert: insert === "1",
+      };
     } catch {
       return null;
     }

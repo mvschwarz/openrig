@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/tmux.js";
+import type { TmuxResult, TmuxCursorPosition, TmuxScreenState, SessionProbe } from "../adapters/tmux.js";
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
 import { unpinTileWindow } from "../domain/terminal/tile-attach.js";
 import { CLAUDE_TRY_SUGGESTION, classifyPaneActivity, classifyStyledFrame, screenWithoutPromptSuggestion } from "../domain/session-transport.js";
@@ -138,8 +138,10 @@ export interface BrokerTmux {
   stopPipePane(name: string, server?: { pid: string; start: string }): Promise<TmuxResult>;
   sendKeys(name: string, keys: string[]): Promise<TmuxResult>;
   sendText(name: string, text: string): Promise<TmuxResult>;
-  capturePaneScreen(name: string, opts?: { escapeSequences?: boolean }): Promise<string | null>;
+  capturePaneScreen(name: string, opts?: { escapeSequences?: boolean; alternate?: boolean }): Promise<string | null>;
   getPaneCursorPosition(name: string): Promise<TmuxCursorPosition | null>;
+  /** The state a capture doesn't carry (scroll region, hidden cursor, alternate screen). Without it, a viewer is seeded with the screen only. */
+  getPaneScreenState?(name: string): Promise<TmuxScreenState | null>;
   /** Capture the last `lines` lines INCLUDING scrollback history (tmux
    *  capture-pane -S -lines). Used for the per-subscriber scroll-back window. */
   capturePaneContent(name: string, lines: number, opts?: { escapeSequences?: boolean }): Promise<string | null>;
@@ -209,19 +211,39 @@ export function screenSnapshotEscape(
   snapshot: string,
   cursor: { x: number; y: number; height?: number } | null,
   priorRows = "",
+  screen: { state: TmuxScreenState; main?: string | null } | null = null,
 ): string {
-  const normalized = snapshot.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const withoutTrailingPrintNewline = normalized.endsWith("\n")
-    ? normalized.slice(0, -1)
-    : normalized;
-  const rows = withoutTrailingPrintNewline.split("\n");
-  const firstRow = cursor?.height ? Math.max(0, rows.length - cursor.height) : 0;
-  const priorStyle = `${priorRows}\n${rows.slice(0, firstRow).join("\n")}`.match(/\x1b\[[0-9;:]*m/g)?.join("") ?? "";
-  const paintedRows = rows.slice(firstRow)
-    .map((row, index) => `\x1b[${index + 1};1H${row}`)
-    .join("");
+  const paint = (captured: string, height?: number) => {
+    const normalized = captured.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const rows = (normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized).split("\n");
+    const firstRow = height ? Math.max(0, rows.length - height) : 0;
+    const priorStyle = `${priorRows}\n${rows.slice(0, firstRow).join("\n")}`.match(/\x1b\[[0-9;:]*m/g)?.join("") ?? "";
+    return `\x1b[2J${priorStyle}${rows.slice(firstRow).map((row, index) => `\x1b[${index + 1};1H${row}`).join("")}\x1b[0m`;
+  };
+  if (!screen || !cursor) return `\x1b[0m${paint(snapshot, cursor?.height)}${cursor ? cursorPositionEscape(cursor.x, cursor.y) : "\x1b[H"}`;
+  // With the pane's state: start from plain modes (the main screen, no scroll region, no origin or insert mode, wrapping on), whatever this
+  // viewer last saw. A program on the alternate screen gets the main screen saved behind it first, so leaving it shows what tmux shows.
+  // Then the screen, then the program's modes, then the cursor (inside the region when origin mode is on) and whether it shows.
+  const { state, main } = screen;
+  const height = cursor.height ?? state.region.bottom + 1;
+  const behind = state.alternate
+    ? `${main != null ? paint(main, height) : "\x1b[2J"}${cursorPositionEscape(state.alternate.x, state.alternate.y)}\x1b[?1049h`
+    : "";
+  const full = state.region.top === 0 && state.region.bottom >= height - 1;
+  const modes = `${full ? "" : `\x1b[${state.region.top + 1};${state.region.bottom + 1}r`}${state.origin ? "\x1b[?6h" : ""}`
+    + `${state.wrap ? "" : "\x1b[?7l"}${state.insert ? "\x1b[4h" : ""}`;
+  const y = state.origin ? Math.max(0, cursor.y - state.region.top) : cursor.y;
+  return `\x1b[0m\x1b[?1049l\x1b[r\x1b[?6l\x1b[?7h\x1b[4l${behind}${paint(snapshot, cursor.height)}${modes}`
+    + `${cursorPositionEscape(cursor.x, y)}${state.hidden ? "\x1b[?25l" : "\x1b[?25h"}`;
+}
 
-  return `\x1b[0m\x1b[2J${priorStyle}${paintedRows}\x1b[0m${cursor ? cursorPositionEscape(cursor.x, cursor.y) : "\x1b[H"}`;
+/** The pane's state and, on the alternate screen, the main screen behind it: null when the adapter can't say (seed the screen only). */
+async function readScreenState(tmux: Pick<BrokerTmux, "getPaneScreenState" | "capturePaneScreen">, name: string):
+  Promise<{ state: TmuxScreenState; main: string | null } | null> {
+  const state = await tmux.getPaneScreenState?.(name).catch(() => null) ?? null;
+  if (!state) return null;
+  const main = state.alternate ? await tmux.capturePaneScreen(name, { escapeSequences: true, alternate: true }).catch(() => null) : null;
+  return { state, main };
 }
 
 /**
@@ -717,12 +739,13 @@ export class TerminalSessionBroker {
     try { snapshot = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true }); } catch { snapshot = null; }
     const read = ++this.geometryReads;
     try { cursor = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { cursor = null; }
+    const screen = snapshot !== null ? await readScreenState(this.tmux, this.sessionName) : null;
     // A viewer that left during these reads gets nothing: telling it the size would record it again after detach.
     if (!this.subscribers.has(sub)) return false;
     this.sendGeometry(sub, cursor, read);
     // A newer scroll started during these reads: it owns the paint.
     if (snapshot === null || !current()) return false;
-    try { sub.send(screenSnapshotEscape(snapshot, cursor)); } catch { return false; }
+    try { sub.send(screenSnapshotEscape(snapshot, cursor, "", screen)); } catch { return false; }
     return true;
   }
 
@@ -876,9 +899,10 @@ export class TerminalSessionBroker {
       cursor = null;
     }
     this.sendGeometry(sub, cursor, read);
+    const screen = snapshot != null ? await readScreenState(this.tmux, this.sessionName) : null;
     if (snapshot != null) {
       try {
-        sub.send(screenSnapshotEscape(snapshot, cursor));
+        sub.send(screenSnapshotEscape(snapshot, cursor, "", screen));
       } catch {
         // a dead subscriber is harmless here; the route handles its own close
       }

@@ -109,6 +109,21 @@ describe("cursor-safe seed helpers", () => {
   it("normalizes CRLF and drops exactly one trailing newline; null cursor homes", () => {
     expect(screenSnapshotEscape("a\r\nb\r\n", null)).toBe("\x1b[0m\x1b[2J\x1b[1;1Ha\x1b[2;1Hb\x1b[0m\x1b[H");
   });
+
+  it("with the pane's state: plain modes first, the main screen behind the alternate one, then the screen, the program's modes and the cursor", () => {
+    const state = { hidden: true, alternate: { x: 0, y: 2 }, region: { top: 1, bottom: 5 }, origin: true, wrap: false, insert: true };
+    const out = screenSnapshotEscape("row 1\nrow 2", { x: 3, y: 4, height: 8 }, "", { state, main: "main one\nmain two" });
+    expect(out).toBe("\x1b[0m\x1b[?1049l\x1b[r\x1b[?6l\x1b[?7h\x1b[4l"
+      + "\x1b[2J\x1b[1;1Hmain one\x1b[2;1Hmain two\x1b[0m\x1b[3;1H\x1b[?1049h"
+      + "\x1b[2J\x1b[1;1Hrow 1\x1b[2;1Hrow 2\x1b[0m"
+      + "\x1b[2;6r\x1b[?6h\x1b[?7l\x1b[4h\x1b[4;4H\x1b[?25l");
+  });
+
+  it("with the pane's state on the main screen and a whole-screen region: no region set, the cursor shown", () => {
+    const state = { hidden: false, alternate: null, region: { top: 0, bottom: 7 }, origin: false, wrap: true, insert: false };
+    expect(screenSnapshotEscape("a", { x: 1, y: 0, height: 8 }, "", { state }))
+      .toBe("\x1b[0m\x1b[?1049l\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[2J\x1b[1;1Ha\x1b[0m\x1b[1;2H\x1b[?25h");
+  });
 });
 
 // ---- broker behavior --------------------------------------------------------
@@ -129,6 +144,21 @@ describe("TerminalSessionBroker", () => {
       expect(a.received.join("")).toContain("hello-world");
       expect(b.received.join("")).toContain("hello-world");
     }, { timeout: 1000 });
+  });
+
+  it("a joining viewer is seeded with the pane's state when tmux can read it: the main screen behind the alternate one, then the screen", async () => {
+    const capturePaneScreen = vi.fn(async (_n: string, opts?: { alternate?: boolean }) => (opts?.alternate ? "main behind" : "on the alternate screen"));
+    const state = { hidden: true, alternate: { x: 0, y: 1 }, region: { top: 0, bottom: 23 }, origin: false, wrap: true, insert: false };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen, getPaneCursorPosition: async () => ({ x: 2, y: 0, width: 80, height: 24 }), getPaneScreenState: async () => state,
+    }), { pollMs: 10 }));
+    const a = makeSub();
+    await broker.attach(a);
+    const seed = a.received.join("");
+    expect(seed).toContain("main behind");
+    expect(seed.indexOf("main behind")).toBeLessThan(seed.indexOf("\x1b[?1049h"));
+    expect(seed.indexOf("\x1b[?1049h")).toBeLessThan(seed.indexOf("on the alternate screen"));
+    expect(seed.endsWith("\x1b[1;3H\x1b[?25l")).toBe(true);
   });
 
   it("test 2: a 2nd subscriber does NOT start a second pipe-pane", async () => {
