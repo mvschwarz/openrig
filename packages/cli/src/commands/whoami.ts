@@ -7,7 +7,7 @@ import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, fetchSelfHostId
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, addressableHostEntries, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { ConfigStore } from "../config-store.js";
@@ -608,7 +608,7 @@ async function runFanOutWhoami(opts: WhoamiCliOptions, deps: WhoamiDeps): Promis
     return;
   }
 
-  const allHosts = registry.registry.hosts;
+  const allHosts = addressableHostEntries(registry.registry);
   let targetIds: string[];
   if (opts.hosts) {
     targetIds = opts.hosts.split(",").map((s) => s.trim()).filter(Boolean);

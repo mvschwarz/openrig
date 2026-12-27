@@ -741,7 +741,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
           process.exitCode = 1;
           return;
         }
-        const ids = loaded.registry.hosts.map((h) => h.id);
+        const ids = [...loaded.registry.hosts, ...(loaded.registry.reverseHosts ?? [])].map((h) => h.id);
         if (!ids.includes(id)) {
           console.error(
             `cannot select '${id}': not a registered host id. Registered: ${ids.length > 0 ? ids.join(", ") : "(none)"}. Add it first: rig host add --id ${id} --transport <ssh|http> ... (or select 'local').`,
