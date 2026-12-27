@@ -113,6 +113,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** The unwrapped text; typed instead of `text` when the recipient is a terminal seat. */
       exactText?: string;
       urgent?: boolean;
+      /** Set by `rig send --raw`: exact keystrokes, not a message, so a refused one is never kept as a queue row. */
+      raw?: boolean;
       /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
        *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
       fromAnotherHost?: boolean;
@@ -308,13 +310,14 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       // refusal the sender or operator chose (draft_delivery refuse, an expected agent or activity, a wait, an override,
       // Enter alone) keeps its meaning. Being kept doesn't mean the message was typed or read.
       const keptPrompt = result.reason === "target_needs_input" && result.sent === false && result.inputPhase === "not_reached"
-        && result.activity?.reason !== "prompt_draft" && !result.outboxIds?.length && !result.runnerReceipt;
+        && result.activity?.state === "needs_input" && result.activity.reason !== "prompt_draft" && !result.outboxIds?.length && !result.runnerReceipt;
       const plain = !expectedIdentity && !activity && !body.submitOnly && !body.dangerouslyInteract && !body.typeWithoutChecking
-        && !body.force && !body.waitForIdleMs && !body.deliverNowOrNotAtAll && !body.deliveryId;
+        && !body.force && !body.waitForIdleMs && !body.deliverNowOrNotAtAll && !body.deliveryId && !body.raw;
       const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
       if (keptPrompt && plain && queueRepo && target && derivedActor) {
         try {
-          const item = await queueRepo.create({ sourceSession: derivedActor, destinationSession: target, body: exactText ?? text, ...sendIdentity });
+          const item = await queueRepo.create({ sourceSession: derivedActor, destinationSession: target, body: exactText ?? text,
+            ...(body.urgent === true ? { priority: "urgent" as const } : {}), ...sendIdentity });
           return c.json({ ok: true, sessionName: target, outcome: "queued", sent: false, verified: false, qitemId: item.qitemId,
             reason: result.reason, activity: result.activity,
             warning: `'${target}' is at an interactive prompt (input box busy), so nothing was typed and the prompt was not answered. The message is kept as queue row ${item.qitemId}, which the queue delivers at the seat's next turn; kept is not read.` });

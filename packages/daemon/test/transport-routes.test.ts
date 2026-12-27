@@ -699,6 +699,7 @@ describe("transport routes", () => {
       ["--type-without-checking", promptRefusal(), { dangerouslyInteract: true, typeWithoutChecking: true, reason: "operator drives the prompt" }, "orch@my-rig"],
       ["Enter alone", promptRefusal(), { submitOnly: true, expectedStagedText: "staged" }, "orch@my-rig"],
       ["a delivery id", promptRefusal(), { deliveryId: "delivery-1" }, "orch@my-rig"],
+      ["--raw keystrokes", promptRefusal(), { raw: true }, "orch@my-rig"],
     ])("keeps the refusal, and keeps nothing, for %s", async (_name, result, extra, sender) => {
       const { created, send } = keptApp({ result });
       const res = await send(extra, sender);
@@ -716,12 +717,19 @@ describe("transport routes", () => {
       ["input was attempted", promptRefusal({ inputPhase: "attempted", sent: undefined })],
       ["input was written", promptRefusal({ inputPhase: "written", sent: true })],
       ["the send already has outbox rows", promptRefusal({ outboxIds: ["outbox-1"] })],
+      ["OpenRig's own earlier message is still staged, not a prompt", promptRefusal({ activity: undefined })],
     ])("keeps nothing when %s, so it can't arrive twice", async (_name, result) => {
       const { created, send } = keptApp({ result });
       const res = await send();
       expect(res.status).toBe(409);
       expect((await res.json()).outcome).not.toBe("queued");
       expect(created).toEqual([]);
+    });
+
+    it("keeps an urgent send as an urgent queue row", async () => {
+      const { created, send } = keptApp();
+      expect((await send({ urgent: true })).status).toBe(200);
+      expect(created[0]).toMatchObject({ priority: "urgent" });
     });
 
     it("returns the original refusal, never 'kept', when the queue row can't be written", async () => {

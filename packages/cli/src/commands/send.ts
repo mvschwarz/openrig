@@ -625,6 +625,7 @@ different hosts is an error).`)
           session, text: outboundText, exactText: raw ? undefined : payload, verify: opts.verify, force: opts.force, waitForIdleMs,
           dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
           ...(opts.urgent ? { urgent: true } : {}),
+          ...(raw ? { raw: true } : {}),
           // Run by `rig send --host` over SSH for a caller on another host, which reads this receipt there.
           ...(process.env[SEND_FROM_ANOTHER_HOST_ENV] === "1" ? { fromAnotherHost: true } : {}),
         }, transportRequestOptions(waitForIdleMs));
@@ -1094,6 +1095,7 @@ async function runHttpHostSend(
     session, text: outboundText, exactText: raw ? undefined : text, verify: opts.verify, force: opts.force, waitForIdleMs,
     dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
     ...(opts.urgent ? { urgent: true } : {}),
+    ...(raw ? { raw: true } : {}),
     // The caller's conversation is on this host, not the remote's: an unsigned send's receipt there offers no queue create.
     fromAnotherHost: true,
   }, deps, { timeoutMs: (waitForIdleMs ?? 0) + SEND_RESPONSE_TIMEOUT_MS });
