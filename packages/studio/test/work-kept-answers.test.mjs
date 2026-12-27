@@ -150,3 +150,20 @@ test("the projects list: a kept list older than a day isn't served; a successful
   const next = await ask();
   assert.deepEqual(next.projects, [], "the empty list, not the removed project");
 });
+
+test("a removal whose write failed is still carried by the next write, so a later unrelated write and a reload don't bring it back", async () => {
+  const dataDir = tmp("kept-gone-"), w = { writable: () => true };
+  keptAnswers({ dataDir }, w).put("missions", "k", { ok: true, missions: ["old"] }, 1000);
+  await settle();
+  fs.chmodSync(dataDir, 0o500);   // a write that fails for a moment: the temp file can't be made
+  try {
+    keptAnswers({ dataDir }, w).put("missions", "k", { ok: true, blob: "x".repeat(KEPT_ONE_MAX_BYTES + 1) }, 2000);   // too large: removed
+    await settle();
+  } finally { fs.chmodSync(dataDir, 0o700); }
+  keptAnswers({ dataDir }, w).put("missions", "other", { ok: true, missions: ["other"] }, 3000);   // an unrelated write that succeeds
+  await settle();
+  _forgetKept();
+  const again = keptAnswers({ dataDir }, w);
+  assert.equal(again.get("missions", "k"), null, "the removed answer stays removed after the failed write, a later write and a reload");
+  assert.deepEqual(again.get("missions", "other")?.value.missions, ["other"]);
+});

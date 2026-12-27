@@ -32,7 +32,8 @@ export function keptAnswers(cfg, { writable } = {}) {
   const e = /** @type {{ data: any, timer: any, removed: Set<string> }} */ (all.get(file));
   const later = () => {
     if (e.timer) return;
-    e.timer = setTimeout(() => { e.timer = null; if (canWrite(true)) { save(file, e.data, e.removed); e.removed.clear(); } }, KEPT_WRITE_MS);
+    // A removal is forgotten only once a write has carried it to disk; a write that failed keeps it for the next write (no retry here).
+    e.timer = setTimeout(() => { e.timer = null; if (canWrite(true) && save(file, e.data, e.removed)) e.removed.clear(); }, KEPT_WRITE_MS);
     e.timer.unref?.();
   };
   return {
@@ -60,8 +61,8 @@ function load(file) {
   } catch { return empty; }
 }
 /** Merged with the file as it is now (the newer of each answer; one removed here stays removed), then under the cap (the oldest answers
- *  of either kind go first), then a temp file and a rename, so a reader never sees half a file. @param {string} file @param {any} data
- *  @param {Set<string>} removed */
+ *  of either kind go first), then a temp file and a rename, so a reader never sees half a file. Whether the rename happened.
+ *  @param {string} file @param {any} data @param {Set<string>} removed @returns {boolean} */
 function save(file, data, removed = new Set()) {
   let tmp = null;
   try {
@@ -79,7 +80,8 @@ function save(file, data, removed = new Set()) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
     fs.writeFileSync(tmp, text, { mode: 0o600 }); fs.renameSync(tmp, file); tmp = null;
-  } catch { /* a keep that can't be written is only a slower next start */ }
+    return true;
+  } catch { return false; /* a keep that can't be written is only a slower next start */ }
   finally { if (tmp) try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ } }
 }
 /** Tests: forget what's loaded (the file stays), and any pending write. */

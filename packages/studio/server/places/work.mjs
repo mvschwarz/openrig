@@ -1228,10 +1228,11 @@ export function cachedProjects(roots, now = Date.now(), scan = recordedProjects)
     const e = projectsCache.get(k) ?? {};
     if (e.inflight) return e.inflight;
     // scannedAt: when the scan that found these ids started (a failed refresh keeps the last good ids and their scannedAt; at is when
-    // this entry was last tried, for PROJECTS_MS).
+    // this entry was last tried, for PROJECTS_MS). unread: the machines unread when that scan ended, kept with its ids, so a machine
+    // read well later (by any read) doesn't make a list that misses its projects look complete.
     const started = Date.now();
-    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started }); return ids; },
-      () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now(), scannedAt: e.scannedAt ?? e.at }); return e.ids; } projectsCache.delete(k); return []; })
+    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started, unread: unreadMachines() }); return ids; },
+      () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now(), scannedAt: e.scannedAt ?? e.at, unread: e.unread ?? [] }); return e.ids; } projectsCache.delete(k); return []; })
       .finally(() => { const cur = projectsCache.get(k); if (cur) delete cur.inflight; });
     projectsCache.set(k, e);
     return e.inflight;
@@ -1731,12 +1732,17 @@ export async function handle(req, res, args) {
     for (const id of Object.keys(perMachine)) if (perMachine[id].length < 2) delete perMachine[id];
     const titles = Object.fromEntries(Object.entries(titlesOfProjects(roots)).filter(([k]) => projects.includes(k.replace(/@[^@]*$/, ""))));
     const answer = { ok: true, projects, ...(Object.keys(titles).length ? { titles } : {}), ...(machines.length ? { machines } : {}), ...(Object.keys(perMachine).length ? { perMachine } : {}) };
-    // Kept for the next start: a scan that succeeded (an empty one too, so removed projects don't come back), stamped with when that
-    // scan started. Not a scan that failed with nothing to fall back on (no entry), nor one with a machine unread (a partial list would
-    // become the next start's baseline and drop that machine's rows).
-    const scanned = projectsCache.get(pkey), unread = unreadOut();
-    if (scanned?.ids && !unread.machinesUnread) kept.put("projects", pkey, answer, scanned.scannedAt ?? Date.now());
-    return json(res, 200, { ...answer, ...unread });
+    // A machine unread now, or when the scan behind these ids ended: said with the list either way (the page keeps that machine's rows
+    // while any is said), since a later good read of the machine doesn't put its projects in a list scanned without them.
+    const scanned = projectsCache.get(pkey), now = unreadOut().machinesUnread ?? [];
+    const before = own || scanned?.ids !== projects ? [] : (scanned.unread ?? []).filter((/** @type {any} */ u) => !now.some((n) => n.id === u.id));
+    const unread = [...now, ...before];
+    // Kept for the next start: the answer of a scan that succeeded (an empty one too, so removed projects don't come back), stamped with
+    // when that scan started; a refresh that failed rewrites the last good ids with that same scannedAt. Not a scan that failed with
+    // nothing to fall back on (no entry), nor a list with a machine unread (a partial list would become the next start's baseline and
+    // drop that machine's rows).
+    if (scanned?.ids && scanned.ids === projects && !unread.length) kept.put("projects", pkey, answer, scanned.scannedAt ?? Date.now());
+    return json(res, 200, { ...answer, ...(unread.length ? { machinesUnread: unread } : {}) });
   }
 
   // Home's "Latest", the five items

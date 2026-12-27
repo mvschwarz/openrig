@@ -6,8 +6,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { handle, forgetMachineRoots, expireMachineRoots, workRoots, unreadMachines, forgetKeptRows, PAGE, _forgetMissions, setMissionsWait } from "../server/places/work.mjs";
-import hostfs, { machineBase, machinePathOf, setMachineReads, expireReads, machineDown, setReadMs, HUNG_MS, forgetReads, PER_MACHINE, throttle, keptTexts, TEXT_KEEP_MAX } from "../server/places/lib/hostfs.mjs";
+import { handle, forgetMachineRoots, expireMachineRoots, workRoots, unreadMachines, forgetKeptRows, PAGE, _forgetMissions, setMissionsWait, _forgetProjects } from "../server/places/work.mjs";
+import hostfs, { machineBase, machinePathOf, setMachineReads, expireReads, machineDown, setReadMs, HUNG_MS, forgetReads, PER_MACHINE, throttle, keptTexts, TEXT_KEEP_MAX, noteMachineRead } from "../server/places/lib/hostfs.mjs";
+import { setKeptWrite, KEPT_WRITE_MS } from "../server/places/lib/kept-answers.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 
 const dirs = [];
@@ -636,4 +637,33 @@ test("a kept text is bounded: a file over TEXT_KEEP_MAX is read again every time
     assert.equal(reads("SMALL.md"), 1, "small and unchanged: read once");
     assert.deepEqual(keptTexts(), { n: 1, bytes: small.length });
   } finally { setMachineReads(null); forgetReads(); }
+});
+
+test("a projects list scanned with a machine unread stays partial when that machine is read well later: said, and not kept for the next start", async () => {
+  const { daemon: a } = core(STATION_B, { machine: "station-a" });
+  let bDown = true;
+  const daemon = async (/** @type {string} */ u) => {
+    const url = new URL(u, "http://invented"), host = url.searchParams.get("host");
+    if (url.pathname === "/api/hosts") return { status: 200, body: { hosts: [{ id: "station-a", transport: "http", name: "Station A" }, { id: "station-b", transport: "http", name: "Station B" }] } };
+    if (host === "station-b") return bDown ? { status: 502, body: { error: "remote_read_failed", failureClass: "unreachable" } } : { status: 200, body: { roots: [] } };
+    return a(u);
+  };
+  const dataDir = data(), cfg = { daemon: "http://invented", dataDir, daemonId: "partial-scan", roots: {} }, wait = KEPT_WRITE_MS;
+  const { createMachines } = await import("../server/places/machines.mjs");
+  forgetMachineRoots(); _forgetProjects(); setKeptWrite(5);   // no earlier test's machine list, reads or projects scan
+  try {
+  await workRoots(cfg, daemon, { machines: createMachines() });   // this test's two machines (Station B out of reach)
+  const first = await get(cfg, daemon, "/projects", "join=1");
+  assert.deepEqual(first.projects, ["ops"]);
+  assert.equal(first.machinesUnread?.[0]?.id, "station-b", "the scan couldn't read Station B");
+  // Station B is read well by something else (no rescan: the scan's ids are still within their minute).
+  bDown = false; noteMachineRead("station-b", true);
+  const again = await get(cfg, daemon, "/projects", "join=1");
+  assert.deepEqual(again.projects, ["ops"], "the same ids, from the scan that missed Station B");
+  assert.equal(again.machinesUnread?.[0]?.id, "station-b", "a later good read doesn't make the partial scan's list complete");
+  await new Promise((r) => setTimeout(r, 50));   // past the keep's write wait
+  const file = path.join(dataDir, "work-kept.json");
+  const keptProjects = fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).projects ?? {}) : [];
+  assert.deepEqual(keptProjects, [], "the partial list isn't kept as the next start's baseline");
+  } finally { setKeptWrite(wait); }
 });
