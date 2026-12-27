@@ -300,11 +300,14 @@ then names the notice, and `rig whoami` names it too, so the seat can read it ag
    for the seat. If the hub refuses the close and it cannot be confirmed, the finding is taken as ordinary work.
    A finding about anything else is also taken like any other item.
 
-To answer, close the local item with your result:
+To answer, write your result to a file (not through a shell), then close the local item with it:
 
 ```bash
-rig queue update <local item> --state done --closure-reason no-follow-on --resolution "<your answer>"
+rig queue update <local item> --state done --closure-reason no-follow-on --resolution-file <that file>
 ```
+
+The file is read as written, so quotes, backticks or `$( )` in an answer stay text. `--resolution-file -` reads the
+answer from stdin.
 
 ### A file with an answer
 

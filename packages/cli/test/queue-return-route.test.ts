@@ -49,7 +49,7 @@ describe("queue create --return-route", () => {
   // The receipt's answer advice is conditional: only a person's conversation gets the answer's return when it closes a question.
   const answerLine = "If this address is the person's conversation, record their answer to a question that arrives there by closing it, with the "
     + "same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): rig queue update <id> "
-    + "--state done --closure-reason no-follow-on --resolution '<their words>'";
+    + "--state done --closure-reason no-follow-on --resolution-file <a file holding their words>";
   const routeLines = () => stderr.filter(l => l.startsWith("Return route: ") || l.startsWith("If this address is the person's conversation"));
   // The background wait: rig queue wait naming this request, which ends on new work and when someone else closes a task taken
   // or sent here (an answer given in Studio to a question this conversation claimed; a seat's answer closing this request),
