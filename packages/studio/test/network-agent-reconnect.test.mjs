@@ -37,9 +37,23 @@ test("the network agent's page: Reconnect in the head and under the box, one pre
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const page = src.slice(src.indexOf("async function networkAgent("));
   assert.match(page, /canReconnect\(a\) \? reconnectTpl\("head"\)/, "in the head's actions");
-  assert.match(page, /canReconnect\(a\) \? html`<span class="sub">\$\{reconnectTpl\("composer"\)\}<\/span>`/, "under the box");
+  assert.match(page, /canReconnect\(a\) \? html`<span class="sub">\$\{reconnectTpl\("composer"\)\}<\/span>/, "under the box");
   assert.match(page, /ctx\.api\(`\/api\/studio\/network\/\$\{encodeURIComponent\(id\)\}\/reconnect`, \{ method: "POST", body: \{\} \}\)/);
   assert.match(page, /shared\.at = 0;[\s\S]{0,80}await followRoster\(\)/, "the roster is read again now, not from the 15 s cache");
   assert.match(page, /b\.hidden = !canReconnect\(now\)/, "the buttons follow the roster");
   assert.doesNotMatch(page.slice(page.indexOf("const pressReconnect"), page.indexOf("const reconnectTpl")), /connected"|Connected/, "never says connected before the roster does");
+});
+
+test("another member's agent: the words say who runs the command; no address: no command, just when it comes back", () => {
+  assert.equal(NWORDS.bringBack("fern-builder", "Rowan"), "To bring fern-builder back with its history, Rowan pastes this to their rig's agent:");
+  assert.equal(rigSeatOf(""), ""); assert.equal(rigSeatOf(undefined), "");
+  assert.equal(NWORDS.comesBack("fern-builder"), "fern-builder comes back with its history the next time its computer connects to the network.");
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const press = src.slice(src.indexOf("const pressReconnect"), src.indexOf("const reconnectTpl"));
+  assert.match(press, /a\.owner\?\.role === "member"/, "the owner's name only for another member's agent");
+  assert.match(press, /seat \? html`<span>\$\{NWORDS\.bringBack\(name, owner\)\}/, "the paste only with an address to name");
+  assert.match(press, /: html`\$\{NWORDS\.comesBack\(name\)\}`/);
+  assert.match(press, /for \(const said of saids\)/, "the answer beside each button");
+  const page = src.slice(src.indexOf("async function networkAgent("));
+  assert.equal((page.match(/ data-net-reconnect-said hidden>/g) ?? []).length, 2, "two slots: the head's and the box's");
 });

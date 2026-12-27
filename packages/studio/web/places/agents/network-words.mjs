@@ -26,7 +26,11 @@ export const NWORDS = Object.freeze({
   reconnect: "Reconnect", reconnecting: "Reconnecting…",
   reconnectFailed: (/** @type {string} */ why) => why || "Reconnect didn't go through. Try again in a moment.",
   /** After Reconnect: nothing holds it now, so its computer's next connect brings it back, with its history. The paste for that computer's agent. */
-  bringBack: (/** @type {string} */ agent) => `To bring ${agent} back with its history, paste this to your rig's agent:`,
+  bringBack: (/** @type {string} */ agent, /** @type {string} */ owner = "") => (owner
+    ? `To bring ${agent} back with its history, ${owner} pastes this to their rig's agent:`
+    : `To bring ${agent} back with its history, paste this to your rig's agent:`),
+  /** After Reconnect, for a row with no network address to name the command by: what happens, with no paste. */
+  comesBack: (/** @type {string} */ agent) => `${agent} comes back with its history the next time its computer connects to the network.`,
   bringBackPaste: (/** @type {string} */ agent, /** @type {string} */ seat) => `Reconnect ${agent} to my OpenRig network and keep its history. Run on this computer: rig network connect ${seat}`,
   /** A read that failed after a good one: the last view, as of then. */
   // The composer when the network can't be reached: "Not sent" with its reason.

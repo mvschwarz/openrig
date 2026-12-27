@@ -1812,18 +1812,22 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // connect brings it back with its history, so the page says what to paste there, and re-reads the roster now (the chip follows it; never
   // "connected" before the roster says so). Both buttons (head, under the box) are the same action.
   const pressReconnect = async () => {
-    const btns = [...el.querySelectorAll("[data-net-reconnect]")], said = el.querySelector("[data-net-reconnect-said]");
+    // The answer shows beside each button (the head's and the box's), so a press under the box never answers off screen.
+    const btns = [...el.querySelectorAll("[data-net-reconnect]")], saids = [...el.querySelectorAll("[data-net-reconnect-said]")];
+    // Another member's agent comes back from their computer: the words say who runs the command.
+    const owner = a.owner?.role === "member" && typeof a.owner?.label === "string" ? a.owner.label : "";
+    const seat = rigSeatOf(a.address);
     for (const b of btns) { b.disabled = true; b.textContent = NWORDS.reconnecting; }
     const r = await ctx.api(`/api/studio/network/${encodeURIComponent(id)}/reconnect`, { method: "POST", body: {} });
     if (signal.aborted) return;
     if (r?.ok === true) {
       for (const b of btns) b.hidden = true;
-      if (said) { said.hidden = false; render(html`<span>${NWORDS.bringBack(name)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(name, rigSeatOf(a.address))}</code>`, said); }
+      for (const said of saids) { said.hidden = false; render(seat ? html`<span>${NWORDS.bringBack(name, owner)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(name, seat)}</code>` : html`${NWORDS.comesBack(name)}`, said); }
       const shared = netShared.get(ctx.api); if (shared) shared.at = 0;
       await followRoster().catch(() => {});
     } else {
       for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; }
-      if (said) { said.hidden = false; render(html`${NWORDS.reconnectFailed(String(r?.why ?? ""))}`, said); }
+      for (const said of saids) { said.hidden = false; render(html`${NWORDS.reconnectFailed(String(r?.why ?? ""))}`, said); }
     }
   };
   const reconnectTpl = (/** @type {string} */ where) => html`<button class="or-btn small" type="button" data-net-reconnect=${where} @click=${pressReconnect}>${NWORDS.reconnect}</button>`;
@@ -1870,7 +1874,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     return;
   }
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span>${canReconnect(a) ? html`<span class="sub">${reconnectTpl("composer")}</span>` : nothing}<span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span>${canReconnect(a) ? html`<span class="sub">${reconnectTpl("composer")}</span><span class="sub" role="status" data-net-reconnect-said hidden></span>` : nothing}<span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   const draftKey = "network-draft:" + id;
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.
