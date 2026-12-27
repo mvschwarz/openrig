@@ -54,8 +54,8 @@ export const AGENTS_MS = 15_000;        // a machine's agents are reused this lo
 export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
 // A slow machine is read again at most this often, doubling while it stays slow (no reads piling onto a struggling machine).
 export const SLOW_FIRST_MS = 30_000, SLOW_MAX_MS = 5 * 60_000;
-export const KEEP_MS = 10 * 60_000;
-export const SAVE_AT_MS = 5 * 60_000;    // the same agents read again: their saved time is written at most this often     // a machine that can't be read shows its last good agents this long, marked with when
+export const KEEP_MS = 10 * 60_000;     // a machine that can't be read shows its last good agents this long, marked with when
+export const SAVE_AT_MS = 5 * 60_000;   // the same agents read again: their saved time is written at most this often
 const MAX_MACHINES = 20, MAX_RIGS = 50, MAX_AGENTS = 300, AT_ONCE = 4;
 export const WORDS = {
   list: "Your other machines couldn't be listed just now. Check again in a moment.",
