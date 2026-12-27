@@ -623,3 +623,65 @@ it('a continuation pasted with its Enter lost, then confirmed late: the boundary
   for (let i = 0; i < 4; i++) await tick(first.e);
   expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
 });
+
+// --- 5. Review round at 6d1052d21 --------------------------------------------------------------------------------------
+
+async function continuationPastedEnterLost(f: F) {
+  const first = await compact(f); ranWithoutBoundary(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  expect(await tick(first.e)).toMatchObject({triggered: false, reason: 'no_compact_boundary'});
+  const tmux = (f.transport as unknown as {tmuxAdapter: {sendKeys: ReturnType<typeof vi.fn>}}).tmuxAdapter;
+  tmux.sendKeys.mockImplementationOnce(async () => { throw new Error('tmux went away mid-Enter'); });
+  await tick(first.e);
+  expect(continuations(f)).toHaveLength(1);
+  expect(first.e.getOwedRestore(seat)?.lastDelivery).toMatchObject({stage: 'unconfirmed_continuation', sent: true});
+  return first;
+}
+
+it('an unsent continuation whose text may be in the box: the follow-on preparation waits for an empty box, then goes with input preserved', async () => {
+  const f = fixture(); const first = await continuationPastedEnterLost(f);
+  const forgotten: string[] = [];
+  const transport = f.transport as unknown as {forgetOwnLeftover?: (session: string) => void};
+  const own = transport.forgetOwnLeftover?.bind(f.transport);
+  transport.forgetOwnLeftover = (session) => { forgotten.push(session); own?.(session); };
+  const send = vi.spyOn(f.transport, 'send');
+  // No late confirmation; past the cooldown, the same conversation at the threshold.
+  // The seat is working, so the continuation's retry can't go (send_failed).
+  f.busy(true);
+  f.advance(60 * 60_000);
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 90}))).toMatchObject({triggered: false});
+  expect(preparations(f)).toHaveLength(1);
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'unconfirmed_continuation'});
+  expect(forgotten).toEqual([]);
+  // Someone clears the box: the continuation can no longer be submitted, so the new preparation goes, preserving input.
+  f.draft('');
+  f.advance(POLL);
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 90}))).toEqual({triggered: true});
+  expect(preparations(f)).toHaveLength(2);
+  expect(forgotten).toEqual([seat]);
+  const replacement = send.mock.calls.filter(([, text]) => String(text).startsWith('OpenRig automatic compaction preparation is now required.')).at(-1);
+  expect(replacement?.[2]).toMatchObject({preserveInput: true});
+  // A restart before that preparation goes keeps the rule from its record.
+  expect(readRecord(join(dirname(first.e.getPreparationState(seat)!.mapPath), 'COMPACTION-STATE.json'))).toMatchObject({preserveInput: true});
+});
+
+it('an unsent continuation with a box that can\'t be read: no follow-on preparation, the notice stays owed', async () => {
+  const f = fixture(); const first = await continuationPastedEnterLost(f);
+  (f.transport as unknown as {capture: unknown}).capture = async () => ({ok: true, sessionName: seat, content: '', inputBox: {status: 'unknown'}});
+  f.busy(true);
+  f.advance(60 * 60_000);
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 90}))).toMatchObject({triggered: false});
+  expect(preparations(f)).toHaveLength(1);
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'unconfirmed_continuation'});
+});
+
+it('a continuation never pasted still gives way to a preparation past its cooldown, as before', async () => {
+  const f = fixture(); const first = await compact(f); ranWithoutBoundary(f);
+  f.busy(true);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  await tick(first.e);
+  f.advance(60 * 60_000);
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 90}))).toEqual({triggered: true});
+  expect(continuations(f)).toHaveLength(0);
+  expect(preparations(f)).toHaveLength(2);
+});

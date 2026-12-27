@@ -92,7 +92,10 @@ function readConversationBack(transcriptPath: string, sinceMs: number, sessionId
       // may be in the carry or the chunk before.
       if (earliest !== undefined && earliest < sinceMs) return { entries, reachedBack: true };
     }
-    return { entries, reachedBack: earliest !== undefined && earliest <= sinceMs };
+    // Read to the file's start, an entry at the write's own time is as far back as there is. Stopped at a positive byte
+    // floor, only a strictly older entry shows the read is complete: an equal-time command's boundary, written before it,
+    // can lie past the floor.
+    return { entries, reachedBack: earliest !== undefined && (earliest < sinceMs || (earliest === sinceMs && floor === 0)) };
   } catch (error) {
     return { unknown: `transcript unreadable (${(error as NodeJS.ErrnoException).code ?? "error"})` };
   } finally {

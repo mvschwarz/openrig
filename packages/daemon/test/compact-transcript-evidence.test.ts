@@ -145,3 +145,18 @@ it('a command stamped exactly at the write, with its boundary across a read chun
   const file = transcript(assistant(T0 - 60_000), b, c, tail);
   expect(since(file)).toEqual({state: 'compacted', observedAt: T0 + 90_000});
 });
+
+it('the same chunk edge at the byte cap: a command stamped exactly at the write can\'t show the read is complete, so it reads unknown', () => {
+  const CHUNK = 4 * 1024 * 1024;
+  const b = boundary(T0 + 90_000), c = command(T0);
+  const filler = (bytes: number) => {
+    const bare = JSON.stringify({type: 'assistant', pad: '', timestamp: iso(T0 + 100_000), sessionId: S});
+    return JSON.stringify({type: 'assistant', pad: 'x'.repeat(bytes - bare.length), timestamp: iso(T0 + 100_000), sessionId: S});
+  };
+  const tail = filler(CHUNK - Math.floor(b.length / 2) - (c.length + 1) - 1);
+  const file = transcript(assistant(T0 - 60_000), b, c, tail);
+  expect(since(file, {maxBytes: CHUNK}).state).toBe('unknown');
+  expect(compactBoundariesSince(file, T0, {sessionId: S, maxBytes: CHUNK})).toMatchObject({state: 'unknown'});
+  // Read from the file's start, an entry at the write's own time is as far back as there is.
+  expect(since(transcript(command(T0), assistant(T0 + 60_000)), {maxBytes: CHUNK})).toMatchObject({state: 'ran_without_boundary'});
+});

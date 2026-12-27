@@ -731,6 +731,9 @@ export interface PreparationState {
   mapUsedPercentage?: number;
   /** A record too old to resume that this attempt replaced (see `getStrandedCompaction`): its restore may have been owed. */
   supersedes?: StrandedCompaction;
+  /** #5231: this attempt followed an unsent continuation whose text may have been in the box: its request never submits
+   *  or joins what is there (it goes only into an empty box), as for an attempt replacing an owed step. */
+  preserveInput?: true;
   /** A manual attempt's latest reading of its seat showed a prompt (a permission request its preparation turn reached,
    *  say) that holds /compact: since when, and when it was last seen. `current` is false when a later reading couldn't
    *  establish the seat's state, so the prompt is an earlier observation. Cleared when a reading shows idle or work. */
@@ -1077,6 +1080,8 @@ interface CompactionRecord {
   /** #5231: the owed step this attempt took the place of (`cause: "undelivered"`), kept with the attempt so a restart
    *  before it compacts still names it. */
   supersedes?: StrandedCompaction;
+  /** #5231: the attempt's request preserves the seat's input (see PreparationAttempt.preserveInput). */
+  preserveInput?: true;
   /** #5231: the attempt ended boundary-unconfirmed and its continuation (the notice that says so) is still owed. */
   continuationOwed?: true;
   /** #5231: when the continuation went out. */
@@ -2365,7 +2370,15 @@ export class ClaudeCompactionEnforcer {
     // still unsent. When nothing follows, the notice's own outcome is the answer.
     if (continuationOwed && policy.enabled && input.usedPercentage >= policy.thresholdPercent
       && (drained.triggered || drained.reason === "send_failed" || drained.reason === "input_box_not_empty")) {
-      const next = await this.autoCompactAfterDrain(input, policy);
+      // An unsent continuation whose text may be in the box gives way only once the box reads empty (as an owed step's
+      // yield does): until then the new request's Enter could submit it. One never pasted gives way as before.
+      const reconcile = !drained.triggered && this.owedInputOutstanding(input.sessionName);
+      if (reconcile) {
+        const box = await this.inputBoxStatus(input.sessionName);
+        this.lastInputBox.set(input.sessionName, box);
+        if (box !== "empty" && box !== "likely-suggestion") return drained;
+      }
+      const next = await this.autoCompactAfterDrain(input, policy, false, reconcile);
       return next.triggered || !drained.triggered ? next : drained;
     }
     // #5231: an owed step never holds off every later preparation. Past the bound, a fresh sample of the same conversation
@@ -2375,7 +2388,7 @@ export class ClaudeCompactionEnforcer {
   }
 
   /** Everything after an owed step had its turn: the policy, the spacing windows and the preparation itself. */
-  private async autoCompactAfterDrain(input: EnforcerInput, policy: ClaudeCompactionPolicy, yielding = false): Promise<EnforcerOutcome> {
+  private async autoCompactAfterDrain(input: EnforcerInput, policy: ClaudeCompactionPolicy, yielding = false, afterUnsentInput = false): Promise<EnforcerOutcome> {
     if (input.usedPercentage == null) return { triggered: false, reason: "no_usage_data" };
     // No new automatic compaction while disabled. An already-owed stage above uses
     // drainPendingStage's existing operator-initiated manual exemption.
@@ -2439,7 +2452,9 @@ export class ClaudeCompactionEnforcer {
       const owedHolder = yielding ? this.records.get(input.sessionName) : undefined;
       const inputOutstanding = yielding && this.owedInputOutstanding(input.sessionName);
       const replaces = yielding ? this.owedStageSummary(input.sessionName) ?? undefined : undefined;
-      attempt = this.beginPreparation(input, "automatic", false, { source: "openrig" }, this.now(), replaces);
+      attempt = this.beginPreparation(input, "automatic", false, { source: "openrig" }, this.now(), replaces, afterUnsentInput);
+      // The continuation it followed is retired with it (dropOwedContinuation): no later send may submit its text.
+      if (afterUnsentInput && attempt.status !== "stopped") this.sessionTransport.forgetOwnLeftover?.(input.sessionName);
       const replacement = this.records.get(input.sessionName);
       if (owedHolder && attempt.status !== "stopped" && replacement && replacement !== owedHolder) {
         this.retireYieldedStage(input.sessionName, owedHolder, replacement, inputOutstanding);
@@ -2735,7 +2750,7 @@ export class ClaudeCompactionEnforcer {
   }
 
   private beginPreparation(input: EnforcerInput, mode: "automatic" | "manual", skipMap = false, policyActor: TerminalActor = { source: "openrig" },
-    startedAt = this.now(), replaces?: StrandedCompaction): PreparationAttempt {
+    startedAt = this.now(), replaces?: StrandedCompaction, preserveInput = false): PreparationAttempt {
     this.dropOwedContinuation(input.sessionName);
     const attemptId = randomUUID();
     this.restoreUptake.delete(input.sessionName); // a new attempt replaces the last one's uptake check
@@ -2763,6 +2778,7 @@ export class ClaudeCompactionEnforcer {
       && (replaces.sessionId == null || replaces.sessionId === (input.sessionId ?? null))) attempt.supersedes = replaces;
     else if (stranded) attempt.supersedes = strandedSummary(stranded);
     if (input.sessionId) attempt.sessionId = input.sessionId;
+    if (preserveInput) attempt.preserveInput = true;
     // A manual compaction is explicit and replaces the ended attempt at once. An automatic one keeps the gate until its
     // request goes out (deliverPreparation).
     if (mode === "manual") this.lastEnded.delete(input.sessionName);
@@ -2872,7 +2888,7 @@ export class ClaudeCompactionEnforcer {
         overflowCompactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
         usedPercentage: input.usedPercentage ?? null, sampledAt: input.sampledAt ?? null, thresholdPercent: policy.thresholdPercent,
         preCompactInstruction: policy.preCompactInstruction, preparation: attempt, constructedAt: this.now(),
-      }), { openrigNotice: true, allowDraftWhileIdle: true, ...idleGate, ...(attempt.supersedes?.cause === "undelivered" ? { preserveInput: true as const } : {}), beforeWrite: () => {
+      }), { openrigNotice: true, allowDraftWhileIdle: true, ...idleGate, ...(attempt.supersedes?.cause === "undelivered" || attempt.preserveInput ? { preserveInput: true as const } : {}), beforeWrite: () => {
         this.reconcilePreparations();
         if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.controller.signal.aborted || attempt.status === "stopped")
           throw new DeliveryGuardError("preparation_stopped", "This compaction attempt ended before preparation input.");
@@ -3540,6 +3556,7 @@ export class ClaudeCompactionEnforcer {
       preparationRoot: attempt.preparationRoot, ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
       ...(attempt.afterEnded !== undefined ? { afterEnded: attempt.afterEnded, afterEndedSessionId: attempt.afterEndedSessionId ?? null } : {}),
       ...(attempt.supersedes?.cause === "undelivered" ? { supersedes: attempt.supersedes } : {}),
+      ...(attempt.preserveInput ? { preserveInput: true as const } : {}),
       updatedAt: this.now(),
     } });
     this.persist(sessionName, attempt.attemptId, {});
@@ -3763,6 +3780,7 @@ export class ClaudeCompactionEnforcer {
         // #5231: the owed step it replaced, while the same occupant and conversation hold it.
         ...(record.supersedes?.cause === "undelivered" && record.supersedes.occupantGeneration === record.occupantGeneration
           && (record.supersedes.sessionId == null || record.supersedes.sessionId === (record.sessionId ?? null)) ? { supersedes: record.supersedes } : {}),
+        ...(record.preserveInput ? { preserveInput: true as const } : {}),
         ...(record.mode === "automatic" && record.belowSince !== undefined ? { belowSince: record.belowSince } : {}),
         ...(record.mode === "automatic" && record.afterEnded !== undefined ? { afterEnded: record.afterEnded, afterEndedSessionId: record.afterEndedSessionId ?? null } : {}),
       });
