@@ -365,12 +365,13 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   }
 
 
-  /** A failed agents read that was only slow: this Studio's wait ran out (the host's daemon() answers 503 with no body), or Core's read of
+  /** A failed agents read that was only slow: this Studio's wait ran out (the host's daemon() answers 503 with no body, marked timedOut), or Core's read of
    *  the machine timed out (its read-through: failureClass "unreachable" with "timed out" in its detail). Never when Core's own check of
    *  the machine says it's unreachable, nor for any other failure: those read as couldn't be reached. @param {any} r @param {any} m */
   function slowAnswer(r, m) {
     if (m?.reach === "unreachable") return false;
-    if ((r?.status === 503 || r?.status === 0) && (r.body === null || r.body === undefined)) return true;
+    // This Studio's own wait ran out (the host's daemon() marks a timeout): slow. A refused connection or a DNS failure isn't.
+    if ((r?.status === 503 || r?.status === 0) && (r.body === null || r.body === undefined)) return r.timedOut === true;
     return r?.status === 502 && r.body?.error === "remote_read_failed" && /\btimed out\b/.test(String(r.body?.detail ?? ""));
   }
 

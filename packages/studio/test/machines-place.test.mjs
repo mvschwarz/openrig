@@ -35,6 +35,7 @@ function fakeDaemon(state) {
     if (u.pathname === "/api/rigs/nodes" && host) {
       if (state.slow?.get(host) === "core") return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 10000ms" }, 502);
       if (state.slow?.get(host) === "studio") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      if (state.slow?.get(host) === "refused") throw new TypeError("fetch failed");
       if (state.batch === "fails") return ok({ error: "remote_read_failed", hostId: host, failureClass: "remote-error" }, 502);
       if (!state.batch) return ok({}, 404);
       const rigs = {}; for (const r of state.rigs[host] ?? []) rigs[r.rigId] = state.nodes[`${host}/${r.rigId}`] ?? [];
@@ -46,6 +47,7 @@ function fakeDaemon(state) {
       // Studio's own wait ran out (the fetch fails; the host's daemon() answers 503 with no body).
       if (state.slow?.get(host) === "core") return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 10000ms" }, 502);
       if (state.slow?.get(host) === "studio") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      if (state.slow?.get(host) === "refused") throw new TypeError("fetch failed");
       return ok(state.rigs[host] ?? []);
     }
     const nm = /^\/api\/rigs\/([^/]+)\/nodes$/.exec(u.pathname);
@@ -178,6 +180,13 @@ test("a slow machine whose load read timed out too is asked its load again with 
   assert.equal(loads(), 2, "asked again only with its agents read");
   s.t += 2 * SLOW_FIRST_MS; await look(); await settle();
   assert.equal(loads(), 2, "known: not asked again in this slow spell");
+});
+
+test("this Studio's own fetch refused (its Core restarting) reads as couldn't be reached, never slow; only its own timeout is slow", async (t) => {
+  const s = state(); s.batch = true; s.slow = new Map([["laptop", "refused"]]);
+  const { get } = await serve(t, s);
+  const a = await get("/api/places/machines/laptop/agents");
+  assert.equal(a.body.slow, undefined, "a refused fetch isn't slow"); assert.match(String(a.body.why), /couldn't be reached just now\.$/);
 });
 
 test("a slow machine never read before says it's slow, with none; a machine Core itself can't reach still says so", async (t) => {

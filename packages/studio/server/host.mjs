@@ -1211,7 +1211,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const out = { status: r.status, body: await r.json().catch(() => null) };
       if (p === "/api/network/bindings" && out.status === 200) lastBindings = { at: now(), r: out };
       return out;
-    } catch { return { status: 503, body: null }; }
+      // No answer: its own wait ran out (timedOut: a slow machine, never an unreachable one) or the fetch failed (refused, DNS).
+    } catch (e) { return { status: 503, body: null, ...(/** @type {any} */ (e)?.name === "TimeoutError" ? { timedOut: true } : {}) }; }
   };
   // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
   const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync, writeFile: fs.writeFileSync });
