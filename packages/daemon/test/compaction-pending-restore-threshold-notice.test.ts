@@ -113,6 +113,9 @@ describe("pending restore step over threshold (#5231)", () => {
       now: () => clock,
       sleep: async (ms) => { clock += ms; },
       resolveOccupantGeneration: () => "gen-1",
+      // These tests read the notice for a step still within the yield bound. Past it, a fresh reading over the threshold
+      // starts a new preparation in the step's place (compaction-owed-restore-recovery.test.ts covers both together).
+      owedStageYieldMs: 24 * 60 * 60_000,
       ...(opts?.useCompactSignal ? {
         compactSignalSince: (_session, sinceMs, gen) => signals.find((s) => s.generation === gen && s.observedAt >= sinceMs) ?? null,
       } : {}),
@@ -274,7 +277,10 @@ describe("pending restore step over threshold (#5231)", () => {
       expect(row.summary).toContain("40%");
       expect(row.body).toContain(new Date(pendingStart).toISOString());
       expect(row.body).toContain(crossSampledAt);
-      expect(row.body).toContain("No new automatic compaction starts while this restore step is pending");
+      expect(row.body).toContain("no new automatic compaction starts while it is pending, with one exception");
+      expect(row.body).toContain("Once it has waited 30 minutes since the compaction, a fresh reading over the threshold makes it eligible to be replaced by a new preparation. That happens only if the new preparation can begin");
+      expect(row.body).toContain("If it can't begin, this step stays owed and is still retried.");
+      expect(row.body).toContain("which doesn't show that this restore was done");
       expect(wakeSend).toHaveBeenCalledTimes(1);
 
       // The unfinished restore is kept and no second /compact is issued.

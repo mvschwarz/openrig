@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type Database from "better-sqlite3";
-import { COMPACTION_RECORD_FILE, formatPendingDuration, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeSettled, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
+import { COMPACTION_RECORD_FILE, formatPendingDuration, OWED_STAGE_YIELD_MS_DEFAULT, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeSettled, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
 import type { EventBus } from "./event-bus.js";
 import { isBlockerLive, REOPEN_GUARDED_STATES, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
@@ -191,7 +191,7 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
       : `Managed restore for ${sessionName}: ${thresholdSummary}${reason ? ` (${reason})` : ""}`
     : `Managed restore for ${sessionName}: ${lastDelivery.stage} ${delivered ? "delivered over an unreadable pane" : `undeliverable (${reason})`}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`;
   const thresholdNote = threshold
-    ? `This step has been pending for ${pendingText} (since ${threshold.pendingSince}), and a fresh reading from the same conversation shows context at ${threshold.usedPercentage}% against the ${threshold.thresholdPercent}% compaction threshold (sampled ${threshold.sampledAt}). No new automatic compaction starts while this restore step is pending, and OpenRig keeps retrying it on its existing polls without dropping the restore. `
+    ? `This step has been pending for ${pendingText} (since ${threshold.pendingSince}), and a fresh reading from the same conversation shows context at ${threshold.usedPercentage}% against the ${threshold.thresholdPercent}% compaction threshold (sampled ${threshold.sampledAt}). OpenRig keeps retrying it on its existing polls, and no new automatic compaction starts while it is pending, with one exception. Once it has waited ${formatPendingDuration(OWED_STAGE_YIELD_MS_DEFAULT)} since the compaction, a fresh reading over the threshold makes it eligible to be replaced by a new preparation. That happens only if the new preparation can begin: for example, the input box must hold nothing this step may have left unsent, the seat's occupant must be readable, and the new attempt's record must save. If it can't begin, this step stays owed and is still retried. A new preparation names this restore map for the agent to carry forward, which doesn't show that this restore was done, and it closes this notice. `
     : "";
   const possibleWriteHold = lastDelivery.reason === "input_box_not_empty"
     ? "This step waits because this attempt's /compact may be waiting unsubmitted in the input box, where Enter could submit it; inspect the pane and clear or submit that text so the next poll can retry this restore step. If the box can't be read, cancel and restore by hand using the route below. "

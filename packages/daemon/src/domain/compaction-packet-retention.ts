@@ -128,3 +128,37 @@ export function claimRestorePacket(input: {
     release: retention.releaseCommand({ session: outcome.session, jobId: outcome.jobId, claimId: outcome.claimId, attemptId: input.attemptId, occupant }),
   };
 }
+
+/**
+ * #5231: release the claim the enforcer took for an attempt's restore request, when that request is superseded before it
+ * was written to the seat: nobody will run its release command, and an open claim keeps the packet from cleanup. The claim
+ * is found the way claimRestorePacket finds it (the same attempt and occupant get their claim back), then released. Best
+ * effort: anything that can't be read or released is left as it is.
+ */
+export function releaseRestorePacketClaim(input: {
+  openrigHome: string;
+  sessionName: string;
+  attemptId: string | null;
+  occupantGeneration: string | null;
+}): "released" | "none" | "unknown" {
+  const retention = packetRetention();
+  if (!retention || !input.attemptId) return "unknown";
+  const session = sanitizeKey(input.sessionName);
+  const occupant = `${input.sessionName}#${input.occupantGeneration ?? "unknown"}`;
+  const base = { home: input.openrigHome, attemptId: input.attemptId, occupant, reader: "enforcer" };
+  try {
+    let marker: Record<string, unknown> | null = null;
+    try {
+      marker = JSON.parse(fs.readFileSync(path.join(input.openrigHome, "compaction", "restore-pending", `${session}.json`), "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return "unknown";
+    }
+    const outcome = marker && typeof marker === "object" ? retention.claimForMarker({ ...base, marker }) : retention.claimLatest({ ...base, session });
+    if (!outcome || !outcome.ok) return "none";
+    const released = retention.releaseClaim({ home: input.openrigHome, session: outcome.session, jobId: outcome.jobId,
+      claimId: outcome.claimId, attemptId: input.attemptId, occupant });
+    return released.ok ? "released" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}

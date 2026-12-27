@@ -4,7 +4,7 @@ import {afterEach, expect, it} from 'vitest';
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {compactEvidenceSince} from '../src/domain/compact-transcript-evidence.js';
+import {compactBoundariesSince, compactEvidenceSince} from '../src/domain/compact-transcript-evidence.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, {recursive: true, force: true}); });
@@ -88,4 +88,75 @@ it('no transcript, a file that cannot be read, or no conversation id is unknown'
 it('a malformed line is skipped, not fatal', () => {
   const file = transcript(assistant(T0 - 60_000), '{not json', boundary(T0 + 95_000), command(T0 + 5_000));
   expect(since(file)).toEqual({state: 'compacted', observedAt: T0 + 95_000});
+});
+
+// Multi-GB transcripts: the read goes back in chunks until it reaches the /compact write, up to its cap, so a compaction
+// followed by a long stretch of output, or by one very long line (a large tool result), is still found. A read that can't
+// reach back within the cap stays unknown.
+const bulk = (ms: number, bytes: number) => JSON.stringify({type: 'user', message: {role: 'user', content: [{type: 'tool_result', tool_use_id: 'big', content: 'x'.repeat(bytes)}]}, timestamp: iso(ms), sessionId: S});
+
+it('a compaction followed by more output than one chunk holds is found: compacted, not unknown', () => {
+  const later = Array.from({length: 12}, (_, i) => bulk(T0 + 100_000 + i, 1024 * 1024));
+  const file = transcript(assistant(T0 - 60_000), boundary(T0 + 90_000), command(T0 + 5_000), ...later);
+  expect(since(file)).toEqual({state: 'compacted', observedAt: T0 + 90_000});
+});
+
+it('one line longer than a chunk between the write and the boundary is read whole: compacted', () => {
+  const file = transcript(assistant(T0 - 60_000), bulk(T0 + 2_000, 20 * 1024 * 1024), boundary(T0 + 90_000), command(T0 + 5_000));
+  expect(since(file)).toEqual({state: 'compacted', observedAt: T0 + 90_000});
+});
+
+it('a long stretch with no boundary that reaches back to the write: not_run', () => {
+  const later = Array.from({length: 12}, (_, i) => bulk(T0 + 100_000 + i, 1024 * 1024));
+  const file = transcript(assistant(T0 - 60_000), ...later);
+  expect(since(file)).toEqual({state: 'not_run'});
+});
+
+it('a stretch longer than the cap stays unknown', () => {
+  const later = Array.from({length: 12}, (_, i) => bulk(T0 + 100_000 + i, 1024 * 1024));
+  const file = transcript(assistant(T0 - 60_000), boundary(T0 + 90_000), command(T0 + 5_000), ...later);
+  expect(since(file, {maxBytes: 6 * 1024 * 1024}).state).toBe('unknown');
+});
+
+it('compactBoundariesSince lists every compaction of this conversation after a time, manual and automatic', () => {
+  const file = transcript(assistant(T0 - 60_000), boundary(T0 - 30_000), boundary(T0 + 90_000), command(T0 + 5_000),
+    assistant(T0 + 200_000), boundary(T0 + 600_000, S, 'auto'), boundary(T0 + 700_000, 'conversation-two'), boundary(T0 + 900_000, S, 'auto'));
+  expect(compactBoundariesSince(file, T0, {sessionId: S})).toEqual({state: 'read', boundaries: [
+    {at: T0 + 90_000, trigger: 'manual'}, {at: T0 + 600_000, trigger: 'auto'}, {at: T0 + 900_000, trigger: 'auto'}]});
+});
+
+it('compactBoundariesSince is unknown, never a count, when the read does not reach back or the file cannot be read', () => {
+  const later = Array.from({length: 12}, (_, i) => bulk(T0 + 100_000 + i, 1024 * 1024));
+  const file = transcript(assistant(T0 - 60_000), boundary(T0 + 90_000), ...later);
+  expect(compactBoundariesSince(file, T0, {sessionId: S, maxBytes: 6 * 1024 * 1024}).state).toBe('unknown');
+  expect(compactBoundariesSince(join(tmpdir(), 'no-such-session.jsonl'), T0, {sessionId: S}).state).toBe('unknown');
+  expect(compactBoundariesSince(file, T0, {sessionId: null}).state).toBe('unknown');
+});
+
+it('a command stamped exactly at the write, with its boundary across a read chunk\'s edge: the read goes on to the boundary', () => {
+  const CHUNK = 4 * 1024 * 1024;
+  const b = boundary(T0 + 90_000), c = command(T0);
+  const filler = (bytes: number) => {
+    const bare = JSON.stringify({type: 'assistant', pad: '', timestamp: iso(T0 + 100_000), sessionId: S});
+    return JSON.stringify({type: 'assistant', pad: 'x'.repeat(bytes - bare.length), timestamp: iso(T0 + 100_000), sessionId: S});
+  };
+  // The last chunk starts in the middle of the boundary's line: it holds the command and what follows, nothing older.
+  const tail = filler(CHUNK - Math.floor(b.length / 2) - (c.length + 1) - 1);
+  const file = transcript(assistant(T0 - 60_000), b, c, tail);
+  expect(since(file)).toEqual({state: 'compacted', observedAt: T0 + 90_000});
+});
+
+it('the same chunk edge at the byte cap: a command stamped exactly at the write can\'t show the read is complete, so it reads unknown', () => {
+  const CHUNK = 4 * 1024 * 1024;
+  const b = boundary(T0 + 90_000), c = command(T0);
+  const filler = (bytes: number) => {
+    const bare = JSON.stringify({type: 'assistant', pad: '', timestamp: iso(T0 + 100_000), sessionId: S});
+    return JSON.stringify({type: 'assistant', pad: 'x'.repeat(bytes - bare.length), timestamp: iso(T0 + 100_000), sessionId: S});
+  };
+  const tail = filler(CHUNK - Math.floor(b.length / 2) - (c.length + 1) - 1);
+  const file = transcript(assistant(T0 - 60_000), b, c, tail);
+  expect(since(file, {maxBytes: CHUNK}).state).toBe('unknown');
+  expect(compactBoundariesSince(file, T0, {sessionId: S, maxBytes: CHUNK})).toMatchObject({state: 'unknown'});
+  // Read from the file's start, an entry at the write's own time is as far back as there is.
+  expect(since(transcript(command(T0), assistant(T0 + 60_000)), {maxBytes: CHUNK})).toMatchObject({state: 'ran_without_boundary'});
 });

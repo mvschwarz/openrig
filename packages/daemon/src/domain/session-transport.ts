@@ -2738,6 +2738,8 @@ export class SessionTransport {
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
    *  draft. Process memory only: after a daemon restart, such text is unattributed. */
   private readonly ownLeftovers = new Map<string, { occupant: string | null; text: string; pastedAt: number }>();
+  /** Own-paste drops whose caller's cleanup hasn't ended, by seat name: the paste time they drop up to. */
+  private readonly pendingOwnDrops = new Map<string, number>();
   // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
@@ -2828,6 +2830,7 @@ export class SessionTransport {
     rotation: ClaudeResumeRotation | null;
     communityHarness: string | null;
   } {
+    const requested = sessionName;
     sessionName = physicalSessionName(this.db, sessionName);
     // One existing statement; P2 reads the binding columns it already joins plus the
     // same current-occupant subselect the delivery guard uses. No extra query.
@@ -2853,6 +2856,12 @@ export class SessionTransport {
       LIMIT 1
     `).get(sessionName) as SessionMetaRow | undefined;
 
+    // #5231: a drop of OpenRig's own paste record that couldn't resolve this seat earlier applies now that it does,
+    // before the caller (a send among them) can use the record.
+    if (this.pendingOwnDrops.size > 0 && row?.node_id) {
+      this.dropPendingOwnLeftover(requested, row.node_id);
+      this.dropPendingOwnLeftover(sessionName, row.node_id);
+    }
     return {
       runtime: row?.runtime ?? null,
       communityHarness: communityHarnessOf(row?.community_harness, row?.runtime),
@@ -5310,6 +5319,40 @@ export class SessionTransport {
     } catch {
       return "other";
     }
+  }
+
+  /** A caller that knows its earlier paste to this seat is gone, or must never be submitted, drops OpenRig's record of it.
+   *  False when the seat's node couldn't be read, from the seat's record or the delivery guard: nothing was dropped, and
+   *  the caller keeps the cleanup to retry. */
+  forgetOwnLeftover(sessionName: string): boolean {
+    // One cleanup, from its first call to the call that returns true, with the first call's time as its bound. Until that
+    // call it stays pending: any operation that resolves the seat meanwhile (getSessionMeta; the guard's own lookups)
+    // applies it before a send can use the record, and keeps it. Only pastes made up to the bound are dropped, so a
+    // paste a later delivery records meanwhile keeps its claim, through every application and the caller's own retry.
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (!this.pendingOwnDrops.has(sessionName)) {
+      this.pendingOwnDrops.set(sessionName, this.now().getTime());
+      guard?.forgetLeftoverWhenResolved?.(sessionName, Date.now());
+    }
+    let nodeId: string | null | undefined;
+    try { nodeId = this.getSessionMeta(sessionName).nodeId; } catch { nodeId = undefined; }
+    // The guard's lookup applies its own pending drop; one the guard can't resolve now applies at its next lookup.
+    try { const target = guard?.maybeTarget(sessionName); nodeId ??= target?.nodeId; } catch { /* stays pending */ }
+    if (!nodeId) return false;
+    this.dropPendingOwnLeftover(sessionName, nodeId);
+    // The caller's cleanup ends here. The guard ends its part once it has applied it (now, or at its next lookup).
+    this.pendingOwnDrops.delete(sessionName);
+    try { guard?.settleLeftoverDrop?.(sessionName); } catch { /* applied at the guard's next lookup */ }
+    return true;
+  }
+
+  /** Applies a pending drop of OpenRig's own paste record for this seat name (forgetOwnLeftover), up to its bound. It
+   *  stays pending until its caller's cleanup ends: applying it again drops nothing newer than the bound. */
+  private dropPendingOwnLeftover(name: string, nodeId: string): void {
+    const before = this.pendingOwnDrops.get(name);
+    if (before === undefined) return;
+    const left = this.ownLeftovers.get(nodeId);
+    if (left && left.pastedAt <= before) this.ownLeftovers.delete(nodeId);
   }
 
   private invalidateStaleOwnLeftover(nodeId: string | null | undefined): void {
