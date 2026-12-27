@@ -184,6 +184,8 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.capturePaneContent(SESSION, 30, { escapeSequences: true });
   await a.capturePaneScreen(SESSION);
   await a.getPaneCursorPosition(SESSION);
+  await a.getPaneScreenState(SESSION);   // what a joining viewer's seed carries beside the capture
+  await a.listSizingClients(SESSION);   // the clients sizing reads (a native client taking a held fit)
   await a.setSessionOption(SESSION, "@openrig-x", "a b'c");
   await a.setServerOption("copy-command", "pbcopy -x 'y'");
   await a.showServerOption("copy-command");
