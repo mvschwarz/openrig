@@ -27,6 +27,10 @@ const MAX_OUTPUT_BUFFER = 64 * 1024;
 const DEFAULT_LIVENESS_MS = 2000;
 /** Upper bound on a viewer's scroll-back offset in lines; tmux returns no more than its history anyway. */
 const MAX_SCROLL_OFFSET = 1_000_000;
+/** How far back Find reads, in lines above the live screen (the found frame says how many it really searched). */
+export const FIND_LINES = 10_000;
+/** Escape sequences (CSI, OSC, and the two-byte ones) taken out of a captured line before Find matches it, so colour never splits a word. */
+const ESCAPES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 
 /**
  * Bounded size of the broker-owned recent-output history ring (AC-5 / FR-4).
@@ -62,6 +66,10 @@ export interface TerminalSubscriber {
   /** Present only for a viewer that asked for geometry: where its scroll-back landed, in lines above the live bottom (0: live again), and
    *  whether that's the top of the history, so a page counting wheel turns can't run past what there is. */
   scrolled?(offset: number, top: boolean): void;
+  /** Present only for a viewer that asked for geometry: what its Find found. total: matching lines (0: none); index: which one it's on,
+   *  newest first; offset: where its view now sits, in lines above the live bottom; row: the match's row in that view (-1: none);
+   *  searched: how many lines were read (0: the pane couldn't be read). */
+  found?(result: { total: number; index: number; offset: number; row: number; searched: number }): void;
 }
 
 /** The reasons the daemon's own screen reader gives for a menu waiting on the person: a question's choices, a permission, a hook's
@@ -651,6 +659,45 @@ export class TerminalSessionBroker {
       // Where it landed: the offset asked for, or less at the top of the history (the window then starts at its first line).
       const landed = Math.max(0, lines.length - firstRow - window.length);
       sub.scrolled?.(landed, firstRow === 0);
+    } catch { /* dead subscriber */ }
+  }
+
+  /**
+   * Find `text` (case-insensitive, colour ignored) in the pane's last FIND_LINES lines of history and its live screen, and show this viewer
+   * the `index`th matching line, newest first (wrapping either way), with the match mid-view where it can be. Read-only on the pane, through
+   * the same per-viewer window scroll() paints: only this viewer moves. A match on the live screen takes the viewer back to live.
+   */
+  async find(sub: TerminalSubscriber, text: string, index: number): Promise<void> {
+    if (this.torndown || !this.subscribers.has(sub) || !sub.found) return;
+    const needle = String(text).slice(0, 200).toLowerCase();
+    if (!needle.trim()) return;
+    const seq = ++this.scrollCount;
+    this.scrollSeq.set(sub, seq);
+    const current = () => this.scrollSeq.get(sub) === seq;
+    let content: string | null = null;
+    try { content = await this.tmux.capturePaneContent(this.sessionName, FIND_LINES + this.rows, { escapeSequences: true }); } catch { content = null; }
+    if (!current() || !this.subscribers.has(sub)) return;
+    const none = (searched: number) => { try { sub.found?.({ total: 0, index: 0, offset: 0, row: -1, searched }); } catch { /* closed */ } };
+    if (content === null) { none(0); return; }
+    const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    const hits: number[] = [];
+    for (let i = lines.length - 1; i >= 0; i--) if (lines[i]!.replace(ESCAPES, "").toLowerCase().includes(needle)) hits.push(i);
+    if (hits.length === 0) { none(lines.length); return; }
+    const k = ((Math.floor(Number(index) || 0) % hits.length) + hits.length) % hits.length, at = hits[k]!;
+    const firstRow = Math.max(0, Math.min(lines.length - this.rows, at - Math.floor(this.rows / 2)));
+    const offset = Math.max(0, lines.length - (firstRow + this.rows));
+    if (offset === 0) {
+      await this.scroll(sub, 0);
+      try { sub.found?.({ total: hits.length, index: k, offset: 0, row: at - Math.max(0, lines.length - this.rows), searched: lines.length }); } catch { /* closed */ }
+      return;
+    }
+    this.scrollOffsets.set(sub, offset);
+    const window = lines.slice(firstRow, firstRow + this.rows);
+    try {
+      sub.send(screenSnapshotEscape(window.join("\n"), null, lines.slice(0, firstRow).join("\n")));
+      sub.scrolled?.(offset, firstRow === 0);
+      sub.found?.({ total: hits.length, index: k, offset, row: at - firstRow, searched: lines.length });
     } catch { /* dead subscriber */ }
   }
 

@@ -60,7 +60,7 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
     if (off !== true) { told = false; return true; }
     let type: unknown;
     try { type = (JSON.parse(data) as { type?: unknown } | null)?.type; } catch { type = undefined; }
-    if (type === "scroll") return true;
+    if (type === "scroll" || type === "find") return true;
     if ((type === "keys" || type === "text") && !told) {
       told = true;
       try { client?.send(`\r\n${TYPING_OFF_LINE}\r\n`); } catch { /* closed socket */ }
@@ -289,6 +289,9 @@ export function registerTerminalWs(
             // offset = lines above the live bottom; 0 = live. Per-connection so each
             // viewer scrolls independently (read-only on the shared pane).
             if (subscriber) await target.scroll(subscriber, msg.offset);
+          } else if (msg.type === "find" && typeof msg.text === "string") {
+            // Find in the pane's history: read-only, this viewer's view only (the broker scrolls it to the match and says what it found).
+            if (subscriber) await target.find(subscriber, msg.text, typeof msg.index === "number" ? msg.index : 0);
           }
           // FR-7: there is intentionally NO resize branch. The broker owns the
           // fixed canonical geometry; a client-driven resize is ignored so
@@ -335,6 +338,10 @@ export function registerTerminalWs(
             // Where this viewer's scroll-back landed (lines above the live bottom, and whether that's the top of the history).
             sub.scrolled = (offset: number, top: boolean) => {
               try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "scroll", offset, top }))); } catch { /* closed socket */ }
+            };
+            // What this viewer's Find found, on the same channel.
+            sub.found = (result) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "found", ...result }))); } catch { /* closed socket */ }
             };
           }
           subscriber = sub;

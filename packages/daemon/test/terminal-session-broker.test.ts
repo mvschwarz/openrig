@@ -7,6 +7,7 @@ import {
   screenSnapshotEscape,
   cursorPositionEscape,
   takesSize,
+  FIND_LINES,
   type BrokerTmux,
   type TerminalSubscriber,
 } from "../src/terminal/TerminalSessionBroker.js";
@@ -1122,6 +1123,66 @@ describe("terminal snapshot styling (#2598)", () => {
 // pane-global copy-mode (which would freeze every viewer). A scrolled subscriber is
 // painted a static history window and SKIPPED by the live fanout until it returns to
 // the bottom (offset 0), where it repaints the live screen and rejoins the fanout.
+describe("TerminalSessionBroker - Find in the pane's history", () => {
+  type Found = { total: number; index: number; offset: number; row: number; searched: number };
+  // Real tmux: `capture-pane -S -N` ends at the live bottom with ~N history lines above the screen. L1..L60, L60 the live bottom.
+  const BUF = Array.from({ length: 60 }, (_, i) => (i === 9 ? "an \x1b[1mErr\x1b[0mor at L10" : i === 29 ? "error at L30" : i === 58 ? "error at L59" : `L${i + 1}`));
+  const ROWS = 5;
+  const tmuxFor = (buf: string[] | null) => makeTmux({
+    capturePaneContent: vi.fn(async (_n: string, n: number) => (buf ? buf.slice(buf.length - Math.min(buf.length, n + ROWS)).join("\n") : null)),
+    capturePaneScreen: async () => (buf ? buf.slice(-ROWS).join("\n") : null),
+  });
+  const viewer = () => {
+    const found: Found[] = [], scrolled: Array<[number, boolean]> = [];
+    return { found, scrolled, sub: { ...makeSub(), geometry: () => {}, scrolled: (o: number, t: boolean) => { scrolled.push([o, t]); }, found: (f: Found) => { found.push(f); } } };
+  };
+
+  it("finds lines newest first, case-insensitive and through colour, reads FIND_LINES back, and says how far it searched", async () => {
+    const tmux = tmuxFor(BUF);
+    const broker = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    await broker.find(v.sub, "ERROR", 1);
+    expect(tmux.capturePaneContent).toHaveBeenLastCalledWith("dev@rig", FIND_LINES + ROWS, { escapeSequences: true });
+    // Matches, newest first: L59 (on the live screen), L30, L10 (its "Err" in bold). Index 1 is L30, drawn mid-window.
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 1, offset: 28, row: 2, searched: 60 });
+    const painted = v.sub.received.at(-1)!;
+    expect(painted).toContain("\x1b[3;1Herror at L30");
+    expect(painted).toContain("\x1b[1;1HL28");
+    expect(painted).not.toContain("L33");
+    expect(v.scrolled.at(-1)).toEqual([28, false]);
+  });
+
+  it("Next past the oldest match wraps to the newest; one on the live screen goes back to live", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", tmuxFor(BUF), { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    await broker.find(v.sub, "error", 2);
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 2, offset: 48, row: 2, searched: 60 });   // L10, mid-window (L8..L12)
+    await broker.find(v.sub, "error", 3);
+    // Wrapped to index 0: L59 is on the live screen, so this viewer goes live and the row is on the screen (L56..L60, row 3).
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 0, offset: 0, row: 3, searched: 60 });
+    expect(v.scrolled.at(-1)).toEqual([0, false]);
+    await broker.find(v.sub, "error", -1);
+    expect(v.found.at(-1)).toMatchObject({ index: 2 });
+  });
+
+  it("no match says how many lines were searched; an unreadable pane says none; empty words do nothing", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", tmuxFor(BUF), { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    await broker.find(v.sub, "nowhere", 0);
+    expect(v.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 60 });
+    await broker.find(v.sub, "   ", 0);
+    expect(v.found.length).toBe(1);
+    const gone = track(new TerminalSessionBroker("dev@rig", tmuxFor(null), { pollMs: 10, rows: ROWS }));
+    const w = viewer();
+    await gone.attach(w.sub);
+    await gone.find(w.sub, "error", 0);
+    expect(w.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 0 });
+  });
+});
+
 describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", () => {
   it("a geometry viewer hears where its scroll-back landed: the offset, or less at the top of the history; 0 back at live", async () => {
     const BUF = Array.from({ length: 20 }, (_, i) => `L${i + 1}`);
