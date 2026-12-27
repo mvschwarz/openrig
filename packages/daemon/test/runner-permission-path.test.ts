@@ -136,6 +136,95 @@ function fixture(options: { policy?: string; owner?: string | null; guest?: bool
     permits, relaunch: () => occupy(runner.id, SEAT, "handover") };
 }
 
+describe("#5352 permission request failures", () => {
+  const privateDetail = "synthetic-policy-and-environment-do-not-log";
+  const failRead = (f: ReturnType<typeof fixture>) => vi.spyOn(f.rigs, "getEffectiveSeatEnv")
+    .mockImplementation(() => { throw new Error(privateDetail); });
+
+  it.each(["a".repeat(64), "", "invalid", null, 7, {}])("refuses a failed policy read with a carried digest %j", async policyDigest => {
+    const f = fixture();
+    const policyRead = failRead(f), log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await f.submitResponse({ policyDigest });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, code: "denied_by_seat", refusalSource: "policy" });
+      expect(policyRead).toHaveBeenCalledOnce();
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(0);
+      expect(log).toHaveBeenCalled();
+      expect(log.mock.calls.flat().map(String).join("\n")).not.toContain(privateDetail);
+    } finally { policyRead.mockRestore(); log.mockRestore(); }
+  });
+
+  it("opens one ordinary ask without a digest after a failed policy read and keeps the person's answer", async () => {
+    const f = fixture();
+    const policyRead = failRead(f), log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await f.submitResponse();
+      expect(response.status).toBe(200);
+      const submitted = { body: await response.json() };
+      expect(submitted.body).toMatchObject({ ok: true, created: true, policyReadFailed: true });
+      const askId = String(submitted.body.askId);
+      expect(f.queueRepo.getById(askId)).toMatchObject({ state: "pending", destinationSession: PERSON });
+      expect(await f.submit()).toMatchObject({ status: 200, body: { askId, created: false, policyReadFailed: true } });
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(1);
+      expect(await f.answer(askId, { optionId: "reject" })).toMatchObject({ status: 200 });
+      expect(await f.read(askId)).toMatchObject({ body: { state: "answered", optionId: "reject" } });
+      expect(log).toHaveBeenCalled();
+      expect(log.mock.calls.flat().map(String).join("\n")).not.toContain(privateDetail);
+      expect(JSON.stringify(submitted.body)).not.toContain(privateDetail);
+    } finally { policyRead.mockRestore(); log.mockRestore(); }
+  });
+
+  it.each([true, false])("keeps the no-person offered-option check after a failed read (allow offered: %s)", async allow => {
+    const f = fixture({ owner: null, people: [] });
+    const policyRead = failRead(f), log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await f.submitResponse(allow ? {} : { options: [OPTIONS[2]] });
+      expect(response.status).toBe(allow ? 200 : 422);
+      expect(await response.json()).toMatchObject(allow
+        ? { state: "permitted", optionId: "allow", policyReadFailed: true }
+        : { ok: false, code: "options_unsupported", policyReadFailed: true });
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(0);
+      expect(f.permits()).toHaveLength(allow ? 1 : 0);
+    } finally { policyRead.mockRestore(); log.mockRestore(); }
+  });
+
+  it("still refuses a selected policy read successfully when the digest is missing", async () => {
+    const f = fixture({ policy: JSON.stringify({ version: 1, rules: [] }) });
+    const response = await f.submit();
+    expect(response).toMatchObject({ status: 409, body: { code: "denied_by_seat", refusalSource: "policy" } });
+    expect(response.body).not.toHaveProperty("policyReadFailed");
+    expect(f.queueRepo.list({ limit: 100 })).toHaveLength(0);
+  });
+
+  it("keeps explicit deny ahead of a policy read failure", async () => {
+    const f = fixture({ owner: "deny" });
+    const policyRead = failRead(f);
+    try {
+      const response = await f.submit();
+      expect(response).toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+      expect(response.body).not.toHaveProperty("policyReadFailed");
+      expect(policyRead).not.toHaveBeenCalled();
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(0);
+    } finally { policyRead.mockRestore(); }
+  });
+
+  it("does not claim an ask was delivered when its own creation fails after failed cleanup", async () => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    const cleanup = vi.spyOn(f.queueRepo, "update").mockImplementation(() => { throw new Error("cleanup failed"); });
+    const create = vi.spyOn(f.queueRepo, "create").mockRejectedValue(new Error("current ask failed"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await f.submitResponse({ requestId: "new-ask-failed" })).status).toBe(500);
+      expect(create).toHaveBeenCalledOnce();
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(1);
+      expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+    } finally { cleanup.mockRestore(); create.mockRestore(); log.mockRestore(); }
+  });
+});
+
 describe("a runner seat's answered permission path", () => {
   it("an unselected default permit leaves its predecessor's pending ask unchanged", async () => {
     const f = fixture();
@@ -186,7 +275,7 @@ describe("a runner seat's answered permission path", () => {
     } finally { cleanup.mockRestore(); log.mockRestore(); }
   });
 
-  it("keeps the existing unselected human-ask error when predecessor cleanup fails", async () => {
+  it("opens the current human ask even when predecessor cleanup fails", async () => {
     const f = fixture();
     const previous = String((await f.submit()).body.askId);
     f.relaunch();
@@ -194,10 +283,17 @@ describe("a runner seat's answered permission path", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const response = await f.submitResponse({ requestId: "successor-unselected-cleanup-failed" });
-      expect(response.status).toBe(500);
+      expect(response.status).toBe(200);
+      const current = await response.json();
+      expect(current).toMatchObject({ ok: true, created: true });
       expect(cleanup).toHaveBeenCalledOnce();
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(SEAT), expect.any(Error));
       expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
-      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(1);
+      expect(f.queueRepo.getById(current.askId)).toMatchObject({ state: "pending", destinationSession: PERSON,
+        humanQuestions: [{ id: "permission", options: OPTIONS.map(o => expect.objectContaining({ id: o.optionId })) }] });
+      expect(await f.submit({ requestId: "successor-unselected-cleanup-failed" })).toMatchObject({ status: 200,
+        body: { ok: true, askId: current.askId, created: false } });
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(2);
     } finally { cleanup.mockRestore(); log.mockRestore(); }
   });
 
