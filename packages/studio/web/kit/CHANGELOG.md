@@ -1,5 +1,11 @@
 # OpenRig UI kit: changelog
 
+## 1.36.7 (2026-12-27)
+
+- **With narrow-headless, Escape gives focus back to the button that opened the folded sidebar (openrig-shell.mjs):** the header isn't drawn
+  then, so its menu button can't take focus; the consumer's own button (an open app's ☰) does. With the header drawn (narrow-menu), the
+  header's menu, as before.
+
 ## 1.36.6 (2026-12-27)
 
 - **A copy button can say its own words (`copy.mjs`):** a `data-copy-said` attribute on the button replaces the default "Copied" line it

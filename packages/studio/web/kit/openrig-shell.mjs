@@ -440,7 +440,12 @@ export class OpenRigShell extends Base {
       if (e.key !== "Escape" || e.defaultPrevented) return;   // a key the page already handled (a dialog, a menu) never also folds the rail
       if (this.placesOpen) { this.closePlaces("escape"); this._el.sw.focus(); return; }
       if (this.hasAttribute("more-open")) { this.toggleMore(false); this._el.more.focus(); return; }
-      if (this.hasAttribute("narrow") && this.hasAttribute("rail-open")) { this.toggleRail(false); this._el.menu.focus(); }
+      // Back to what opened it: the header's menu, or, with no header drawn (narrow-headless), the consumer's own button that called
+      // toggleRail() (1.36.7), so focus never lands on a button nobody can see.
+      if (this.hasAttribute("narrow") && this.hasAttribute("rail-open")) {
+        const back = this.hasAttribute("narrow-headless") && this._railOpener?.isConnected ? this._railOpener : this._el.menu;
+        this.toggleRail(false); back.focus();
+      }
     };
     $.sw.addEventListener("click", () => (this.placesOpen ? this.closePlaces("toggle") : this.openPlaces()));
     $.menu.addEventListener("click", () => this.toggleRail());
@@ -521,6 +526,8 @@ export class OpenRigShell extends Base {
   toggleRail(force) {
     const open = force === undefined ? !this.hasAttribute("rail-open") : !!force;
     if (open && !this._railFolds()) return;
+    // The element that had focus when it opened (the consumer's ☰ under narrow-headless): Escape gives focus back to it.
+    if (open && !this.hasAttribute("rail-open")) this._railOpener = /** @type {HTMLElement | null} */ (globalThis.document?.activeElement ?? null);
     this.toggleAttribute("rail-open", open);
   }
   // The narrow bar's More sheet: only narrow, and only when some sections didn't fit the bar.
