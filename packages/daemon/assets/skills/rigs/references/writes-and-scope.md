@@ -23,15 +23,28 @@ Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
 in plain words, in setup's one message ("OpenRig's own helper agents work without asking you each time"), before you
 start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
-OpenRig's README). If they'd rather approve more themselves, a per-seat choice selects different native permission
+OpenRig's README). A rule about particular actions, such as "ask me before deletes, pushes, publishing, files outside
+~/project or the network", is an approval rule ("Asked first, or kept inside", below), not a choice to approve every
+step: keep OpenRig's helpers on this default, and carry the rule to the operator as it is, not as a Manual choice. If they
+want a Claude Code seat to stop at those actions itself, `rig seat set-permissions <seat> --rules <file> --reason "<why>"`
+with an ask list, such as `{"ask": ["Bash(rm *)", "Bash(git push *)", "Bash(npm publish *)"]}`, keeps the seat on its
+default and has Claude Code ask before each of those commands (one written another way, such as `git -C <dir> push`,
+doesn't match); the file replaces the seat's recorded rules, so include any it already has. If they'd rather approve each step
+themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
-The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,
+Say what that costs before you set it: under a chosen mode the default's allowances don't apply, so in Manual a seat
+asks before most commands and edits, OpenRig's own housekeeping included, which can mean dozens of prompts before the
+team's first result. Recommend the default unless they ask for Manual; if they do, set it. The kernel's seats start once
+with the default, so start OpenRig the usual way and set the choice once they exist (for a new team, the operator sets it before
+the team first starts), not by skipping the kernel (`--no-kernel`) or by starting it or a team from copied specs. A
+choice applies from that seat's next launch, or at once, on their yes, with
+`rig seat launch <seat> --fresh --stop --reason "<why>"`, which starts the seat again in a new conversation. For a Claude Code seat,
 `rig seat set-permissions <seat> --mode manual --reason "<why>"` selects Claude Code's own Manual mode (checked against the
 modes the installed Claude Code offers when it's set); the seat's existing allow rules, and the read grants OpenRig adds so
 the seat can restore, still apply. For a Codex seat, `rig seat set-permissions <seat> --codex-permissions <file> --reason
 "<why>"` takes the sandbox and approval they choose: with `{"sandbox": "workspace-write", "approval": "on-request"}`, Codex
 asks when it wants to go past its sandbox, not at each step. From a shell that hasn't joined OpenRig, add
-`--operator <address>` to either command, or have OpenRig's operator run it.
+`--operator <address>` to any of these commands, or have OpenRig's operator run it.
 
 **What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
 in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
