@@ -1,6 +1,6 @@
 # What changed in OpenRig 0.8.5
 
-OpenRig 0.8.5 brings three Studio apps you can turn on, and shows what each agent was told when it started. A message OpenRig types into a busy Claude Code agent no longer answers a permission prompt that opened while it was typing. Two defaults change: read Before you upgrade first. 0.8.5 has work from 26 contributors.
+OpenRig 0.8.5 brings three Studio apps you can turn on, and shows what each agent was told when it started. A message OpenRig types into a busy Claude Code agent no longer answers a permission prompt that opened while it was typing. Three defaults change: read Before you upgrade first. 0.8.5 has work from 26 contributors.
 
 ## Before you upgrade
 
@@ -17,6 +17,7 @@ From 0.8.0 or 0.8.1, read [0.8.2's Before you upgrade](https://github.com/mvschw
     ```
   Going back a version doesn't restore removed text.
 - **New projects get their own folder:** when you hand the kernel new work and name no folder, its Operator makes `~/openrig-projects/<mission>` and runs `git init` there (#5485).
+- **A team's Claude agents can read your decisions without a prompt** (#5488). Agents on a team's default permissions may run the decisions skill's bundled script by its exact path: on its own, with `--json`, or with `show` or `cite` and their arguments. These rules add no wider `node` allowance. These rules come with each launch, so existing agents get them at their next start. They're left out when the skill isn't installed with OpenRig or its path has a space, `*` or a parenthesis. In new kernel and starter teams, the guidance tells agents to read the decisions you've made through OpenRig before acting or asking you.
 - **If you set `daemon.host`,** a daemon started from an agent's terminal no longer also listens on Tailscale. To keep it, use `--host`, `OPENRIG_BIND_HOST` or another `daemon.host` (#5062).
 
 ## What gets better
@@ -40,6 +41,7 @@ The factory team's lead guide changed (#5332). An existing factory rig keeps its
 
 ## Behaviour that changed
 
+- **`rig host dial-home` makes its own link token** (#5444). On a machine whose OpenRig runs without `OPENRIG_AUTH_BEARER_TOKEN`, it used to stop and ask you to make a token and restart. Now the first link writes a random token to `secrets/link-token` in the OpenRig home, readable only by its owner, and links in the same run, with no restart. The machine's own routes check exactly what they did before. With `OPENRIG_AUTH_BEARER_TOKEN` set, that's used and no file is made. Bundles refuse to carry the file.
 - **`rig down`** keeps an OpenRig block you edited in an agent's instruction file, and lists it (#5439).
 - **Sends:** a later send no longer presses Enter on OpenRig's earlier message when the box shows it only as a paste label. At `queue-only`, `openrig-urgent` and `urgent-only`, a message held for a draft is typed once the input is clear (#5456). A send can report `target_needs_input` with its text typed and Enter held back (#5318).
 - **For scripts:** `rig send --verify` exits 0 with `agent-reported` (#5076). `rig tui` stopped by a signal exits with 128 plus the signal number (#5173). `rig seat stop` refuses with `session_not_live` when another agent now has the stopped agent's terminal name (#5510).
@@ -48,6 +50,8 @@ The factory team's lead guide changed (#5332). An existing factory rig keeps its
 
 ## Known issues
 
+- **A machine hands the same link token to every home it links to** (#5444), so a home it linked to earlier can present itself as that machine to one it links to later. To replace a file-backed link token, remove `secrets/link-token` and link the homes you keep again. If the daemon starts with `OPENRIG_AUTH_BEARER_TOKEN`, it uses that instead: removing the file won't change it. Starting with a different token means each home needs linking again. A folder you name can show the file: an agent working in the OpenRig home, or a `files.allowlist` that covers it. Linking to a home across a network or behind a sign-in door, and Windows, haven't been run.
+- **`rig ui install-app` refuses the three bundled apps,** and its message names a `--keep-local` option it doesn't have. Turn them on with the `studio.json` steps above (#5450).
 - **A message whose Enter OpenRig held back stays in the input box** if the box shows anything besides it, or on Claude Code shows it only as a paste label. Later messages wait behind it, and `rig ps` and `rig seat held-messages` name it. If `rig capture <agent>` shows only OpenRig's message, press Enter there (#5318, #5456).
 - **On Codex 0.179,** `rig ps` can show an idle agent as unknown, and a send can read unconfirmed. Check with `rig capture` before sending again (#5283, #5409).
 - **On a small, busy machine,** `rig down` may not list what depends on a team (`rig doctor` says "Not checked"). Check `rig queue list` (#5129).
