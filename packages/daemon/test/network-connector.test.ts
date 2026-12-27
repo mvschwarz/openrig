@@ -2219,6 +2219,31 @@ describe("network connector", () => {
       expect(hub.items.get("hub-overlap")).toMatchObject({ state: "blocked", blockedOn: "hub-requester-q" });
     });
 
+    it("a yielded wait is told once the requester's question ends while the person's wait is still open, then ends on the local answer", async () => {
+      const { b, local } = await heldWork("hub-yield-free");
+      const ask = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: OWNER, body: "OK?", nudge: false });
+      // The hub item already waits on the requester's question when the local person wait begins.
+      Object.assign(hub.items.get("hub-yield-free")!, { state: "blocked", blockedOn: "hub-requester-q" });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: ask.qitemId });
+      await pass(b.id);
+      await pass(b.id);
+      expect(hub.waitCalls).toEqual([]);
+      expect(hub.items.get("hub-yield-free")).toMatchObject({ state: "blocked", blockedOn: "hub-requester-q" });
+      // The requester answers its question first: the hub puts the item back in progress. The person's wait is still open here.
+      Object.assign(hub.items.get("hub-yield-free")!, { state: "in-progress", blockedOn: null });
+      await pass(b.id);
+      expect(hub.waitCalls.map(([kind]) => kind)).toEqual(["hold"]);
+      expect(hub.items.get("hub-yield-free")).toMatchObject({ state: "blocked", blockedOn: "person" });
+      await pass(b.id);
+      expect(hub.waitCalls).toHaveLength(1);
+      // Then the person answers locally: one resume.
+      await repo.update({ qitemId: ask.qitemId, actorSession: OWNER, state: "done", closureReason: "no-follow-on", resolution: "Yes." });
+      if (repo.getById(local.qitemId)!.state === "blocked") await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.waitCalls.map(([kind]) => kind)).toEqual(["hold", "resume"]);
+      expect(hub.items.get("hub-yield-free")).toMatchObject({ state: "in-progress", blockedOn: null });
+    });
+
     it("a registry that can't be read is never taken as the wait ending: nothing is told until it can be read", async () => {
       humanEntities.push({ entityId: "robin", class: "human", displayName: "Robin", address: "robin@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
       const { b, local } = await heldWork("hub-registry");

@@ -860,7 +860,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // person who asked sees it in their conversation, never only in a terminal. Only that fact goes, in the connector's words;
       // other local waits stay private. wait_sent records what the hub was told: null (nothing), "person", "pending" (a hold
       // sent whose answer wasn't seen: the hub may have it) or "yielded" (the hub item waits on something else, such as the
-      // requester's question, so it's left as it is). "pending" is written before the hold is sent, so a hold the hub took whose
+      // requester's question, so it's left as it is, read again each pass). "pending" is written before the hold is sent, so a hold the hub took whose
       // answer was lost, or a stop before the answer was saved, is reconciled on a later pass, never left held for good.
       // Before any hold the hub item is read: one that already reads held for its person is only recorded (no second note), and
       // one waiting on anything else, or closed, is never overwritten (the hub's update replaces a blocker). A wait's end is told
@@ -870,7 +870,9 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         const wait = end.state === "blocked" && end.blockedOn ? personWaitOf(deps.queueRepo, end.blockedOn) : false;
         const told = receipt.wait_sent ?? null;
         const setTold = (value: string | null) => deps.db.prepare("UPDATE network_receipts SET wait_sent = ? WHERE local_qitem_id = ?").run(value, receipt.local_qitem_id);
-        if (wait === null || (wait && (told === "person" || told === "yielded")) || (!wait && told === null)) continue;
+        // A yielded wait is read again on each pass while the person's wait is open: once the hub item no longer waits on
+        // something else (the requester's question ended), the hold is told.
+        if (wait === null || (wait && told === "person") || (!wait && told === null)) continue;
         if (!wait && told === "yielded") { setTold(null); continue; }
         try {
           const shown = await hub.show(receipt.hub_qitem_id);
