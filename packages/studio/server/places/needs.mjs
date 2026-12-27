@@ -744,9 +744,10 @@ export async function handle(req, res, args) {
     if (conditionsRefreshing) rec = await Promise.resolve(args.recovery(c, { keptOnly: true })).catch(() => null);
     const recNow = (Array.isArray(rec?.current) ? rec.current : []).filter((x) => !askedAlready(x, w.items)), recCleared = Array.isArray(rec?.cleared) ? rec.cleared : [];
     // Conditions the badge can't vouch for make its count partial (n+), so neither it nor Home says a sure "nothing" without them: none
-    // read (failed, or still being read with nothing kept), this machine's roster unread (rec.unread), or still being read past the grace
-    // with none kept. A kept count above 0 stays as it was while its read runs; a clearing shows at the next read.
-    const conditionsUnknown = hasRecovery && (rec == null || rec.unread === true || (conditionsRefreshing && recNow.length === 0));
+    // read (failed, or still being read with nothing kept), this machine's roster unread (rec.unread), or a read with no conditions list.
+    // A kept read answers while its read runs, whatever it holds: a count above 0 as it was, and a kept read with nothing in it a sure 0
+    // (a slow, quiet machine read "?" for ever, while Needs you said nothing was waiting). A clearing or a new one shows at the next read.
+    const conditionsUnknown = hasRecovery && (rec == null || rec.unread === true || !Array.isArray(rec.current));
     // One card per thing waiting: a machine's own "sign in" ask is its current Sign-in card, never a second card or count.
     let own = w.items.filter((i) => !signinAskFolded(i, recNow));
     // An open update (Core's intent 'update') is for the person's information, not waiting on them: it lists under FYI and is counted

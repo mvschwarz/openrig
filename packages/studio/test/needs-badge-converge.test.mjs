@@ -74,12 +74,12 @@ test("a roster that can't be read is partial (n+), never a sure 0", async (t) =>
   assert.equal(stale.partial, true, `kept 0, then a failed read: ${JSON.stringify(stale)}`);
 });
 
-test("a slow read: the badge waits only a moment, then a kept 0 answers partial and a kept count stays as it was", async (t) => {
+test("a slow read: the badge waits only a moment, then a kept 0 answers a sure 0 and a kept count stays as it was", async (t) => {
   const s = await studio(t, { coreDelayMs: 900 });
   await s.warm(); await new Promise((r) => setTimeout(r, 1200));
   s.prompt = true; s.clock = T0 + 245_000;
   const t0 = Date.now(), b = await s.badge(), took = Date.now() - t0;
-  assert.equal(b.partial, true, `a kept 0 isn't a sure 0 while the read runs: ${JSON.stringify(b)}`);
+  assert.deepEqual(b, { count: 0 }, `a kept read with nothing in it is a sure 0 while the read runs (a slow, quiet machine read "?" for ever): ${JSON.stringify(b)}`);
   assert.ok(took < 800, `the badge doesn't wait for the whole read (${took} ms)`);
   await new Promise((r) => setTimeout(r, 1500));
   assert.deepEqual(await s.badge(), { count: 1 }, "the read behind it lands");
