@@ -188,7 +188,7 @@ export function stateOf(s, now = Date.now()) {
  *   machine's page, a rig's reach check, or the primary that reaches it, by hostId), for the row's one way in. notes: started without its
  *   setup notes (Core never delivered its held startup)
  * @typedef {{ key: string, name: string, sub: string, kind: "here" | "machine" | "hosted" | "rig" | "chat" | "coding" | "personal" | "elsewhere" | "internet",
- *   rows: Row[], why: string, page: string, reach: null | { id: string, addresses: any }, readAt: string | null, slow?: boolean, busy?: { load?: number, cpu?: number }, reached?: Far[], via?: string, link?: string, services?: Svc[], team?: string,
+ *   rows: Row[], why: string, page: string, reach: null | { id: string, addresses: any }, readAt: string | null, slow?: boolean, busy?: { load?: number, cpu?: number }, truncated?: { rigs: number, agents: number, services: number }, reached?: Far[], via?: string, link?: string, services?: Svc[], team?: string,
  *   theirs?: boolean, machineId?: string }} Loc  team: a Hosted machine's team (its rig's name)  via: a paired machine's primary (this machine), which it nests under
  *   machineId: a paired machine's own id (Core's), which the network's entry for the same computer joins
  *   theirs: a computer of the network's owner, on a network the viewer is a member of (never "your computer")
@@ -376,7 +376,9 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     // (a machine whose rigs all failed read "Running · 0 agents").
     const rigsWhy = Array.isArray(o.unreadRigs) && o.unreadRigs.length ? LWORDS.rigsUnread(o.unreadRigs.map((/** @type {any} */ u) => String(u?.rig ?? u))) : "";
     locations.push({ key, name, ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: o.pending ? LWORDS.stillReading : linkWhy ? LWORDS.notReachable : o.slow === true ? LWORDS.slow : o.lastSeen || o.why ? LWORDS.notReachable : hereName ? LWORDS.through(hereName) : "", kind: "machine", why: linkWhy || String(o.why ?? o.listWhy ?? "") || rigsWhy, page: m.page ?? "", reach: null,
-      readAt: linkWhy ? null : o.lastSeen ?? null, ...(!linkWhy && o.slow === true ? { slow: true, ...(o.busy ? { busy: o.busy } : {}) } : {}), ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
+      readAt: linkWhy ? null : o.lastSeen ?? null, ...(!linkWhy && o.slow === true ? { slow: true, ...(o.busy ? { busy: o.busy } : {}) } : {}),
+      // The read's bounds cut its list: the Location page says how much it shows, as the machine's group does.
+      ...(o.truncated ? { truncated: o.truncated } : {}), ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
       rows: (o.agents ?? []).map((/** @type {any} */ x) => local(x, key, { machine: name, machineId: m.id, seen: o.lastSeen ?? undefined },
         isMachineAgent(x.id) ? x.id : machineRoute(m.id, x.seat ?? x.id))),
       // Its services (terminal and infrastructure seats): in the tree as services, never in rows (counts, cards, Needs you, Ask).

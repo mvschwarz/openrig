@@ -35,6 +35,8 @@ function fakeDaemon(state) {
     }
     // Core's one-trip read of every rig's nodes (GET /api/rigs/nodes): answered only when the state offers it (else 404, an older Core).
     if (u.pathname === "/api/rigs/nodes" && host) {
+      // holdBatch: this read waits until the test lets it go (a read still in flight when something else changes).
+      if (state.holdBatch) { const hold = state.holdBatch; state.holdBatch = null; await hold; }
       if (state.slow?.get(host) === "core") return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 10000ms" }, 502);
       if (state.slow?.get(host) === "studio") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
       if (state.slow?.get(host) === "refused") throw new TypeError("fetch failed");
@@ -248,7 +250,7 @@ test("a machine with more agents than the bounds: the answer says how many were 
   s.nodes["laptop/r1"] = Array.from({ length: 305 }, (_, i) => node(`a${i}@team`));
   const { get } = await serve(t, s);
   const a = await get("/api/places/machines/laptop/agents");
-  assert.equal(a.body.agents.length, 300); assert.deepEqual(a.body.truncated, { rigs: 0, nodes: 5 + 1 }, JSON.stringify(a.body.truncated));
+  assert.equal(a.body.agents.length, 300); assert.deepEqual(a.body.truncated, { rigs: 0, agents: 5 + 1, services: 0 }, JSON.stringify(a.body.truncated));
 });
 
 test("an unreachable machine: its last good agents for 10 minutes, marked; then it says so; a rig that fails is named", async (t) => {
@@ -640,7 +642,7 @@ test("hostedInNetwork: only the shown network's Hosted machines when Core holds 
   assert.deepEqual((await call(undefined)).hostedInNetwork, ["Hosted machine 1"]);
 });
 
-// F2: with no batch (an older Core), /api/ps answering and every rig's own read timing out, the read is slow: the last good agents stay,
+// With no batch (an older Core), /api/ps answering and every rig's own read timing out, the read is slow: the last good agents stay,
 // dated, and the back-off holds. It's never saved as an empty machine, nor taken as recovered.
 test("slow per-rig reads after a good ps: slow with the last good agents, never an empty snapshot that clears the back-off", async (t) => {
   const s = state(), { get } = await serve(t, s);
@@ -656,7 +658,7 @@ test("slow per-rig reads after a good ps: slow with the last good agents, never 
   assert.equal(again.body.slow, true, "still slow within the back-off"); assert.equal(again.body.agents.length, 3);
 });
 
-// F3: a machine already slow, then Core's own check says it's unreachable: the new reach wins over the slow spell, with its dated agents.
+// A machine already slow, then Core's own check says it's unreachable: the new reach wins over the slow spell, with its dated agents.
 test("a fresh unreachable reach wins over an earlier slow spell, still with the last good agents and their date", async (t) => {
   const s = state(), { get } = await serve(t, s);
   assert.equal((await get("/api/places/machines/laptop/agents")).body.agents.length, 3);
@@ -669,10 +671,40 @@ test("a fresh unreachable reach wins over an earlier slow spell, still with the 
   assert.equal(r.body.agents.length, 3); assert.equal(typeof r.body.readAt, "string");
 });
 
-// F4: a body that stalls until this Studio's wait runs out is a timeout (slow), never a status with no body (couldn't be reached).
+// A body that stalls until this Studio's wait runs out is a timeout (slow), never a status with no body (couldn't be reached).
 test("a body that times out while it's read is slow, not 'couldn't be reached'", async (t) => {
   const s = state(); s.bodyStall = new Set(["laptop"]); const { get } = await serve(t, s);
   const r = await get("/api/places/machines/laptop/agents");
   assert.equal(r.body.slow, true, JSON.stringify(r.body));
   assert.doesNotMatch(r.body.why ?? "", /couldn't be reached/);
+});
+
+// Services past the bound are counted apart from agents, so the page never says more agents were left out than were.
+test("the bounds count left-out agents and services apart", async (t) => {
+  const s = state(); s.batch = true;
+  s.nodes["laptop/r1"] = [node("one@team"), node("two@team"), ...Array.from({ length: 301 }, (_, i) => ({ nodeId: `svc${i}`, nodeKind: "infrastructure", canonicalSessionName: `svc${i}@team`, rigName: "team" }))];
+  s.nodes["laptop/r 2/x"] = [];
+  const { get } = await serve(t, s);
+  const a = await get("/api/places/machines/laptop/agents");
+  assert.equal(a.body.agents.length, 2);
+  assert.deepEqual(a.body.truncated, { rigs: 0, agents: 0, services: 1 }, JSON.stringify(a.body.truncated));
+});
+
+// A read already in flight when Core's check turns the machine unreachable: when that older read ends slow, the fresh reach still decides
+// (couldn't be reached, with the dated agents), and the slow spell isn't put back.
+test("an older read that ends slow after the machine turned unreachable never puts slow back", async (t) => {
+  const s = state(); s.batch = true; const { get } = await serve(t, s);
+  assert.equal((await get("/api/places/machines/laptop/agents")).body.agents.length, 3);
+  s.t += AGENTS_MS + 1; s.slow = new Map([["laptop", "core"]]);
+  let release; s.holdBatch = new Promise((ok) => { release = ok; });
+  const first = get("/api/places/machines/laptop/agents");   // its read is held
+  await new Promise((ok) => setTimeout(ok, 30));
+  s.hosts = HOSTS.map((h) => (h.id === "laptop" ? { ...h, status: "unreachable" } : h)); s.t += 16_000;
+  const second = get("/api/places/machines/laptop/agents");   // reads the new reach, joins the held read
+  await new Promise((ok) => setTimeout(ok, 30)); release();
+  const [, r] = await Promise.all([first, second]);
+  assert.equal(r.body.slow, undefined, `the fresh reach decides: ${JSON.stringify(r.body)}`);
+  assert.match(r.body.why ?? "", /couldn't be reached/); assert.equal(r.body.agents.length, 3);
+  const after = await get("/api/places/machines/laptop/agents");
+  assert.equal(after.body.slow, undefined, "the slow spell isn't put back");
 });

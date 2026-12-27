@@ -300,10 +300,10 @@ test("pairedConversationApi read: its current session through home's Core, the p
 test("pairedConversationApi read: a failed /current read is the Conversation's failure line", async () => {
   const typing = [/only=typing/, { typing: "on" }];
   assert.deepEqual(await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, why: "Build VM refused the read." }], typing]), pairedWho).read({}),
-    { ok: false, why: "Build VM refused the read." }, "the server's own words");
+    { ok: false, why: "Build VM refused the read.", canSend: true }, "the server's own words (typing on rides along: Send stays)");
   for (const a of [null, new Error("down"), { ok: false }]) {
     assert.deepEqual(await pairedConversationApi(pairedCtx([[/\/current$/, a], typing]), pairedWho).read({}),
-      { ok: false, why: TWORDS.currentCant("work-builder", "Build VM") }, String(a?.message ?? JSON.stringify(a)));
+      { ok: false, why: TWORDS.currentCant("work-builder", "Build VM"), canSend: true }, String(a?.message ?? JSON.stringify(a)));
   }
   assert.equal(TWORDS.currentCant("work-builder", "Build VM"), "work-builder's conversation couldn't be read from Build VM.");
   assert.doesNotMatch(TWORDS.currentCant("a", "b"), /just now/, "a refused credential lasts");

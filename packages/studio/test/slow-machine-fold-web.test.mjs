@@ -6,29 +6,33 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { MWORDS } from "../web/places/agents/machines.mjs";
 import { pairedConversationApi } from "../web/places/agents/machine-seat.mjs";
+import { buildModel } from "../web/places/agents/locations.mjs";
+import { locationTpl } from "../web/places/agents/views.mjs";
+import { toHtml } from "./browser/tpl-string.mjs";
 
 let n = 0;
 const fresh = async () => (await import(`../web/places/agents/machines.mjs?case=${++n}`)).otherMachinesAgents;
 const src = (f) => fs.readFileSync(new URL(`../web/places/agents/${f}`, import.meta.url), "utf8");
 
-test("F1: the read's cut reaches the page with the machine's agents", async () => {
+test("the read's cut reaches the page with the machine's agents", async () => {
   const ctx = { api: async (p) => (p === "/api/places/machines/" ? { machines: [{ id: "big", name: "Big box", reach: "reachable" }] }
-    : { machine: { id: "big", name: "Big box" }, agents: [{ id: "m:big:a@r", seat: "a@r", name: "a", rig: "r", app: "claude-code", state: "running" }], truncated: { rigs: 0, nodes: 6 } }) };
+    : { machine: { id: "big", name: "Big box" }, agents: [{ id: "m:big:a@r", seat: "a@r", name: "a", rig: "r", app: "claude-code", state: "running" }], truncated: { rigs: 0, agents: 6, services: 0 } }) };
   const others = await (await fresh())(ctx, undefined);
-  assert.deepEqual(others[0].truncated, { rigs: 0, nodes: 6 });
+  assert.deepEqual(others[0].truncated, { rigs: 0, agents: 6, services: 0 });
 });
 
-test("F1: the words: how many of how many are shown, and an agent outside the part read", () => {
-  assert.equal(MWORDS.cut(300, { rigs: 0, nodes: 6 }), "Showing 300 of 306 agents.");
-  assert.equal(MWORDS.cut(300, { rigs: 2, nodes: 6 }), "Showing 300 of more than 306 agents; 2 more rigs weren't read.");
-  assert.equal(MWORDS.cut(40, { rigs: 3, nodes: 0 }), "Showing 40 agents; 3 more rigs weren't read.");
+test("the words: how many of how many are shown, and an agent outside the part read", () => {
+  assert.equal(MWORDS.cut(300, { rigs: 0, agents: 6, services: 0 }), "Showing 300 of 306 agents.");
+  assert.equal(MWORDS.cut(300, { rigs: 2, agents: 6, services: 0 }), "Showing 300 of more than 306 agents; 2 more rigs weren't read.");
+  assert.equal(MWORDS.cut(40, { rigs: 3, agents: 0, services: 0 }), "Showing 40 agents; 3 more rigs weren't read.");
+  assert.equal(MWORDS.cut(2, { rigs: 0, agents: 0, services: 1 }), "Showing all 2 agents; some of this machine's services weren't read.", "services are never counted as agents");
   assert.equal(MWORDS.notInPart("Big box"), "This agent isn't in the part of Big box's agents Studio read: the list was cut short.");
   const page = src("machines.mjs");
   assert.match(page, /r\.truncated \? html`<p class="sub" style="padding:0 8px 8px" data-machine-cut>\$\{MWORDS\.cut\(agents\.length, r\.truncated\)\}/, "the group says the cut");
   assert.match(page, /r\?\.truncated \? MWORDS\.notInPart\(name\) : MWORDS\.notHere\(name\)/, "a missing agent in a cut list: not in the part read");
 });
 
-test("F5: a paired agent whose conversation couldn't be read still says why it can't be typed into", async () => {
+test("a paired agent whose conversation couldn't be read still says why it can't be typed into", async () => {
   const who = { machine: "peer", seat: "work-builder@peerwork", agent: "work-builder", machineName: "Build VM" };
   for (const typing of ["off", "unknown"]) {
     const ctx = { api: async (u) => (/\/current$/.test(u) ? { ok: false, why: "Couldn't read it." } : /only=typing$/.test(u) ? { ok: true, typing } : null) };
@@ -38,5 +42,18 @@ test("F5: a paired agent whose conversation couldn't be read still says why it c
   // The typing read failed too: unknown, never an empty reason.
   const none = await pairedConversationApi({ api: async () => null }, who).read({});
   assert.equal(none.typing, "unknown");
+  // Typing is on, but the conversation couldn't be read: Send stays (it can be typed into), never a locked box with no reason.
+  const on = await pairedConversationApi({ api: async (u) => (/\/current$/.test(u) ? { ok: false, why: "Couldn't read it." } : /only=typing$/.test(u) ? { ok: true, typing: "on" } : null) }, who).read({});
+  assert.equal(on.ok, false); assert.equal(on.canSend, true, "typing on rides along with the failed read");
   assert.match(src("index.mjs"), /if \(!local && \(r\.ok !== false \|\| typeof r\.typing === "string"\)\) \{ typing = /, "the page takes the reason whether or not the conversation was read");
+  assert.match(src("index.mjs"), /if \(r\.ok !== false \|\| typeof r\.canSend === "boolean"\) canSend = r\.canSend === true;/, "and whether it can be typed into");
+});
+
+test("a machine's Location page says its list was cut, as its group does", () => {
+  const others = [{ machine: { id: "big", name: "Big box" }, agents: [{ id: "m:big:a@r", seat: "a@r", name: "a", rig: "r", app: "claude-code", state: "running" }],
+    truncated: { rigs: 0, agents: 6, services: 0 } }];
+  const m = buildModel({ hereName: "General team", others }), loc = m.locations.find((l) => l.key === "m:big");
+  assert.deepEqual(loc.truncated, { rigs: 0, agents: 6, services: 0 }, "the Location carries the cut");
+  const ctx = { href: () => "#", lead: null, has: () => false, cloud: {}, workspace: "General team" };
+  assert.match(toHtml(locationTpl(m, loc, ctx)), /data-location-cut>Showing 1 of 7 agents\.</);
 });

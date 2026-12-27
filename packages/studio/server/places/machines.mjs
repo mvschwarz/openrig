@@ -218,6 +218,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
   // slowness: a machine whose last agents read was only slow, and when it may be read again ({ wait, until }); gone once it answers or can't be reached.
   const slowness = new Map();
+  // The reach each machine's latest agents request saw (Core's /api/hosts check), so a read that started before it changed still answers to it.
+  const reachNow = new Map();
   // busy: a slow machine's load as Core reports it (GET /api/ps/resources, read once per slow spell, in the background), so the page can say
   // why it's slow: { load: the last minute's load per CPU, cpu: percent busy } when either is high; gone once it answers.
   const busyOf = new Map();
@@ -362,16 +364,17 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
    *  left out is counted (truncated), so a page can say there are more rather than look complete. @param {(any[] | null)[]} groups
    *  @param {string[]} unreadRigs @param {any} m @param {number} rigsLeft rigs past MAX_RIGS, never read */
   function agentsFrom(groups, unreadRigs, m, rigsLeft) {
-    const agents = [], services = [], ids = new Set(); let nodesLeft = 0;
+    // Left-out agents and services are counted apart, so a page never says more agents were left out than were.
+    const agents = [], services = [], ids = new Set(); let agentsLeft = 0, servicesLeft = 0;
     for (const nodes of groups) for (const n of nodes ?? []) {
       const s = serviceOf(n, m.id);
-      if (s) { if (ids.has(s.id)) continue; if (services.length < MAX_AGENTS) { ids.add(s.id); services.push(s); } else nodesLeft++; continue; }
+      if (s) { if (ids.has(s.id)) continue; if (services.length < MAX_AGENTS) { ids.add(s.id); services.push(s); } else servicesLeft++; continue; }
       const a = agentOf(n, m.id); if (!a || ids.has(a.id)) continue;
-      if (agents.length >= MAX_AGENTS) { nodesLeft++; continue; }
+      if (agents.length >= MAX_AGENTS) { agentsLeft++; continue; }
       ids.add(a.id); agents.push(a);
     }
     return { agents, ...(services.length ? { services } : {}), ...(unreadRigs.length ? { unreadRigs } : {}),
-      ...(rigsLeft || nodesLeft ? { truncated: { rigs: rigsLeft, nodes: nodesLeft } } : {}) };
+      ...(rigsLeft || agentsLeft || servicesLeft ? { truncated: { rigs: rigsLeft, agents: agentsLeft, services: servicesLeft } } : {}) };
   }
 
   async function readAgents(daemon, m) {
@@ -447,7 +450,10 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const start = () => {
       let f = flights.get(id);
       if (!f) {
-        f = readAgents(daemon, m).catch(() => null).then((r) => {
+        f = readAgents(daemon, m).catch(() => null).then((/** @type {any} */ r) => {
+          // A read that began while the machine was reachable and ended slow after Core's check turned it unreachable: the fresh reach
+          // decides, so slow isn't put back (it reads as couldn't be reached).
+          if (r?.slow && reachNow.get(id) === "unreachable") r = null;
           if (r && !r.slow) { byMachine.set(id, { at: now(), value: r }); slowness.delete(id); saveAgents(); }
           else if (r?.slow) {
             const first = !slowness.has(id), wait = Math.min(first ? SLOW_FIRST_MS : slowness.get(id).wait * 2, SLOW_MAX_MS); slowness.set(id, { wait, until: now() + wait });
@@ -467,6 +473,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: words(machine.name), ...(slow ? { slow: true, ...busy() } : {}) } }; };
     // Core's own check now says it can't reach the machine: that wins over an earlier slow spell (slowAnswer's unreachable rule), so the
     // read below says couldn't be reached, with its dated last agents while they're kept.
+    reachNow.set(id, m.reach);
     if (m.reach === "unreachable" && slowness.has(id)) { slowness.delete(id); busyOf.delete(id); }
     // A slow machine: its last good agents at once, however old, never waiting on it; a read again only once its wait is over, in the
     // background. With none kept, it says it's slow, and isn't read again until its wait is over either.

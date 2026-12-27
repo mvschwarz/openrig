@@ -63,9 +63,10 @@ export const MWORDS = {
   busy: (b) => (Number.isFinite(b?.load) ? ` It's busy: load ${b.load} per CPU.` : Number.isFinite(b?.cpu) ? ` It's busy: its CPU is ${b.cpu}% busy.` : ""),
   notHere: (name) => `This agent isn't on ${name} now.`,
   // The read's bounds cut the machine's list (server/places/machines.mjs agentsFrom's truncated): how much is shown, never as if whole.
-  cut: (/** @type {number} */ shown, /** @type {{ rigs: number, nodes: number }} */ t) => (t.nodes
-    ? `Showing ${shown} of ${t.rigs ? "more than " : ""}${shown + t.nodes} agents${t.rigs ? `; ${t.rigs} more rigs weren't read` : ""}.`
-    : `Showing ${shown} agents; ${t.rigs} more rigs weren't read.`),
+  cut: (/** @type {number} */ shown, /** @type {{ rigs: number, agents: number, services: number }} */ t) => (t.agents
+    ? `Showing ${shown} of ${t.rigs ? "more than " : ""}${shown + t.agents} agents${t.rigs ? `; ${t.rigs} more rigs weren't read` : ""}.`
+    : t.rigs ? `Showing ${shown} agents; ${t.rigs} more rigs weren't read.`
+    : `Showing all ${shown} agents; some of this machine's services weren't read.`),
   notInPart: (/** @type {string} */ name) => `This agent isn't in the part of ${name}'s agents Studio read: the list was cut short.`,
   noMachine: "That machine isn't connected to your Studio.",
   // Its conversation is the Conversation tab now (live Talk through home's Core); only a terminal Core doesn't relay opens there.
@@ -421,8 +422,8 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     const agents = r && r.ok !== false && Array.isArray(r.agents) ? r.agents : [];
     const rigs = Array.isArray(r?.unreadRigs) ? r.unreadRigs.filter((x) => typeof x === "string" && x).slice(0, 20) : [];
     // The read's bounds cut its list: carried, so a page says how much it shows (two whole numbers only).
-    const cut = r && r.ok !== false && r.truncated && Number.isInteger(r.truncated.rigs) && Number.isInteger(r.truncated.nodes) && r.truncated.rigs + r.truncated.nodes > 0
-      ? { truncated: { rigs: Math.max(0, r.truncated.rigs), nodes: Math.max(0, r.truncated.nodes) } } : {};
+    const t = r && r.ok !== false && r.truncated && typeof r.truncated === "object" ? r.truncated : null, whole = (/** @type {any} */ v) => (Number.isInteger(v) && v > 0 ? v : 0);
+    const cut = t && whole(t.rigs) + whole(t.agents) + whole(t.services) > 0 ? { truncated: { rigs: whole(t.rigs), agents: whole(t.agents), services: whole(t.services) } } : {};
     // Its services (terminal and infrastructure seats): the tree shows them, never counted or listed as agents.
     const services = r && r.ok !== false && Array.isArray(r.services) ? r.services.filter((x) => x && typeof x.seat === "string") : [];
     // The link's own state rides along: without it the location page never said a refused machine's reason, only "couldn't

@@ -209,7 +209,7 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       // Why it can't be typed into rides along whether or not its conversation was read: "off" as machinetalk said, otherwise unknown
       // (its machine, or the typing read, couldn't be read), so the locked box is never left without a reason.
       if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine),
-        ...(canSend !== true ? { typing: typing === "off" ? "off" : "unknown", machine: who.machineName ?? who.machine } : {}) };
+        canSend: canSend === true, ...(canSend !== true ? { typing: typing === "off" ? "off" : "unknown", machine: who.machineName ?? who.machine } : {}) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
       const now = c.none === true ? "none" : "live";
       if (session !== null && session !== now) onSession?.();

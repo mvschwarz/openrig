@@ -1019,7 +1019,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const thisDraw = ++drawId;
     if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
     const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
-    if (r.ok !== false) canSend = r.canSend === true;
+    // Whether it can be typed into rides along with a failed read too (typing on, the conversation unreadable): never a locked box then.
+    if (r.ok !== false || typeof r.canSend === "boolean") canSend = r.canSend === true;
     // Why it can't be typed into, whether or not the conversation itself could be read (a failed read still carries it).
     if (!local && (r.ok !== false || typeof r.typing === "string")) { typing = r.typing === "off" || r.typing === "unknown" ? r.typing : null; typingMachine = typeof r.machine === "string" ? r.machine : ""; }
     if (!local) readSettled = true;

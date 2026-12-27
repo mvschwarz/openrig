@@ -23,7 +23,7 @@ import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf
 import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
 import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
-import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
+import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, MWORDS } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
 import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
@@ -751,7 +751,7 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
   const sched = l.kind === "here" ? scheduleLine({ zone: ctx.teamZone ?? null, hosted: hereSubOf(ctx) === LWORDS.hosted, change: ctx.cloud?.addHosted ?? "" }) : null;
   return html`<div class="v2-page" data-location=${l.key}>${head(status, o.herdr ?? nothing)}${sched ? html`<p class="v2-sub" data-team-tz>${sched.text}${sched.change ? html` <a class="or-link" href=${sched.change}>Change</a>` : nothing}</p>` : nothing}${l.readAt ? html`<div class="or-notice stale band" role="status"><p>${(l.slow ? LWORDS.slowNote(l.name, hhmm(l.readAt), l.busy) : LWORDS.staleNote(l.name, hhmm(l.readAt)))}</p></div>` : l.why ? html`<div class="or-notice warn band" role="status"><p>${l.why}</p></div>` : nothing}${
     machine ? html`<div class="or-metrics v2-metrics">${l.readAt ? [VWORDS.cpu, VWORDS.memory, VWORDS.storage].map((x) => noFigure(x, RWORDS.notReported)) : resourceTiles(o.resources?.read, o.resources?.samples)}${agentsTile(l.rows)}</div>` : nothing}${
-    rigTable}${l.rows.length ? html`<section class="v2-section">${secHead(html`<b>${VWORDS.agentsHere}</b>`, LWORDS.agents(l.rows.length))}${gridTpl(l.rows, ctx, (r) => byKey.get(r.loc)?.name ?? "", "default")}</section>` : l.why ? nothing : html`<p class="v2-none">${VWORDS.none}</p>`}${
+    rigTable}${l.truncated ? html`<p class="v2-sub" data-location-cut>${MWORDS.cut(l.rows.length, l.truncated)}</p>` : nothing}${l.rows.length ? html`<section class="v2-section">${secHead(html`<b>${VWORDS.agentsHere}</b>`, LWORDS.agents(l.rows.length))}${gridTpl(l.rows, ctx, (r) => byKey.get(r.loc)?.name ?? "", "default")}</section>` : l.why ? nothing : html`<p class="v2-none">${VWORDS.none}</p>`}${
     // Forget (link.mjs forgetSlot): a linked machine only, filled once after the draw.
     l.kind === "machine" ? html`<div data-forget-machine></div>` : nothing}</div>`;
 }
