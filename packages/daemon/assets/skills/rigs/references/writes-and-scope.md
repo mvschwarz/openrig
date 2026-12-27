@@ -1,6 +1,6 @@
 # What OpenRig writes, and keeping the person's scope and login
 
-SKILL.md's principle "Say what you'll run and change first" points here. Read it before setup or the first daemon start when the person wants changes kept in their project, limits a seat's access, or uses Codex.
+SKILL.md's principle "Say what you'll run and change first" points here. Read it before setup or the first daemon start, which starts OpenRig's stock agents and so adds the online tools below, and whenever the person wants changes kept in their project, limits a seat's access, or uses Codex.
 
 <!-- Moved verbatim from SKILL.md (main 261ff94a, lines 69-78, 80-87, 89-101, 103-112, 114-118, 120-122) when the skill was distilled into principles. "Step N" means SKILL.md's step N; "above" and "below" mean the same section as it stood there. -->
 
@@ -33,7 +33,8 @@ the seat can restore, still apply. For a Codex seat, `rig seat set-permissions <
 asks when it wants to go past its sandbox, not at each step. From a shell that hasn't joined OpenRig, add
 `--operator <address>` to either command, or have OpenRig's operator run it.
 
-**Say what the stock agents' online tools are, in that same message, before the first start.** Use these words or the
+**Say what the stock agents' online tools are before the first start, in the message that says what you'll run:**
+setup's message, or, when setup has already run, the one before `rig daemon start` or a team start. Use these words or the
 same meaning: "OpenRig's stock Claude Code and Codex agents are configured to use Exa for web search, page reading and
 research, and Context7 for library documentation. Claude Code approves these connections in advance and may connect at
 startup. When an agent uses a tool, the request it writes goes to that service; that request can include project
