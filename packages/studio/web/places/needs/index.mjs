@@ -520,7 +520,7 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
 const wordsOffHtml = (off, k = "") => (off ?? []).map((w) => html`<p class="warn" role="status" data-words-dropped>${w.edited ? ANSWER_WORDS.wordsEdited : w.sure ? ANSWER_WORDS.wordsDropped : ANSWER_WORDS.wordsUnknown}</p><blockquote class="nd-unsent">${w.text}</blockquote><button class="or-link" type="button" data-copy=${w.text}>${NWORDS.copyAnswer}</button>${
   k ? html` <button class="or-link" type="button" data-kept-dismiss=${k} data-kept-text=${w.text}>${ANSWER_WORDS.keptDismiss}</button>` : nothing}`);
 // "Answered · just now" (the card turns in place the moment the answer is in).
-const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${
+const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${
   n.wordsDropped ? html`<p class="warn" role="status" data-words-dropped>${ANSWER_WORDS.wordsDropped}</p><blockquote class="nd-unsent">${n.wordsDropped}</blockquote><button class="or-link" type="button" data-copy=${n.wordsDropped}>${NWORDS.copyAnswer}</button>` : nothing}${wordsOffHtml(n.wordsOff)}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
@@ -529,6 +529,24 @@ const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><di
 // History, where the answered card is in full.
 const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-answered-line>${decidedCard(n, n.title, ctx)}${
   ctx?.href ? html`<a class="lnk nd-inhistory" href=${needsHref(ctx, { layer: "decided" })}>${NWORDS.inHistory} ›</a>` : nothing}</div>`;
+/** After Accept on a context repair: what Core did is the card's headline (a chip, then the outcome in a sentence), with the way to what
+ *  the agent is told now. The question and "Accept and apply it. Answered as you." are history by then, so they aren't repeated. */
+export const REPAIR_WORDS = Object.freeze({
+  chip: Object.freeze({ fixed: "Fixed", changed: "Not fixed yet", refused: "Not applied" }),
+  // A quoted line that ends its own sentence takes no second full stop after the quote.
+  fixed: (/** @type {any} */ r) => `${r.file ?? "The file"}${r.line ? ` line ${r.line}` : ""} now reads “${r.after ?? ""}”${/[.!?]$/.test(String(r.after ?? "").trim()) ? "" : "."} Checked again: that gap is gone.`,
+  changed: "The line was changed, but the check still finds the gap.",
+  /** Core's reason, by its code where there are plainer words for it; the file by its name only. */
+  refused: (/** @type {any} */ r) => r.code === "changed" || r.code === "line_moved"
+    ? `${r.file ?? "The file"} was edited after the check, so it was left alone. Check again.`
+    // A record that couldn't be kept: Core's own words say whether the file changed, so nothing is added to them.
+    : r.code === "not_recorded" ? String(r.why ?? "").replace(/(?:\/[^\s/]+)+\/([^\s/]+)/g, "$1")
+    : `${String(r.why ?? "").replace(/,? so this repair wasn't applied/, "").replace(/(?:\/[^\s/]+)+\/([^\s/]+)/g, "$1").replace(/\.$/, "")}. Nothing changed.`,
+  see: (/** @type {string} */ name) => `See what ${name} is told →` });
+/** @param {any} r @param {any} ctx */
+const repairCard = (r, ctx) => html`<article class="ask-card" data-repair-outcome=${r.outcome}><div class="hd"><div><div class="meta"><span class=${r.outcome === "fixed" ? "chip ok" : "chip wait"}>${REPAIR_WORDS.chip[r.outcome] ?? r.outcome}</span></div><p class="nd-outcome">${
+  r.outcome === "fixed" ? REPAIR_WORDS.fixed(r) : r.outcome === "changed" ? REPAIR_WORDS.changed : REPAIR_WORDS.refused(r)}</p>${
+  r.seat && ctx?.href ? html`<a class="lnk" data-repair-told href=${ctx.href({ agent: r.seat, tab: "told", check: "1" })}>${REPAIR_WORDS.see(nameIn({ kind: "agent", address: r.seat }, pageNamed, r.seat.split("@")[0]))}</a>` : nothing}</div></div></article>`;
 /** An answer's own states on the card: pressed, and refused with no reason of the server's. */
 export const ANSWER_WORDS = Object.freeze({ sending: "Sending…",
   // A page loaded before this Studio was changed back to one that can't send words with a pick: nothing goes, and the words stay.
@@ -678,7 +696,7 @@ const REACH_WORDS = { slice: (/** @type {string} */ x) => `Only ${x}`, mission: 
 export const DSAVE_WORDS = Object.freeze({ follow: "Agents follow this from now on", savesAs: "Saves to Decisions as", rename: "Rename",
   title: "Decision title", save: "Save", cancel: "Cancel" });
 function decisionBits(i, notes, ch) {
-  const d = decisionOf(i, notes, ch); if (!d) return nothing;
+  const d = i.contextRepair ? null : decisionOf(i, notes, ch); if (!d) return nothing;
   const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, once = onceWhy(i, notes), standing = d.kind === "standing" && !once, r = standing ? d.reach : null;
   const reachOpen = r && notes.get(`dreachopen:${k}`) === true;
   const reach = !r ? nothing : reachOpen
@@ -745,7 +763,11 @@ export function pickOptionsOf(i, data, layer = "") {
 /** Who asked, as the card says it: an agent by its name, never its address (not "from dev-build@starter"). A kernel
  *  seat by its KERNEL-WORDS name ("your Operator", "your Advisor"); any other agent by its seat's short name (dev-build); a person or
  *  anything else in Studio's usual words. @param {any} from */
-export const fromWords = (from, named = null) => { const a = from?.kind === "agent" && typeof from.address === "string" ? from.address : "";
+// OpenRig's own asks (a context repair) come from its own sender address: the card says "from OpenRig", never "from daemon".
+/** OpenRig's own sender address (Core's OPENRIG_SENDER; the server's items.mjs names it too). */
+const OPENRIG_SENDER = "daemon@kernel";
+export const fromWords = (from, named = null) => from?.address === OPENRIG_SENDER ? "OpenRig" : fromWordsOf(from, named);
+const fromWordsOf = (from, named = null) => { const a = from?.kind === "agent" && typeof from.address === "string" ? from.address : "";
   // Two askers on the page with one short name read apart, as Live names them: a live seat ("agent") or, as Core sends
   // another machine's sender, "unknown" with an address; a two- or three-part address alike.
   const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";
@@ -768,7 +790,7 @@ export const answerableHere = (i, data, layer = "") => {
  *  Undo as the A key's is; its own words, the standing switch, Decide and Decline fold under "More ways to answer". Several
  *  questions, words only, updates and the rest keep the whole form. @param {any} i @param {any} data */
 export const onePressOf = (i, data, layer = "") => { const qs = i?.ask?.questions;
-  return answerableHere(i, data, layer) && !isPromptPick(i) && Array.isArray(qs) && qs.length === 1 && Array.isArray(qs[0]?.options) && qs[0].options.length > 0; };
+  return answerableHere(i, data, layer) && !isPromptPick(i) && !i?.contextRepair && Array.isArray(qs) && qs.length === 1 && Array.isArray(qs[0]?.options) && qs[0].options.length > 0; };
 /** A permission prompt answers on its pick and can't carry words beside it. */
 export const PICK_WORDS = Object.freeze({ prompt: "Your words can't go with this choice. Press Decide to send them on their own, or clear them to choose.",
   done: "Your words can't go with Done. Press Decide to send them, or clear them first." });
@@ -896,7 +918,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const pressBtns = rowMode ? pressOrder.map((o) => html`<button class="btn ${o.recommended ? "pri" : "sec"} nd-pressb" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${locked}>${o.label}${o.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`) : nothing;
   const pressOpts = onePress && !rowMode ? html`<div class="opts nd-press" role="group" aria-label=${qsList[0].question ?? ""}>${pressOrder.map((o) => html`<button class="opt press" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${locked}><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
       results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>` : nothing;
-  const ownBox = html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`;
+  const ownBox = i.contextRepair ? nothing : html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`;
   // A parked item is an agent's row waiting on the person: it has no answer of its own here; the person replies in that agent's
   // conversation.
   const answered = !!i.ask?.recorded || !!qsList?.length && qsList.every((q) => !!i.ask?.answers?.[q.id]);
@@ -923,8 +945,9 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const askee = askeeOf(i, ctx.lead);
   const owner = noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
   const clipped = long && !full;
-  const declineBtn = !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing;
-  const withdrawBox = !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing;
+  // A context repair card answers Accept or Not now only: no Decline.
+  const declineBtn = !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick && !i.contextRepair ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing;
+  const withdrawBox = !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing;
   const termLink = senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing;
   const shownFold = foldShown(keyOf(i), notes.get(`own:${keyOf(i)}`));
   const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
@@ -954,7 +977,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // Without conversations, Ask opens this card's note box (the note lands on the asking agent's row, on its
     // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
-    link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
+    // A context repair card: OpenRig asked it, so Ask would go to the lead, not the agent the repair is about.
+    link || i.contextRepair ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     !onePress ? declineBtn : html`<button class="or-link nd-ownwords" type="button" data-more-fold=${keyOf(i)} aria-expanded=${String(shownFold)}>${MORE_WORDS.fold}</button>`}</div>${
@@ -1698,6 +1722,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
         : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(dropped ? { wordsDropped: dropped } : {}), ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+          ...(res.repair && typeof res.repair === "object" ? { repair: res.repair } : {}),
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
           ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),

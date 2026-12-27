@@ -291,3 +291,13 @@ describe("withContextEntryFloor", () => {
     expect(text.length).toBeLessThan(1000);
   });
 });
+
+describe("isShippedOpenRigPath (#5439)", () => {
+  it("knows any recognized install's daemon/assets and daemon/specs, the running one or not; nothing else", async () => {
+    const { isShippedOpenRigPath } = await import("../src/domain/builtin-startup-files.js");
+    expect(isShippedOpenRigPath(`${OLD}/guidance/CULTURE-default.md`)).toBe(true);
+    expect(isShippedOpenRigPath("/src/openrig/packages/daemon/specs/rigs/starter/CULTURE.md")).toBe(true);
+    expect(isShippedOpenRigPath("/home/u/rig/CULTURE-default.md")).toBe(false);
+    expect(isShippedOpenRigPath("/home/u/proj/daemon/assets/notes.md")).toBe(false, );
+  });
+});
