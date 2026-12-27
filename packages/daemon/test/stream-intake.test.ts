@@ -1046,6 +1046,8 @@ describe("StreamIntakeCoordinator", () => {
       };
       expect(cursorAfter.last_sort_key).toBe(recoverItem.streamSortKey);
     });
+    // The cursor commits before catch-up's final yield and held-item replay. Wait for both phases before snapshots.
+    await vi.waitFor(() => expect(coord2).toMatchObject({ catchingUp: false, processing: false }));
 
     // Check that item 2 was handled first, then held liveItem, then recoverItem, in order
     const afterRows = queueRepo.list({ destinationSession: "queue.worker", state: "pending" });
