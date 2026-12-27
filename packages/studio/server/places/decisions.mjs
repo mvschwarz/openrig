@@ -15,6 +15,7 @@ import { historyOf, citationsOf, sentenceFor, askOf, writeRecord, archive, markR
 import { oneLine, REACH, reachScope, reachOf, reachesIn, areaKey, covers } from "./lib/decision-record.mjs";
 import { nodeNames } from "./work.mjs";
 import { askReach } from "./lib/decision-area.mjs";
+import { withinName } from "./lib/decision-from-answer.mjs";
 import { actingAs, actedByOf, writerFor } from "./needs.mjs";
 
 const PART = /^[A-Za-z0-9][\w.-]{0,120}$/;
@@ -190,7 +191,7 @@ export async function handle(req, res, args) {
   const at = fmtTime(Date.now());
   const w = await writeRecord(daemon, {
     title, decision, reason: only ? old.reason : oneLine(body?.reason ?? ""), kind: nextKind,
-    "decided-by": name, "decided-by-id": actorId, at, "asked-by": old.askedBy ?? undefined, path: old.path,
+    "decided-by": withinName(name), "decided-by-id": actorId, at, "asked-by": old.askedBy ?? undefined, path: old.path,
     source: old.source?.qitemId, ...scope, "asked-in": areaKey(old.askedIn), until: old.until, replaces: old.id, words: only ? old.words : typeof body?.words === "string" ? body.words : "",
   }, actor);
   invalidateDecisions(key);
