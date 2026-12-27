@@ -25,8 +25,13 @@ const ctx = {
   badge: () => {}, refreshSidebar: async () => {},
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
-    if (path.startsWith("/api/places/needs/items")) return clone(data);
-    if (path === "/api/places/needs/layer") { if (!keepOnLater) data.items = data.items.filter((i) => i.id !== opts.body.id); return { ok: true, id: opts.body.id, record: { layer: opts.body.layer } }; }
+    if (path.startsWith("/api/places/needs/items")) return /layer=(later|withdrawn)/.test(path) ? { ...clone(data), items: clone(setAside) } : clone(data);
+    if (path === "/api/places/needs/layer") {
+      if (layerDelayMs) await wait(layerDelayMs);
+      if (opts.body.layer === "current") { const back = setAside.find((i) => i.id === opts.body.id); if (back) { setAside.splice(setAside.indexOf(back), 1); data.items.push(back); } }
+      else if (!keepOnLater) { const it = byId(opts.body.id); if (it) setAside.push(it); data.items = data.items.filter((i) => i.id !== opts.body.id); }
+      return { ok: true, id: opts.body.id, record: { layer: opts.body.layer } };
+    }
     if (path.startsWith("/api/places/needs/answer")) {
       const it = byId(opts.body?.id); if (!it) return { ok: false, why: "gone" };
       const done = { ...clone(it), open: false, ask: { ...clone(it.ask), recorded: { by: { kind: "you", address: "owner@external" }, at: new Date().toISOString(), choices: opts.body?.choices ?? null } } };
@@ -36,6 +41,8 @@ const ctx = {
     return { ok: true, items: [] };
   },
 };
+const setAside = [];   // the cards set aside (Later, Decline): Saved for later lists them, and Bring back returns them
+let layerDelayMs = 0;   // how long a Later or Bring back takes to confirm
 let ctrl = null, keepOnLater = false;   // keepOnLater: the read still lists a card after Later (the team's view, where Later is the person's own)
 const host = () => document.getElementById("host"), vm = () => document.getElementById("vm");
 async function open(r) { current = r; ctrl?.abort(); ctrl = new AbortController(); await needs.main(host(), r, ctx, ctrl.signal); }
@@ -110,7 +117,7 @@ window.harness.run = async () => {
   // A closed card's own option (held "Answering in 5 s · Undo", then sent): when the answer lands, its line is where the card was and the
   // page doesn't scroll. The landing draws on a fresh root, which empties the list for a moment, so what was in view is read before it.
   data.items.push(...["a", "b", "c", "d", "e", "f"].map((x, n) => ({ ...clone(proto), id: `qitem-still-quick-${x}`, title: `Quick ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
-    createdAt: new Date(Date.UTC(2026, 10, 21, 0, 0, 40 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green" }, { id: "b", label: "Blue" }] }] } })));
+    createdAt: new Date(Date.UTC(2026, 10, 21, 0, 0, 40 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green", recommended: x === "a" }, { id: "b", label: "Blue" }] }] } })));
   await within("reopening the page for a closed card's option", () => open({ layer: "current", stream: "all", open: "" })); await wait(NEEDS_POLL_MS + 1500);
   host().querySelector("[data-showheld]")?.click(); await wait(400);   // they arrived while the page was open: "6 new · Show"
   host().querySelector("[data-more-cards]")?.click(); await wait(400);   // past the first ten: "Show N more waiting"
@@ -121,6 +128,19 @@ window.harness.run = async () => {
   check("a closed card's own option, once its held answer lands: the card above it doesn't move (the view isn't thrown to the top)", Math.abs(top(head("qitem-still-quick-c")) - c0) <= 1, `${c0} -> ${top(head("qitem-still-quick-c"))} (scrollTop ${s0} -> ${vm().scrollTop})`);
   check("a closed card's own option, once its held answer lands: its line is where the card was", Math.abs(top(cardOf("qitem-still-quick-d")) - q0) <= 1 && !!host().querySelector('[data-line-for="qitem-still-quick-d"]'), `${q0} -> ${top(cardOf("qitem-still-quick-d"))}`);
   check("a closed card's own option: no other card opens", current.open === "" && !went.slice(quickGoes).some((u) => decodeURIComponent(u).includes('"open":"qitem-still-quick-e"')), went.slice(quickGoes).map(decodeURIComponent).join(" | "));
+  // Undo on an open card's held A: focus goes back to its head without scrolling (a plain focus scrolled a head past the view's edge into
+  // view, which on a phone moved the card on Undo). The card stays open where it was.
+  const focusing = [], plainFocus = HTMLElement.prototype.focus;
+  HTMLElement.prototype.focus = function (o) { if (this.matches?.('[data-open="qitem-still-quick-a"]')) focusing.push(o?.preventScroll === true); return plainFocus.call(this, o); };
+  await within("opening a card to hold its A", () => open({ layer: "current", stream: "all", open: "qitem-still-quick-a" })); await wait(1000);
+  vm().scrollTop += top(head("qitem-still-quick-a")) - 120; await wait(400);
+  const u0 = top(head("qitem-still-quick-a")); head("qitem-still-quick-a")?.focus(); focusing.length = 0;
+  head("qitem-still-quick-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true })); await wait(30);   // inside the hold (undoMs is short here)
+  const undid = !!host().querySelector(`[data-undo="qitem-still-quick-a"]`);
+  host().querySelector(`[data-undo="qitem-still-quick-a"]`)?.click(); await wait(400); HTMLElement.prototype.focus = plainFocus;
+  check("Undo on an open card's A: the card is back where it was, still open", undid && current.open === "qitem-still-quick-a" && Math.abs(top(head("qitem-still-quick-a")) - u0) <= 1, `Undo shown: ${undid}; open ${current.open}; ${u0} -> ${top(head("qitem-still-quick-a"))}`);
+  check("Undo on an open card's A: focus goes back to its head without scrolling", focusing.length > 0 && focusing.every(Boolean) && document.activeElement === head("qitem-still-quick-a"), `focus calls on the head (preventScroll): ${JSON.stringify(focusing)}`);
+  await within("closing it again", () => open({ layer: "current", stream: "all", open: "" })); await wait(800);
   // Later on the team's view: the card leaves for its line, and the next read still lists it (Later is the person's own). It stays away
   // for the visit, its line (with Undo) in its place, and the cards below don't move.
   keepOnLater = true;
@@ -149,6 +169,35 @@ window.harness.run = async () => {
   check("reading partway down a tall open card: its head is above the view", h0 < 0, h0);
   check("reading partway down a tall open card: it grew, with a card after it", tall() > t0 && host().querySelectorAll(".ask-card").length > 1, `${t0} -> ${tall()}`);
   check("reading partway down a tall open card, it grows below: the words being read stay put", Math.abs(top(para()) - r0) <= 1, `${r0} -> ${top(para())}`);
+  // A card opened by a link past the first ten shows the whole list; closing it (here, Later by click) keeps the list that long, so the cards
+  // below it don't go behind "Show more".
+  data.items.push(...[1, 2, 3, 4, 5, 6].map((n) => ({ ...clone(proto), id: `qitem-still-fill-${n}`, title: `Older ${n}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
+    createdAt: new Date(Date.UTC(2026, 10, 2, 0, 0, 59 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green" }] }] } })));
+  data.viewKey = "still-deep";   // another view of the queue: its list starts folded, as on a first visit
+  await within("reopening with more cards", () => open({ layer: "current", stream: "all", open: "" })); await wait(NEEDS_POLL_MS + 1500);
+  host().querySelector("[data-showheld]")?.click(); await wait(400);
+  check("the list is long enough to fold", !!host().querySelector("[data-more-cards]"), String(host().querySelectorAll(".ask-card").length));
+  await within("opening a card past the first ten by its link", () => open({ layer: "current", stream: "all", open: "qitem-still-fill-2" })); await wait(800);
+  const deepShown = !!head("qitem-still-fill-3") && !host().querySelector("[data-more-cards]");
+  host().querySelector('[data-layer="later"][data-id="qitem-still-fill-2"]')?.click(); await wait(1200);
+  check("a card past the first ten, opened by its link: the whole list shows", deepShown, String(deepShown));
+  check("a card past the first ten, opened by its link and set aside: the cards below it stay (the list doesn't fold)", !!head("qitem-still-fill-3") && !host().querySelector("[data-more-cards]"), `${!!head("qitem-still-fill-3")}`);
+  // Bring back, from Saved for later: the card is in Current again on this visit (set aside here earlier in the visit).
+  await within("opening Saved for later", () => open({ layer: "later", stream: "all", open: "" })); await wait(800);
+  const bring = host().querySelector('[data-layer="current"][data-id="qitem-still-fill-2"]');
+  bring?.click(); await wait(1200);
+  await within("back to Current", () => open({ layer: "current", stream: "all", open: "" })); await wait(800);
+  check("Bring back: Saved for later offers it", !!bring, String(!!bring));
+  check("Bring back: the card is in Current again, without a reload", !!head("qitem-still-fill-2"), String(!!head("qitem-still-fill-2")));
+  // L on an open card whose Later takes a moment to confirm, with a read in between that draws the page: once it confirms, the next card
+  // opens (L is a key), as it does without the read.
+  await within("opening a card for L", () => open({ layer: "current", stream: "all", open: "qitem-still-quick-c" })); await wait(800);
+  const heads0 = [...host().querySelectorAll(".ask-card .hd[data-open]")].map((h) => h.dataset.open), nextL = heads0[heads0.indexOf("qitem-still-quick-c") + 1];
+  layerDelayMs = NEEDS_POLL_MS + 800;
+  byId("qitem-still-2").revision = "rev-9";   // the next read finds a change, so it draws the page while Later waits
+  head("qitem-still-quick-c")?.focus(); head("qitem-still-quick-c")?.dispatchEvent(new KeyboardEvent("keydown", { key: "l", bubbles: true }));
+  await wait(layerDelayMs + 1500); layerDelayMs = 0;
+  check("L on an open card, a draw before its Later confirms: the next card opens", !!nextL && current.open === nextL, `next ${nextL}, open ${current.open}`);
   // 3. An open from a link still brings its card into view.
   vm().scrollTop = 0; await wait(50);
   data.items.push({ ...clone(proto), id: "qitem-still-link", title: "Linked card", revision: "rev-1", parked: false, inTerminal: false, readOnly: false, createdAt: "2026-11-01T00:00:00Z",

@@ -129,6 +129,9 @@ export { withPaths };
 // Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
 // the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
 const triageFocus = new Map();
+/** The cards whose step (L, A) came from a triage key, kept with the step until it's confirmed: a draw in between (a read, a callback) takes
+ *  triageFocus, which only says where focus goes next, so the key-or-click rule can't read it. */
+const byKey = new Set();
 // History's count (a counter that visibly goes up): History's own read,
 // plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
 const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
@@ -1317,6 +1320,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         : html`${summary ?? summaryFor(d)}${on.length ? clear : nothing}`;
       // The first PAGE cards, then "Show N more waiting, oldest last" (a card opened by its address is always shown).
       const openAt = r.open ? shown.findIndex((i) => keyOf(i) === r.open) : -1;
+      // A card opened past the first cards (by its link) shows the whole list, and the list stays that long when it closes.
+      if (openAt >= PAGE) state.expanded = true;
       const all = state.expanded === true || shown.length <= PAGE + 2 || openAt >= PAGE;
       const page = all ? shown : shown.slice(0, PAGE);
       // A card that leaves by the person's own step (an answer, Later, Decline, Acknowledge) leaves its line where it was, not above the
@@ -1579,9 +1584,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const moved = async (button, id, res) => {
       fresh();
       if (signal.aborted) return;
+      const keyed = byKey.delete(id);   // the live page reads it (a page left mid-way returns above), so a draw in between can't lose it
       const card = button.closest(".ask-card");
       const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === id), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null, it0 = find(id);
       if (res.ok === true && ["later", "withdrawn"].includes(res.record?.layer) && r.layer === "current") (viewState(d.viewKey).away ??= new Set()).add(id);
+      // Back in Current (Bring back): it's shown there again, this visit too.
+      if (res.ok === true && res.record?.layer === "current") viewState(d.viewKey).away?.delete(id);
       if (res.ok === true && res.record?.layer === "later" && r.layer !== "later" && it0)
         notes.set("saved:last", { key: id, id: it0.id, machine: it0.machine ?? null, title: it0.title ?? "", layer: r.layer, at: Date.now() });
       // An update's Acknowledge or Hide (this Studio's own record of it): its own plain line.
@@ -1590,7 +1598,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (res.ok === true && res.id === (find(id)?.id ?? id) && ["current", "later", "withdrawn", "acknowledged", "hidden"].includes(res.record?.layer)
         && card && d.items.filter(inStream).some((i) => keyOf(i) !== id && lists().shown.some((x) => keyOf(x) === keyOf(i)))) {
         d.items = d.items.filter((i) => keyOf(i) !== id); summary = null;
-        const byKeys = triageFocus.has(d.viewKey);
+        const byKeys = keyed;
         if (r.open !== id && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, Math.max(0, at0));   // the next card takes its place; a triage key keeps its own
         // The list without it first; then, when it was the open card, the next one opens (or, with none left, it just closes).
         const wasOpen = r.open === id;
@@ -1674,7 +1682,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (closed && r.layer !== "decided") {
         historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
         // Triage keys move on to the next card; a click closes this one where it is and opens nothing (the page stays still).
-        if (r.open === keyOf(i)) { nextOpen = after0 && triageFocus.has(d.viewKey) ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
+        if (r.open === keyOf(i)) { nextOpen = after0 && byKey.has(keyOf(i)) ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
       // A closed item can't take this draft any more: its words move to the receipt above (shown, with Copy), not a hidden store.
@@ -1813,7 +1821,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
       // Undo on a held answer (an open card's A): nothing is sent, and the card is as it was, its head focused.
-      if (ds.undo) { if (unhold(ds.undo)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
+      if (ds.undo) { if (unhold(ds.undo)) { draw();
+        // Back on its head without scrolling: the head is the whole closed card, taller than a phone's screen, and a plain focus scrolled it
+        // all into view (the card jumped up on Undo).
+        /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.({ preventScroll: true }); } return; }
       // A closed card's option: open the card with it chosen (the whole text first; Decide sends). Never an answer from the closed card.
       if (ds.pick) {
         // One click answers: the closed card's choice goes as a one-time answer.
@@ -1941,7 +1952,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (e.key === "l" || e.key === "L") {
         // The card's own Later (closed or open): the same write the button makes.
         const later = /** @type {HTMLButtonElement | null} */ (t.closest(".ask-card")?.querySelector('[data-layer="later"]'));
-        if (later && !later.disabled) { e.preventDefault(); triageFocus.set(d.viewKey, at); later.click(); }
+        if (later && !later.disabled) { e.preventDefault(); triageFocus.set(d.viewKey, at); byKey.add(id); later.click(); }
         return;
       }
       if (e.key === "a" || e.key === "A") {
@@ -1953,7 +1964,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Held undoMs with Undo before it sends (holdAnswer), the same answer; a navigation in the meantime doesn't drop it.
         // Triage moves on to the next card when it sends, if the person is still on its Undo (not when they've moved elsewhere meanwhile).
         if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
-          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) triageFocus.set(d.viewKey, at); return act(() => answer(i, body, { quick: false })); };
+          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) { triageFocus.set(d.viewKey, at); byKey.add(k); } return act(() => answer(i, body, { quick: false })).finally(() => byKey.delete(k)); };
           if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); } }
         else if (rec) { e.preventDefault(); refocus = keyOf(i); ctx.go(ctx.href({ needs: { ...r, open: keyOf(i) } }), { replace: true }); }
       }
