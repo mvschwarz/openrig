@@ -80,6 +80,7 @@ import { describePartners, holdsRecordedConversation, pairableConversation } fro
 import { getNodeInventoryForRigs } from "./node-inventory.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
 import { snapshotWithCurrentSeatNames } from "./seat-rename-snapshot.js";
+import { hasPendingSeatRenamePaths } from "./seat-rename-paths.js";
 
 // Codex 0.173.0 reports this bounded workspace-discovery failure out of account/read during TUI bootstrap.
 const CODEX_WORKSPACE_ROUTING_TIMEOUT = /^Error: account\/read failed(?: during TUI bootstrap)?: (?:account\/read failed: )?workspace routing discovery timed out \(code -32603\)[ \t\r]*$/m;
@@ -1965,6 +1966,11 @@ export class RestoreOrchestrator {
         };
       }
     }
+
+    // Recovery owns the old paths until its recorded moves finish. Complete it under the held lease before any effect.
+    try { if (hasPendingSeatRenamePaths(this.db, seatNodeId)) this.nodeLauncher.finishPendingSeatRename(seatNodeId); }
+    catch (error) { return { nodeId, logicalId: node.logicalId, status: "failed", notStarted: true,
+      error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
 
     // All ordinary per-seat preflight decisions precede the destructive effect.
     const replacement = opts?.automaticReplacements?.find(target => target.nodeId === nodeId);

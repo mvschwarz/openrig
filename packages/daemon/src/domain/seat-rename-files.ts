@@ -36,18 +36,19 @@ export function previewSeatOwnedFiles(input: {
 }): SeatRenamePath[] {
   const { home, transcriptsRoot, from, to, rig, cwd } = input;
   if (!isAbsolute(home) || !isAbsolute(transcriptsRoot) || (cwd !== null && !isAbsolute(cwd))) throw new Error("Seat rename needs absolute instance and working-directory paths");
-  const pairs: Array<Pick<SeatRenamePath, "from" | "to" | "kind">> = [];
-  const pair = (parent: string, before: string, after: string, kind: SeatRenamePath["kind"] = "file") => pairs.push({ from: join(parent, before), to: join(parent, after), kind });
-  pair(join(transcriptsRoot, rig), `${from}.log`, `${to}.log`);
+  const pairs: Array<Pick<SeatRenamePath, "from" | "to" | "kind" | "root">> = [];
+  const pair = (parent: string, before: string, after: string, kind: SeatRenamePath["kind"] = "file", root = home) =>
+    pairs.push({ from: join(parent, before), to: join(parent, after), kind, root });
+  pair(join(transcriptsRoot, rig), `${from}.log`, `${to}.log`, "file", transcriptsRoot);
   for (const directory of [contextUsageDirectory(home), legacyContextUsageDirectory(home), providerUsageDirectory(home), legacyProviderUsageDirectory(home)])
-    pairs.push({ from: telemetrySidecarPath(directory, from), to: telemetrySidecarPath(directory, to), kind: "file" });
+    pairs.push({ from: telemetrySidecarPath(directory, from), to: telemetrySidecarPath(directory, to), kind: "file", root: home });
   pair(join(home, "compaction", "preparation"), compactionSeatKey(from), compactionSeatKey(to), "directory");
   pair(join(home, "compaction", "restore-pending"), `${compactionSeatKey(from)}.json`, `${compactionSeatKey(to)}.json`);
   pair(join(home, "compaction", "restore-pending"), `${compactionSeatKey(from)}.expected.json`, `${compactionSeatKey(to)}.expected.json`);
   pair(join(home, "compaction", "post-compact-extra"), `${compactionSeatKey(from)}.md`, `${compactionSeatKey(to)}.md`);
   if (cwd) {
-    pair(join(cwd, ".openrig", "compaction", "preparation"), compactionSeatKey(from), compactionSeatKey(to), "directory");
-    pair(cwd, checkpointFileName(from), checkpointFileName(to));
+    pair(join(cwd, ".openrig", "compaction", "preparation"), compactionSeatKey(from), compactionSeatKey(to), "directory", cwd);
+    pair(cwd, checkpointFileName(from), checkpointFileName(to), "file", cwd);
   }
   const paths = previewSeatRenamePaths(pairs);
   const extra = paths.find(pair => pair.from === join(home, "compaction", "post-compact-extra", `${compactionSeatKey(from)}.md`));

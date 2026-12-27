@@ -275,6 +275,40 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     expect(paths(later.nodeId).root).not.toBe(firstPaths.root);
   });
 
+  it("another rename cannot take the old name while its predecessor's completed move still needs acknowledgment", async () => {
+    const before = join(home, "topology", "rigs", "demo", "seats", "dev-maker");
+    mkdirSync(before, { recursive: true }); writeFileSync(join(before, "RECAP.md"), "same earned work");
+    service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
+      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology"),
+        move: (from, to) => { renameSync(from, to); throw new Error("move acknowledgment lost"); } });
+    await expect(apply()).rejects.toThrow("move acknowledgment lost");
+    const later = add("dev.peer", "dev-peer@demo");
+    await expect(service.preview(later.nodeId, "dev.maker")).rejects.toThrow(/unfinished rename|unfinished.*move/);
+    finishPendingSeatRenamePaths(db, nodeId);
+    await expect(service.preview(later.nodeId, "dev.maker")).resolves.toMatchObject({ readiness: { canApply: true } });
+  });
+
+  it("retrying an older completed receipt flushes the writer for the actual later pending move", async () => {
+    const preparation = (name: string) => join(home, "compaction", "preparation", name);
+    mkdirSync(preparation(original), { recursive: true });
+    writeFileSync(join(preparation(original), "final.json"), "original record");
+    let failMoves = false;
+    service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
+      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology"),
+        native: { home, transcriptsRoot: join(home, "transcripts"), invalidate: () => {},
+          beforeMove: from => writeFileSync(join(preparation(from), "final.json"), `final record for ${from}`) },
+        move: (from, to) => { if (failMoves) throw new Error("second move interrupted"); renameSync(from, to); } });
+    await apply("first", "build.maker");
+    failMoves = true;
+    await expect(apply("second", "review.maker")).rejects.toThrow("second move interrupted");
+    writeFileSync(join(preparation(renamed), "final.json"), "retiring writer still owes its final record");
+    failMoves = false;
+    expect(await service.retry({ renameId: "first", source: nodeId, to: "build.maker", reason: "new role name", actor: "operator@demo" }))
+      .toMatchObject({ renameId: "first", to: renamed, state: "complete" });
+    expect(readFileSync(join(preparation("review-maker@demo"), "final.json"), "utf8")).toBe(`final record for ${renamed}`);
+    expect(existsSync(preparation(renamed))).toBe(false);
+  });
+
   it("keeps a declared watchdog on its renamed node through old-name reuse, export and member removal", async () => {
     const declaration = { id: "reminder", policy: "periodic-reminder" as const, target: "dev.maker", intervalSeconds: 60, message: "same authored reminder" };
     rigs.setRigWatchdogs(rigId, [declaration]);
@@ -420,9 +454,10 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
   }
   const folderPending = () => db.prepare("SELECT path_moves_pending AS pending FROM seat_renames ORDER BY seq DESC LIMIT 1").get() as { pending: number };
 
-  it("reserves the flattened session path across alternate pod/member splits while a move is pending", () => {
+  it.each([false, true])("reserves the flattened session path across alternate pod/member splits while a move is pending, removed node=%s", removed => {
     db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
       VALUES ('flattened',?,'dev.a-b','ops.maker','dev-a-b@demo','ops-maker@demo','{}','{}',1)`).run(nodeId);
+    if (removed) db.prepare("DELETE FROM nodes WHERE id=?").run(nodeId);
     expect(() => assertNoPendingSeatPathReuse(db, rigId, "dev.a-b")).toThrow(/unfinished rename/);
     expect(() => assertNoPendingSeatPathReuse(db, rigId, "dev-a.b")).toThrow(/unfinished rename/);
     expect(() => assertNoPendingSeatPathReuse(db, rigId, "dev.other")).not.toThrow();

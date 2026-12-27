@@ -6,7 +6,7 @@ import { fireCompaction } from "../src/adapters/stub-compaction.js";
 import { fireRestore } from "../src/adapters/stub-restore.js";
 import { packetRetention } from "../src/domain/compaction-packet-retention.js";
 import { assertNoPendingSeatCompaction, previewSeatOwnedFiles } from "../src/domain/seat-rename-files.js";
-import { finishPendingSeatRenamePaths } from "../src/domain/seat-rename-paths.js";
+import { finishPendingSeatRenamePaths, previewSeatRenamePaths, previewSeatTopologyMove } from "../src/domain/seat-rename-paths.js";
 import { checkpointFileName } from "../src/domain/seat-checkpoint-path.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -17,6 +17,48 @@ describe("the stopped seat's short list of OpenRig-owned files", () => {
   const files = () => previewSeatOwnedFiles({ home, transcriptsRoot: join(home, "transcripts"), rig: "demo", cwd: join(home, "project"), from, to });
   beforeEach(() => { home = mkdtempSync(join(tmpdir(), "seat-files-")); });
   afterEach(() => { rmSync(home, { recursive: true, force: true }); });
+
+  it.each(["home", "topology", "cwd", "transcripts", "receipt"])("accepts a trailing slash on the %s placement root", setting => {
+    put(join(home, "transcripts", "demo", `${from}.log`));
+    const input = { home, transcriptsRoot: join(home, "transcripts"), rig: "demo", cwd: join(home, "project"), from, to };
+    if (setting === "home") input.home += "/";
+    if (setting === "cwd") input.cwd += "/";
+    if (setting === "transcripts") input.transcriptsRoot += "/";
+    const moves = setting === "topology" ? previewSeatTopologyMove(from, to, join(home, "topology") + "/") : previewSeatOwnedFiles(input);
+    if (setting !== "receipt") { expect(moves.length).toBeGreaterThan(0); return; }
+    const db = cloneAllMigrationsTestDb();
+    try {
+      for (const move of moves) if (move.root) move.root += "/";
+      db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+        VALUES ('slash','node','dev.maker','build.maker',?,?,?,'{}',1)`).run(from, to, JSON.stringify({ plan: { moves } }));
+      finishPendingSeatRenamePaths(db, "node");
+      expect(readFileSync(join(home, "transcripts", "demo", `${to}.log`), "utf8")).toBe("kept bytes\n");
+    } finally { db.close(); }
+  });
+
+  it.each(["..", ".", "//", "root"])("refuses unresolved %s paths in preview and recovery without moving outside files", form => {
+    const root = join(home, "root"), outside = join(home, "outside"), source = join(outside, "victim.txt");
+    mkdirSync(root); put(source);
+    const pair = { from: source, to: join(outside, "moved.txt"), root: outside, kind: "file" as const };
+    const recorded = previewSeatRenamePaths([pair])[0]!;
+    if (form === "root") recorded.root = root + "/../outside";
+    else {
+      // Both endpoints remain lexical siblings; that check alone must not authorize an unresolved path.
+      const parent = form === ".." ? root + "/../outside" : outside + "/" + form;
+      recorded.from = parent + "/victim.txt"; recorded.to = parent + "/moved.txt";
+      recorded.root = form === ".." ? root : outside;
+    }
+    expect(() => previewSeatRenamePaths([recorded])).toThrow(/resolved|canonical/);
+    const db = cloneAllMigrationsTestDb();
+    try {
+      db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+        VALUES ('unresolved','node','dev.maker','build.maker',?,?,?,'{}',1)`).run(from, to, JSON.stringify({ plan: { moves: [recorded] } }));
+      expect(() => finishPendingSeatRenamePaths(db, "node")).toThrow(/resolved|canonical/);
+      expect(readFileSync(source, "utf8")).toBe("kept bytes\n");
+      expect(existsSync(join(outside, "moved.txt"))).toBe(false);
+      expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 1 });
+    } finally { db.close(); }
+  });
 
   it("moves each existing file once, leaves absent files absent, and retries an interrupted list without overwriting", () => {
     put(join(home, "transcripts", "demo", `${from}.log`));
@@ -89,5 +131,27 @@ describe("the stopped seat's short list of OpenRig-owned files", () => {
     put(file, `---\ntarget_seat: ${from}\n---\nUse these instructions.\n`);
     expect(files).toThrow(/If you abandon the rename, put dev-maker@demo back/);
     put(file, `---\ntarget_seat: ${to}\n---\nUse these instructions.\n`); expect(files).not.toThrow();
+  });
+
+  it("refuses a working-directory ancestor link during preview", () => {
+    const project = join(home, "project"), redirected = join(home, "redirected");
+    mkdirSync(project); mkdirSync(redirected);
+    symlinkSync(redirected, join(project, ".openrig"), "dir");
+    expect(files).toThrow(/ordinary directory|ancestor/);
+  });
+
+  it("refuses a parent link introduced after the move list was recorded", () => {
+    const project = join(home, "project"), preparation = join(project, ".openrig", "compaction", "preparation", from);
+    put(join(preparation, "record.json"));
+    const moves = files(), db = cloneAllMigrationsTestDb();
+    try {
+      db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+        VALUES ('parent-link','node','dev.maker','build.maker',?,?,?,'{}',1)`).run(from, to, JSON.stringify({ plan: { moves } }));
+      renameSync(join(project, ".openrig"), join(project, "kept-openrig"));
+      symlinkSync(join(project, "kept-openrig"), join(project, ".openrig"), "dir");
+      expect(() => finishPendingSeatRenamePaths(db, "node")).toThrow(/ordinary directory|ancestor/);
+      expect(readFileSync(join(preparation, "record.json"), "utf8")).toBe("kept bytes\n");
+      expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 1 });
+    } finally { db.close(); }
   });
 });
