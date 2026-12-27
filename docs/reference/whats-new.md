@@ -50,6 +50,7 @@ The factory team's lead guide changed (#5332). An existing factory rig keeps its
 
 ## Known issues
 
+- **An agent can take a running agent's name when its terminal has `TMUX_PANE` but not `TMUX`,** for example under a launcher that unsets `TMUX`. `rig` then looks for that pane on the default tmux server, so `rig whoami` and the agent's claims, handoffs and closes can use a running agent's name, and the real agent's own can then be refused. Run agents from an ordinary tmux pane, or set `OPENRIG_SESSION_NAME` for the agent. Published 0.8.4 does the same in the same test.
 - **A machine hands the same link token to every home it links to** (#5444), so a home it linked to earlier can present itself as that machine to one it links to later. To replace a file-backed link token, remove `secrets/link-token` and link the homes you keep again. If the daemon starts with `OPENRIG_AUTH_BEARER_TOKEN`, it uses that instead: removing the file won't change it. Starting with a different token means each home needs linking again. A folder you name can show the file: an agent working in the OpenRig home, or a `files.allowlist` that covers it. Linking to a home across a network or behind a sign-in door, and Windows, haven't been run.
 - **`rig ui install-app` refuses the three bundled apps,** and its message names a `--keep-local` option it doesn't have. Turn them on with the `studio.json` steps above (#5450).
 - **A message whose Enter OpenRig held back stays in the input box** if the box shows anything besides it, or on Claude Code shows it only as a paste label. Later messages wait behind it, and `rig ps` and `rig seat held-messages` name it. If `rig capture <agent>` shows only OpenRig's message, press Enter there (#5318, #5456).
@@ -59,6 +60,25 @@ The factory team's lead guide changed (#5332). An existing factory rig keeps its
 - **Studio's live terminal can miss output that arrives while it returns from scroll-back;** `rig capture <agent>` shows the screen (#5207).
 - **With thousands of open items addressed to one person,** the daemon can still pause briefly while it builds their digest (#5339).
 - [0.8.4's known issues](https://github.com/mvschwarz/openrig/releases/tag/v0.8.4) still apply.
+
+## Corrections to the docs and help
+
+Some pages and help text shipped with 0.8.5 say things it doesn't do:
+
+- **Retention:** `rig config set`'s help doesn't say the daemon reads `retention.enabled` only when it starts (see Before you upgrade).
+- **`rig down`:** `rig-spec.md` says it strips every OpenRig block, other rigs' included. It skips a folder any other rig uses, running or stopped, and keeps blocks you edited; its help's "no live seat" counts stopped rigs too. `getting-started.md`'s promise that it lists what depends on a team has the known issue above.
+- **Held messages:** `seat-delivery.md` says only `draft-aware` offers a message held for a draft again; `queue-only`, `openrig-urgent` and `urgent-only` do too. `keeping-a-watch.md` says a shared wake timer ends (see the known issue above).
+- **Context repairs:** `daemon-http-clients.md` says nothing is refused for the caller's header, but with `OPENRIG_AUTH_BEARER_TOKEN` set, proposing, applying or undoing a repair needs a seat on this machine or that token (otherwise 401). The repair help tells every caller to apply: an agent should propose (`rig context repair propose`), and a person applies. The decisions script prints `node decisions.mjs show <id>`, which the new rules don't match: run it by its absolute path.
+- **Studio and setup:** `studio-local-install.md` and the README say Studio comes with three apps; those are the three a new Studio turns on, and three more come turned off (above). Restart the daemon through its service manager, as above; whether agents keep running through a restart wasn't checked. `rig ui install-app`'s refusal names a building-studio-apps skill OpenRig doesn't install. When SQLite won't load, the install check says to reinstall, which won't help with glibc older than 2.34. Two pages say a Codex agent's approval requests come to you; whether Codex 0.180 follows that setting wasn't checked.
+- **Networks and machines:**
+  - `rig queue pull`'s help and doc say SSH senders only; it also pulls from http entries.
+  - An added `@<network id>` can only name your own network, though the network doc and three refusals say "only to leave a network".
+  - OpenRig does wake a seat when its request is answered, though the network doc's Limits says nothing does; if no wake comes, read the waiting task.
+  - A binding made with `--hub` is never carried to another seat: connect the new seat.
+  - A close that names a path that isn't absolute tells only the seat why.
+  - When `rig host dial-home` can't make its token file, fixing the file also works, not only an operator token.
+  - A whole `pod-seat@rig` is at most 128 characters.
+- **A correction to 0.8.2's notes:** `rig whoami` shows a seat's address, network and hub. Why a seat is held, and whether it has read its standing instructions, are in `rig network status` only.
 
 ## For the agent doing the upgrade
 
