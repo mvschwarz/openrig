@@ -14,7 +14,7 @@ your project and may update your CLAUDE.md or AGENTS.md and your project's local
 detail when they ask: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
 `~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
-and plugins; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
+and plugins and, for Claude Code seats, its MCP servers in `.mcp.json`; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
 activity hooks and OpenRig's status line in its own launch settings, not the repository, and a status line the person
 already has takes precedence; a Claude session that's already running and joins inside tmux gets OpenRig's status
 line in `.claude/settings.local.json` unless that file already sets another one. Unless a permission policy, a
@@ -32,6 +32,17 @@ the seat can restore, still apply. For a Codex seat, `rig seat set-permissions <
 "<why>"` takes the sandbox and approval they choose: with `{"sandbox": "workspace-write", "approval": "on-request"}`, Codex
 asks when it wants to go past its sandbox, not at each step. From a shell that hasn't joined OpenRig, add
 `--operator <address>` to either command, or have OpenRig's operator run it.
+
+**Say what the stock agents' online tools are, in that same message, before the first start.** Use these words or the
+same meaning: "OpenRig's stock Claude Code and Codex agents are configured to use Exa for web search, page reading and
+research, and Context7 for library documentation. Claude Code approves these connections in advance and may connect at
+startup. When an agent uses a tool, the request it writes goes to that service; that request can include project
+information. The settings also apply to your own Claude Code sessions in this project folder and to Codex sessions
+using the same Codex configuration." It's part of what their yes covers, not another question, so don't ask about it
+separately. When you know the team that will start, describe what it actually selects: agents from a custom spec need
+not select these servers. Give the detail when they ask: for a Claude Code seat, `.mcp.json` in the seat's folder gets
+exa (`https://mcp.exa.ai/mcp`) and context7 (`https://mcp.context7.com/mcp`), and `.claude/settings.local.json` approves
+them (`enabledMcpjsonServers`); for a Codex seat, the same two servers go in the shared Codex config (below).
 
 **What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
 in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
