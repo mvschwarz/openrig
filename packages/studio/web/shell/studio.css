@@ -537,6 +537,10 @@ details.orig pre{white-space:pre-wrap;font-size:12px}
 /* The Watch hint (web/places/agents/watch-hint.mjs): inside the terminal box, over its foot, never covering the whole screen. */
 .twatch{position:absolute;left:12px;right:12px;bottom:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:8px 12px;border-radius:var(--r8);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge),0 4px 16px rgba(0,0,0,.35);font-size:14px;line-height:20px}
 .twatch[hidden]{display:none}
+/* Looking back (#tback): a touch or a click on the card's words reaches the terminal under it, so a swipe that starts on the card still scrolls
+   (on a phone the card can cover much of the box); only its Back to live button takes them. */
+#tback{pointer-events:none}
+#tback .or-btn{pointer-events:auto}
 .tfind{justify-content:flex-start;flex-wrap:nowrap}
 .tfind input{flex:1 1 auto;min-width:0;font-size:16px;font-family:var(--or-sans)}
 .tfind [data-tfind-count]{flex:none;white-space:nowrap}

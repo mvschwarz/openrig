@@ -416,6 +416,8 @@ window.harness.run = async () => {
   { const b = backBar()?.querySelector("[data-term-live]"); b?.scrollIntoView({ block: "center", inline: "center" });
     const rc = b?.getBoundingClientRect(), hit = rc ? document.elementFromPoint(rc.left + rc.width / 2, rc.top + rc.height / 2) : null;
     check("Back to live is on top where it's drawn, so a click reaches it (no xterm layer over it)", !!b && (hit === b || b.contains(hit)), hit ? `${hit.tagName}.${hit.className}` : "nothing"); }
+  { const words = backBar()?.querySelector("span"), rc = words?.getBoundingClientRect(), hit = rc ? document.elementFromPoint(rc.left + rc.width / 2, rc.top + rc.height / 2) : null;
+    check("a touch on the bar's words reaches the terminal under it, so a swipe that starts on the bar still scrolls", !!words && !!hit && !!tvBox?.contains(hit), hit ? `${hit.tagName}.${hit.className}` : "nothing"); }
   FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "scroll", offset: 3, top: true })).buffer });
   await sleep(50); wheel(-4); await sleep(200);
   check("at the top of the history (Core's answer), more wheel up asks nothing", scrollsSent().length === 1, JSON.stringify(scrollsSent()));
