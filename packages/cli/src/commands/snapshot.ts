@@ -75,6 +75,11 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
       if (!client) { process.exitCode = 1; return; }
 
       const target = await snapshotRigIds(client, rigId);
+      if (target.summaryUnreadable) {
+        console.error(`Snapshot history is unresolved: ${target.summaryUnreadable}. Nothing was listed: '${rigId}' can't be checked as a rig name or id; retry once the read answers.`);
+        process.exitCode = 1;
+        return;
+      }
       if (target.unreadable) {
         console.error(`Snapshot history is unresolved: ${target.unreadable}. Nothing was listed — the name match could be another rig's history; retry once the read answers.`);
         process.exitCode = 1;
@@ -153,6 +158,11 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
 
       // The same lookup as `snapshot list`: kept snapshots under the exact id come before a rig of that name.
       const target = await snapshotRigIds(client, rig);
+      if (target.summaryUnreadable) {
+        console.error(`Snapshot history is unresolved: ${target.summaryUnreadable}. Nothing was deleted: '${rig}' can't be checked as a rig name or id; retry once the read answers.`);
+        process.exitCode = 1;
+        return;
+      }
       if (target.unreadable) {
         console.error(`Snapshot history is unresolved: ${target.unreadable}. Nothing was deleted: the name match could be another rig; retry once the read answers.`);
         process.exitCode = 1;
@@ -193,7 +203,7 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
         for (const row of gone.slice(0, PRUNE_ROWS_SHOWN)) console.log(`  ${row.id}  ${row.createdAt}`);
         if (gone.length > PRUNE_ROWS_SHOWN) console.log(`  ... and ${gone.length - PRUNE_ROWS_SHOWN} more (--json lists them all)`);
       }
-      if (!applied && gone.length > 0) console.log(`Nothing was deleted. To delete: rig snapshot prune ${rigId} --keep ${opts.keep} --apply (it checks again first)`);
+      if (!applied && gone.length > 0) console.log(`Nothing was deleted. --apply checks again first. To delete: rig snapshot prune ${rigId} --keep ${opts.keep} --apply`);
     });
 
   return cmd;

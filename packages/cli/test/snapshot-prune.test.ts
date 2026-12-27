@@ -43,8 +43,11 @@ describe("rig snapshot prune", () => {
   /** Stored snapshots by exact rig id, a removed rig's included; `readHistory` can be replaced to make that read fail. */
   let history: Record<string, unknown[]>;
   let readHistory: (id: string) => Promise<{ status: number; data: unknown }>;
+  /** The rig list, archived rigs included; replaced to make that read fail. */
+  let readSummary: () => Promise<{ status: number; data: unknown }>;
 
   beforeEach(() => {
+    readSummary = async () => ({ status: 200, data: rigs });
     out = [];
     err = [];
     rigs = [{ id: RIG_ID, name: "solo", archivedAt: null }];
@@ -56,16 +59,18 @@ describe("rig snapshot prune", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); process.exitCode = undefined; });
 
-  async function run(...args: string[]): Promise<void> {
+  const run = (...args: string[]) => snapshot("prune", ...args);
+
+  async function snapshot(...argv: string[]): Promise<void> {
     const get = vi.fn(async (path: string) => {
       const kept = /^\/api\/rigs\/([^/]+)\/snapshots$/.exec(path);
-      return kept ? readHistory(decodeURIComponent(kept[1]!)) : { status: 200, data: rigs };
+      return kept ? readHistory(decodeURIComponent(kept[1]!)) : readSummary();
     });
     const client = { get, post };
     const deps: StatusDeps = { lifecycleDeps: lifecycleDeps(), clientFactory: () => client as unknown as DaemonClient };
     const command = snapshotCommand(deps);
     for (const sub of [command, ...command.commands]) sub.exitOverride().configureOutput({ writeErr: () => {} });
-    await new Command().exitOverride().addCommand(command).parseAsync(["node", "rig", "snapshot", "prune", ...args]);
+    await new Command().exitOverride().addCommand(command).parseAsync(["node", "rig", "snapshot", ...argv]);
   }
 
   it("asks for a preview unless --apply is given, by the rig's id", async () => {
@@ -169,6 +174,47 @@ describe("rig snapshot prune", () => {
     await run(next![1]!, "--keep", "1", "--apply");
     const [preview, ...applied] = post.mock.calls.map((call) => call[0]);
     expect(applied).toEqual([preview, preview]);
+  });
+
+  const unreadableSummaries: Array<[string, () => Promise<{ status: number; data: unknown }>, string]> = [
+    ["the request fails", async () => { throw new Error("socket hang up"); }, "socket hang up"],
+    ["the answer is not 200", async () => ({ status: 503, data: { error: "unavailable" } }), "HTTP 503"],
+    ["the answer is not a list", async () => ({ status: 200, data: {} }), "expected a list of rigs"],
+  ];
+
+  it.each(unreadableSummaries)("prunes and lists nothing when the rig list can't be read: %s", async (_what, failed, why) => {
+    readSummary = failed;
+    history = { [RIG_ID]: [keptRow] };
+    for (const handle of ["solo", RIG_ID]) {
+      for (const [argv, stopped] of [
+        [["prune", handle, "--keep", "1"], "Nothing was deleted"],
+        [["prune", handle, "--keep", "1", "--apply"], "Nothing was deleted"],
+        [["list", handle], "Nothing was listed"],
+      ] as Array<[string[], string]>) {
+        process.exitCode = undefined;
+        out.length = 0;
+        err.length = 0;
+        await snapshot(...argv);
+        expect(post).not.toHaveBeenCalled();
+        expect(out).toEqual([]);
+        expect(err.join("\n")).toContain(why);
+        expect(err.join("\n")).toContain(stopped);
+        expect(process.exitCode).toBe(1);
+      }
+    }
+  });
+
+  it("lists a removed rig's snapshots by its id when the rig list reads fine", async () => {
+    history = { [REMOVED_ID]: [keptRow] };
+    await snapshot("list", REMOVED_ID);
+    expect(out.join("\n")).toContain("snap-001");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("the suggested delete line can be copied whole into a shell", async () => {
+    await run("solo", "--keep", "1");
+    const line = out.find((entry) => entry.includes("To delete: "))!;
+    expect(line.slice(line.indexOf("To delete: ") + "To delete: ".length)).toBe(`rig snapshot prune ${RIG_ID} --keep 1 --apply`);
   });
 
   it.each([[[]], [["--keep", "0"]], [["--keep", "all"]]])("refuses %j without asking the daemon", async (args) => {
