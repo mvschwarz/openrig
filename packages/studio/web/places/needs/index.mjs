@@ -135,6 +135,9 @@ const triageFocus = new Map();
  *  on the same card while L's Later is pending stays a click. (A's answer carries its origin itself: answer()'s `fromKey`.) */
 const byKey = new Set();
 const laterMark = (/** @type {string} */ id) => `later:${id}`;
+// The newest answer sent for each card (key -> its own token): an older answer's key origin (an A whose check is still in flight) never
+// opens the next card once a newer one (a Decide click) has been sent for that card.
+const latestAnswer = new Map();
 // History's count (a counter that visibly goes up): History's own read,
 // plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
 const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
@@ -185,6 +188,12 @@ const openSeen = new Map();
 // Room kept below each view's list for the rest of the visit (viewKey -> px): as cards leave near the list's end, the page would get too
 // short to keep the person's place (a browser can't scroll past a page's end), and everything would slide down. Dropped when they leave.
 const roomBelow = new Map();
+/** Leaving Needs you (from any of its views, Your replies included) ends the visit: what each view last scrolled to, and the room kept
+ *  below its list, are forgotten. The shell has the new address before the page ends; moving within Needs you keeps the path. */
+const endVisitIfLeft = (/** @type {any} */ ctx) => {
+  let p = ""; try { p = new URL(ctx.href({ needs: {} }), globalThis.location.href).pathname; } catch {}
+  if (p && globalThis.location?.pathname !== p) { openSeen.clear(); roomBelow.clear(); }
+};
 // The views whose team check a read has finished (viewKey -> when): after that, the server's own checks again in the background don't
 // bring "Still checking…" back on each read (it came and went every 20-odd seconds on a busy team).
 const teamChecked = new Map();
@@ -994,8 +1003,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // id in none of them, find's fallback as a ref's link has (older than History holds). Filters
     // are cleared, as a ref's link does. A view that couldn't be read says so, never "isn't waiting".
     let viewsUnread = false, bareRef = "";
-    if (r.open && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open)) {
-      const s = await searchViews(ctx, r, d, byOpenId(r.open), signal); if (!s) return;
+    // A card set aside on this visit (away) may still be in the team's read; it's not in this view, so it's looked for like any other.
+    const awayNow = r.layer === "current" ? viewState(d?.viewKey).away : null;
+    if (r.open && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open && !awayNow?.has(keyOf(i)))) {
+      const s = await searchViews(ctx, r, awayNow?.size ? { ...d, items: d.items.filter((i) => !awayNow.has(keyOf(i))) } : d, byOpenId(r.open), signal); if (!s) return;
       if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
       if (s.failed) viewsUnread = true; else if (!String(r.open).includes("/")) bareRef = r.open;   // a machine's key is searched, never found: find knows home's rows only
     }
@@ -1242,7 +1253,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const newest = [lastDone ? ["done", lastDone.at] : null, lastSaved ? ["saved", lastSaved.at] : null, lastDeclined ? ["declined", lastDeclined.at] : null, lastUpdate ? ["update", lastUpdate.at] : null]
         .filter((x) => !!x).sort((a, b) => Number(b?.[1] ?? 0) - Number(a?.[1] ?? 0))[0]?.[0] ?? "";
       const line = newest === "saved" && lastSaved
-        ? html`<p class="nd-done" role="status" data-saved-line>${NWORDS.saved(lastSaved.title || "(no summary)")} <button class="or-link" type="button" data-unlater=${lastSaved.key}>${NWORDS.undo}</button>${lastSaved.refused ? html` <span class="warn">${lastSaved.refused}</span>` : nothing}</p>`
+        ? html`<p class="nd-done" role="status" data-saved-line>${NWORDS.saved(lastSaved.title || "(no summary)")} ${lastSaved.ended ? nothing : html`<button class="or-link" type="button" data-unlater=${lastSaved.key}>${NWORDS.undo}</button>`}${lastSaved.refused ? html` <span class="warn">${lastSaved.refused}</span>` : nothing}</p>`
         : newest === "declined" && lastDeclined ? html`<p class="nd-done" role="status" data-declined-line><span class="chip">${NWORDS.declined}</span> <b>${lastDeclined.title || "(no summary)"}</b>. ${lastDeclined.words}</p>`
         : newest === "update" && lastUpdate ? html`<p class="nd-done" role="status" data-update-line>${(lastUpdate.hidden ? NWORDS.hidden : NWORDS.acknowledged)(lastUpdate.title || "(no summary)")}</p>`
         : newest === "done" && lastDone ? answeredLine(lastDone, ctx) : nothing;
@@ -1288,9 +1299,16 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
     };
     // Carried from the page this one replaced (a card opened, a move read again) for a moment; until the list itself is drawn, it waits.
-    const keepRoom = () => { const px = roomBelow.get(d.viewKey) ?? 0; if (el.style) el.style.paddingBottom = px ? `${px}px` : ""; };
+    // On the page's own box: the shell's slot and the page's root are display:contents, and padding there makes no room.
+    // Added to the box's own bottom padding (an inline value would replace it).
+    const keepRoom = () => {
+      const px = roomBelow.get(d.viewKey) ?? 0, box = /** @type {HTMLElement | null} */ (el.querySelector?.(".nd-page") ?? null);
+      if (!box) return;
+      box.style.paddingBottom = "";
+      if (px) box.style.paddingBottom = `${(parseFloat(globalThis.getComputedStyle?.(box).paddingBottom ?? "0") || 0) + px}px`;
+    };
     const draw = () => { keepRoom(); const was = stillAt && Date.now() - stillAt.at < 3000 ? stillAt.was : placeOf(); stillAt = d.known ? null : was ? { was, at: Date.now() } : null;
-      paint(); holdPlace(was); };
+      paint(); keepRoom(); holdPlace(was); };
     const paint = () => {
       if (d.ok === false || !d.known) { render(html`<div class="pad"><h2 class="t">Needs you</h2><p class="muted">${whyOf(d)}</p></div>`, root); return; }
       const { notes } = viewState(d.viewKey), state = viewState(d.viewKey);
@@ -1343,6 +1361,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const groups = r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]];
       const keysNow = groups.flatMap(([, xs]) => xs).map((i) => keyOf(i));
       state.slots ??= new Map();
+      for (const k of [...state.slots.keys()]) if (keysNow.includes(k)) state.slots.delete(k);   // back in the list (Undo, Bring back): its old place is gone
       if (lineKey && !keysNow.includes(lineKey) && !state.slots.has(lineKey) && Array.isArray(state.order) && state.order.includes(lineKey))
         state.slots.set(lineKey, state.order.slice(state.order.indexOf(lineKey) + 1));
       const after = lineKey && !keysNow.includes(lineKey) ? state.slots.get(lineKey) : undefined;
@@ -1420,8 +1439,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     signal.addEventListener("abort", () => { if (!stillAt) { const was = placeOf(); if (was) stillAt = { was, at: Date.now() }; } }, { once: true });
     // Leaving Needs you ends the visit (the shell has the new address before this page ends): a card opened on a later visit scrolls into
     // view again, as the shell starts that visit at the top. Its own re-entries (a filter, the next card) keep the address's path.
-    const needsPath = (() => { try { return new URL(ctx.href({ needs: {} }), globalThis.location.href).pathname; } catch { return ""; } })();
-    signal.addEventListener("abort", () => { if (needsPath && globalThis.location?.pathname !== needsPath) { openSeen.clear(); roomBelow.clear(); } }, { once: true });
+    signal.addEventListener("abort", () => endVisitIfLeft(ctx), { once: true });
     signal.addEventListener("abort", () => { const s = scroller(); if (s && here) { scrolledAt.set(here, s.scrollTop); if (scrolledAt.size > 50) scrolledAt.delete(scrolledAt.keys().next().value); } }, { once: true });
     // Give the card header a person just opened or closed its focus back, whenever a draw left focus on nothing here.
     function keepFocus() {
@@ -1599,10 +1617,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (r.open && notes.get(`thread:${r.open}`)?.open) threadGo(r.open, { resume: true });   // the card's thread stays open across a re-entry (a decision, a read)
     else if (r.open && !notes.get(`thread:${r.open}`)) threadPeek(r.open);
     // A confirmed move changes one card. Keep its siblings (and their drafts) mounted while the sidebar/counts refresh.
-    const moved = async (button, id, res) => {
-      // The key's origin ends with this operation: read here, so a draw in between can't lose it, and retired even when the page was
-      // left mid-way (its continuation no longer applies), so a later click never inherits it.
-      const keyed = byKey.delete(laterMark(id));
+    // keyed: this request came from L, read when its click started (each request its own), so a click that confirms first never takes it.
+    const moved = async (button, id, res, keyed = false) => {
       fresh();
       if (signal.aborted) return;
       const card = button.closest(".ask-card");
@@ -1647,6 +1663,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // fromKey: this answer came from A (a triage key), carried by that call and by its own automatic check, never by any other call (a click
     // on Decide with the same choice included), so only A's answer opens the next card.
     const answer = async (i, body, { quick = false, again = false, wordsKept = "", done = false, fromKey = false } = {}) => {
+      const turn = {}; latestAnswer.set(keyOf(i), turn);
       unhold(keyOf(i));   // an answer sent another way (Decide) replaces a held one; the hold's own send has already let go
       // One operation id per intended answer at this revision: re-opening a changed item makes a new one.
       const key = `op:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
@@ -1704,7 +1721,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (closed && r.layer !== "decided") {
         historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
         // Triage keys move on to the next card; a click closes this one where it is and opens nothing (the page stays still).
-        if (r.open === keyOf(i)) { nextOpen = after0 && fromKey ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
+        if (r.open === keyOf(i)) { nextOpen = after0 && fromKey && latestAnswer.get(keyOf(i)) === turn ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
       // A closed item can't take this draft any more: its words move to the receipt above (shown, with Copy), not a hidden store.
@@ -1779,8 +1796,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const sv = notes.get("saved:last"); if (!sv || sv.key !== ds.unlater) return;
         t.disabled = true;
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: sv.id, layer: "current", viewKey: viewOf(null), ...(sv.machine ? { machine: sv.machine } : {}) } });
-        // Refused: the card stays in Saved for later, so its line stays, saying why, with Undo to try again.
-        if (res?.ok === false) { notes.set("saved:last", { ...sv, refused: res.why || NWORDS.undoRefused }); t.disabled = false; draw(); return; }
+        // Refused: the card stays in Saved for later, so its line stays, saying why. Undo is there to try again only while the save it
+        // describes is still the record: when that's gone or changed (brought back, perhaps saved again, elsewhere), this Undo ends, so a
+        // retry never undoes a newer save.
+        if (res?.ok === false) { const ended = res.status === 404 || res.status === 409; notes.set("saved:last", { ...sv, refused: res.why || NWORDS.undoRefused, ended }); t.disabled = ended; draw(); return; }
         notes.delete("saved:last"); viewState(d.viewKey).away?.delete(sv.key); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {});
         ctx.go(location.pathname + location.search, { replace: true }); return;
       }
@@ -1877,7 +1896,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
-      if (ds.layer) { t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res); return; }
+      if (ds.layer) { const keyed = byKey.delete(laterMark(ds.id)); t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res, keyed); return; }
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;
         // The line shows at once while the asker is told (no line for 2.5 s), then says what happened.
@@ -2016,6 +2035,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
 /** 'Your replies': what you sent from here, with what happened next as Core records it. */
 async function repliesMain(el, ctx, signal) {
   const root = mount(el);
+  signal.addEventListener("abort", () => endVisitIfLeft(ctx), { once: true });
   render(html`<div class="pad"><h2 class="t">Your replies</h2>${trusted(waiting("Reading your replies…"))}</div>`, root);
   const d = await ctx.api("/api/places/needs/sent"); if (signal.aborted) return;
   if (d?.ok === false || !d?.known) { render(html`<div class="pad"><h2 class="t">Your replies</h2><p class="muted">${d?.why ?? "Your replies couldn't be read right now."}</p></div>`, root); return; }
