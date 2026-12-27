@@ -264,6 +264,14 @@ window.harness.run = async () => {
   wheel(-6); await until(() => scrollsSent().at(-1)?.offset === 6, 1000);
   typeIn("x"); await sleep(50);
   check("a key goes back to live first, as a terminal does", scrollsSent().at(-1)?.offset === 0 && frames().some((f) => f.type === "keys" && f.keys?.[0] === "x"), JSON.stringify(frames().slice(-3)));
+  // A paste after the agent turned bracketed paste on (Claude Code does; its ESC[?2004h reaches this view through the output): the words go
+  // as one text frame without xterm's own markers (Core brackets the paste once; markers inside it arrived as literal ^[[200~).
+  FakeSocket.last?.onmessage?.({ data: "\x1b[?2004h" }); await sleep(50);
+  const dt = new DataTransfer(); dt.setData("text/plain", "pasted words 42");
+  main().querySelector(".xterm-helper-textarea")?.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  await until(() => frames().some((f) => f.type === "text" && String(f.text).includes("pasted words 42")), 1000);
+  const pasted = frames().filter((f) => f.type === "text" && String(f.text).includes("pasted words 42"));
+  check("a paste after the agent asked for bracketed paste: one text frame, no markers of xterm's own", pasted.length === 1 && pasted[0].text === "pasted words 42", JSON.stringify(pasted));
   // A new socket (an iPhone back from the background) is a new viewer, live at Core: the page's look back resets with it, so the next
   // wheel down doesn't move the person into history.
   wheel(-4); await until(() => scrollsSent().at(-1)?.offset === 4, 1000);

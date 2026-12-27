@@ -1477,6 +1477,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const fitOf = (cols, rows) => fitTerminal({ width: tv.clientWidth, cols, ratio, height: tv.clientHeight, rows, rowRatio });
     const term = new Terminal({ cols: size.cols, rows: size.rows, disableStdin: mode !== "type", convertEol: false, cursorBlink: mode === "type", cursorStyle: "block",
       // No local history: scrolling back reads the pane's own (./term-scroll.mjs), and a local one only put a scrollbar beside the screen.
+      // Core brackets a paste itself (tmux paste-buffer -p, only where the agent asked for it): xterm's own markers on top arrived inside
+      // that paste as literal text (Claude Code turns bracketed paste on, and its mode switch reaches this view through the output).
+      ignoreBracketedPasteMode: true,
       scrollback: 0, fontFamily: MONO, fontSize: fitOf(size.cols, size.rows).font, lineHeight: 1, theme: TERM_THEME });
     term.open(tv);
     // Watch takes no input: a key that would type, or a paste, says so in the box with Type one click away, and nothing is sent

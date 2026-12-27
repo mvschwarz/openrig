@@ -117,7 +117,8 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
   // text, even one lone digit, so a "1" on the clipboard never picks option 1 at a menu. xterm hands a paste on within that same event, and
   // the mark lasts until the next task.
   let pasting = false;
-  if (typing) term.onData((d) => { typed++; if (pasting) { if (open1()) { ws.send(JSON.stringify({ type: "text", text: d })); onInput?.(); } } else input(d); });
+  // Never xterm's own paste markers (ESC[200~ … ESC[201~): Core brackets the paste itself, and markers inside it arrive as literal text.
+  if (typing) term.onData((d) => { typed++; if (pasting) { const t = d.replace(/\x1b\[20[01]~/g, ""); if (t && open1()) { ws.send(JSON.stringify({ type: "text", text: t })); onInput?.(); } } else input(d); });
   open();
   return {
     /** A new socket (the old one, if any, is let go first and can't change the state any more). */
