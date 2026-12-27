@@ -1124,7 +1124,7 @@ describe("terminal snapshot styling (#2598)", () => {
 // painted a static history window and SKIPPED by the live fanout until it returns to
 // the bottom (offset 0), where it repaints the live screen and rejoins the fanout.
 describe("TerminalSessionBroker - Find in the pane's history", () => {
-  type Found = { total: number; index: number; offset: number; row: number; searched: number };
+  type Found = { total: number; index: number; offset: number; row: number; searched: number; text: string; asked: number };
   // Real tmux: `capture-pane -S -N` ends at the live bottom with ~N history lines above the screen. L1..L60, L60 the live bottom.
   const BUF = Array.from({ length: 60 }, (_, i) => (i === 9 ? "an \x1b[1mErr\x1b[0mor at L10" : i === 29 ? "error at L30" : i === 58 ? "error at L59" : `L${i + 1}`));
   const ROWS = 5;
@@ -1145,7 +1145,7 @@ describe("TerminalSessionBroker - Find in the pane's history", () => {
     await broker.find(v.sub, "ERROR", 1);
     expect(tmux.capturePaneContent).toHaveBeenLastCalledWith("dev@rig", FIND_LINES + ROWS, { escapeSequences: true });
     // Matches, newest first: L59 (on the live screen), L30, L10 (its "Err" in bold). Index 1 is L30, drawn mid-window.
-    expect(v.found.at(-1)).toEqual({ total: 3, index: 1, offset: 28, row: 2, searched: 60 });
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 1, offset: 28, row: 2, searched: 60, text: "ERROR", asked: 1 });
     const painted = v.sub.received.at(-1)!;
     expect(painted).toContain("\x1b[3;1Herror at L30");
     expect(painted).toContain("\x1b[1;1HL28");
@@ -1158,28 +1158,69 @@ describe("TerminalSessionBroker - Find in the pane's history", () => {
     const v = viewer();
     await broker.attach(v.sub);
     await broker.find(v.sub, "error", 2);
-    expect(v.found.at(-1)).toEqual({ total: 3, index: 2, offset: 48, row: 2, searched: 60 });   // L10, mid-window (L8..L12)
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 2, offset: 48, row: 2, searched: 60, text: "error", asked: 2 });   // L10, mid-window (L8..L12)
     await broker.find(v.sub, "error", 3);
     // Wrapped to index 0: L59 is on the live screen, so this viewer goes live and the row is on the screen (L56..L60, row 3).
-    expect(v.found.at(-1)).toEqual({ total: 3, index: 0, offset: 0, row: 3, searched: 60 });
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 0, offset: 0, row: 3, searched: 60, text: "error", asked: 3 });
     expect(v.scrolled.at(-1)).toEqual([0, false]);
     await broker.find(v.sub, "error", -1);
     expect(v.found.at(-1)).toMatchObject({ index: 2 });
   });
 
-  it("no match says how many lines were searched; an unreadable pane says none; empty words do nothing", async () => {
+  it("no match says how many lines were searched; an unreadable pane says none; words that are only spaces find nothing, and say so", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", tmuxFor(BUF), { pollMs: 10, rows: ROWS }));
     const v = viewer();
     await broker.attach(v.sub);
     await broker.find(v.sub, "nowhere", 0);
-    expect(v.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 60 });
+    expect(v.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 60, text: "nowhere", asked: 0 });
     await broker.find(v.sub, "   ", 0);
-    expect(v.found.length).toBe(1);
+    expect(v.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 0, text: "   ", asked: 0 });
     const gone = track(new TerminalSessionBroker("dev@rig", tmuxFor(null), { pollMs: 10, rows: ROWS }));
     const w = viewer();
     await gone.attach(w.sub);
     await gone.find(w.sub, "error", 0);
-    expect(w.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 0 });
+    expect(w.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 0, text: "error", asked: 0 });
+  });
+
+  it("an index that isn't a finite number reads as 0, never NaN", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", tmuxFor(BUF), { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    await broker.find(v.sub, "error", Infinity);
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 0, offset: 0, row: 3, searched: 60, text: "error", asked: 0 });
+    expect(v.scrolled.every(([o]) => Number.isFinite(o))).toBe(true);
+  });
+
+  it("a live-screen match whose repaint a newer scroll overtakes sends no answer: the newer request owns the view", async () => {
+    let slow = false, release = () => {};
+    const tmux = makeTmux({
+      capturePaneContent: vi.fn(async (_n: string, n: number) => BUF.slice(BUF.length - Math.min(BUF.length, n + ROWS)).join("\n")),
+      capturePaneScreen: async () => { if (slow) await new Promise<void>((r) => { release = r; }); return BUF.slice(-ROWS).join("\n"); },
+    });
+    const broker = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    slow = true;
+    const finding = broker.find(v.sub, "error", 0);   // L59 is on the live screen: it repaints live first
+    await new Promise((r) => setTimeout(r, 20));
+    const wheel = broker.scroll(v.sub, 5);   // the person scrolls while that repaint waits
+    release(); await finding; await wheel;
+    expect(v.found).toEqual([]);
+  });
+
+  it("the top of the history only when the read reached its start, not the edge of what Find reads", async () => {
+    const short = ["error first", ...BUF.slice(1)];
+    const a = track(new TerminalSessionBroker("dev@rig", tmuxFor(short), { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await a.attach(v.sub);
+    await a.find(v.sub, "error first", 0);
+    expect(v.scrolled.at(-1)).toEqual([55, true]);
+    const long = ["error first", ...Array.from({ length: FIND_LINES + ROWS - 1 }, (_, i) => `M${i}`)];
+    const b = track(new TerminalSessionBroker("dev@rig", tmuxFor(long), { pollMs: 10, rows: ROWS }));
+    const w = viewer();
+    await b.attach(w.sub);
+    await b.find(w.sub, "error first", 0);
+    expect(w.scrolled.at(-1)).toEqual([FIND_LINES, false]);
   });
 });
 

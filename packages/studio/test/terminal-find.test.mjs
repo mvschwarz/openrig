@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { FIND_WORDS, FIND_WAIT_MS, isFindKey, foundFrame, finder, matchCell } from "../web/places/agents/term-find.mjs";
+import { FIND_WORDS, FIND_WAIT_MS, FIND_TEXT_MAX, isFindKey, foundFrame, finder, matchCell } from "../web/places/agents/term-find.mjs";
 
 const bin = (o) => new TextEncoder().encode(JSON.stringify(o)).buffer;
 
@@ -37,6 +37,21 @@ test("Core's found frame, and nothing else", () => {
   assert.equal(foundFrame("text"), null);
 });
 
+test("words are cut to what Core searches, and an answer is taken only when it echoes the latest Find", () => {
+  const sent = [];
+  const f = finder({ send: (x) => sent.push(x) });
+  f.search("x".repeat(FIND_TEXT_MAX + 50));
+  assert.equal(sent[0].text.length, FIND_TEXT_MAX);
+  assert.equal(f.search(" ".repeat(FIND_TEXT_MAX) + "late words"), false, "nothing but spaces in what Core would search");
+  f.search("error"); f.next();
+  assert.equal(f.latest({ text: "error", asked: 1 }), true);
+  assert.equal(f.latest({ text: "error", asked: 0 }), false, "an answer to the Find before");
+  assert.equal(f.latest({ text: "warn", asked: 1 }), false);
+  assert.equal(f.latest({}), true, "a Core that doesn't echo: taken");
+  assert.deepEqual(foundFrame(bin({ type: "found", total: 1, index: 0, offset: 0, row: 3, searched: 60, text: "x".repeat(200), asked: -2 })),
+    { total: 1, index: 0, offset: 0, row: 3, searched: 60, text: "x".repeat(200), asked: -2 }, "the echo is read, words and all");
+});
+
 test("new words start at the newest match, the same words go on to the next; Next and Previous move from Core's answer", () => {
   const sent = [];
   const f = finder({ send: (x) => sent.push(x) });
@@ -66,7 +81,7 @@ test("the Terminal tab wires Find: the button, the bar, the key, and Core's foun
   assert.match(page, /data-tfind-open/);
   assert.match(page, /isFindKey\(e, mac\)/);
   assert.match(page, /onFound:/);
-  assert.match(page, /say\(FIND_WORDS\.old\(/);
+  assert.match(page, /if \(findOpen && !findAnswered\) say\(FIND_WORDS\.old\(/, "only a machine that never answered a Find is said to need a newer OpenRig");
   assert.ok(FIND_WAIT_MS >= 2000 && FIND_WAIT_MS <= 8000);
   const sock = readFileSync(new URL("../web/places/agents/term-socket.mjs", import.meta.url), "utf8");
   assert.match(sock, /foundFrame\(m\.data\)/);

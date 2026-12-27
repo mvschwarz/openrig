@@ -332,6 +332,12 @@ window.harness.run = async () => {
     enter(); await until(() => finds().length === 2, 1000);
     enter(true); await until(() => finds().length === 3, 1000);
     check("Enter again asks for the next (older) match, Shift-Enter the previous", finds()[1]?.index === 1 && finds()[2]?.index === 0, JSON.stringify(finds()));
+    // Answers can come back out of order: one to an earlier Find (it echoes its words and index) never overwrites the latest.
+    binary({ type: "found", total: 3, index: 1, offset: 20, row: 2, searched: 60, text: "error", asked: 1 });
+    await sleep(100);
+    check("an answer to an earlier Find is ignored: the count stays the latest one's", count() === "1 of 3", count());
+    binary({ type: "found", total: 3, index: 0, offset: 28, row: 2, searched: 60, text: "error", asked: 0 });
+    await sleep(100);
     binary({ type: "found", total: 0, index: 0, offset: 0, row: -1, searched: 10000 });
     await until(() => /No matches/.test(count()), 1000);
     check("nothing found says how far Core looked", count() === "No matches in the last 10,000 lines", count());
@@ -341,11 +347,23 @@ window.harness.run = async () => {
     check("Esc closes it and goes back to live", fbar?.hidden === true && frames().slice(before).some((f) => f.type === "scroll" && f.offset === 0), JSON.stringify(frames().slice(before)));
     document.querySelector(".xterm-helper-textarea")?.dispatchEvent(new KeyboardEvent("keydown", isMacLike() ? { key: "f", metaKey: true, bubbles: true, cancelable: true } : { key: "F", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
     check(`${isMacLike() ? "Cmd-F" : "Ctrl-Shift-F"} opens it again`, fbar?.hidden === false, "");
-    // An older Core never answers: after the wait the bar says the machine can't search (a short wait here: the page's is FIND_WAIT_MS).
+    // A machine that has answered a Find can search: a Find that gets no answer (a wheel turn overtook it) never blames its OpenRig.
+    if (fbox) fbox.value = "overtaken";
+    enter(); await sleep(4400);
+    check("a machine that answered before: a missing answer never says it needs a newer OpenRig", !/newer OpenRig/.test(count()), count());
+  }
+  {
+    // An older Core never answers any Find: after the wait the bar names the machine and says when Find will work there.
+    await open({ geometry: { cols: 80, rows: 24 }, width: 900, height: 700, stream: ["live line\r\n"] });
+    await until(() => main().querySelector("[data-tfind-open]"), 2000);
+    const fbox = /** @type {HTMLInputElement | null} */ (main().querySelector("[data-tfind-box]")), count = () => main().querySelector("[data-tfind-count]")?.textContent ?? "";
+    const finds = () => frames().filter((f) => f.type === "find");
+    const enter = () => fbox?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    /** @type {HTMLButtonElement | null} */ (main().querySelector("[data-tfind-open]"))?.click();
     if (fbox) fbox.value = "older";
     enter(); await until(() => /^Find needs a newer OpenRig on .+\. It works once that machine is updated\.$/.test(count()), 6000);
     check("no answer from an older Core: the bar names the machine and says Find works once it's updated", /^Find needs a newer OpenRig on .+\. It works once that machine is updated\.$/.test(count()), count());
-    sock?.onclose?.({ code: 1006, reason: "" }); await sleep(100);
+    FakeSocket.last?.onclose?.({ code: 1006, reason: "" }); await sleep(100);
     if (fbox) fbox.value = "warn";
     enter(); await sleep(100);
     check("disconnected, it says it can't search, and asks Core nothing", count() === FIND_WORDS.down && !finds().some((f) => f.text === "warn"), count());

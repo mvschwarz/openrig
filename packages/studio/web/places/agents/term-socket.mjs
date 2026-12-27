@@ -71,7 +71,7 @@ const OPEN = 1;
  * onFound: what this viewer's Find found (./term-find.mjs), from Core's found frame on the same binary channel.
  * onInput: typing went out on this socket (a key, the key row, a character xterm dropped, a paste); never a control frame. The page uses
  * it so whoever is typing takes the size (term-fit-phone.mjs typingTakes).
- * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onRefused?: ((why: string) => void) | null, onScroll?: ((where: { offset: number, top: boolean }) => void) | null, onFound?: ((f: { total: number, index: number, offset: number, row: number, searched: number }) => void) | null, onInput?: (() => void) | null }} o
+ * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onRefused?: ((why: string) => void) | null, onScroll?: ((where: { offset: number, top: boolean }) => void) | null, onFound?: ((f: { total: number, index: number, offset: number, row: number, searched: number, text?: string, asked?: number }) => void) | null, onInput?: (() => void) | null }} o
  */
 export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null, onRefused = null, onScroll = null, onFound = null, onInput = null }) {
   let ws = null, gen = 0, state = "", opened = false;

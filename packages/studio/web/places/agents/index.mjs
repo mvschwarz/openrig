@@ -1593,7 +1593,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const tback = el.querySelector("#tback");
     let lookingBack = false;
     let findOpen = false;   // Find (below) has the top of the box while it's open: the looking-back bar waits
-    let foundHeard = (/** @type {{ total: number, index: number, offset: number, row: number, searched: number }} */ _f) => {};   // Find (below) sets this
+    let findAnswered = false;   // this terminal's machine has answered a Find: it can search, so a missing answer never blames its OpenRig
+    let foundHeard = (/** @type {{ total: number, index: number, offset: number, row: number, searched: number, text?: string, asked?: number }} */ _f) => {};   // Find (below) sets this
     const back = scrollBack({ send: (f) => conn?.send(f), onChange: (offset) => {
       if (signal.aborted || !tback) return;
       // Back to live puts the prompt in view, as a terminal does, even on an idle agent (nothing written, so the cursor-follow never ran):
@@ -1738,7 +1739,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // No answer in FIND_WAIT_MS: the machine's OpenRig is older than Find, and the bar says so rather than wait in silence.
       let waitTimer = /** @type {any} */ (null);
       signal.addEventListener("abort", () => clearTimeout(waitTimer), { once: true });
-      const find = finder({ send: (f) => { conn?.send(f); clearTimeout(waitTimer); waitTimer = setTimeout(() => { if (findOpen) say(FIND_WORDS.old(paired?.machine || ctx.workspace || "this computer")); }, FIND_WAIT_MS); } });
+      const find = finder({ send: (f) => { conn?.send(f); clearTimeout(waitTimer); waitTimer = setTimeout(() => { if (findOpen && !findAnswered) say(FIND_WORDS.old(paired?.machine || ctx.workspace || "this computer")); }, FIND_WAIT_MS); } });
       const say = (/** @type {string} */ w) => { fcount.textContent = w; };
       const showFind = () => { findOpen = true; tfind.hidden = false; if (tback) tback.hidden = true; fbox.focus(); fbox.select(); };
       const closeFind = () => {
@@ -1761,6 +1762,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // Cmd-F (Ctrl-Shift-F off a Mac) opens it here rather than the browser's find, which can't see the history; plain Ctrl-F stays the agent's.
       document.addEventListener("keydown", (e) => { if (isFindKey(e, mac)) { e.preventDefault(); e.stopPropagation(); showFind(); } }, { signal, capture: true });
       foundHeard = (f) => {
+        findAnswered = true;
+        // An answer to an earlier Find (a quick Enter, Enter): the latest one is still on its way, and it decides.
+        if (!find.latest(f)) return;
         clearTimeout(waitTimer);
         find.heard(f);
         if (!findOpen) return;

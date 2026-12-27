@@ -19,20 +19,25 @@ export const FIND_WORDS = Object.freeze({
 });
 /** How long Find waits for Core's answer before saying the machine can't search. */
 export const FIND_WAIT_MS = 4000;
+/** The most characters Core searches for (TerminalSessionBroker.find, and the watcher frame check in protected-seats.mjs): the page cuts the
+ *  words to the same, so what it highlights is what was searched. */
+export const FIND_TEXT_MAX = 200;
 
 /** The key that opens Find: Cmd-F on a Mac, Ctrl-Shift-F elsewhere. @param {{ key?: string, metaKey?: boolean, ctrlKey?: boolean, shiftKey?: boolean, altKey?: boolean }} e @param {boolean} mac */
 export const isFindKey = (e, mac) => (e.key ?? "").toLowerCase() === "f" && !e.altKey
   && (mac ? !!e.metaKey && !e.ctrlKey && !e.shiftKey : !!e.ctrlKey && !!e.shiftKey && !e.metaKey);
 
-/** Core's found frame ({"type":"found",total,index,offset,row,searched}), or null for anything else. @param {any} data */
+/** Core's found frame ({"type":"found",total,index,offset,row,searched,text,asked}), or null for anything else. text and asked echo the
+ *  Find it answers. @param {any} data */
 export function foundFrame(data) {
   try {
     const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
-    if (!bytes || bytes.byteLength > 512) return null;
+    if (!bytes || bytes.byteLength > 2048) return null;
     const j = JSON.parse(new TextDecoder().decode(bytes));
     const int = (/** @type {unknown} */ n, min = 0) => Number.isInteger(n) && /** @type {number} */ (n) >= min;
-    return j?.type === "found" && int(j.total) && int(j.index) && int(j.offset) && int(j.row, -1) && int(j.searched)
-      ? { total: j.total, index: j.index, offset: j.offset, row: j.row, searched: j.searched } : null;
+    if (!(j?.type === "found" && int(j.total) && int(j.index) && int(j.offset) && int(j.row, -1) && int(j.searched))) return null;
+    return { total: j.total, index: j.index, offset: j.offset, row: j.row, searched: j.searched,
+      ...(typeof j.text === "string" ? { text: j.text } : {}), ...(Number.isInteger(j.asked) ? { asked: j.asked } : {}) };
   } catch { return null; }
 }
 
@@ -42,8 +47,16 @@ export function finder({ send }) {
   let text = "", index = 0;
   return {
     get text() { return text; },
-    /** New words start at the newest match; the same words again go to the next one. @param {string} words */
-    search(words) { if (!words.trim()) return false; if (words === text) index += 1; else { text = words; index = 0; } send({ type: "find", text, index }); return true; },
+    /** New words start at the newest match; the same words again go to the next one. Cut to what Core searches. @param {string} words */
+    search(words) {
+      const w = String(words).slice(0, FIND_TEXT_MAX);
+      if (!w.trim()) return false;
+      if (w === text) index += 1; else { text = w; index = 0; }
+      send({ type: "find", text, index }); return true;
+    },
+    /** Whether an answer is to the latest Find sent (an answer to an earlier one can arrive after it). A Core that doesn't echo: taken.
+     *  @param {{ text?: string, asked?: number }} f */
+    latest(f) { return (f.text === undefined || f.text === text) && (f.asked === undefined || f.asked === index); },
     next() { if (!text) return false; index += 1; send({ type: "find", text, index }); return true; },
     prev() { if (!text) return false; index -= 1; send({ type: "find", text, index }); return true; },
     /** Core's answer: where it really is (it wrapped, or found nothing). @param {{ index: number }} f */
