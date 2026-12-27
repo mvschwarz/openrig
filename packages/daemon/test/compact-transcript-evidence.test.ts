@@ -132,3 +132,16 @@ it('compactBoundariesSince is unknown, never a count, when the read does not rea
   expect(compactBoundariesSince(join(tmpdir(), 'no-such-session.jsonl'), T0, {sessionId: S}).state).toBe('unknown');
   expect(compactBoundariesSince(file, T0, {sessionId: null}).state).toBe('unknown');
 });
+
+it('a command stamped exactly at the write, with its boundary across a read chunk\'s edge: the read goes on to the boundary', () => {
+  const CHUNK = 4 * 1024 * 1024;
+  const b = boundary(T0 + 90_000), c = command(T0);
+  const filler = (bytes: number) => {
+    const bare = JSON.stringify({type: 'assistant', pad: '', timestamp: iso(T0 + 100_000), sessionId: S});
+    return JSON.stringify({type: 'assistant', pad: 'x'.repeat(bytes - bare.length), timestamp: iso(T0 + 100_000), sessionId: S});
+  };
+  // The last chunk starts in the middle of the boundary's line: it holds the command and what follows, nothing older.
+  const tail = filler(CHUNK - Math.floor(b.length / 2) - (c.length + 1) - 1);
+  const file = transcript(assistant(T0 - 60_000), b, c, tail);
+  expect(since(file)).toEqual({state: 'compacted', observedAt: T0 + 90_000});
+});

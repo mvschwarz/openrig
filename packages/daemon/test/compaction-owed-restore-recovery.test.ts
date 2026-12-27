@@ -232,6 +232,11 @@ it('a lost /compact result with text left in the box: the replacement says it ma
   await e.maybeAutoCompact(conv(f));
   expect(e.getPreparationState(seat)).toMatchObject({compact: 'uncertain'});
   f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  // While the /compact text may be in the box, nothing takes its place: a later Enter could submit it.
+  expect(await e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false});
+  expect(preparations(f)).toHaveLength(1);
+  // The box is cleared while the seat works: the step's turn can't come, and the box is empty, so the yield goes.
+  f.busy(true); f.draft('');
   expect(await e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
   const request = preparations(f)[1]!;
   expect(request).toContain(map.attemptId);
@@ -499,4 +504,122 @@ it('an owed step whose conversation wasn\'t recorded keeps its map when it yield
   expect(preparations(f).at(-1)).toContain(first.mapPath);
   const again = f.daemon(); again.recoverSeat({sessionName: seat, runtime: 'claude-code'});
   expect(again.getPreparationState(seat)?.supersedes).toMatchObject({attemptId: first.attemptId, sessionId: null});
+});
+
+// --- 4. Review round at 4feb2f8c2 --------------------------------------------------------------------------------------
+
+// A step whose text was pasted and whose Enter didn't go may still be in the box: retiring it then would let the
+// replacement's Enter submit it. It stays owed until the box reads empty; the replacement then goes with input preserved.
+it('an owed step pasted with its Enter lost stays owed while its text may be in the box, and yields only once the box reads empty', async () => {
+  const f = fixture(); const first = await compact(f);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  const tmux = (f.transport as unknown as {tmuxAdapter: {sendKeys: ReturnType<typeof vi.fn>}}).tmuxAdapter;
+  tmux.sendKeys.mockImplementationOnce(async () => { throw new Error('tmux went away mid-Enter'); });
+  await tick(first.e);
+  expect(boundaries(f)).toHaveLength(1);
+  expect(first.e.getOwedRestore(seat)?.lastDelivery).toMatchObject({stage: 'turn_boundary', sent: true});
+  f.busy(true);
+  const send = vi.spyOn(f.transport, 'send');
+  const forgotten: string[] = [];
+  const transport = f.transport as unknown as {forgetOwnLeftover?: (session: string) => void};
+  const own = transport.forgetOwnLeftover?.bind(f.transport);
+  transport.forgetOwnLeftover = (session) => { forgotten.push(session); own?.(session); };
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  // The pasted step is still in the box: nothing replaces it, and nothing more is pasted onto it.
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 95}))).toMatchObject({triggered: false});
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(readRecord(first.record).reason).not.toBe('restore_superseded');
+  expect(preparations(f)).toHaveLength(1);
+  expect(forgotten).toEqual([]);
+  // Someone clears the box: the step's text is gone, so it yields, and the replacement can't submit or join anything.
+  f.draft('');
+  f.advance(60_000);
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 95}))).toEqual({triggered: true});
+  expect(preparations(f)).toHaveLength(2);
+  expect(readRecord(first.record)).toMatchObject({phase: 'ended', reason: 'restore_superseded'});
+  expect(forgotten).toEqual([seat]);
+  const replacement = send.mock.calls.find(([, text]) => String(text).startsWith('OpenRig automatic compaction preparation is now required.'));
+  expect(replacement?.[2]).toMatchObject({preserveInput: true});
+});
+
+// The continuation's follow-on preparation is a new compaction: it needs a sample at or over the threshold like any other.
+it('a continuation sent on a sample below the threshold starts no preparation; one at the threshold does', async () => {
+  const f = fixture(); const first = await compact(f); ranWithoutBoundary(f);
+  f.busy(true);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  expect(await tick(first.e)).toMatchObject({triggered: false, reason: 'no_compact_boundary'});
+  // Past the cooldown and the dedup window, the seat idle again with a small context.
+  f.advance(60 * 60_000);
+  f.busy(false);
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 30}))).toMatchObject({triggered: true});
+  expect(continuations(f)).toHaveLength(1);
+  expect(preparations(f)).toHaveLength(1);
+  f.advance(POLL);
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 30}))).toMatchObject({triggered: false, reason: 'below_threshold'});
+  expect(preparations(f)).toHaveLength(1);
+});
+
+it('a continuation sent on a sample at the threshold is followed by a new preparation', async () => {
+  const f = fixture(); const first = await compact(f); ranWithoutBoundary(f);
+  f.busy(true);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  await tick(first.e);
+  f.advance(60 * 60_000);
+  f.busy(false);
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 80}))).toEqual({triggered: true});
+  expect(continuations(f)).toHaveLength(1);
+  expect(preparations(f)).toHaveLength(2);
+});
+
+it('a continuation whose record can\'t be saved after it went is retried until it is, so a restart doesn\'t send it again', async () => {
+  const f = fixture(); const first = await compact(f); ranWithoutBoundary(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  expect(await tick(first.e)).toMatchObject({triggered: false, reason: 'no_compact_boundary'});
+  lock(dirname(first.record));
+  await tick(first.e);
+  expect(continuations(f)).toHaveLength(1);
+  expect(readRecord(first.record)).toMatchObject({continuationOwed: true});
+  expect(first.e.hasUnsavedRecord(seat)).toBe(true);
+  unlock(dirname(first.record));
+  first.e.reconcilePreparations();
+  expect(readRecord(first.record).continuationOwed).toBeUndefined();
+  expect(readRecord(first.record)).toMatchObject({continuationSentAt: expect.any(Number)});
+  expect(first.e.hasUnsavedRecord(seat)).toBe(false);
+  const restarted = f.daemon();
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  expect(continuations(f)).toHaveLength(1);
+});
+
+it('an occupant the live resolver can\'t read at the yield poll is unknown, not the earlier occupant the delivery guard recorded', async () => {
+  let unreadable = false;
+  const f = fixture();
+  const first = await compact(f, {resolveOccupantGeneration: () => unreadable ? null : 'generation-one'});
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  f.busy(true);
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  unreadable = true; // the guard still names generation-one
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false});
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(preparations(f)).toHaveLength(1);
+});
+
+it('a continuation pasted with its Enter lost, then confirmed late: the boundary step never submits or joins the notice', async () => {
+  const f = fixture(); const first = await compact(f); ranWithoutBoundary(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  expect(await tick(first.e)).toMatchObject({triggered: false, reason: 'no_compact_boundary'});
+  const tmux = (f.transport as unknown as {tmuxAdapter: {sendKeys: ReturnType<typeof vi.fn>}}).tmuxAdapter;
+  tmux.sendKeys.mockImplementationOnce(async () => { throw new Error('tmux went away mid-Enter'); });
+  await tick(first.e);
+  expect(continuations(f)).toHaveLength(1);
+  expect(first.e.getOwedRestore(seat)?.lastDelivery).toMatchObject({stage: 'unconfirmed_continuation', sent: true});
+  f.transcript.command(f.now() - 5_000); f.transcript.boundary(f.now());
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 3; i++) { await tick(first.e); f.advance(POLL); }
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(boundaries(f)).toHaveLength(0);
+  expect(continuations(f)).toHaveLength(1);
+  // Cleared, the box takes the confirmed compaction's steps.
+  f.draft('');
+  for (let i = 0; i < 4; i++) await tick(first.e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
 });

@@ -88,7 +88,9 @@ function readConversationBack(transcriptPath: string, sinceMs: number, sessionId
         if (earliest === undefined || at < earliest) earliest = at;
         if (at >= sinceMs) entries.push({ at, entry });
       }
-      if (earliest !== undefined && earliest <= sinceMs) return { entries, reachedBack: true };
+      // Strictly older: the /compact command can carry `sinceMs` itself, and its boundary, written before it in the file,
+      // may be in the carry or the chunk before.
+      if (earliest !== undefined && earliest < sinceMs) return { entries, reachedBack: true };
     }
     return { entries, reachedBack: earliest !== undefined && earliest <= sinceMs };
   } catch (error) {

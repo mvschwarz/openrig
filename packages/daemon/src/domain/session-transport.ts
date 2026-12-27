@@ -5165,6 +5165,11 @@ export class SessionTransport {
     }
   }
 
+  /** A caller that knows its earlier paste to this seat is gone, or must never be submitted, drops OpenRig's record of it. */
+  forgetOwnLeftover(sessionName: string): void {
+    try { this.invalidateStaleOwnLeftover(this.getSessionMeta(sessionName).nodeId); } catch { /* no seat: nothing recorded */ }
+  }
+
   private invalidateStaleOwnLeftover(nodeId: string | null | undefined): void {
     // A partial write can leave the old text visible, and recovery ignores whitespace. Neither proves old ownership.
     if (nodeId) { this.ownLeftovers.delete(nodeId); this.tmuxAdapter.deliveryGuard?.forgetLeftover(nodeId); }
