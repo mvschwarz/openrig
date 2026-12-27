@@ -208,6 +208,21 @@ window.harness.run = async () => {
   typeIn("a"); await until(() => fitsSent().length, 1000);
   const f1 = fitsSent()[0];
   check("typing takes the size: the key goes, then this screen's fit", frames().some((f) => f.type === "keys" && f.keys?.[0] === "a") && !!f1 && f1.cols >= 20 && f1.rows >= 5 && /a (Mac|computer)/.test(f1.label ?? ""), JSON.stringify(frames()));
+  // One key, one fit: Core's answer (this screen holds it) and the grid's new size send no second fit. Each fit costs the agent a redraw;
+  // the fitted line under the terminal (it can wrap) and a scrollbar shown while the grid grows used to send one or two more.
+  for (const width of [900, 640, 520]) {   // narrower boxes wrap the fitted line onto a second line
+    await open({ width, height: 600 }); await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
+    typeIn("a"); await until(() => fitsSent().length, 1000);
+    const f = fitsSent()[0];
+    if (f) {
+      FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "fit", holder: "a Mac", you: true })).buffer });
+      FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "geometry", cols: f.cols, rows: f.rows })).buffer });
+      await sleep(1200);
+    }
+    check(`one key, one fit (a ${width} px box): Core's answer and the grid's new size send no second fit`, fitsSent().length === 1, JSON.stringify(fitsSent()));
+  }
+  await open({ width: 900, height: 600 }); await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
+  typeIn("a"); await until(() => fitsSent().length, 1000);
   typeIn("b"); await sleep(150);
   check("a second key while it's held sends no second fit", fitsSent().length === 1, JSON.stringify(fitsSent()));
   FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "fit", holder: "an iPad", you: false })).buffer });

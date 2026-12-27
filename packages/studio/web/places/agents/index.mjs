@@ -1688,11 +1688,17 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // so the agent redraws for this screen; watching never does (typingTakes). The lease, its renewals and the give-back are Fit to my
     // phone's. sent: the size last asked for, so a resize that changes nothing sends nothing.
     const device = deviceLabel(navigator.userAgent, navigator.maxTouchPoints ?? 0);
-    const sizeHere = () => fitSize({ width: tv.clientWidth, height: tv.clientHeight, ratio, rowRatio, font: fitFontFor(fitFont(), step) });
+    // The box's own size, its scrollbars included (offsetWidth/offsetHeight; the box has no border or padding): a scrollbar that shows for a
+    // moment while the grid grows (before its font refits) never reads as a smaller screen, which sent a second fit and a second redraw.
+    const sizeHere = () => fitSize({ width: tv.offsetWidth, height: tv.offsetHeight, ratio, rowRatio, font: fitFontFor(fitFont(), step) });
+    // The footer is drawn as it will be once fitted before the size is measured: the fitted line (it can take a second line), and no "scroll
+    // sideways" hint (a grid fitted to this screen isn't wider than it). Measured before, the size had a row or two too many, corrected
+    // by a second fit once Core's answer drew them. If Core refuses, its answer redraws the line and the next refit the hint.
+    const drawnFitted = () => { if (!fitState.you) drawFit({ holder: device, you: true }); if (tw2) tw2.hidden = true; };
     let lastTake = 0, sent = "", heldTimer = null;
     function takeSize() {
       if (!typingTakes({ typing, paired: !!paired, holding: lease.holding, refused: fitState.why ?? "", lastTake })) return;
-      lastTake = Date.now(); const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lease.start(g.cols, g.rows, device);
+      lastTake = Date.now(); drawnFitted(); const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lease.start(g.cols, g.rows, device);
     }
     function resizeHeld() {
       if (!lease.holding) return;
@@ -1717,7 +1723,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         : refused ? html`<span data-fit-refused>${refused}</span>`
         // Offered on this machine's own terminals: a paired machine's older Core would ignore the request without a word.
         : typing && !paired ? html`<button class="or-btn small" type="button" data-fit-start title=${FIT_WORDS.fitTitle} @click=${() => {
-            const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lastTake = Date.now();
+            drawnFitted(); const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lastTake = Date.now();
             lease.start(g.cols, g.rows, device);
           }}>${FIT_WORDS.fitFor(device)}</button>` : nothing, tfit);
     }
