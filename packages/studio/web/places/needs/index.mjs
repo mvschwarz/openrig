@@ -107,27 +107,37 @@ export const REREAD_MS = [4000, 9000, 15000];
 const BADGE_REREADS_MAX = 40;
 /** The badge's answer as the nav shows it: "?" unread, "n+" partial, a sure count, or none. @param {any} d */
 const badgeOf = (d) => (d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
-let badgeSettling = /** @type {Promise<void> | null} */ (null);
-/** A badge read answered while the team's conditions were still being read (refreshing: a cold first read): read it again on the page's
- *  schedule until it isn't refreshing, and set the nav's badge each time, so an idle page converges with no navigation. One at a time;
- *  stops if the person viewing changes. A finished read that's still partial (genuinely unread) isn't refreshing and stays n+.
+/** A badge answer the nav can show: a count, or unread. A failed read (ctx.api's { ok: false, status } for an HTTP or network error) or one with
+ *  no usable count isn't one: it never clears an uncertain badge. @param {any} d */
+const usableBadge = (d) => !!d && typeof d === "object" && d.ok !== false && (typeof d.count === "number" || d.unread === true);
+/** The badge's rereads now: one loop per viewer (who), so a viewer's reads never stand in for another's. */
+let badgeLoop = /** @type {{ who: any, done: Promise<void> } | null} */ (null);
+/** A badge read answered while the team's conditions were still being read (refreshing: a cold first read, or the kernel still starting):
+ *  read it again on the page's schedule until it isn't, and set the nav's badge each time, so an idle page converges with no navigation.
+ *  One loop per viewer: the same viewer's second call joins it; a new viewer (the person picker switched) gets its own, and the earlier one
+ *  stops without writing. A read that fails or can't be used leaves the badge as it was (still uncertain) and is read again, within the
+ *  same bound. A finished read that's still partial (genuinely unread) isn't refreshing and stays n+.
  *  @param {any} ctx @param {number[]} [at] */
 export function settleBadge(ctx, at = REREAD_MS) {
-  if (badgeSettling) return badgeSettling;
   const who = ctx.person;
-  badgeSettling = (async () => {
+  if (badgeLoop && badgeLoop.who === who) return badgeLoop.done;
+  const mine = { who, done: Promise.resolve() };
+  const current = () => badgeLoop === mine && ctx.person === who;
+  badgeLoop = mine;
+  mine.done = (async () => {
     let prev = 0;
     for (let i = 0; i < BADGE_REREADS_MAX; i++) {
       const next = at[i] ?? at[at.length - 1] + 15_000 * (i - at.length + 1);
       await new Promise((r) => setTimeout(r, next - prev)); prev = next;
-      if (ctx.person !== who) return;
+      if (!current()) return;
       const d = await Promise.resolve(ctx.api("/api/places/needs/badge", { fresh: true })).catch(() => null);
-      if (ctx.person !== who || !d) return;
+      if (!current()) return;
+      if (!usableBadge(d)) continue;
       ctx.badge(badgeOf(d));
       if (d.refreshing !== true) return;
     }
-  })().finally(() => { badgeSettling = null; });
-  return badgeSettling;
+  })().finally(() => { if (badgeLoop === mine) badgeLoop = null; });
+  return mine.done;
 }
 // An opened item's body, read open; only a very long one is clipped (about ten lines), and a click anywhere in it opens the rest (the
 // person shouldn't have to hit a small "Show all"). Its background is folded apart (card-parts.mjs), so the read stays short.

@@ -277,6 +277,33 @@ test("the badge's rereads: on the page's schedule while refreshing, setting the 
   assert.deepEqual(seen, [], "the viewer changed while it read: nothing set for the earlier one");
 });
 
+// A reread that fails: ctx.api answers an HTTP or network error with a truthy { ok: false, status } rather than throwing, and a reply can come
+// with no usable count. Neither is a sure 0: the badge stays uncertain and is read again; a later valid 0 clears it.
+test("a reread that fails (the api's HTTP-error and network-error shapes, a reply with no count) keeps the badge uncertain and reads again; a later valid 0 clears it", async () => {
+  const answers = [{ ok: false, status: 503, why: "The badge couldn't be read." }, { ok: false, status: 0, why: "This machine isn't reached." }, { ok: true }, { count: 0 }];
+  let calls = 0; const shown = /** @type {any[]} */ ([]);
+  const ctx = { person: "maya", api: async () => { calls++; return answers.shift() ?? { count: 0 }; }, badge: (/** @type {any} */ n) => { shown.push([calls, n]); } };
+  await settleBadge(ctx, [5, 10, 15, 20]);
+  assert.deepEqual(shown, [[4, null]], `nothing set by the failed or unusable reads; the valid 0 (the 4th read) clears it: ${JSON.stringify(shown)}`);
+  assert.equal(calls, 4);
+});
+
+// A new viewer: the person picker switches viewer while the earlier viewer's rereads are still pending. The new viewer's refreshing read
+// gets rereads of its own and converges with no navigation; the earlier loop never writes after the switch.
+test("a new viewer's refreshing read while the earlier viewer's rereads are pending gets its own rereads; the earlier one never writes after the switch", async () => {
+  const who = { person: "maya" }, writes = /** @type {any[]} */ ([]);
+  const ctxA = { get person() { return who.person; }, api: async () => ({ count: 1, partial: true, refreshing: true }), badge: (/** @type {any} */ n) => { writes.push(["maya's loop", who.person, n]); } };
+  const loopA = settleBadge(ctxA, [40, 80, 120]);
+  await new Promise((r) => setTimeout(r, 5));
+  who.person = "sam";   // the picker switches to Sam while Maya's first reread is still waiting
+  const answersB = [{ count: 0, partial: true, refreshing: true }, { count: 0 }], shownB = /** @type {any[]} */ ([]);
+  const ctxB = { get person() { return who.person; }, api: async () => answersB.shift() ?? { count: 0 }, badge: (/** @type {any} */ n) => { shownB.push(n); } };
+  const loopB = settleBadge(ctxB, [10, 20, 30]);
+  await Promise.all([loopA, loopB]);
+  assert.deepEqual(shownB, ["?", null], `Sam's badge settles with no navigation: ${JSON.stringify(shownB)}`);
+  assert.deepEqual(writes, [], "Maya's loop never writes after the switch");
+});
+
 /** A Studio host with no lead over a Core that lists `ps` (no rigs: []), and a chat provider that answers `roster()`. */
 async function noTeamStudio(t, roster, ps = []) {
   const cfg = { ...CFG, lead: null, agentRigs: "all" };
