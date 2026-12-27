@@ -1,6 +1,7 @@
 // Work's Live isn't redrawn by the shell (#5589: it keeps the feed's scroll), and that redraw was what applied the page cache's newer
-// answers. Live draws at once from the cache, then reads the list and the roster (and, at mission level, the plan) fresh once and draws
-// them in place. Calm keeps the shell's redraw and reads no more than before. Invented names only.
+// answers. Live draws at once from the cache, then reads fresh once and draws in place: at project level the list (with its notes) and
+// the roster, at mission level the plan (it carries the mission's items, as the host's does). Calm keeps the shell's redraw and reads no
+// more than before. Invented names only.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { toHtml } from "./browser/tpl-string.mjs";
@@ -15,7 +16,8 @@ test.after(() => { delete globalThis.document; });
 const settle = () => new Promise((r) => setTimeout(r, 20));
 const at = new Date().toISOString();
 const item = (id, title) => ({ id, title, state: "pending", from: "lead@demo", assignee: "maker@demo", tsCreated: at, tsUpdated: at });
-const PLAN = { ok: true, mission: { id: "site", title: "New website" }, slices: [] };
+const plan = (fresh) => ({ ok: true, mission: { id: "site", title: "New website" }, slices: [], itemsKnown: true,
+  items: [fresh ? item("q2", "Newer item from the host") : item("q1", "Earlier item from the cache")] });
 
 async function page(r) {
   const drawn = new Map(), doc = { createElement: () => mk() };
@@ -27,8 +29,8 @@ async function page(r) {
   // The page cache's answer is an earlier one; the host's (a fresh read) is the newer one.
   const api = async (p, init = {}) => {
     reads.push(`${init.fresh ? "fresh " : ""}${p.split("?")[0]}`);
-    if (p.startsWith("/api/places/work/list")) return { items: [init.fresh ? item("q2", "Newer item from the host") : item("q1", "Earlier item from the cache")] };
-    if (p.startsWith("/api/places/work/plan")) return r.mission ? PLAN : { ok: false, status: 404 };
+    if (p.startsWith("/api/places/work/list")) return init.fresh ? { items: [item("q2", "Newer item from the host")], unreadable: 1 } : { items: [item("q1", "Earlier item from the cache")] };
+    if (p.startsWith("/api/places/work/plan")) return r.mission ? plan(!!init.fresh) : { ok: false, status: 404 };
     if (p === "/api/studio/agents") return { agents: [] };
     return { ok: false, status: 404 };
   };
@@ -39,10 +41,11 @@ async function page(r) {
   } finally { ac.abort(); }
 }
 
-test("a project in Live: the cached list draws at once, then the fresh list and roster are drawn in place", async () => {
+test("a project in Live: the cached list draws at once, then the fresh list, its notes and the roster are drawn in place", async () => {
   const { html, reads } = await page({ project: "bakery", live: true });
   assert.match(html, /Newer item from the host/);
   assert.doesNotMatch(html, /Earlier item from the cache/);
+  assert.match(html, /1 item couldn't be read\./);
   assert.ok(reads.includes("/api/places/work/list") && reads.includes("fresh /api/places/work/list"), reads.join(", "));
   assert.ok(reads.includes("fresh /api/studio/agents"), reads.join(", "));
 });
@@ -50,13 +53,14 @@ test("a project in Live: the cached list draws at once, then the fresh list and 
 test("a project in Calm: no extra fresh reads (the shell's redraw still applies newer answers)", async () => {
   const { html, reads } = await page({ project: "bakery" });
   assert.match(html, /Earlier item from the cache/);
+  assert.doesNotMatch(html, /couldn't be read/);
   assert.ok(!reads.some((x) => x === "fresh /api/places/work/list" || x === "fresh /api/studio/agents"), reads.join(", "));
 });
 
-test("a mission in Live: the plan and the list are read fresh once and painted in place; in Calm they aren't", async () => {
+test("a mission in Live: the plan is read fresh once and its items painted in place (the list isn't read again); in Calm it isn't", async () => {
   const live = await page({ mission: "site", project: "bakery", live: true });
   assert.equal(live.reads.filter((x) => x === "fresh /api/places/work/plan").length, 1, live.reads.join(", "));
-  assert.equal(live.reads.filter((x) => x === "fresh /api/places/work/list").length, 1, live.reads.join(", "));
+  assert.equal(live.reads.filter((x) => x === "fresh /api/places/work/list").length, 0, live.reads.join(", "));
   assert.match(live.html, /Newer item from the host/); assert.doesNotMatch(live.html, /Earlier item from the cache/);
   const calm = await page({ mission: "site", project: "bakery" });
   assert.ok(!calm.reads.some((x) => x === "fresh /api/places/work/plan" || x === "fresh /api/places/work/list"), calm.reads.join(", "));

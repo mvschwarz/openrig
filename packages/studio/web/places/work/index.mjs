@@ -314,7 +314,7 @@ function rowLinks(el, ctx, signal) {
 
 /** A mission, Calm or Live (live-work.mjs): today's page with its step board, each card carrying its requests as pieces; By agent, the
  *  Diagram in the board's place. Live re-reads its records when something in it happened, and a card that changed step glides there. */
-function missionLevel(el, r, d, plan, ctx, signal, planQ, listUrl) {
+function missionLevel(el, r, d, plan, ctx, signal, planQ) {
   const m = plan.mission, names = [m.id, m.recordedId].filter(Boolean).map(String);
   /** @type {any} */ let cur = plan, last = null;
   const paint = (/** @type {HTMLElement} */ body, /** @type {any} */ o) => {
@@ -338,14 +338,13 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ, listUrl) {
     if (sp.side) render(html`<h3 class="h3s">${LW_WORDS.latest}</h3>${feedTpl({ rows: feedRows(one, r.project ?? ""), latest: latestOf(o.steps, o.now), live: true, ctx, project: r.project ?? "", key: body, now: o.now, compact: true, r, within: one })}`, sp.side);
   };
   const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
-  // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the plan and the list are
-  // read fresh once and with each reread, and painted in place.
+  // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the plan (it carries the
+  // mission's items) is read fresh once and with each reread, and painted in place. Only the newest read is applied.
+  let n = 0;
   const reread = async () => {
-    const [p, l] = await Promise.all([ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { signal, fresh: true }), ctx.api(listUrl, { signal, fresh: true })].map((x) => Promise.resolve(x).catch(() => null)));
-    if (signal.aborted) return;
-    if (p?.ok) cur = p;
-    if (l && l.ok !== false) d = l;
-    if (last) paint(last.body, last.o);
+    const mine = ++n, p = await Promise.resolve(ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { signal, fresh: true })).catch(() => null);
+    if (signal.aborted || mine !== n) return;
+    if (p?.ok) { cur = p; if (last) paint(last.body, last.o); }
   };
   const run = runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }], reread });
   if (isLive(r)) void reread();
@@ -1112,7 +1111,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       return slicePageMain(el, r, d, plan, ctx);
     }
-    if (plan?.ok && k === "mission") return missionLevel(el, r, d, plan, ctx, signal, planQ, listUrl);
+    if (plan?.ok && k === "mission") return missionLevel(el, r, d, plan, ctx, signal, planQ);
     if (k === "project") styles("/places/work/services.css");
     // A workstream's page is titled by its recorded name (its items carry it), else its id as before.
     const title = k === "view" ? viewName(r.view) : k === "agent" ? `Assigned to ${namesFor([r.agent, ...(d.items ?? []).flatMap((/** @type {any} */ i) => [i.assignee, i.from])])(r.agent)}`
@@ -1121,10 +1120,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const kind = { view: "View", stream: "Workstream", project: "", mission: "Mission", slice: "Slice", agent: "Agent" }[k];
     if (d.ok === false) { draw(el, html`<div class="v2-page wk-page"><div class="v2-headtext">${k !== "view" && kind ? html`<p class="v2-kicker">${kind}</p>` : ""}<h1 class="v2-title">${title}</h1></div><p class="v2-none">${d.why}</p></div>`); return; }
     const sub = k === "slice" ? "Slice · a shared space for this piece of work" : k === "stream" ? "A theme across missions" : "";
-    const notes = [d.why, d.bounded && !d.window && "Showing the newest 2,000 items.", d.unreadable && `${d.unreadable} item${d.unreadable === 1 ? "" : "s"} couldn't be read.`, ...(d.notices ?? [])].filter(Boolean);
-    // Why the map or plan isn't shown is said too; the ordinary work table still follows.
-    if (plan && plan.ok === false && plan.why && k !== "project") notes.push(plan.why);   // the project page says its own (projectMissionsHtml)
-    if (plan?.ok === false && plan.anomaly) notes.push(`Ask ${ctx.lead ? ctx.lead.split("@")[0] : "your lead"} to fix the slice's records.`);
+    // The list's notes come from the list drawn (Live replaces it with a fresh read); why the map or plan isn't shown is said too, and the
+    // ordinary work table still follows.
+    const planNotes = [];
+    if (plan && plan.ok === false && plan.why && k !== "project") planNotes.push(plan.why);   // the project page says its own (projectMissionsHtml)
+    if (plan?.ok === false && plan.anomaly) planNotes.push(`Ask ${ctx.lead ? ctx.lead.split("@")[0] : "your lead"} to fix the slice's records.`);
+    const notesOf = () => [d.why, d.bounded && !d.window && "Showing the newest 2,000 items.", d.unreadable && `${d.unreadable} item${d.unreadable === 1 ? "" : "s"} couldn't be read.`, ...(d.notices ?? []), ...planNotes].filter(Boolean);
     const first = k === "slice" ? d.items[0] : null;
     // The title and its summary with the Order select, the chips with live counts, the "waiting at a prompt"
     // notice, then the kit's table. The chip and the find narrow the list on the page; the order is this tab's (view.mjs ORDER).
@@ -1148,7 +1149,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         html`<div class="v2-head wk-head"><div class="v2-headtext">${k !== "view" && (kind || sub) ? html`<p class="v2-kicker">${[kind, sub].filter(Boolean).join(" · ")}</p>` : ""}<h1 class="v2-title">${title}</h1>${
           items.length ? html`<p class="wk-sum" data-work-summary>${summaryWords(m)}</p>` : ""}</div>${order("wk-desk")}</div>${k === "project" && lwP ? html`<div data-lw-under></div>` : ""}`,
         html`<div class="v2-phone-only or-searchbar wk-findp">${findField(ctx)}${order("wk-phoneorder")}</div>`,
-        notes.map((t) => html`<p class="v2-none wk-note" role="note">${t}</p>`),
+        notesOf().map((t) => html`<p class="v2-none wk-note" role="note">${t}</p>`),
         plan?.candidates?.length ? html`<ul class="outl">${plan.candidates.map((c) => html`<li><a class="lnk" href="${ctx.href({ work: { mission: c.mission, slice: c.slice, ...(c.folder ? { folder: true } : {}), ...(c.project ? { project: c.project } : {}) } })}">${c.path}</a></li>`)}</ul>` : "",
         k === "project" ? projectMissionsHtml(then, r.project, ctx, lwP ? { ...lwP, r, views: projectViews, key: lwKey, more: () => lwMore, onMore: () => { lwMore = !lwMore; drawList(); } } : null) : "",
         items.length ? chipsTpl(m, onShow) : "",
@@ -1169,18 +1170,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A project, Calm or Live (live-work.mjs): its missions as Rows (or the Diagram, By agent), the level line and switches on top.
     const projectViews = viewsOf(r, stepsRecorded((planNow?.missions ?? []).filter((/** @type {any} */ m) => m.ok !== false && !m.ended && m.workshape !== "service")));
     // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the list and the roster are
-    // read fresh once and with each reread, and drawn in place.
-    const liveFresh = async () => {
-      const [l, ro] = await Promise.all([ctx.api(listUrl, { signal, fresh: true }), ctx.api("/api/studio/agents", { signal, fresh: true })].map((x) => Promise.resolve(x).catch(() => null)));
-      if (signal.aborted) return;
+    // read fresh once, and with the plan at each reread, and drawn in place. Only the newest read is applied.
+    let n = 0;
+    const liveFresh = async (withPlan = false) => {
+      const mine = ++n, [l, ro, p] = await Promise.all([ctx.api(listUrl, { signal, fresh: true }), ctx.api("/api/studio/agents", { signal, fresh: true }),
+        withPlan ? askMissions(ctx, String(r.project), {}, { signal, fresh: true }) : null].map((x) => Promise.resolve(x).catch(() => null)));
+      if (signal.aborted || mine !== n) return;
       if (l && l.ok !== false) { d = l; items = d.items ?? []; }
       if (ro && ro.ok !== false) agents = agentsOf(ro);
+      if (p) planNow = p;
+      drawList();
     };
     if (k === "project" && r.project) void runLevel(el, { r, ctx, signal, head: { at: 1, project: r.project, projectTitle: planNow?.title ?? "", views: projectViews }, missions: () => (planNow?.missions ?? []).map((/** @type {any} */ x) => ({ ...x, project: x.project ?? r.project ?? "" })),
-      paint: (body, o) => { lwBody = body; lwP = o; drawList(); },
-      reread: async () => { const [p] = await Promise.all([askMissions(ctx, String(r.project), {}, { signal, fresh: true }).catch(() => null), liveFresh()]); if (p) planNow = p; drawList(); } });
+      paint: (body, o) => { lwBody = body; lwP = o; drawList(); }, reread: () => liveFresh(true) });
     else drawList();
-    if (k === "project" && r.project && isLive(r)) void liveFresh().then(drawList);
+    if (k === "project" && r.project && isLive(r)) void liveFresh();
     globalThis.document?.addEventListener?.("work-find", drawList, { signal });
     if (ts) drawTrust(ts, ctx, signal).catch(() => {});
     if (latestRead) { const x = await latestRead; if (signal.aborted) return; latestTpl = latest(x, ctx, { fleet }); drawList(); }
