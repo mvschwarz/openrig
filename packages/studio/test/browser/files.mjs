@@ -295,6 +295,21 @@ window.harness.run = async () => {
   await until(() => /Saved on Lab box\./.test(pv.textContent) && /saved after cancel/.test(pv.textContent));
   check("Save then Cancel: the save that landed is still said, on the page, with the text there now", /Saved on Lab box\./.test(pv.textContent) && /saved after cancel/.test(pv.textContent)
     && !pv.querySelector("textarea[data-file-text]"), pv.textContent.slice(0, 300));
+  // …and that refresh never draws over an editor opened while it was reading: Save, Cancel, the save lands and its refresh's read is held,
+  // Edit again and type, then the refresh's read lands. The new editor and its words stay.
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.holdWrite = true; type(pv, "saved, then reopened\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => A.releaseWrite);
+  pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+  await wait(100);   // Cancel's own refresh finishes
+  A.holdNext = true; A.releaseWrite?.(); A.releaseWrite = null;
+  await until(() => A.release);   // the landed save's refresh is reading, held
+  pv.querySelector("[data-file-edit]")?.click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  type(pv, "my words in the new editor\n");
+  A.release?.(); A.release = null; await wait(150);
+  check("a refresh that lands after a new editor opened never draws over it: the editor and its words stay", pv.querySelector("textarea[data-file-text]")?.value === "my words in the new editor\n"
+    && !pv.querySelector("[data-file-edit]"), pv.textContent.slice(0, 300));
   A.text = "first line\n";
   // Read-only controls: the folder says writes: false, or says nothing.
   for (const w of [false, undefined]) {

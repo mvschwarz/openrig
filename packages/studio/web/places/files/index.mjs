@@ -362,6 +362,10 @@ async function mainOf(el, route, ctx, signal, show, again) {
   // now) acts only while it is still the open editor. A closed editor's late answer never draws into, or saves from, the one that replaced
   // it with that one's line endings and version.
   let editorNow = 0;
+  // Each view of the file drawn into the page (the first one, Cancel's, and a closed editor's landed save) reads under its own signal, which
+  // opening an editor aborts: a view still reading when an editor opens never draws over it. The page's signal still ends it on leaving.
+  let viewing = /** @type {AbortController | null} */ (null);
+  const viewSignal = () => { viewing?.abort(); viewing = new AbortController(); return AbortSignal.any([signal, viewing.signal]); };
   const sub = () => (!mr ? nothing : html`<p class="v2-sub" data-file-where>${ed.note || (writable ? FWORDS.onMachine(there) : FWORDS.readOnly(there))}</p>`);
   const acts = () => (ed.editing ? nothing : html`<div class="v2-switches">${
     writable ? html`<button class="or-btn small" type="button" data-file-edit @click=${() => edit()}>${FWORDS.edit}</button>` : nothing}<a class="or-btn small" href=${rawUrl(root, path)} download=${name}>${trusted(icon("download", { size: 14 }))}${FWORDS.download}</a></div>`);
@@ -369,11 +373,12 @@ async function mainOf(el, route, ctx, signal, show, again) {
   show(() => html`<div class="v2-page fl-page"><div data-file-head>${head()}</div><div id="fv" class="fl-view"></div></div>`);
   const redrawHead = () => { const h = el.querySelector("[data-file-head]"); if (h) draw(h, head()); };
   const fv = () => el.querySelector("#fv");
-  await view(fv(), root, path, ctx, signal);
+  await view(fv(), root, path, ctx, viewSignal());
 
   // Edit: the file read fresh (its whole text and the version it's at), in a plain text box. Save sends it with that version; the
   // answers are machinefiles' own (saved; changed since, so nothing saved; may have been saved; folder doesn't take changes; gone).
   async function edit() {
+    viewing?.abort();
     const mine = ++editorNow, current = () => !signal.aborted && mine === editorNow;
     const r = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (!current()) return;
     if (!r || r.ok === false || typeof r.text !== "string" || r.truncated || !Number.isFinite(r.mtime)) { ed.note = (r?.ok === false && r.why) || FWORDS.cantEdit; redrawHead(); return; }
@@ -388,7 +393,10 @@ async function mainOf(el, route, ctx, signal, show, again) {
     let base = /** @type {number} */ (r.mtime), busy = false;
     const say = (/** @type {string} */ t) => { const s = fv()?.querySelector("[data-file-state]"); if (s) s.textContent = t; };
     // Closed (Cancel or saved): no longer the current editor, so what it still awaits is dropped.
-    const stop = async (/** @type {string} */ note) => { if (mine === editorNow) editorNow++; ed.editing = false; ed.note = note; redrawHead(); await view(fv(), root, path, ctx, signal); };
+    const stop = async (/** @type {string} */ note) => { if (mine === editorNow) editorNow++; ed.editing = false; ed.note = note; redrawHead();
+      // The closed editor's form goes at once: its typed words never linger to be reused by an editor opened before the view reads.
+      const v = fv(); if (v) draw(v, nothing);
+      await view(fv(), root, path, ctx, viewSignal()); };
     const put = async () => {
       if (busy || !current()) return;
       const box = /** @type {HTMLTextAreaElement | null} */ (fv()?.querySelector("textarea[data-file-text]")), btn = /** @type {HTMLButtonElement | null} */ (fv()?.querySelector("[data-file-save]"));
@@ -401,7 +409,7 @@ async function mainOf(el, route, ctx, signal, show, again) {
         const said = a && a.ok !== false ? FWORDS.saved(there) : a?.code === "maybe_saved" ? (a.why || "") : "";
         if (!said) return;
         ed.note = said; redrawHead();
-        if (!ed.editing) await view(fv(), root, path, ctx, signal);
+        if (!ed.editing) await view(fv(), root, path, ctx, viewSignal());
         return;
       }
       busy = false;
