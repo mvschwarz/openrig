@@ -20,8 +20,8 @@ const item = (id, title) => ({ id, title, state: "pending", from: "lead@demo", a
 const plan = (fresh) => ({ ok: true, mission: { id: "site", title: "New website" }, slices: [], itemsKnown: true,
   items: [fresh ? item("q2", "Newer item from the host") : item("q1", "Earlier item from the cache")] });
 
-// hold: fresh reads (by path) that never answer, a stalled request.
-async function page(r, { hold = [] } = {}) {
+// hold: fresh reads (by path) that never answer, a stalled request. freshPlan: the host's mission plan, in place of plan(true).
+async function page(r, { hold = [], freshPlan = null } = {}) {
   const drawn = new Map(), doc = { createElement: () => mk() };
   function mk() { const e = /** @type {any} */ ({ style: {}, parentNode: null, ownerDocument: doc, isConnected: false, querySelector: () => null, querySelectorAll: () => [],
     append(...kids) { for (const k of kids) k.parentNode = e; }, insertBefore(k) { k.parentNode = e; }, addEventListener() {}, setAttribute() {}, removeAttribute() {},
@@ -33,7 +33,7 @@ async function page(r, { hold = [] } = {}) {
     reads.push(`${init.fresh ? "fresh " : ""}${p.split("?")[0]}`);
     if (init.fresh && hold.includes(p.split("?")[0])) return new Promise(() => {});
     if (p.startsWith("/api/places/work/list")) return init.fresh ? { items: [item("q2", "Newer item from the host")], unreadable: 1 } : { items: [item("q1", "Earlier item from the cache")] };
-    if (p.startsWith("/api/places/work/plan")) return r.mission ? plan(!!init.fresh) : { ok: false, status: 404 };
+    if (p.startsWith("/api/places/work/plan")) return r.mission ? (init.fresh && freshPlan) || plan(!!init.fresh) : { ok: false, status: 404 };
     if (p === "/api/studio/agents") return { agents: [] };
     return { ok: false, status: 404 };
   };
@@ -94,4 +94,13 @@ test("a mission in Live: the plan is read fresh once and its items painted in pl
   assert.match(live.html, /Newer item from the host/); assert.doesNotMatch(live.html, /Earlier item from the cache/);
   const calm = await page({ mission: "site", project: "bakery" });
   assert.ok(!calm.reads.some((x) => x === "fresh /api/places/work/plan" || x === "fresh /api/places/work/list"), calm.reads.join(", "));
+});
+
+test("a mission in Live: a fresh plan that renames it and records its steps redraws the heading's title and offers the Diagram", async () => {
+  const slice = (key) => ({ key, id: key, title: `Slice ${key}`, stage: { key: "build" } });
+  const renamed = { ...plan(true), mission: { id: "site", title: "Renamed website" }, slices: [slice("s1"), slice("s2")] };
+  const { html } = await page({ mission: "site", project: "bakery", live: true }, { freshPlan: renamed });
+  const heading = html.match(/<ol class="lw-lad"[\s\S]*?<\/ol>/g) ?? [], switches = html.match(/<div class="lw-sw">[\s\S]*?<\/div><\/div>/g) ?? [];
+  assert.ok(heading.length && heading.every((h) => h.includes("Renamed website") && !h.includes("New website")), heading.join("\n"));
+  assert.ok(switches.length && switches.every((s) => />Diagram</.test(s)), switches.join("\n"));
 });

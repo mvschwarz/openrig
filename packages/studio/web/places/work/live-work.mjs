@@ -622,11 +622,13 @@ const throttle = (fn, ms) => { let t = 0, due = false; return () => { if (t) { d
  * Run one Work level, Calm or Live. paint(body, { requests, now, live }) draws the page body (Work's own page for this level); it's called
  * first with no requests (the page shows at once), then with the log's requests, then at each moment Live shows. reread() reads the
  * level's records again and paints: Live calls it when something in scope happened (debounced), and whatever changed place glides there.
+ * head is read at each draw; onTop(redraw) hands the level a way to draw the heading and switches again once it has changed head.
  * @param {HTMLElement} el @param {{ r: any, ctx: any, signal: AbortSignal, head: { at: number, project?: string, projectTitle?: string,
  *   mission?: string, missionTitle?: string, views?: string[] }, paint: (body: HTMLElement, o: { requests: Map<string, any>, steps: any[], now: number, live: boolean, past: boolean, all: Map<string, any>, end: number }) => void,
- *   scope?: () => Set<string> | null, reread?: (() => Promise<void>) | null, missions?: () => any[], win?: any, now?: () => number }} o
+ *   scope?: () => Set<string> | null, reread?: (() => Promise<void>) | null, missions?: () => any[], win?: any, now?: () => number,
+ *   onTop?: ((redraw: () => void) => void) | null }} o
  */
-export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => null, reread = null, missions = () => [], win = globalThis, now = () => Date.now() }) {
+export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => null, reread = null, missions = () => [], win = globalThis, now = () => Date.now(), onTop = null }) {
   styles("/places/work/live-work.css");
   const f = workFrame(el), live = isLive(r);
   // requests: the log at reqAt, the moment they were read for (t moves with the time bar before the next read of them, so every draw and
@@ -638,6 +640,8 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
   // The level line and the switches on top; under the page's title (its [data-lw-under] spot), what's moving and stuck, then the time bar.
   const top = () => { if (f.top) render(html`${levelLine({ ...head, r, ctx })}<div class="lw-h">${switchesTpl(r, ctx, head.views ?? viewsOf(r))}</div>`, f.top);
     if (f.say) render(html`${unread ? html`<p class="sub" role="status" data-lw-unread>${LW_WORDS.unreadOpen}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${unread || partial || (count === null && !requests.size) ? nothing : sayTpl({ requests, now: live ? reqAt : now(), scope: scope(), live, r, ctx, stuck: !live || following ? stuckNow : null })}${partial ? html`<p class="sub" role="status">${LW_WORDS.partial}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${historyPartial ? html`<p class="sub" role="status" data-lw-history-partial>${LW_WORDS.historyPartial}</p>` : nothing}`, f.say); };
+  // The level's heading and switches again, after its fresh plan changed them (Live isn't redrawn by the shell).
+  onTop?.(() => { if (!signal.aborted) top(); });
   const spot = () => { if (!f.under || signal.aborted) return; const s = f.body.querySelector?.("[data-lw-under]");
     if (s) { if (f.under.parentNode !== s) s.append(f.under); } else if (f.under.parentNode !== el) el.insertBefore(f.under, f.body); };
   if (f.under && typeof MutationObserver === "function") { const mo = new MutationObserver(spot); mo.observe(f.body, { childList: true, subtree: true }); signal.addEventListener("abort", () => mo.disconnect(), { once: true }); }

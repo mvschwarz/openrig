@@ -337,13 +337,16 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
     missionMain(sp.work, r, d, shown, ctx, signal);
     if (sp.side) render(html`<h3 class="h3s">${LW_WORDS.latest}</h3>${feedTpl({ rows: feedRows(one, r.project ?? ""), latest: latestOf(o.steps, o.now), live: true, ctx, project: r.project ?? "", key: body, now: o.now, compact: true, r, within: one })}`, sp.side);
   };
-  const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
+  const headOf = (/** @type {any} */ p) => ({ missionTitle: p.mission?.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: p.slices }])) });
+  const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, ...headOf(plan) };
   // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the plan (it carries the
-  // mission's items) is read fresh once and with each reread, and painted in place, unless a later read was painted already.
+  // mission's items) is read fresh once and with each reread, and painted in place with the heading and views it gives, unless a later
+  // read was painted already.
   const freshPlan = newest(signal);
+  let drawTop = () => {};
   const reread = () => freshPlan(() => ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { signal, fresh: true }).then((/** @type {any} */ p) => (p?.ok ? p : null)),
-    (p) => { cur = p; if (last) paint(last.body, last.o); });
-  const run = runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }], reread });
+    (p) => { cur = p; Object.assign(head, headOf(p)); if (last) paint(last.body, last.o); drawTop(); });
+  const run = runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }], reread, onTop: (f) => { drawTop = f; } });
   if (isLive(r)) void reread();
   return run;
 }
@@ -1165,7 +1168,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (more) more.onclick = () => ctx.go(ctx.href({ work: { ...r, window: more.dataset.window } }));
     };
     // A project, Calm or Live (live-work.mjs): its missions as Rows (or the Diagram, By agent), the level line and switches on top.
-    const projectViews = viewsOf(r, stepsRecorded((planNow?.missions ?? []).filter((/** @type {any} */ m) => m.ok !== false && !m.ended && m.workshape !== "service")));
+    const viewsNow = () => viewsOf(r, stepsRecorded((planNow?.missions ?? []).filter((/** @type {any} */ m) => m.ok !== false && !m.ended && m.workshape !== "service")));
+    let projectViews = viewsNow();
     // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the list and the roster are
     // read fresh once and with each reread (the reread waits only on the plan, as before), and each answer is drawn in place when it
     // arrives, unless a later read of the same thing was drawn already.
@@ -1174,9 +1178,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       void fresh.list(() => ctx.api(listUrl, { signal, fresh: true }).then(usable), (l) => { d = l; items = d.items ?? []; drawList(); });
       void fresh.roster(() => ctx.api("/api/studio/agents", { signal, fresh: true }).then(usable), (ro) => { agents = agentsOf(ro); drawList(); });
     };
-    if (k === "project" && r.project) void runLevel(el, { r, ctx, signal, head: { at: 1, project: r.project, projectTitle: planNow?.title ?? "", views: projectViews }, missions: () => (planNow?.missions ?? []).map((/** @type {any} */ x) => ({ ...x, project: x.project ?? r.project ?? "" })),
-      paint: (body, o) => { lwBody = body; lwP = o; drawList(); },
-      reread: () => { liveFresh(); return fresh.plan(() => askMissions(ctx, String(r.project), {}, { signal, fresh: true }), (p) => { planNow = p; drawList(); }); } });
+    // A fresh plan also gives the heading its title and the views it offers (the Diagram once steps are recorded).
+    const projectHead = { at: 1, project: r.project, projectTitle: planNow?.title ?? "", views: projectViews };
+    let drawTop = () => {};
+    if (k === "project" && r.project) void runLevel(el, { r, ctx, signal, head: projectHead, missions: () => (planNow?.missions ?? []).map((/** @type {any} */ x) => ({ ...x, project: x.project ?? r.project ?? "" })),
+      paint: (body, o) => { lwBody = body; lwP = o; drawList(); }, onTop: (f) => { drawTop = f; },
+      reread: () => { liveFresh(); return fresh.plan(() => askMissions(ctx, String(r.project), {}, { signal, fresh: true }), (p) => {
+        planNow = p; projectViews = viewsNow(); Object.assign(projectHead, { projectTitle: planNow?.title ?? "", views: projectViews }); drawList(); drawTop(); }); } });
     else drawList();
     if (k === "project" && r.project && isLive(r)) liveFresh();
     globalThis.document?.addEventListener?.("work-find", drawList, { signal });
