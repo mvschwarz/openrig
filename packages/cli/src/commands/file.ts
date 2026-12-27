@@ -12,9 +12,11 @@ import {
   planFileCopy,
   buildRsyncArgv,
   runFileCopy,
+  pacedKib,
   type CopyPlan,
   type PlanDeps,
 } from "../lib/file-transfer.js";
+import { formatCopyRate } from "../lib/copy-rate.js";
 
 export interface FileCommandDeps extends PlanDeps {
   run?: typeof runFileCopy;
@@ -22,6 +24,18 @@ export interface FileCommandDeps extends PlanDeps {
 
 function operandLabel(side: CopyPlan["src"]): string {
   return side.kind === "remote" ? `${side.host!.id}:${side.path}` : side.path;
+}
+
+/** The rate a copy runs at, and where it came from, as JSON and in words. */
+function rateJson(plan: CopyPlan) {
+  const rate = plan.rate ?? { limit: "unlimited" as const, origin: "unset" as const };
+  return { limit: formatCopyRate(rate.limit), kibPerSecond: rate.limit === "unlimited" ? null : rate.limit.kibPerSecond, origin: rate.origin,
+    ...(rate.origin === "host" ? { hostId: rate.hostId } : {}) };
+}
+function rateWords(plan: CopyPlan): string {
+  const rate = plan.rate ?? { limit: "unlimited" as const, origin: "unset" as const };
+  const from = rate.origin === "host" ? `from host ${rate.hostId}` : rate.origin === "flag" ? "from --rate-limit" : "not set";
+  return `${formatCopyRate(rate.limit)} (${from})`;
 }
 
 export function fileCommand(deps: FileCommandDeps = {}): Command {
@@ -35,8 +49,17 @@ export function fileCommand(deps: FileCommandDeps = {}): Command {
       "Copy a file or a folder. A folder source copies the folder itself; dir/, dir/. or . copies its contents. <hostId>:<absolute-path> = remote (ssh registry entry); bare path = local. Windows drive and UNC paths are local; other local colon names need the ./ prefix. Valid shapes: local→remote, remote→local, local→local. An existing destination is OVERWRITTEN — preview with --dry-run.",
     )
     .option("--dry-run", "Print the exact planned transfer (src, dst, host, files/bytes) and move nothing")
+    .option("--rate-limit <rate>", "Pace this ssh copy, such as 64KiB/s or 2MiB/s, or unlimited. Overrides the host entry's copy_rate_limit; with neither, a copy is unlimited")
     .option("--json", "JSON output for agents")
     .addHelpText("after", `
+Pacing (POSIX rsync over ssh): a rate comes from --rate-limit, else the remote host's
+copy_rate_limit (rig host edit <id> --copy-rate-limit 64KiB/s), else none. It limits this
+one copy, not all traffic to the host. A paced copy keeps an interrupted file in a
+.rig-partial folder beside the destination, never over it: run the same copy again to
+finish from it. It shows progress, and ssh keepalives fail a dead link after about a
+minute; there is no overall time limit. Before a paced upload, it prints the expected
+duration from the local source's size. Local copies and native Windows SFTP can't be paced.
+
 Native Windows uses OpenSSH's SFTP subsystem. To address a remote Windows drive,
 use an absolute path such as windows-box:/C:/Users/me/report.txt.
 End a destination with a separator to copy into a directory, creating it if missing.
@@ -50,8 +73,8 @@ IPv6 targets when using rsync:
       HostName 2001:db8::1
   Register that alias as the SSH host's target (target: ipv6-box).
 `)
-    .action(async (src: string, dst: string, opts: { dryRun?: boolean; json?: boolean }) => {
-      const planned = planFileCopy(src, dst, { dryRun: opts.dryRun, registryLoader: deps.registryLoader });
+    .action(async (src: string, dst: string, opts: { dryRun?: boolean; json?: boolean; rateLimit?: string }) => {
+      const planned = planFileCopy(src, dst, { dryRun: opts.dryRun, rateLimit: opts.rateLimit, registryLoader: deps.registryLoader });
       if (!planned.ok) {
         if (opts.json) {
           console.log(JSON.stringify({ ok: false, code: planned.code, error: planned.error }));
@@ -65,7 +88,16 @@ IPv6 targets when using rsync:
       const srcLabel = operandLabel(plan.src);
       const dstLabel = operandLabel(plan.dst);
       const run = deps.run ?? runFileCopy;
-      const result = await run(plan);
+      const paced = pacedKib(plan) !== null;
+      // Before a paced transfer, on stderr (JSON on stdout stays one object): how much, and how long at that rate, so a
+      // caller can give it time. An unknown size says so.
+      if (paced && !plan.dryRun) {
+        const bytes = plan.expected?.bytes ?? null, seconds = plan.expected?.seconds ?? null;
+        console.error(bytes === null || seconds === null
+          ? `Copying at ${rateWords(plan)}: the size isn't known before the transfer (a remote source), so neither is its duration; progress follows.`
+          : `Copying at ${rateWords(plan)}: up to ${bytes} bytes, up to about ${seconds} s at that rate (less for data the destination already has), plus connection setup; a stalled link takes longer.`);
+      }
+      const result = await run(plan, ...(paced && !plan.dryRun ? [{ onProgress: (line: string) => console.error(`  ${line}`) }] : []));
 
       if (opts.json) {
         console.log(
@@ -78,6 +110,9 @@ IPv6 targets when using rsync:
             bytesTransferred: result.bytesTransferred ?? null,
             filesTransferred: result.filesTransferred ?? null,
             exitCode: result.exitCode,
+            rate: rateJson(plan),
+            expected: plan.expected ?? { bytes: null, seconds: null },
+            retainedPartial: result.retainedPartial ?? null,
             error: result.ok ? null : result.stderr.trim() || `file copy failed (${result.failedStep})`,
             hint: result.hint ?? null,
             ...(result.warnings?.length ? { warnings: result.warnings } : {}),
@@ -95,6 +130,7 @@ IPv6 targets when using rsync:
         if (plan.dryRun) {
           console.log(`DRY RUN — nothing moved. Planned transfer:`);
           console.log(`  ${srcLabel} → ${dstLabel}`);
+          console.log(`  rate: ${rateWords(plan)}${plan.expected?.seconds != null ? `, up to about ${plan.expected.seconds} s for the source's ${plan.expected.bytes} bytes` : ""}`);
           if (result.filesTransferred !== undefined) console.log(`  files: ${result.filesTransferred}${result.bytesTransferred !== undefined ? `, bytes: ${result.bytesTransferred}` : ""}`);
           const itemized = result.stdout.split("\n").filter((l) => /^[<>ch.*][fdLDS]/.test(l));
           for (const line of itemized) console.log(`  ${line}`);

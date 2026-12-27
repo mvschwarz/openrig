@@ -49,6 +49,8 @@ import { loadHostRegistry, resolveHost, type SshHostEntry } from "./../host-regi
 import { looksLikePermissionGate } from "./../cross-host-executor.js";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./../openrig-compat.js";
 import { runNativeLocalCopy } from "./native-local-copy.js";
+import { parseCopyRate, type CopyRateLimit } from "./copy-rate.js";
+import { lstatSync, readdirSync } from "node:fs";
 import { runNativeSftpCopy } from "./native-sftp-copy.js";
 
 // ── grammar ────────────────────────────────────────────────────────────────
@@ -237,6 +239,23 @@ export interface CopyPlan {
   src: CopySide;
   dst: CopySide;
   dryRun: boolean;
+  /** The rate this copy runs at, and where it came from: the copy's --rate-limit, the remote host's copy_rate_limit, or
+   *  neither (unlimited). Absent on plans built by hand, which read as unset. */
+  rate?: CopyRate;
+  /** Before the transfer: the local source's size, and how long it takes at the rate. Unknown reads null. */
+  expected?: { bytes: number | null; seconds: number | null };
+}
+
+export type CopyRate = { limit: CopyRateLimit; origin: "flag" | "unset" } | { limit: CopyRateLimit; origin: "host"; hostId: string };
+
+/** The folder name rsync keeps an interrupted file in, beside the file it was writing (--partial-dir). Relative, so rsync
+ *  creates it where it's needed, excludes it on the sending side, and removes it once the file is complete. */
+export const PARTIAL_DIR = ".rig-partial";
+
+/** A paced copy: one with a rate limit in effect. Only these change rsync's argv; unset and unlimited copies run as before. */
+export function pacedKib(plan: CopyPlan): number | null {
+  const limit = plan.rate?.limit;
+  return limit && limit !== "unlimited" ? limit.kibPerSecond : null;
 }
 
 export type PlanResult = { ok: true; plan: CopyPlan } | { ok: false; error: string; code: string };
@@ -268,7 +287,7 @@ function resolveRemoteSide(hostId: string, rawPath: string, deps: PlanDeps): { o
 
 /** Validate the whole invocation — EVERY rejection here happens before any
  *  spawn (the fail-closed set; spawn-spy-asserted in tests). */
-export function planFileCopy(rawSrc: string, rawDst: string, opts: { dryRun?: boolean } & PlanDeps = {}): PlanResult {
+export function planFileCopy(rawSrc: string, rawDst: string, opts: { dryRun?: boolean; rateLimit?: string } & PlanDeps = {}): PlanResult {
   // Use one registry snapshot for both classification and validation. A remote
   // choice must never turn into a local copy after a later resolution error.
   let registry: ReturnType<typeof loadHostRegistry> | undefined;
@@ -298,7 +317,55 @@ export function planFileCopy(rawSrc: string, rawDst: string, opts: { dryRun?: bo
       sides.push({ kind: "local", path: check.normalizedPath });
     }
   }
-  return { ok: true, plan: { src: sides[0]!, dst: sides[1]!, dryRun: opts.dryRun === true } };
+  const [src, dst] = [sides[0]!, sides[1]!];
+  const rate = effectiveRate(src, dst, opts.rateLimit);
+  if (!rate.ok) return rate;
+  const paced = rate.rate.limit !== "unlimited";
+  // A rate OpenRig can't apply is refused, never dropped: local copies and native Windows SFTP don't take one.
+  if (paced && src.kind === "local" && dst.kind === "local") {
+    return { ok: false, code: "rate_unsupported", error: "a rate limit applies to copies over ssh; this copy is local to local. Leave out --rate-limit (or give unlimited)." };
+  }
+  if (paced && process.platform === "win32") {
+    return { ok: false, code: "rate_unsupported", error: `native Windows copies over SFTP can't be paced yet, so this copy would run unlimited. Give --rate-limit unlimited to copy without a limit${rate.rate.origin === "host" ? `, or clear copy_rate_limit on host '${rate.rate.hostId}'` : ""}.` };
+  }
+  const bytes = src.kind === "local" ? localSize(src.path) : null;
+  const kib = rate.rate.limit === "unlimited" ? null : rate.rate.limit.kibPerSecond;
+  const expected = { bytes, seconds: bytes !== null && kib !== null ? Math.ceil(bytes / (kib * 1024)) : null };
+  return { ok: true, plan: { src, dst, dryRun: opts.dryRun === true, rate: rate.rate, expected } };
+}
+
+/** The copy's own --rate-limit wins (unlimited included); else the remote side's host entry; else unlimited. */
+function effectiveRate(src: CopySide, dst: CopySide, flag: string | undefined): { ok: true; rate: CopyRate } | { ok: false; error: string; code: string } {
+  if (flag !== undefined) {
+    const parsed = parseCopyRate(flag, { allowUnlimited: true });
+    if (!parsed.ok) return { ok: false, code: "bad_rate", error: `--rate-limit: ${parsed.error}` };
+    return { ok: true, rate: { limit: parsed.limit, origin: "flag" } };
+  }
+  const remote = src.kind === "remote" ? src : dst.kind === "remote" ? dst : null;
+  const configured = remote?.host?.copy_rate_limit;
+  if (remote && configured !== undefined) {
+    const parsed = parseCopyRate(configured);
+    if (!parsed.ok) return { ok: false, code: "bad_rate", error: `host '${remote.host!.id}' copy_rate_limit: ${parsed.error}` };
+    return { ok: true, rate: { limit: parsed.limit, origin: "host", hostId: remote.host!.id } };
+  }
+  return { ok: true, rate: { limit: "unlimited", origin: "unset" } };
+}
+
+/** The bytes of a local file, or of the regular files under a folder (links not followed). Unknown (null) when it can't
+ *  be read, or past a bound on the entries it walks. */
+function localSize(root: string, limit = 100_000): number | null {
+  let total = 0, seen = 0;
+  const walk = (p: string): boolean => {
+    if (++seen > limit) return false;
+    let st;
+    try { st = lstatSync(p); } catch { return false; }
+    if (st.isFile()) { total += st.size; return true; }
+    if (!st.isDirectory()) return true;
+    let names: string[];
+    try { names = readdirSync(p); } catch { return false; }
+    return names.every(name => walk(path.join(p, name)));
+  };
+  return walk(root) ? total : null;
 }
 
 // ── the CLOSED argv builder ─────────────────────────────────────────────────
@@ -328,8 +395,19 @@ export function buildRsyncArgv(plan: CopyPlan): string[] {
   const argv = ["--archive", "--itemize-changes", "--stats"];
   if (plan.dryRun) argv.push("--dry-run");
   const remote = plan.src.kind === "remote" ? plan.src : plan.dst.kind === "remote" ? plan.dst : null;
+  // A paced copy (local-to-local and Windows plans with a rate are refused in planFileCopy): rsync's own rate limit, in
+  // KiB/s with no suffix, which GNU rsync and macOS openrsync both read as 1024-byte units; an interrupted file kept aside
+  // for a retry, never written over the destination (no --partial, --append or --inplace); and its progress.
+  const kib = remote ? pacedKib(plan) : null;
+  if (kib !== null) {
+    argv.push(`--bwlimit=${kib}`, `--partial-dir=${PARTIAL_DIR}`);
+    if (!plan.dryRun) argv.push("--progress");
+  }
   if (remote) {
     const sshParts = ["ssh", "-o", "ConnectTimeout=10"];
+    // A slow copy is a long one: ssh's keepalive fails a dead link (no answer for about a minute) without a wall-clock
+    // limit, and a healthy link answers it however slowly the data goes.
+    if (kib !== null) sshParts.push("-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4");
     if (remote.host!.user) sshParts.push("-l", remote.host!.user);
     argv.push("-e", sshParts.join(" "));
   }
@@ -339,7 +417,7 @@ export function buildRsyncArgv(plan: CopyPlan): string[] {
 
 // ── execution + classification ──────────────────────────────────────────────
 
-export type FileCopyFailedStep = "none" | "rsync-missing" | "ssh-missing" | "permission-gate" | "ssh-unreachable" | "remote-command-failed" | "local-copy-failed";
+export type FileCopyFailedStep = "none" | "rsync-missing" | "ssh-missing" | "permission-gate" | "ssh-unreachable" | "remote-command-failed" | "local-copy-failed" | "cancelled";
 
 export interface FileCopyResult {
   transport?: "rsync" | "native-local" | "sftp";
@@ -353,9 +431,24 @@ export interface FileCopyResult {
   filesTransferred?: number;
   hint?: string;
   warnings?: string[];
+  /** A paced copy that didn't finish: where rsync keeps interrupted data (`<host>:<folder>/.rig-partial`, or a local
+   *  folder), for the same copy run again to finish from. */
+  retainedPartial?: string;
 }
 
 type SpawnFn = typeof nodeSpawn;
+
+/** Where a paced copy's interrupted file waits: the .rig-partial folder in the destination's folder (in the destination
+ *  itself when it names a folder with a trailing slash). A copy into a folder's subfolders keeps one in each. */
+export function retainedPartialLocation(plan: CopyPlan): string | null {
+  if (pacedKib(plan) === null || plan.dryRun) return null;
+  const dst = plan.dst;
+  const folder = dst.path.endsWith("/") ? dst.path.replace(/\/+$/, "") || "/" : path.posix.dirname(dst.path);
+  const where = path.posix.join(folder, PARTIAL_DIR);
+  return dst.kind === "remote" ? `${dst.host!.id}:${where}` : where;
+}
+
+const CANCEL_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 const CONNECTION_FAILURE_PATTERNS = [
   /connection refused/i,
@@ -364,6 +457,8 @@ const CONNECTION_FAILURE_PATTERNS = [
   /could not resolve hostname/i,
   /no route to host/i,
   /operation timed out/i,
+  // ssh's keepalive giving up on a link that stopped answering (a paced copy's ServerAliveInterval).
+  /server \S+ not responding/i,
 ];
 
 function parseStats(stdout: string): { bytesTransferred?: number; filesTransferred?: number } {
@@ -395,7 +490,7 @@ export function classifyRsyncResult(exitCode: number | null, stdout: string, std
   return { ok: false, failedStep: "remote-command-failed", exitCode, stdout, stderr };
 }
 
-export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn } = {}): Promise<FileCopyResult> {
+export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn; signals?: NodeJS.EventEmitter; onProgress?: (line: string) => void } = {}): Promise<FileCopyResult> {
   if (process.platform === "win32" && !deps.spawn && (plan.src.kind === "remote" || plan.dst.kind === "remote")) {
     return runNativeSftpCopy(plan);
   }
@@ -411,8 +506,23 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn } = {}
   const stdoutDecoder = new StringDecoder("utf8");
   const stderrDecoder = new StringDecoder("utf8");
   let spawnFailed: NodeJS.ErrnoException | null = null;
+  // Stopping this command stops its copy: the signal goes on to rsync, which ends its ssh, so no transfer runs on
+  // without it. Without this, a caller that ends only this process leaves rsync sending.
+  let cancelled: string | null = null;
+  const signals = deps.signals ?? process;
+  const onSignal = (signal: string) => () => { if (cancelled === null) { cancelled = signal; child.kill?.("SIGTERM"); } };
+  const handlers = CANCEL_SIGNALS.map(signal => [signal, onSignal(signal)] as const);
+  for (const [signal, handler] of handlers) signals.on(signal, handler);
+  // rsync --progress rewrites one line with carriage returns; each complete reading goes to the caller.
+  let progressTail = "";
   child.stdout?.on("data", (chunk: Buffer | string) => {
-    stdout += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+    const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+    stdout += text;
+    if (deps.onProgress) {
+      const parts = (progressTail + text).split(/[\r\n]/);
+      progressTail = parts.pop() ?? "";
+      for (const part of parts) if (/^\s*[\d,]+\s+\d+%/.test(part)) deps.onProgress(part.trim());
+    }
   });
   child.stderr?.on("data", (chunk: Buffer | string) => {
     stderr += typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
@@ -425,9 +535,18 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn } = {}
     });
     child.on("close", (code: number | null) => resolve(code));
   });
+  for (const [signal, handler] of handlers) signals.removeListener(signal, handler);
 
   stdout += stdoutDecoder.end();
   stderr += stderrDecoder.end();
+  const partial = retainedPartialLocation(plan);
+  const keep = (result: FileCopyResult): FileCopyResult => result.ok || partial === null ? result : {
+    ...result, retainedPartial: partial,
+    hint: [result.hint, `Data from an interrupted file is kept in ${partial} (once the receiving rsync has ended), never over the destination; run the same copy again to finish from it.`].filter(Boolean).join(" "),
+  };
+  if (cancelled !== null) {
+    return keep({ ok: false, failedStep: "cancelled", exitCode, stdout, stderr: stderr || `stopped by ${cancelled}; the rsync copy was stopped with it` });
+  }
   if (spawnFailed !== null && (spawnFailed as NodeJS.ErrnoException).code === "ENOENT") {
     return {
       ok: false,
@@ -438,5 +557,5 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn } = {}
       hint: "rsync is not installed locally. macOS: `brew install rsync` (or use the system openrsync ≥ the one shipped with your OS); Linux: install the rsync package.",
     };
   }
-  return classifyRsyncResult(exitCode, stdout, stderr);
+  return keep(classifyRsyncResult(exitCode, stdout, stderr));
 }
