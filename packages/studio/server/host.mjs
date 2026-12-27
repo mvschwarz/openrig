@@ -1290,10 +1290,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const linkForget = (p, b) => p === "/api/hosts/remove" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["id"])
     && typeof b.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(b.id) && b.id !== "local";
   // A linked machine's questions reach Needs you (places/link.mjs feedOn): Core's POST
-  // /api/config/feed.subscriptions.<host id>.enabled, exactly { value: "true" }. Only turning one on, for one host id; never off, never
-  // another key.
+  // /api/config/feed.subscriptions.<host id>.enabled, exactly { value: "true" }, and Forget's turning it off ({ value: "false" }), for one
+  // host id; never another key.
   const linkFeed = (p, b) => /^\/api\/config\/feed\.subscriptions\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.enabled$/.test(p) && !p.includes("..")
-    && !!b && typeof b === "object" && JSON.stringify(b) === JSON.stringify({ value: "true" });
+    && !!b && typeof b === "object" && (JSON.stringify(b) === JSON.stringify({ value: "true" }) || JSON.stringify(b) === JSON.stringify({ value: "false" }));
   // Whether this machine takes links from its network without the extra step (places/link.mjs markedServer/setServer): Core's POST
   // /api/config/pairing.accept_network_tickets, exactly { value: "true" } or { value: "false" }. No other key.
   const linkAccept = (p, b) => p === "/api/config/pairing.accept_network_tickets" && !!b && typeof b === "object"

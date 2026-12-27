@@ -119,7 +119,8 @@ test("host.mjs lets only these /api/hosts writes through, in exactly their shape
   const fns = new Function(`${src.slice(src.indexOf("const linkStart"), src.indexOf("const daemonPost"))}; return { linkStart, linkDecide, linkForget, linkAttempt, linkFeed };`)();
   // A linked machine's questions in Needs you: only turning one host's feed on, exactly { value: "true" }.
   assert.equal(fns.linkFeed("/api/config/feed.subscriptions.mac-mini.enabled", { value: "true" }), true);
-  for (const [p, b] of [["/api/config/feed.subscriptions.mac-mini.enabled", { value: "false" }], ["/api/config/feed.subscriptions.mac-mini.enabled", { value: true }],
+  assert.equal(fns.linkFeed("/api/config/feed.subscriptions.mac-mini.enabled", { value: "false" }), true, "Forget turns it off");
+  for (const [p, b] of [["/api/config/feed.subscriptions.mac-mini.enabled", { value: false }], ["/api/config/feed.subscriptions.mac-mini.enabled", { value: true }],
     ["/api/config/feed.subscriptions.mac-mini.enabled", { value: "true", x: 1 }], ["/api/config/feed.subscriptions.mac..x.enabled", { value: "true" }],
     ["/api/config/feed.subscriptions..enabled", { value: "true" }], ["/api/config/daemon.port", { value: "true" }], ["/api/config/feed.subscriptions.a/b.enabled", { value: "true" }],
     ["/api/config/feed.subscriptions.mac.enabled/x", { value: "true" }]]) assert.equal(fns.linkFeed(p, b), false, `${p} ${JSON.stringify(b)}`);
@@ -264,7 +265,8 @@ const HOSTS = (entries) => async (p) => (p === "/api/hosts" ? { status: 200, bod
 test("Forget: Core's remove with exactly { id }, then the pairing's own key file; a key file placed elsewhere stays", async () => {
   const w = world({ get: HOSTS([{ id: "mac-mini", transport: "http", url: "http://mac-mini:7433", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }) });
   assert.deepEqual(await w.call("/forget", { method: "POST", body: { id: "mac-mini" } }), { status: 200, body: { ok: true, id: "mac-mini", keyRemoved: true } });
-  assert.deepEqual(w.posts, [["/api/hosts/remove", { id: "mac-mini" }]]);
+  // Then its questions stop being read: Core's remove leaves the feed subscription on.
+  assert.deepEqual(w.posts, [["/api/hosts/remove", { id: "mac-mini" }], ["/api/config/feed.subscriptions.mac-mini.enabled", { value: "false" }]]);
   assert.deepEqual(w.removed, ["/orh/secrets/host-mac-mini.token"]);
   const hand = world({ get: HOSTS([{ id: "lab", transport: "http", url: "http://lab:7433", bearer_file: "/home/maya/keys/lab.token" }]), post: async () => ({ status: 200, body: { ok: true } }) });
   assert.deepEqual(await hand.call("/forget", { method: "POST", body: { id: "lab" } }), { status: 200, body: { ok: true, id: "lab", keyRemoved: null } });
@@ -276,7 +278,11 @@ test("Forget: Core's remove with exactly { id }, then the pairing's own key file
   // Someone other than the owner forgets a dead machine: it goes, and who did it is recorded.
   const theo = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }), viewer: { admittedEmail: "theo@example.com" } });
   assert.deepEqual((await theo.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: true });
-  assert.deepEqual(theo.posts, [["/api/hosts/remove", { id: "mac-mini" }]]); assert.deepEqual(theo.logged, ["studio-ui link: forgot mac-mini, by theo@example.com"]);
+  assert.deepEqual(theo.posts[0], ["/api/hosts/remove", { id: "mac-mini" }]); assert.deepEqual(theo.logged, ["studio-ui link: forgot mac-mini, by theo@example.com"]);
+  // A subscription Core won't turn off doesn't undo the Forget: it's done, and the log says the subscription is left.
+  const half = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async (/** @type {string} */ p) => (p === "/api/hosts/remove" ? { status: 200, body: { ok: true } } : { status: 503, body: null }) });
+  assert.equal((await half.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body.ok, true);
+  assert.ok(half.logged.includes("studio-ui link: mac-mini's questions are still subscribed after Forget (Core answered 503)"), half.logged.join("|"));
 });
 
 test("Forget refuses before Core: writes off, a bad id, a machine that isn't linked; Core's own refusals in plain words", async () => {

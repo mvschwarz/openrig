@@ -341,7 +341,13 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     const entry = hosts.body.hosts.find((/** @type {any} */ h) => h && h.id === id);
     if (!entry) return { status: 404, body: { ok: false, why: WORDS.notLinked, reason: "not_linked" } };
     const r = await daemon.post("/api/hosts/remove", { id });
-    if (r.status === 200 && r.body?.ok === true) { machines?.drop?.(id); noteWho(`forgot ${id}`, viewer); }   // Locations reads the list fresh, without this machine
+    if (r.status === 200 && r.body?.ok === true) {
+      machines?.drop?.(id); noteWho(`forgot ${id}`, viewer);   // Locations reads the list fresh, without this machine
+      // Its questions stop being read too: Core's remove leaves the feed subscription, and its aggregate then kept asking a machine it no longer
+      // has (Needs you said "Unnamed machine couldn't be checked" after Forget). A failure is logged; Needs you leaves such a machine out anyway.
+      const off = await daemon.post(`/api/config/feed.subscriptions.${id}.enabled`, { value: "false" }).catch(() => ({ status: 0 }));
+      if (off.status !== 200) log(`studio-ui link: ${id}'s questions are still subscribed after Forget (Core answered ${off.status})`);
+    }
     if (!(r.status === 200 && r.body?.ok === true)) {
       if (r.status === 403 && r.body?.error === "not a write this machine makes") return { status: 403, body: { ok: false, why: WORDS.noWrites, reason: "no_writes" } };
       if (r.status === 404) return { status: 501, body: { ok: false, why: WORDS.older, reason: "older" } };

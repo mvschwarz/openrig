@@ -115,3 +115,23 @@ test("the words: unnamed machines are counted, several never-connected ones are 
   assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: "Dock", since: null }]), "Mac-mini and Dock aren't connected yet, so questions from their teams will show here once they are.");
   assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: null, since: null }]), "Mac-mini and 1 other machine aren't connected yet, so questions from their teams will show here once they are.");
 });
+
+test("a forgotten machine whose subscription Core still reads isn't a paired machine: not 'couldn't be checked', not asked, not named 'Unnamed machine'", async () => {
+  const live = { id: "laptop-f", name: "Laptop", status: "ok" };
+  const d0 = fake([live, { id: "gone-f", name: "Old Mac", status: "unreachable" }]);
+  // Core's registry holds only the laptop now (Forget removed the other's entry), while its aggregate still asks the old one.
+  const d = Object.assign(async (/** @type {string} */ p) => {
+    const r = await d0(p);
+    return p === "/api/hosts" ? { status: 200, body: { hosts: r.body.hosts.filter((/** @type {any} */ h) => h.id !== "gone-f") } } : r;
+  }, { post: d0.post });
+  const cfg = cfgOf();
+  // Before the registry has been read (no good list yet), an unknown subscription still counts: nothing is assumed.
+  const first = await call(d, cfg, "badge");
+  assert.deepEqual(first.body, { count: 1, partial: true });
+  await new Promise((ok) => setTimeout(ok, 20));
+  assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 });
+  const r = await call(d, cfg, "items");
+  assert.equal(r.body.partial, null);
+  assert.deepEqual(r.body.machinesCovered, ["laptop-f"]);
+  assert.deepEqual(r.body.machinesDown, []); assert.deepEqual(r.body.machinesOff, []);
+});

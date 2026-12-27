@@ -41,7 +41,7 @@ const NAME = /(?:^|; )name ([^;\x00-\x1f\x7f]{1,60})(?=$|;)/;
 export const UNNAMED_MACHINE = "Unnamed machine";
 export const nameOf = (notes) => { const m = NAME.exec(String(notes ?? "")); const n = m ? m[1].trim() : ""; return n || null; };
 // The directory's Hosted records and every network Core holds a directory for, kept on the list's value under symbols (JSON never sends them).
-const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks");
+const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), ENTRIES = Symbol("every host id Core lists");
 /** The network's Hosted machines by name. When Core holds directories for several networks and the one this Studio shows is among them,
  *  only that network's (a Mac in network A, with a Hosted machine, and B, without, named A's on B too); otherwise all of them.
  *  @param {{ net: string | null, name: string }[]} recs @param {Set<string>} nets @param {string | null} desk */
@@ -320,7 +320,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const nets = new Set(dirs.map(({ d }) => d.networkId).filter((n) => typeof n === "string" && n));
       const recs = dirs.filter(({ d }) => d.kind === "hosted").map(({ h, d }) => ({ net: typeof d.networkId === "string" ? d.networkId : null, name: String(d.displayName || h.name || "").trim() })).filter((x) => x.name);
       const hostedInNetwork = hostedNames(recs, nets, null);
-      const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
+      // Every id Core's registry holds, whatever its transport: a feed subscription to an id not among them is to a machine that was forgotten.
+      const entries = new Set(r.body.hosts.map((h) => h?.id).filter((id) => typeof id === "string"));
+      const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [ENTRIES]: entries };
       list = { at: now(), value };
       return value;
     })().finally(() => { listFlight = null; }));
@@ -411,6 +413,12 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       .filter(([m, n]) => n !== m.id || given.has(m.id) || !m.unnamed).map(([m, n]) => [m.id, n]));
   };
   handle.agents = agents;
+  /** The ids Core's registry holds, from the last good list WITHOUT waiting (names() refreshes it); null with no good list yet (unknown).
+   *  @returns {Set<string> | null} */
+  handle.registered = (daemon) => {
+    if (!list || now() - list.at >= LIST_MS) machines(daemon).catch(() => {});
+    return list?.value?.[ENTRIES] ?? null;
+  };
   /** These paired machines answered just now (Needs you's cross-machine read): written down, at most every ANSWERED_SAVE_MS each.
    *  @param {string[]} ids */
   handle.noteAnswered = (ids) => {

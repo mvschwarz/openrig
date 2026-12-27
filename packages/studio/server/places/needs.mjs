@@ -80,8 +80,13 @@ export async function remoteAsks(c, daemon, agg = null) {
   // machine missing from it isn't asked at all, so its teams' questions never reach this Studio. null when the read failed (not known).
   if (agg.status === 404) return { known: true, items: [], note: null, down: [], off: [], covered: [] };
   if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { known: false, items: [], note: MACHINES_WORDS.unread, down: [], off: [], covered: null };
-  const covered = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && typeof h.hostId === "string" && h.hostId !== "local" && HOST_ID.test(h.hostId)).map((h) => h.hostId).slice(0, 100);
-  const unanswered = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && h.hostId !== "local" && h.status !== "ok" && typeof h.hostId === "string").map((h) => h.hostId.slice(0, 64));
+  // A subscription Core still reads for a machine its registry no longer holds (Forget on a Studio that left the subscription on) isn't a
+  // paired machine: nothing of its can be missing, so it's neither asked nor down. Unknown (no good list yet): counted, as before.
+  const registered = machinesPlace.registered?.(daemon) ?? null;
+  const hostsRead = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && typeof h.hostId === "string" && h.hostId !== "local"
+    && (h.status === "ok" || !registered || registered.has(h.hostId)));
+  const covered = hostsRead.filter((h) => HOST_ID.test(h.hostId)).map((h) => h.hostId).slice(0, 100);
+  const unanswered = hostsRead.filter((h) => h.status !== "ok").map((h) => h.hostId.slice(0, 64));
   // Each machine that answered is written down (machines.mjs), so one that stops answering later is told from one never heard from.
   const answeredNow = covered.filter((id) => !unanswered.includes(id));
   if (answeredNow.length) machinesPlace.noteAnswered?.(answeredNow);
