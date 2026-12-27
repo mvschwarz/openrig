@@ -60,6 +60,8 @@ interface WorldOptions {
   runningToken?: string;
   /** The agent exited (a crash): the pane holds only its own idle shell, which owns the foreground. */
   agentExited?: boolean;
+  /** The rig's and seat's names (default "r" and SEAT): a restored seat can keep a name the shell reads as several words. */
+  names?: { rig: string; seat: string };
   /** Claude suspended with Ctrl+Z: the shell owns the foreground, and the stopped Claude is still its child. */
   agentSuspended?: boolean;
   /** The launcher evidence the restart reads; default: reconstructed (never retained), as in slice 01's production. */
@@ -170,6 +172,7 @@ function world(options: WorldOptions = {}) {
   const shape = options.shape ?? "shell_backed";
   const db = createFullTestDb();
   dbs.push(db);
+  const seatName = options.names?.seat ?? SEAT;
   const rigRepo = new RigRepository(db);
   const sessionRegistry = new SessionRegistry(db);
   let pid300Swapped = false;
@@ -182,7 +185,7 @@ function world(options: WorldOptions = {}) {
     }) as typeof record;
   }
   const eventBus = new EventBus(db);
-  const rig = rigRepo.createRig("r");
+  const rig = rigRepo.createRig(options.names?.rig ?? "r");
   const node = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: options.managedCwd ?? "/work", ...(options.savedModel ? { model: options.savedModel } : {}) });
   if (options.managedCwd) new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: "auto" } as never, "test", "a managed seat");
   if (options.sibling) {
@@ -191,14 +194,16 @@ function world(options: WorldOptions = {}) {
     sessionRegistry.updateStatus(otherSession.id, "running");
     sessionRegistry.updateBinding(other.id, { attachmentType: "tmux", tmuxSession: "dev-other@r", tmuxPane: "%2" });
   }
-  const session = sessionRegistry.registerSession(node.id, SEAT);
+  // A name kept from an earlier binding registers as a restore's launch does (keptBoundName): a launched seat.
+  const session = options.names ? sessionRegistry.registerSession(node.id, seatName, "initial", undefined, { keptBoundName: true })
+    : sessionRegistry.registerSession(node.id, seatName);
   if (options.launchRecord) {
     const verified = (options.shape ?? "shell_backed") === "shell_backed" ? (options.shim ? 201 : 200) : (options.shim ? 101 : 100);
     sessionRegistry.recordClaudeLaunch(session.id, { pid: verified, startedAt: LSTART, launcher: CLAUDE, launcherHow: "`claude` looked up on its own PATH",
       executable: CLAUDE, version: "2.1.300", by: "startup", recordedAt: "2026-10-12T19:00:00.000Z", ...options.launchRecord });
   }
   sessionRegistry.updateStatus(session.id, "running");
-  sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: SEAT, tmuxPane: "%1" });
+  sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: seatName, tmuxPane: "%1" });
   if (options.storedByRotation) {
     // OpenRig launched the running Claude to resume OLD; its first hook said Claude continued OLD as TOKEN.
     sessionRegistry.updateResumeToken(session.id, "claude_id", OLD, "scrape");
@@ -283,7 +288,7 @@ function world(options: WorldOptions = {}) {
   };
   /** The reads of the other Claude seat (%2, pid 600): its pane pid and its config dir. */
   const siblingReads: string[] = [];
-  let terminal = { sessionName: SEAT, sessionId: "$1", server: { pid: "4242", start: "1760000000" } };
+  let terminal = { sessionName: seatName, sessionId: "$1", server: { pid: "4242", start: "1760000000" } };
   const tmux = {
     probeSession: async () => stopped && options.paneAfterStop === "gone" ? { state: "absent" as const }
       : stopped && options.paneAfterStop === "unreachable" ? { state: "transport_unavailable" as const, cause: "error connecting to /tmp/tmux-501/default (No such file or directory)" }
@@ -293,7 +298,7 @@ function world(options: WorldOptions = {}) {
       if (stopped) paneChecked = true;
       if (stopped && options.paneAfterStop === "unreadable") throw new Error("injected list-panes failure");
       if (stopped && (options.paneAfterStop === "gone" || options.paneAfterStop === "unreachable")) return [];
-      return session === SEAT ? [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }] : [];
+      return session === seatName ? [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }] : [];
     },
     getPanePid: async (target: string) => (target === "%2" && siblingReads.push("panePid %2"), panePidFails) ? (() => { throw new Error("injected display-message failure"); })() : target === "%2" ? (options.sibling ? 500 : null) : (shape === "shell_backed" ? 100 : rows.find((row) => row.ppid === 1 && row.executableName === "claude" && row.pid !== 600)?.pid ?? null),
     getPaneCommand: async () => paneCommand,
@@ -1615,6 +1620,19 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
       const named = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as { guidance?: string };
       expect(named.guidance).toMatch(/^These steps act on the daemon they run on: run them on host-5e6f7a8b, where this seat is\. To bring it back/);
     } finally { setSelfHostId(null); }
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  // A restore keeps a seat's earlier name, so a seat first adopted under a name with a space or a `;` can come back as a
+  // launched seat and get these steps: every name in them is one shell word, and a safe name prints as it was.
+  it("an exited agent's steps quote a rig or seat name the shell would split or run", async () => {
+    const seat = "dev claude;x@my rig";
+    const w = world({ shape: "shell_backed", agentExited: true, names: { rig: "my rig", seat } });
+    const result = await w.service.restartInPlace({ seatRef: seat, plan: true }) as { ok: false; code: string; guidance?: string };
+    expect(result).toMatchObject({ ok: false, code: "resume_binding_unverified" });
+    expect(result.guidance).toContain("run rig snapshot 'my rig' now,");
+    expect(result.guidance).toContain("check that rig seat status 'dev claude;x@my rig' still says");
+    expect(result.guidance).toContain(`Then rig seat stop 'dev claude;x@my rig' --reason "<why>", then rig launch 'my rig' dev.claude --snapshot-id <that id> `);
     expect(effects(w.calls)).toEqual([]);
   });
 

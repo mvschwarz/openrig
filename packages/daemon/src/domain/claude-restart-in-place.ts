@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { shellQuote, shellWord } from "../adapters/shell-quote.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { EventBus } from "./event-bus.js";
 import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegistry } from "./session-registry.js";
@@ -609,7 +609,7 @@ export class ClaudeInPlaceRestart {
     if (claudeConversationNeverSaved(this.deps.db, target.seat.nodeId, token)) {
       return { ok: false, code: "conversation_not_saved",
         message: `Claude has no saved conversation ${token} for ${target.sessionName}: it never took a prompt, so there is no conversation to keep. Nothing was stopped.`,
-        guidance: `Let its first prompt be taken (rig capture ${target.sessionName} shows it), or start it on a blank conversation: rig seat launch ${target.sessionName} --fresh --stop --reason "<why>"` };
+        guidance: `Let its first prompt be taken (rig capture ${shellWord(target.sessionName)} shows it), or start it on a blank conversation: rig seat launch ${shellWord(target.sessionName)} --fresh --stop --reason "<why>"` };
     }
     // The process must be on the stored conversation: its argv names it, or names the token a recorded, process-bound
     // rotation started from (#1077).
@@ -631,16 +631,17 @@ export class ClaudeInPlaceRestart {
         // A snapshot taken now, while the seat is still recorded running, records its current conversation: one taken after the
         // stop records it absent, and an earlier one can hold an older conversation, so no earlier snapshot is named. The shell
         // was seen at one moment, so the check that justifies the stop is named for just before it. The machine these act on is
-        // named when this daemon knows its id, so a restart relayed from another machine isn't followed there.
-        const { rigName, logicalId } = target.seat;
+        // named when this daemon knows its id, so a restart relayed from another machine isn't followed there. A restore keeps a
+        // seat's earlier name, so a launched seat can have one the shell would split or run: each name is one shell word.
+        const rigName = shellWord(target.seat.rigName), logicalId = shellWord(target.seat.logicalId), seat = shellWord(target.sessionName);
         const selfHost = getSelfHostId();
         return { ok: false, code: "resume_binding_unverified",
           message: `${target.sessionName}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`,
           guidance: `${selfHost ? `These steps act on the daemon they run on: run them on ${selfHost}, where this seat is. ` : ""}`
             + `To bring it back on its conversation: run rig snapshot ${rigName} now, while this seat is still recorded running, and use the id it prints: `
             + `that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). `
-            + `Just before the stop, check that rig seat status ${target.sessionName} still says its agent exited; if an agent is running there again, don't stop it. `
-            + `Then rig seat stop ${target.sessionName} --reason "<why>", then rig launch ${rigName} ${logicalId} --snapshot-id <that id> `
+            + `Just before the stop, check that rig seat status ${seat} still says its agent exited; if an agent is running there again, don't stop it. `
+            + `Then rig seat stop ${seat} --reason "<why>", then rig launch ${rigName} ${logicalId} --snapshot-id <that id> `
             + `(the stop closes the pane; the launch resumes the conversation that snapshot records where the seat's restore policy allows, or says what it would do instead).` };
       }
       return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line couldn't be read as a Claude resume of that conversation: an option OpenRig doesn't recognise, another id, or none, with no recorded rotation covering it). Nothing was stopped." };

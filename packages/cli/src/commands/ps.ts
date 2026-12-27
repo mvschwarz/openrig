@@ -722,7 +722,7 @@ function agentLivenessLine(seat: string, node: NodeEntry, remoteHost?: string): 
   if (liveness.state === "exited") {
     // An adopted seat (origin=claimed) refuses rig seat stop, so it gets rig unclaim, as rig seat status gives it.
     return `Liveness (${seat}): recorded running, agent exited: the pane holds an idle ${command} with nothing running in it (identity `
-      + `check at ${observedAt}). ${liveness.adopted ? adoptedExitedText(seat)
+      + `check at ${observedAt}). ${liveness.adopted ? adoptedExitedText(seat, remoteHost)
         : exitedRecoveryText({ seat, rig: node.rigName, logicalId: node.logicalId, host: remoteHost })}`;
   }
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
