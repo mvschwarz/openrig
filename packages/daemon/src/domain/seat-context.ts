@@ -14,6 +14,7 @@
 // The order is the order a seat meets them: the guidance files its runtime loads before the first turn, the skills it
 // lists, then the first input. Where the live guidance file differs from the launch record, the pieces say so.
 import { createHash } from "node:crypto";
+import { seatStorageKey } from "./seat-storage-key.js";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
@@ -655,7 +656,7 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
     // Taken down, a seat's plugin (or catalog) is gone, so its storage isn't found the ordinary way; the record of what its start
     // wrote stays where the storage was.
     if (!paths && (runtime === "claude-code" || runtime === "codex")) {
-      const kept = seatSkillPaths({ rigId, logicalId, runtime });
+      const kept = seatSkillPaths({ rigId, logicalId, storageKey: seatStorageKey(db, detail.nodeId), runtime });
       if (fs.existsSync(kept.projectionsPath)) paths = kept;
     }
     if (paths) {

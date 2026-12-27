@@ -10,8 +10,7 @@ export function whoamiRoutes(): Hono {
   router.get("/", (c) => {
     const svc = c.get("whoamiService" as never) as WhoamiService;
     const nodeId = c.req.query("nodeId");
-    const rawSessionName = c.req.query("sessionName");
-    const sessionName = rawSessionName && localSeatAddress(rawSessionName, (c.get("rigRepo" as never) as RigRepository | undefined)?.db);
+    const sessionName = c.req.query("sessionName");
     const targetRepo = c.req.query("targetRepo");
     // OPR.0.4.0.27: the CLI opts into compact (skips contextUsage/runtimeContext
     // compute). A direct /api/whoami with NO compact param stays FULL (API
@@ -26,12 +25,18 @@ export function whoamiRoutes(): Hono {
     }
 
     try {
-      const result = svc.resolve({
+      let result = svc.resolve({
         nodeId: nodeId ?? undefined,
         sessionName: sessionName ?? undefined,
         targetRepoOverride: targetRepo ?? undefined,
         compact,
       });
+
+      // A physical session can itself contain a host-like suffix. Preserve its exact-name precedence.
+      if (!result && !nodeId && sessionName) {
+        const local = localSeatAddress(sessionName, (c.get("rigRepo" as never) as RigRepository | undefined)?.db);
+        if (local !== sessionName) result = svc.resolve({ sessionName: local, targetRepoOverride: targetRepo ?? undefined, compact });
+      }
 
       if (!result) {
         const identifier = nodeId ?? sessionName;

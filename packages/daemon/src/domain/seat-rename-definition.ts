@@ -7,6 +7,7 @@ import { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 import { pinRenamedSlackSeat } from "./gateway/slack/seat-identity.js";
 import { deriveCanonicalSessionName, tmuxRenamedSessionError, validateSessionComponents } from "./session-name.js";
 import type { RigSpec } from "./types.js";
+import { isEscalationTargetRef } from "./escalation-target-ref.js";
 
 export function renameAddress(logicalId: string, rigName: string): { pod: string; member: string; session: string } {
   const parts = logicalId.split(".");
@@ -43,14 +44,22 @@ export function renamedRigSpec(spec: RigSpec, before: string, after: string): Ri
   const touched = fromPod.edges.filter(e => e.from === selected.id || e.to === selected.id);
   fromPod.edges = fromPod.edges.filter(e => !touched.includes(e));
   for (const edge of touched) {
-    const endpoint = (id: string) => id === selected.id ? after : `${fromPod.id}.${id}`;
+    const endpoint = (id: string) => id === selected.id ? after : isEscalationTargetRef(id) ? id : `${fromPod.id}.${id}`;
     const from = endpoint(edge.from), to = endpoint(edge.to);
-    if (pod === fromPod.id) toPod.edges.push({ ...edge, from: from.slice(pod.length + 1), to: to.slice(pod.length + 1) });
+    if (pod === fromPod.id) toPod.edges.push({ ...edge, from: from.slice(pod.length + 1), to: isEscalationTargetRef(edge.to) ? edge.to : to.slice(pod.length + 1) });
     else out.edges.push({ ...edge, from, to });
   }
   fromPod.members = fromPod.members.filter(m => m !== selected);
   toPod.members.push({ ...selected, id: member });
   out.pods = out.pods.filter(p => p.members.length > 0);
+  // A cross-pod edge can become local when its moved endpoint joins the other endpoint's pod.
+  out.edges = out.edges.filter(edge => {
+    const localPod = out.pods.find(p => p.members.some(m => `${p.id}.${m.id}` === edge.from)
+      && p.members.some(m => `${p.id}.${m.id}` === edge.to));
+    if (!localPod) return true;
+    localPod.edges.push({ ...edge, from: edge.from.slice(localPod.id.length + 1), to: edge.to.slice(localPod.id.length + 1) });
+    return false;
+  });
   return out;
 }
 

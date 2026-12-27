@@ -37,7 +37,8 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
  * former address or silently drop a restriction. Used on every HTTP request, including an initialized conversation. */
 export async function resolveGrantSeatIdentities(grant: McpGrant, resolve: (nodeId: string) => Promise<string | null>): Promise<McpGrant> {
   if (!grant.seatNodes) return grant;
-  const references = [...new Set([grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])])];
+  const peerSeats = Array.isArray(grant.peerSeats) ? grant.peerSeats : [];
+  const references = [...new Set([grant.seat, ...(grant.seats ?? []), ...peerSeats])];
   const resolved = new Map<string, string>();
   const nodes = new Map<string, string>();
   for (const name of references) {
@@ -50,7 +51,7 @@ export async function resolveGrantSeatIdentities(grant: McpGrant, resolve: (node
   }
   return { ...grant, seat: resolved.get(grant.seat)!,
     ...(grant.seats ? { seats: grant.seats.map(s => resolved.get(s)!) } : {}),
-    ...(grant.peerSeats ? { peerSeats: grant.peerSeats.map(s => resolved.get(s)!) } : {}) };
+    ...(grant.peerSeats !== undefined ? { peerSeats: peerSeats.map(s => resolved.get(s)!) } : {}) };
 }
 
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");

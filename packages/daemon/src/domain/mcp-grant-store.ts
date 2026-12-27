@@ -157,7 +157,7 @@ export function previewGrantSeatIdentities(file: string, identities: Readonly<Re
 /** Pin and preview share identity selection, including a pin filed under a name freed by an earlier rename. */
 function renameGrantReferences(grant: StoredMcpGrant, identities: Readonly<Record<string, string>>): Array<{ address: string; nodeId: string }> {
   const nodes = new Set(Object.values(identities));
-  return [...new Set([grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])])].flatMap(address => {
+  return [...new Set([grant.seat, ...(Array.isArray(grant.seats) ? grant.seats : []), ...(Array.isArray(grant.peerSeats) ? grant.peerSeats : [])])].flatMap(address => {
     const pinned = grant.seatNodes?.[address];
     const nodeId = pinned ?? identities[address];
     return nodeId !== undefined && (pinned !== undefined ? nodes.has(pinned) : Object.hasOwn(identities, address)) ? [{ address, nodeId }] : [];

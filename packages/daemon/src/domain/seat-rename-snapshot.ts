@@ -3,10 +3,13 @@ import { RigRepository } from "./rig-repository.js";
 import { PodRepository } from "./pod-repository.js";
 import { renameAddress } from "./seat-rename-definition.js";
 import type { SnapshotData } from "./types.js";
+import { isRestoreUsableSnapshotData } from "./snapshot-repository.js";
 
 /** A rename changes the current name, not the saved conversation or the snapshot format. Only committed same-node
  * rename history may explain a name mismatch; an unrecorded edit keeps restore's existing refusal. */
 export function snapshotWithCurrentSeatNames(db: Database.Database, data: SnapshotData): SnapshotData {
+  // Leave damaged history to the restore selector's existing snapshot_unusable refusal.
+  if (!isRestoreUsableSnapshotData(data)) return data;
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return data;
   if (!db.prepare("SELECT 1 FROM seat_renames r JOIN nodes n ON n.id=r.node_id WHERE n.rig_id=? LIMIT 1").get(data.rig.id)) return data;
   const live = new RigRepository(db).getRig(data.rig.id);

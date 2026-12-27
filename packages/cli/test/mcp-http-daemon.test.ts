@@ -196,6 +196,21 @@ describe("rig mcp serve --http on the daemon's routes", () => {
     expect((await resolveGrantSeatIdentities(grants[1]!, async id => id === "first-node" ? "first-new@team" : "later-new@team")).seat).toBe("later-new@team");
   });
 
+  it.each([null, {}, "peer@team", 7])("treats non-list peers as no peers in rename inventory and pinned grant resolution (%j)", async peerSeats => {
+    await addGrant(tokenFile, { name: "scope", seat: "old@team", rigs: ["team"], roots: [shared], owner: false,
+      workspace: false, objects: { queue: ["show"] }, readOnly: true });
+    const stored = JSON.parse(fs.readFileSync(tokenFile, "utf8"));
+    Object.assign(stored.principals[0], { peerSeats, seatNodes: { "old@team": "original-node" } });
+    fs.writeFileSync(tokenFile, JSON.stringify(stored));
+    const plan = previewGrantSeatIdentities(tokenFile, { "old@team": "original-node" });
+    expect(plan.grants).toEqual([{ name: "scope", references: [{ address: "old@team", nodeId: "original-node" }] }]);
+    await pinGrantSeatIdentities(tokenFile, { "old@team": "original-node" }, plan.check);
+    expect(JSON.parse(fs.readFileSync(tokenFile, "utf8")).principals[0].peerSeats).toEqual(peerSeats);
+    const resolved = await resolveGrantSeatIdentities(readGrants(tokenFile)![0]!, async () => "new@team");
+    expect(resolved).toMatchObject({ seat: "new@team", peerSeats: [], objects: { queue: ["show"] },
+      readOnly: true, owner: false, workspace: false, rigs: ["team"], roots: [shared] });
+  });
+
   it("maps only pinned acting and peer references, never roots, rigs, object ids or other restrictions", async () => {
     const value = { name: "scope", seat: "old@team", seats: ["second@team"], peerSeats: ["old@team", "peer@team"],
       tokenSha256: "synthetic-hash", rigs: ["team"], roots: [shared], workspace: false, owner: false,
