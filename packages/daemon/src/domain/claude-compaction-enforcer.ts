@@ -220,6 +220,9 @@ export type EnforcerSkipReason =
   | "map_complete_seat_never_idle"
   | "preparation_stopped"
   | "preparation_directory_unavailable"
+  /** #5231: a new preparation that would take an owed step's place couldn't save its record, so it wasn't sent and the
+   *  owed step stays as it was. */
+  | "preparation_record_unsaved"
   | "occupant_generation_unavailable"
   | "no_pending_stage"
   | "waiting_for_idle"
@@ -2616,7 +2619,7 @@ export class ClaudeCompactionEnforcer {
         this.retireYieldedStage(input.sessionName, owedHolder, replacement, inputOutstanding);
         this.triggeredAboveThreshold.delete(input.sessionName);
       }
-      if (attempt.status === "stopped") return { triggered: false, reason: attempt.reason === "preparation_directory_unavailable" ? attempt.reason : "occupant_generation_unavailable" };
+      if (attempt.status === "stopped") return { triggered: false, reason: attempt.reason === "preparation_directory_unavailable" || attempt.reason === "preparation_record_unsaved" ? attempt.reason : "occupant_generation_unavailable" };
     }
     if (attempt.status === "sending") {
       await this.deliverPreparation(input, attempt);
@@ -2926,7 +2929,7 @@ export class ClaudeCompactionEnforcer {
         if (owed.unconfirmed) this.unconfirmed.set(input.sessionName, owed.unconfirmed);
         if (owed.uptake) this.restoreUptake.set(input.sessionName, owed.uptake);
         attempt.status = "stopped";
-        attempt.reason = "preparation_directory_unavailable";
+        attempt.reason = "preparation_record_unsaved";
         attempt.stoppedAt = this.now();
         return attempt;
       }

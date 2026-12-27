@@ -434,7 +434,7 @@ it('a replacement whose record can\'t be saved isn\'t sent: the earlier step sta
   ended.mockClear();
   const seatFolder = dirname(dirname(first.mapPath));
   lock(seatFolder); // the new attempt's folder and record can't be written
-  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false});
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false, reason: 'preparation_record_unsaved'});
   expect(preparations(f)).toHaveLength(1);
   expect(ended).not.toHaveBeenCalledWith(expect.objectContaining({reason: 'attempt_superseded'}));
   expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary', mapPath: first.mapPath});
