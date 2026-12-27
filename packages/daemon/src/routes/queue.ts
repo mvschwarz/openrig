@@ -72,7 +72,7 @@ import type Database from "better-sqlite3";
 import { EraseRefusal, eraseQueue, QUEUE_ROW_RECORD, STAGED_PULL_STATE, keptDestinationLabel, keptSuccessorFields, sameKeptDestination, type EraseAction, type EraseRecord, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
 import { HumanModeService } from "../domain/gateway/human-operating-modes.js";
 import { HUMAN_ALERT_TAG } from "../domain/gateway/human-registry.js";
-import type { HumanQuestion } from "@openrig/work-rules/human-questions";
+import { parseHumanQuestions, type HumanQuestion } from "@openrig/work-rules/human-questions";
 import { parseHostBlockerRef } from "@openrig/work-rules/queue-blocker";
 import { isBlockerLive } from "@openrig/work-rules/queue-states";
 import { readRemoteBlocker, remoteBlockerObservation, REMOTE_BLOCKER_PARK_READ_TIMEOUT_MS, type RemoteHostReads } from "../domain/remote-blocker.js";
@@ -435,6 +435,12 @@ export function queueRoutes(opts: {
   }
   /** An ask (anything but an update) to a shared channel is accepted, with a word to the agent: the channel's replies
    *  come back as correspondence, never as an answer, so nothing there will settle it. Context, not a refusal. */
+  /** A question created with an option's then cut or left out says so beside the receipt: the question went, its then changed. */
+  function questionThenAdvisory(humanQuestions: unknown) {
+    if (humanQuestions == null) return null;
+    const parsed = parseHumanQuestions(humanQuestions);
+    return parsed.ok && parsed.notes?.length ? { code: "human_question_then_changed", message: parsed.notes.join(" ") } : null;
+  }
   function sharedChannelAskAdvisory(sessionRef: string, humanIntent: unknown) {
     if (humanIntent === "update") return null;
     try {
@@ -2169,7 +2175,7 @@ export function queueRoutes(opts: {
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
-        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
+        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), questionThenAdvisory(body.humanQuestions), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
         parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.

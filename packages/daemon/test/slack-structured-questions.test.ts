@@ -162,6 +162,21 @@ describe("structured human questions (#193)", () => {
       expect(await bad.json()).toMatchObject({ error: "invalid_human_questions" });
     });
 
+    it("over HTTP, a then that was cut or left out is created with a note beside the receipt saying so; a plain one has no note", async () => {
+      const app = new Hono();
+      app.use("*", async (c, next) => { (c.set as (k: string, v: unknown) => void)("queueRepo", repo); await next(); });
+      app.route("/api/queue", queueRoutes());
+      const create = (value: unknown) => app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": request.sourceSession }, body: JSON.stringify(value) });
+      const changed = await create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
+        { id: "a", label: "A", then: "word ".repeat(40) }, { id: "b", label: "B", then: 7 }] }] });
+      expect(changed.status).toBe(201);
+      const body = await changed.json() as { advisories?: Array<{ code: string; message: string }> };
+      const note = body.advisories?.find((a) => a.code === "human_question_then_changed");
+      expect(note?.message).toMatch(/question 1 option 1: then was over 160 characters, so it was cut to "word word .*…"\. question 1 option 2: then wasn't text, so it was left out\./);
+      const plain = await (await create({ ...request, humanIntent: "decision", humanQuestions: questions })).json() as { advisories?: Array<{ code: string }> };
+      expect(plain.advisories?.some((a) => a.code === "human_question_then_changed") ?? false).toBe(false);
+    });
+
     it("keeps each option's then as one line of text; an empty one is the same as none, and an option without one is as before", async () => {
       const withThen = [{ id: "db", question: "Which database?", options: [
         { id: "pg", label: "Postgres", recommended: true, then: "  Moves the queue to Postgres;\n  a one-time copy  runs first. " },
@@ -191,6 +206,21 @@ describe("structured human questions (#193)", () => {
       expect(repo.getById(created.qitemId)?.humanQuestions).toEqual(questions);
     });
 
+    it("a then over 160 characters is cut at a word, and one that isn't text is left out: the question is still created", async () => {
+      const long = `Ships to everyone on the list ${"and then some more words ".repeat(8)}only if the photos arrive first.`;
+      const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
+        { id: "a", label: "A", then: long }, { id: "b", label: "B", then: { say: "x" } as never }, { id: "c", label: "C", then: 7 as never }] }] });
+      const options = repo.getById(created.qitemId)?.humanQuestions?.[0]?.options ?? [];
+      expect(options.map((o) => o.id)).toEqual(["a", "b", "c"]);
+      const cut = options[0]!.then!;
+      expect(cut.length).toBeLessThanOrEqual(160);
+      expect(cut.endsWith("…")).toBe(true);
+      expect(long.startsWith(cut.slice(0, -1))).toBe(true);
+      expect(long[cut.length - 1]).toBe(" ");   // cut at a word, never inside one
+      expect(options[1]).toEqual({ id: "b", label: "B" });
+      expect(options[2]).toEqual({ id: "c", label: "C" });
+    });
+
     it.each([
       ["no questions", []],
       ["five questions", Array.from({ length: 5 }, (_, i) => ({ ...questions[0]!, id: `q${i}` }))],
@@ -202,8 +232,6 @@ describe("structured human questions (#193)", () => {
       ["an id with spaces", [{ ...questions[0]!, id: "which db" }]],
       ["an empty question", [{ ...questions[0]!, question: "  " }]],
       ["a label over Slack's 75-character button limit", [{ ...questions[0]!, options: [{ id: "a", label: "x".repeat(76) }, { id: "b", label: "B" }] }]],
-      ["a then over 160 characters", [{ ...questions[0]!, options: [{ id: "a", label: "A", then: "x".repeat(161) }, { id: "b", label: "B" }] }]],
-      ["a then that isn't text", [{ ...questions[0]!, options: [{ id: "a", label: "A", then: { say: "x" } }, { id: "b", label: "B" }] }]],
       ["not an array", { id: "db" }],
     ])("refuses %s with a named error", async (_name, bad) => {
       await expect(repo.create({ ...request, humanIntent: "decision", humanQuestions: bad as never })).rejects.toMatchObject({ code: "invalid_human_questions" });
