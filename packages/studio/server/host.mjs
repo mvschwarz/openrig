@@ -1701,10 +1701,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     ownSeatsCache = b.status === 200 ? ownHubSeats(b.body, r.agents.map((a) => a.id)) : [];
     ownConnectionsCache = b.status === 200 ? ownHubConnections(b.body, r.agents.map((a) => a.id)) : [];
   };
-  // An agent's Conversation reads (its requests and its messages) refresh the own seats the way the other enrichments are read: one refresh
-  // at a time (later reads join it; the seats are this machine's, the same for every viewer), waited for at most ENRICH_WAIT_MS. The read then
-  // goes on with the last good own seats, and the refresh lands behind it. The roster provider has no bound of its own here, so a stalled one
-  // never holds these reads (Core's reads after it are each bounded).
+  // An agent's Conversation reads (its requests and its messages, only these two routes) refresh the own seats the way the other enrichments
+  // are read: one shared refresh among these reads (later ones join it; the seats are this machine's, the same for every viewer), waited for
+  // at most ENRICH_WAIT_MS. The read then goes on with whatever own-seat data is cached now, which may be empty (a cold cache, or a refresh
+  // that failed and stored none) or stale; the refresh lands behind it. Not a new cache policy. The roster provider has no bound of its own
+  // here, so a stalled one never holds these reads; the reads after the wait (the connection and the exchanges) are each bounded by daemon().
+  // A refresh that never settles stays the shared one, so these routes don't start another until it does. Other callers (matching machines,
+  // /sent, the network agents handler) still call refreshOwnSeats directly.
   let ownSeatsFlight = /** @type {Promise<void> | null} */ (null);
   const ownSeatsWithin = (viewer) => {
     if (!ownSeatsFlight) ownSeatsFlight = refreshOwnSeats(viewer).catch(() => {}).finally(() => { ownSeatsFlight = null; });
