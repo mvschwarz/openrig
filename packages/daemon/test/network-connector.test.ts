@@ -3327,11 +3327,12 @@ describe("network connector", () => {
         expect(wakes("req-no-follow")).toBe(0);
       });
 
-      it("continuation takes only true or false", async () => {
-        const b = bind();
-        await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: "req-bad-follow", body: "Which day?", continuation: "no" }))
-          .rejects.toMatchObject({ code: "invalid_continuation" });
-        expect(repo.getById("req-bad-follow")).toBeFalsy();
+      // Only a literal false skips it: any other value (a string, a number, null, an object) keeps the default, a continuation as before.
+      it.each([["the string false", "false"], ["zero", 0], ["null", null], ["an object", { continuation: false }]])("continuation as %s keeps the default continuation", async (_label, value) => {
+        const b = bind(), id = `req-default-${String(_label).replace(/\W+/g, "-")}`;
+        const result = await originateNetworkRequest(deps, b, { peer: PEER, requestId: id, body: "Which day?", continuation: value });
+        expect(continuations(id)).toHaveLength(1);
+        expect(result.continuationQitemId).toBe(continuations(id)[0].qitemId);
       });
 
       it("parks one continuation under the bound seat before dispatch, not the caller address", async () => {
@@ -4181,16 +4182,18 @@ describe("network connector", () => {
       expect(res.status).toBe(201);
       expect(await res.json()).toMatchObject({ localQitemId: "req-6", hubQitemId: networkHubRequestId(b, "req-6"), peer: PEER, state: "sent" });
       expect(hub.tokens.at(-1)).toBe("tok-1");
-      // The route passes continuation on: false files the request with no continuation, and a value that isn't true or false is a 400.
+      // The route passes continuation on: false files the request with no continuation; any other value keeps the default.
       const bare = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
         headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6b", body: "Which day?", continuation: false }) });
       expect(bare.status).toBe(201);
       expect((await bare.json()).continuationQitemId).toBeUndefined();
       expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6b"))).toHaveLength(0);
-      const bad = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
-        headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6c", body: "Which day?", continuation: "no" }) });
-      expect(bad.status).toBe(400);
-      expect(await bad.json()).toMatchObject({ error: "invalid_continuation" });
+      // Any value but a literal false keeps the default: the request is recorded with its continuation, as without the field.
+      const other = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6c", body: "Which day?", continuation: "false" }) });
+      expect(other.status).toBe(201);
+      expect((await other.json()).continuationQitemId).toBeTruthy();
+      expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6c"))).toHaveLength(1);
     });
 
     // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.
