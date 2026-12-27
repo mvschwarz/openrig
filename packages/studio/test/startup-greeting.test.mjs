@@ -45,6 +45,17 @@ test("a staff team: greetings by role and setup narration aren't the card line; 
     "git push failed, so the site is not live yet."]) assert.equal(isUpkeepLine(t), false, t);
 });
 
+// A reply that mentions a command among its news is the person's: only a turn whose every sentence is command talk is upkeep. Mentioning
+// `npm test` once never hides "the site is live" from the card and the activity log.
+test("a reply that names a command but carries news stays on the card; only a turn that's all command talk is upkeep", async () => {
+  const { isUpkeepLine } = await import("../web/places/agents/locations.mjs");
+  for (const t of ["I closed qitem-abcdef. I ran `npm test`. Your pottery site is ready; please approve the import.",
+    "I ran `npm test` and all 40 tests pass. The pottery site is live at pottery.example.",
+    "I ran `npm test`. The import is done and the site is live."]) assert.equal(isUpkeepLine(t), false, t);
+  for (const t of ["Let me check `rig watchdog list --json` first. rig watchdog list --json returned []", "`npm test` returned nothing"])
+    assert.equal(isUpkeepLine(t), true, `all command talk: ${t}`);
+});
+
 // The Advisor's card line was its greeting, because the greeting ended with a question. A question in its
 // first turn doesn't make it a reply when nobody but OpenRig wrote before it; after the person wrote, it does. Core's start-up identity
 // check is a greeting too. A link always makes it a reply.

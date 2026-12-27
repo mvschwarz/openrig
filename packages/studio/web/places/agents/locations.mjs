@@ -323,9 +323,12 @@ export const IDENTITY_CHECK = /^\s*I['’]ve (?:confirmed|checked|verified) (?:m
  *  link or question in it, that's its startup greeting (saysOf). "I'm on it" or "I'm building…" name no seat, so they stay. */
 export const OPENS_AS_SELF = /^\s*(?:(?:Hi|Hello|Hey)[,!]?\s+)?(?:I['’]m|I am)\s+(?:[A-Za-z0-9]+[.@-][\w.@-]+|(?:the|your)\s+[A-Z][\w-]*)/;
 /** A line that's upkeep, never what the agent is doing for the person: the notice answer, its self-introduction, or queue bookkeeping.
- *  Tool talk that also speaks to the person (you, your, please) is theirs.
+ *  Tool talk counts only when every sentence is tool talk: one sentence of news ("the site is live"), or words to the person (you, your,
+ *  please), makes the turn theirs, so naming a command among its news never hides it.
  *  @param {unknown} t */
-export const isUpkeepLine = (t) => { const s = String(t ?? ""); return GOT_IT.test(s) || introOnly(s) || bookkeepingOnly(s) || (TOOL_TALK.test(s) && !TOOL_NEWS.test(s) && !/\b(?:you|your|please)\b/i.test(s)); };
+export const isUpkeepLine = (t) => { const s = String(t ?? ""); return GOT_IT.test(s) || introOnly(s) || bookkeepingOnly(s) || (toolTalkOnly(s) && !TOOL_NEWS.test(s) && !/\b(?:you|your|please)\b/i.test(s)); };
+/** Every sentence of the turn is tool talk (TOOL_TALK): a command and its output, nothing else. @param {string} s */
+const toolTalkOnly = (s) => { const parts = s.split(/(?<=[.!?;])\s+|\n+/).map((x) => x.trim()).filter(Boolean); return parts.length > 0 && parts.every((x) => TOOL_TALK.test(x)); };
 /** Words that make a command's line news the person needs ("git push failed…", "npm test: 2 failures…"); digits alone don't, since a
  *  command's arguments carry them. */
 const TOOL_NEWS = /\b(?:fail(?:ed|s|ing|ures?)?|errors?|broke(?:n)?|expired?|blocked|can't|cannot|couldn't|denied|refused|missing|down)\b/i;
