@@ -122,6 +122,10 @@ test("on the network itself, a failed agents read still lists the members and sa
   const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(\(!net \|\| net\.ok === false\) && onNetworkOf\(ctx\)\) \{/);
   assert.match(src, /persons: withNetworkPeople\(\[\], listed\), notes: \[PWORDS\.netCant\] \};/);
+  // The page is the network's even then: its name comes from the members read, so the heading never says "the people who use this machine".
+  assert.match(src, /return \{ network: String\(listed\?\.network\?\.name \?\? ""\)\.slice\(0, 120\), persons: withNetworkPeople/);
+  assert.ok(toHtml(peopleTpl({ ...base, network: "Harbor team" })).includes(PWORDS.lede("Harbor team")));
+  assert.doesNotMatch(toHtml(peopleTpl({ ...base, network: "Harbor team" })), new RegExp(PWORDS.ledeHere));
   const np = { network: null, people: [{ name: "Rowan", state: "joined", role: "owner" }, { name: "Ben", state: "joined", role: "member" }] };
   assert.deepEqual(withNetworkPeople([], np).map((p) => [p.name, p.role]), [["Rowan", "Owner"], ["Ben", "Member"]]);
 });

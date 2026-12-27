@@ -433,7 +433,8 @@ function personsNow(ctx, roster, net, np = null) {
   // reached, rather than a page with nobody on it.
   if ((!net || net.ok === false) && onNetworkOf(ctx)) {
     const listed = np && !np.failed ? np : null;
-    return { network: netNameOf(ctx, null), persons: withNetworkPeople([], listed), notes: [PWORDS.netCant] };
+    // Its name from the members read, which names the network too: the page reads as the network's, not "the people who use this machine".
+    return { network: String(listed?.network?.name ?? "").slice(0, 120), persons: withNetworkPeople([], listed), notes: [PWORDS.netCant] };
   }
   if (!net || net.ok === false) return null;
   const owns = typeof ctx.has === "function" && ctx.has("owner");
