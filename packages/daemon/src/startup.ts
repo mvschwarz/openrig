@@ -212,7 +212,7 @@ import { PluginDiscoveryService } from "./domain/plugin-discovery-service.js";
 import { SkillLibraryDiscoveryService } from "./domain/skill-library-discovery.js";
 import { ContextPackLibraryService } from "./domain/context-packs/context-pack-library-service.js";
 import { openRigContextLibraryRoots } from "./domain/instance-initialization.js";
-import { runningShippedContextPacksRoot } from "./domain/builtin-startup-files.js";
+import { runningShippedContextPacksRoot, runningShippedSpecsRoot } from "./domain/builtin-startup-files.js";
 import { resolveSystemWorld } from "./domain/system-world.js";
 import { AgentImageLibraryService } from "./domain/agent-images/agent-image-library-service.js";
 import { SnapshotCapturer } from "./domain/agent-images/snapshot-capturer.js";
@@ -1832,11 +1832,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     onExhausted: async (incident) => { await reportKeepAliveExhausted(db, queueRepoInstance, incident); },
     onIncidentEnded: ({ nodeId, incidentId }) => settleKeepAliveExhausted(queueRepoInstance, nodeId, incidentId),
   });
-  // A seat of OpenRig's own shipped kit (the kernel) follows what the kit declares now, so the Operator's
-  // keep_alive reaches an existing kernel after an upgrade: a launch from its recipe carries its stored value. People's own
-  // rigs are left as they are. In the background; never affects the start.
-  const shippedSpecs = nodePath.resolve(nodePath.dirname(fileURLToPath(new URL(import.meta.url))), "..", "specs");
-  void refreshDeclaredKeepAlive({ db, rigRepo, declared: (rigId, nodeId) => podInstantiator.seatDeclaredKeepAlive(rigId, nodeId, { withinRoot: shippedSpecs }) })
+  // A seat of the kernel created from OpenRig's shipped kernel spec, by this install or an earlier one, follows what the
+  // running install's kernel spec declares now, so the Operator's keep_alive reaches an existing kernel after an upgrade: a
+  // launch from its recipe carries its stored value. Every other rig, including teams launched from the built-in library,
+  // is left as it is. In the background; never affects the start.
+  const shipped = { specsRoot: runningShippedSpecsRoot(), folder: nodePath.join("rigs", "launch", "kernel") };
+  void refreshDeclaredKeepAlive({ db, rigRepo, declared: (rigId, nodeId) => podInstantiator.seatDeclaredKeepAlive(rigId, nodeId, { shipped }) })
     .then((changed) => { if (changed.length) console.log(`keep-alive: ${changed.length} seat(s) now follow their spec's keep_alive`); })
     .catch(() => { /* never affects the start */ });
 

@@ -47,7 +47,7 @@ export async function reportKeepAliveExhausted(
     body: [
       `${seat} stopped, and OpenRig's automatic recovery didn't bring it back (${tried}${incident.lastError ? `; the last: ${incident.lastError}` : ""}).`,
       `OpenRig won't try again on its own, and it never starts it on a fresh conversation. Run rig seat status ${seat}: it shows the seat's state and the steps that bring it back on its own conversation.`,
-      "This item closes itself when the seat is started or stopped.",
+      "This item closes itself when the seat is started or stopped. If you remove the seat, archive its rig or turn its keep_alive off instead, close this item yourself.",
     ].join("\n\n"),
   });
   return qitemId;

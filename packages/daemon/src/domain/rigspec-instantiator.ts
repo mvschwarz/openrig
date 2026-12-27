@@ -3,6 +3,7 @@ import { resourceDirectoryPath } from "./resource-directory-name.js";
 import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
 import { memberPoolBlock, storedPoolAdvisories } from "./seat-pool-spec.js";
+import { shippedSpecRootOnRunningInstall } from "./builtin-startup-files.js";
 import nodePath from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { effortPrecedence, readSeatEffort } from "./seat-effort.js";
@@ -2665,24 +2666,29 @@ export class PodRigInstantiator {
 
   /** The keep_alive this seat's spec declares now: the member's own authored value (the recipe keeps it current),
    *  else its profile's, else its agent spec's, read from disk now. A launch from the recipe carries the stored value instead
-   *  (persistedMember), so this is how a changed declaration reaches an existing seat. `withinRoot`: only a seat whose rig was
-   *  created from specs under that folder (OpenRig's own shipped kit); any other reads null. Null too for a terminal seat (its
-   *  keep_alive is its member's own) and when the spec can't be resolved. */
-  async seatDeclaredKeepAlive(rigId: string, nodeId: string, opts: { withinRoot?: string } = {}): Promise<boolean | null> {
+   *  (persistedMember), so this is how a changed declaration reaches an existing seat.
+   *  `shipped`: only a seat whose rig was created from that folder of OpenRig's shipped specs (the kernel), from this install
+   *  or an earlier one; its spec is then read from the running install's copy (shippedSpecRootOnRunningInstall), as a
+   *  launch after an upgrade would. Any other seat reads null, checked from its recipe before anything else is read.
+   *  Null too for a terminal seat (its keep_alive is its member's own) and when the spec can't be resolved. */
+  async seatDeclaredKeepAlive(rigId: string, nodeId: string, opts: { shipped?: { specsRoot: string; folder: string } } = {}): Promise<boolean | null> {
+    let rigRoot: string | undefined;
+    if (opts.shipped) {
+      const stored = this.deps.rigRepo.getNodeLaunchRecipe(nodeId)?.rigRoot;
+      const running = stored ? shippedSpecRootOnRunningInstall(stored, opts.shipped.specsRoot, (p) => this.deps.fsOps.exists(p)) : null;
+      const relative = running ? nodePath.relative(nodePath.resolve(opts.shipped.specsRoot, opts.shipped.folder), running) : null;
+      if (relative === null || relative.startsWith("..") || nodePath.isAbsolute(relative)) return null;
+      rigRoot = running!;
+    }
     const node = this.deps.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === nodeId);
     if (!node || !node.runtime || node.runtime === "terminal") return null;
-    if (opts.withinRoot !== undefined) {
-      const rigRoot = this.deps.rigRepo.getNodeLaunchRecipe(nodeId)?.rigRoot;
-      const relative = rigRoot ? nodePath.relative(nodePath.resolve(opts.withinRoot), nodePath.resolve(rigRoot)) : null;
-      if (relative === null || relative.startsWith("..") || nodePath.isAbsolute(relative)) return null;
-    }
-    const resolved = await this.resolvePersistedSeatConfig(rigId, nodeId, "current", { authoredKeepAlive: true });
+    const resolved = await this.resolvePersistedSeatConfig(rigId, nodeId, "current", { authoredKeepAlive: true, ...(rigRoot ? { rigRoot } : {}) });
     return resolved.ok ? resolved.config.keepAlive === true : null;
   }
 
   /** Resolve the saved launch recipe against the current spec for skills, Claude fragments and continuity. */
   private async resolvePersistedSeatConfig(rigId: string, nodeId: string, runtimeSource: "recipe" | "current" = "recipe",
-    opts: { authoredKeepAlive?: boolean } = {}) {
+    opts: { authoredKeepAlive?: boolean; rigRoot?: string } = {}) {
     const node = this.deps.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === nodeId);
     if (!node) return { ok: false as const, reason: `node ${nodeId} not found` };
     const recipe = this.deps.rigRepo.getNodeLaunchRecipe(nodeId);
@@ -2693,10 +2699,12 @@ export class PodRigInstantiator {
     if (runtimeSource === "current" && node.runtime !== null) member.runtime = node.runtime;
     // The member's own declaration, as authored (the recipe keeps it current), not the stored resolved value.
     if (opts.authoredKeepAlive) member.keepAlive = context.member.keepAlive;
-    const resolved = resolveAgentRef(member.agentRef, recipe.rigRoot, this.deps.fsOps);
+    // `rigRoot`: the same spec folder in the running install, for a seat of the shipped kit created by an earlier one.
+    const rigRoot = opts.rigRoot ?? recipe.rigRoot;
+    const resolved = resolveAgentRef(member.agentRef, rigRoot, this.deps.fsOps);
     if (!resolved.ok) return { ok: false as const, reason: resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error };
     const config = await resolveNodeConfigAsync({ baseSpec: resolved.resolved, importedSpecs: resolved.imports, collisions: resolved.collisions,
-      profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod, rig: recipe.rigSpec,
+      profileName: member.profile, specRoot: rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod, rig: recipe.rigSpec,
       skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext() }).catch(failedLaunchResolution);
     if (!config.ok) return { ok: false as const, reason: config.errors.join("; ") };
     return { ok: true as const, config: config.config, collisions: resolved.collisions };

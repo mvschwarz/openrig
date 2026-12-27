@@ -111,6 +111,8 @@ describe("the person's Needs-you item when recovery runs out", () => {
     expect(body).toContain("rig seat status operator-agent@kernel");
     expect(body).toContain("won't try again on its own");
     expect(body).toContain("never starts it on a fresh conversation");
+    // The incident ends (and the item with it) only while the seat is still supervised; otherwise the person closes it.
+    expect(body).toContain("If you remove the seat, archive its rig or turn its keep_alive off instead, close this item yourself.");
     expect(body).not.toMatch(/still reading|still working/i);
     // A later tick, or a restart, finds it: one item per incident.
     expect(await reportKeepAliveExhausted(db, queue as never, incident(), { person: () => "mike@external" })).toBe(id);
