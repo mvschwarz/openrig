@@ -3362,6 +3362,76 @@ describe("StartupOrchestrator", () => {
     });
   });
 
+  // An agent that has exited to its shell would get startup input as shell commands. With tmux naming a shell in front and
+  // the pane's own shell proven idle there, nothing is typed and the input is held with the reason. Anything short of that
+  // proof types as before.
+  describe("startup input to an agent that has exited to its shell", () => {
+    const init = { pid: 1, ppid: 0, pgid: 1, tpgid: -1, executableName: "systemd", command: "/sbin/init", startedAt: "Sat Jan  1 11:00:00 2000" };
+    const shell = (foreground = 4242) => ({ pid: 4242, ppid: 1, pgid: 4242, tpgid: foreground, executableName: "bash", command: "-bash",
+      startedAt: "Sat Jan  1 12:00:00 2000" });
+    const job = { pid: 4300, ppid: 4242, pgid: 4300, tpgid: 4300, executableName: "vim", command: "vim notes.md", startedAt: "Sat Jan  1 12:01:00 2000" };
+    const roleFile: ResolvedStartupFile = { path: "role.md", absolutePath: "/fixture/role.md", ownerRoot: "/fixture", deliveryHint: "send_text",
+      required: true, appliesOn: ["fresh_start", "restore"] };
+    function start(runtime: string, paneCommand: string, listProcesses: () => Promise<unknown[]>, overrides: Partial<StartupInput> = {}) {
+      const seed = seedSession();
+      const target = mockTmux({ getPaneCommand: vi.fn(async () => paneCommand) });
+      const adapter = mockAdapter({ runtime, launchHarness: vi.fn(async () => ({ ok: true as const,
+        ...(runtime === "codex" ? { resumeToken: "fresh-token", resumeType: "codex_id" } : {}) })) });
+      const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: target,
+        readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+        sleep: async () => {}, listProcesses: listProcesses as never });
+      return { target, adapter, result: orchestrator.startNode(makeInput(seed, { adapter, startupActions: [makeIdentityAction()], ...overrides })) };
+    }
+    const errorsOf = (result: StartupResult) => (result.ok ? [] : result.errors).join(" ");
+
+    it.each(["codex", "claude-code"])("%s: the startup input isn't typed into the shell; it's held with the reason", async (runtime) => {
+      const { target, result } = start(runtime, "bash", async () => [init, shell()]);
+      const started = await result;
+      expect(target.sendText).not.toHaveBeenCalled();
+      expect(target.sendKeys).not.toHaveBeenCalled();
+      expect(started.ok).toBe(false);
+      expect(errorsOf(started)).toContain(`The ${runtime} agent in r01-impl has exited to its shell, so this startup input wasn't typed`);
+    });
+
+    it("startup files a Codex adapter types itself aren't handed to it, and the start needs attention", async () => {
+      const { target, adapter, result } = start("codex", "bash", async () => [init, shell()], { resolvedStartupFiles: [roleFile], startupActions: [] });
+      const started = await result;
+      // Only the filesystem deliveries before the launch reach the adapter; the file it would type doesn't.
+      expect(vi.mocked(adapter.deliverStartup).mock.calls.filter(([files]) => files.some((file) => file.path === "role.md"))).toEqual([]);
+      expect(target.sendText).not.toHaveBeenCalled();
+      expect(started).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(errorsOf(started)).toContain("The codex agent in r01-impl has exited to its shell");
+    });
+
+    it("an agent in front still gets its startup input", async () => {
+      const codex = { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "codex", command: "codex", argv: ["codex"],
+        startedAt: "Sat Jan  1 12:00:00 2000" };
+      const { target, result } = start("codex", "codex", async () => [init, codex]);
+      expect(await result).toMatchObject({ ok: true });
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining("dev-impl@test-rig"));
+    });
+
+    it("a shell running a job in front still gets its startup input (no proof the agent is gone)", async () => {
+      // No Codex runs here, so the start's own runtime check at its end still fails; only the typing is in question.
+      const { target, result } = start("codex", "bash", async () => [init, shell(4300), job]);
+      expect(errorsOf(await result)).not.toContain("has exited to its shell");
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining("dev-impl@test-rig"));
+    });
+
+    it("a process table that can't be read still types as before", async () => {
+      const { target, result } = start("codex", "bash", async () => { throw new Error("fixture: ps unavailable"); });
+      expect(await result).toMatchObject({ ok: true });
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining("dev-impl@test-rig"));
+    });
+
+    it("a terminal seat's shell is its runtime: its startup text is typed there as before", async () => {
+      const { target, result } = start("terminal", "bash", async () => [init, shell()],
+        { startupActions: [makeAction({ type: "send_text", value: "npm run dev" })] });
+      expect(await result).toMatchObject({ ok: true });
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", "npm run dev");
+    });
+  });
+
   describe.each(["fresh", "fresh-fallback"] as const)("%s lean proof boundary", (mode) => {
     const launchInput = mode === "fresh-fallback"
       ? { isRestore: true, resumeToken: "stale-token", allowFreshFallback: true }

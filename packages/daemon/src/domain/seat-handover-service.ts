@@ -50,7 +50,7 @@ import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, sea
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
 import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
-import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyAgentExitedToShell, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
@@ -2295,6 +2295,10 @@ export class SeatHandoverService {
   /** All handover input uses the runtime's receipt when available, including the post-commit notice. */
   private async sendInteractiveText(successorSession: string, packet: string, runtime: string | null): Promise<RestorePacketDelivery> {
     let received: ReturnType<NonNullable<RuntimeAdapter["prepareInput"]>> | undefined;
+    // A successor agent that has exited to its shell would get this text as shell commands. When that's seen, nothing is typed.
+    if (runtime !== "terminal" && await verifyAgentExitedToShell({ target: successorSession, tmux: this.tmuxAdapter, listProcesses: this.listProcesses })) {
+      return { ok: false, message: `The ${runtime ?? "seat's"} agent in ${successorSession} has exited to its shell, so nothing was typed (the shell would run it as commands).` };
+    }
     if (runtime === "omp-tui") {
       try {
         const adapter = this.runtimeAdapters["omp-tui"];

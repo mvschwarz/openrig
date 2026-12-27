@@ -35,7 +35,7 @@ import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyAgentExitedToShell, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runningClaudeFile, versionOfRunningFile } from "./claude-launch-record.js";
@@ -1300,6 +1300,10 @@ export class StartupOrchestrator {
           const failure = await this.sendInteractiveText(deliveryInput, content, "post_launch_file");
           if (failure) throw new Error(failure.error);
         } : undefined;
+        // An adapter that types its own files makes no check per file, so the same check runs once before it starts.
+        if (!checkedSend && !input.adapter.environment && await this.holdForExitedAgent(deliveryInput)) {
+          return this.fail(deliveryInput, "attention_required", [deliveryInput.inputDeliveryFailure!], undefined, false, undefined, false, "post_launch_files", true);
+        }
         const deliveryResult = await input.adapter.deliverStartup(postLaunchFiles, input.binding, checkedSend);
         warnings.push(...(deliveryResult.warnings ?? []));
         if (deliveryInput.inputDeliveryFailure) {
@@ -1989,6 +1993,18 @@ export class StartupOrchestrator {
     return "accepted";
   }
 
+  /** An agent that has exited to its shell would get startup input as shell commands (#142). When that's seen, this input
+   *  and every later one are held with the reason, as after a failed input, and nothing is typed. A terminal seat's shell
+   *  is its runtime, and a pane that can't be read is typed into as before. */
+  private async holdForExitedAgent(input: StartupDeliveryInput): Promise<StartupSendFailure | null> {
+    const session = input.binding.tmuxSession;
+    if (!session || input.adapter.runtime === "terminal" || !await verifyAgentExitedToShell({ target: input.binding.tmuxPane ?? session,
+      tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) })) return null;
+    input.heldInputs = (input.heldInputs ?? 0) + 1;
+    input.inputDeliveryFailure = `The ${input.adapter.runtime} agent in ${session} has exited to its shell, so this startup input wasn't typed: the shell would run it as commands. Check the pane with rig capture ${session}.`;
+    return { error: input.inputDeliveryFailure };
+  }
+
   private async sendInteractiveText(
     input: StartupDeliveryInput,
     text: string,
@@ -2019,6 +2035,8 @@ export class StartupOrchestrator {
       await waitForClaudeInputBox(() => this.tmuxAdapter.capturePaneScreen(firstPane), this.sleep);
     }
     if (skipPaste?.()) return null;
+    const exited = await this.holdForExitedAgent(input);
+    if (exited) return exited;
     input.sendOrder = sendOrder;
     input.lastSubmissionConfirmed = false;
     input.lastSubmissionUnconfirmedReason = undefined;
