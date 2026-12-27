@@ -53,16 +53,19 @@ export function resolveSeatRef(db: Database.Database, seat: string, rig?: string
   // When a session name carries `@<rig>`, resolve against that rig's newest live generation first so an older unarchived rig's
   // stored session row cannot shadow a newly created seat with no session row yet. Nothing after `@` (`missing@`) names no rig (I1LoC).
   const at = seat.lastIndexOf("@");
-  if (at > 0 && at < seat.length - 1) {
-    const scoped = resolveSeatRef(db, seat, seat.slice(at + 1));
+  const rigSuffix = at > 0 && at < seat.length - 1 ? seat.slice(at + 1) : null;
+  if (rigSuffix) {
+    const scoped = resolveSeatRef(db, seat, rigSuffix);
     if (scoped) return scoped;
   }
   // Otherwise look up the stored session name across live rigs (adopted seats keep their original name, #5439), newest rig first.
+  // If `@<rig>` already resolved to a live rig name and missed there, do not fall back into an older shadowed generation of that rig.
+  const shadowedRigName = rigSuffix && rigIdOf(db, rigSuffix) ? rigSuffix : null;
   try {
     const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
       FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
-      WHERE s.session_name = ? AND r.archived_at IS NULL
-      ORDER BY r.created_at DESC, r.rowid DESC, s.rowid DESC LIMIT 1`).get(seat) as { rigId: string; logicalId: string } | undefined;
+      WHERE s.session_name = ? AND r.archived_at IS NULL AND (? IS NULL OR r.name != ?)
+      ORDER BY r.created_at DESC, r.rowid DESC, s.rowid DESC LIMIT 1`).get(seat, shadowedRigName, shadowedRigName) as { rigId: string; logicalId: string } | undefined;
     if (stored) return stored;
   } catch { /* a database without sessions */ }
   return null;

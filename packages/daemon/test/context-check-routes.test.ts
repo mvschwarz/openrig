@@ -203,7 +203,10 @@ describe("/api/context", () => {
     expect(await explicitOldCheck.json()).toMatchObject({ rig: { id: oldRigId, name: "acme" }, counts: { gaps: 1 } });
 
     // When two unarchived rigs share the same name (e.g., after unarchiving an older generation) even with equal created_at,
-    // both name and unqualified session lookups resolve the newest generation rather than an older rig's stored session row.
+    // both name and unqualified session lookups resolve the newest generation rather than an older rig's stored session row,
+    // and a seat removed in the newer generation does not leak through from the shadowed older generation.
+    const oldOnlyNode = repo.addNode(oldRigId, "legacy.ops", { runtime: "claude-code", cwd: path.join(root, "work", "legacy-ops") });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-old-only', ?, 'legacy-ops@acme', 'exited')").run(oldOnlyNode.id);
     repo.unarchiveRig(oldRigId);
     db.prepare("UPDATE rigs SET created_at = '2026-12-27 12:00:00' WHERE id IN (?, ?)").run(oldRigId, liveRigId);
     const twoUnarchivedCheck = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme" }), headers: { "content-type": "application/json" } });
@@ -212,6 +215,8 @@ describe("/api/context", () => {
     const twoUnarchivedSeat = await app.request("/api/context/seat?seat=dev1-impl@acme");
     expect(twoUnarchivedSeat.status).toBe(200);
     expect(((await twoUnarchivedSeat.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId: liveRigId, logicalId: "dev1.impl" });
+    expect((await app.request("/api/context/seat?seat=legacy-ops@acme")).status).toBe(404);
+    expect((await app.request(`/api/context/seat?seat=legacy-ops@acme&rig=${encodeURIComponent(oldRigId)}`)).status).toBe(200);
 
     // An archived-only rig is 404 by name or unqualified session, but reachable by explicit id.
     const retiredId = repo.createRig("retired").id;
