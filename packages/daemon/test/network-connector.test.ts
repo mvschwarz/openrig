@@ -317,7 +317,7 @@ describe("network connector", () => {
   let db: Database.Database;
   let home: string;
   let repo: QueueRepository;
-  /** The queue's event bus, for a writer that joins its notify envelope (Research desk's). */
+  /** The queue's event bus, for a writer that joins its notify envelope (Mission Control's). */
   let bus: EventBus;
   let bindings: NetworkBindingStore;
   let hub: FakeHub;
