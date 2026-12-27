@@ -1,0 +1,102 @@
+// Turn on an app the Studio already ships: what it ships and whether each is on (in both studio.json's apps and profileKeep), and the
+// write that turns one on (both lists, nothing else), which index.ts makes with the Studio stopped before starting it again.
+import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { readStudioConfig, shippedStudioApp, shippedStudioApps, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
+import { runtimeReport } from "../src/domain/studio-install-app.js";
+
+const dirs: string[] = [];
+afterEach(() => { while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true }); });
+const writeJson = (file: string, value: unknown) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
+const readJson = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
+
+/** A Studio whose installed release ships `apps` (folder -> app.json), with studio.json `config`. */
+function studio(apps: Record<string, unknown>, config: Record<string, unknown>): string {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-studio-enable-"));
+  dirs.push(workspace);
+  for (const [dir, manifest] of Object.entries(apps)) writeJson(path.join(workspace, ".studio-release", "current", "studioApps", "apps", dir, "app.json"), manifest);
+  writeJson(path.join(workspace, "studio.json"), config);
+  return workspace;
+}
+const SHIPPED = { observatory: { id: "observatory", name: "Observatory" }, notes: { id: "notes", name: "Notes" }, files: { id: "files", name: "Files" },
+  accounts: { id: "accounts", name: "Sign-ins" } };   // Studio's own Sign-ins page's app: enabled, never kept, never offered
+const BASE = { appsRoot: "/release/apps", apps: ["files", "accounts"], profileKeep: ["files"], roots: { project: "/work" }, chatSeats: [] };
+
+describe("shippedStudioApps", () => {
+  it("lists what the release ships; an app is on only when studio.json has it in both apps and profileKeep", () => {
+    const workspace = studio(SHIPPED, { ...BASE, apps: [...BASE.apps, "notes"] });
+    expect(shippedStudioApps(workspace)).toEqual([
+      { id: "files", name: "Files", on: true },
+      { id: "notes", name: "Notes", on: false },   // enabled, not kept: Studio's Apps doesn't list it
+      { id: "observatory", name: "Observatory", on: false },
+    ]);
+  });
+  it("never offers Studio's own Sign-ins app (enabled for Studio's own page, never listed in Apps)", () => {
+    const workspace = studio(SHIPPED, BASE);
+    expect(shippedStudioApps(workspace)!.map((a) => a.id)).not.toContain("accounts");
+    expect(() => shippedStudioApp(workspace, "accounts")).toThrow(StudioAppNotShipped);
+  });
+  it("is null for a Studio with no installed release", () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-studio-bare-")); dirs.push(workspace);
+    expect(shippedStudioApps(workspace)).toBeNull();
+  });
+});
+
+describe("shippedStudioApp", () => {
+  it("refuses an id the release doesn't ship, naming the ones it does; says so plainly with no release", () => {
+    const workspace = studio(SHIPPED, BASE);
+    expect(() => shippedStudioApp(workspace, "herdr")).toThrow(StudioAppNotShipped);
+    expect(() => shippedStudioApp(workspace, "herdr")).toThrow("This Studio doesn't ship an app called herdr. It ships: files, notes, observatory.");
+    expect(shippedStudioApp(workspace, "observatory")).toEqual({ id: "observatory", name: "Observatory", on: false });
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-studio-bare-")); dirs.push(bare);
+    expect(() => shippedStudioApp(bare, "observatory")).toThrow("This Studio has no installed release, so it ships no apps to turn on.");
+  });
+});
+
+describe("turnOnInStudioConfig", () => {
+  it("adds the id to apps and profileKeep, each only where missing; every other key and both lists' order kept", () => {
+    const workspace = studio(SHIPPED, { ...BASE, apps: [...BASE.apps, "observatory"] });
+    expect(turnOnInStudioConfig(workspace, "observatory")).toBe(true);
+    expect(readJson(path.join(workspace, "studio.json"))).toEqual({ ...BASE, apps: ["files", "accounts", "observatory"], profileKeep: ["files", "observatory"] });
+    expect(shippedStudioApp(workspace, "observatory").on).toBe(true);
+    expect(turnOnInStudioConfig(workspace, "observatory")).toBe(false);
+  });
+  it("keeps the file's mode and a symlinked file a link, leaving no temporary file", () => {
+    const workspace = studio(SHIPPED, BASE);
+    const real = path.join(workspace, "real-studio.json"); fs.renameSync(path.join(workspace, "studio.json"), real);
+    fs.chmodSync(real, 0o600); fs.symlinkSync(real, path.join(workspace, "studio.json"));
+    turnOnInStudioConfig(workspace, "observatory");
+    expect(fs.lstatSync(path.join(workspace, "studio.json")).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(real).mode & 0o777).toBe(0o600);
+    expect(readJson(real).profileKeep).toEqual(["files", "observatory"]);
+    expect(fs.readdirSync(workspace).filter((f) => f.includes(".tmp"))).toEqual([]);
+  });
+  it("a settings file that isn't an object, or lists that aren't lists, is refused with nothing changed", () => {
+    const workspace = studio(SHIPPED, { ...BASE, profileKeep: "files" });
+    const before = fs.readFileSync(path.join(workspace, "studio.json"), "utf8");
+    expect(() => turnOnInStudioConfig(workspace, "observatory")).toThrow("studio.json's profileKeep isn't a list, so nothing was changed.");
+    expect(fs.readFileSync(path.join(workspace, "studio.json"), "utf8")).toBe(before);
+    fs.writeFileSync(path.join(workspace, "studio.json"), "[]");
+    expect(() => turnOnInStudioConfig(workspace, "observatory")).toThrow("studio.json isn't a settings object, so nothing was changed.");
+    // A file that doesn't parse is named in plain words (not the parser's raw error), checked before the Studio is stopped.
+    fs.writeFileSync(path.join(workspace, "studio.json"), "{ not json");
+    expect(() => readStudioConfig(workspace)).toThrow("studio.json couldn't be read as settings, so nothing was changed.");
+    expect(() => turnOnInStudioConfig(workspace, "observatory")).toThrow("studio.json couldn't be read as settings, so nothing was changed.");
+  });
+});
+
+describe("runtimeReport after a restart", () => {
+  it("takes only a report the runtime wrote since the restart began; an older one, even 'active', is pending", async () => {
+    const workspace = studio(SHIPPED, BASE);
+    writeJson(path.join(workspace, ".studio-release", "extensions.json"), { marker: "m-1" });
+    writeJson(path.join(workspace, ".runtime", "extensions-status.json"), { marker: "m-1", state: "active", at: "2026-12-27T20:00:00.000Z" });
+    const noSleep = async () => {};
+    expect(await runtimeReport({ workspace, id: "observatory", waitMs: 0, pollMs: 250, sleep: noSleep, since: Date.parse("2026-12-27T20:00:05Z") }))
+      .toEqual({ state: "pending" });
+    writeJson(path.join(workspace, ".runtime", "extensions-status.json"), { marker: "m-1", state: "active", at: "2026-12-27T20:00:09.000Z" });
+    expect(await runtimeReport({ workspace, id: "observatory", waitMs: 0, pollMs: 250, sleep: noSleep, since: Date.parse("2026-12-27T20:00:05Z") }))
+      .toEqual({ state: "active" });
+  });
+});

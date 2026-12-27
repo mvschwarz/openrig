@@ -141,6 +141,7 @@ async function openClassicUi(overrideUrl: string | undefined, opts: { print?: bo
 
 /** The install route's refusals: the app or its folders were refused and nothing was added. */
 const INSTALL_REFUSALS = new Set(["app_refused", "invalid_app_source"]);
+const ENABLE_REFUSALS = new Set(["app_not_shipped", "invalid_app_id"]);
 
 export function uiCommand(depsOverride?: UiDeps): Command {
   const cmd = new Command("ui").description("UI commands");
@@ -265,6 +266,73 @@ export function uiCommand(depsOverride?: UiDeps): Command {
         // say "refused" (nothing was added); an app copied but not enabled says "partial"; any other failure, a stopped installer included, "unknown".
         // An app copied but not enabled says "partial": its files are in the Studio.
         if (options.json) console.log(JSON.stringify({ state: code && INSTALL_REFUSALS.has(code) ? "refused" : code === "app_partly_added" ? "partial" : "unknown", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
+        else console.error(message);
+        process.exitCode = 1;
+      }
+    });
+
+  // Turn on an app the Studio already ships (Observatory and Herdr ship off): the daemon restarts the Studio with it on (an app that
+  // brings a provider only starts with the Studio), and the answer is the Studio's report on it, as install-app's is.
+  cmd.command("enable-app <id>")
+    .description("Turn on an app this Studio already ships (see rig ui apps); Studio restarts for a moment")
+    .option("--json", "Print the result as JSON")
+    .action(async (id: string, options: { json?: boolean }) => {
+      const deps = getDeps();
+      const status = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(status, { json: options.json })) return;
+      try {
+        const client = new DaemonClient(getDaemonUrl(status));
+        await client.assertLocalOwner();
+        const response = await client.post<{ id?: string; name?: string; state?: "active" | "failed" | "pending"; error?: string; missing?: string[]; already?: boolean; message?: string }>(
+          "/api/studio/apps/enable", { id }, { headers: operatorAuthHeaders(), timeoutMs: 180_000 });
+        const data = response.data;
+        if (response.status !== 200 || !data?.state) {
+          throw Object.assign(new Error(data?.message ?? `Turning the app on returned HTTP ${response.status}`), { status: response.status, code: data?.error });
+        }
+        if (options.json) console.log(JSON.stringify(data));
+        else if (data.already && data.state !== "failed") console.log(`${data.name} is already on in Studio's Apps.`);
+        else if (data.state === "active") console.log(`${data.name} is on in Studio's Apps. Studio restarted to start it; open pages reconnect by themselves.`);
+        else if (data.state === "failed") console.log(`${data.name} was turned on but didn't start: ${data.error ?? "the Studio gave no reason"}`
+          + (data.missing?.length ? ` (missing: ${data.missing.join(", ")})` : "") + ".");
+        else console.log(`${data.name} is on, and Studio restarted, but it hasn't reported on the app yet. Open Apps in a moment.`);
+        if (data.state === "failed") process.exitCode = 1;
+      } catch (error) {
+        if (options.json && renderCaughtTransportError(error, true)) { process.exitCode = 1; return; }
+        const message = error instanceof Error ? error.message : String(error);
+        const { status, code } = (error ?? {}) as { status?: number; code?: string };
+        // --json: one JSON line either way. Only the daemon's own refusals (nothing was changed) say "refused"; anything else, "unknown".
+        if (options.json) console.log(JSON.stringify({ state: code && ENABLE_REFUSALS.has(code) ? "refused" : "unknown", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
+        else console.error(message);
+        process.exitCode = 1;
+      }
+    });
+
+  // The apps this Studio's installed release ships, each on or off: what enable-app takes.
+  cmd.command("apps")
+    .description("List the apps this Studio ships, and whether each is on")
+    .option("--json", "Print the list as JSON")
+    .action(async (options: { json?: boolean }) => {
+      const deps = getDeps();
+      const status = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(status, { json: options.json })) return;
+      try {
+        const client = new DaemonClient(getDaemonUrl(status));
+        await client.assertLocalOwner();
+        const response = await client.get<{ apps?: Array<{ id: string; name: string; on: boolean }>; error?: string; message?: string }>(
+          "/api/studio/apps/shipped", { headers: operatorAuthHeaders() });
+        const data = response.data;
+        if (response.status !== 200 || !Array.isArray(data?.apps)) {
+          throw Object.assign(new Error(data?.message ?? `Listing the apps returned HTTP ${response.status}`), { status: response.status, code: data?.error });
+        }
+        if (options.json) { console.log(JSON.stringify({ apps: data.apps })); return; }
+        const width = Math.max(2, ...data.apps.map((a) => a.id.length)), nameWidth = Math.max(4, ...data.apps.map((a) => a.name.length));
+        for (const a of data.apps) console.log(`${a.id.padEnd(width)}  ${a.name.padEnd(nameWidth)}  ${a.on ? "on" : "off"}`);
+        if (data.apps.some((a) => !a.on)) console.log("\nTurn one on with: rig ui enable-app <id>");
+      } catch (error) {
+        if (options.json && renderCaughtTransportError(error, true)) { process.exitCode = 1; return; }
+        const message = error instanceof Error ? error.message : String(error);
+        const { status, code } = (error ?? {}) as { status?: number; code?: string };
+        if (options.json) console.log(JSON.stringify({ state: "unknown", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
         else console.error(message);
         process.exitCode = 1;
       }

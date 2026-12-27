@@ -399,6 +399,11 @@ export interface AppDeps {
   /** Addresses already used by the running Studio; health exposes only its UI, never preview slots. */
   studioServed?: () => ServedOrigins;
   disableStudioExtension?: (kind: "app" | "provider", id: string) => Promise<{ archived: string; ready: boolean; url?: string }>;
+  /** The apps the installed Studio release ships, each on or off (domain/studio-enable-app.ts); null with no installed release. */
+  shippedStudioApps?: () => import("./domain/studio-enable-app.js").ShippedApp[] | null;
+  /** Turn on an app the Studio ships (domain/studio-enable-app.ts): resolves once it's checked (rejects on a refusal: nothing changed) with
+   *  the app and `done`, the Studio's restart with it on, and the runtime's report on it. */
+  enableStudioApp?: (id: string, opts?: { startAfterMs?: number }) => Promise<{ app: import("./domain/studio-enable-app.js").ShippedApp; done: Promise<import("./domain/studio-enable-app.js").StudioAppEnable> }>;
   /** Add an app to the running Studio (domain/studio-install-app.ts): its own SDK installer, then the runtime's report. */
   installStudioApp?: (source: string, opts?: { provider?: string; replace?: boolean }) => Promise<import("./domain/studio-install-app.js").StudioAppInstall>;
   /** This machine's own extra names for the /api browser boundary (createDaemon wires the
@@ -1057,6 +1062,37 @@ export function createApp(deps: AppDeps): Hono {
         if ((error as Error)?.name === "StudioAppPartial") return c.json({ error: "app_partly_added", message: (error as Error).message }, 409);
         return c.json({ error: "studio_app_install_failed", message: error instanceof Error ? error.message : String(error) }, 500);
       }
+    });
+
+  // The apps this Studio's installed release ships, each on or off. The owner's own token, as install.
+  app.get("/api/studio/apps/shipped",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), c => {
+      if (!deps.shippedStudioApps) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
+      const apps = deps.shippedStudioApps();
+      return apps ? c.json({ apps }) : c.json({ error: "no_studio_release", message: "This Studio has no installed release, so it ships no apps to turn on." }, 409);
+    });
+
+  // Turn on an app the Studio ships: { id } waits for the Studio's restart and answers its report; { id, wait: false } answers 202 as soon
+  // as it's checked (the Studio host asks this way: it restarts with the Studio, so it can't wait). The owner's own token, as install.
+  app.post("/api/studio/apps/enable",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+      const body = await c.req.json().catch(() => null) as { id?: unknown; wait?: unknown } | null;
+      const id = typeof body?.id === "string" ? body.id : "";
+      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(id)) return c.json({ error: "invalid_app_id", message: "Give the app's id, as `rig ui apps` lists it." }, 400);
+      if (body && "wait" in body && typeof body.wait !== "boolean") return c.json({ error: "invalid_request", message: "wait is true or false." }, 400);
+      if (!deps.enableStudioApp) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
+      const failed = (error: unknown) => (error as Error)?.name === "StudioAppNotShipped"
+        ? c.json({ error: "app_not_shipped", message: (error as Error).message }, 404)
+        : c.json({ error: "studio_app_enable_failed", message: error instanceof Error ? error.message : String(error) }, 500);
+      let started;
+      try { started = await deps.enableStudioApp(id, body?.wait === false ? { startAfterMs: 1_000 } : undefined); } catch (error) { return failed(error); }
+      if (body?.wait === false) {
+        started.done.catch((error) => console.error(`[studio] turning on ${id}:`, error instanceof Error ? error.message : error));
+        // Already on: the runtime's own report (immediate: it doesn't wait), so an app that's on but failing says so.
+        if (started.app.on) { try { return c.json(await started.done); } catch (error) { return failed(error); } }
+        return c.json({ id, name: started.app.name, state: "restarting" }, 202);
+      }
+      try { return c.json(await started.done); } catch (error) { return failed(error); }
     });
 
   app.route("/api/rigs/:rigId/delivery-drain", rigDeliveryDrainRoutes);

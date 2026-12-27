@@ -290,6 +290,69 @@ describe("web UI default off (ui.enabled)", () => {
     expect(await partial.json()).toEqual({ error: "app_partly_added", message: "The app was installed but could not be enabled." });
   });
 
+  it("lists the apps the Studio ships and turns one on, with the owner's token, passing only a plain id", async () => {
+    const deps = fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN }); const app = createApp(deps);
+    const seen: string[] = [];
+    deps.shippedStudioApps = () => [{ id: "files", name: "Files", on: true }, { id: "observatory", name: "Observatory", on: false }];
+    let restarted: (v: { id: string; name: string; state: "active" }) => void = () => {};
+    const asked: unknown[] = [];
+    deps.enableStudioApp = async (id, opts) => { seen.push(id); asked.push(opts); return { app: { id, name: "Observatory", on: false }, done: new Promise((resolve) => { restarted = resolve; }) }; };
+    const auth = { Authorization: `Bearer ${TOKEN}` };
+    expect((await app.request("http://127.0.0.1/api/studio/apps/shipped")).status).toBe(401);
+    const listed = await app.request("http://127.0.0.1/api/studio/apps/shipped", { headers: auth });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({ apps: [{ id: "files", name: "Files", on: true }, { id: "observatory", name: "Observatory", on: false }] });
+    const post = (body: unknown, withAuth = true) => app.request("http://127.0.0.1/api/studio/apps/enable", { method: "POST",
+      headers: { "content-type": "application/json", ...(withAuth ? auth : {}) }, body: JSON.stringify(body) });
+    expect((await post({ id: "observatory" }, false)).status).toBe(401);
+    for (const body of [{}, { id: "" }, { id: "../observatory" }, { id: "observatory/x" }, { id: 7 }, { id: "observatory", wait: "no" }]) {
+      const refused = await post(body);
+      expect(refused.status, JSON.stringify(body)).toBe(400);
+      expect(["invalid_app_id", "invalid_request"]).toContain((await refused.json()).error);
+    }
+    expect(seen).toEqual([]);
+    // The CLI's way: it waits for the Studio's restart and gets the runtime's report.
+    const waiting = post({ id: "observatory" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    restarted({ id: "observatory", name: "Observatory", state: "active" });
+    const on = await waiting;
+    expect(on.status).toBe(200);
+    expect(await on.json()).toEqual({ id: "observatory", name: "Observatory", state: "active" });
+    // The Studio host's way: 202 as soon as it's checked, since it restarts with the Studio.
+    const accepted = await post({ id: "observatory", wait: false });
+    expect(accepted.status).toBe(202);
+    expect(await accepted.json()).toEqual({ id: "observatory", name: "Observatory", state: "restarting" });
+    expect(seen).toEqual(["observatory", "observatory"]);
+    // The host's ask restarts a moment after it's answered, so the answer reaches the page before the host stops; the CLI's starts at once.
+    expect(asked).toEqual([undefined, { startAfterMs: 1_000 }]);
+    // Already on: the runtime's own report on it, even to a background ask (here it's on but failing), never an assumed "active".
+    const report = { id: "files", name: "Files", state: "failed" as const, error: "files: surface entry missing (files.html)", already: true as const };
+    deps.enableStudioApp = async (id) => ({ app: { id, name: "Files", on: true }, done: Promise.resolve(report) });
+    const already = await post({ id: "files", wait: false });
+    expect(already.status).toBe(200);
+    expect(await already.json()).toEqual(report);
+  });
+
+  it("turning an app on: an unconfigured Studio, one it doesn't ship, no installed release, and other failures", async () => {
+    const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
+    const post = () => app.request("http://127.0.0.1/api/studio/apps/enable", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "herdr" }) });
+    expect((await post()).status).toBe(503);
+    expect((await app.request("http://127.0.0.1/api/studio/apps/shipped")).status).toBe(503);
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("This Studio doesn't ship an app called herdr. It ships: files, observatory."), { name: "StudioAppNotShipped" }); };
+    const notShipped = await post();
+    expect(notShipped.status).toBe(404);
+    expect(await notShipped.json()).toEqual({ error: "app_not_shipped", message: "This Studio doesn't ship an app called herdr. It ships: files, observatory." });
+    deps.enableStudioApp = async (id) => ({ app: { id, name: "Herdr", on: false }, done: Promise.reject(new Error("studio.json's profileKeep isn't a list, so nothing was changed.")) });
+    const failed = await post();
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ error: "studio_app_enable_failed", message: "studio.json's profileKeep isn't a list, so nothing was changed." });
+    deps.shippedStudioApps = () => null;
+    const none = await app.request("http://127.0.0.1/api/studio/apps/shipped");
+    expect(none.status).toBe(409);
+    expect((await none.json()).error).toBe("no_studio_release");
+  });
+
   it("reports the owned Studio startup state while Core remains healthy", async () => {
     const deps = fixture({ webUiEnabled: true, studioEntry: { state: "starting" } });
     const app = createApp(deps);

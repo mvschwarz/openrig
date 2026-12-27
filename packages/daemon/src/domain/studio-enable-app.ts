@@ -1,0 +1,77 @@
+// Turn on an app the Studio already ships but has off (a release links Observatory, Herdr and others, and a Studio keeps them off until
+// someone turns one on; install-app refuses them, because their shared vendor folders and providers live outside the app folder).
+// A shipped app is on when studio.json lists it in `apps` (the SDK enables it) AND in `profileKeep` (Studio's Apps lists it; the host's
+// registeredApps leaves out a shipped app the profile doesn't keep). Turning one on adds it to both, with the Studio stopped, and starts
+// the Studio again: an app that brings a provider (Observatory does) can't be activated in a running SDK ("New provider is not registered
+// as an extension"), and its page 404s until the Studio starts again (a lane probe on SDK 0.9.0-pre.6). Core's own disable of an
+// extension stops and starts the Studio the same way; index.ts runs this behind that same repair queue.
+// "Ships" is what the installed release links: .studio-release/current/studioApps/apps/<folder>/app.json, by its id.
+import fs from "node:fs";
+import path from "node:path";
+
+export type ShippedApp = { id: string; name: string; on: boolean };
+export type StudioAppEnable = { id: string; name: string; state: "active" | "failed" | "pending"; error?: string; missing?: string[]; already?: true; url?: string };
+
+/** The release doesn't ship an app by that id: nothing was changed. */
+export class StudioAppNotShipped extends Error {
+  constructor(message: string) { super(message); this.name = "StudioAppNotShipped"; }
+}
+
+/** Shipped apps Studio uses for its own pages and never lists in Apps: "accounts" makes the SDK start the Sign-ins and 1Password providers
+ *  for Studio's own Sign-ins page (studio-local-composition.ts localStudioInitialConfig enables it and keeps it out of profileKeep). Never
+ *  offered to turn on: keeping it would list it in Apps. */
+const STUDIO_OWN_APPS = new Set(["accounts"]);
+const readJson = (file: string): any => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
+const list = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+
+/** Every app the installed release ships, by id, each on (in both apps and profileKeep) or off; null for a Studio with no installed release. */
+export function shippedStudioApps(workspace: string): ShippedApp[] | null {
+  const dir = path.join(workspace, ".studio-release", "current", "studioApps", "apps");
+  if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return null;
+  const config = readJson(path.join(workspace, "studio.json"));
+  const apps = new Set(list(config?.apps)), kept = new Set(list(config?.profileKeep));
+  const out: ShippedApp[] = [];
+  for (const folder of fs.readdirSync(dir).sort()) {
+    const manifest = readJson(path.join(dir, folder, "app.json"));
+    if (!manifest || typeof manifest.id !== "string" || !manifest.id || STUDIO_OWN_APPS.has(manifest.id)) continue;
+    out.push({ id: manifest.id, name: typeof manifest.name === "string" && manifest.name ? manifest.name : manifest.id, on: apps.has(manifest.id) && kept.has(manifest.id) });
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** The shipped app `id` (its name, and whether it's on already). Throws when there's no installed release, or StudioAppNotShipped. */
+export function shippedStudioApp(workspace: string, id: string): ShippedApp {
+  const shipped = shippedStudioApps(workspace);
+  if (!shipped) throw new Error("This Studio has no installed release, so it ships no apps to turn on.");
+  const app = shipped.find((a) => a.id === id);
+  if (!app) throw new StudioAppNotShipped(`This Studio doesn't ship an app called ${id}. It ships: ${shipped.map((a) => a.id).join(", ")}.`);
+  return app;
+}
+
+/** studio.json as the settings object a turn-on can change (apps and profileKeep lists, where present), or an Error in plain words. Read
+ *  before the Studio is stopped, so a file that can't be changed never costs a restart. */
+export function readStudioConfig(workspace: string): Record<string, unknown> {
+  let config: unknown;
+  try { config = JSON.parse(fs.readFileSync(path.join(workspace, "studio.json"), "utf8")); }
+  catch { throw new Error("studio.json couldn't be read as settings, so nothing was changed."); }
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("studio.json isn't a settings object, so nothing was changed.");
+  for (const key of ["apps", "profileKeep"]) if (key in config && !Array.isArray((config as Record<string, unknown>)[key])) throw new Error(`studio.json's ${key} isn't a list, so nothing was changed.`);
+  return config as Record<string, unknown>;
+}
+/** Add `id` to studio.json's apps and profileKeep, each only where it's missing; every other key, and the order of both lists, as they
+ *  were. The file is replaced whole (written beside its real target with its mode, then renamed onto it), so a reader never sees half of
+ *  it, a symlinked file stays a link, and an owner's 0600 stays 0600. Call it with the Studio stopped: the SDK reads apps at its start.
+ *  -> whether anything changed. */
+export function turnOnInStudioConfig(workspace: string, id: string): boolean {
+  const file = path.join(workspace, "studio.json"), config = readStudioConfig(workspace);
+  const apps = (config.apps ?? []) as unknown[], kept = (config.profileKeep ?? []) as unknown[];
+  if (apps.includes(id) && kept.includes(id)) return false;
+  const next = { ...config, apps: apps.includes(id) ? apps : [...apps, id], profileKeep: kept.includes(id) ? kept : [...kept, id] };
+  const target = fs.realpathSync(file), mode = fs.statSync(target).mode & 0o7777, tmp = `${target}.core-${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", { mode });
+    fs.chmodSync(tmp, mode);   // writeFileSync's mode is masked by the umask
+    fs.renameSync(tmp, target);
+  } catch (error) { fs.rmSync(tmp, { force: true }); throw error; }
+  return true;
+}

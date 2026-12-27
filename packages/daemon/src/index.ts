@@ -10,7 +10,8 @@ import { environmentFileRefusal, keepStudioNotice, packagedStudio, startManagedS
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
-import { installStudioApp } from "./domain/studio-install-app.js";
+import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
+import { readStudioConfig, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -536,6 +537,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // A rollback stays news until Studio is ready: a retry after it finds nothing to roll back and would drop it.
   const withStudioNotice = keepStudioNotice();
   let studioRepairing = false;
+  /** The last Studio start's raw failure, for enable-app's report only (studio-enable-app.ts): never on the entry page or in health. */
+  let studioStartFailure: string | undefined;
   let studioRepair = Promise.resolve();
   const retryStudio = () => {
     if (studioAbort.signal.aborted || studioRepairing || studioRetry || !studioEndpoint) return;
@@ -648,6 +651,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       // The mode and the Apps version this start launched.
       studioLaunched = { mode: "local", apps: { version: runtime.apps?.version ?? null } };
       studioRefusalLogged = undefined;
+      studioStartFailure = undefined;   // a later failure by another path never reports this start's old error
       const entry = withStudioNotice(studioReadyEntry(runtime.uiUrl, studioLaunched), runtime);
       if (!studioAbort.signal.aborted) deps.studioEntry = entry;
       // Its saved address was taken, so Studio came up on another: the kernel's operator tells the person once.
@@ -668,6 +672,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // Sign-in the person set up and this release lacks: Studio stays off, with what to change.
         : error instanceof StudioSignInNotIncluded ? { state: "failed", reason: error.message, ...(error.command ? { command: error.command } : {}) }
         : { state: "failed" }, error);
+      // The raw error stays out of the entry page and health (only curated reasons show there); enable-app's report reads it from here.
+      studioStartFailure = error instanceof Error ? error.message : String(error);
       if (!studioAbort.signal.aborted) {
         // A sign-in refusal is retried (so fixing the setting starts Studio) but logged once until its reason changes.
         const refusal = error instanceof StudioSignInNotIncluded ? error.message : undefined;
@@ -771,6 +777,58 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       });
       studioRepair = operation.then(() => {}, () => {});
       return operation;
+    };
+    // Turn on an app the Studio ships (studio-enable-app.ts): checked at once (a refusal changes nothing), then, behind any repair as a
+    // disable is, the Studio is stopped, studio.json gets it in apps and profileKeep, and the Studio starts again, as disableStudioExtension
+    // above restarts it. An app that brings a provider can only be activated by a Studio start. The answer is the runtime's report on it.
+    const studioWorkspace = () => process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
+    deps.shippedStudioApps = () => shippedStudioApps(studioWorkspace());
+    deps.enableStudioApp = async (id, opts) => {
+      const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
+      const report = async (waitMs: number, since?: number) => {
+        // A failed Studio cannot write a fresh app report. Core's known startup failure wins over a previous runtime's active status,
+        // including when the app is already in the config and a person asks again after the failed restart.
+        const entry = deps.studioEntry;
+        if (entry?.state === "failed") return { state: "failed" as const, error: entry.reason ?? studioStartFailure ?? "Studio couldn't start." };
+        if (entry?.state !== "ready") return { state: "pending" as const };
+        return runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), ...(since !== undefined ? { since } : {}) });
+      };
+      if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const })) };
+      // A background ask (the Studio host's) restarts a moment after it's answered, so that answer reaches the page before the host stops.
+      const done = studioRepair.then(() => opts?.startAfterMs ? new Promise((resolve) => setTimeout(resolve, opts.startAfterMs)) : undefined).then(async () => {
+        studioAbort.signal.throwIfAborted();
+        // Checked again in the queue, before the Studio is stopped: an ask that came twice (the CLI and a page) finds it on and restarts
+        // nothing, and a studio.json that can't be changed is refused in plain words with no restart.
+        if (shippedStudioApp(workspace, id).on) return { id, name: app.name, ...(await report(0)), already: true as const };
+        readStudioConfig(workspace);
+        if (!studioEndpoint) throw new Error("Studio has no bound Core endpoint yet.");
+        studioRepairing = true;
+        if (studioRetry) { clearTimeout(studioRetry); studioRetry = undefined; }
+        try {
+          await studioStarting;
+          await studioRefresh;
+          studioAbort.signal.throwIfAborted();
+          await studioPendingCleanup?.();
+          studioPendingCleanup = undefined;
+          deps.studioEntry = withStudioNotice({ state: "starting" });
+          await studioRuntime?.close();
+          studioRuntime = undefined;
+          turnOnInStudioConfig(workspace, id);
+          const restartedAt = Date.now();   // only the restarted runtime's own report counts (runtimeReport since)
+          startStudio(studioEndpoint.host, studioEndpoint.port);
+          await studioStarting;
+          const url = deps.studioEntry?.url;
+          return { id, name: app.name, ...(await report(8_000, restartedAt)), ...(typeof url === "string" ? { url } : {}) };
+        } catch (error) {
+          deps.studioEntry = withStudioNotice({ state: "failed" });
+          throw error;
+        } finally {
+          studioRepairing = false;
+          if (!deps.studioEntry?.url) retryStudio();
+        }
+      });
+      studioRepair = done.then(() => {}, () => {});
+      return { app, done };
     };
     studioUnsubscribe = deps.eventBus.subscribe(event => {
       if (/^(rig\.|node\.|binding\.)/.test(event.type)) refreshStudioIdentity();
