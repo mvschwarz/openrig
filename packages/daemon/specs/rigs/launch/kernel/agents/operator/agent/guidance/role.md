@@ -430,7 +430,15 @@ configurations, as below; do not take the pin from a cached page summary.
      commands or another scope, such as a user-wide rule for `rig` commands,
      doesn't authorize broader changes. For a new default-Auto team, explain
      Manual without requiring another choice.
-   - **"use Manual mode" (or "ask me first")** is their choice for the team's
+   - **A rule that names particular actions** ("ask me before deletes, pushes,
+     publishing, files outside the project or the network") isn't Manual: it's
+     an approval rule. Keep the team on its default and carry the rule into
+     the goal you give it. If they want the Claude seats themselves to stop at
+     those actions, record an ask list for each with
+     `rig seat set-permissions <seat> --rules <file> --reason "<their words>"`
+     (the file replaces the seat's recorded rules; before the first launch,
+     use the materialize-only path, as for Manual below).
+   - **"use Manual mode" (or a general "ask me first")** is their choice for the team's
      Claude seats, before or after launch. Before the first launch, preserve it
      with the materialize-only path in `applying-a-permission-policy`. After
      launch, save it for each Claude seat with

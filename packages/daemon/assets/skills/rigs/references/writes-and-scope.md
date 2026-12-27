@@ -29,7 +29,7 @@ step: keep OpenRig's helpers on this default, and carry the rule to the operator
 want a Claude Code seat to stop at those actions itself, `rig seat set-permissions <seat> --rules <file> --reason "<why>"`
 with an ask list, such as `{"ask": ["Bash(rm *)", "Bash(git push *)", "Bash(npm publish *)"]}`, keeps the seat on its
 default and has Claude Code ask before each of those commands (one written another way, such as `git -C <dir> push`,
-doesn't match); the file replaces the seat's recorded rules, so include any it already has. If they'd rather approve each step
+doesn't match, and the network needs more rules, such as for `WebFetch`, `WebSearch`, `curl` and MCP tools); the file replaces the seat's recorded rules, so include any it already has. If they'd rather approve each step
 themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
 Say what that costs before you set it: under a chosen mode the default's allowances don't apply, so in Manual a seat
