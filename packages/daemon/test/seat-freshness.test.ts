@@ -9,7 +9,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { mergeManagedBlock, MANAGED_BLOCK_START, stripManagedBlocks, type ManagedBlockMergeFsOps } from "../src/domain/managed-blocks.js";
 import { managedBlockBodyHash, managedBlockRecords, type ManagedBlockRecords } from "../src/domain/managed-block-records.js";
 import { putBackSeatGuidance } from "../src/domain/restore-guidance.js";
-import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { recordSeatSkillWrite, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import {
   SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, noticeSeatFreshness, seatFreshnessBeforeCompaction, seatFreshnessDelivered,
   seatFreshnessLines, tellRestoredSeat, writeCodexSeatBlocks,
@@ -102,6 +102,21 @@ describe("noticeSeatFreshness: a row from OpenRig, once per change", () => {
     expect(body).not.toContain("tdd");
     expect(body.startsWith(SEAT_FRESHNESS_LINE)).toBe(true);
     expect(body).toContain("reference/whats-new.md");
+  });
+
+  it("tells a line again when it went away and came back: the same block updated by a later upgrade, a skill behind again", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+    const at = (updated: string[], skillsBehind: string[]) =>
+      seatFreshnessLines({ guidance: { file: "/w/CLAUDE.md", updated, kept: [] }, skillsBehind }, "s@r");
+    expect(await noticeSeatFreshness({ lines: at(["SOP.md"], ["tdd"]), destinationSession: "s@r", paths, create })).toBe("sent");
+    // The next restore: SOP.md is current and the seat applied its skills. Nothing to tell.
+    expect(await noticeSeatFreshness({ lines: at([], []), destinationSession: "s@r", paths, create })).toBe("nothing");
+    // A later upgrade updates SOP.md again and puts the skill behind its source again: both are news.
+    expect(await noticeSeatFreshness({ lines: at(["SOP.md"], ["tdd"]), destinationSession: "s@r", paths, create })).toBe("sent");
+    const body = create.mock.calls[1]![0].body;
+    expect(body).toContain("OpenRig updated its blocks SOP.md");
+    expect(body).toContain("Skills whose source changed since OpenRig copied them for this seat: tdd");
   });
 });
 
@@ -277,6 +292,62 @@ describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", (
       seatFreshnessDelivered({ db }, { nodeId: node.id }, first!);
       // The next compaction: SOP.md is current and RULES.md is still kept, which the seat was told.
       expect(seatFreshnessBeforeCompaction(deps, seat)).toBeNull();
+    } finally { db.close(); }
+  });
+
+  /** A Claude seat whose CLAUDE.md holds SOP.md as OpenRig wrote it ("v1"). */
+  function claudeSeat(db: ReturnType<typeof createFullTestDb>) {
+    const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+    fs.mkdirSync(spec); fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(spec, "SOP.md"), "v1");
+    const repo = new RigRepository(db);
+    const rig = repo.createRig("team");
+    const node = repo.addNode(rig.id, "impl", { role: "impl", runtime: "claude-code", cwd });
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'claude-code')")
+      .run(node.id, JSON.stringify(startupWithSop(spec).resolvedStartupFiles));
+    const file = path.join(cwd, "CLAUDE.md");
+    mergeManagedBlock(realFs, file, "SOP.md", "v1");
+    managedBlockRecords(db).set(file, "SOP.md", "v1");
+    return { root, spec, file, node, rigId: rig.id, seat: { sessionName: "impl@team", nodeId: node.id },
+      deps: { db, claudeManagedBlockFile: () => null, seatSkillsLineYes: () => false, claudeLaunch: () => null } };
+  }
+
+  it("tells the same block updated again by a later upgrade, after a compaction with nothing new", () => {
+    const db = createFullTestDb();
+    try {
+      const s = claudeSeat(db);
+      fs.writeFileSync(path.join(s.spec, "SOP.md"), "v2");
+      const first = seatFreshnessBeforeCompaction(s.deps, s.seat);
+      expect(first).toContain("OpenRig updated its blocks SOP.md");
+      seatFreshnessDelivered({ db }, { nodeId: s.node.id }, first!);
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toBeNull();
+      // A later upgrade changes SOP.md again: the line reads the same, and it's news again.
+      fs.writeFileSync(path.join(s.spec, "SOP.md"), "v3");
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toContain("OpenRig updated its blocks SOP.md");
+    } finally { db.close(); }
+  });
+
+  it("carries an undelivered attempt's updated blocks, but not a line that stopped being true", () => {
+    const db = createFullTestDb();
+    try {
+      const s = claudeSeat(db);
+      const paths = seatSkillPaths({ rigId: s.rigId, logicalId: "impl", runtime: "claude-code" });
+      const source = path.join(s.root, "skills", "tdd", "SKILL.md");
+      const copy = path.join(paths.skillsRoot, "tdd", "SKILL.md");
+      const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      write(source, "tdd v1"); write(copy, "tdd v1");
+      recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v1");
+      write(source, "tdd v2");
+      fs.writeFileSync(path.join(s.spec, "SOP.md"), "v2");
+      const unsent = seatFreshnessBeforeCompaction(s.deps, s.seat);
+      expect(unsent).toContain("OpenRig updated its blocks SOP.md");
+      expect(unsent).toContain("Skills whose source changed since OpenRig copied them for this seat: tdd");
+      // Before the next attempt the seat takes today's skill (as `rig skill loadout --seat --apply` does).
+      write(copy, "tdd v2");
+      recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v2");
+      const next = seatFreshnessBeforeCompaction(s.deps, s.seat);
+      expect(next).toContain("OpenRig updated its blocks SOP.md");
+      expect(next).not.toContain("Skills whose source changed");
     } finally { db.close(); }
   });
 

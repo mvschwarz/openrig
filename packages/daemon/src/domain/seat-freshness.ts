@@ -49,7 +49,7 @@ export function seatFreshnessLines(change: SeatFreshnessChange, session: string)
   const lines: string[] = [];
   const g = change.guidance;
   if (g && g.updated.length > 0) {
-    lines.push(`- OpenRig updated its blocks ${g.updated.join(", ")} in ${g.file} to the OpenRig installed now; read them there.`);
+    lines.push(`${UPDATED_LINE}${g.updated.join(", ")} in ${g.file} to the OpenRig installed now; read them there.`);
   }
   // Only the notes that say a block was left as it is (keptGuidanceSeatLine's kinds), not the repair's own bookkeeping.
   const kept = (g?.kept ?? []).filter((note) => /^guidance_block_(edited|may_be_stale|record_unreadable|markers_damaged): /.test(note));
@@ -70,6 +70,8 @@ export function seatFreshnessLines(change: SeatFreshnessChange, session: string)
 const WHATS_NEW_LINE = "- What changed in this release: `rig context get reference/whats-new.md`.";
 /** How the Codex file's line begins: its key also covers what the file holds. */
 const CODEX_FILE_LINE = "- OpenRig's current blocks for this seat are in ";
+/** How the updated-blocks line begins: the one line a later evaluation can't compute again, since the blocks are current. */
+const UPDATED_LINE = "- OpenRig updated its blocks ";
 /** A notice around its body lines, or nothing without any. */
 const noticeOf = (body: readonly string[]): string[] => (body.length > 0 ? [SEAT_FRESHNESS_LINE, ...body, WHATS_NEW_LINE] : []);
 /** A notice's body lines: what it tells, without its first line and What's new. */
@@ -104,17 +106,20 @@ function writeFreshnessRecord(paths: Pick<SeatSkillPaths, "root">, record: Fresh
     const recordPath = seatFreshnessRecordPath(paths);
     fs.mkdirSync(paths.root, { recursive: true });
     const scratch = `${recordPath}.${process.pid}.tmp`;
-    // The newest keys are enough: a line told long ago that comes back true would be news again.
+    // Told keys are kept to lines still true (untoldOf); the cap only bounds a record that grows anyway.
     fs.writeFileSync(scratch, `${JSON.stringify({ told: [...new Set(record.told)].slice(-500), pending: record.pending, at: new Date().toISOString() })}\n`);
     fs.renameSync(scratch, recordPath);
   } catch { /* best effort */ }
 }
 
-/** The notice still to tell: the body lines the seat's record doesn't hold, in the notice's first line and What's new;
- *  empty when every line was told. */
-export function seatFreshnessUntold(paths: Pick<SeatSkillPaths, "root">, lines: readonly string[], key?: string): string[] {
-  const told = new Set(readFreshnessRecord(paths).told);
-  return noticeOf(bodyOf(lines).filter((line) => !told.has(lineKey(line, key))));
+/** What the seat wasn't told of `body` (the lines true now), and its told keys kept to those lines: a line that stopped
+ *  being true is forgotten, so when it comes back true (the same blocks updated by a later upgrade, a skill behind its
+ *  source again) it's news again. A line that stays true stays told. */
+function untoldOf(record: FreshnessRecord, body: readonly string[], key?: string): { untold: string[]; stillTold: string[] } {
+  const current = new Set(body.map((line) => lineKey(line, key)));
+  const stillTold = record.told.filter((told) => current.has(told));
+  const told = new Set(stillTold);
+  return { untold: body.filter((line) => !told.has(lineKey(line, key))), stillTold };
 }
 
 /** Record that each body line of `lines` reached the seat (a row it holds, or a restore request delivered to it). */
@@ -138,15 +143,19 @@ export async function noticeSeatFreshness(deps: {
   paths: Pick<SeatSkillPaths, "root">;
   create: (row: { sourceSession: string; destinationSession: string; summary: string; body: string; tags: string[]; wakeTrigger: "openrig" }) => Promise<{ qitemId: string }>;
 }): Promise<SeatFreshnessNotice> {
-  if (bodyOf(deps.lines).length === 0) return "nothing";
-  const untold = seatFreshnessUntold(deps.paths, deps.lines, deps.key);
-  if (untold.length === 0) return "unchanged";
-  const body = [...untold, "", "Read what changed, adjust your work if it affects it, then mark this row done."].join("\n");
+  const record = readFreshnessRecord(deps.paths);
+  const lines = bodyOf(deps.lines);
+  const { untold, stillTold } = untoldOf(record, lines, deps.key);
+  if (untold.length === 0) {
+    if (stillTold.length !== record.told.length) writeFreshnessRecord(deps.paths, { told: stillTold, pending: record.pending });
+    return lines.length === 0 ? "nothing" : "unchanged";
+  }
+  const body = [...noticeOf(untold), "", "Read what changed, adjust your work if it affects it, then mark this row done."].join("\n");
   try {
     await deps.create({ sourceSession: OPENRIG_SENDER, destinationSession: deps.destinationSession, summary: SEAT_FRESHNESS_LINE,
       body, tags: [SEAT_FRESHNESS_TAG], wakeTrigger: "openrig" });
   } catch { return "failed"; }
-  markSeatFreshnessTold(deps.paths, untold, deps.key);
+  writeFreshnessRecord(deps.paths, { told: [...stillTold, ...untold.map((line) => lineKey(line, deps.key))], pending: record.pending });
   return "sent";
 }
 
@@ -273,9 +282,12 @@ export function seatFreshnessBeforeCompaction(deps: {
     const fresh = bodyOf(seatFreshnessLines({ ...(guidance ? { guidance } : {}), skillsBehind: seatSkillsBehindSource(node.paths),
       rig: seatRigMove(deps.claudeLaunch(seat.nodeId)) }, seat.sessionName));
     const record = readFreshnessRecord(node.paths);
-    const untold = seatFreshnessUntold(node.paths, noticeOf([...new Set([...record.pending, ...fresh])]));
-    writeFreshnessRecord(node.paths, { told: record.told, pending: bodyOf(untold) });
-    return untold.length > 0 ? untold.join("\n") : null;
+    // From an attempt whose request wasn't delivered, only what can't be computed again: the blocks it updated, which are
+    // current now. Its other lines are computed afresh, so one that stopped being true isn't carried.
+    const carried = record.pending.filter((line) => line.startsWith(UPDATED_LINE));
+    const { untold, stillTold } = untoldOf(record, [...new Set([...carried, ...fresh])]);
+    writeFreshnessRecord(node.paths, { told: stillTold, pending: untold });
+    return untold.length > 0 ? noticeOf(untold).join("\n") : null;
   } catch { return null; }
 }
 

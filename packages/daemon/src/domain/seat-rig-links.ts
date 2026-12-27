@@ -79,8 +79,6 @@ export function ownedSeatRigLink(folder: string, pointed: Readonly<Record<string
   return { ok: false, why: "its rig link was changed by something other than OpenRig" };
 }
 
-/** The folders OpenRig pointed elsewhere, from the home's record; empty when there's none or it can't be read (those links
- *  then read as changed by something else, and are left as they are). */
 /** Where OpenRig pointed links, from its record. `unreadable` says why a record that exists can't be used: it's then left
  *  as it is, so no entry in it is lost, and the links it names read as someone else's until it can be read. */
 function readPointed(home: string, ops: SeatRigLinkOps): { pointed: Record<string, string>; unreadable?: string } {
@@ -141,7 +139,10 @@ export function pointSeatRigLinks(home: string, cli: string,
     }
     // Why a link that needs an entry in the record isn't pointed, when the record can't take one.
     let recordProblem: string | undefined;
-    if (unreadable) recordProblem = `the record of links OpenRig points can't be read (${unreadable}), so it was left as it is`;
+    if (unreadable) {
+      recordProblem = `the record of links OpenRig points can't be read (${unreadable}), so it was left as it is: fix or remove `
+        + `${seatRigLinksRecordPath(home)} (removing it forgets the links OpenRig pointed before)`;
+    }
     else if (JSON.stringify(next) !== JSON.stringify(pointed)) {
       const scratch = scratchPath(home, "seat-bin-links");
       try {
