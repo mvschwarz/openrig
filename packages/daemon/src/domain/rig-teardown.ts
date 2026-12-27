@@ -33,6 +33,9 @@ export interface TeardownResult {
   /** OPR.0.7.0.13: team skill files left in seats' own storage because they were edited, or were never recorded as
    *  OpenRig's. Present only when something was kept. */
   keptSkills?: string[];
+  /** Team skill files OpenRig wrote, still as it wrote them, kept because their source has changed since (or can't be
+   *  read): the saved copies a later restore puts back. OpenRig's own, not edits. Present only when something was kept. */
+  keptSavedSkills?: string[];
   /** Managed guidance blocks left in a guidance file because a person edited them, as `<file>: <block id>`. Present
    *  only when something was kept. */
   keptGuidance?: string[];
@@ -400,6 +403,7 @@ export class RigTeardownOrchestrator {
    *  own storage and report what was kept. The records go only with the rig itself, so a restore can rebuild them. */
   private cleanupSeatSkills(rigId: string, seats: ReadonlyArray<{ id: string; logicalId: string; runtime: string }>, { settled, heldByReleased }: { settled: ReadonlySet<string>; heldByReleased: ReadonlyMap<string, string[]> }, result: TeardownResult, external: ReadonlySet<string> = new Set()): void {
     const kept: string[] = [];
+    const keptSaved: string[] = [];
     for (const seat of seats) {
       // An external seat left running keeps its skills; leftRunning already says so.
       if (external.has(seat.id)) continue;
@@ -419,11 +423,13 @@ export class RigTeardownOrchestrator {
       try {
         const cleaned = cleanSeatSkills(seatSkillPaths({ rigId, logicalId: seat.logicalId, runtime: seat.runtime }), { dropRecords: result.deleted });
         kept.push(...cleaned.kept, ...cleaned.refused);
+        keptSaved.push(...cleaned.keptSaved);
       } catch (err) {
         result.errors.push(`Seat skill cleanup for ${seat.logicalId}: ${(err as Error).message}`);
       }
     }
     if (kept.length > 0) result.keptSkills = kept;
+    if (keptSaved.length > 0) result.keptSavedSkills = keptSaved;
   }
 
   /** Atomically record the supported stop and clear its binding. The stop event is skipped for

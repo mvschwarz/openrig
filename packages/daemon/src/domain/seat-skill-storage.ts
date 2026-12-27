@@ -416,8 +416,9 @@ export function listSeatSkillRoots(openrigHome: string = getOpenRigHome(), runti
 
 /**
  * For a fresh relaunch of a Claude seat with storage: which replayed skill entries to leave alone. A skill already in
- * the seat's storage is kept as it is (if it differs from its source, that is someone's edit, and it is named); only a
- * missing one is projected again from its saved source.
+ * the seat's storage is kept as it is; only a missing one is projected again from its saved source. A kept copy that
+ * differs from its source is named: as someone's edit when OpenRig's record of writing it says it changed, or as OpenRig's
+ * saved copy whose source has moved on when the record says it is still as written (judged by the record, not the source).
  */
 export function seatSkillsToKeep(
   entries: ReadonlyArray<{ category: string; effectiveId: string; absolutePath: string }>,
@@ -425,6 +426,7 @@ export function seatSkillsToKeep(
 ): { keep: Set<string>; warnings: string[] } {
   const keep = new Set<string>();
   const warnings: string[] = [];
+  let recorded: Record<string, { sha256: string; source: string; mode?: number }> | undefined;
   for (const entry of entries) {
     if (entry.category !== "skill") continue;
     const target = folderOf(paths.skillsRoot, entry.effectiveId);
@@ -437,11 +439,28 @@ export function seatSkillsToKeep(
     }
     if (!fs.existsSync(target)) continue;
     if (seatSkillDiffers(entry.absolutePath, target)) {
-      warnings.push(`Restore: kept ${target}: it differs from its source ${entry.absolutePath} (an edit is never overwritten)`);
+      recorded ??= Object.fromEntries(recordedSeatSkillFiles(paths));
+      warnings.push(keptSeatSkillCopyNote(paths, target, entry.absolutePath, recorded));
     }
     keep.add(entry.effectiveId);
   }
   return { keep, warnings };
+}
+
+/** The restore note for a seat skill copy kept although it differs from its source: someone's edit, or OpenRig's saved
+ *  copy of a source that has moved on, by OpenRig's record of writing it (`seatSkillCopyNotOurs`). `target` is the copy's
+ *  folder, or a single file. */
+function keptSeatSkillCopyNote(paths: SeatSkillPaths, target: string, source: string,
+  recorded: Readonly<Record<string, { sha256: string; mode?: number }>>): string {
+  let why: string | undefined;
+  try {
+    why = fs.statSync(target).isDirectory() ? seatSkillCopyNotOurs(paths, nodePath.resolve(target), recorded)
+      : !recorded[nodePath.resolve(target)] ? `${target} is not a file OpenRig wrote`
+        : !matchesRecordedFile(target, recorded[nodePath.resolve(target)]!) ? `${target} was edited` : undefined;
+  } catch { why = `${target} can't be read`; }
+  return why
+    ? `Restore: kept ${target}: ${why}, so it differs from its source ${source} (an edit is never overwritten)`
+    : `Restore: kept OpenRig's saved copy ${target}: it is as OpenRig wrote it, and its source ${source} has changed since (a saved skill stays saved: on_restore keep_saved)`;
 }
 
 /**
@@ -505,7 +524,7 @@ export function seatSkillReplay(input: {
       skipFiles.add(file.absolutePath);
       let differs = true;
       try { differs = !fs.readFileSync(target).equals(fs.readFileSync(file.absolutePath)); } catch {}
-      if (differs) warnings.push(`Restore: kept ${target}: it differs from its source ${file.absolutePath} (an edit is never overwritten)`);
+      if (differs) warnings.push(keptSeatSkillCopyNote(paths, target, file.absolutePath, Object.fromEntries(recordedSeatSkillFiles(paths))));
     } else if (blocked(target)) {
       skipFiles.add(file.absolutePath);
       warnings.push(`Restore: ${target} not installed again: its recorded source is gone or has changed`);
@@ -872,6 +891,26 @@ function filesBelow(dir: string): string[] {
   return out.sort();
 }
 
+/**
+ * Why the seat's copy of a skill in `dir` isn't OpenRig's as it wrote it, judged by OpenRig's record of writing it
+ * (`files`: each file's recorded bytes and, when recorded, mode), or undefined when every file present there is recorded
+ * and still as recorded. A copy whose source has changed since is still OpenRig's while this holds: the source isn't the
+ * judge. The one rule a restore that follows a source, a fresh relaunch's replay and `rig down` use for a skill copy.
+ */
+function seatSkillCopyNotOurs(paths: Pick<SeatSkillPaths, "root">, dir: string,
+  files: Readonly<Record<string, { sha256: string; mode?: number }>>): string | undefined {
+  if (!insideSeatStorageFolder(paths.root, dir)) return "it is not inside this seat's storage (a link on the way)";
+  for (const file of Object.keys(files).filter((file) => file.startsWith(dir + nodePath.sep))) {
+    if (!lexists(file)) continue;
+    if (!insideSeatStorage(paths.root, file)) return `${file} is not inside this seat's storage (a link on the way)`;
+    try { if (!matchesRecordedFile(file, files[file]!)) return `${file} was edited`; } catch { return `${file} can't be read`; }
+  }
+  try {
+    for (const rel of filesBelow(dir)) if (!files[nodePath.join(dir, rel)]) return `${nodePath.join(dir, rel)} is not a file OpenRig wrote`;
+  } catch { return `${dir} can't be read`; }
+  return undefined;
+}
+
 /** Remove the empty folders below `dir`, and `dir` itself if it ends up empty, inside the seat's storage only. */
 function removeEmptyFolders(root: string, dir: string): void {
   let entries: fs.Dirent[];
@@ -930,18 +969,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
   const following = { ...(record.following ?? {}) };
   const recordedBelow = (dir: string) => Object.keys(files).filter((file) => file.startsWith(dir + nodePath.sep));
   /** Why the copy cannot be replaced, or undefined when every present file is unchanged and owned. */
-  const notOurs = (dir: string): string | undefined => {
-    if (!insideSeatStorageFolder(paths.root, dir)) return "it is not inside this seat's storage (a link on the way)";
-    for (const file of recordedBelow(dir)) {
-      if (!lexists(file)) continue;
-      if (!insideSeatStorage(paths.root, file)) return `${file} is not inside this seat's storage (a link on the way)`;
-      try { if (!matchesRecordedFile(file, files[file]!)) return `${file} was edited`; } catch { return `${file} can't be read`; }
-    }
-    try {
-      for (const rel of filesBelow(dir)) if (!files[nodePath.join(dir, rel)]) return `${nodePath.join(dir, rel)} is not a file OpenRig wrote`;
-    } catch { return `${dir} can't be read`; }
-    return undefined;
-  };
+  const notOurs = (dir: string): string | undefined => seatSkillCopyNotOurs(paths, dir, files);
   const kept = (dir: string, why: string) =>
     out.warnings.push(`Restore: kept ${dir}: ${why}; it follows its source (on_restore: follow_source), but an edit is never overwritten`);
   /** Remove the already-verified files below `dir` and their ownership records. */
@@ -1058,6 +1086,9 @@ export interface SeatSkillCleanup {
   removed: string[];
   /** Files edited since OpenRig wrote them, or never recorded as OpenRig's (generated ones included): kept. */
   kept: string[];
+  /** Files OpenRig wrote, still exactly as written, whose source has changed since (or can't be read): kept as the saved
+   *  copy a restore puts back, since the source can no longer rebuild it. OpenRig's, not someone's edit. */
+  keptSaved: string[];
   /** Recorded files no longer inside the seat's storage (a link on the way): left alone. */
   refused: string[];
 }
@@ -1066,12 +1097,13 @@ export interface SeatSkillCleanup {
  * Remove what OpenRig wrote into a seat's skills once the seat's consumers have stopped. A recorded file goes only
  * while its bytes and recorded mode still match and its source still has those bytes, so a later restore can rebuild it.
  * The generated plugin's manifest goes too, so nothing points at the storage. Edited and unrecorded files are kept
- * and reported. So is a recorded file whose source moved on or can't be read: it is the only copy of the saved bytes,
- * and a restore can't put it back from the source. The records themselves stay, unless `dropRecords` (the rig is
+ * and reported (`kept`). A recorded file still as written whose source moved on or can't be read is kept too, and
+ * reported apart as OpenRig's saved copy (`keptSaved`): it is the only copy of the saved bytes, and a restore can't put it
+ * back from the source. The records themselves stay, unless `dropRecords` (the rig is
  * deleted), so a later restore can rebuild the seat's skills from their sources.
  */
 export function cleanSeatSkills(paths: SeatSkillPaths, opts: { dropRecords?: boolean } = {}): SeatSkillCleanup {
-  const out: SeatSkillCleanup = { removed: [], kept: [], refused: [] };
+  const out: SeatSkillCleanup = { removed: [], kept: [], keptSaved: [], refused: [] };
   if (!lexists(paths.root)) return out;
   // Every file this cleanup removes; only the folders on their paths may be removed afterwards.
   const removedFiles: string[] = [];
@@ -1080,8 +1112,9 @@ export function cleanSeatSkills(paths: SeatSkillPaths, opts: { dropRecords?: boo
     if (!insideSeatStorage(paths.root, file)) { out.refused.push(file); continue; }
     try {
       if (!matchesRecordedFile(file, entry)) { out.kept.push(file); continue; }
-      // A copy its source no longer has is the saved selection itself: keep it while a restore can still need it.
-      if (!opts.dropRecords && !sourceHasRecordedBytes(entry)) { out.kept.push(file); continue; }
+      // A copy its source no longer has is the saved selection itself: keep it while a restore can still need it. It is
+      // still OpenRig's (the record, not the source, says whether it was edited), so it is reported apart from edits.
+      if (!opts.dropRecords && !sourceHasRecordedBytes(entry)) { out.keptSaved.push(file); continue; }
       if (removeInsideSeatStorage(paths.root, file)) { out.removed.push(file); removedFiles.push(file); }
       else out.kept.push(file);
     } catch { out.kept.push(file); }
@@ -1109,7 +1142,7 @@ export function cleanSeatSkills(paths: SeatSkillPaths, opts: { dropRecords?: boo
     // A linked location is refused above, file by file; nothing is walked through it.
     if (lexists(dir) && !anchored(seatsAnchor(paths.root), dir, "folder")) continue;
     for (const file of leftovers(dir)) {
-      if (!out.kept.some(kept => nodePath.relative(kept, file) === "") && !out.refused.some(refused => nodePath.relative(refused, file) === "")) out.kept.push(file);
+      if (![...out.kept, ...out.keptSaved, ...out.refused].some(listed => nodePath.relative(listed, file) === "")) out.kept.push(file);
     }
   }
   // Nothing points at the storage any more: no Claude plugin, no Codex catalog (both are rebuilt on a restore). Each is

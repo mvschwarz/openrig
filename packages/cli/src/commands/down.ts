@@ -91,6 +91,8 @@ interface TeardownResult {
   errors: string[];
   /** Team skill files kept in seats' own storage: edited, or never recorded as OpenRig's. */
   keptSkills?: string[];
+  /** Team skill files OpenRig wrote, unedited, kept because their source changed or can't be read (the saved copies). */
+  keptSavedSkills?: string[];
   /** Managed guidance blocks a person edited, kept in their file as `<file>: <block id>`. */
   keptGuidance?: string[];
   /** Files in a Claude seat's cwd that keep OpenRig's additions because down couldn't safely change them, as `<file>: <why>`. */
@@ -334,10 +336,15 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
       }
 
       const result = res.data as TeardownResult;
-      // Cleanup also keeps recorded saved copies whose sources changed or cannot be read.
       if (result.keptSkills && result.keptSkills.length > 0) {
-        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):`);
+        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage (edited since OpenRig wrote them, or not recorded as OpenRig's):`);
         for (const file of result.keptSkills) console.log(`  ${file}`);
+      }
+      // OpenRig's own copies, still as it wrote them, kept only because their source changed or can't be read: a restore
+      // puts the saved copy back. Not edits, so they are listed apart.
+      if (result.keptSavedSkills && result.keptSavedSkills.length > 0) {
+        console.log(`Kept ${result.keptSavedSkills.length} team skill file(s) OpenRig wrote, unedited, because their source has changed or can't be read; a restore puts these saved copies back:`);
+        for (const file of result.keptSavedSkills) console.log(`  ${file}`);
       }
       if (result.keptGuidance && result.keptGuidance.length > 0) {
         console.log(`Kept ${result.keptGuidance.length} edited OpenRig block(s) in guidance files; remove them by hand if you don't want them:`);

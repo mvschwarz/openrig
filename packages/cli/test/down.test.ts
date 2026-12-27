@@ -329,19 +329,22 @@ describe("Down CLI", () => {
     expect(exitCode).toBeUndefined();
   });
 
-  it("names retained skill files and gives all three possible reasons on one line", async () => {
+  it("names retained skill files, an edited or unrecorded one apart from OpenRig's own saved copy of a changed source", async () => {
     const file = "/work/seat/skills/house-style/SKILL.md";
+    const saved = "/work/seat/skills/review-pr/SKILL.md";
     responseOverride = {
       status: 200,
       body: {
         rigId: "rig-1", sessionsKilled: 1, snapshotId: null,
         deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [],
-        keptSkills: [file],
+        keptSkills: [file], keptSavedSkills: [saved],
       },
     };
     const { logs } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "down", "rig-1"]));
-    expect(logs).toContain("Kept 1 team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):");
+    expect(logs).toContain("Kept 1 team skill file(s) in the seats' own storage (edited since OpenRig wrote them, or not recorded as OpenRig's):");
     expect(logs).toContain(`  ${file}`);
+    expect(logs).toContain("Kept 1 team skill file(s) OpenRig wrote, unedited, because their source has changed or can't be read; a restore puts these saved copies back:");
+    expect(logs).toContain(`  ${saved}`);
   });
 
   it("names each edited OpenRig guidance block it kept", async () => {
