@@ -71,7 +71,7 @@ test("a seat-way copy answered on the network, its card closed here first with n
   const { seatCopyOf } = await import("../server/places/needs-notify.mjs");
   const copy = seatCopyOf(b.cfg, CARD);
   assert.ok(copy, "the mirror kept the seat-way copy's request id");
-  b.rows[copy] = { qitemId: copy, state: "done", closureReason: "no-follow-on", resolution: "Green, but a darker shade", destinationSession: "person-0123456789abcdef@n-example01",
+  b.rows[copy] = { qitemId: copy, state: "done", closureReason: "no-follow-on", summary: "Answered: Which colour?", resolution: "Green, but a darker shade", destinationSession: "person-0123456789abcdef@n-example01",
     sourceSession: "advisor-lead@kernel", tsUpdated: "2026-12-23T23:42:38.000Z", tags: [] };
   const count = await b.call("items?layer=decided&count=1");
   const list = await b.call("items?layer=decided");
@@ -108,7 +108,7 @@ test("a copy answered after a count saw its card closed with none: the next coun
   const copy = seatCopyOf(b.cfg, CARD);
   b.rows[copy] = { qitemId: copy, state: "pending", tsUpdated: "2026-12-23T23:40:00.000Z", tags: [] };
   assert.equal((await b.call("items?layer=decided&count=1")).count, 0, "the copy isn't answered yet");
-  Object.assign(b.rows[copy], { state: "done", closureReason: "no-follow-on", resolution: "Green", tsUpdated: "2026-12-23T23:45:00.000Z" });
+  Object.assign(b.rows[copy], { state: "done", closureReason: "no-follow-on", summary: "Answered: Which colour?", resolution: "Green", tsUpdated: "2026-12-23T23:45:00.000Z" });
   assert.equal((await b.call("items?layer=decided&count=1")).count, 1, "counted once the copy is answered, the card unchanged");
   assert.deepEqual((await b.call("items?layer=decided")).items.map((/** @type {any} */ i) => i.id), [CARD]);
 });
