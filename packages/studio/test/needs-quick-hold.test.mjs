@@ -344,3 +344,17 @@ test("an unconfirmed held press is sent again with the decision it first sent: n
   assert.equal(s.posts.length, 3, "Check sent it again");
   assert.deepEqual(s.posts[2].decision, first, "Check sends the decision the first write sent");
 });
+
+test("a context repair card keeps its options and Decide: no one-press row, no More ways to answer, no own words, no Decline", async (t) => {
+  fake(t);
+  const repairAsk = { id: "repair", question: "Apply it?", options: [{ id: "accept", label: "Accept and apply it", recommended: true }, { id: "not-now", label: "Not now" }] };
+  const it = { ...decision("qitem-repair-card"), title: "Fix a dead link in what dev-build is told?", from: { kind: "agent", name: "daemon", address: "daemon@kernel" },
+    contextRepair: "0123456789abcdef", ask: { intent: "decision", questions: [repairAsk], answers: {} } };
+  const e = await studio("v-repair-card", [it]).open({ open: it.id });
+  assert.ok(!/data-press=/.test(e.innerHTML), "no one-press row");
+  assert.ok(!/data-more-fold=/.test(e.innerHTML), "no More ways to answer");
+  assert.ok(!/data-own=/.test(e.innerHTML), "no own words");
+  assert.ok(!/data-more="qitem-repair-card"|data-withdraw=/.test(e.innerHTML), "no Decline");
+  assert.match(e.innerHTML, /data-decide="qitem-repair-card"/, "Decide answers it");
+  assert.match(e.innerHTML, /Accept and apply it/, "with its options");
+});
