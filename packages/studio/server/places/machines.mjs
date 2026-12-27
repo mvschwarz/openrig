@@ -227,7 +227,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   let keepPath = keepFile, kept = /** @type {Map<string, string> | null} */ (null);
   // When each paired machine last answered this Studio's reads (Needs you's cross-machine read), kept beside the names so a restart
   // remembers: a machine heard from before isn't "not connected yet" because Core's channel record started again.
-  let answered = /** @type {Map<string, number>} */ (new Map());
+  let heard = /** @type {Map<string, number>} */ (new Map());
   const keptNames = () => {
     if (kept) return kept;
     kept = new Map();
@@ -235,7 +235,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const j = keepPath ? JSON.parse(readFileSync(keepPath, "utf8")) : null;
       for (const [k, v] of Object.entries(j?.names ?? {})) if (HOST_ID.test(k) && typeof v === "string" && v.trim()) kept.set(k, v.trim().slice(0, 60));
       for (const k of Array.isArray(j?.fallback) ? j.fallback : []) if (kept.has(k)) fallback.add(k);
-      for (const [k, v] of Object.entries(j?.answered ?? {})) { const t = typeof v === "string" ? Date.parse(v) : NaN; if (HOST_ID.test(k) && Number.isFinite(t) && t > (answered.get(k) ?? -Infinity)) answered.set(k, t); }
+      for (const [k, v] of Object.entries(j?.answered ?? {})) { const t = typeof v === "string" ? Date.parse(v) : NaN; if (HOST_ID.test(k) && Number.isFinite(t) && t > (heard.get(k) ?? -Infinity)) heard.set(k, t); }
     } catch { /* none kept yet */ }
     return kept;
   };
@@ -245,16 +245,16 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       mkdirSync(path.dirname(keepPath), { recursive: true });
       const tmp = `${keepPath}.tmp`;
       writeFileSync(tmp, `${JSON.stringify({ names: Object.fromEntries(kept), ...(fallback.size ? { fallback: [...fallback] } : {}),
-        ...(answered.size ? { answered: Object.fromEntries([...answered].map(([k, t]) => [k, new Date(t).toISOString()])) } : {}) }, null, 1)}\n`, { mode: 0o600 });
+        ...(heard.size ? { answered: Object.fromEntries([...heard].map(([k, t]) => [k, new Date(t).toISOString()])) } : {}) }, null, 1)}\n`, { mode: 0o600 });
       renameSync(tmp, keepPath);
     } catch { /* kept for this run only */ }
   };
   const useKeepFile = (/** @type {string | null} */ f) => {
     if (!f || f === keepPath) return;
-    const mem = kept, memAnswered = answered; keepPath = f; kept = null; answered = new Map();
+    const mem = kept, memAnswered = heard; keepPath = f; kept = null; heard = new Map();
     const k = keptNames(); let added = false;
     for (const [id, n] of mem ?? []) if (!k.has(id)) { k.set(id, n); added = true; }
-    for (const [id, t] of memAnswered) if (t > (answered.get(id) ?? -Infinity)) { answered.set(id, t); added = true; }
+    for (const [id, t] of memAnswered) if (t > (heard.get(id) ?? -Infinity)) { heard.set(id, t); added = true; }
     if (added) saveKept();
   };
   /** The machine's one name. keep: this read may fix it (a name Core or the entry note gave, or a fresh read of its agents). */
@@ -426,8 +426,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const t = now(); let save = false;
     for (const id of ids) {
       if (!HOST_ID.test(String(id))) continue;
-      if (t - (answered.get(id) ?? -Infinity) >= ANSWERED_SAVE_MS) save = true;
-      answered.set(id, t);
+      if (t - (heard.get(id) ?? -Infinity) >= ANSWERED_SAVE_MS) save = true;
+      heard.set(id, t);
     }
     if (save) saveKept();
   };
@@ -441,9 +441,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const out = new Map(), t = now();
     for (const m of list?.value.machines ?? []) {
       if (m.link === "connected") continue;
-      const heard = Math.max(answered.get(m.id) ?? -Infinity, m.linkUntil ? Date.parse(m.linkUntil) : -Infinity);
-      if (heard === -Infinity) { if (m.link === "never-connected") out.set(m.id, { since: null }); continue; }
-      if (t - heard >= OFF_MS) out.set(m.id, { since: new Date(heard).toISOString() });
+      const last = Math.max(heard.get(m.id) ?? -Infinity, m.linkUntil ? Date.parse(m.linkUntil) : -Infinity);
+      if (last === -Infinity) { if (m.link === "never-connected") out.set(m.id, { since: null }); continue; }
+      if (t - last >= OFF_MS) out.set(m.id, { since: new Date(last).toISOString() });
     }
     return out;
   };
@@ -469,7 +469,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
   handle.drop = (/** @type {string | undefined} */ id) => {
     list = null; listFlight = null;
-    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); const had = answered.delete(id); if (keptNames().delete(id) || had) saveKept(); }
+    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); const had = heard.delete(id); if (keptNames().delete(id) || had) saveKept(); }
   };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
