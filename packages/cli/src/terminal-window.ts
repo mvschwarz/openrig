@@ -182,9 +182,6 @@ async function windowLauncher(deps: WindowDeps, notes: string[]): Promise<((comm
   if (deps.env["SSH_CONNECTION"] || deps.env["SSH_CLIENT"] || deps.env["SSH_TTY"]) return "This is an SSH session; no desktop window is opened over SSH.";
   if (deps.platform === "darwin") {
     const choice = resolveMacosTerminalApp(deps.macosApp ?? "");
-    const inGhostty = host === "ghostty" || host === "com.mitchellh.ghostty";
-    const inTerminal = host === "Apple_Terminal" || host === "com.apple.Terminal";
-    const inIterm = host === "iTerm.app" || host === "com.googlecode.iterm2";
     const findApp = (...names: string[]) => names.flatMap(name => [
       `/Applications/${name}`,
       path.join(deps.env["HOME"] ?? homedir(), "Applications", name),
@@ -194,58 +191,36 @@ async function windowLauncher(deps: WindowDeps, notes: string[]): Promise<((comm
         const version = await deps.exec("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", path.join(app, "Contents/Info.plist")]);
         const [major, minor] = version.trim().split(".").map(Number);
         return major! > 1 || (major === 1 && minor! >= 3);
-      } catch {
-        return false;
-      }
+      } catch { /* No other app is a substitute for the hosting terminal. */ return false; }
     };
-
-    // Resolve which app to drive. An explicit choice wins over detection, including an installed Ghostty.
-    let target: "ghostty" | "terminal" | "iterm2";
-    let newApp: boolean;
-    if (choice === "ghostty") {
-      const ghosttyPath = findApp("Ghostty.app");
-      if (!ghosttyPath) return "Ghostty is not installed at /Applications/Ghostty.app or ~/Applications/Ghostty.app.";
-      if (!(await ghosttyScriptable(ghosttyPath))) {
-        return "The installed Ghostty does not provide a supported scripting interface (1.3 or newer required).";
-      }
-      target = "ghostty";
-      newApp = !inGhostty;
-    } else if (choice === "terminal") {
-      target = "terminal";
-      newApp = !inTerminal;
-    } else if (choice === "iterm2") {
-      if (!findApp("iTerm.app")) return "iTerm2 is not installed at /Applications/iTerm.app or ~/Applications/iTerm.app.";
-      target = "iterm2";
-      newApp = !inIterm;
-    } else {
-      // Unset: Terminal when called from Terminal, otherwise Ghostty if scriptable, then Terminal.
-      newApp = !inGhostty && !inTerminal;
-      const ghosttyPath = !inTerminal ? findApp("Ghostty.app") : undefined;
-      let ghostty = false;
-      if (ghosttyPath) {
-        ghostty = await ghosttyScriptable(ghosttyPath);
-        if (!ghostty) notes.push("The installed Ghostty could not be confirmed to support scripting (1.3 or newer required); using Terminal for this desktop caller.");
-      }
-      if (inGhostty && !ghostty) return "The installed Ghostty does not provide a supported scripting interface (1.3 or newer required).";
-      target = ghostty ? "ghostty" : "terminal";
+    type MacosTerminalId = "ghostty" | "terminal" | "iterm2";
+    interface MacosTerminalSpec {
+      id: MacosTerminalId;
+      label: string;
+      hosts: readonly string[];
+      bundles: readonly string[];
+      missingError: string | null;
+      /** Ghostty only: refuse when the found bundle is not scriptable (1.3+). */
+      requireScriptable: boolean;
+      script: (newApp: boolean) => string;
+      hostedNote: string;
+      surface: (reported: string) => string;
     }
-
-    // Desktop shell tools need no stdin TTY, but a background job must not summon an app.
-    if (newApp && (await deps.exec("/bin/launchctl", ["managername"]).catch(() => "")).trim() !== "Aqua") {
-      return "No local macOS desktop session could be confirmed.";
-    }
-
-    const appLabel = target === "ghostty" ? "Ghostty" : target === "iterm2" ? "iTerm2" : "Terminal";
-    const permissionNotice = `It is fine to click Allow if macOS asks to control ${appLabel}; this lets OpenRig open the view they asked for.`;
-    if (newApp) notes.push(`Tell the person: ${permissionNotice} The app uses its own new-window size because this caller has no scriptable terminal window to copy.`);
-
-    // Ghostty and Terminal keep their existing scripts. iTerm2 uses its AppleScript dictionary
-    // (`create window/tab with default profile command …`): it runs the attach command in the new
-    // session and returns a surface, the same Automation class as the other apps. The dictionary is
-    // marked deprecated in favour of the Python API, but that API needs a separate runtime and is
-    // not a fit for this one-shot launcher; Launch Services + a .command file would not confirm the
-    // attach command ran the way this path does.
-    const script = target === "ghostty" ? `on run argv
+    // iTerm2 uses its AppleScript dictionary (`create window/tab with default profile command …`):
+    // it runs the attach command in the new session and returns a surface, the same Automation class
+    // as Ghostty and Terminal. The dictionary is marked deprecated in favour of the Python API, but
+    // that API needs a separate runtime and is not a fit for this one-shot launcher.
+    const macosTerminals: Record<MacosTerminalId, MacosTerminalSpec> = {
+      ghostty: {
+        id: "ghostty",
+        label: "Ghostty",
+        hosts: ["ghostty", "com.mitchellh.ghostty"],
+        bundles: ["Ghostty.app"],
+        missingError: "Ghostty is not installed at /Applications/Ghostty.app or ~/Applications/Ghostty.app.",
+        requireScriptable: true,
+        hostedNote: "Ghostty keeps the person's window size; layout uses the hosting terminal's measured width when available.",
+        surface: reported => reported,
+        script: newApp => `on run argv
 tell application "Ghostty"
   set cfg to new surface configuration
   set command of cfg to item 1 of argv
@@ -261,7 +236,40 @@ tell application "Ghostty"
     return "window"
   end if
 end tell
-end run` : target === "iterm2" ? `on run argv
+end run`,
+      },
+      terminal: {
+        id: "terminal",
+        label: "Terminal",
+        hosts: ["Apple_Terminal", "com.apple.Terminal"],
+        bundles: [],
+        missingError: null,
+        requireScriptable: false,
+        hostedNote: "The new Terminal view copies the person's front-window bounds when available; existing window settings were kept.",
+        surface: () => "window",
+        script: newApp => `on run argv
+tell application "Terminal"
+  set personBounds to missing value
+  ${newApp ? "-- No hosting Terminal window: keep the new-window profile defaults." : "if (count of windows) > 0 then set personBounds to bounds of front window"}
+  set viewTab to do script ""
+  set viewWindow to front window
+  if personBounds is not missing value then set bounds of viewWindow to personBounds
+  do script (item 1 of argv) in viewTab
+  activate
+  return "window:" & (number of columns of viewTab)
+end tell
+end run`,
+      },
+      iterm2: {
+        id: "iterm2",
+        label: "iTerm2",
+        hosts: ["iTerm.app", "com.googlecode.iterm2"],
+        bundles: ["iTerm.app"],
+        missingError: "iTerm2 is not installed at /Applications/iTerm.app or ~/Applications/iTerm.app.",
+        requireScriptable: false,
+        hostedNote: "iTerm2 keeps the person's window size; layout uses the hosting terminal's measured width when available.",
+        surface: reported => reported.startsWith("tab") ? "tab" : "window",
+        script: newApp => `on run argv
 tell application "iTerm"
   if ${newApp ? "false" : "(count of windows) > 0"} then
     set w to current window
@@ -278,32 +286,67 @@ tell application "iTerm"
     return "window:" & cols
   end if
 end tell
-end run` : `on run argv
-tell application "Terminal"
-  set personBounds to missing value
-  ${newApp ? "-- No hosting Terminal window: keep the new-window profile defaults." : "if (count of windows) > 0 then set personBounds to bounds of front window"}
-  set viewTab to do script ""
-  set viewWindow to front window
-  if personBounds is not missing value then set bounds of viewWindow to personBounds
-  do script (item 1 of argv) in viewTab
-  activate
-  return "window:" & (number of columns of viewTab)
-end tell
-end run`;
+end run`,
+      },
+    };
+    const GHOSTTY_UNSCRIPTABLE = "The installed Ghostty does not provide a supported scripting interface (1.3 or newer required).";
+    const ensureAvailable = async (spec: MacosTerminalSpec): Promise<string | null> => {
+      if (!spec.bundles.length) return null;
+      const appPath = findApp(...spec.bundles);
+      if (!appPath) return spec.missingError;
+      if (spec.requireScriptable && !(await ghosttyScriptable(appPath))) return GHOSTTY_UNSCRIPTABLE;
+      return null;
+    };
+
+    // Resolve which app to drive. An explicit choice wins over detection, including an installed Ghostty.
+    // Explicit → one hard-failing candidate. Unset → Terminal when called from Terminal, otherwise
+    // Ghostty if installed and scriptable, then Terminal (soft-skip Ghostty with today's note).
+    let spec: MacosTerminalSpec;
+    if (choice === "ghostty" || choice === "terminal" || choice === "iterm2") {
+      spec = macosTerminals[choice];
+      const refusal = await ensureAvailable(spec);
+      if (refusal) return refusal;
+    } else {
+      const inTerminal = macosTerminals.terminal.hosts.includes(host ?? "");
+      const inGhostty = macosTerminals.ghostty.hosts.includes(host ?? "");
+      const candidates: MacosTerminalSpec[] = inTerminal
+        ? [macosTerminals.terminal]
+        : [macosTerminals.ghostty, macosTerminals.terminal];
+      let chosen: MacosTerminalSpec | undefined;
+      for (const candidate of candidates) {
+        if (candidate.id === "ghostty") {
+          const ghosttyPath = findApp(...candidate.bundles);
+          let ghostty = false;
+          if (ghosttyPath) {
+            ghostty = await ghosttyScriptable(ghosttyPath);
+            if (!ghostty) notes.push("The installed Ghostty could not be confirmed to support scripting (1.3 or newer required); using Terminal for this desktop caller.");
+          }
+          if (inGhostty && !ghostty) return GHOSTTY_UNSCRIPTABLE;
+          if (!ghostty) continue;
+        }
+        chosen = candidate;
+        break;
+      }
+      spec = chosen ?? macosTerminals.terminal;
+    }
+
+    const newApp = !spec.hosts.includes(host ?? "");
+    // Desktop shell tools need no stdin TTY, but a background job must not summon an app.
+    if (newApp && (await deps.exec("/bin/launchctl", ["managername"]).catch(() => "")).trim() !== "Aqua") {
+      return "No local macOS desktop session could be confirmed.";
+    }
+    const permissionNotice = `It is fine to click Allow if macOS asks to control ${spec.label}; this lets OpenRig open the view they asked for.`;
+    if (newApp) notes.push(`Tell the person: ${permissionNotice} The app uses its own new-window size because this caller has no scriptable terminal window to copy.`);
+    const script = spec.script(newApp);
     // A denied/uncertain Automation request is returned once, never replayed in another app.
     return async command => {
       if (newApp) deps.notice?.(permissionNotice);
       const reported = (await deps.exec("/usr/bin/osascript", ["-e", script, command], 120_000)).trim();
       const columns = Number(reported.split(":")[1]);
       notes.push(newApp
-        ? `${appLabel} opened a new window using its own profile settings; no existing window was resized.`
-        : target === "ghostty"
-        ? "Ghostty keeps the person's window size; layout uses the hosting terminal's measured width when available."
-        : target === "iterm2"
-        ? "iTerm2 keeps the person's window size; layout uses the hosting terminal's measured width when available."
-        : "The new Terminal view copies the person's front-window bounds when available; existing window settings were kept.");
-      const surface = target === "ghostty" ? reported : target === "iterm2" ? (reported.startsWith("tab") ? "tab" : "window") : "window";
-      return { app: appLabel, surface, ...(Number.isSafeInteger(columns) && columns > 0 ? { columns } : newApp ? { columns: undefined } : {}) };
+        ? `${spec.label} opened a new window using its own profile settings; no existing window was resized.`
+        : spec.hostedNote);
+      return { app: spec.label, surface: spec.surface(reported), ...(Number.isSafeInteger(columns) && columns > 0 ? { columns } : newApp ? { columns: undefined } : {}) };
     };
   }
   if (deps.platform !== "linux") return `No supported desktop launcher on ${deps.platform}.`;
