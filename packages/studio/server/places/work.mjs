@@ -1498,9 +1498,29 @@ export async function handle(req, res, args) {
   const [kind, ...rest] = path.replace(/^\/+/, "").split("/").map((s) => { try { return decodeURIComponent(s); } catch { return "\u0000"; } });
   const arg = rest.join("/");
 
+  // An item its own Core doesn't have may be a paired machine's (a link to another machine's item, or a mission's "not in a slice"
+  // item that opened to "This item isn't available here."). Each reachable machine is asked, only on a miss here, whether or not this
+  // Studio has folders of its own: folders are no sign it holds the item (they can be app folders). The one that has it answers; machines
+  // that couldn't be asked are named (unread). listFailed: the machine list itself couldn't be read.
+  const onMachines = async (/** @type {string} */ id) => {
+    const list = await machinesDefault.machines(daemon).catch(() => null);
+    if (!list || (list.why && !(list.machines ?? []).length)) return { hit: null, unread: /** @type {string[]} */ ([]), listFailed: true };
+    const named = (/** @type {any} */ m) => String(m.unnamed || !m.name ? m.id : m.name);
+    const all = (list.machines ?? []).filter((/** @type {any} */ m) => m && typeof m.id === "string");
+    const unread = all.filter((/** @type {any} */ m) => m.reach === "unreachable").map(named);
+    const hits = await Promise.all(all.filter((/** @type {any} */ m) => m.reach !== "unreachable").map(async (/** @type {any} */ m) => {
+      const via = viaHost(daemon, m.id), r = await Promise.resolve(via(`/api/queue/${encodeURIComponent(id)}`)).catch(() => null);
+      if (r?.status === 200 && r.body?.qitemId === id) return { via, r, name: named(m) };
+      if (r?.status !== 404) unread.push(named(m));   // no answer, or not one that says it isn't there
+      return null;
+    }));
+    return { hit: hits.find(Boolean) ?? null, unread, listFailed: false };
+  };
+
   // An item's one home: this person's → Needs you; anyone else's or unknown → its Work page; unreadable → null.
   if (kind === "home" && ID.test(arg)) {
-    const one = await daemon(`/api/queue/${encodeURIComponent(arg)}`);
+    let one = await daemon(`/api/queue/${encodeURIComponent(arg)}`);
+    if (one.status === 404) { const m = await onMachines(arg); if (m.hit) one = m.hit.r; }
     if (one.status !== 200 || one.body?.qitemId !== arg) return json(res, 200, { home: null });
     if (!c.item(one.body)) return json(res, 200, { home: null });
     return json(res, 200, homeOf(await waiting(c, daemon), arg));
@@ -1508,24 +1528,15 @@ export async function handle(req, res, args) {
 
   if (kind === "item" && ID.test(arg)) {
     let at = daemon, one = await daemon(`/api/queue/${encodeURIComponent(arg)}`);
-    // A fleet primary (no folders of its own) holds no project work itself: an item its own Core doesn't have may be a paired machine's
-    // (a mission's "not in a slice" item opened to "This item isn't available here."). Each reachable machine is asked;
-    // the one that has it answers the rest of this page's reads.
+    // Not here: the paired machines are asked (onMachines), and the one that has it answers the rest of this page's reads.
     let from = null, unread = /** @type {string[]} */ ([]);
-    if (one.status === 404 && !Object.keys(cfg?.roots ?? {}).length) {
-      const list = await machinesDefault.machines(daemon).catch(() => null);
-      if (!list || (list.why && !(list.machines ?? []).length)) return json(res, 503, { ok: false, why: "Studio couldn't list the paired machines just now, so it can't look for this item on them. Try again in a minute." });
-      const named = (/** @type {any} */ m) => String(m.unnamed || !m.name ? m.id : m.name);
-      const all = (list.machines ?? []).filter((m) => m && typeof m.id === "string");
-      unread = all.filter((m) => m.reach === "unreachable").map(named);
-      const hits = await Promise.all(all.filter((m) => m.reach !== "unreachable").map(async (m) => {
-        const via = viaHost(daemon, m.id), r = await Promise.resolve(via(`/api/queue/${encodeURIComponent(arg)}`)).catch(() => null);
-        if (r?.status === 200 && r.body?.qitemId === arg) return { via, r, name: named(m) };
-        if (r?.status !== 404) unread.push(named(m));   // no answer, or not one that says it isn't there
-        return null;
-      }));
-      const hit = hits.find(Boolean);
-      if (hit) { at = hit.via; one = hit.r; from = hit.name; }
+    if (one.status === 404) {
+      const m = await onMachines(arg);
+      // A Studio with no folders of its own (a fleet primary) holds no work itself, so a machine list it can't read is worth saying; one
+      // with its own folders and no paired machines (a Studio on one computer) says the item isn't here, as before.
+      if (m.listFailed && !Object.keys(cfg?.roots ?? {}).length) return json(res, 503, { ok: false, why: "Studio couldn't list the paired machines just now, so it can't look for this item on them. Try again in a minute." });
+      unread = m.unread;
+      if (m.hit) { at = m.hit.via; one = m.hit.r; from = m.hit.name; }
     }
     // A machine that couldn't be asked may have it: said, with when to try again, never the plain dead end.
     if (one.status === 404 && unread.length) return json(res, 404, { ok: false, why: `This item may be on ${unread.slice(0, 2).join(" or ")}${unread.length > 2 ? ` or ${unread.length - 2} more` : ""}, which couldn't be reached just now. Try again in a minute.` });

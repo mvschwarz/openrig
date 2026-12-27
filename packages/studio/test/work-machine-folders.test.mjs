@@ -452,6 +452,29 @@ test("an item that lives on a paired machine opens on a fleet primary: its own C
   assert.equal(none.ok, false); assert.equal(none.why, "This item isn't available here.");
 });
 
+test("a Studio with folders of its own (app folders) still opens an item that lives on a paired machine, and finds its home there", async () => {
+  // A Studio's own roots can be app folders that hold no project work, so having folders skipped the paired lookup and a link to another
+  // machine's item said "This item isn't available here."
+  const id = "qitem-20261227050822-eeeeeeee";
+  const row = { qitemId: id, summary: "Ship the post", state: "done", destinationSession: "builder@team", sourceSession: "lead@team",
+    tags: ["project:ops"], tsCreated: "2026-12-27T05:00:00Z", tsUpdated: "2026-12-27T05:08:22Z" };
+  const base = core();
+  const daemon = async (/** @type {string} */ u) => {
+    const url = new URL(u, "http://invented");
+    if (url.pathname === `/api/queue/${id}`) return url.searchParams.get("host") === "station-b" ? { status: 200, body: row } : { status: 404, body: { error: "not_found" } };
+    if (url.pathname === `/api/queue/${id}/transitions`) return { status: 404, body: {} };
+    return base.daemon(u);
+  };
+  const cfg = { daemon: "http://invented", dataDir: data(), daemonId: "with-app-folders", roots: { music: data() } };
+  const b = await get(cfg, daemon, `/item/${id}`);
+  assert.equal(b.ok, true, b.why); assert.equal(b.item.id, id); assert.equal(b.item.title, "Ship the post");
+  const h = await get(cfg, daemon, `/home/${id}`);
+  assert.notEqual(h.home, null, "the link's home is found on the paired machine too");
+  // An item no machine has, on a Studio with its own folders: said plainly, as before.
+  const alone = await get(cfg, async (u) => (u.startsWith("/api/queue/qitem-") ? { status: 404, body: {} } : base.daemon(u)), "/item/qitem-20261227050822-ffffffff");
+  assert.equal(alone.ok, false); assert.equal(alone.why, "This item isn't available here.");
+});
+
 test("a mission's work list that doesn't come back the first time is asked once more, and then reads", async () => {
   const files = { ...STATION_B, "projects/ops/missions/builder/mission.yaml": "schema: openrig.mission/v0alpha1\nmetadata:\n  id: OPS.7\ncomposition:\n  slices:\n    - ref: slices/one/slice.yaml\n",
     "projects/ops/missions/builder/SPEC.md": "---\nid: OPS.7\n---\n# Builder\n", "projects/ops/missions/builder/slices/one/slice.yaml": "kind: slice\n", "projects/ops/missions/builder/slices/one/SPEC.md": "---\nid: OPS.7.1\n---\n# One\n" };
