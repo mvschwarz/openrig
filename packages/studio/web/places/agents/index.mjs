@@ -28,6 +28,7 @@ import { termConnection, frameFor } from "./term-socket.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
+import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
@@ -91,7 +92,9 @@ const pi = appIcon;
 export const stateWord = (a) => ({ running: "Running", starting: "Starting", detached: "Detached", exited: "Exited", working: "Working", waiting: "Waiting", idle: "Idle", stopped: "Stopped" }[a.state] ?? "Unknown");
 // [id, label, capability]: a null capability is always drawn (About).
 // "What it knows", what the agent's seat knows (its lessons and recap), kept by the seat when the agent is replaced.
-const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["about", "About", null]];
+// "What it was told", what reached it when it last started and where each piece came from (told.mjs; Studio's own: the kit's list is
+// the network's too, which shows no local tabs).
+const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["told", "What it was told", null], ["about", "About", null]];
 // Conversation always shows (it never silently disappears): without one, it says why (CONV_WHY).
 export const tabsFor = (a) => TABS.filter(([, , cap]) => cap === null || cap === "conversation" || a?.capabilities?.[cap]).map(([id, lab]) => [id, lab]);
 /** The tab a page opens on: the first that has something to show (Conversation only when there is one; else Terminal, then the rest). */
@@ -223,14 +226,55 @@ function signinCurrentOf(ctx, signal) {
   if (!r) { r = Promise.resolve(ctx.api("/api/signin", { signal })).then(signinEvidence, () => null); signinReads.set(signal, r); }
   return r;
 }
-async function roster(ctx, signal) {
-  const r = await ctx.api("/api/studio/agents", { signal });
+async function roster(ctx, signal, { fresh = false } = {}) {
+  const r = await ctx.api("/api/studio/agents", { signal, ...(fresh ? { fresh: true } : {}) });
   if (r.ok === false) return { agents: [], why: r.why };
   // The host's roster has Core facts only. Combine the person's ordinary app read in this page, never in the shared host cache.
   const heldHere = (a) => a.about?.thisMachine === true && ["claude", "codex"].includes(a.about?.signinNeeded);
   const current = (r.agents ?? []).some(heldHere) ? await signinCurrentOf(ctx, signal) : null;
   return { ...r, agents: distinctNames((r.agents ?? []).map((a) => heldHere(a)
     ? { ...a, about: { ...a.about, signinLost: signinLostWithAccount(a, current) } } : a)) };
+}
+/** How long an agent page keeps checking for an agent this Studio doesn't list, and how often it reads the roster again meanwhile. A rig
+ *  that just started is listed once the roster reads it again, seconds later (longer on a busy machine), so a page opened at once said
+ *  "doesn't list this agent" and never looked again. The browser harness shortens both. */
+export const ADDING = { waitMs: 60_000, pollMs: 2000 };
+export const ADDING_WORDS = Object.freeze({ adding: "Studio is adding this agent…", long: "A rig that just started can take a minute to show here.",
+  notListed: "This Studio doesn't list this agent." });
+/** The page for an address the roster doesn't list: "Studio is adding this agent…" (or, while the roster can't be read, why) as the
+ *  roster is read again every pollMs; the agent's own page once it's listed (this address drawn again); after waitMs, what the last read
+ *  said. Drawn again only when its words change, so the waiting line keeps its place. Leaving the page stops it.
+ *  @param {any} el @param {any} route @param {any} ctx @param {AbortSignal} signal @param {any} last the read that didn't list it */
+function addingAgent(el, route, ctx, signal, last) {
+  const rig = route.agent.split("@")[1];
+  const why = (/** @type {any} */ r) => r?.why || r?.unreadRigs?.find((/** @type {any} */ g) => g.rig === rig)?.why || "";
+  const page = (/** @type {any} */ body) => render(html`<div class="pad"><h2 class="t">${route.agent}</h2>${body}<p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
+  /** @type {string | null} */ let shown = null;
+  const checking = () => {
+    const w = why(last);
+    if (w === shown) return;
+    shown = w;
+    page(w ? html`<p class="muted">${w}</p>` : trusted(waiting(ADDING_WORDS.adding, { long: ADDING_WORDS.long })));
+  };
+  // The page keeps itself current: a shell redraw (another place's read changing the cache) would start its minute again.
+  ctx.live?.();
+  /** @type {ReturnType<typeof setTimeout> | undefined} */ let timer;
+  let done = false;
+  const stop = () => { done = true; clearTimeout(timer); clearTimeout(deadline); };
+  // The wait ends on time, its own timer, even while a read is still pending; a read that answers later draws nothing.
+  const deadline = setTimeout(() => { if (done || signal.aborted) return; stop(); page(html`<p class="muted">${why(last) || ADDING_WORDS.notListed}</p>`); }, ADDING.waitMs);
+  const read = async () => {
+    if (signal.aborted || done) return;
+    const r = await roster(ctx, signal, { fresh: true }).catch(() => null);
+    if (signal.aborted || done) return;
+    if (r?.agents?.some((/** @type {any} */ x) => x.id === route.agent)) { stop(); ctx.go(location.pathname + location.search, { replace: true }); return; }
+    if (r) last = r;
+    checking();
+    timer = setTimeout(read, ADDING.pollMs);
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  checking();
+  timer = setTimeout(read, Math.min(ADDING.pollMs, ADDING.waitMs));
 }
 /** All-rigs desk: the seat (member@rig) is the identity; a short name two rigs share reads 'name · rig' everywhere it's
  *  shown, so equal names in different rigs never look like one agent. Single-rig rosters are unchanged. */
@@ -291,19 +335,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (segments.length > 1) return null;
     const agent = segments[0] ?? "";
     // Add a location's own step: tab=computer is the Connect a computer you run flow (views.mjs addLocationView).
-    const tab = ["conv", "term", "work", "knows", "about"].includes(params.tab) || (agent === "add-machine" && params.tab === "computer") ? params.tab : "conv";
+    const tab = ["conv", "term", "work", "knows", "told", "about"].includes(params.tab) || (agent === "add-machine" && params.tab === "computer") ? params.tab : "conv";
     // The Agents page's own scope, view and card size (views.mjs agentsLink). The old Wall and Everything addresses still open: as
     // Cards and as Table.
     const legacy = agent === "wall" ? "cards" : agent === "everything" ? "table" : "";
     const view = legacy || (["cards", "table", "graph"].includes(params.view) ? params.view : "");
     // restart=1: Needs you's "Restart <agent>" opens a stopped agent's page with its Restart confirm already open.
     return { agent: legacy ? "" : agent, tab, about: params.about ?? "", folder: params.folder ?? "", kind: params.kind ?? "", ref: params.ref ?? "", title: params.title ?? "", restart: params.restart === "1" ? "1" : "",
+      // check=1: a repair's receipt in Needs you opens What it was told with the check run, so the person sees the gap count drop.
+      check: params.check === "1" ? "1" : "",
       in: legacy ? "" : params.in ?? "", view, size: ["smaller", "default", "larger"].includes(params.size) ? params.size : "" };
   },
   // about=<queue item id> asks about an item; folder=<root>:<path> asks about a proposed Work slice (or, with kind=release, a proposed
   // release) by its folder.
   // A network agent's link carries its address, never Studio's own id for it (netHref).
-  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "" })}` : ""; },
+  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "", check: r.tab === "told" && r.check === "1" ? "1" : "" })}` : ""; },
 
   // One sidebar for every Agents address: the kit's tree (views.mjs), with what's open ringed.
   sidebar(el, route, ctx, signal) { return agentsSidebar(el, route, ctx, signal); },
@@ -323,7 +369,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
     if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
     const a = agents.find((x) => x.id === route.agent);
-    if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
+    if (!a) return addingAgent(el, route, ctx, signal, { why, unreadRigs });
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
     const tabs = tabsFor(a);
     const tab = tabs.some(([id]) => id === route.tab) ? route.tab : firstTab(a);
@@ -450,6 +496,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (tab === "conv") { const ia = inlineAsks(a, ctx, signal, needs, settled); onAsks = ia.update; return conversation(body, a, route, ctx, signal, { canSend, asks: ia }); }
     if (tab === "term") return terminal(body, a, ctx, signal, needs);
     if (tab === "knows") return knowsTab(body, a, ctx, signal);
+    if (tab === "told") return toldView(body, a, ctx, signal, { check: route.check === "1" });
     return workTab(body, a, ctx, signal, needs);
   },
 });
