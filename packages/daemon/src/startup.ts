@@ -1875,13 +1875,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     codexHome: configuredCodexHome,
     resolveCodexObservationHome: (sessionName, pass) => {
       // One lister per seat; share the adapter's base identity so home and readiness checks
-      // can reuse a table while every post-capture recheck still starts a later observation.
+      // can reuse a table. The post-read recheck takes only a table begun after its own call, so after the home read and
+      // its second pane lookup; in a gathered poll the seats waiting at that point share one such table.
       const listProcesses = pass?.lister(defaultListProcessesOrThrow);
       return codexObservationHomeForSession(db, sessionName, {
         cache: codexObservationHomes,
         observe: async (target, fresh) => {
           const observed = await observeCodexPaneProcess({ target, tmux: tmuxAdapter,
-            listProcesses: listProcesses ?? (() => fresh ? modelCensus.listFresh() : modelCensus.list()) });
+            listProcesses: listProcesses ? () => listProcesses({ begunAfterCall: fresh === true })
+              : () => fresh ? modelCensus.listFresh() : modelCensus.list() });
           return observed ? { pid: observed.process.pid, fingerprint: observed.fingerprint } : null;
         },
         readHome: async pid => (await readRunningCodexHomes([pid])).get(pid),

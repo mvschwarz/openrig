@@ -18,9 +18,20 @@
 //     the shared lister REJECTED: an empty array is a legitimate success and is never read as a failure, so the
 //     shared lister must reject on a failed enumeration (the lenient listers that return [] cannot be shared).
 //   - SCOPE: a pass belongs to one poll. The next poll builds a new pass, so it starts with a fresh listing.
+//   - BEGUN AFTER THE CALL: a check that must see the table after something it just did (a home read and its own
+//     second pane lookup) asks with `begunAfterCall`. It gets only a listing that begins after that call, never one
+//     already running or finished, whatever ORDER and FRESHNESS would allow.
+//   - GATHERED: work run through `participate` takes part in a gather. Its begun-after-call request waits at a gate,
+//     and one listing begins once every running participant is waiting there, has finished, or `gatherMaxWaitMs`
+//     has passed. Every waiter asked before that listing began, so it satisfies each one. Outside `participate`,
+//     the request begins its own listing at once.
 // Listings are kept per underlying lister, because different listers return different rows.
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 const DEFAULT_FRESHNESS_MS = 2_000;
+const DEFAULT_GATHER_MAX_WAIT_MS = 250;
+const participation = new AsyncLocalStorage<ObservationPass>();
 
 type Lister<Row> = () => Row[] | Promise<Row[]>;
 
@@ -36,30 +47,60 @@ interface Listing<Row> {
 export interface ObservationPassOpts {
   freshnessMs?: number;
   now?: () => number;
+  /** How long a gathered begun-after-call listing waits for participants still on their way to the gate. */
+  gatherMaxWaitMs?: number;
+}
+
+export interface ListOptions {
+  /** Only a listing that begins after this call (see BEGUN AFTER THE CALL above). */
+  begunAfterCall?: boolean;
+}
+
+interface Gather<Row> {
+  waiting: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  release: () => void;
+  listing: Promise<Listing<Row>>;
 }
 
 export class ObservationPass {
   private readonly freshnessMs: number;
   private readonly now: () => number;
   private seq = 0;
+  private readonly gatherMaxWaitMs: number;
   private readonly listings = new Map<Lister<never>, Listing<never>[]>();
+  private readonly gathers = new Map<Lister<never>, Gather<never>>();
+  private participants = 0;
 
   constructor(opts: ObservationPassOpts = {}) {
     this.freshnessMs = opts.freshnessMs ?? DEFAULT_FRESHNESS_MS;
     this.now = opts.now ?? Date.now;
+    this.gatherMaxWaitMs = opts.gatherMaxWaitMs ?? DEFAULT_GATHER_MAX_WAIT_MS;
+  }
+
+  /** Runs `work` as a participant: its begun-after-call listings gather with the other participants running now. */
+  async participate<T>(work: () => Promise<T>): Promise<T> {
+    this.participants++;
+    try {
+      return await participation.run(this, work);
+    } finally {
+      this.participants--;
+      for (const gather of this.gathers.values()) this.maybeRelease(gather);
+    }
   }
 
   /** A lister for ONE agent's checks in this pass. Create one per agent, never share it between agents: it
    *  remembers when its first check began and when its last listing finished. `base` is the shared listing and must reject when it fails;
    *  `fallback` is the agent's own read after a failed shared listing (default: `base`), so an agent keeps the
    *  failure behavior it has without a pass. */
-  lister<Row>(base: Lister<Row>, fallback: Lister<Row> = base): Lister<Row> {
+  lister<Row>(base: Lister<Row>, fallback: Lister<Row> = base): (opts?: ListOptions) => Promise<Row[]> {
     let lastDoneSeq = 0;
     let firstCallSeq: number | null = null;
-    return async () => {
+    return async (opts: ListOptions = {}) => {
       const afterSeq = firstCallSeq === null ? 0 : Math.max(lastDoneSeq, firstCallSeq);
-      firstCallSeq ??= ++this.seq;
-      const listing = this.listingFor(base, afterSeq);
+      const callSeq = ++this.seq;
+      firstCallSeq ??= callSeq;
+      const listing = opts.begunAfterCall ? await this.listingBegunAfter(base, callSeq) : this.listingFor(base, afterSeq);
       try {
         const rows = await listing.rows;
         lastDoneSeq = Math.max(lastDoneSeq, listing.doneSeq ?? ++this.seq);
@@ -73,6 +114,35 @@ export class ObservationPass {
         }
       }
     };
+  }
+
+  /** A listing begun after `callSeq`: a new one, gathered with the other participants when the caller is one. */
+  private listingBegunAfter<Row>(base: Lister<Row>, callSeq: number): Promise<Listing<Row>> | Listing<Row> {
+    if (participation.getStore() !== this || this.participants <= 1) return this.listingFor(base, callSeq);
+    let gather = this.gathers.get(base as Lister<never>) as Gather<Row> | undefined;
+    if (!gather) {
+      let release!: () => void;
+      const started = new Promise<void>(resolve => { release = resolve; });
+      const created: Gather<Row> = { waiting: 0, timer: null, release: () => {}, listing: undefined as unknown as Promise<Listing<Row>> };
+      created.release = () => {
+        if (this.gathers.get(base as Lister<never>) !== (created as Gather<never>)) return;
+        this.gathers.delete(base as Lister<never>);
+        if (created.timer) clearTimeout(created.timer);
+        release();
+      };
+      // Begun when released, so after every waiter's call: no earlier listing can satisfy this one.
+      created.listing = started.then(() => this.listingFor(base, this.seq));
+      created.timer = setTimeout(created.release, this.gatherMaxWaitMs);
+      this.gathers.set(base as Lister<never>, created as Gather<never>);
+      gather = created;
+    }
+    gather.waiting++;
+    this.maybeRelease(gather as Gather<never>);
+    return gather.listing;
+  }
+
+  private maybeRelease(gather: Gather<never>): void {
+    if (gather.waiting >= this.participants) gather.release();
   }
 
   private listingFor<Row>(base: Lister<Row>, afterSeq: number): Listing<Row> {
