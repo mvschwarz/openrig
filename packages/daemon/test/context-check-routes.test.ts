@@ -218,14 +218,17 @@ describe("/api/context", () => {
     expect((await app.request("/api/context/seat?seat=legacy-ops@acme")).status).toBe(404);
     expect((await app.request(`/api/context/seat?seat=legacy-ops@acme&rig=${encodeURIComponent(oldRigId)}`)).status).toBe(200);
 
-    // An archived-only rig is 404 by name or unqualified session, but reachable by explicit id.
+    // An archived-only rig is 404 by name or unqualified session (even if a session name ends in `@<archived-rig-id>`), but reachable by explicit id.
     const retiredId = repo.createRig("retired").id;
     const retiredNode = repo.addNode(retiredId, "lead.pm", { runtime: "claude-code", cwd: path.join(root, "work", "retired") });
     db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-retired', ?, 'lead-pm@retired', 'exited')").run(retiredNode.id);
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-retired-id-suffix', ?, ?, 'exited')").run(retiredNode.id, `lead-pm@${retiredId}`);
     repo.archiveRig(retiredId);
 
     expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "retired" }), headers: { "content-type": "application/json" } })).status).toBe(404);
     expect((await app.request("/api/context/seat?seat=lead-pm@retired")).status).toBe(404);
+    expect((await app.request(`/api/context/seat?seat=${encodeURIComponent(`lead-pm@${retiredId}`)}`)).status).toBe(404);
+    expect((await app.request(`/api/context/seat?seat=${encodeURIComponent(`lead-pm@${retiredId}`)}&rig=${encodeURIComponent(retiredId)}`)).status).toBe(200);
     expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: retiredId }), headers: { "content-type": "application/json" } })).status).toBe(200);
   });
 

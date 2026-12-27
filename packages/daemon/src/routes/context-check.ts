@@ -32,6 +32,13 @@ function rigIdOf(db: Database.Database, rig: string): string | null {
   return row?.id ?? null;
 }
 
+function liveRigIdByName(db: Database.Database, name: string): string | null {
+  const row = db.prepare(
+    "SELECT id FROM rigs WHERE name = ? AND archived_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+  ).get(name) as { id: string } | undefined;
+  return row?.id ?? null;
+}
+
 function storedSessionInRig(db: Database.Database, seat: string, rigId: string): { rigId: string; logicalId: string } | null {
   try {
     const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
@@ -62,7 +69,7 @@ export function resolveSeatRef(db: Database.Database, seat: string, rig?: string
   // Nothing after `@` (`missing@`) names no rig (I1LoC).
   const at = seat.lastIndexOf("@");
   const rigSuffix = at > 0 && at < seat.length - 1 ? seat.slice(at + 1) : null;
-  const suffixRigId = rigSuffix ? rigIdOf(db, rigSuffix) : null;
+  const suffixRigId = rigSuffix ? liveRigIdByName(db, rigSuffix) : null;
   // Exact stored session names win before derived matches (adopted seats keep their original name, #5439): check the newest live
   // generation of `@<rig>` first, then other live rigs (excluding older shadowed generations of that same rig name), newest rig first.
   if (suffixRigId) {
