@@ -27,7 +27,11 @@ export function parseMachineAgent(agent) { const m = ROUTE.exec(String(agent ?? 
 export const hereName = (ctx) => (typeof ctx?.workspace === "string" && ctx.workspace.trim()) || MWORDS.thisMachine;
 /** The paired page's tab names, the local page's own (index.mjs TABS). */
 export const PWORDS = Object.freeze({ conversation: "Conversation", work: "Work" });
+/** A paired seat's conversation whose machine was too slow to say whether it can serve it: tried again this often, this many times by itself. */
+export const SLOW_AGAIN_MS = 5000, SLOW_TRIES = 3;
+const slowTries = new Map();   // machine|seat -> tries since its last answer
 export const MWORDS = {
+  convSlow: (/** @type {string} */ machine) => `The link to ${machine} is too slow to answer just now. Trying again…`,
   loading: "Loading…",
   // A machine's group while its agents are read (say what it's waiting on, "Reading your Mac mini…").
   reading: (/** @type {string} */ machine) => `Reading ${machine}…`,
@@ -319,6 +323,20 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     if (slot) render(trusted(waiting(`Reading ${a.name}'s conversation…`)), mount(slot));
     const probe = await (convFirst ?? Promise.resolve(ctx.api(`/api/studio/machines/${encodeURIComponent(machine)}/agents/${encodeURIComponent(seat)}/sessions`, { signal })).catch(() => null));
     if (signal.aborted) return;
+    // A link too slow to answer just now (the host's read_too_slow), or a read that didn't answer at all, is said in its own words and tried
+    // again (SLOW_AGAIN_MS, at most SLOW_TRIES times, and with Try again), never "doesn't show in this Studio yet", which is for a machine
+    // that can't serve it.
+    const slow = !probe || (probe.ok === false && typeof probe.error === "string" && /_too_slow$/.test(probe.error));
+    const key = `${machine}|${seat}`;
+    if (slow && slot) {
+      const again = () => { if (!signal.aborted) ctx.go(ctx.href({ agent: route.agent, ...(route.tab ? { tab: route.tab } : {}) }), { replace: true }); };
+      const tries = (slowTries.get(key) ?? 0) + 1; slowTries.set(key, tries);
+      render(html`<div class="v2a-note" role="status" data-conv-slow><p>${typeof probe?.why === "string" && probe.why ? probe.why : MWORDS.convSlow(name)}</p>
+        <p><button class="or-link" type="button" data-conv-again @click=${again}>Try again</button></p></div>`, mount(slot));
+      if (tries <= SLOW_TRIES) { const t = setTimeout(again, SLOW_AGAIN_MS); signal.addEventListener("abort", () => clearTimeout(t), { once: true }); }
+      return;
+    }
+    slowTries.delete(key);
     if (!probe || probe.ok === false || probe.supported !== true || typeof ui?.conversation !== "function") { gap(); return; }
     // The seat stopping or starting while the tab is open enters the page again: its chip, its conversation and its earlier sessions are
     // read anew (a stopped seat's last conversation is its newest earlier one). Drafts are kept across the entry.

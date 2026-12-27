@@ -49,7 +49,7 @@ const ctx = {
     if (path === "/api/places/needs/items") return { items: [] };
     if (path === "/api/signin/tailscale") return clone(H.ts);
     // An older OpenRig over there: its sessions aren't served, so the Conversation tab draws the gap line and the command (machines.mjs).
-    if (/^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/sessions$/.test(path)) return { ok: true, supported: false };
+    if (/^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/sessions$/.test(path)) return H.sessionsSlow ? { ok: false, why: "That machine is too slow to answer just now. Trying again…", error: "read_too_slow" } : { ok: true, supported: false };
     const m = /^\/api\/places\/machines\/([^/]+)\/agents$/.exec(path);
     if (m) {
       const id = decodeURIComponent(m[1]);
@@ -291,6 +291,15 @@ window.harness.run = async () => {
   await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
   await until(() => !!$("#main [data-conv-gap]"));
   check("Conversation: says its conversation doesn't show here yet, with the step", !!$("#main [data-conv-gap]")?.textContent.startsWith(MWORDS.convGap("checker", "laptop")) && !!$("#main [data-conv-gap] [data-attach]"), $("#main [data-conv-gap]")?.textContent);
+  // A link too slow to answer the sessions read: its own words and Try again, never "doesn't show in this Studio yet".
+  H.sessionsSlow = true;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
+  await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: a slow link says so, with Try again, not the 'doesn't show here' line", $("#main [data-conv-slow] p")?.textContent === "That machine is too slow to answer just now. Trying again…"
+    && $("#main [data-conv-again]")?.textContent === "Try again" && !$("#main [data-conv-gap]"), $("#main [data-conv-slot]")?.textContent);
+  H.sessionsSlow = false;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
+  await until(() => !!$("#main [data-conv-gap]"));
   check("Conversation: no separate Talk form (one Conversation for every agent)", !$("#main form[data-seat-talk]") && tabs.length === 5 && $("#main nav[data-machine-tabs] a[aria-current='page']")?.dataset.tab === "conv");
   // Work: its queue there, what it needs from you, and Ask; the one text box is the Ask card's (the old 'ask your lead' is gone).
   await place.main(main(), page("m:laptop:checker@team", "work"), fresh(), again());

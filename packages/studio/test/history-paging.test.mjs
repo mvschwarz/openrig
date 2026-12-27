@@ -225,7 +225,8 @@ test("the page: Show earlier messages above the earlier session and the paired t
   assert.match(sync, /if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);\s*else \{\s*Object\.assign\(older, addGap\(older, gap\.pages \?\? \[\], mint, older\.reading\)\); older\.frontier = target; older\.v\+\+;/);
   // A newest window that moves on again while a gap is read is kept and synced once that gap lands, so nothing between them is left as a hole.
   assert.match(sync, /if \(older\.filling\) \{ older\.next = r; return; \}/, "kept while a gap is read");
-  assert.match(sync, /const again = older\.next; older\.next = null;\s*if \(again && epoch === older\.epoch\) olderSync\(again\);/, "synced when it lands");
+  // Taken before a reset could clear it, and synced whether the gap was read or not (a failed gap read kept it too).
+  assert.match(sync, /const again = older\.next; older\.next = null;\s*\/\/[^\n]*\n\s*if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);[\s\S]{0,600}?if \(again\) olderSync\(again\);/, "synced when it lands, even after a failed gap read");
   assert.match(sync, /if \(epoch !== older\.epoch\) \{ older\.next = null; return; \}/, "dropped when the paging started again");
   // Nothing folds or continues across the unread stretch that pages let go below the loaded run leave before the newest window.
   assert.match(draw, /const gap = older\.below\.length && loaded\.length \? loaded\.length : 0, gapAt = gap \? view\[gap\] : null;\s*const entries = foldThread\(view, keys, gap\);/);

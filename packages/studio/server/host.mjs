@@ -3244,7 +3244,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const budgetEnd = Date.now() + (pressing ? cfg.pairedPressMs ?? PAIRED_PRESS_MS : cfg.pairedOpenMs ?? PAIRED_OPEN_MS), LATE = Symbol("late");
         const within = (/** @type {Promise<any>} */ step) => { const ms = budgetEnd - Date.now();
           return ms <= 0 ? Promise.resolve(LATE) : Promise.race([step, new Promise((r) => { const t = setTimeout(() => r(LATE), ms); t.unref?.(); })]); };
-        const tooSlow = () => json(res, 200, ph[3] === "sessions" ? { ok: false, why: PAIRED_SLOW.sessions }
+        const tooSlow = () => json(res, 200, ph[3] === "sessions" ? { ok: false, why: PAIRED_SLOW.sessions, error: "read_too_slow" }
           : { ok: false, why: pressing ? PAIRED_SLOW.press : PAIRED_SLOW.open, error: pressing ? "read_too_slow" : "conversation_too_slow", ...(ph[3] === "current" ? { current: true } : {}) });
         let mach;
         if (pressing && seen && Date.now() - seen.at < PAIRED_SESSIONS_STALE_MS) { mach = seen.mach; mark("machines"); mark("agents"); }

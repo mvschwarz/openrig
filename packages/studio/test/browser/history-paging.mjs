@@ -9,7 +9,7 @@ const until = async (f) => { for (let n = 0; n < 300; n++) { if (f()) return; aw
 const m = (i) => ({ id: "qa-" + i, from: i % 2 ? "agent" : "me", text: `History message ${i}: — 🐢 ${"words ".repeat(30)}`, at: "2026-12-19T10:00:00.000Z" });
 const GEN = "0123456789abcdef";
 let readGen = GEN;   // the record's generation the newest read says (a new conversation: another one)
-let start = 100, end = 120, fail = false, single = false, reads = 0, olderCalls = 0, mode = "paging", ctrl;
+let start = 100, end = 120, fail = false, single = false, reads = 0, olderCalls = 0, mode = "paging", ctrl, olderDelay = 0, failedReads = 0, olderLog = [], holdReads = null;
 const ctx = { workspace: "qa-history", lead: null, href: () => "#", store: { get: (_k, d) => d, set: () => {} }, api: async () => ({ ok: false }) };
 /** The window ending at before (stopped at after): ten messages, or one with `single`. */
 const window_ = (p, per) => {
@@ -18,12 +18,12 @@ const window_ = (p, per) => {
 };
 const api = {
   latest: null, plainMs: 100,
-  read: async () => { reads++; return { ok: true, canSend: true, messages: Array.from({ length: end - start }, (_, i) => m(start + i)), ...(mode === "old" ? {} : { olderFrom: start * 100, generation: readGen }) }; },
+  read: async () => { if (holdReads) await holdReads; reads++; return { ok: true, canSend: true, messages: Array.from({ length: end - start }, (_, i) => m(start + i)), ...(mode === "old" ? {} : { olderFrom: start * 100, generation: readGen }) }; },
   sessions: async () => (mode === "refusal" || mode === "earlier" ? { ok: true, supported: true, current: { continuity: "resumed" }, earlier: [{ id: "01OLD" }] } : { ok: true, supported: false }),
   // An earlier session of 30 messages: its newest window holds 20-29, and it pages back ten at a time.
   earlier: async (_id, _o, page) => (mode === "refusal" ? { ok: false, error: "unsupported_runtime" } : page ? window_(page, 10)
     : { ok: true, messages: Array.from({ length: 10 }, (_, i) => m(20 + i)), olderFrom: 2000, generation: GEN }),
-  older: async (p) => { olderCalls++; if (fail) { fail = false; return { ok: false }; } return window_(p, single ? 1 : 10); },
+  older: async (p) => { olderCalls++; olderLog.push(`${p.before / 100}>${(p.after ?? 0) / 100}`); if (olderDelay) await wait(olderDelay); if (fail) { fail = false; failedReads++; return { ok: false }; } return window_(p, single ? 1 : 10); },
 };
 const rows = () => [...document.querySelectorAll("#cv .msg:not([data-working])")];
 const numbers = () => rows().map((x) => Number(/History message (\d+):/.exec(x.textContent)?.[1])).filter(Number.isFinite);
@@ -61,6 +61,22 @@ window.harness = { run: async () => {
   check("a longer gap starts the paging again: no hole and no partial rows", ns.length === 70 && ns.every((v, i) => v === 230 + i) && olderCalls - calls === 64 && !!document.querySelector("[data-older-show]"),
     `${ns.length} rows; ${olderCalls - calls} gap reads; ${ns.slice(0, 5)} ... ${ns.slice(-5)}`);
   single = false;
+
+  // The newest window moves on while a gap read is under way (queued), and that gap read fails: the paging starts again from the gap's
+  // start, and the queued window is still synced, so the stretch between them is read too, never a hole.
+  { // History loaded first (a page back), so the newest window moving on is a gap to read under it.
+    document.querySelector("[data-older-show]")?.click(); await until(() => numbers()[0] === 220);
+    olderLog = []; olderDelay = 4000; fail = true; const f0 = failedReads; start = 240; end = 310; const r3 = reads; await until(() => reads > r3);
+    start = 250; end = 320; const r4 = reads; await until(() => reads > r4);
+    // No newer read until the person has pressed Show earlier (the next newest-window read would heal it on its own).
+    let release = () => {}; holdReads = new Promise((r) => { release = r; });
+    await until(() => failedReads > f0); olderDelay = 0; await wait(300);
+    // Show earlier then reads the stretch just before the newest window: nothing between the two windows is skipped.
+    document.querySelector("[data-older-show]")?.click(); await wait(800);
+    const n3 = numbers(); holdReads = null; release();
+    check("a failed gap read keeps the newer window that queued behind it: Show earlier skips nothing", n3.at(-1) === 319 && n3.length >= 20 && n3.every((v, i) => v === n3[0] + i),
+      `${n3.length} rows; ${n3.slice(0, 3)} ... ${n3.slice(-3)}; failed ${failedReads}; reads ${olderLog.join(" ")}`);
+    check("(that case's gap read did fail while the newer window waited)", failedReads === f0 + 1, `failed ${failedReads}; reads ${olderLog.join(" ")}`); }
 
   // An older provider: its read has no olderFrom, so there is nothing to page and no button.
   mode = "old"; start = 100; end = 120; await open(); await wait(100);

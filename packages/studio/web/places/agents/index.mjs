@@ -1030,7 +1030,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // An OpenRig event (a Core nudge about the agent's own work): one muted line that names OpenRig itself, no sender label. What Core
   // actually sent stays one click away behind it, so a line can never hide words.
   const eventLine = (m) => html`${m.text}${m.at ? ` · ${time(m)}` : ""}`;
-  const row = (m) => m.skipped === "too_long" ? html`<p class="msg sub" role="status" data-skipped-message>${skippedMessageWords(a.capabilities?.terminal === true)}</p>`
+  const row = (m) => m.skipped === "too_long" ? html`<p class="msg sub" role="status" data-skipped-message data-mid=${typeof m.id === "string" ? m.id : nothing}>${skippedMessageWords(a.capabilities?.terminal === true)}</p>`
     : m.event ? html`<div class="msg other event" data-event data-mid=${typeof m.id === "string" ? m.id : nothing}>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
     : html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" data-mid=${typeof m.id === "string" ? m.id : nothing} title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? time(m) : nothing}>${label(m)}${aboutLink(m)}${
     lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
@@ -1111,6 +1111,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       if (signal.aborted) return;
       older.filling = false;
       if (epoch !== older.epoch) { older.next = null; return; }
+      // A newest window that moved on again while this gap was read (queued in older.next): taken now, before a reset below could clear it,
+      // and synced after, so the stretch between the two windows is read too, whether this gap was read or not.
+      const again = older.next; older.next = null;
       // A gap that can't be read is never left as a silent hole: the paging starts again from the newest window.
       if (!gap.ok || older.frontier !== stop) olderReset(target, gen);
       else {
@@ -1118,9 +1121,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
         // Past the cap, the pages farthest from the reader go; a press in flight does that itself when it lands.
         if (!older.busy) keepCapped(capPages(older.pages, { reader: readerAt() }));
       }
-      const again = older.next; older.next = null;
-      if (again && epoch === older.epoch) olderSync(again);
-      if (!signal.aborted) draw({ local: true });
+      if (again) olderSync(again);
+      // While the queued window's own gap is being read, the history isn't drawn against it (it would sit beside the newer window across
+      // messages not read yet); that fill draws when it lands.
+      if (!signal.aborted && !older.filling) draw({ local: true });
     })();
   };
   const readOlder = (/** @type {any} */ page) => api.older?.(page, { signal });
@@ -1166,11 +1170,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const search = { open: false, q: "", tools: false, asked: "", hits: /** @type {any[]} */ ([]), gen: "", until: /** @type {number | undefined} */ (undefined),
     done: false, busy: false, err: "", hitId: "", saved: /** @type {any} */ (null),
     // Going on by itself while nothing has matched (until SEARCH_ON_MS from the first scan); where it has got to, and the record's size.
-    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined), folded: false, note: "" };
+    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined), folded: false, note: "",
+    // How many times a search has ended (its record replaced): a scan that was under way then answers about the old record, and is dropped.
+    ended: 0 };
   const searchEl = /** @type {HTMLElement | null} */ (root.querySelector("#csearch"));
   function searchEnded() {
     if (!search.asked && !search.saved) return;
-    Object.assign(search, { hits: [], gen: "", until: undefined, done: true, on: false, saved: null, hitId: "", folded: false, err: search.asked ? SEARCH_WORDS.ended : "" });
+    Object.assign(search, { hits: [], gen: "", until: undefined, done: true, on: false, saved: null, hitId: "", folded: false, err: search.asked ? SEARCH_WORDS.ended : "", ended: search.ended + 1 });
     waitingHit = null; marked = null;
     renderSearch();
   }
@@ -1178,12 +1184,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!searching || search.busy) return;
     if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false, on: true, onUntil: Date.now() + SEARCH_ON_MS, at: "", total: undefined, folded: false }); }
     else if (!itself) search.on = false;   // the person's own "keep going": one scan, then it waits again
-    const asked = search.asked;
+    const asked = search.asked, ended = search.ended;
     search.busy = true; search.err = ""; renderSearch();
     const ask = { find: search.asked, ...(more && search.until !== undefined ? { findUntil: search.until } : {}), ...(more && search.gen ? { generation: search.gen } : {}), ...(search.tools ? { tools: true } : {}) };
     const r = await Promise.resolve(api.search?.(ask, { signal })).catch(() => null);
     if (signal.aborted) return;
     search.busy = false;
+    if (ended !== search.ended) return;   // the record was replaced while it scanned: its answer is about the old one
     if (!r?.ok) { search.err = r?.why ?? SEARCH_WORDS.cant; renderSearch(); return; }
     if (more && search.gen && r.generation !== search.gen) { Object.assign(search, { hits: [], until: undefined, done: false }); search.err = SEARCH_WORDS.cant; renderSearch(); return; }
     if (asked !== search.asked) return;   // the words changed while it scanned
