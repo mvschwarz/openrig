@@ -5,7 +5,7 @@
 // address). The page gets each side's name and, where it has one, its agent address (shown as Work shows From -> To: the name, its
 // address in the tooltip), and the text; never a connection id.
 //
-// Which connection is the agent's: net.connectionOf(agentId) -> { connection, network, ownSeats } | { why }, the network module's, from the team read's
+// Which connection is the agent's: net.connectionOf(agentId) -> { connection, network } | { why }, the network module's, from the team read's
 // per-member connection for the opaque id it gave that member, and that read's network. That's the only source: an agent whose current
 // connection can't be read has messages that are unknown, never ones found through older requests (their peer can be a former holder of
 // the place).

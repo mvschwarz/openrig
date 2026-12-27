@@ -1,8 +1,8 @@
 // @ts-check
 // A network agent's requests with other agents and people, in its Conversation beside its messages and the requests this Studio sent it
 // (nothing between a network's agents is hidden from its people). Read-only. The host reads them (GET /api/studio/network/<id>/work,
-// server/places/lib/network-requests.mjs); this draws them, and network-messages.mjs's threadEntries places them by time. A request this
-// Studio's own seat sent (fromHere) is never drawn here: the thread has it already as its own row.
+// server/places/lib/network-requests.mjs); this draws them, and network-messages.mjs's threadEntries places them by time. One this machine
+// already holds as a row in the thread (the same request, by its key) is drawn once, as that row; any other is drawn here.
 import { html, nothing } from "../../shell/tpl.mjs";
 import { nameWithAddress } from "./address-view.mjs";   // a side: its name, its address in the tooltip
 

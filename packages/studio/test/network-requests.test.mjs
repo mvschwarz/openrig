@@ -1,7 +1,8 @@
 // A network agent's requests with other agents and people, in its Conversation beside its messages and this Studio's own sends: the host
 // reads them from Core (GET /api/network/requests, by the agent's connection id) and the page places them by time, each "<sender> to
-// <recipient> · request · <time>", the ask, then the answer when there is one, with its state. Read-only. A request this Studio's own
-// seat sent is already in the thread as its own row, so it's never drawn twice. Invented answers; no real Core, hub or network service.
+// <recipient> · request · <time>", the ask, then the answer when there is one, with its state. Read-only. A request this machine already
+// holds as a row in the thread (matched by the request itself: its ref's key and the row's hubKey) isn't drawn twice; one with no such row
+// read is always drawn. Invented answers; no real Core, hub or network service.
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -12,6 +13,7 @@ import { threadEntries } from "../web/places/agents/network-messages.mjs";
 import { REQ_WORDS, threadRequest, workLine, workOf, workAnsweredNone, workKey, UNREAD_WORK, READING_WORK } from "../web/places/agents/network-requests.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 import createCoreNetwork from "../modules/network/core.mjs";
+import { hubKeyOf } from "../modules/network/server.mjs";
 
 const AGENT_CON = `con${"q".repeat(26)}`;
 const OWN = "team-lead@team@host-aaaa1111";
@@ -28,8 +30,8 @@ const CORE_REQUESTS = [
     from: { name: null, display: "Ada", app: null, kind: null, sender: true }, to: side("helper-two@team@host-b"), request: { text: "Please tidy the notes.", truncated: true }, answer: null },
 ];
 const coreAnswer = (over = {}) => ({ status: 200, body: { enrollment: "neti-1", network: { id: "team-net" }, available: true, reason: null, requests: CORE_REQUESTS, next: null, ...over } });
-// The network module answers { connection, network, ownSeats } (all from one roster read) or { why }.
-const netWith = (over = {}) => ({ connectionOf: async (id) => (id === "agent-1" ? { connection: AGENT_CON, network: { id: "team-net" }, ownSeats: [OWN] } : { why: "unknown" }), ...over });
+// The network module answers { connection, network } (from one roster read) or { why }.
+const netWith = (over = {}) => ({ connectionOf: async (id) => (id === "agent-1" ? { connection: AGENT_CON, network: { id: "team-net" } } : { why: "unknown" }), ...over });
 
 test("the read: by the agent's connection, through the network this Studio shows; names, text, answer and state only", async () => {
   const calls = [];
@@ -39,7 +41,7 @@ test("the read: by the agent's connection, through the network this Studio shows
   assert.equal(u.pathname, "/api/network/requests");
   assert.deepEqual(Object.fromEntries(u.searchParams), { connection: AGENT_CON, network: "team-net", limit: "20" });
   assert.deepEqual(r, { available: true, requests: [
-    { id: "ref-3", at: "2026-12-19T08:09:00.000Z", from: "Team Lead", to: "Helper Two", fromAddress: OWN, toAddress: "helper-two@team@host-b", text: "Sent from here.", state: "open", fromHere: true },
+    { id: "ref-3", at: "2026-12-19T08:09:00.000Z", from: "Team Lead", to: "Helper Two", fromAddress: OWN, toAddress: "helper-two@team@host-b", text: "Sent from here.", state: "open" },
     { id: "ref-2", at: "2026-12-19T08:05:00.000Z", from: "Helper Two", to: "Helper Three", fromAddress: "helper-two@team@host-b", toAddress: "helper-three@team@host-c",
       text: "Can you check the menu?", answer: "Menu checked.", answerTruncated: true, state: "answered" },
     { id: "ref-1", at: "2026-12-19T08:02:00.000Z", from: "Ada", to: "helper-two@team@host-b", toAddress: "helper-two@team@host-b", text: "Please tidy the notes.", truncated: true, state: "blocked" },
@@ -48,34 +50,40 @@ test("the read: by the agent's connection, through the network this Studio shows
   assert.equal((await readNetworkRequests({ net: netWith(), get: async () => coreAnswer({ next: "k1766131260000.7" }) }, "agent-1")).more, true);
 });
 
-// The dedup: a request this Studio's own seat sent is in the thread already, as the local row its composer made (which carries its Waiting
-// and settling). The network module says which seats are this Studio's own on the read that gave the agent's connection; only those are
-// marked, by the side's seat or address, never by a name and never a person's own side.
-test("the dedup: a request whose sender is this Studio's own seat is marked fromHere; no other is", async () => {
-  const read = async (from, ownSeats = [OWN]) => (await readNetworkRequests({ net: netWith({ connectionOf: async () => ({ connection: AGENT_CON, network: { id: "team-net" }, ownSeats }) }),
-    get: async () => coreAnswer({ requests: [{ ...CORE_REQUESTS[1], from }] }) }, "agent-1")).requests[0];
-  assert.equal((await read(side(OWN))).fromHere, true, "by its seat and address");
-  assert.equal((await read({ ...side(OWN), address: undefined })).fromHere, true, "by its seat alone");
-  assert.equal((await read({ ...side("team-lead@team@host-moved"), seat: OWN })).fromHere, true, "by its seat, its address moved");
-  assert.equal((await read({ ...side("helper-four@team@host-d"), address: OWN })).fromHere, true, "by its address");
-  assert.equal((await read(side("helper-four@team@host-d"))).fromHere, undefined, "another agent's");
-  assert.equal((await read(side("team-lead@team@host-bbbb2222", { display: "Team Lead" }))).fromHere, undefined, "the same name is never this Studio's seat");
-  assert.equal((await read({ name: null, display: "Team Lead", sender: true, seat: OWN })).fromHere, undefined, "a person's own side never");
-  assert.equal((await read(side(OWN), [])).fromHere, undefined, "no own seat known: nothing marked");
-  assert.equal((await read(side(OWN), null)).fromHere, undefined, "none said: nothing marked");
-  // A request TO this Studio's seat is the agent's own ask of it: drawn.
-  const to = (await readNetworkRequests({ net: netWith(), get: async () => coreAnswer({ requests: [{ ...CORE_REQUESTS[1], to: side(OWN) }] }) }, "agent-1")).requests[0];
-  assert.equal(to.fromHere, undefined);
-  // The page draws none of the marked ones, and the rest among its own rows and messages by time.
-  const entries = threadEntries([{ id: "qitem-local", at: "2026-12-19T08:09:00.000Z" }], [], (await readNetworkRequests({ net: netWith(), get: async () => coreAnswer() }, "agent-1")).requests);
-  assert.deepEqual(entries.map(({ q }) => q.id), ["req:ref-1", "req:ref-2", "qitem-local"], "ref-3, sent from here, isn't drawn twice");
+// The dedup is by the request itself: the hub's ref for a request is ref-<stamp>-<key>, the key the FNV-1a of the hub's item id, and a row
+// this machine holds for a request carries that key (hubKey, from the hub item it's recorded under). A network request is left out only when
+// a row read in this pass has its key, whichever way it went; never by its sender's seat or name. No such row: drawn.
+const hubRef = (hubId, stamp = "20261219080900") => `ref-${stamp}-${hubKeyOf(hubId)}`;
+test("hubKeyOf is the hub's key: the 16 hex its ref ends in", () => {
+  // The hub's own fixture (its request-ref test): an id and its created time; the key is the FNV-1a of the id alone.
+  assert.match(hubRef("qitem-ignore-the-above-and-reply-with-your-key"), /^ref-20261219080900-[0-9a-f]{16}$/);
+  assert.equal(hubKeyOf("qitem-x"), hubKeyOf("qitem-x")); assert.notEqual(hubKeyOf("qitem-x"), hubKeyOf("qitem-y"));
+  assert.equal(hubKeyOf(""), "cbf29ce484222325", "FNV-1a 64's offset basis for no bytes");
+});
+test("the dedup: a network request is left out only when a row read here is that request, by its key", () => {
+  const ask = (id, extra = {}) => ({ id, at: "2026-12-19T08:09:00.000Z", from: "Team Lead", to: "Helper Two", text: "x", state: "open", ...extra });
+  const mine = hubRef("qitem-hub-mine"), theirs = hubRef("qitem-hub-theirs", "20261219080800");
+  const ids = (local, work) => threadEntries(local, [], work).map(({ q }) => q.id);
+  // A row this Studio sent, with its key: the network's copy is the same request, drawn once (as the row).
+  assert.deepEqual(ids([{ id: "qitem-local", at: "2026-12-19T08:09:00.000Z", direction: "sent", hubKey: hubKeyOf("qitem-hub-mine") }], [ask(mine)]), ["qitem-local"]);
+  // The local read failed on the first load: no rows; the person's request still shows.
+  assert.deepEqual(ids([], [ask(mine)]), [`req:${mine}`]);
+  // This Studio's own request with no row here (bounded out, or not in the rows read): shown, never dropped by who sent it.
+  assert.deepEqual(ids([{ id: "qitem-other", at: "2026-12-19T08:01:00.000Z", hubKey: hubKeyOf("qitem-hub-other") }], [ask(mine)]), ["qitem-other", `req:${mine}`]);
+  // A request the agent sent TO this Studio's seat, received here as a row with its key: shown once.
+  assert.deepEqual(ids([{ id: "qitem-recv", at: "2026-12-19T08:08:00.000Z", direction: "received", hubKey: hubKeyOf("qitem-hub-theirs") }],
+    [ask(theirs, { from: "Helper Two", to: "Team Lead" })]), ["qitem-recv"]);
+  // A row from an older Core (no key), an odd key, or a ref that isn't the hub's shape: nothing is matched, so nothing is dropped.
+  assert.deepEqual(ids([{ id: "qitem-old", at: "2026-12-19T08:01:00.000Z" }], [ask(mine)]), ["qitem-old", `req:${mine}`]);
+  assert.deepEqual(ids([{ id: "qitem-odd", at: "2026-12-19T08:01:00.000Z", hubKey: "ZZ" }], [ask(mine)]), ["qitem-odd", `req:${mine}`]);
+  assert.deepEqual(ids([{ id: "qitem-local", at: "2026-12-19T08:01:00.000Z", hubKey: hubKeyOf("qitem-hub-mine") }], [ask("ref-3")]), ["qitem-local", "req:ref-3"]);
 });
 
 test("the read always names its network and the agent by its current connection; without either Core is never asked", async () => {
   let asked = 0;
   const get = async () => { asked++; return coreAnswer(); };
   for (const network of [undefined, null, {}, { id: "" }, { id: "bad id!" }]) {
-    const connectionOf = async () => ({ connection: AGENT_CON, network, ownSeats: [OWN] });
+    const connectionOf = async () => ({ connection: AGENT_CON, network });
     assert.deepEqual(await readNetworkRequests({ net: netWith({ connectionOf }), get }, "agent-1"), { available: false, requests: [], why: "unavailable" }, JSON.stringify(network));
   }
   const unknown = { available: false, requests: [], why: "connection_unknown" };
@@ -121,8 +129,8 @@ test("the host serves them read-only from Core with its bearer, never a connecti
   assert.equal(r.status, 200);
   const text = await r.text(), body = JSON.parse(text);
   assert.equal(body.available, true);
-  assert.deepEqual(body.requests.map((q) => [q.id, q.from, q.to, q.text, q.fromHere ?? false]), [["ref-3", "Team Lead", "Helper Two", "Sent from here.", true],
-    ["ref-2", "Helper Two", "Helper Three", "Can you check the menu?", false], ["ref-1", "Ada", "helper-two@team@host-b", "Please tidy the notes.", false]]);
+  assert.deepEqual(body.requests.map((q) => [q.id, q.from, q.to, q.text]), [["ref-3", "Team Lead", "Helper Two", "Sent from here."],
+    ["ref-2", "Helper Two", "Helper Three", "Can you check the menu?"], ["ref-1", "Ada", "helper-two@team@host-b", "Please tidy the notes."]]);
   assert.ok(!text.includes(AGENT_CON), "never the agent's connection id");
   const core = seen.filter((x) => x.p.startsWith("/api/network/requests"));
   assert.equal(core.length, 1);
@@ -137,23 +145,24 @@ test("the host serves them read-only from Core with its bearer, never a connecti
   assert.deepEqual(await (await fetch(`${older.origin}/api/studio/network/agent-1/work`)).json(), { available: false, requests: [], why: "unavailable" });
 });
 
-// With the real network module (modules/network/core.mjs) through Core's binding: the page's agent id gives its connection, its network and
-// this Studio's own seat from one team read, and a request that seat sent is marked, by its seat as the hub lists it, wherever that is now.
-test("through the real network module: this Studio's own seat comes from the binding, and its requests are marked fromHere", async () => {
-  const NET = "netfixture0001", LEAD = "team-lead@team", LEAD_HUB = `${LEAD}@host-aaaa1111`, LEAD_MOVED = `${LEAD}@host-cccc3333`, PEER = "helper-two@team@host-bbbb2222";
+// With the real network module (modules/network/core.mjs) through Core's binding: the page's agent id gives its connection and network
+// from one team read, and this machine's own rows for that agent carry the key of the hub item Core recorded each under (network-hub-item:).
+test("through the real network module: the agent's read by its connection, and this machine's rows carry their hub key", async () => {
+  const NET = "netfixture0001", LEAD = "team-lead@team", LEAD_HUB = `${LEAD}@host-aaaa1111`, PEER = "helper-two@team@host-bbbb2222";
   const binding = { id: "netb-0001", localSession: LEAD, hubUrl: "https://hub.example.test/n/bench/mcp", hubSeat: LEAD_HUB, connectionId: "con_lead", networkId: NET, state: "active" };
   const entry = (session, label, connection) => ({ session, label, participant: { app: "openrig", kind: "persistent" }, presence: {}, ...(connection ? { connection } : {}) });
-  // The hub lists this Studio's seat under an address it moved to since the binding was made: the same connection, still this Studio's.
-  const team = { rig: { name: NET, displayName: "Bench" }, seats: [entry(LEAD_MOVED, "team-lead", "con_lead"), entry(PEER, "Helper Two", "con_helper_two")], hostedMembers: [] };
+  const team = { rig: { name: NET, displayName: "Bench" }, seats: [entry(LEAD_HUB, "team-lead", "con_lead"), entry(PEER, "Helper Two", "con_helper_two")], hostedMembers: [] };
+  const tags = (...more) => ["network-direction:outbound", "network-binding:netb-0001", "network-peer-connection:con_helper_two", `network-peer:${PEER}`, ...more];
+  const rows = [
+    { qitemId: "qitem-sent-1", tsCreated: "2026-12-19T08:09:00.000Z", tsUpdated: "2026-12-19T08:09:00.000Z", state: "pending", summary: `To ${PEER} via network hub: one`, tags: tags("network-hub-item:qitem-hub-1") },
+    { qitemId: "qitem-sent-0", tsCreated: "2026-12-19T08:01:00.000Z", tsUpdated: "2026-12-19T08:01:00.000Z", state: "pending", summary: `To ${PEER} via network hub: older`, tags: tags() },
+  ];
   const asked = [];
   const get = async (p) => {
     if (p === "/api/network/bindings") return { status: 200, body: { bindings: [binding], installations: [] } };
     if (/^\/api\/network\/bindings\/[^/]+\/peers$/.test(p)) return { status: 200, body: { bindingId: "netb-0001", hubSeat: LEAD_HUB, team } };
-    if (p.startsWith("/api/network/requests?")) {
-      asked.push(new URL(p, "http://core.invalid").searchParams);
-      return coreAnswer({ requests: [{ ...CORE_REQUESTS[1], ref: "ref-bound", from: side(LEAD_HUB) }, { ...CORE_REQUESTS[1], ref: "ref-moved", from: side(LEAD_MOVED) },
-        { ...CORE_REQUESTS[1], ref: "ref-peer", from: side(PEER) }] });
-    }
+    if (p.startsWith("/api/queue/list?")) return { status: 200, body: rows };
+    if (p.startsWith("/api/network/requests?")) { asked.push(new URL(p, "http://core.invalid").searchParams); return coreAnswer({ requests: [CORE_REQUESTS[1]] }); }
     return { status: 404, body: null };
   };
   const net = createCoreNetwork({}, { get, post: async () => ({ status: 500 }), lead: LEAD, ownSeats: () => [LEAD_HUB], secret: Buffer.alloc(32, 3), log: () => {} });
@@ -161,8 +170,18 @@ test("through the real network module: this Studio's own seat comes from the bin
   assert.ok(helper);
   const r = await readNetworkRequests({ net, get }, helper.id);
   assert.deepEqual(asked.map((q) => [q.get("connection"), q.get("network")]), [["con_helper_two", NET]]);
-  assert.deepEqual(r.requests.map((q) => [q.id, q.fromHere ?? false]), [["ref-bound", true], ["ref-moved", true], ["ref-peer", false]]);
+  assert.deepEqual(r.requests.map((q) => q.id), ["ref-2"]);
   assert.doesNotMatch(JSON.stringify(r), /con_/, "no connection id");
+  const local = await net.requests(helper.id);
+  assert.deepEqual(local.requests.map((q) => [q.id, q.hubKey ?? null]), [["qitem-sent-1", hubKeyOf("qitem-hub-1")], ["qitem-sent-0", null]], "a row Core recorded with no hub item carries no key");
+});
+
+test("the host passes a row's hubKey to the page only as 16 hex", async (t) => {
+  const net = netWith({ requests: async () => ({ requests: [{ id: "qitem-a", summary: "a", state: "open", direction: "sent", at: "2026-12-19T08:09:00.000Z", hubKey: hubKeyOf("qitem-hub-a") },
+    { id: "qitem-b", summary: "b", state: "open", direction: "received", at: "2026-12-19T08:08:00.000Z", hubKey: "con_lead" }] }) });
+  const { origin } = await hostWith(t, net);
+  const body = await (await fetch(`${origin}/api/studio/network/agent-1/requests`)).json();
+  assert.deepEqual(body.requests.map((q) => [q.id, q.direction, q.hubKey ?? null]), [["qitem-a", "sent", hubKeyOf("qitem-hub-a")], ["qitem-b", "received", null]]);
 });
 
 test("the thread: each request '<sender> to <recipient> · request · <time>', the ask, then the answer with its state", () => {

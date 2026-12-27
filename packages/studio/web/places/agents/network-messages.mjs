@@ -62,14 +62,18 @@ export function dmsLine(dms) {
   return dms?.available === false ? html`<p class="sub" data-dms-unread>${DM_WORDS.unread(dms.why)}</p>` : nothing;
 }
 
+/** A row's hubKey, and the key at the end of a network request's ref (ref-<stamp>-<key>): the same request when they're equal. */
+const HUB_KEY = /^[0-9a-f]{16}$/, REF = /^ref-[0-9]{14}-([0-9a-f]{16})$/;
 /** A message's thread key: never the same as a request's id. @param {{ id: string }} m */
 export const dmKey = (m) => `dm:${m.id}`;
 
 /**
- * The thread's entries, oldest first: each request this Studio sent (at its sent time, as before), each message (at its own time), and
- * each of the agent's requests with other agents and people (network-requests.mjs, at its own time), so each sits between the entries
- * around it. A message is { dm } with its key, an agent's request { work } with its own; a request this Studio sent keeps its own shape and
- * index. An agent's request this Studio's own seat sent (fromHere) isn't an entry: it's in the thread already, as this Studio's own row.
+ * The thread's entries, oldest first: each request this machine holds as a row (at its time, as before), each message (at its own time),
+ * and each of the agent's requests with other agents and people (network-requests.mjs, at its own time), so each sits between the entries
+ * around it. A message is { dm } with its key, an agent's request { work } with its own; a row this machine holds keeps its own shape and
+ * index. An agent's request is left out only when one of these rows is that same request: its ref ends in the row's hubKey (the hub's key
+ * for the request). Never by which side sent it, nor by a name: a request with no such row here (the rows couldn't be read, were cut short,
+ * or don't hold it) is drawn, so a person's request never vanishes; at worst one shows twice.
  * @param {any[]} requests @param {any[]} messages @param {any[]} [work]
  * @returns {{ q: any, i: number }[]}
  */
@@ -77,7 +81,8 @@ export function threadEntries(requests, messages, work = []) {
   const reqs = (requests ?? []).map((q, i) => ({ q, i, at: Date.parse(q?.at) || 0 }));
   const dms = (Array.isArray(messages) ? messages : []).filter((m) => m && typeof m.id === "string" && m.id)
     .map((m, k) => ({ q: { id: dmKey(m), at: m.at, dm: m }, i: reqs.length + k, at: Date.parse(m.at) || 0 }));
-  const asks = (Array.isArray(work) ? work : []).filter((w) => w && typeof w.id === "string" && w.id && w.fromHere !== true)
+  const held = new Set(reqs.map(({ q }) => q?.hubKey).filter((k) => typeof k === "string" && HUB_KEY.test(k)));
+  const asks = (Array.isArray(work) ? work : []).filter((w) => w && typeof w.id === "string" && w.id && !held.has(REF.exec(w.id)?.[1] ?? ""))
     .map((w, k) => ({ q: { id: workKey(w), at: w.at, work: w }, i: reqs.length + dms.length + k, at: Date.parse(w.at) || 0 }));
   return [...reqs, ...dms, ...asks].sort((x, y) => (x.at - y.at) || x.i - y.i).map(({ q, i }) => ({ q, i }));
 }
