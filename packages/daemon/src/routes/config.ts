@@ -13,7 +13,7 @@
 // agents stay on CLI-shell-out per the shipped openrig-user-settings skill.
 
 import { Hono } from "hono";
-import { settingsBrowser, restoreMaskedAllowlist, maskAllowlist } from "../domain/user-settings/settings-browser.js";
+import { settingsBrowser, restoreMaskedAllowlist, allowlistShown, allowlistRedactor } from "../domain/user-settings/settings-browser.js";
 import { resolveDefaultReceiver, type DefaultReceiver } from "../domain/default-receiver.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import {
@@ -134,16 +134,17 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
     const allowlist = key === "daemon.allowed_origins" || key === "daemon.allowed_hosts";
     try {
       // The settings view masks an allowlist entry's password: a list saved from it with that part unchanged keeps the stored password.
-      const value = allowlist ? restoreMaskedAllowlist(body.value, String(store.resolveOne(key as never).value ?? "")) : body.value;
+      const value = allowlist ? restoreMaskedAllowlist(body.value, String(store.resolveOne(key as never).value ?? ""), allowlistRedactor(opts.home)) : body.value;
       store.set(key, value);
       // After the save, never inside its outcome: publishing reads the database to allocate a sequence
       // number, and a failure there must not turn a write that happened into a 400 the client retries.
       if (isBoundarySettingKey(key)) recordSettingsChange(c, key, "set");
       return c.json({ ok: true, key, resolved: isDynamic ? store.resolveFeedHostSubscription(key) : store.resolveOne(key as never) });
     } catch (err) {
-      // An allowlist's rejection quotes the entry it refused: masked as the view shows it, so a restored or typed password never leaves Core.
+      // An allowlist's rejection quotes the entry it refused: as the view shows it (a configured credential redacted, a password masked), so
+      // a restored or typed secret never leaves Core.
       const message = (err as Error).message;
-      return c.json({ error: allowlist ? maskAllowlist(message) : message }, 400);
+      return c.json({ error: allowlist ? allowlistShown(message, allowlistRedactor(opts.home)) : message }, 400);
     }
   });
 

@@ -134,6 +134,27 @@ describe("who can reach this computer", () => {
     expect(fileValue(), "changed text: no exact match, saved as written").toBe("custom://fixture-user:•••@studio.example/three");
   });
 
+  // The restore keys use the view's own transformation (a configured credential redacted, then the password masked): an entry left as shown
+  // gets its stored text back even when another credential is redacted inside it.
+  it("an entry shown with a configured credential redacted inside it keeps its stored text when saved as shown", async () => {
+    vi.stubEnv("SLACK_BOT_TOKEN", "fixture-config-token");
+    const stored = "custom://fixture-user:fixture-pass@studio.example/fixture-config-token, https://studio.example";
+    set({ allowedOrigins: stored });
+    const { save, fileValue } = route();
+    const shown = entry("daemon.allowed_origins")!.value as string;
+    expect(shown).toBe("custom://fixture-user:•••@studio.example/[redacted], https://studio.example");
+    expect((await save(shown)).status).toBe(200);
+    expect(fileValue(), "unchanged save: the stored entry, never the mask or the redaction").toBe(stored);
+    expect((await save(`${shown}, https://other.example`)).status).toBe(200);
+    expect(fileValue(), "another entry added beside it").toBe(`${stored}, https://other.example`);
+    // A rejected save quotes the entry as the view shows it: the credential redacted too.
+    const r = await save("custom://fixture-user:fixture-pass@studio.example/fixture-config-token bad");
+    expect(r.status).toBe(400);
+    const body = await r.text();
+    expect(body).not.toMatch(/fixture-config-token|fixture-pass/);
+    expect(body).toContain("custom://fixture-user:•••@studio.example/[redacted] bad");
+  });
+
   // A save Core rejects says why, quoting the entry as the person sees it: never a stored password put back into it.
   it("a rejected save's error carries no stored password, and the stored value is unchanged", async () => {
     const stored = "custom://fixture-user:fixture-pass@studio.example";

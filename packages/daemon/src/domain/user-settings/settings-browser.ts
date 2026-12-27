@@ -77,19 +77,26 @@ export function maskAllowlist(text: string): string {
     return u ? `${scheme}${u.name}:${ALLOWLIST_MASK}@${u.host}` : all;
   });
 }
-/** A list saved from the settings view: an entry whose whole text is exactly what the view showed for a stored entry (its password masked)
- *  gets that stored entry back, so the mask is never written over its password. Stored entries that showed the same text are matched in
- *  the order they appear. Any other entry (changed, new, or with no stored entry left that showed it) is saved as written.
- *  @param next the list as saved @param stored the list as configured now */
-export function restoreMaskedAllowlist(next: string, stored: string): string {
-  if (!next.includes(ALLOWLIST_MASK)) return next;
+/** An allowlist as the settings view shows it: a configured credential's value redacted, then each entry's password masked. The view and a
+ *  save's restore both use this, so an entry left as shown is recognised exactly. @param text the configured list @param redact the
+ *  configured credentials' redactor (readConnectionConfiguration's text) */
+export const allowlistShown = (text: string, redact: (v: unknown) => string | null) => maskAllowlist(redact(text) ?? text);
+/** The redactor the settings view uses on this machine. @param home OpenRig's home */
+export const allowlistRedactor = (home = getOpenRigHome()) => readConnectionConfiguration(home).text;
+/** A list saved from the settings view: an entry whose whole text is exactly what the view showed for a stored entry (its password masked,
+ *  a configured credential redacted) gets that stored entry back, so an entry left as shown never has the mask or a redaction written over
+ *  it. Stored entries that showed the same text are matched in the order they appear. Any other entry (changed, new, or with no stored
+ *  entry left that showed it) is saved as written. @param next the list as saved @param stored the list as configured now
+ *  @param redact the view's redactor (allowlistRedactor) */
+export function restoreMaskedAllowlist(next: string, stored: string, redact: (v: unknown) => string | null = () => null): string {
   const shown = new Map<string, string[]>();
   for (const item of stored.split(",")) {
-    const entry = item.trim(), display = maskAllowlist(entry);
+    const entry = item.trim(), display = allowlistShown(entry, redact);
     if (entry && display !== entry) shown.set(display, [...(shown.get(display) ?? []), entry]);
   }
+  if (!shown.size) return next;
   return next.split(",").map((item) => {
-    const text = item.trim(), kept = text.includes(ALLOWLIST_MASK) ? shown.get(text)?.shift() : undefined;
+    const text = item.trim(), kept = shown.get(text)?.shift();
     return kept === undefined ? item : item.replace(text, kept);
   }).join(",");
 }
@@ -117,7 +124,7 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
   // The daemon's two allowlists: the person's own configured text, shown as it is (the page escapes it) and never withheld, so they can
   // see and change what they set. Only a secret is masked: a configured credential's value (redact), and a password in an entry's user part.
   if (kind === "hosts" || kind === "origins") {
-    return { value: maskAllowlist(redact(value) ?? value), reason: null };
+    return { value: allowlistShown(value, redact), reason: null };
   }
   if (!value) return { value: "", reason: null };
   if (kind === "scalar") return hidden("Unreviewed string value withheld.");
