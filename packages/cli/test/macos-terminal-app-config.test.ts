@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigStore } from "../src/config-store.js";
 import { SettingsStore } from "../../daemon/src/domain/user-settings/settings-store.js";
-import { resolveMacosTerminalApp } from "../src/terminal-window.js";
+import { defaultWindowDeps, resolveMacosTerminalApp } from "../src/terminal-window.js";
 
 it("the macOS terminal app twins default to automatic and reject unknown values", () => {
   const home = mkdtempSync(join(tmpdir(), "macos-app-setting-"));
@@ -39,6 +39,44 @@ it("the macOS terminal app twins default to automatic and reject unknown values"
     expect(cli.resolveWithSource("terminal.macos_app")).toMatchObject({ value: "terminal", source: "env" });
     expect(daemon.resolveOne("terminal.macos_app")).toMatchObject({ value: "terminal", source: "env" });
   } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it("a hand-edited non-string file value falls back to automatic detection in both twins", () => {
+  const home = mkdtempSync(join(tmpdir(), "macos-app-setting-"));
+  const file = join(home, "config.json");
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    vi.stubEnv("OPENRIG_TERMINAL_MACOS_APP", undefined);
+    writeFileSync(file, JSON.stringify({ terminal: { macosApp: ["iterm2"] } }));
+    expect(new ConfigStore(file).resolveWithSource("terminal.macos_app")).toMatchObject({ value: "", source: "default" });
+    expect(new SettingsStore(file).resolveOne("terminal.macos_app")).toMatchObject({ value: "", source: "default" });
+    expect(new ConfigStore(file).resolve().terminal.macosApp).toBe("");
+  } finally {
+    stderr.mockRestore();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it("an explicit env choice still applies when config.json is malformed", () => {
+  const home = mkdtempSync(join(tmpdir(), "macos-app-setting-"));
+  writeFileSync(join(home, "config.json"), "{not json");
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_TERMINAL_MACOS_APP", "iterm2");
+    expect(defaultWindowDeps().macosApp).toBe("iterm2");
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining("terminal.macos_app could not be resolved: Config file at"));
+
+    vi.stubEnv("OPENRIG_TERMINAL_MACOS_APP", "warp");
+    expect(defaultWindowDeps().macosApp).toBe("");
+    vi.stubEnv("OPENRIG_TERMINAL_MACOS_APP", undefined);
+    expect(defaultWindowDeps().macosApp).toBe("");
+  } finally {
+    stderr.mockRestore();
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
   }

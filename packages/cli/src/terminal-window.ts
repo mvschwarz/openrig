@@ -33,8 +33,15 @@ function readConfiguredMacosApp(): MacosTerminalApp {
   try {
     // resolve() warns about an invalid file or env value and falls back to "" (automatic detection).
     return new ConfigStore().resolve().terminal.macosApp as MacosTerminalApp;
-  } catch {
-    return "";
+  } catch (error) {
+    // A malformed config.json throws before env values are read, so read an explicit env choice here.
+    const reason = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[openrig-config] terminal.macos_app could not be resolved: ${reason}; using OPENRIG_TERMINAL_MACOS_APP or automatic detection\n`);
+    try {
+      return resolveMacosTerminalApp(process.env.OPENRIG_TERMINAL_MACOS_APP);
+    } catch {
+      return "";
+    }
   }
 }
 

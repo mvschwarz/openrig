@@ -1254,8 +1254,9 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
     }
   },
-  "terminal.macos_app": (raw) => {
-    if (raw !== "" && raw !== "ghostty" && raw !== "terminal" && raw !== "iterm2") {
+  "terminal.macos_app": (raw, value) => {
+    // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+    if (typeof value !== "string" || (value !== "" && value !== "ghostty" && value !== "terminal" && value !== "iterm2")) {
       throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
     }
   },
