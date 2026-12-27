@@ -893,7 +893,8 @@ async function overviewMain(el, k, ctx, signal, r = /** @type {any} */ ({})) {
   };
   /** @type {any} */ let lw = null, shown = false, wsMore = false, allMissions = /** @type {any[]} */ ([]);
   if (k === "missions" || k === "workspace") void runLevel(el, { r, ctx, signal, head: { at: 0 }, missions: () => allMissions, paint: (body, o) => { lw = { body, ...o }; if (shown) paint(); },
-    reread: async () => { await Promise.all(ordered.map((id) => projectRefreshed(ctx, id).then((x) => { if (x) got.set(id, x); }))); paint(); } });
+    // A current read clears that project's "couldn't be read" line; a failed one leaves it.
+    reread: async () => { await Promise.all(ordered.map((id) => projectRefreshed(ctx, id).then((x) => { if (x) { got.set(id, x); kept.delete(id); } }))); paint(); } });
   // Its served answer first (the sidebar's same read): with a servedAt it's the last good answer, drawn while the current read (the
   // sidebar's same refresh) goes on and then replaced by it; a current read that fails keeps it. Without one it's already current. One
   // read of each project at a time, never two loops beside each other.

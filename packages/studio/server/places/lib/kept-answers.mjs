@@ -43,8 +43,9 @@ export function keptAnswers(cfg, { writable } = {}) {
     put(kind, key, value, at) {
       if (!canWrite()) return;   // a Studio that can't write keeps nothing here (its answers stay in memory as before, bounded there)
       let size = 0; try { size = Buffer.byteLength(JSON.stringify(value)); } catch { return; }
-      // Too large to keep: an older copy goes too, on disk as well (else a restart would bring it back).
-      if (size > KEPT_ONE_MAX_BYTES) { if (key in e.data[kind]) { delete e.data[kind][key]; e.removed.add(`${kind}\0${key}`); later(); } return; }
+      // Too large to keep: an older copy goes too, on disk as well (else a restart would bring it back), even one only another writer put
+      // there after this one read the file.
+      if (size > KEPT_ONE_MAX_BYTES) { delete e.data[kind][key]; e.removed.add(`${kind}\0${key}`); later(); return; }
       delete e.data[kind][key]; e.data[kind][key] = { at, value };   // re-added last: the newest is kept longest
       e.removed.delete(`${kind}\0${key}`);
       later();

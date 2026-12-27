@@ -92,6 +92,19 @@ test("an answer grown too large is removed on disk too, so a restart doesn't bri
   assert.equal(keptAnswers({ dataDir }, w).get("missions", "k"), null);
 });
 
+test("an answer too large removes the key's copy on disk even when only another Studio wrote it there after this one read the file", async () => {
+  const dataDir = tmp("kept-big-theirs-"), file = path.join(dataDir, KEPT_FILE), w = { writable: () => true };
+  const mine = keptAnswers({ dataDir }, w);   // loaded an empty keep
+  fs.writeFileSync(file, JSON.stringify({ schema: "openrig.studio-work-kept.v1", projects: {}, missions: { k: { at: 5000, value: { ok: true, missions: ["theirs, older"] } } } }));
+  mine.put("missions", "k", { ok: true, blob: "x".repeat(KEPT_ONE_MAX_BYTES + 1) }, 6000);   // too large: the older copy goes
+  mine.put("missions", "other", { ok: true, missions: ["other"] }, 6001);
+  await settle();
+  _forgetKept();
+  const again = keptAnswers({ dataDir }, w);
+  assert.equal(again.get("missions", "k"), null, "a restart doesn't serve the older answer as last good");
+  assert.deepEqual(again.get("missions", "other")?.value.missions, ["other"]);
+});
+
 test("a write checks the lock itself when it happens, and merges with what another Studio wrote meanwhile", async () => {
   const dataDir = tmp("kept-lock-"), file = path.join(dataDir, KEPT_FILE);
   keptAnswers({ dataDir }, { writable: (strict) => !strict }).put("missions", "k", { ok: true, missions: ["a"] }, 1000);
@@ -151,7 +164,32 @@ test("the projects list: a kept list older than a day isn't served; a successful
   assert.deepEqual(next.projects, [], "the empty list, not the removed project");
 });
 
-test("a removal whose write failed is still carried by the next write, so a later unrelated write and a reload don't bring it back", async () => {
+test("one of this Studio's own roots that can't be listed: that scan isn't kept, so the next start still has the last good list", async (t) => {
+  const root = tmp("kept-unread-"), dataDir = tmp("kept-unread-data-");
+  const p = path.join(root, "projects/shop"); fs.mkdirSync(p, { recursive: true });
+  fs.writeFileSync(path.join(p, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: shop\n  name: Shop\n");
+  const cfg = { daemon: "http://invented", daemonId: `kept-${path.basename(root)}`, dataDir, roots: { workspace: root } };
+  const ask = async (q = "") => { let body; const u = new URL(`http://x/api/places/work/projects${q}`);
+    await handle({ method: "GET", url: u.href }, {}, { path: "/projects", cfg, viewer: { owner: true, entityId: "maya" },
+      json: (_req, _res, value) => { body = value; return true; }, daemon: async () => ({ status: 200, body: [] }) });
+    return body; };
+  _forgetProjects(); _forgetKept();
+  assert.deepEqual((await ask("?join=1")).projects, ["shop"]);
+  await settle();
+  const file = path.join(dataDir, KEPT_FILE), keptIds = () => Object.values(JSON.parse(fs.readFileSync(file, "utf8")).projects ?? {}).map((v) => v.value?.projects);
+  assert.deepEqual(keptIds(), [["shop"]]);
+  fs.chmodSync(root, 0o000);   // the root can't be listed for a moment
+  try {
+    let listable = true; try { fs.readdirSync(root); } catch { listable = false; }
+    if (listable) { t.skip("this user can list a folder with no permissions (root), so the unread root can't be made"); return; }
+    _forgetProjects();
+    await ask("?join=1");
+    await settle();
+  } finally { fs.chmodSync(root, 0o700); }
+  assert.deepEqual(keptIds(), [["shop"]], "the last good list stands; an unread root isn't kept as an empty one");
+});
+
+test("a removal whose write failed is still carried by the next write, so a later unrelated write and a reload don't bring it back", async (t) => {
   const dataDir = tmp("kept-gone-"), w = { writable: () => true };
   keptAnswers({ dataDir }, w).put("missions", "k", { ok: true, missions: ["old"] }, 1000);
   await settle();
@@ -160,6 +198,10 @@ test("a removal whose write failed is still carried by the next write, so a late
     keptAnswers({ dataDir }, w).put("missions", "k", { ok: true, blob: "x".repeat(KEPT_ONE_MAX_BYTES + 1) }, 2000);   // too large: removed
     await settle();
   } finally { fs.chmodSync(dataDir, 0o700); }
+  // The write must really have failed (the older answer still on disk), or this tests nothing: a user who can write into a read-only
+  // folder (root) can't make it fail this way.
+  const onDisk = JSON.parse(fs.readFileSync(path.join(dataDir, KEPT_FILE), "utf8"));
+  if (!onDisk.missions?.k) { t.skip("this user can write into a read-only folder, so the failed write can't be made"); return; }
   keptAnswers({ dataDir }, w).put("missions", "other", { ok: true, missions: ["other"] }, 3000);   // an unrelated write that succeeds
   await settle();
   _forgetKept();

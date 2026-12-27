@@ -1232,8 +1232,9 @@ export function cachedProjects(roots, now = Date.now(), scan = recordedProjects)
     // these roots came from, and every machine read that failed while it ran), kept with its ids, so a machine read well during or
     // after the scan (by any read) doesn't make a list that misses its projects look complete.
     const started = Date.now(), watch = watchMachineFailures(), rootsDown = rootsDownOf.get(roots) ?? [];
-    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started, unread: unreadOf(watch.failed, rootsDown) }); return ids; },
-      () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now(), scannedAt: e.scannedAt ?? e.at, unread: e.unread ?? [] }); return e.ids; } projectsCache.delete(k); return []; })
+    const failedRoots = rootsFailed.has(roots);
+    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started, unread: unreadOf(watch.failed, rootsDown), ...(failedRoots || scanIncomplete.has(ids) ? { incomplete: true } : {}) }); return ids; },
+      () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now(), scannedAt: e.scannedAt ?? e.at, unread: e.unread ?? [], ...(e.incomplete ? { incomplete: true } : {}) }); return e.ids; } projectsCache.delete(k); return []; })
       .finally(() => { watch.stop(); const cur = projectsCache.get(k); if (cur) delete cur.inflight; });
     projectsCache.set(k, e);
     return e.inflight;
@@ -1258,6 +1259,13 @@ export async function projectDirOf(roots, id) {
 export { metadataId, readText };
 async function recordedProjects(roots) {
   const ids = new Set(), on = new Map(), titles = new Map();
+  // One of this Studio's own roots that can't be listed (no permission, a failing disk; not one that isn't there) makes the scan
+  // incomplete: its projects are missing because they weren't read, not because they're gone. (A paired machine's failed reads are
+  // recorded by the machine watch instead.)
+  let incomplete = false;
+  for (const [key, base] of Object.entries(roots ?? {})) {
+    if (!key.startsWith("m:")) await fs.readdir(base).catch((/** @type {any} */ err) => { if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") incomplete = true; });
+  }
   for (const [key, base] of Object.entries(roots ?? {})) for (const d of await projectFolders(base)) {
     const text = (await readText(roots, nodePath.join(d, "project.yaml"))).text, id = metadataId(text, "openrig.project/v0alpha1");
     if (!id || !DIR.test(id)) continue;
@@ -1272,7 +1280,9 @@ async function recordedProjects(roots) {
   projectHomes.set(JSON.stringify(roots ?? {}), on);
   if (projectTitles.size > 50) projectTitles.clear();
   projectTitles.set(JSON.stringify(roots ?? {}), titles);
-  return [...ids].sort();
+  const out = [...ids].sort();
+  if (incomplete) scanIncomplete.add(out);
+  return out;
 }
 /** Which paired machine holds each recorded project, from the last scan of these folders (a fleet primary's "m:<machine>:<folder>" roots):
  *  machine id -> its project ids. The sidebar says which machines it's still reading while their projects' own reads are on the way. */
@@ -1453,6 +1463,9 @@ let machineRootsKept = /** @type {{ at: number, roots: Record<string, string> } 
 // The machines a roots discovery couldn't read, kept WITH the roots object it made: a request that took those roots scans them later (after
 // its other reads), by which time a newer discovery may have replaced the kept roots; that one's failures are its own.
 const rootsDownOf = /** @type {WeakMap<object, [string, string][]>} */ (new WeakMap());
+/** Roots from a discovery whose machine list couldn't be read (its empty roots aren't "no machines"), and the ids of a scan that
+ *  couldn't list one of this Studio's own roots: neither is complete, so neither becomes the next start's kept list. */
+const rootsFailed = /** @type {WeakSet<object>} */ (new WeakSet()), scanIncomplete = /** @type {WeakSet<string[]>} */ (new WeakSet());
 // Each machine's last good folder list and its name, so a machine out of reach keeps its folders (and their kept reads) for a while
 // instead of vanishing from Work: { at, names: [folder] }. Its name is the machine list's.
 const machineFolders = new Map(), machineNames = new Map();
@@ -1461,7 +1474,7 @@ export async function workRoots(cfg, daemon, { machines = machinesDefault, now =
   setMachineReads(daemon);
   if (machineRootsKept && now - machineRootsKept.at < MACHINE_ROOTS_MS) return machineRootsKept.roots;
   return (machineRootsFlight ??= (async () => {
-    const list = await machines.machines(daemon).catch(() => ({ machines: [] }));
+    const list = await machines.machines(daemon).catch(() => ({ machines: [], why: "unread" }));
     const listed = (list.machines ?? []).filter((m) => m && typeof m.id === "string");
     /** @type {[string, string][]} */ const downs = [];   // the machines this discovery couldn't read, kept with its roots
     // A machine with no name of its own (machines.mjs says "Unnamed machine") is named by its id here, so Work's unread line says which one.
@@ -1483,6 +1496,7 @@ export async function workRoots(cfg, daemon, { machines = machinesDefault, now =
     const roots = {};
     for (const [id, name] of got.flat()) { const base = machineBase(id, name); if (base) roots[`m:${id}:${name}`] = base; }
     machineRootsKept = { at: Date.now(), roots }; rootsDownOf.set(roots, downs);
+    if (list.why) rootsFailed.add(roots);
     return roots;
   })().finally(() => { machineRootsFlight = null; }));
 }
@@ -1752,8 +1766,8 @@ export async function handle(req, res, args) {
     // Kept for the next start: the answer of a scan that succeeded (an empty one too, so removed projects don't come back), stamped with
     // when that scan started; a refresh that failed rewrites the last good ids with that same scannedAt. Not a scan that failed with
     // nothing to fall back on (no entry), nor a list with a machine unread (a partial list would become the next start's baseline and
-    // drop that machine's rows).
-    if (scanned?.ids && scanned.ids === projects && !unread.length) kept.put("projects", pkey, answer, scanned.scannedAt ?? Date.now());
+    // drop that machine's rows), nor one whose machine list or one of whose own roots couldn't be read (incomplete).
+    if (scanned?.ids && scanned.ids === projects && !unread.length && !scanned.incomplete) kept.put("projects", pkey, answer, scanned.scannedAt ?? Date.now());
     return json(res, 200, { ...answer, ...(unread.length ? { machinesUnread: unread } : {}) });
   }
 
