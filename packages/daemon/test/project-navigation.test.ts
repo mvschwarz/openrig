@@ -170,6 +170,10 @@ describe("catalog project identity across work reads", () => {
     fs.renameSync(path.join(root, "a/missions"), path.join(root, "a/missions-retained"));
     fs.symlinkSync(path.join(root, "b/missions"), path.join(root, "a/missions"));
     expect((await get("/api/scopes?project=a")).status).toBe(409);
+    // A missions folder outside the project stops the inference: nothing is searched there for a mission's project.
+    const escaped = (await get("/api/scopes/projects")).body.projects.find((p: { id: string }) => p.id === "a");
+    expect(escaped.missionsRootUnknown).toBe(true);
+    expect(escaped.error).toContain("outside selected project");
     file(path.join(root, "workspace.yaml"), "projects: [broken");
     expect((await get("/api/scopes/projects")).status).toBe(409);
   });

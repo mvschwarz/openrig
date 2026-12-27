@@ -66,9 +66,10 @@ function projectEntry(id: string, root: string, aliases: string[] = [], aliasWar
     if (declared && declared !== id) throw new ProjectReadError("project_identity_conflict", `Catalog ${id} conflicts with project identity ${declared}`);
     p.name = typeof value.metadata?.name === "string" ? value.metadata.name : id;
     p.missionsRoot = declaredMissionsRoot(p.root, value);
+    // A missions folder outside the project stops the inference, as an unreadable project.yaml does.
+    if (fs.existsSync(p.missionsRoot)) insideProject(p.root, p.missionsRoot);
     established = true;
     p.sourcePath = workSource(p.root, p.root);
-    if (fs.existsSync(p.missionsRoot)) insideProject(p.root, p.missionsRoot);
   } catch (err) { p.error = (err as Error).message; if (!established) p.missionsRootUnknown = true; onError?.(err); }
   return p;
 }

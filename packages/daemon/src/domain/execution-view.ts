@@ -1245,10 +1245,12 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
     const softMatch = s.body.match(SOFT_AFTER_LINE);
     const softAfter = softMatch?.[1] ? softMatch[1].split(",").map((x) => x.trim()).filter(Boolean) : [];
     // Only LIVE rows can hold work blocked: stale blockedOn on a terminal row is
-    // record, not state, and must not govern dispatchability.
+    // record, not state, and must not govern dispatchability. A stuck-sweep finding is
+    // OpenRig's own check, never the slice's work, so a parked one doesn't block it either.
     const blockedRows = rows
       .filter((r) => (sliceOfRow(r) === s.id || sliceOfRow(r) === s.dir) && r.blocked_on
-        && ["pending", "in-progress", "blocked"].includes(r.state))
+        && ["pending", "in-progress", "blocked"].includes(r.state)
+        && !parseTags(r.tags).includes(STUCK_SWEEP_FINDING_TAG))
       .map((r) => ({ qitem_id: r.qitem_id, blocked_on: r.blocked_on }));
     const claimedLane = lanes.some((l) => l.slice === s.id || l.slice === s.dir);
     const ownFolded = (await ladderFor(s))["folded"] as Rung;

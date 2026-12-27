@@ -452,6 +452,10 @@ describe("execution view — S27 (OPR.0.5.6.27)", () => {
     const doc = await show();
     expect((doc.q1_lanes as Record<string, unknown>[]).map((l) => l.qitem_id)).not.toContain("qitem-recovery-sweep31");
     expect((doc.q1_lanes as Record<string, unknown>[]).some((l) => l.slice === "OPR.9.9.31")).toBe(false);
+    // Parked on something, the finding still doesn't block the slice: a delivered slice never reads as waiting on it.
+    db.prepare("UPDATE queue_items SET state='blocked', blocked_on='external:review' WHERE qitem_id='qitem-recovery-sweep31'").run();
+    const parked = ((await show()).q2_sequencing as Record<string, unknown>[]).find(s => s.slice_id === "OPR.9.9.31")!;
+    expect((parked.blocked_on_rows as { qitem_id: string }[]).map((b) => b.qitem_id)).not.toContain("qitem-recovery-sweep31");
   });
 
   it("EC-3: the worktree_path field is Q1's join key; a legacy baton falls back marked fragile", async () => {

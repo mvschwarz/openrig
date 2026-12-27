@@ -27,6 +27,13 @@ test("partly filed: the Ask counts only the rows still to file, never ones that 
   const{cfg}=fixture(null);const b=await get(cfg,rows,'mission=pottery-website');
   assert.equal(b.unfiled,2);assert.equal(b.itemsWhy,'2 recent pieces of work may belong to this mission. Ask your Advisor to file them.');});
 
+test("OpenRig's own check rows aren't counted in the filing line: the line and the Ask name only work there is to file",async()=>{
+  const all=asWalked('in-progress');const check={qitemId:'qitem-first-sweep',summary:'Checked on qitem-first-build: claimed but not moving (40 minutes)',state:'pending',
+    tags:['stuck-sweep-finding','stuck-sweep:stalled-after-claim:qitem-first-build','mission:pottery-website','slice:01-first-site'],destinationSession:'dev-build@starter',tsUpdated:'2026-11-16T00:00:00Z'};
+  const rows=[...filed(all.slice(0,4)),...all.slice(4),check];
+  const{cfg}=fixture(null);const b=await get(cfg,rows,'mission=pottery-website');
+  assert.equal(b.unfiled,2);assert.equal(b.itemsWhy,'2 recent pieces of work may belong to this mission. Ask your Advisor to file them.');});
+
 test('filed: the same work shows the slice in progress while the team works, and no "may belong" line',async()=>{
   const{cfg}=fixture(null);const b=await get(cfg,filed(asWalked('in-progress')),'mission=pottery-website');
   assert.equal(b.unfiled,undefined);assert.equal(b.itemsKnown,true);assert.deepEqual(b.mayBeRelated,[]);

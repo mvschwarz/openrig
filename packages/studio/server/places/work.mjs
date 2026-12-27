@@ -847,7 +847,7 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     seen.set(r.qitemId, version);
     const projects = tagValues(r.tags, "project");
     if (projectId && projects.length && !projects.includes(projectId)) return false;   // another project's work: never borrowed
-    if (!projects.length) unlabelled++;
+    if (!projects.length && !systemRow(r)) unlabelled++;   // OpenRig's own check rows aren't work to file
     return true;
   });
   // Without a recorded mission id, the project's other work is listed as possibly related, never counted.

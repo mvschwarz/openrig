@@ -556,15 +556,16 @@ configurations, as below; do not take the pin from a cached page summary.
    project:<id>,mission:<id>,slice:<id>`) so it is durable and wakes the lead. Its summary is the title Work shows the
    person: name the work in their words ("Pottery site: first version"), never "the user" or "the person". The tags are the goal's mission and slice
    (the Advisor names them with the goal; `rig scope mission ls` shows them) and its project: Studio's Work shows the slice
-   building and done by them, so a row without them leaves Work saying nothing has started. A row you create, this one or later work you give any team seat, says how its
+   building and done by them, so a row without them leaves Work saying nothing has started. A goal the person gave you
+   directly has none yet: leave mission and slice off, and the lead records them and adds them to the goal. A row you create, this one or later work you give any team seat, says how its
    result comes back, because nothing else wakes you: end its body with "When it's done, hand this row back to me with
-   the result, saying what was and wasn't checked: `rig queue handoff <this row's id> --to <your session> --summary
-   "<the result in a line>"`. Closing it doesn't reach me." When Studio is on, add "Your seats' prompts already
+   the result, saying what was and wasn't checked in the body: `rig queue handoff <this row's id> --to <your session> --summary
+   "<the result in a line>" --body-file <result file>`. Closing it doesn't reach me." When Studio is on, add "Your seats' prompts already
    show the person in Needs you, so don't file a question for one." The handoff wakes you; report it as in step 11. If the goal came to you as a queue task,
    hand that task to the lead instead, so the person's agent can follow it to
    the result: `rig queue handoff <id> --to <lead> --summary "<the goal in a sentence>"`
-   keeps its body, reply paragraph, return address and tags included; when the task has no mission or slice tag yet,
-   add them with `--tags project:<id>,mission:<id>,slice:<id>`. Work the Advisor handed you is the item the person
+   keeps its body, reply paragraph, return address and tags included; when the task has no mission or slice tag yet and
+   the Advisor named them, add them with `--tags project:<id>,mission:<id>,slice:<id>`. Work the Advisor handed you is the item the person
    watches on Work, so keep its title: `--summary "<its summary, unchanged>"` (never "the person's …", never the
    folder), and give the folder in the body instead, with `--body-file`: the body it came with, then "Folder: <absolute
    path>", then the line above on how its result comes back. When that result comes back to you, the person is still

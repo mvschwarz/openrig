@@ -38,8 +38,10 @@ wakes you, and the goal reads as waiting on that seat, not stalled.
 **When the goal is a question, an explanation or exploration,** just answer it. No mission or slice.
 
 **When you delegate part of this goal,** read its recorded `returnRoute` with `rig queue show <goal id> --json`.
-Give every task the goal's own `project:`, `mission:` and `slice:` tags (`rig queue show <goal id> --json` lists them),
-and, if the goal has a `returnRoute`, that exact address too:
+Give every task the goal's own `project:`, `mission:` and `slice:` tags (`rig queue show <goal id> --json` lists them).
+When the goal has no mission or slice tag yet, add the ones you recorded to it first:
+`rig queue tag <goal id> --add mission:<mission> --add slice:<slice>`. If the goal has a `returnRoute`, give each task
+that exact address too:
 `rig queue create --destination <receiver> --return-route <goal's returnRoute> --summary "<the part>" --body-file <file> --tags project:<id>,mission:<id>,slice:<id>`
 (leave out `--return-route` when the goal has none). Studio's Work shows the slice building and done by those tags; a task
 without them leaves Work saying nothing has started.
@@ -73,9 +75,11 @@ Then, once the rest is done, finish as below. Their own content later is a new g
 
 When the goal is done and has a slice, record it as delivered first: `rig scope slice close <slice> --mission <mission>
 --in-place --reason delivered`. Work counts the outcome complete from that record, and the slice stays in place with its
-proof. A question or an exploration has no slice: skip this and hand the answer back.
-Then hand the operator's row back to the seat that sent it, with the result and what was and wasn't checked:
-`rig queue handoff <id> --to <the row's source, from rig queue show> --summary "<the result in a line>"`. A close
+proof. A question or an exploration has no slice: skip this and hand the answer back. If that close refuses, hand the
+result back anyway and say the slice couldn't be recorded as delivered.
+Then hand the operator's row back to the seat that sent it, with the result and what was and wasn't checked in a file:
+`rig queue handoff <id> --to <the row's source, from rig queue show> --summary "<the result in a line>" --body-file <result file>`.
+The body is the result and what was and wasn't checked; without it the hand-back keeps the goal's own body. A close
 reaches no one, so the person would never hear the work is done. If the row has a `returnRoute` (the goal, or a
 later task, came from the person's own conversation), first send the result there as a task
 (`rig queue create --destination <returnRoute> --summary "<the result in a line>" --body-file <file>`, with no
