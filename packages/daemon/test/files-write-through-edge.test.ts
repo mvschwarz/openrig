@@ -229,15 +229,16 @@ describe("versions and an earlier version cross with their query", () => {
 describe("remoteRawRequest: opt-in method, body, headers and bytes; the default unchanged", () => {
   const HOST: HttpHostEntry = { id: "host-a", transport: "http", url: "http://host-a.test:7433" };
 
-  it("bytes mode returns the answer's bytes untouched, with the named headers", async () => {
+  it("stream mode returns the answer's bytes untouched, with the named headers", async () => {
     const fetchImpl = (async () => new Response(new Uint8Array(BINARY), { status: 206,
       headers: { "Content-Type": "image/png", "Content-Range": "bytes 0-17/18", "Accept-Ranges": "bytes" } })) as typeof fetch;
-    const res = await remoteRawRequest(HOST, "/api/files/asset", { timeoutMs: 1000, fetchImpl, env: {}, as: "bytes",
+    const res = await remoteRawRequest(HOST, "/api/files/asset", { timeoutMs: 1000, fetchImpl, env: {}, as: "stream",
       passHeaders: ["Content-Range", "Accept-Ranges"] } as Parameters<typeof remoteRawRequest>[2]);
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    const bytes = (res as unknown as { bodyBytes?: Uint8Array }).bodyBytes;
-    expect(bytes && Buffer.from(bytes).equals(BINARY)).toBe(true);
+    const stream = (res as unknown as { bodyStream?: ReadableStream<Uint8Array> }).bodyStream;
+    const bytes = stream ? Buffer.from(await new Response(stream).arrayBuffer()) : undefined;
+    expect(bytes && bytes.equals(BINARY)).toBe(true);
     expect(res.headers).toEqual({ "Content-Range": "bytes 0-17/18", "Accept-Ranges": "bytes" });
   });
 

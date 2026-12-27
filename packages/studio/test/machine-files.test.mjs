@@ -157,3 +157,17 @@ test("Markdown from another machine never resolves its paths against this Studio
   const files = fs.readFileSync(new URL("../web/places/files/index.mjs", import.meta.url), "utf8");
   assert.match(files, /markdown\(r\.text \?\? "", \{ ctx, \.\.\.\(mr \? \{ localFiles: false, appLinks: false \} : \{ file: \{ root, path \} \}\), signal \}\)/);
 });
+
+test("a refused answer for a file's bytes releases Core's body, so its far read isn't left open", async () => {
+  let cancelled = false;
+  const body = new ReadableStream({ pull(c) { c.enqueue(new TextEncoder().encode("error body")); }, cancel() { cancelled = true; } }, { highWaterMark: 0 });
+  const h = createMachineFiles({ machines: MACHINES });
+  const daemon = { get: async (p) => (p.startsWith("/api/files/roots?host=laptop") ? { status: 200, body: { roots: [{ name: "writing" }] } } : { status: 404, body: {} }),
+    raw: async () => new Response(body, { status: 500, headers: { "content-type": "application/json" } }) };
+  let ended = null;
+  const res = { writeHead(code) { ended = code; }, end() {} };
+  await h({ method: "GET", url: "/laptop/raw?root=m%3Alaptop%3Awriting&path=a.mp4", headers: {} }, res,
+    { path: "/laptop/raw", daemon, json: () => {}, bytes: async () => { throw new Error("not reached"); } });
+  assert.equal(ended, 404);
+  assert.equal(cancelled, true);
+});

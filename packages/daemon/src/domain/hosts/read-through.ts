@@ -28,7 +28,7 @@
 import type { Context, Next } from "hono";
 import { getSelfHostId, resolvesToLocalHost } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "./hosts-registry-reader.js";
-import { remoteRawRequest, requestNeverConnected, type RemoteRawBytesResult, type RemoteRawResult } from "./remote-daemon-http.js";
+import { remoteRawRequest, requestNeverConnected, type RemoteRawStreamResult, type RemoteRawResult } from "./remote-daemon-http.js";
 import { authBearerTokenMiddleware } from "../../middleware/auth-bearer-token.js";
 import { BY_HEADER, resolveActorWithDeferral, transportSenderSession } from "../../routes/require-sender-identity.js";
 
@@ -38,7 +38,8 @@ import { BY_HEADER, resolveActorWithDeferral, transportSenderSession } from "../
 export const READ_THROUGH_TIMEOUT_MS = 5_000;
 /** A forwarded save: the remote-action class (mission-control's 10 s), since the origin may commit to its history. */
 export const READ_THROUGH_WRITE_TIMEOUT_MS = 10_000;
-/** A file's raw bytes (an image or a recording): whole files, so a longer deadline than a JSON read. */
+/** A file's raw bytes (an image or a recording), passed on as they arrive: the far answer's headers must come within this, and
+ *  then no gap between its chunks may be longer. A long but steady transfer is never cut by it. */
 export const READ_THROUGH_ASSET_TIMEOUT_MS = 30_000;
 /** A file's history (its versions, or an earlier version): the origin may first ask its Studio for its folders (2 s), then
  *  read the history from it (5 s), so a forward allows both and the origin's own answer gets back first. */
@@ -159,8 +160,9 @@ export const READ_THROUGH_EXCLUDED = [
 /** Origin response headers a forwarded read keeps: the queue list's page marker (the limit applied, and whether more
  *  rows matched), which the CLI and MCP read to say a list was cut. */
 export const READ_THROUGH_RESPONSE_HEADERS = ["X-OpenRig-Limit", "X-OpenRig-Truncated"] as const;
-/** A file's raw bytes also keep the origin's range answer, so a media player can seek (206 + Content-Range). */
-const ASSET_RESPONSE_HEADERS = [...READ_THROUGH_RESPONSE_HEADERS, "Content-Range", "Accept-Ranges"] as const;
+/** A file's raw bytes also keep the origin's range answer, so a media player can seek (206 + Content-Range), and its length,
+ *  which a streamed answer doesn't otherwise carry. */
+const ASSET_RESPONSE_HEADERS = [...READ_THROUGH_RESPONSE_HEADERS, "Content-Range", "Accept-Ranges", "Content-Length"] as const;
 const ASSET_PATH = "/api/files/asset";
 
 export function isReadThroughWrite(method: string, path: string): boolean {
@@ -268,10 +270,10 @@ export function hostReadThrough() {
     const timeoutMs = write ? READ_THROUGH_WRITE_TIMEOUT_MS : asset ? READ_THROUGH_ASSET_TIMEOUT_MS
       : history ? READ_THROUGH_HISTORY_TIMEOUT_MS : READ_THROUGH_TIMEOUT_MS;
     const common = { timeoutMs, fetchImpl, passHeaders: asset ? ASSET_RESPONSE_HEADERS : READ_THROUGH_RESPONSE_HEADERS };
-    const res: RemoteRawResult | RemoteRawBytesResult = write
+    const res: RemoteRawResult | RemoteRawStreamResult = write
       ? await remoteRawRequest(resolved.host, forwardPath, { ...common, method: "POST", ...await forwardedSave(c) })
       : asset
-        ? await remoteRawRequest(resolved.host, forwardPath, { ...common, as: "bytes", ...(range ? { headers: { Range: range } } : {}) })
+        ? await remoteRawRequest(resolved.host, forwardPath, { ...common, as: "stream", ...(range ? { headers: { Range: range } } : {}) })
         : await remoteRawRequest(resolved.host, forwardPath, common);
     if (res.ok) {
       // Arch P3: the origin ANSWERED — its status/content-type/body ARE the
@@ -279,8 +281,13 @@ export function hostReadThrough() {
       // named headers. Edge taxonomy errors below are only for the
       // forward itself failing.
       const headers = { ...res.headers, "Content-Type": res.contentType };
-      if (NULL_BODY_STATUSES.has(res.status)) return c.body(null, res.status as never, headers);
-      return c.body("bodyBytes" in res ? res.bodyBytes : res.bodyText, res.status as never, headers);
+      if (NULL_BODY_STATUSES.has(res.status)) {
+        if ("bodyStream" in res) await res.bodyStream.cancel().catch(() => {});
+        return c.body(null, res.status as never, headers);
+      }
+      // A file's bytes go on as they arrive: the server writes them as the reader takes them and cancels the stream (aborting the
+      // far request) when the reader goes away.
+      return c.body("bodyStream" in res ? res.bodyStream : res.bodyText, res.status as never, headers);
     }
     const verb = write ? "save" : "read";
     switch (res.kind) {
