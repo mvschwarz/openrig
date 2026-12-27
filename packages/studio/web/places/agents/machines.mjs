@@ -62,6 +62,11 @@ export const MWORDS = {
   // Why, when its Core says it's busy (the server's busy: the last minute's load per CPU, the CPU's busy percent).
   busy: (b) => (Number.isFinite(b?.load) ? ` It's busy: load ${b.load} per CPU.` : Number.isFinite(b?.cpu) ? ` It's busy: its CPU is ${b.cpu}% busy.` : ""),
   notHere: (name) => `This agent isn't on ${name} now.`,
+  // The read's bounds cut the machine's list (server/places/machines.mjs agentsFrom's truncated): how much is shown, never as if whole.
+  cut: (/** @type {number} */ shown, /** @type {{ rigs: number, nodes: number }} */ t) => (t.nodes
+    ? `Showing ${shown} of ${t.rigs ? "more than " : ""}${shown + t.nodes} agents${t.rigs ? `; ${t.rigs} more rigs weren't read` : ""}.`
+    : `Showing ${shown} agents; ${t.rigs} more rigs weren't read.`),
+  notInPart: (/** @type {string} */ name) => `This agent isn't in the part of ${name}'s agents Studio read: the list was cut short.`,
   noMachine: "That machine isn't connected to your Studio.",
   // Its conversation is the Conversation tab now (live Talk through home's Core); only a terminal Core doesn't relay opens there.
   reach: (name) => `Its terminal opens on ${name} itself for now.`,
@@ -190,7 +195,8 @@ async function machineGroup(el, m, route, ctx, signal, fresh = false) {
       : html`<p class="sub" style="padding:0 8px 8px">${MWORDS.none}</p>`}${
     r.why ? html`<p class="sub" style="padding:0 8px 8px" ?data-machine-slow=${r.slow === true}>${lastSeen && hhmm(r.readAt) ? (r.slow === true ? MWORDS.slowAsOf : MWORDS.asOf)(m.name, hhmm(r.readAt)) + (r.slow === true ? MWORDS.busy(r.busy) : "") : r.why}</p>` : nothing}${
     lastSeen ? html`<button class="btn ghost sm" type="button" data-machine-retry style="margin:0 8px 8px" @click=${retry}>${MWORDS.again}</button>` : nothing}${
-    r.unreadRigs?.length ? html`<p class="sub" style="padding:0 8px 8px">${MWORDS.rigs(r.unreadRigs)}</p>` : nothing}`, rootOf(el));
+    r.unreadRigs?.length ? html`<p class="sub" style="padding:0 8px 8px">${MWORDS.rigs(r.unreadRigs)}</p>` : nothing}${
+    r.truncated ? html`<p class="sub" style="padding:0 8px 8px" data-machine-cut>${MWORDS.cut(agents.length, r.truncated)}</p>` : nothing}`, rootOf(el));
   return agents.length;
 }
 
@@ -213,7 +219,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   const name = pairedName(r?.machine ?? { id: machine }, list ?? undefined);
   const a = list ? list.find((x) => x.seat === seat) : null;
   if (!a) {
-    render(html`<div class="pad"><h2 class="t">${seat}</h2><p class="muted">${r?.ok === false ? r.why || MWORDS.noMachine : r?.why || MWORDS.notHere(name)}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
+    render(html`<div class="pad"><h2 class="t">${seat}</h2><p class="muted">${r?.ok === false ? r.why || MWORDS.noMachine : r?.why || (r?.truncated ? MWORDS.notInPart(name) : MWORDS.notHere(name))}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
     return;
   }
   const known = (v) => v || ui.missing("Not known");
@@ -414,13 +420,16 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     const r = await readKept(ctx, `/api/places/machines/${encodeURIComponent(m.id)}/agents`, signal);
     const agents = r && r.ok !== false && Array.isArray(r.agents) ? r.agents : [];
     const rigs = Array.isArray(r?.unreadRigs) ? r.unreadRigs.filter((x) => typeof x === "string" && x).slice(0, 20) : [];
+    // The read's bounds cut its list: carried, so a page says how much it shows (two whole numbers only).
+    const cut = r && r.ok !== false && r.truncated && Number.isInteger(r.truncated.rigs) && Number.isInteger(r.truncated.nodes) && r.truncated.rigs + r.truncated.nodes > 0
+      ? { truncated: { rigs: Math.max(0, r.truncated.rigs), nodes: Math.max(0, r.truncated.nodes) } } : {};
     // Its services (terminal and infrastructure seats): the tree shows them, never counted or listed as agents.
     const services = r && r.ok !== false && Array.isArray(r.services) ? r.services.filter((x) => x && typeof x.seat === "string") : [];
     // The link's own state rides along: without it the location page never said a refused machine's reason, only "couldn't
     // read it" over its last-seen agents for the ten minutes they're kept.
     const link = typeof m.link === "string" && /^[a-z-]{1,24}$/.test(m.link) ? { link: m.link } : {};
     const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link }, agents, ...(r?.why || r?.ok === false ? { why: r?.why || MWORDS.cant(m.name) } : {}),
-      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(r?.slow === true ? { slow: true, ...(r.busy && typeof r.busy === "object" ? { busy: r.busy } : {}) } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}) };
+      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(r?.slow === true ? { slow: true, ...(r.busy && typeof r.busy === "object" ? { busy: r.busy } : {}) } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}), ...cut };
     if (!signal?.aborted) onMachine?.(o);
     return o;
   }));

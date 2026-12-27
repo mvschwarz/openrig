@@ -1211,7 +1211,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const bearer = p.startsWith("/api/terminal/") ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     try {
       const r = await fetchImpl(cfg.daemon + p, { headers: { accept: "application/json", ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, signal: AbortSignal.timeout(timeoutMs) });
-      const out = { status: r.status, body: await r.json().catch(() => null) };
+      // A body that stalls until the wait runs out is a timeout too (the status came, the body didn't), never a status with no body; a body
+      // that isn't JSON stays a null body.
+      let body = null;
+      try { body = await r.json(); } catch (e) { if (/** @type {any} */ (e)?.name === "TimeoutError") return { status: 503, body: null, timedOut: true }; }
+      const out = { status: r.status, body };
       if (p === "/api/network/bindings" && out.status === 200) lastBindings = { at: now(), r: out };
       return out;
       // No answer: its own wait ran out (timedOut: a slow machine, never an unreachable one) or the fetch failed (refused, DNS).

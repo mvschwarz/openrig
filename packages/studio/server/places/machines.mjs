@@ -393,16 +393,19 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const ps = await daemon(`/api/ps?${q}`).catch(() => ({ status: 0, body: null }));
     if (ps.status !== 200 || !Array.isArray(ps.body)) return batchSlow || slowAnswer(ps, m) ? { slow: true } : null;
     const listed = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId), rigs = listed.slice(0, MAX_RIGS);
-    const groups = new Array(rigs.length); let next = 0;
+    const groups = new Array(rigs.length); let next = 0, slowRigs = 0;
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, rigs.length) }, async () => {
       while (next < rigs.length) {
         const i = next++;
         const r = await daemon(`/api/rigs/${enc(rigs[i].rigId)}/nodes?${q}&model=false`).catch(() => ({ status: 0, body: null }));
         groups[i] = r.status === 200 && Array.isArray(r.body) ? r.body : null;
+        if (groups[i] === null && slowAnswer(r, m)) slowRigs++;
       }
     }));
-    // After a slow batch, no rig read either: still slow (its last agents kept), never an empty list.
-    if (batchSlow && rigs.length && groups.every((g) => g === null)) return { slow: true };
+    // Any rig's own read only slow (a timeout, by each read's own answer): the machine reads slow, and its last good agents stay whole and
+    // dated, with its back-off. A part read on time never stands in for the whole, nor is a timed-out read taken as the machine recovered.
+    // After a slow batch, no rig read either: the same. Only rigs that failed for another reason are named as unread.
+    if (slowRigs || (batchSlow && rigs.length && groups.every((g) => g === null))) return { slow: true };
     const unreadRigs = rigs.filter((_, i) => groups[i] === null).map((e) => str(e.rigName) ?? str(e.name) ?? e.rigId.slice(0, 80));
     return agentsFrom(groups, unreadRigs, m, listed.length - rigs.length);
   }
@@ -462,6 +465,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const busy = () => (busyOf.has(id) ? { busy: busyOf.get(id) } : {});
     const lastSeen = (/** @type {(name: string) => string} */ words, slow = false) => { const machine = machineOf(kept.value.agents);
       return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: words(machine.name), ...(slow ? { slow: true, ...busy() } : {}) } }; };
+    // Core's own check now says it can't reach the machine: that wins over an earlier slow spell (slowAnswer's unreachable rule), so the
+    // read below says couldn't be reached, with its dated last agents while they're kept.
+    if (m.reach === "unreachable" && slowness.has(id)) { slowness.delete(id); busyOf.delete(id); }
     // A slow machine: its last good agents at once, however old, never waiting on it; a read again only once its wait is over, in the
     // background. With none kept, it says it's slow, and isn't read again until its wait is over either.
     const was = slowness.get(id);

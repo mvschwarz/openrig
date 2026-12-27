@@ -26,6 +26,8 @@ function fakeDaemon(state) {
     const ok = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (u.pathname === "/api/hosts") return state.hostsDown ? ok({ error: "invalid_registry" }, 500) : ok({ ownName: "home", selected: "local", hosts: state.hosts ?? HOSTS });
     const host = u.searchParams.get("host");
+    // A body that stalls until this Studio's wait runs out: the status arrives, then reading the body fails with the timeout.
+    if (host && state.bodyStall?.has(host) && u.pathname !== "/api/ps/resources") return { status: 200, json: async () => { throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); } };
     if (u.pathname === "/api/ps/resources" && host) {
       // A loaded machine's load read can time out too (Core's 5 s read-through on a real loaded machine).
       if (state.resourcesSlow) return ok({ error: "remote_read_failed", hostId: host, failureClass: "unreachable", detail: "remote read timed out after 5000ms" }, 502);
@@ -56,6 +58,8 @@ function fakeDaemon(state) {
     const nm = /^\/api\/rigs\/([^/]+)\/nodes$/.exec(u.pathname);
     if (nm && host) {
       const rig = decodeURIComponent(nm[1]);
+      // Each rig's own read timing out in this Studio's wait (a loaded machine, an older Core with no batch).
+      if (state.rigSlow) throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
       if (state.badRig === rig) return ok({ error: "remote_read_failed" }, 502);
       return ok(state.nodes[`${host}/${rig}`] ?? []);
     }
@@ -634,4 +638,41 @@ test("hostedInNetwork: only the shown network's Hosted machines when Core holds 
   assert.deepEqual((await call(async () => null)).hostedInNetwork, ["Hosted machine 1"], "unknown: as before");
   assert.deepEqual((await call(async () => { throw new Error("hub down"); })).hostedInNetwork, ["Hosted machine 1"], "a failed read: as before");
   assert.deepEqual((await call(undefined)).hostedInNetwork, ["Hosted machine 1"]);
+});
+
+// F2: with no batch (an older Core), /api/ps answering and every rig's own read timing out, the read is slow: the last good agents stay,
+// dated, and the back-off holds. It's never saved as an empty machine, nor taken as recovered.
+test("slow per-rig reads after a good ps: slow with the last good agents, never an empty snapshot that clears the back-off", async (t) => {
+  const s = state(), { get } = await serve(t, s);
+  const good = await get("/api/places/machines/laptop/agents");
+  assert.equal(good.body.agents.length, 3); assert.equal(good.body.slow, undefined);
+  s.t += AGENTS_MS + 1; s.rigSlow = true;
+  const r = await get("/api/places/machines/laptop/agents");
+  assert.equal(r.body.slow, true, JSON.stringify(r.body));
+  assert.equal(r.body.agents.length, 3, "the last good agents, kept");
+  assert.equal(typeof r.body.readAt, "string", "dated: as of the last good read");
+  assert.equal(r.body.unreadRigs, undefined, "never 'these rigs couldn't be read' over an empty list");
+  s.t += 1000; const again = await get("/api/places/machines/laptop/agents");
+  assert.equal(again.body.slow, true, "still slow within the back-off"); assert.equal(again.body.agents.length, 3);
+});
+
+// F3: a machine already slow, then Core's own check says it's unreachable: the new reach wins over the slow spell, with its dated agents.
+test("a fresh unreachable reach wins over an earlier slow spell, still with the last good agents and their date", async (t) => {
+  const s = state(), { get } = await serve(t, s);
+  assert.equal((await get("/api/places/machines/laptop/agents")).body.agents.length, 3);
+  s.t += AGENTS_MS + 1; s.slow = new Map([["laptop", "core"]]);
+  assert.equal((await get("/api/places/machines/laptop/agents")).body.slow, true, "slow first");
+  s.hosts = HOSTS.map((h) => (h.id === "laptop" ? { ...h, status: "unreachable" } : h)); s.t += 16_000;   // the list is read again
+  const r = await get("/api/places/machines/laptop/agents");
+  assert.equal(r.body.slow, undefined, `not slow once Core says it can't reach it: ${JSON.stringify(r.body)}`);
+  assert.match(r.body.why ?? "", /couldn't be reached/);
+  assert.equal(r.body.agents.length, 3); assert.equal(typeof r.body.readAt, "string");
+});
+
+// F4: a body that stalls until this Studio's wait runs out is a timeout (slow), never a status with no body (couldn't be reached).
+test("a body that times out while it's read is slow, not 'couldn't be reached'", async (t) => {
+  const s = state(); s.bodyStall = new Set(["laptop"]); const { get } = await serve(t, s);
+  const r = await get("/api/places/machines/laptop/agents");
+  assert.equal(r.body.slow, true, JSON.stringify(r.body));
+  assert.doesNotMatch(r.body.why ?? "", /couldn't be reached/);
 });
