@@ -1238,11 +1238,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const reenter = (/** @type {string} */ url) => { carried = { layer: r.layer, line: lineOf(lists().items).line }; stillAt = { was: placeOf(), at: Date.now() }; ctx.go(url, { replace: true }); };
     const PAGE = 10;   // the first cards; "Show N more waiting" shows the rest
     // What the person is looking at: the card (or the line in a card's place) that has focus, when it's on screen, else the first one at
-    // the top of the view, with the ones after it in case it leaves. After the draw, the view scrolls by however far it moved. Browsers
+    // the top of the view, with the ones after it in case it leaves. Whole cards, not their heads: reading partway down a tall open card
+    // (its head above the view), it's that card, so what grows below its top moves nothing. After the draw, the view scrolls by however far it moved. Browsers
     // that anchor scrolling themselves (not Safari on an iPhone) then have nothing left to do.
-    const STILL = ".ask-card .hd[data-open], [data-line-for]";
-    const stillKey = (/** @type {any} */ n) => n?.dataset?.open ?? n?.dataset?.lineFor ?? null;
-    const stillNode = (/** @type {string} */ k) => el.querySelector?.(`.ask-card .hd[data-open="${CSS.escape(k)}"], [data-line-for="${CSS.escape(k)}"]`) ?? null;
+    const STILL = ".ask-card";
+    const stillKey = (/** @type {any} */ n) => n?.dataset?.lineFor ?? n?.querySelector?.(".hd[data-open]")?.dataset?.open ?? null;
+    const stillNode = (/** @type {string} */ k) => el.querySelector?.(`[data-line-for="${CSS.escape(k)}"]`)
+      ?? el.querySelector?.(`.ask-card .hd[data-open="${CSS.escape(k)}"]`)?.closest?.(".ask-card") ?? null;
     const placeOf = () => {
       const s = /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
       if (!s?.getBoundingClientRect || !globalThis.CSS?.escape) return null;
@@ -1250,7 +1252,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const seen = (/** @type {Element} */ n) => { const b = n.getBoundingClientRect(); return b.bottom > box.top && b.top < box.bottom; };
       const card = (/** @type {any} */ n) => n?.closest?.(".ask-card");
       const f = globalThis.document?.activeElement, fc = f && el.contains(f) ? card(f) : null;
-      const mine = fc ? all.find((n) => card(n) === fc) : null;
+      const mine = fc ? all.find((n) => n === fc) : null;
       const at = mine && seen(mine) ? all.indexOf(mine) : all.findIndex((n) => n.getBoundingClientRect().bottom > box.top);
       if (at < 0) return null;
       return all.slice(at, at + 4).map((n) => ({ k: stillKey(n), top: n.getBoundingClientRect().top - box.top })).filter((x) => x.k);

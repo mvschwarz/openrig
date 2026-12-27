@@ -94,6 +94,21 @@ window.harness.run = async () => {
   host().querySelector(`[data-layer="later"][data-id="qitem-still-later-a"]`)?.click(); await wait(1500);
   check("Later by click: the next card doesn't open", !went.slice(goes).some((u) => decodeURIComponent(u).includes('"open":"qitem-still-later-b"')) && current.open !== "qitem-still-later-b", went.slice(goes).map(decodeURIComponent).join(" | "));
   check("Later by click: the page doesn't scroll", Math.abs(vm().scrollTop - before) <= 1, `${before} -> ${vm().scrollTop}`);
+  // Reading partway down a tall open card (its head above the view), the card grows below what's being read (an option arrives on the
+  // next read): the words being read stay where they are.
+  data.items.push({ ...clone(proto), id: "qitem-still-tall", title: "Tall card", revision: "rev-1", parked: false, inTerminal: false, readOnly: false, createdAt: "2026-11-30T00:00:00Z",
+    ask: { intent: "decision", detail: Array.from({ length: 40 }, (_, n) => `Paragraph ${n + 1} of the background, long enough to wrap.`).join("\n\n"),
+      questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green" }, { id: "b", label: "Blue" }] }] } });
+  await within("opening the tall card", () => open({ layer: "current", stream: "all", open: "qitem-still-tall" })); await wait(800);
+  const para = () => [...host().querySelectorAll(".ask-card p, .ask-card li")].find((n) => n.textContent.includes("Paragraph 20 of")) ?? null;
+  if (para()) { vm().scrollTop += top(para()) - 200; await wait(100); }
+  const r0 = top(para()), h0 = top(head("qitem-still-tall")), tall = () => Math.round(cardOf("qitem-still-tall")?.getBoundingClientRect().height ?? 0), t0 = tall();
+  data.items.find((x) => x.id === "qitem-still-tall").ask.questions[0].options.push({ id: "r", label: "Red" }, { id: "y", label: "Yellow" }, { id: "p", label: "Purple" });
+  data.items.find((x) => x.id === "qitem-still-tall").revision = "rev-2";
+  await wait(NEEDS_POLL_MS + 1500);
+  check("reading partway down a tall open card: its head is above the view", h0 < 0, h0);
+  check("reading partway down a tall open card: it grew, with a card after it", tall() > t0 && host().querySelectorAll(".ask-card").length > 1, `${t0} -> ${tall()}`);
+  check("reading partway down a tall open card, it grows below: the words being read stay put", Math.abs(top(para()) - r0) <= 1, `${r0} -> ${top(para())}`);
   // 3. An open from a link still brings its card into view.
   vm().scrollTop = 0; await wait(50);
   data.items.push({ ...clone(proto), id: "qitem-still-link", title: "Linked card", revision: "rev-1", parked: false, inTerminal: false, readOnly: false, createdAt: "2026-11-01T00:00:00Z",
