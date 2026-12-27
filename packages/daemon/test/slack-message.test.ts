@@ -384,3 +384,30 @@ describe("question and conversation cues", () => {
     expect(JSON.stringify(update.blocks)).not.toContain("to answer it");
   });
 });
+
+describe("an option's then never costs a gate its system context", () => {
+  // A then is the asker's words, and every one stays whole in its option's section. The gate context line and the "couldn't check"
+  // note are OpenRig's own, so a then may take only the fallback room those leave: never the line that tells two instances apart.
+  const questions = (thens: boolean, pad: number) => [{ id: "q1", question: `Ship it? ${"q".repeat(pad)}`,
+    options: ["A", "B", "C", "D"].map((l) => ({ id: l.toLowerCase(), label: l, ...(thens ? { then: `${l} ${"t".repeat(150)}` } : {}) })) }];
+  const row = (thens: boolean, pad: number) => ({ qitemId: "q-gate-then", summary: "Approve the rollout?", body: "Plan attached.", state: "blocked",
+    tags: ["workflow", "gate", "workflow:release-train", "instance:01M4EXAMPLEINSTANCE", "step:signoff"], destinationSession: "orch@kernel",
+    humanIntent: "decision", humanQuestions: questions(thens, pad) });
+  const opts = { sourceLabel: "vm-openrig-build", stateUnconfirmed: true };
+  it("keeps the instance line and the note wherever they'd fit without the thens, and keeps every then in its section", () => {
+    let checked = 0;
+    for (let pad = 0; pad <= 3600; pad += 20) {
+      let lean, rich;
+      try { lean = buildOutboundMessage(row(false, pad), opts); rich = buildOutboundMessage(row(true, pad), opts); } catch { continue; }
+      const has = (m: { text: string; blocks: unknown[] }, s: string) => m.text.includes(s) && JSON.stringify(m.blocks).includes(s);
+      for (const s of ["instance 01M4EXAMPLEINSTANCE", "couldn't check that this ask is still open"]) {
+        if (!has(lean, s)) continue;
+        checked++;
+        expect(has(rich, s), `pad ${pad}: "${s}" fits without the thens`).toBe(true);
+      }
+      for (const l of ["A", "B", "C", "D"]) expect(JSON.stringify(rich.blocks)).toContain(`${l} ${"t".repeat(150)}`);
+      expect(rich.text.length).toBeLessThanOrEqual(SLACK_TEXT_CAP);
+    }
+    expect(checked).toBeGreaterThan(100);
+  });
+});

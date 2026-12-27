@@ -691,10 +691,14 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   let tail = computeTail(opts.machine);
   if (tail.text.length > SLACK_TEXT_CAP && opts.machineFallback) tail = computeTail(opts.machineFallback);
   // The options' thens are supplementary in the complete fallback: every one stays in full in the message's own option sections, and
-  // the fallback lists the options without them rather than refusing a question they would push over its limit.
-  if (tail.text.length > SLACK_TEXT_CAP && questionParts && questionParts.textWithoutThens !== questionParts.text) {
-    tail = computeTail(opts.machine, questionParts.textWithoutThens);
-    if (tail.text.length > SLACK_TEXT_CAP && opts.machineFallback) tail = computeTail(opts.machineFallback, questionParts.textWithoutThens);
+  // the fallback lists the options without them rather than refusing a question they would push over its limit, or rather than
+  // losing OpenRig's own context (the gate's instance line, the repeat and state notes) that fits without them: the asker's words
+  // never cost the person the line that says which instance or whether the ask is still open.
+  if (questionParts && questionParts.textWithoutThens !== questionParts.text && opts.thensInFallback !== false) {
+    let lean = computeTail(opts.machine, questionParts.textWithoutThens);
+    if (lean.text.length > SLACK_TEXT_CAP && opts.machineFallback) lean = computeTail(opts.machineFallback, questionParts.textWithoutThens);
+    const keepsMore = (lean.shownContext ?? "").length > (tail.shownContext ?? "").length || (lean.shownRepeat ?? "").length > (tail.shownRepeat ?? "").length;
+    if (tail.text.length > SLACK_TEXT_CAP || (lean.text.length <= SLACK_TEXT_CAP && keepsMore)) tail = lean;
   }
   const { attr, shownContext, shownRepeat } = tail;
   const text = bounded(tail.text, SLACK_TEXT_CAP, "complete fallback");

@@ -70,7 +70,9 @@ describe("long human asks (#897)", () => {
     // Every then, whole, in the primary's option sections; and the whole body across the parts.
     const primaryBlocks = JSON.stringify(withThens.posts[0]!.blocks);
     for (const n of [0, 1, 2, 3]) for (const l of ["A", "B", "C", "D"]) expect(primaryBlocks).toContain(`${n}${l}${"w".repeat(158)}`);
-    expect(withThens.posts.map((p) => JSON.stringify(p.blocks)).join("").split("x").length - 1).toBeGreaterThanOrEqual(4000);
+    // The body's own characters, counted in its sections only (block types and keys hold an "x" too), and every one of them.
+    const bodyText = withThens.posts.flatMap((p) => p.blocks).filter((b) => b.type === "section" && b.text?.text.includes("x")).map((b) => b.text!.text).join("");
+    expect(bodyText.split("x").length - 1).toBe(4000);
   });
 
   it("posts a brief over one message's limit as numbered thread replies, losing nothing", async () => {
