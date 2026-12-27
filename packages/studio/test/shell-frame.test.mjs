@@ -97,9 +97,12 @@ test("agoWords: '<2 hours ago>'", () => {
 
 test("the shell reads no per-viewer network list and keeps no copy of one: the chooser draws from the host's info alone", () => {
   const app = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8"), frame = readFileSync(new URL("../web/shell/frame.mjs", import.meta.url), "utf8");
-  for (const gone of ["/.openrig/signin", "studio-switcher", "readSwitcher", "behindDoor", "openrig_retry", "studio:switcher:"]) {
+  for (const gone of ["/.openrig/signin", "studio-switcher", "readSwitcher", "openrig_retry", "studio:switcher:"]) {
     assert.ok(!app.includes(gone) && !frame.includes(gone), gone);
   }
+  // Whether a door stands in front (People invites in place there) is the host's info too, its Sign out, never a list the shell reads.
+  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.signOut; \}/);
+  assert.equal((app.match(/behindDoor/g) ?? []).length, 1, "only that getter");
   assert.match(app, /chooserOf\(\{ hasNetwork: S\.info\.network === true \|\| S\.info\.networkUnknown === true, read: true,/);
   assert.equal(WORDS.places, "Your networks");
 });

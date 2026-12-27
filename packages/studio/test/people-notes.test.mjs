@@ -1,9 +1,10 @@
-// Settings › What I bring you: a person's Needs you notes (what OpenRig learned to bring them), read and changed by anyone here, each change
+// People › What I bring you (moved from Settings): a person's Needs you notes (what OpenRig learned to bring them), read and changed by anyone here, each change
 // recorded as the one who made it (the host's notes calls: fixed paths, that person's own session). The person is told of anyone else's
 // change and can undo it. Names are invented.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSettings, NOTES_WORDS } from "../server/places/settings.mjs";
+import peopleServer, { NOTES_WORDS } from "../server/places/people.mjs";
+import { createSettings } from "../server/places/settings.mjs";
 
 const participants = { ok: true, participants: [
   { id: "maya", kind: "person", displayName: "Maya", notes: { text: "## Bring me\n- Refunds over $500.\n", revision: "abc123", bytes: 34, last: { at: "2026-12-26T01:00:00.000Z", by: "operator-agent@kernel", kind: "distill", reason: "I'll bring refunds over $500 at once." } } },
@@ -21,7 +22,7 @@ function core({ put = { status: 200, body: { ok: true, changed: true, revision: 
 }
 const run = async (method, path, { daemon = core(), viewer = { entityId: "maya", name: "Maya" }, body = null, writes = true } = {}) => {
   let out = null;
-  const handled = await createSettings()({ method }, null, { path, daemon, viewer, cfg: { writes }, readBody: async () => JSON.stringify(body), json: (code, b) => { out = { code, body: b }; } });
+  const handled = await peopleServer({ method }, null, { path, daemon, viewer, cfg: { writes }, readBody: async () => JSON.stringify(body), json: (code, b) => { out = { code, body: b }; } });
   return { handled, ...out, calls: daemon.calls };
 };
 
@@ -69,19 +70,23 @@ test("undo: the current change, by its revision, as the person; anything else sa
   assert.equal(gone.code, 409); assert.equal(gone.body.why, NOTES_WORDS.undoStale);
 });
 
-// The page (web/places/settings/notes.mjs) and its route.
+// The page (web/places/people/notes.mjs) and its route: /people/<id>/notes, /people/you/notes for one's own.
+import peoplePlace from "../web/places/people/index.mjs";
 import settingsPlace from "../web/places/settings/index.mjs";
-import { bringTpl, BRING_WORDS, doneWords } from "../web/places/settings/notes.mjs";
+import { bringTpl, BRING_WORDS, doneWords } from "../web/places/people/notes.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
 test("the route: /notes is mine, /notes/<id> someone's; the machines' pages are as before", () => {
-  assert.deepEqual(settingsPlace.parse(["notes"]), { notes: true });
-  assert.deepEqual(settingsPlace.parse(["notes", "rosa"]), { notes: "rosa" });
-  assert.equal(settingsPlace.href({ notes: true }), "/notes"); assert.equal(settingsPlace.href({ notes: "rosa" }), "/notes/rosa");
-  assert.deepEqual(settingsPlace.parse(["m", "station-b"]), { machine: "station-b" }); assert.deepEqual(settingsPlace.parse([]), {});
+  assert.deepEqual(peoplePlace.parse(["you", "notes"]), { who: "you", notes: true });
+  assert.deepEqual(peoplePlace.parse(["rosa", "notes"]), { who: "rosa", notes: true });
+  assert.equal(peoplePlace.href({ who: "you", notes: true }), "/you/notes"); assert.equal(peoplePlace.href({ who: "rosa", notes: true }), "/rosa/notes");
+  assert.deepEqual(peoplePlace.parse(["rosa"]), { who: "rosa" }); assert.deepEqual(peoplePlace.parse([]), {});
+  // Settings keeps only its own: no notes route, and its server answers none (moved to People).
+  assert.equal(settingsPlace.parse(["notes"]), null);
+  assert.deepEqual(settingsPlace.parse(["m", "station-b"]), { machine: "station-b" });
 });
 
-const st = (o = {}) => ({ editing: false, busy: false, said: null, draft: null, open: new Set(), href: (id) => `/settings/notes/${id}`, ...o });
+const st = (o = {}) => ({ editing: false, busy: false, said: null, draft: null, open: new Set(), href: (id) => `/people/${id}/notes`, ...o });
 const page = (o = {}) => ({ ok: true, me: { id: "maya", name: "Maya" }, people: [{ id: "maya", name: "Maya", hasNotes: true }, { id: "rosa", name: "Rosa", hasNotes: false }],
   person: { id: "maya", name: "Maya" }, canEdit: true, notes: { ...mayaNotes, history: mayaNotes.history }, ...o });
 
@@ -92,7 +97,7 @@ test("my notes: the text, the last change (who, why) with Undo, Edit, earlier ve
   assert.match(h, /by operator-agent \(an update from what you did\)\. <q>I'll bring refunds over \$500 at once\.<\/q> <button[^>]*data-bring-undo="abc123"/);
   assert.match(h, /data-bring-edit>Edit<\/button>/);
   assert.match(h, /data-bring-version="old111">[^<]*, you \(your own edit\)/);
-  assert.match(h, /<a class="lnk" href="\/settings\/notes\/rosa" data-bring-person="rosa">Rosa<\/a> <span class="muted">\(nothing yet\)<\/span>/);
+  assert.match(h, /<a class="lnk" href="\/people\/rosa\/notes" data-bring-person="rosa">Rosa<\/a> <span class="muted">\(nothing yet\)<\/span>/);
 });
 
 test("someone else's notes: their name in the title, who can change them, and Edit when I can; empty notes say how they fill", () => {
@@ -173,7 +178,7 @@ test("the host sends a notes change as the person acting, for anyone's notes; ne
       return new Response(JSON.stringify({ humans: [{ entityId: "maya", displayName: "Maya" }] }));
     },
     accessGate: null,
-    places: { settings: async (_req, _res, args) => {
+    places: { people: async (_req, _res, args) => {
       got.push((await args.daemon.notes.put("maya", { text: "x", expect: "" }, "rosa@external")).status);
       got.push((await args.daemon.notes.undo("maya", "abc", "maya@external")).status);
       got.push((await args.daemon.notes.put("maya", { text: "x", expect: "" }, "dev-build@greystone")).status);
@@ -183,7 +188,7 @@ test("the host sends a notes change as the person acting, for anyone's notes; ne
   });
   const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => server.close()); cfg.port = server.address().port;
-  await fetch(`http://127.0.0.1:${cfg.port}/api/places/settings/`);
+  await fetch(`http://127.0.0.1:${cfg.port}/api/places/people/`);
   assert.deepEqual(got, [200, 200, 403, 403]);
   assert.deepEqual(sent, [["PUT", "/api/gateway/human/maya/notes", "rosa@external"], ["POST", "/api/gateway/human/maya/notes/undo", "maya@external"]]);
 });
@@ -198,4 +203,13 @@ test("a change the person couldn't be told of says so, and tells the one who mad
   assert.equal(BRING_WORDS.notTold("Maya"), "Saved, but Maya couldn't be told just now. Tell them yourself.");
   assert.equal(doneWords({ ok: true, told: "qitem-1" }, "Maya", BRING_WORDS.saved), BRING_WORDS.saved);
   assert.equal(doneWords({ ok: true, told: null }, "Maya", BRING_WORDS.undone), BRING_WORDS.undone);
+});
+
+// One place for the notes: Settings' server answers no notes route any more; People's does.
+test("Settings answers no notes route; People's server does", async () => {
+  let out = null;
+  const handled = await createSettings()({ method: "GET" }, null, { path: "/notes", daemon: core(), viewer: { entityId: "maya" }, cfg: { writes: true }, readBody: async () => "", json: (code, b) => { out = { code, b }; } });
+  assert.notEqual(out?.b?.person?.id, "maya", "no notes from Settings");
+  assert.equal((await run("GET", "/notes")).code, 200);
+  assert.equal(handled === true && out?.b?.notes !== undefined, false);
 });

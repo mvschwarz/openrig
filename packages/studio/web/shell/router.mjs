@@ -30,6 +30,8 @@ export function makeRouter(places, origin = "http://studio.local") {
     else if (t.needs) out = "/needs" + placeOf("needs").href(t.needs);
     else if (t.work) out = "/work" + placeOf("work").href(t.work);
     else if (t.settings) out = "/settings" + (placeOf("settings")?.href(t.settings) ?? "");
+    // People and its What I bring you (/people/<who>/notes). A card's, Needs you's and other people's notes links use it.
+    else if (t.people) out = "/people" + (placeOf("people")?.href(t.people) ?? "");
     // An item's link is always its Work item page; the Work place redirects a person's item to Needs you.
     else if (t.item) out = "/work" + placeOf("work").href({ item: t.item });
     else out = "/";
