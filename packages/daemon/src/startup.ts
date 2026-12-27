@@ -253,6 +253,8 @@ import { restoreExistingRigUnattended } from "./domain/existing-rig-restore.js";
 import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
+import { seatFreshnessBeforeCompaction, tellRestoredSeat } from "./domain/seat-freshness.js";
+import { readFootprintAnswer } from "./domain/footprint-choice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
 import {
   getCompatibleOpenRigPath,
@@ -1223,6 +1225,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     resolveClaudeFragments,
     armContinuity: async (rigId, nodeId) => persistedArmSeatContinuity ? persistedArmSeatContinuity(rigId, nodeId) : null,
     harnessNotStartedNotice: (input) => noticeHarnessNotStarted(db, queueRepoInstance, input),
+    // A seat resumed with its own conversation is told once what OpenRig changed for it since it began (seat-freshness).
+    seatFreshness: (input) => tellRestoredSeat({ create: (row) => queueRepoInstance.create(row),
+      claudeLaunch: (nodeId) => sessionRegistry.latestClaudeLaunch(nodeId) }, input),
   });
 
   // #2829 slice 1 — queue-driven seat cold start: the queue's positive no-receiver
@@ -3627,6 +3632,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               watchdogHistoryLogInstance,
             );
           },
+          // Seat freshness: OpenRig's unedited blocks are refreshed just before /compact, and the restore request says once
+          // what changed.
+          seatFreshnessBeforeCompact: (seat) => seatFreshnessBeforeCompaction({ db,
+            claudeManagedBlockFile: (rigId) => rigRepo.getRigClaudeManagedBlockFile(rigId),
+            seatSkillsLineYes: () => { try { return readFootprintAnswer(new ContextPackSettingsStore()).state === "yes"; } catch { return false; } },
+            claudeLaunch: (nodeId) => sessionRegistry.latestClaudeLaunch(nodeId) }, seat),
         },
       )
     : undefined;

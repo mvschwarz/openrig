@@ -1,0 +1,165 @@
+// Seat freshness: what OpenRig tells a seat kept across an upgrade at its next managed restore, once, and the Codex file of
+// OpenRig's current blocks. Temp folders and a test database only.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createFullTestDb } from "./helpers/test-app.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { mergeManagedBlock, MANAGED_BLOCK_START, stripManagedBlocks, type ManagedBlockMergeFsOps } from "../src/domain/managed-blocks.js";
+import { managedBlockBodyHash, managedBlockRecords, type ManagedBlockRecords } from "../src/domain/managed-block-records.js";
+import { putBackSeatGuidance } from "../src/domain/restore-guidance.js";
+import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import {
+  SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, noticeSeatFreshness, seatFreshnessBeforeCompaction, seatFreshnessLines,
+  writeCodexSeatBlocks,
+} from "../src/domain/seat-freshness.js";
+import type { NodeStartupSnapshot } from "../src/domain/types.js";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+const tmp = () => { const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-freshness-")); roots.push(root); return root; };
+
+const realFs: ManagedBlockMergeFsOps = {
+  exists: fs.existsSync, readFile: (file) => fs.readFileSync(file, "utf8"), writeFile: (file, content) => fs.writeFileSync(file, content, "utf8"),
+  mkdirp: (dir) => fs.mkdirSync(dir, { recursive: true }),
+};
+
+function recordsOf(entries: Record<string, string> = {}): ManagedBlockRecords {
+  return { get: (file, id) => entries[`${file}#${id}`], set: (file, id, body) => { entries[`${file}#${id}`] = managedBlockBodyHash(body); } };
+}
+
+/** A seat's saved startup selection naming one guidance startup file, SOP.md, in `spec`. */
+function startupWithSop(spec: string, runtime = "claude-code"): NodeStartupSnapshot {
+  return { projectionEntries: [], startupActions: [], runtime, resolvedStartupFiles: [{ path: "SOP.md", absolutePath: path.join(spec, "SOP.md"),
+    ownerRoot: spec, deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] }] } as unknown as NodeStartupSnapshot;
+}
+
+describe("seatFreshnessLines", () => {
+  it("says nothing when nothing changed", () => {
+    expect(seatFreshnessLines({}, "dev-impl@team")).toEqual([]);
+    expect(seatFreshnessLines({ guidance: { file: "/w/CLAUDE.md", updated: [], kept: ["guidance_block_copies_removed: tidied"] }, skillsBehind: [] }, "dev-impl@team")).toEqual([]);
+  });
+
+  it("names each change, the command for skills behind their source, and What's new", () => {
+    const lines = seatFreshnessLines({
+      guidance: { file: "/w/CLAUDE.md", updated: ["SOP.md"], kept: ["guidance_block_edited: CULTURE.md was edited; kept", "guidance_block_copies_removed: tidied"] },
+      skillsBehind: ["review-pr"],
+      rig: { from: "/old/cli/dist/index.js", to: "/new/cli/dist/index.js", version: "0.8.6" },
+    }, "dev-impl@team");
+    expect(lines[0]).toBe(SEAT_FRESHNESS_LINE);
+    expect(lines).toContain("- OpenRig updated its blocks SOP.md in /w/CLAUDE.md to the OpenRig installed now; read them there.");
+    expect(lines).toContain("- Left as they are (OpenRig never overwrites an edit): guidance_block_edited: CULTURE.md was edited; kept.");
+    expect(lines.join("\n")).not.toContain("guidance_block_copies_removed");
+    expect(lines.join("\n")).toContain("`rig skill loadout --seat dev-impl@team --apply` takes today's");
+    expect(lines.join("\n")).toContain("Your rig command is now rig 0.8.6 at /new/cli/dist/index.js (it was /old/cli/dist/index.js)");
+    expect(lines.at(-1)).toBe("- What changed in this release: `rig context get reference/whats-new.md`.");
+  });
+
+  it("points a Codex seat to the file of OpenRig's current blocks, which wins over its start instructions", () => {
+    expect(seatFreshnessLines({ codexBlocksFile: "/h/state/seats/r/dev.impl/codex/openrig-guidance.md" }, "dev-impl@team").join("\n"))
+      .toContain("OpenRig's current blocks for this seat are in /h/state/seats/r/dev.impl/codex/openrig-guidance.md. A resumed Codex conversation keeps the instructions it started with");
+  });
+});
+
+describe("noticeSeatFreshness: a row from OpenRig, once per change", () => {
+  it("sends once, records after the row exists, and sends again only when the notice or its key changes", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const create = vi.fn(async () => ({ qitemId: "q1" }));
+    const lines = seatFreshnessLines({ codexBlocksFile: "/f.md" }, "dev-impl@team");
+    expect(await noticeSeatFreshness({ lines, key: "a", destinationSession: "dev-impl@team", paths, create })).toBe("sent");
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ destinationSession: "dev-impl@team", summary: SEAT_FRESHNESS_LINE,
+      tags: [SEAT_FRESHNESS_TAG], wakeTrigger: "openrig", body: expect.stringContaining("mark this row done") }));
+    expect(await noticeSeatFreshness({ lines, key: "a", destinationSession: "dev-impl@team", paths, create })).toBe("unchanged");
+    expect(await noticeSeatFreshness({ lines, key: "b", destinationSession: "dev-impl@team", paths, create })).toBe("sent");
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(await noticeSeatFreshness({ lines: [], destinationSession: "dev-impl@team", paths, create })).toBe("nothing");
+  });
+
+  it("records nothing when the row can't be created, so the next restore tries again", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const lines = seatFreshnessLines({ codexBlocksFile: "/f.md" }, "s@r");
+    const failing = vi.fn(async () => { throw new Error("queue unavailable"); });
+    expect(await noticeSeatFreshness({ lines, destinationSession: "s@r", paths, create: failing })).toBe("failed");
+    const create = vi.fn(async () => ({ qitemId: "q2" }));
+    expect(await noticeSeatFreshness({ lines, destinationSession: "s@r", paths, create })).toBe("sent");
+  });
+});
+
+describe("writeCodexSeatBlocks", () => {
+  it("writes OpenRig's current blocks for the seat, in its markers, from the sources as they read now", () => {
+    const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+    fs.mkdirSync(spec); fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(spec, "SOP.md"), "How work flows here, today.");
+    const paths = { root: path.join(root, "seat") };
+    const written = writeCodexSeatBlocks({ startupCtx: startupWithSop(spec, "codex"), cwd, paths });
+    expect(written?.file).toBe(codexSeatBlocksPath(paths));
+    const text = fs.readFileSync(written!.file, "utf8");
+    expect(text).toContain(MANAGED_BLOCK_START("SOP.md"));
+    expect(text).toContain("How work flows here, today.");
+    expect(written!.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(writeCodexSeatBlocks({ startupCtx: null, cwd, paths })).toBeNull();
+  });
+});
+
+describe("putBackSeatGuidance names the blocks that hold other text than OpenRig last wrote", () => {
+  it("a block put back from a changed source is updated; one put back as it was isn't", () => {
+    const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+    fs.mkdirSync(spec); fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(spec, "SOP.md"), "v1");
+    const file = path.join(cwd, "CLAUDE.md");
+    const records = recordsOf();
+    mergeManagedBlock(realFs, file, "SOP.md", "v1");
+    records.set(file, "SOP.md", "v1");
+    const putBack = () => putBackSeatGuidance({ startupCtx: startupWithSop(spec), cwd, claudeManagedBlockFile: null, seatSkillsLineYes: false,
+      fs: realFs, linkInfo: () => null, records });
+    // rig down strips OpenRig's blocks; the source is unchanged: put back as it was, not news.
+    fs.writeFileSync(file, stripManagedBlocks(fs.readFileSync(file, "utf8")));
+    expect(putBack().repair).toMatchObject({ targetPath: file, updated: [] });
+    // Stripped again, and the source moved on: put back with other text, which is news.
+    fs.writeFileSync(file, stripManagedBlocks(fs.readFileSync(file, "utf8")));
+    fs.writeFileSync(path.join(spec, "SOP.md"), "v2");
+    expect(putBack().repair).toMatchObject({ updated: ["SOP.md"] });
+    // Present and still as OpenRig wrote it, with a newer source: refreshed, which is news too.
+    fs.writeFileSync(path.join(spec, "SOP.md"), "v3");
+    expect(putBack().repair).toMatchObject({ updated: ["SOP.md"] });
+    expect(fs.readFileSync(file, "utf8")).toContain("v3");
+  });
+});
+
+describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", () => {
+  it("refreshes OpenRig's unedited block just before /compact and says so once", () => {
+    const db = createFullTestDb();
+    try {
+      const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+      fs.mkdirSync(spec); fs.mkdirSync(cwd);
+      fs.writeFileSync(path.join(spec, "SOP.md"), "v1");
+      const rigRepo = new RigRepository(db);
+      const rig = rigRepo.createRig("team");
+      const node = rigRepo.addNode(rig.id, "impl", { role: "impl", runtime: "claude-code", cwd });
+      const ctx = startupWithSop(spec);
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'claude-code')")
+        .run(node.id, JSON.stringify(ctx.resolvedStartupFiles));
+      const file = path.join(cwd, "CLAUDE.md");
+      mergeManagedBlock(realFs, file, "SOP.md", "v1");
+      managedBlockRecords(db).set(file, "SOP.md", "v1");
+      fs.writeFileSync(path.join(spec, "SOP.md"), "v2: the upgrade's text");
+      const deps = { db, claudeManagedBlockFile: () => null, seatSkillsLineYes: () => false, claudeLaunch: () => null };
+      const text = seatFreshnessBeforeCompaction(deps, { sessionName: "impl@team", nodeId: node.id });
+      expect(text).toContain(SEAT_FRESHNESS_LINE);
+      expect(text).toContain(`OpenRig updated its blocks SOP.md in ${file}`);
+      expect(fs.readFileSync(file, "utf8")).toContain("v2: the upgrade's text");
+      // Told once: the next compaction with nothing new says nothing.
+      expect(seatFreshnessBeforeCompaction(deps, { sessionName: "impl@team", nodeId: node.id })).toBeNull();
+      expect(fs.existsSync(path.join(seatSkillPaths({ rigId: rig.id, logicalId: "impl", runtime: "claude-code" }).root, "freshness-notice.json"))).toBe(true);
+      // A person's edit is kept and named, never overwritten.
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("v2: the upgrade's text", "my own wording"));
+      fs.writeFileSync(path.join(spec, "SOP.md"), "v3");
+      const edited = seatFreshnessBeforeCompaction(deps, { sessionName: "impl@team", nodeId: node.id });
+      expect(edited).toContain("guidance_block_edited");
+      expect(fs.readFileSync(file, "utf8")).toContain("my own wording");
+      // No node id, or a seat that isn't Claude: nothing.
+      expect(seatFreshnessBeforeCompaction(deps, { sessionName: "impl@team" })).toBeNull();
+    } finally { db.close(); }
+  });
+});

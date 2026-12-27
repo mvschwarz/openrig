@@ -432,6 +432,8 @@ export function buildPostCompactRestorePrompt(input: {
   ignoredWrongSeatExtra?: boolean;
   /** The packet this request holds for the agent (#4249), or why it could not be held. Absent: nothing was claimed. */
   packetClaim?: RestorePacketClaim | null;
+  /** What OpenRig refreshed for the seat just before the /compact (seat-freshness), told once the restore is done. */
+  seatFreshness?: string | null;
 }): string {
   const markerPath = path.join(
     input.openrigHome,
@@ -516,6 +518,8 @@ export function buildPostCompactRestorePrompt(input: {
   pieces.push(`During this restore, read ${path.join(input.openrigHome, "plugins", "openrig-core", "skills", "refocusing", "SKILL.md")} and consume the current topology and work traces delivered with this restore request, if present; do not rerun Python just to duplicate a delivered trace. Missing trace delivery is a named gap. Read required notes and full sources with the native file-read tool; a pointer, compact summary or truncated extract is not a full source read. Name any missing source, the current user outcome, and your next action from the files you actually read, not from the compact summary.`);
   // The refocus delivered with this request opens with the seat's project install and current workflow packet (refocus.cjs).
   pieces.push("That delivery opens with a short summary of your selected project's install and your current workflow packet, or says plainly that there is none or that it is ambiguous: take your goal and owed next step from it, and expand it with the commands it names. If it did not arrive, name that gap too.");
+  const freshness = input.seatFreshness?.trim();
+  if (freshness) pieces.push(`After the restore, take this in too. Just before this compaction:\n${freshness}`);
   return pieces.join("\n");
 }
 
@@ -793,11 +797,15 @@ interface PreparationAttempt extends PreparationState {
   /** The ended attempt's conversation, null when it read unknown: its gate falls only by that one (#2682), also after a
    *  restart, whatever conversation this attempt later moves to. */
   afterEndedSessionId?: string | null;
+  /** Seat freshness, run once just before the /compact is sent: what to tell the seat (null: nothing, or not run). */
+  seatFreshness?: string | null;
 }
 
 /** What the restore request must carry because the /compact command could not. With --skip-map the attempt
  *  path and marker are kept so the restore can name a map the seat completed anyway, or say none was required. */
-interface RestoreCarry { mapPath: string | null; compactInstruction: string | null; skipMap?: { mapPath: string; marker: string } }
+interface RestoreCarry { mapPath: string | null; compactInstruction: string | null; skipMap?: { mapPath: string; marker: string };
+  /** What OpenRig refreshed for the seat just before this /compact (seat-freshness), for the restore request to tell it. */
+  seatFreshness?: string }
 
 /** #3389: an accepted /compact whose compaction the seat has not reported yet. */
 interface CompactSignalWait {
@@ -1189,7 +1197,8 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && (r.restoreOwedSince === undefined || isRecordedTime(r.restoreOwedSince))
       && (r.thresholdNoticeReportedAt === undefined || isRecordedTime(r.thresholdNoticeReportedAt))
       && (carry === undefined || (typeof carry === "object" && carry !== null && textOrNull(carry.mapPath) && textOrNull(carry.compactInstruction)
-        && (carry.skipMap === undefined || (text(carry.skipMap?.mapPath) && text(carry.skipMap?.marker)))));
+        && (carry.skipMap === undefined || (text(carry.skipMap?.mapPath) && text(carry.skipMap?.marker)))
+        && (carry.seatFreshness === undefined || text(carry.seatFreshness))));
     return valid ? r : null;
   } catch { return null; }
 }
@@ -1295,6 +1304,9 @@ export class ClaudeCompactionEnforcer {
     postRestoreUsedPercentage: number;
     saturationBoundPercentage: number;
   }) => Promise<void> | void;
+  /** Just before /compact: refresh OpenRig's unedited blocks in the seat's guidance file, so the compacted conversation
+   *  reloads the current text, and return what to tell the seat in its restore request (null: nothing). Never throws. */
+  private readonly seatFreshnessBeforeCompact?: (seat: { sessionName: string; nodeId?: string; cwd?: string | null }) => string | null;
 
   private readonly onPreparationFailure?: (failure: PreparationFailure) => Promise<void | PreparationNoticeUnaddressed>;
   private readonly onHeldNoticesRecheck?: (sessionName: string) => Promise<void> | void;
@@ -1356,8 +1368,10 @@ export class ClaudeCompactionEnforcer {
         postRestoreUsedPercentage: number;
         saturationBoundPercentage: number;
       }) => Promise<void> | void;
+      seatFreshnessBeforeCompact?: (seat: { sessionName: string; nodeId?: string; cwd?: string | null }) => string | null;
     },
   ) {
+    this.seatFreshnessBeforeCompact = opts?.seatFreshnessBeforeCompact;
     this.onRestoreDeliveryFailure = opts?.onRestoreDeliveryFailure;
     this.onRestoreDeliveryComplete = opts?.onRestoreDeliveryComplete;
     this.onRestoreUptakeUnknown = opts?.onRestoreUptakeUnknown;
@@ -2058,6 +2072,7 @@ export class ClaudeCompactionEnforcer {
           postCompactInstructionFilePath: extra.filePath,
           ignoredWrongSeatExtra: extra.ignoredWrongSeat,
           packetClaim,
+          seatFreshness: this.restoreCarry.get(input.sessionName)?.seatFreshness ?? null,
         }),
         sendOpts,
       );
@@ -2776,12 +2791,23 @@ export class ClaudeCompactionEnforcer {
       if (!skipMap && !this.mapReady(attempt, true)) throw new DeliveryGuardError("preparation_incomplete", "This attempt's restore map is incomplete; /compact was not submitted.");
     };
     const composed = composeManagedCompactCommand({ compactInstruction: attempt.compactInstruction, mapPath: skipMap ? null : attempt.mapPath });
+    // Seat freshness, once per attempt and before anything is sent: OpenRig's unedited blocks in the seat's guidance file are
+    // refreshed now, so the compacted conversation reloads today's text, and the restore request says what changed. It never
+    // stops or delays the /compact.
+    if (attempt.seatFreshness === undefined) {
+      try {
+        const nodeId = input.nodeId ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.nodeId;
+        attempt.seatFreshness = this.seatFreshnessBeforeCompact?.({ sessionName: input.sessionName, ...(nodeId ? { nodeId } : {}), cwd: input.cwd }) ?? null;
+      } catch { attempt.seatFreshness = null; }
+    }
+    const seatFreshness = attempt.seatFreshness ?? undefined;
     // Whatever the command could not carry, the restore request carries instead. An explicitly
     // selected preparation root also keeps its exact map in that request, even when the command fit it.
-    const carry: RestoreCarry | undefined = skipMap || attempt.preparationRoot !== null || !composed.mapPathInCommand || !composed.instructionInCommand ? {
+    const carry: RestoreCarry | undefined = skipMap || attempt.preparationRoot !== null || !composed.mapPathInCommand || !composed.instructionInCommand || seatFreshness ? {
       mapPath: !skipMap && (attempt.preparationRoot !== null || !composed.mapPathInCommand) ? attempt.mapPath : null,
       compactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
       ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}),
+      ...(seatFreshness ? { seatFreshness } : {}),
     } : undefined;
     const operatorInitiated = this.manualCompactionState.get(input.sessionName)?.operatorInitiated;
     let marked = false;

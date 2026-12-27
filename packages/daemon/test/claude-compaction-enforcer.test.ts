@@ -1619,6 +1619,38 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send.mock.calls[3]![1]).toContain("/tmp/openrig-extra-restore.md");
   });
 
+  it("seat freshness runs once just before /compact, and the restore request says what it changed", async () => {
+    const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
+    const { transport, send } = makeSessionTransport();
+    const seatFreshnessBeforeCompact = vi.fn((seat: { sessionName: string; nodeId?: string }) =>
+      `OpenRig: what OpenRig keeps for this seat changed since this conversation began.\n- OpenRig updated its blocks SOP.md in /w/CLAUDE.md for ${seat.nodeId}.`);
+    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: TEST_HOME, seatFreshnessBeforeCompact });
+    const sample = (usedPercentage: number) => ({ sessionName: "claude-seat@rig", nodeId: "node-1", runtime: "claude-code" as const, usedPercentage,
+      ...(usedPercentage === 0 ? { transcriptPath: "/tmp/claude.jsonl" } : {}) });
+    for (const used of [95, 95, 0, 0]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    expect(seatFreshnessBeforeCompact).toHaveBeenCalledTimes(1);
+    expect(seatFreshnessBeforeCompact).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "claude-seat@rig", nodeId: "node-1" }));
+    const compactCall = send.mock.calls.findIndex((call) => String(call[1]).startsWith("/compact"));
+    expect(compactCall).toBeGreaterThan(-1);
+    expect(seatFreshnessBeforeCompact.mock.invocationCallOrder[0]!).toBeLessThan(send.mock.invocationCallOrder[compactCall]!);
+    const restore = send.mock.calls[3]![1] as string;
+    expect(restore).toContain("After the restore, take this in too. Just before this compaction:");
+    expect(restore).toContain("- OpenRig updated its blocks SOP.md in /w/CLAUDE.md for node-1.");
+  });
+
+  it("a seat freshness step that throws never stops the /compact, and its restore request carries nothing extra", async () => {
+    const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: TEST_HOME,
+      seatFreshnessBeforeCompact: () => { throw new Error("guidance file unreadable"); } });
+    const sample = (usedPercentage: number) => ({ sessionName: "claude-seat@rig", nodeId: "node-1", runtime: "claude-code" as const, usedPercentage,
+      ...(usedPercentage === 0 ? { transcriptPath: "/tmp/claude.jsonl" } : {}) });
+    for (const used of [95, 95, 0, 0]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    expect(send.mock.calls.some((call) => String(call[1]).startsWith("/compact"))).toBe(true);
+    expect(send.mock.calls[3]![1]).toContain("Please respond to this normal user message now by restoring");
+    expect(send.mock.calls[3]![1]).not.toContain("Just before this compaction");
+  });
+
   it("post-compact restore prompt falls back to configured instruction file when inline is empty", async () => {
     const settings = makeSettingsStore({
       ...POLICY_ENABLED_AT_80,

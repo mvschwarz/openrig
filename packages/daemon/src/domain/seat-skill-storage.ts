@@ -1076,6 +1076,25 @@ function recordedSeatSkillFiles(paths: Pick<SeatSkillPaths, "root" | "skillsRoot
   return out;
 }
 
+/** The seat's skill folders (by name under its skills root) holding a copy OpenRig wrote that is still as it wrote it
+ *  while its source no longer has those bytes: saved copies a restore keeps (on_restore keep_saved), which
+ *  `rig skill loadout --seat <seat> --apply` can bring up to today's. An edited or unrecorded copy isn't listed. Reads only. */
+export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
+  const recorded = recordedSeatSkillFiles(paths);
+  const files = Object.fromEntries(recorded);
+  const behind = new Set<string>();
+  for (const [file, entry] of recorded) {
+    const relative = nodePath.relative(paths.skillsRoot, file);
+    if (relative.startsWith("..") || nodePath.isAbsolute(relative) || !relative.includes(nodePath.sep)) continue;
+    const folder = relative.split(nodePath.sep)[0]!;
+    try {
+      if (lexists(file) && matchesRecordedFile(file, entry) && !sourceHasRecordedBytes(entry)
+        && !seatSkillCopyNotOurs(paths, nodePath.join(paths.skillsRoot, folder), files)) behind.add(folder);
+    } catch { /* unreadable: not listed */ }
+  }
+  return [...behind].sort();
+}
+
 /** Whether OpenRig has a record of writing this seat's skills (so a restore can rebuild its storage). */
 export function hasSeatSkillRecords(paths: SeatSkillPaths): boolean {
   return fs.existsSync(paths.manifestPath) || fs.existsSync(paths.projectionsPath);

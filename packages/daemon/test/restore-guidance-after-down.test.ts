@@ -27,6 +27,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { mergeManagedBlock, MANAGED_BLOCK_START, MANAGED_BLOCK_END } from "../src/domain/managed-blocks.js";
+import { managedBlockRecords } from "../src/domain/managed-block-records.js";
 import { appendIsCleanupSafe, seatGuidance } from "../src/domain/restore-guidance.js";
 import type { ResolvedStartupFile, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NodeStartupSnapshot } from "../src/domain/types.js";
@@ -220,7 +221,9 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
   async function downThenUpExisting(rigId: string, guidanceFile: string, opts: SeatOptions & { betweenDownAndUp?: () => void; noPane?: boolean; routerLine?: "yes" | "no"; paneCwd?: string; fsOps?: true;
     panesAfterLaunch?: Array<{ id: string; cwd: string }> | "fails"; realClaude?: ClaudeCodeAdapter; cwdOverride?: string;
     /** The pane's folder once the harness has started (a harness or startup step that changes directory). */
-    paneCwdAfterHarness?: string } = {}) {
+    paneCwdAfterHarness?: string;
+    /** The restore's seat freshness step (seat-freshness), when the test watches it. */
+    seatFreshness?: (input: unknown) => Promise<unknown> } = {}) {
     const runtime = opts.runtime ?? "claude-code";
     let harnessStarted = false;
     const tmux = mockTmux({ noPane: opts.noPane, panesAfterLaunch: opts.panesAfterLaunch,
@@ -258,6 +261,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
         createFolder: (dir: string) => { fs.mkdirSync(dir, { recursive: true }); } }),
       tmuxAdapter: tmux, claudeResume, codexResume,
       ...(opts.routerLine ? { routerLineSettings: { resolveOne: () => ({ value: opts.routerLine === "yes", source: "file", defaultValue: false }) } as never } : {}),
+      ...(opts.seatFreshness ? { seatFreshness: opts.seatFreshness } : {}),
       // The pane's process tree shows the same native session resumed (the joined-resume proof).
       listProcesses: async () => [
         { pid: 1234, ppid: 1, command: "zsh" },
@@ -285,6 +289,24 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     expect(lead?.status).toBe("resumed");
     expect(lead?.guidanceGaps).toBeUndefined();
     expect(result.rigResult).toBe("fully_restored");
+  });
+
+  it("a resumed seat is told what OpenRig changed: a block put back from a changed source, not one put back as it was", async () => {
+    const { rigId, guidanceFile } = launchedSeat();
+    const records = managedBlockRecords(db);
+    records.set(guidanceFile, "lead-role", "You lead this team.");
+    records.set(guidanceFile, "SOP.md", "How work flows here.");
+    const seatFreshness = vi.fn(async () => "sent");
+    await downThenUpExisting(rigId, guidanceFile, { seatFreshness,
+      betweenDownAndUp: () => fs.writeFileSync(path.join(spec, "SOP.md"), "How work flows here, after the upgrade.") });
+    expect(seatFreshness).toHaveBeenCalledTimes(1);
+    expect(seatFreshness).toHaveBeenCalledWith(expect.objectContaining({ rigId, logicalId: "lead", runtime: "claude-code", cwd,
+      guidance: { file: guidanceFile, updated: ["SOP.md"], kept: [] } }));
+    expect(fs.readFileSync(guidanceFile, "utf-8")).toContain("How work flows here, after the upgrade.");
+    // A second down and up with nothing changed: the blocks come back as they were, which isn't news.
+    const unchanged = vi.fn(async () => "unchanged");
+    await downThenUpExisting(rigId, guidanceFile, { seatFreshness: unchanged });
+    expect(unchanged).toHaveBeenCalledWith(expect.objectContaining({ guidance: { file: guidanceFile, updated: [], kept: [] } }));
   });
 
   // OpenRig's home moved, so the seat's saved folder isn't on this machine and its terminal starts in the
