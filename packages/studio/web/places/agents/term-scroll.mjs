@@ -72,18 +72,29 @@ export function scrollFrame(data) {
 
 /**
  * The gestures on the terminal's box: the wheel (a mouse, a trackpad) and a vertical swipe. The box itself scrolls first where it can (a
- * screen taller than the box keeps the cursor in view by scrolling it); past its edge, the gesture moves through the history. Captured
- * before xterm sees it, so xterm never turns a wheel into arrow keys for the agent.
- * @param {HTMLElement} box @param {{ by: (lines: number) => void }} back @param {() => number} rowPx @param {() => number} rows @param {AbortSignal} signal
+ * pane too tall to show whole at a readable size is fitted by width, and the box scrolls to keep the cursor in view); past its edge, the
+ * gesture moves through the history. Captured before xterm sees it, and the box is scrolled here, never left to the browser: xterm cancels
+ * the wheel itself, so a box left to scroll on its own never moved, and nothing ever reached the history.
+ * @param {HTMLElement} box @param {{ by: (lines: number) => void, offset: number }} back @param {() => number} rowPx @param {() => number} rows @param {AbortSignal} signal
  */
 export function scrollGestures(box, back, rowPx, rows, signal) {
-  const canScrollBox = (/** @type {boolean} */ up) => up ? box.scrollTop > 0 : box.scrollTop < box.scrollHeight - box.clientHeight - 0.5;
+  /** Scroll the box by px (up negative), as far as it goes; the px it didn't take are left for the history. */
+  const scrollBox = (/** @type {number} */ px) => {
+    const before = box.scrollTop, max = Math.max(0, box.scrollHeight - box.clientHeight);
+    box.scrollTop = Math.max(0, Math.min(max, before + px));
+    if (box.scrollTop !== before) box.dataset.scrolledAt = String(Date.now());   // the page's cursor-follow waits a moment after it
+    return px - (box.scrollTop - before);
+  };
   const carry = { rest: 0 };
   box.addEventListener("wheel", (e) => {
     if (!e.deltaY || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;   // sideways: a wide screen's own scroll
-    if (canScrollBox(e.deltaY < 0)) return;
     e.preventDefault(); e.stopPropagation();
-    const n = wheelLines(e, rowPx(), rows(), carry);
+    const px = e.deltaMode === 1 ? e.deltaY * rowPx() : e.deltaMode === 2 ? e.deltaY * box.clientHeight : e.deltaY;
+    // Toward live, the history goes first (back to the bottom), then the box; into the history, the box goes first, then the history.
+    if (e.deltaY > 0 && back.offset > 0) { const n = wheelLines(e, rowPx(), rows(), carry); if (n) back.by(n); return; }
+    const left = scrollBox(px);
+    if (Math.abs(left) < 0.5) return;
+    const n = wheelLines({ deltaY: left, deltaMode: 0 }, rowPx(), rows(), carry);
     if (n) back.by(n);
   }, { capture: true, passive: false, signal });
   let y = /** @type {number | null} */ (null), x = 0, swiping = false;
@@ -94,12 +105,15 @@ export function scrollGestures(box, back, rowPx, rows, signal) {
     const t = e.touches[0], dy = t.clientY - y;
     if (!swiping) {
       if (Math.abs(dy) < 8 || Math.abs(t.clientX - x) > Math.abs(dy)) return;   // a tap, or sideways
-      if (canScrollBox(dy > 0)) { y = null; return; }   // the box scrolls natively this time
       swiping = true;
     }
     e.preventDefault(); e.stopPropagation();
-    const n = wheelLines({ deltaY: -dy }, rowPx(), rows(), tcarry);   // a finger moving down shows earlier lines
     y = t.clientY;
+    // A finger moving down shows earlier lines: the box first, then the history (toward live: the history first, then the box).
+    if (dy < 0 && back.offset > 0) { const n = wheelLines({ deltaY: -dy }, rowPx(), rows(), tcarry); if (n) back.by(n); return; }
+    const left = scrollBox(-dy);
+    if (Math.abs(left) < 0.5) return;
+    const n = wheelLines({ deltaY: left }, rowPx(), rows(), tcarry);
     if (n) back.by(n);
   }, { capture: true, passive: false, signal });
   box.addEventListener("touchend", () => { y = null; swiping = false; }, { capture: true, passive: true, signal });

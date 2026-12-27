@@ -272,6 +272,21 @@ window.harness.run = async () => {
   await until(() => frames().some((f) => f.type === "text" && String(f.text).includes("pasted words 42")), 1000);
   const pasted = frames().filter((f) => f.type === "text" && String(f.text).includes("pasted words 42"));
   check("a paste after the agent asked for bracketed paste: one text frame, no markers of xterm's own", pasted.length === 1 && pasted[0].text === "pasted words 42", JSON.stringify(pasted));
+  // A pane too tall to show whole at a readable size (60 rows in a short box): fitted by width, the box scrolls to keep the cursor in
+  // view. The wheel up scrolls that box first (xterm cancels the wheel, so it's scrolled here), and only past its top moves through the
+  // history; back down, the history goes first.
+  await open({ geometry: { cols: 80, rows: 60 }, width: 900, height: 600, stream: ["tall pane\r\n"] });
+  await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
+  const tallBox = main().querySelector("#tv"), tallWheel = (deltaY) => tallBox?.dispatchEvent(new WheelEvent("wheel", { deltaY, deltaMode: 0, bubbles: true, cancelable: true }));
+  tallBox.scrollTop = tallBox.scrollHeight; await sleep(50);
+  const startTop = tallBox.scrollTop, framesBefore = scrollsSent().length;
+  check("a tall pane: the box can scroll (it's taller than its box)", startTop > 50, JSON.stringify({ top: startTop, sh: tallBox.scrollHeight, ch: tallBox.clientHeight }));
+  tallWheel(-40); await sleep(150);
+  check("a tall pane: the wheel up scrolls the box first, and asks Core nothing", tallBox.scrollTop < startTop && scrollsSent().length === framesBefore, JSON.stringify({ was: startTop, now: tallBox.scrollTop, sent: scrollsSent().slice(framesBefore) }));
+  for (let i = 0; i < 60 && tallBox.scrollTop > 0; i++) tallWheel(-40);
+  tallWheel(-200); await until(() => scrollsSent().length > framesBefore, 1000);
+  check("a tall pane: past the box's top, the wheel moves through the history", tallBox.scrollTop === 0 && (scrollsSent().at(-1)?.offset ?? 0) > 0, JSON.stringify({ top: tallBox.scrollTop, sent: scrollsSent().slice(framesBefore) }));
+  backBar()?.querySelector("[data-term-live]")?.click(); await sleep(50);
   // A new socket (an iPhone back from the background) is a new viewer, live at Core: the page's look back resets with it, so the next
   // wheel down doesn't move the person into history.
   wheel(-4); await until(() => scrollsSent().at(-1)?.offset === 4, 1000);

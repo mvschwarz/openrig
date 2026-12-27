@@ -1505,6 +1505,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     let anchored = false;
     const keepCursor = () => {
       if (!anchored) return;
+      // The person just scrolled the box themselves (./term-scroll.mjs): the cursor-follow waits a moment rather than snap it back.
+      if (Date.now() - Number(tv.dataset.scrolledAt ?? 0) < 4000) return;
       const h = screenH() / term.rows; if (!(h > 0)) return;
       // Text below the cursor stays in view too when it fits (a menu's "Esc to cancel" under the chosen option): scrollToKeep.
       const b = term.buffer.active, y = b.cursorY;
