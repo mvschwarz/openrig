@@ -966,7 +966,8 @@ describe("StreamIntakeCoordinator", () => {
     });
     coord1.start();
     const item0 = streamStore.emit({ sourceSession: "test@s", body: "Initial item 0" });
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.waitFor(() => expect(queueRepo.list({ destinationSession: "queue.worker" })[0]?.body)
+      .toContain(item0.streamItemId));
     coord1.stop();
 
     // Close the initial intake queue row so subsequent intake items open fresh rows or notes
@@ -1008,11 +1009,12 @@ describe("StreamIntakeCoordinator", () => {
     coord2.start();
 
     // Wait for page 1 to process and page 2 to fail
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.waitFor(() => expect(pageQueries).toBeGreaterThanOrEqual(2));
 
-    // Emit live item while catch-up is incomplete
+    // Emit live item while catch-up is incomplete; wait for its failed recovery attempt.
+    const queriesBeforeLive = pageQueries;
     const liveItem = streamStore.emit({ sourceSession: "test@s", body: "Live item 3 during failure" });
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.waitFor(() => expect(pageQueries).toBeGreaterThan(queriesBeforeLive));
 
     // Cursor must NOT have moved to liveItem or past item1
     const cursorMid = db.prepare("SELECT last_sort_key FROM stream_intake_cursor WHERE id = 1").get() as {
@@ -1036,13 +1038,14 @@ describe("StreamIntakeCoordinator", () => {
     // 4. Recover: clear failure and trigger recovery through a live emit
     failPage2 = false;
     const recoverItem = streamStore.emit({ sourceSession: "test@s", body: "Live item 4 triggering recovery" });
-    await new Promise((r) => setTimeout(r, 50));
 
     // After recovery, item 2, held liveItem, and recoverItem must all have been processed, and cursor advanced to recoverItem
-    const cursorAfter = db.prepare("SELECT last_sort_key FROM stream_intake_cursor WHERE id = 1").get() as {
-      last_sort_key: string;
-    };
-    expect(cursorAfter.last_sort_key).toBe(recoverItem.streamSortKey);
+    await vi.waitFor(() => {
+      const cursorAfter = db.prepare("SELECT last_sort_key FROM stream_intake_cursor WHERE id = 1").get() as {
+        last_sort_key: string;
+      };
+      expect(cursorAfter.last_sort_key).toBe(recoverItem.streamSortKey);
+    });
 
     // Check that item 2 was handled first, then held liveItem, then recoverItem, in order
     const afterRows = queueRepo.list({ destinationSession: "queue.worker", state: "pending" });
