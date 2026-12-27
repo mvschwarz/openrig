@@ -81,6 +81,9 @@ const NOT_SAVED = "Not confirmed: OpenRig isn't answering right now. Your choice
 const NOT_SAVED_GONE = "Not confirmed: OpenRig isn't answering right now. Your choice is kept here. Press Check to try again; it won't be saved twice.";
 /** Whether a closed item records this very answer: each chosen option in Core's answers (ask.answers, question id -> option id), or
  *  these typed words as its recorded text (ask.recorded.text, from the row's last answer; server/places/lib/items.mjs). */
+/** A link that opens this card for whoever gets it (its code, resolved where it is): the address this Studio is at, else the path alone.
+ *  @param {any} ctx @param {string} ref */
+const cardLink = (ctx, ref) => { const p = ctx.href({ needs: { ref } }); try { return globalThis.location?.href ? new URL(p, globalThis.location.href).href : p; } catch { return p; } };
 export function holdsAnswer(item, body) {
   const ch = body?.choices && typeof body.choices === "object" ? Object.entries(body.choices) : [];
   if (ch.length) return ch.every(([q, o]) => item?.ask?.answers?.[q] === o);
@@ -789,7 +792,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const streamLink = wsHref ? html` · <a class="nd-stream" href=${wsHref}>${i.stream.name}</a>` : i.stream && r.stream !== i.workstream ? ` · ${i.stream.name}` : nothing;
   const urgent = NWORDS.urgent[/** @type {"urgent"|"critical"} */ (i.urgency)];
   const meta = html`<div class="meta"><span class="chip ${i.declined ? "" : decided ? "ok" : kindOf(i) === "Decide" ? "hot" : ""}">${i.declined ? NWORDS.declined : decided ? NWORDS.answered : kindOf(i)}</span>${i.for ? html`<span class="chip nd-for" data-for=${i.for.id}>${NWORDS.forName(i.for.name)}</span>` : nothing}${
-    ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${NWORDS.copy(ref)}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
+    ref ? html`<button class="or-ref" type="button" data-copy=${cardLink(ctx, ref)} data-copy-said=${NWORDS.copied} title=${NWORDS.copy} aria-label=${NWORDS.copy}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
     !decided && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}${!decided && urgent ? html` <span class="nd-urgent">· ${urgent}</span>` : nothing}</span>${i.withdrawnBy ? html`<span class="chip">Withdrawn by ${nameIn(i.withdrawnBy, named, whoWords(i.withdrawnBy))}</span>` : nothing}${tourChip(i)}${
     i.declined?.reason ? html`<span class="sub nd-why" data-declined-why>${NWORDS.declinedWhy(i.declined.reason)}</span>` : nothing}</div>`;
   // A permission prompt's text is Core's brief to the agent relaying it ("Ask your person … rig seat decide-permission …"): the person sees
@@ -1924,7 +1927,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // A control inside the head (the ref chip, a link) answers its own Enter; only the head itself opens the card.
       if (tgt !== t && tgt.closest?.("button,a,input,textarea")) return;
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); /** @type {HTMLElement} */ (t).click(); return; }
-      // C copies the focused card's ref (the board's "C copy ref"), through the same chip a click uses.
+      // C copies a link to the focused card, through the same chip a click uses.
       if (e.key === "c" || e.key === "C") { const chip = /** @type {HTMLElement | null} */ (t.querySelector(".or-ref")); if (chip) { e.preventDefault(); chip.click(); } return; }
       const list = heads(), at = list.indexOf(/** @type {HTMLElement} */ (t));
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
