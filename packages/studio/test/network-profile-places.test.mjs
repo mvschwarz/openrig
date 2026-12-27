@@ -1,22 +1,27 @@
 // A network-only Studio (the network's profile of this same UI) hides the places that need a machine of its own: its host answers files,
-// apps, signins and settings false, and each of those places' own shown() leaves it out. Core's own host leaves those keys absent, so a
-// machine's Studio shows every place as before. Where '/' lands still makes sense in both.
+// apps and signins false, and each of those places' own shown() leaves it out. Settings stays shown: a person manages the network there.
+// Core's own host leaves those keys absent, so a machine's Studio shows every place as before. Where '/' lands still makes sense in both.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PLACES, shownPlacesFor, landingFor } from "../web/shell/registry.mjs";
 
 const ids = (info) => shownPlacesFor(info).map((p) => p.id).sort();
-const NETWORK = { files: false, apps: false, signins: false, settings: false };
+const NETWORK = { files: false, apps: false, signins: false };
 
-test("a network-profile info hides exactly Files, Apps, Sign-ins and Settings", () => {
-  assert.deepEqual(ids(NETWORK), ["agents", "home", "needs", "people", "work"]);
-  assert.deepEqual(PLACES.map((p) => p.id).filter((id) => !ids(NETWORK).includes(id)).sort(), ["accounts", "apps", "files", "settings"]);
+test("a network-profile info hides exactly Files, Apps and Sign-ins, and keeps Settings", () => {
+  assert.deepEqual(ids(NETWORK), ["agents", "home", "needs", "people", "settings", "work"]);
+  assert.deepEqual(PLACES.map((p) => p.id).filter((id) => !ids(NETWORK).includes(id)).sort(), ["accounts", "apps", "files"]);
+});
+
+test("Settings has no host switch: a settings key changes nothing", () => {
+  assert.ok(ids({ ...NETWORK, settings: false }).includes("settings"));
+  assert.equal(typeof PLACES.find((p) => p.id === "settings")?.shown, "undefined");
 });
 
 test("Core's own host leaves the keys absent: every place shows, as before", () => {
   assert.deepEqual(ids({}), PLACES.map((p) => p.id).sort());
   // only false hides: a host that answers true, or anything else, changes nothing
-  assert.deepEqual(ids({ files: true, apps: true, signins: true, settings: true }), PLACES.map((p) => p.id).sort());
+  assert.deepEqual(ids({ files: true, apps: true, signins: true }), PLACES.map((p) => p.id).sort());
 });
 
 test("'/' still lands on Home, or on Agents when Home isn't shown either", () => {

@@ -13,7 +13,7 @@ export const PLACES = [home, agents, needs, work, people, files, apps, accounts,
 
 // A place can say when it belongs on this Studio (shown(info)); the rest are left out of the strip, the phone bar, badges and routing.
 // A machine page shows only this machine's Agents and its Accounts (where its agents are signed in). A network-only Studio's host answers
-// files, apps, signins and settings false (each place's own shown()), and those four stay out.
+// files, apps and signins false (each place's own shown()), and those three stay out. Settings stays: the network is managed there.
 const MACHINE_PLACES = ["accounts", "agents"];
 /** The places this Studio shows, for the host's info. @param {any} info @param {typeof PLACES} [places] */
 export const shownPlacesFor = (info, places = PLACES) =>
