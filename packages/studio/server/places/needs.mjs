@@ -1681,10 +1681,10 @@ async function recordSignal(c, daemon, { id, to, machine = null, signal, words =
   } catch { return false; }
 }
 
-/** The More like this / Fewer like this pair on a card of the person's own, open or closed. */
 /** A row Core's context check opened to offer a repair: its context-repair:<id> tag. */
 const isContextRepairRow = (/** @type {any} */ row) => Array.isArray(row?.tags) && row.tags.some((t) => typeof t === "string" && /^context-repair:[0-9a-f]{16}$/.test(t));
 
+/** The More like this / Fewer like this pair on a card of the person's own, open or closed. */
 async function giveFeedback(c, body, { daemon, json, res }) {
   const { id, signal, words } = body;
   if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
