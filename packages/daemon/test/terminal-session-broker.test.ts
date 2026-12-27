@@ -363,6 +363,9 @@ describe("TerminalSessionBroker", () => {
     const got: string[] = [];
     await broker.attach({ send: (d: string) => { got.push(d); }, close: () => {} });
     got.length = 0;
+    // One turn of the loop first: on macOS a write in the same turn the watcher was armed in isn't reported (the product loses at most
+    // one poll there); the point here is what happens to later writes.
+    await new Promise((r) => setImmediate(r));
     fs.appendFileSync(file, "typed x");
     const t0 = Date.now();
     while (!got.join("").includes("typed x") && Date.now() - t0 < 2000) await new Promise((r) => setTimeout(r, 5));
