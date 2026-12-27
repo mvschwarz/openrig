@@ -95,6 +95,10 @@ export interface SlackWireOpts {
   /** The host registry a hub forwards by (default: this home's hosts.yaml). */
   loadHostRegistry?: () => HostRegistryLoadResult;
   outboundIntervalMs?: number;
+  /** A committed queue change asks the outbound driver for a sweep soon (SlackOutboundDriver `changes`), so a post doesn't
+   *  wait for the interval. The daemon's wiring turns it on; off by default, so a wire composed elsewhere (a test that sweeps
+   *  by hand) sweeps only on the interval, as before. */
+  outboundChangeSweeps?: boolean;
   inboundRetryIntervalMs?: number;
   inboundMaxConnects?: number;
   registry?: RegistrySurface;
@@ -1456,6 +1460,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       filter: { minimumLevel: cfg.minimumLevelThatPosts },
       dispatch: (op, ref, payload) => wire.dispatcher.dispatch(op, ref, payload),
       intervalMs: opts.outboundIntervalMs,
+      // A committed queue change asks for a sweep soon, so a new post or answer goes out without waiting for the interval.
+      ...(opts.outboundChangeSweeps ? { changes: (onChange: () => void) => opts.queueRepo.subscribeChanges(() => onChange()) } : {}),
       log,
     });
     releaseRef = (q) => driver.release(q);

@@ -84,6 +84,7 @@ import { waitForAnswerConversation, waitForQueueItem } from "../domain/queue-rea
 import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 import { conversationPluginOffer, type CodexConfigChanges } from "../domain/codex-config-changes.js";
+import { slackAnswerCommand } from "../domain/gateway/slack/inbound.js";
 
 /**
  * Coordination L3 — Queue HTTP routes (PL-004 Phase A).
@@ -551,6 +552,35 @@ export function queueRoutes(opts: {
       qitemId: item.qitemId,
       owner,
       message: `Recorded on ${item.qitemId}'s history. This note does not wake ${owner}. If they need it now, send them a message or create a queue item addressed to them: rig send ${owner} "<message>", or rig queue create --destination ${owner} --summary "<what they need>" --body-file <file>.`,
+    };
+  }
+  /** Closing work a person sent from Slack sends them nothing: OpenRig doesn't publish a close or its resolution to them.
+   *  When the seat closing it (or a successor of it) hasn't sent them an update that replies to it, the close says how to,
+   *  once, beside its receipt. It's advice only: the close stands, and an answer that isn't needed needs nothing more. */
+  function slackUnansweredAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string) {
+    if (item.state !== "done" || item.destinationSession !== actorSession) return null;
+    const chain = [item.qitemId, ...(item.chainOfRecord ?? [])];
+    const originId = chain.find((id) => id.startsWith("qitem-slack-inbound-"));
+    const origin = originId ? repo.getById(originId) : null;
+    // A person's message (a bot's post carries no founder-slack tag), not closed by that person.
+    if (!origin || !origin.tags?.includes("founder-slack") || origin.sourceSession === actorSession) return null;
+    const person = origin.sourceSession;
+    // An update answers them only when it's addressed to them (or to their channel), under any spelling of their address: one
+    // that replies here but goes to someone else posts to that someone else, not into this person's thread.
+    const recipient = (address: string) => repo.reachablePerson(address) ?? address;
+    let answered = true;
+    try {
+      const updates = repo.db.prepare(`SELECT destination_session AS destination FROM queue_items WHERE reply_to IN (${chain.map(() => "?").join(", ")}) AND human_intent = 'update'`)
+        .all(...chain) as Array<{ destination: string }>;
+      const asker = recipient(person);
+      answered = updates.some((update) => recipient(update.destination) === asker);
+    } catch { /* a database without the column, or a registry read that threw: say nothing */ }
+    if (answered) return null;
+    return {
+      code: "slack_closed_without_answer",
+      qitemId: item.qitemId,
+      message: `${origin.qitemId} came from ${person} in Slack, and closing it sends them nothing; if they need no answer, nothing more `
+        + `is needed. To answer them in that thread, write the answer in a file and run: ${slackAnswerCommand(person, origin.qitemId)}`,
     };
   }
   /** A person's own conversation closed a question addressed to it with their words: the point where the rigs skill
@@ -2826,7 +2856,7 @@ export function queueRoutes(opts: {
         remoteBlockerUnknownAdvisory(getRepo(c), item, remoteBlocker),
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),
         codexConfigAdvisory(c, () => getRepo(c).isIssuedConversation(actorSession) || getRepo(c).isSelfRoutedConversation(actorSession)),
-        conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution)]
+        conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution), slackUnansweredAdvisory(getRepo(c), item, actorSession)]
         .filter((advisory) => advisory !== null);
       const lateAnswer = getRepo(c).lateAnswerStatus(item);
       const parkReceipt = body.state === "blocked" && item.state === "blocked"

@@ -30,7 +30,7 @@ export function makeInboundSenderResolver(reg: RegistrySurface, home?: string): 
     const loaded = reg.loadHumanRegistry(home);
     const people = registeredPeople(loaded);
     if (!people) {
-      return { admitted: false, teaching: `human registry unavailable — inbound refused (fail-closed): ${loaded.ok ? "" : loaded.error}` };
+      return { admitted: false, refused: "registry-unavailable", teaching: `human registry unavailable — inbound refused (fail-closed): ${loaded.ok ? "" : loaded.error}` };
     }
     const shared = channel ? sharedChannelOn(channel, people, home) : null;
     // Nobody registered yet isn't a broken registry: a registered shared channel's message still gets in, and anyone
@@ -40,7 +40,7 @@ export function makeInboundSenderResolver(reg: RegistrySurface, home?: string): 
       return { admitted: true, source: r.address, entityId: r.entityId, ...(shared ? { sharedChannel: channelContext(shared, slackUserId, r.address) } : {}) };
     }
     if (shared) return { admitted: true, source: `${shared.id}@external`, sharedChannel: channelContext(shared, slackUserId, null) };
-    return { admitted: false, teaching: r.error };
+    return { admitted: false, refused: "unregistered", teaching: r.error };
   };
 }
 

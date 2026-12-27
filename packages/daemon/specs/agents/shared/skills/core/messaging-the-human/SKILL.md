@@ -165,8 +165,8 @@ reply in that thread would answer the decision. In every such case the
 To answer a reply the human typed inside one of your threads, `--reply-to` the
 row their reply landed as. The update posts in that thread unless one of the
 cases above applies, and `--verify` reports it the same way. A message the
-human started at the top level of the channel has no thread yet, so the answer
-posts as a new message.
+human started at the top level of the channel is its own thread's root, so the
+answer posts under it. Closing their row alone sends them nothing.
 That answer is an update. To ask them to decide something instead, create a new
 **decision** (`--human-intent decision`, no `--reply-to`) that names the item it
 follows: a decision keeps its own thread, so its answer is unambiguous.
