@@ -270,10 +270,15 @@ export async function listNetworkPeers(deps: Pick<NetworkRequestDeps, "home" | "
 }
 
 const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-/** A notice to a person (`person:owner`, or `person:<name>`): the hub's reserved destinations, which the hub resolves to that
- *  person's own seat and writes as a notice. It names no agent, so there's no connection to pin: it goes to the hub as given,
- *  on the first create and on every retry. */
-const personNotice = (peer: string): boolean => peer.startsWith("person:");
+/** A destination the hub resolves itself, so there's no member connection to pin: it goes to the hub as given, on the first
+ *  create and on every retry.
+ *  - A notice to a person (`person:owner`, or `person:<name>`): the hub's reserved destinations, which it resolves to that
+ *    person's own seat and writes as a notice.
+ *  - An outside contact (`outside:lnk` and 26 base32 characters, as the hub's team read lists it under "Outside this network"):
+ *    a cross-network agent connection. The hub checks that the sender is the agent that contact works with, and relays it.
+ *    Anything else that starts with `outside:` is looked up as a member, like any other name. */
+const OUTSIDE_CONTACT = /^outside:lnk[a-z2-7]{26}$/;
+const hubResolved = (peer: string): boolean => peer.startsWith("person:") || OUTSIDE_CONTACT.test(peer);
 
 /** The agent a peer's address or short name names on this binding's network, from the hub's team read: the member with
  *  exactly that address, else the one member whose address starts with what was given and an "@". A caller that chose the
@@ -386,7 +391,7 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: { body
   // again: a name freed and taken by someone else since never receives it (reachOnHub holds one with no connection).
   try {
     const route = receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id }
-      : { destination: personNotice(receipt.peer) ? receipt.peer : receipt.peer_connection! };
+      : { destination: hubResolved(receipt.peer) ? receipt.peer : receipt.peer_connection! };
     const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: payload.body, summary: payload.summary });
     if (created.createWarning) return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", created.createWarning) };
     return confirmedQuestion(receipt, created, "created");
@@ -426,7 +431,7 @@ const isLegacyHeld = (receipt: RequestRow) => isLegacy(receipt) && (receipt.last
 /** A request recorded before the address change whose hub item couldn't be read: whether it got there is unknown, and
  *  it's read again by the same id. Never called unsent, and never sent again. */
 const LEGACY_UNKNOWN = "OpenRig couldn't tell whether this request reached the network. It will check again by the same request id.";
-const isLegacy = (receipt: RequestRow) => !receipt.requester_hub_qitem_id && !receipt.peer_connection && !personNotice(receipt.peer);
+const isLegacy = (receipt: RequestRow) => !receipt.requester_hub_qitem_id && !receipt.peer_connection && !hubResolved(receipt.peer);
 /** What an unknown read of a request says: for one recorded before requests were pinned, that it's checked again by the
  *  same id (or, confirmed earlier and not found now, that its confirmation stands); for any other, the hub's words. */
 const legacyWords = (receipt: RequestRow, error: HubError): string => !isLegacy(receipt) ? error.message
@@ -627,7 +632,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     // name resolves there to exactly one agent, or nothing is recorded. Every create for this request goes to that
     // connection, so the hub never guesses at create time. A lookup that fails records nothing.
     let peerConnection: string | null = null;
-    if (!requesterLocal && !personNotice(peer)) {
+    if (!requesterLocal && !hubResolved(peer)) {
       try {
         peerConnection = (await withHub(deps, binding, token, (hub) => pinPeer(hub, peer, chosenConnection))).connection;
       } catch (error) {
@@ -1100,7 +1105,7 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     }
     // A request recorded before requests were pinned, which the hub holds: the hub's record says who it went to.
-    if (!receipt.peer_connection && !receipt.requester_hub_qitem_id && !personNotice(receipt.peer) && shown.destinationConnection) {
+    if (!receipt.peer_connection && !receipt.requester_hub_qitem_id && !hubResolved(receipt.peer) && shown.destinationConnection) {
       deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(shown.destinationConnection, receipt.local_qitem_id);
     }
     // A hub item handed on there: its answer is its successor's, followed while this participant can read it.

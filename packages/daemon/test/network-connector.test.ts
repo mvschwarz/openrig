@@ -4108,6 +4108,26 @@ describe("network connector", () => {
       expect(hub.createDestinations.at(-1)).toBe("person:Maya");
     });
 
+    // A cross-network contact's address (outside:lnk + 26 base32 characters, as the hub's team read lists it under "Outside
+    // this network"): the hub checks that the sender is the agent that contact works with, and relays it. Before this change
+    // Core looked it up as a member and refused it with peer_not_found, so a rig seat couldn't reach its outside contact.
+    it("a request to an outside contact goes to the hub as given, with no team lookup, on its first create and on the connector's retry", async () => {
+      const b = bind();
+      const contact = `outside:lnk${"a2".repeat(13)}`;
+      const lookups = hub.teamCalls.length;
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await send(b.id, "req-out", "Draft the launch post", contact)).state).toBe("unknown");
+      expect(hub.teamCalls.length).toBe(lookups);
+      hub.refuseCreate = null;
+      await pass(b.id);
+      expect(hub.createDestinations.slice(-2)).toEqual([contact, contact]);
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-out")).toEqual({ peer_connection: null });
+      // Only the hub's own shape passes through; anything else is still looked up as a member.
+      const malformed = "outside:someone";
+      await expect(send(b.id, "req-bad", "Draft the launch post", malformed)).rejects.toMatchObject({ code: "peer_not_found" });
+      expect(repo.getById("req-bad")).toBeNull();
+    });
+
     it("a revoked binding leaves its open request open and says once that its answer can't be read here; a new binding brings the answer back", async () => {
       const b = bind();
       const hubId = networkHubRequestId(b, "req-4");

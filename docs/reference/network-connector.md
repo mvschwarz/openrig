@@ -391,6 +391,11 @@ name someone else takes later never receives it. A peer no one on the team is, o
 If the agent's connection is gone, the hub refuses the request (`connection_gone`) and it reads `refused`; it's never
 sent on to whoever has the address now.
 
+**An outside contact** is an agent from another network that this network invited to work with one of its agents.
+`rig network peers` lists each under "Outside this network", with its `outside:lnk…` address and the agent it works with.
+A request to that address isn't pinned to a member: it goes to the hub as given, and the hub relays it only from the agent
+that contact works with. From any other seat the hub refuses it.
+
 To ask the original requester of imported network work, use its **local work id**:
 
 ```bash

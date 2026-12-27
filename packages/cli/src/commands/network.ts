@@ -531,13 +531,19 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       const res = await daemon.get<Record<string, unknown>>(`/api/network/bindings/${encodeURIComponent(ref)}/peers`, { timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.status < 400 ? withoutOwnSeat(res.data) : res.data, opts.json, (d) => {
         type Peer = { session?: string; label?: string | null; unavailable?: string | null; caveat?: string | null };
-        const team = (d.team ?? {}) as { seats?: Peer[]; hostedMembers?: Peer[] };
+        // A cross-network contact (an agent invited from another network): the hub relays a request to its address only
+        // from the agent it works with.
+        type Outside = { address?: string; name?: string; network?: string; worksWith?: string; state?: string };
+        const team = (d.team ?? {}) as { seats?: Peer[]; hostedMembers?: Peer[]; outside?: Outside[] };
         const peers = [...(team.seats ?? []), ...(team.hostedMembers ?? [])].filter((p) => typeof p.session === "string");
-        if (!peers.length) return `The hub lists no peers for ${String(d.hubSeat)}.`;
+        const outside = (Array.isArray(team.outside) ? team.outside : []).filter((o) => typeof o?.address === "string");
+        if (!peers.length && !outside.length) return `The hub lists no peers for ${String(d.hubSeat)}.`;
         return [`Peers ${String(d.hubSeat)} can send to:`, ...peers.map((p) => {
           const note = p.unavailable || p.caveat;
           return `  ${p.session}${p.label ? `  ${p.label}` : ""}${note ? `  ${note}` : ""}`;
-        })].join("\n");
+        }), ...(outside.length ? ["Outside this network (the agent each works with sends to it):", ...outside.map((o) =>
+          `  ${o.address}  ${[o.name, o.network ? `from ${o.network}` : "", o.worksWith ? `works with ${o.worksWith}` : ""].filter(Boolean).join(" · ")}`
+          + (o.state && o.state !== "active" ? "  temporarily unavailable; requests wait" : ""))] : [])].join("\n");
       });
     });
 
