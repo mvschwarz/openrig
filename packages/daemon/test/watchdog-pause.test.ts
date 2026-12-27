@@ -567,6 +567,40 @@ describe("watchdog pause and resume", () => {
     });
   });
 
+  describe("review round two (#5280)", () => {
+    it("--rig doesn't match a host-qualified recipient; --session does", async () => {
+      const local = register({ targetSession: "w@team", specYaml: spec("w@team") });
+      const remote = register({ targetSession: "w@team@other-host", specYaml: spec("w@team@other-host") });
+      const byRig = await post("pause", { rig: "team" });
+      expect(byRig.body.paused.map((p: { jobId: string }) => p.jobId)).toEqual([local.jobId]);
+      expect(byRig.body.matched).toBe(1);
+      expect(jobs.getByIdOrThrow(remote.jobId).pausedAt).toBeNull();
+      const bySession = await post("pause", { session: "w@team@other-host" });
+      expect(bySession.body.paused.map((p: { jobId: string }) => p.jobId)).toEqual([remote.jobId]);
+    });
+
+    it("resume --rig lifts a plain reminder that was paused by its id", async () => {
+      const job = register({ targetSession: "w@team", specYaml: spec("w@team") });
+      await post(`${job.jobId}/pause`);
+      const res = await post("resume", { rig: "team" });
+      expect(res.body.resumed.map((r: { jobId: string }) => r.jobId)).toEqual([job.jobId]);
+      expect(res.body.stillPaused).toEqual([]);
+    });
+
+    it("a timed pause with a wake-now marker projects the resume pass, and says so", async () => {
+      const job = register();
+      jobs.recordEvaluation(job.jobId, agoIso(10), true);
+      db.prepare("UPDATE watchdog_jobs SET last_evaluation_at = ? WHERE job_id = ?").run(new Date(0).toISOString(), job.jobId);
+      const until = inHours(5);
+      const res = await post(`${job.jobId}/pause`, { until, timezone: "UTC" });
+      expect(res.body.nextDueAt).toBe(until);
+      expect(res.body.effect).toMatch(/wake is already marked.*once at that resume/);
+      const none = await post(`${job.jobId}/pause`);
+      expect(none.body.nextDueAt).toBeNull();
+      expect(none.body.effect).toMatch(/wakes its owner once/);
+    });
+  });
+
   describe("projectedNextFire", () => {
     const base = { policy: "periodic-reminder" as const, specYaml: spec(OWNER), registeredAt: "2026-01-01T00:00:00.000Z",
       intervalSeconds: 3600, scanIntervalSeconds: null, lastEvaluationAt: "2026-01-01T00:00:00.000Z" };

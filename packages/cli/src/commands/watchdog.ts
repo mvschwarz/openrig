@@ -490,8 +490,8 @@ recovery and delivery jobs (every other policy), queue timers and waits (rig que
 row's wake, a delivery drain's review reminder, and jobs already paused. Pause one of those by its id if you mean to;
 the answer then names what that job does. OpenRig never pauses a job on its own.
 
---rig matches the recipient's rig (the part after the last @ of member@rig). A recipient on another host, written
-member@rig@host, does not match --rig rig: pause those by --session member@rig@host or by id.
+--rig matches a recipient written member@rig. A recipient on another host, written member@rig@host, is not matched
+by --rig rig: pause it by --session member@rig@host or by id.
 
 Examples:
   rig watchdog pause <jobId> --until 66h --reason "team parked until the usage window resets"
@@ -523,7 +523,7 @@ Examples:
 
   cmd
     .command("resume [jobId]")
-    .description("Turn a paused job back on, by id, or with --rig/--session every paused plain reminder that selector would pause (a job paused by its id is listed as still paused: resume it by id). Its schedule starts from now: it next fires one interval later, and the runs it missed are not replayed, except that a wake marked while it was paused wakes its owner once. The answer says when")
+    .description("Turn a paused job back on, by id, or with --rig/--session every paused job that selector would pause (a plain reminder paused by its id is resumed too; a job the selector wouldn't pause, such as a recovery, delivery or queue job paused by its id, is listed as still paused: resume it by id). Its schedule starts from now: it next fires one interval later, and the runs it missed are not replayed, except that a wake marked while it was paused wakes its owner once. The answer says when")
     .option("--rig <rig>", "Resume every paused job that wakes a seat in this rig")
     .option("--session <seat>", "Resume every paused job that wakes this seat")
     .option("--json", "JSON output for agents")

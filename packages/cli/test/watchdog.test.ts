@@ -787,8 +787,10 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
       pause.configureOutput({ writeOut: (t) => { after += t; } });
       pause.outputHelp();
       expect(flat(after)).toContain("local time of the machine running this command");
-      expect(flat(after)).toContain("member@rig@host, does not match --rig rig");
-      expect(sub("resume").description()).toContain("a job paused by its id is listed as still paused");
+      expect(flat(after)).toContain("member@rig@host, is not matched by --rig rig");
+      const resume = sub("resume").description();
+      expect(resume).toContain("a plain reminder paused by its id is resumed too");
+      expect(resume).toContain("a job the selector wouldn't pause");
     });
 
     it("pauses one job with no end and no other field", async () => {

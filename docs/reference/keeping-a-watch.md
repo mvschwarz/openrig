@@ -431,7 +431,8 @@ These pause only `periodic-reminder` jobs, whether registered with `rig watchdog
 spec. They leave running, and list with the reason: recovery and delivery jobs (every other policy), queue timers and
 waits (`rig queue block`), a reminder attached to a blocked row, a delivery drain's review reminder, daemon-managed
 jobs and jobs already paused. Pause one of those by its id if you mean to; the answer then says what the job does.
-`--rig` matches the recipient's rig, so a recipient on another host (`member@rig@host`) doesn't match `--rig rig`; use
-`--session member@rig@host` or the id. `resume --rig` or `--session` lifts what the same selector would pause and
-lists any other paused job that wakes those seats as still paused, to resume by its id. OpenRig never pauses a job on
+`--rig` matches a recipient written `member@rig`, so a recipient on another host (`member@rig@host`) isn't matched by `--rig rig`; use
+`--session member@rig@host` or the id. `resume --rig` or `--session` lifts every paused job the same selector would pause (a
+plain reminder paused by its id included) and lists any other paused job that wakes those seats, such as a recovery
+job paused by its id, as still paused, to resume by its id. OpenRig never pauses a job on
 its own.

@@ -53,7 +53,8 @@ export function nextDueAt(
 /**
  * #5132: when a job next fires, as a reader should show it. Not paused: the schedule's own next due time. Paused with no
  * end: never (it fires only after an operator resumes it). Paused until a time: one cadence after the pause ends, because
- * a resume measures the schedule from the resume, not from the old due time.
+ * a resume measures the schedule from the resume, not from the old due time. A wake-now marker set during the pause (the
+ * epoch, #860) survives the resume (one wake, not a catch-up), so a timed pause with one fires at the resume pass itself.
  */
 export function projectedNextFire(
   job: Pick<WatchdogJob, "policy" | "specYaml" | "registeredAt" | "intervalSeconds" | "scanIntervalSeconds" | "lastEvaluationAt">
@@ -67,5 +68,6 @@ export function projectedNextFire(
   if (job.pausedUntil == null) return { nextDueAt: null, dueNow: false };
   const until = Date.parse(job.pausedUntil);
   const resumeMs = Number.isNaN(until) ? nowMs : Math.max(until, nowMs);
-  return { nextDueAt: isoOrNull(resumeMs + (job.scanIntervalSeconds ?? job.intervalSeconds) * 1000), dueNow: false };
+  const marked = job.lastEvaluationAt != null && Date.parse(job.lastEvaluationAt) === 0;
+  return { nextDueAt: isoOrNull(marked ? resumeMs : resumeMs + (job.scanIntervalSeconds ?? job.intervalSeconds) * 1000), dueNow: false };
 }

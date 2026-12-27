@@ -140,8 +140,13 @@ export function pauseWatchdogJob(
   const next = projectedNextFire(job, at.getTime()).nextDueAt;
   const cadence = cadenceSeconds(job);
   const missed = "the runs it misses while paused are not replayed";
-  let effect = pausedUntil
+  const marked = job.lastEvaluationAt !== null && Date.parse(job.lastEvaluationAt) === 0;
+  let effect = pausedUntil && marked
+    ? `Paused until ${pausedUntil}. It resumes on its own then. A wake is already marked on it, so it wakes its owner once at that resume, at ${next}, and follows its ${cadence}s interval after; ${missed}.`
+    : pausedUntil
     ? `Paused until ${pausedUntil}. It resumes on its own then and next fires at ${next}, one ${cadence}s interval later; ${missed}.`
+    : marked
+    ? `Paused with no end time. A wake is already marked on it, so after rig watchdog resume ${jobId} it wakes its owner once, then follows its ${cadence}s interval; ${missed}.`
     : `Paused with no end time. It fires again only after rig watchdog resume ${jobId}, one ${cadence}s interval after the resume; ${missed}.`;
   if (alreadyPaused) effect = `It was already paused (since ${job.pausedAt}); ${effect.charAt(0).toLowerCase()}${effect.slice(1)}`;
   const role = jobRole(job);
@@ -206,8 +211,12 @@ export function parseSelector(body: Record<string, unknown>): WatchdogSelector {
   return givenRig ? { rig: value.trim() } : { session: value.trim() };
 }
 
+/** `--rig` matches a recipient written member@rig exactly; a host-qualified member@rig@host belongs to another host's
+ *  rig, so it isn't matched (select it by --session or id). `--session` matches the whole recipient. */
 function selects(selector: WatchdogSelector, recipient: string): boolean {
-  return selector.rig !== undefined ? recipient.endsWith(`@${selector.rig}`) : recipient === selector.session;
+  if (selector.rig === undefined) return recipient === selector.session;
+  const parts = recipient.split("@");
+  return parts.length === 2 && parts[0] !== "" && parts[1] === selector.rig;
 }
 
 /** What each policy other than a plain reminder does, for the reason a shortcut leaves it running. */
