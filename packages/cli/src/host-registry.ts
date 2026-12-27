@@ -550,7 +550,7 @@ export function resolveHost(
     ?? pick((h) => h.hostId === id)
     ?? (learnedBindings ? pick((h) => learnedBindings[h.id]?.hostId === id) : undefined);
   if (found) return found;
-  const allIds = [...registry.hosts, ...(registry.reverseHosts ?? [])].map((h) => h.id);
+  const allIds = selectableHostEntries(registry).map((h) => h.id);
   const knownIds = allIds.slice(0, 10);
   const idsHint = knownIds.length > 0
     ? ` Known host ids: ${knownIds.join(", ")}${allIds.length > knownIds.length ? ` (+${allIds.length - knownIds.length} more)` : ""}.`
@@ -561,12 +561,9 @@ export function resolveHost(
   };
 }
 
-/** Direct transport entries plus dial-home (`transport: reverse`) entries projected through this machine's daemon relay. */
-export function addressableHostEntries(registry: HostRegistry, localBaseUrl?: string): HostEntry[] {
-  const reverseHosts = registry.reverseHosts ?? [];
-  if (reverseHosts.length === 0) return registry.hosts;
-  const baseUrl = localBaseUrl ?? new DaemonClient().baseUrl;
-  return [...registry.hosts, ...reverseHosts.map((r) => reverseViaLocalDaemon(r, baseUrl))];
+/** Direct transport entries plus dial-home (`transport: reverse`) entries (excludes address-less pull receivers). */
+export function selectableHostEntries(registry: HostRegistry): Array<HostEntry | ReverseHostEntry> {
+  return [...registry.hosts, ...(registry.reverseHosts ?? [])];
 }
 
 /** The http entry a reverse host resolves to: this machine's own daemon's relay for it. */
