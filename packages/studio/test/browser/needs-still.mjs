@@ -26,7 +26,7 @@ const ctx = {
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
     if (path.startsWith("/api/places/needs/items")) return clone(data);
-    if (path === "/api/places/needs/layer") { data.items = data.items.filter((i) => i.id !== opts.body.id); return { ok: true, id: opts.body.id, record: { layer: opts.body.layer } }; }
+    if (path === "/api/places/needs/layer") { if (!keepOnLater) data.items = data.items.filter((i) => i.id !== opts.body.id); return { ok: true, id: opts.body.id, record: { layer: opts.body.layer } }; }
     if (path.startsWith("/api/places/needs/answer")) {
       const it = byId(opts.body?.id); if (!it) return { ok: false, why: "gone" };
       const done = { ...clone(it), open: false, ask: { ...clone(it.ask), recorded: { by: { kind: "you", address: "owner@external" }, at: new Date().toISOString(), choices: opts.body?.choices ?? null } } };
@@ -36,7 +36,7 @@ const ctx = {
     return { ok: true, items: [] };
   },
 };
-let ctrl = null;
+let ctrl = null, keepOnLater = false;   // keepOnLater: the read still lists a card after Later (the team's view, where Later is the person's own)
 const host = () => document.getElementById("host"), vm = () => document.getElementById("vm");
 async function open(r) { current = r; ctrl?.abort(); ctrl = new AbortController(); await needs.main(host(), r, ctx, ctrl.signal); }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -121,6 +121,19 @@ window.harness.run = async () => {
   check("a closed card's own option, once its held answer lands: the card above it doesn't move (the view isn't thrown to the top)", Math.abs(top(head("qitem-still-quick-c")) - c0) <= 1, `${c0} -> ${top(head("qitem-still-quick-c"))} (scrollTop ${s0} -> ${vm().scrollTop})`);
   check("a closed card's own option, once its held answer lands: its line is where the card was", Math.abs(top(cardOf("qitem-still-quick-d")) - q0) <= 1 && !!host().querySelector('[data-line-for="qitem-still-quick-d"]'), `${q0} -> ${top(cardOf("qitem-still-quick-d"))}`);
   check("a closed card's own option: no other card opens", current.open === "" && !went.slice(quickGoes).some((u) => decodeURIComponent(u).includes('"open":"qitem-still-quick-e"')), went.slice(quickGoes).map(decodeURIComponent).join(" | "));
+  // Later on the team's view: the card leaves for its line, and the next read still lists it (Later is the person's own). It stays away
+  // for the visit, its line (with Undo) in its place, and the cards below don't move.
+  keepOnLater = true;
+  head("qitem-still-quick-e")?.click(); await wait(600);
+  const below0 = top(head("qitem-still-quick-f"));
+  host().querySelector(`[data-layer="later"][data-id="qitem-still-quick-e"]`)?.click(); await wait(800);
+  const below1 = top(head("qitem-still-quick-f"));
+  await wait(NEEDS_POLL_MS + 1500);
+  const line = host().querySelector(`[data-line-for="qitem-still-quick-e"]`), back = head("qitem-still-quick-e");
+  check("Later on the team's view: the next read still lists it, but it stays away for the visit, its line in its place", !!line && !back, `${!!line} ${!!back}`);
+  check("Later on an open card past the first ten: the cards below it stay (the list doesn't fold behind Show more)", !!head("qitem-still-quick-f"), String(!!head("qitem-still-quick-f")));
+  check("Later on the team's view: the card coming back moves nothing below it", Math.abs(top(head("qitem-still-quick-f")) - below1) <= 1, `${below0} / ${below1} -> ${top(head("qitem-still-quick-f"))}`);
+  keepOnLater = false;
   // Reading partway down a tall open card (its head above the view), the card grows below what's being read (an option arrives on the
   // next read): the words being read stay where they are.
   data.items.push({ ...clone(proto), id: "qitem-still-tall", title: "Tall card", revision: "rev-1", parked: false, inTerminal: false, readOnly: false, createdAt: "2026-11-30T00:00:00Z",

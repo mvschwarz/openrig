@@ -1045,7 +1045,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const lists = () => {
       const done = viewState(d.viewKey).notes;
       const answeredHere = (/** @type {any} */ i) => { const n = done.get(keyOf(i)); return r.layer !== "decided" && n?.layer === r.layer && (n.outcome === "recorded" || n.outcome === "already"); };
-      const base = d.items.filter((i) => !held.has(keyOf(i)) && !answeredHere(i));
+      // A card the person sent away from this view (Later, Decline) stays away for the visit even when a read still lists it (the team's
+      // view, where Later is the person's own): its line, with Undo, is in its place, and a card coming back into view would move the rest.
+      const away = /** @type {Set<string>} */ (viewState(d.viewKey).away ?? new Set());
+      const base = d.items.filter((i) => !held.has(keyOf(i)) && !answeredHere(i) && !(r.layer === "current" && away.has(keyOf(i))));
       const items = base.filter(inStream);
       // History: newest ANSWERED first (your last answer on top), unless Most important first is chosen.
       // History and Declined: newest done first (your last answer, or decline, on top), unless Most important first is chosen.
@@ -1379,7 +1382,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const filterTo = (/** @type {Record<string, string | undefined>} */ patch) => {
       for (const [k, v] of Object.entries(patch)) for (const o of new Set([r, route0])) { if (v === undefined || v === "") delete o[k]; else o[k] = v; }
       if (!r.stream) { r.stream = "all"; route0.stream = "all"; }
-      viewState(d.viewKey).expanded = false;
+      // A new filter starts from the first cards again; closing a card (open: "") leaves the list as long as it was, so the cards below
+      // the one closed don't go behind "Show more".
+      if (Object.keys(patch).some((k) => k !== "open")) viewState(d.viewKey).expanded = false;
       here = needsHref(ctx, r);
       try { globalThis.history?.replaceState?.(globalThis.history.state, "", here); } catch { /* no history (tests) */ }
       summary = null;
@@ -1573,6 +1578,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (signal.aborted) return;
       const card = button.closest(".ask-card");
       const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === id), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null, it0 = find(id);
+      if (res.ok === true && ["later", "withdrawn"].includes(res.record?.layer) && r.layer === "current") (viewState(d.viewKey).away ??= new Set()).add(id);
       if (res.ok === true && res.record?.layer === "later" && r.layer !== "later" && it0)
         notes.set("saved:last", { key: id, id: it0.id, machine: it0.machine ?? null, title: it0.title ?? "", layer: r.layer, at: Date.now() });
       // An update's Acknowledge or Hide (this Studio's own record of it): its own plain line.
@@ -1735,7 +1741,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const sv = notes.get("saved:last"); if (!sv || sv.key !== ds.unlater) return;
         t.disabled = true;
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: sv.id, layer: "current", viewKey: viewOf(null), ...(sv.machine ? { machine: sv.machine } : {}) } });
-        notes.delete("saved:last"); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {});
+        notes.delete("saved:last"); viewState(d.viewKey).away?.delete(sv.key); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {});
         ctx.go(location.pathname + location.search, { replace: true }); return;
       }
       if (ds.sort) { filterTo({ sort: ds.sort === "important" ? "important" : "" }); return; }
