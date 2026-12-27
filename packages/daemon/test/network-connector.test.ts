@@ -2113,6 +2113,35 @@ describe("network connector", () => {
       expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
     });
 
+    it("the seat answering while the hub item is read keeps its answer, and the pass goes on", async () => {
+      const b = bind();
+      hub.add("hub-gone-answered");
+      await pass(b.id);
+      const local = runs("hub-gone-answered")[0]!;
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      await pass(b.id);
+      closeOnHub("hub-gone-answered");
+      let once = true;
+      hub.duringShow = (id: string) => {
+        if (!once || id !== "hub-gone-answered") return;
+        once = false;
+        repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "the seat's answer" });
+      };
+      const r = await pass(b.id);
+      expect(r.error).toBeUndefined();
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on", resolution: "the seat's answer" });
+      hub.duringShow = null;
+    });
+
+    it("at most 20 hub reads a pass: the rest end on the next pass", async () => {
+      const b = bind();
+      for (let i = 0; i < 21; i++) hub.add(`hub-many-${i}`);
+      await pass(b.id);
+      for (let i = 0; i < 21; i++) closeOnHub(`hub-many-${i}`);
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 20 });
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
+    });
+
     it("an item still held on the hub is never read for it, and a failed read changes nothing", async () => {
       const b = bind();
       hub.add("hub-held-still");

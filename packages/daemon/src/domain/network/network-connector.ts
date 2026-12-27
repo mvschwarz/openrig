@@ -223,7 +223,15 @@ async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, 
     if (!HUB_CLOSED.has(shown.state)) continue;
     const hubWords = String(shown.resolution ?? "").split("\n")[0]!.trim().slice(0, 300);
     const words = closedOnHubWords(hubWords);
-    deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, state: "done", closureReason: "canceled", resolution: words, transitionNote: words });
+    // The seat may have answered, handed it on or closed it while the hub was read: only the item as it was read is ended; one
+    // that changed meanwhile is left to the next pass, which no longer finds it open or reads it again.
+    try {
+      deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, expectState: end.state, state: "done", closureReason: "canceled", resolution: words, transitionNote: words });
+    } catch (error) {
+      if (!(error instanceof QueueRepositoryError)) throw error;
+      deps.log?.(`network ${binding.id}: ${end.qitemId} changed while hub item ${row.hub_qitem_id} was read; left for the next pass (${error.code})`);
+      continue;
+    }
     deps.db.prepare("UPDATE network_receipts SET settled_at = ?, outcome = 'closed_on_hub', last_error = ? WHERE local_qitem_id = ?")
       .run(new Date().toISOString(), words, row.local_qitem_id);
     deps.log?.(`network ${binding.id}: hub item ${row.hub_qitem_id} was closed on the hub (${shown.state}) before ${end.qitemId} was answered; ${end.qitemId} is closed as canceled`);
