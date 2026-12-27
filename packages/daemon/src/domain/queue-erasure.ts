@@ -1601,6 +1601,18 @@ async function eraseRigRecords(db: Database.Database, st: Statements,
   const add = (into: Record<string, number>, table: string, n: number) => {
     into[table] = (into[table] ?? 0) + n;
   };
+  // Surviving cross-account rows must not turn a deleted identity pin back into a released-name lookup.
+  // These writes and the release deletion share the same chunk transaction; no private history or marker is retained.
+  const clearReleasedReturns = (condition: string) => {
+    if (!tables.has("queue_seat_owners")) return;
+    const releases = `SELECT rowid FROM seat_address_releases WHERE ${condition} LIMIT ${RIG_RECORDS_CHUNK}`;
+    st.get(`UPDATE queue_items SET return_route=NULL, return_route_basis=NULL WHERE qitem_id IN (
+      SELECT o.qitem_id FROM queue_seat_owners o JOIN seat_address_releases r ON r.node_id=o.return_node_id
+      JOIN queue_items q ON q.qitem_id=o.qitem_id WHERE r.rowid IN (${releases}) AND q.return_route=r.address)`).run(params);
+    st.get(`UPDATE queue_seat_owners SET return_node_id=NULL WHERE return_node_id IN (
+      SELECT node_id FROM seat_address_releases WHERE rowid IN (${releases}))
+      AND qitem_id IN (SELECT qitem_id FROM queue_items WHERE return_route IS NULL)`).run(params);
+  };
   for (const { table, where, byRigId } of RIG_RECORDS) {
     if (!tables.has(table)) continue;
     const condition = typeof where === "string" ? where : where(tables);
@@ -1619,6 +1631,7 @@ async function eraseRigRecords(db: Database.Database, st: Statements,
     const chunk = st.get(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${condition} LIMIT ${RIG_RECORDS_CHUNK})`);
     const run = db.transaction(() => {
       guard?.();
+      if (table === "seat_address_releases") clearReleasedReturns(condition);
       return chunk.run(params).changes;
     });
     for (let changes = run(); changes > 0; changes = run()) {

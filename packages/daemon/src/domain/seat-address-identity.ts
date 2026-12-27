@@ -3,9 +3,19 @@ import type Database from "better-sqlite3";
 import { hasOtherSeatHistory, resolveCurrentSessionAddress, seatReleasedAddress } from "./session-registry.js";
 import type { QueueRepository } from "./queue-repository.js";
 import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
+import { routeOnThisHost } from "./return-route.js";
 
 const exists = (db: Database.Database, table: string) =>
   db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table) !== undefined;
+
+/** A Slack source pin denotes the agent side of a conversation, not necessarily a queue row's creator.
+ * Releases in schema 241/242 have no time, so a released creator spelling cannot prove which epoch made the row.
+ * Refuse that creator fallback; the sweep keeps its existing recovery alternatives. Unreleased names are unchanged. */
+export function queueCreatorAddress(db: Database.Database, recorded: string): string | null {
+  const local = routeOnThisHost(recorded);
+  if (local === null || !exists(db, "seat_address_releases")) return recorded;
+  return db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(local) ? null : recorded;
+}
 
 /** Current local name ownership, including a stopped seat. A saved name that was explicitly freed cannot win.
  * Ambiguous legacy ownership is left unbound rather than assigned to a later holder. */
@@ -36,14 +46,16 @@ export function addressOfSeatNode(db: Database.Database, nodeId: string): string
 }
 
 /** New queue work records its recipient identities alongside its present spelling. Closed rows are never backfilled. */
-export function pinQueueSeatOwners(db: Database.Database, qitemId: string): void {
+export function pinQueueSeatOwners(db: Database.Database, qitemId: string, fields: "both" | "destination" = "both"): void {
   if (!exists(db, "queue_seat_owners")) return;
   const row = db.prepare("SELECT destination_session, return_route FROM queue_items WHERE qitem_id=?")
     .get(qitemId) as { destination_session: string; return_route: string | null } | undefined;
   if (!row) return;
   db.prepare(`INSERT INTO queue_seat_owners(qitem_id,destination_node_id,return_node_id) VALUES (?,?,?)
-    ON CONFLICT(qitem_id) DO UPDATE SET destination_node_id=excluded.destination_node_id, return_node_id=excluded.return_node_id`)
-    .run(qitemId, seatNodeAtAddress(db, row.destination_session), row.return_route ? seatNodeAtAddress(db, row.return_route) : null);
+    ON CONFLICT(qitem_id) DO UPDATE SET destination_node_id=excluded.destination_node_id,
+      return_node_id=CASE WHEN ? THEN excluded.return_node_id ELSE return_node_id END`)
+    .run(qitemId, seatNodeAtAddress(db, row.destination_session),
+      fields === "both" && row.return_route ? seatNodeAtAddress(db, row.return_route) : null, Number(fields === "both"));
 }
 
 export function pinWatchdogSeatOwner(db: Database.Database, jobId: string, target: string): void {
@@ -113,8 +125,8 @@ export class SeatAddressIdentity {
     return { ...facts, check: digest(facts) };
   }
 
-  carry(plan: SeatIdentityWorkPlan, destination: string, renameId: string, changeIdentity: () => void): void {
-    this.db.transaction(() => {
+  carry(plan: SeatIdentityWorkPlan, destination: string, renameId: string, changeIdentity: () => void, beforeCarry?: () => void): void {
+    this.queue.withSeatIdentityTransaction(() => {
       const request = digest({ nodeId: plan.nodeId, destination, check: plan.check });
       const prior = this.db.prepare("SELECT request_digest FROM seat_identity_carries WHERE rename_id=?")
         .get(renameId) as { request_digest: string } | undefined;
@@ -130,6 +142,7 @@ export class SeatAddressIdentity {
       const sourceRig = (this.db.prepare("SELECT r.name FROM rigs r JOIN nodes n ON n.rig_id=r.id WHERE n.id=?")
         .get(plan.nodeId) as { name: string }).name;
       if (!destination.endsWith(`@${sourceRig}`) || destination.split("@").length !== 2) throw new Error("seat rename stays within one rig");
+      beforeCarry?.(); // Lifecycle preflight must see the original work and definition, before any carry writes.
       for (const row of plan.rows) {
         this.queue.carrySeatIdentity(row.qitemId, plan.nodeId, destination, renameId, row);
       }
@@ -151,6 +164,6 @@ export class SeatAddressIdentity {
       // Naming the address again is a new ownership epoch of this same node.
       this.db.prepare("DELETE FROM seat_address_releases WHERE node_id=? AND address=?").run(plan.nodeId, destination);
       this.db.prepare("INSERT INTO seat_identity_carries(rename_id,request_digest) VALUES (?,?)").run(renameId, request);
-    })();
+    });
   }
 }

@@ -1,0 +1,307 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { PodRepository } from "../src/domain/pod-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { SeatAddressIdentity } from "../src/domain/seat-address-identity.js";
+import { SeatRenameLifecycle } from "../src/domain/seat-rename-lifecycle.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { stagePull } from "../src/domain/queue-pull.js";
+import { waitForInboxWork } from "../src/domain/queue-inbox-wait.js";
+import { pinSlackConversationOwner } from "../src/domain/gateway/slack/seat-identity.js";
+import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, findingDedupTag } from "../src/domain/queue-stuck-sweep.js";
+
+const OLD = "dev-maker@demo", NEW = "build-maker@demo", PEER = "dev-peer@other";
+
+describe("rename preserves the owner of returns and publishes committed work", () => {
+  let db: Database.Database, rigs: RigRepository, sessions: SessionRegistry, bus: EventBus;
+  let queue: QueueRepository, identity: SeatAddressIdentity, service: SeatRenameLifecycle;
+  let rigId: string, nodeId: string, home: string;
+
+  function add(rigName: string, logicalId: string) {
+    const rig = rigs.findRigsByName(rigName)[0] ?? rigs.createRig(rigName);
+    const [namespace, member] = logicalId.split(".");
+    const pods = new PodRepository(db);
+    const pod = pods.getPodByNamespace(rig.id, namespace!) ?? pods.createPod(rig.id, namespace!, namespace!);
+    const node = rigs.addNode(rig.id, logicalId, { runtime: "codex", podId: pod.id, cwd: home,
+      launchRecipe: { version: 1, rigRoot: home, rigSpec: { version: "1", name: rigName, pods: [{ id: namespace!, label: namespace!,
+        members: [{ id: member!, agentRef: "worker", profile: "default", runtime: "codex", cwd: home }], edges: [] }], edges: [] } } });
+    const session = sessions.registerSession(node.id, `${logicalId.replaceAll(".", "-")}@${rigName}`);
+    sessions.markIntentionallyStopped(session.id);
+    return node;
+  }
+  beforeEach(() => {
+    db = cloneAllMigrationsTestDb(); rigs = new RigRepository(db); sessions = new SessionRegistry(db); bus = new EventBus(db);
+    home = mkdtempSync(join(tmpdir(), "rename-return-"));
+    const node = add("demo", "dev.maker"); nodeId = node.id; rigId = node.rigId;
+    add("other", "dev.peer");
+    queue = new QueueRepository(db, bus, { validateRig: () => true,
+      resolveSessionAddresses: address => sessions.sessionAddresses(address) });
+    identity = new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db));
+    service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, address => resolveGuardTarget(db, address)),
+      { probeSession: async () => ({ state: "absent" }) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
+  });
+  afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
+  const rename = async () => service.apply({ renameId: "rename-owner", plan: await service.preview(nodeId, "build.maker"),
+    reason: "change role", actor: "operator@demo" });
+  const closedReturn = async () => {
+    const row = await queue.create({ sourceSession: PEER, destinationSession: PEER, returnRoute: OLD, body: "external follow-up", nudge: false });
+    queue.update({ qitemId: row.qitemId, actorSession: PEER, state: "done", closureReason: "no-follow-on" });
+    return row;
+  };
+
+  it.each([false, true])("a conversation returns to its recorded requester, parked=%s", async parked => {
+    const conversation = "conversation-0123456789ab@kernel";
+    const goal = await queue.create({ sourceSession: conversation, destinationSession: OLD, body: "goal", nudge: false,
+      returnRoute: conversation, returnRouteBasis: "issued" });
+    const question = await queue.create({ sourceSession: OLD, destinationSession: conversation, body: "Which option?", nudge: false });
+    if (parked) queue.update({ qitemId: goal.qitemId, actorSession: OLD, state: "blocked", blockedOn: question.qitemId });
+    await rename();
+    add("demo", "dev.maker");
+    queue.update({ qitemId: question.qitemId, actorSession: conversation, state: "done", closureReason: "no-follow-on", resolution: "Use the small option" });
+    const answers = queue.list({ limit: 100 }).filter(row => row.replyTo === question.qitemId);
+    if (parked) {
+      expect(answers).toEqual([]);
+      expect(queue.getById(goal.qitemId)).toMatchObject({ state: "pending", destinationSession: NEW });
+    } else {
+      expect(answers).toHaveLength(1);
+      expect(answers[0]).toMatchObject({ destinationSession: NEW, body: expect.stringContaining("Use the small option") });
+    }
+  });
+
+  it("destination-only fallback preserves a closed row's recorded return owner", async () => {
+    const row = await closedReturn();
+    await rename();
+    add("demo", "dev.maker");
+    queue.routeToFallback(row.qitemId, PEER, "move destination only");
+    const successor = await queue.create({ sourceSession: PEER, destinationSession: PEER,
+      handedOffFrom: row.qitemId, body: "follow up", nudge: false });
+    expect(successor.returnRoute).toBe(NEW);
+  });
+
+  it("only the recorded asking seat can make a delegated decision after name reuse", async () => {
+    const ask = await queue.create({ sourceSession: OLD, destinationSession: "alex@external", humanIntent: "decision",
+      summary: "Which local layout?", body: "Pick one", nudge: false });
+    await rename(); add("demo", "dev.maker");
+    const decision = { qitemId: ask.qitemId, expectedApplicationId: "application-one", choices: [{ chosen: "small layout" }],
+      reason: "inside the decision room", reversible: true, currentApplication: () => ({ applicationId: "application-one",
+        entityId: "alex", modeName: "away", decisionRoom: { words: "choose a local layout", exclusions: [] } }) };
+    expect(queue.recordDelegatedDecision({ ...decision, actorSession: OLD })).toMatchObject({ status: "refused", reason: "not-the-asking-agent" });
+    expect(queue.getById(ask.qitemId)).toMatchObject({ state: "pending", delegatedDecision: null });
+    expect(queue.recordDelegatedDecision({ ...decision, actorSession: NEW })).toMatchObject({ status: "recorded" });
+    expect(queue.getById(ask.qitemId)?.delegatedDecision?.decidedBy).toBe(NEW);
+  });
+
+  it("a conversation keeps the answer on the question when the renamed requester was removed", async () => {
+    const conversation = "conversation-0123456789ab@kernel";
+    await queue.create({ sourceSession: conversation, destinationSession: OLD, body: "goal", nudge: false,
+      returnRoute: conversation, returnRouteBasis: "issued" });
+    const question = await queue.create({ sourceSession: OLD, destinationSession: conversation, body: "Which option?", nudge: false });
+    await rename(); rigs.deleteNode(nodeId); add("demo", "dev.maker");
+    queue.update({ qitemId: question.qitemId, actorSession: conversation, state: "done", closureReason: "no-follow-on", resolution: "Keep these words" });
+    expect(queue.list({ limit: 100 }).filter(row => row.replyTo === question.qitemId)).toEqual([]);
+    expect(queue.getById(question.qitemId)).toMatchObject({ state: "done", resolution: "Keep these words" });
+  });
+
+  it("an orphaned finding refuses a released creator when its epoch cannot be proved", async () => {
+    const finding = await queue.create({ sourceSession: OLD, destinationSession: "dev-worker@gone", body: "STUCK SWEEP FINDING (unclaimed-obligation)",
+      tags: [STUCK_SWEEP_FINDING_TAG, findingDedupTag("unclaimed-obligation", "qitem-original")], nudge: false });
+    await rename();
+    const replacement = add("demo", "dev.maker");
+    for (const id of [nodeId, replacement.id]) {
+      const session = sessions.getSessionsForRig(rigId).find(session => session.nodeId === id)!;
+      sessions.updateStatus(session.id, "running");
+      sessions.updateBinding(id, { tmuxSession: session.sessionName, tmuxPane: id === nodeId ? "%1" : "%2" });
+    }
+    const recoveryQueue = new QueueRepository(db, bus, { validateRig: address => [OLD, NEW, PEER].includes(address),
+      loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    recoveryQueue.attachOutbox(new OutboxHandler(db));
+    const result = await runStuckSweep({ db, queueRepo: recoveryQueue, status: createStuckSweepStatus(),
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null, log: () => {} });
+    const successor = recoveryQueue.list({ limit: 100 }).find(row => row.handedOffFrom === finding.qitemId);
+    expect(successor, JSON.stringify(result)).toBeUndefined();
+    expect(recoveryQueue.getById(finding.qitemId)).toMatchObject({ state: "pending", destinationSession: "dev-worker@gone" });
+    expect(result.findings).toContainEqual(expect.objectContaining({ findingQitemId: finding.qitemId, action: "unreported" }));
+  });
+
+  it.each(["renamed creator", "renamed destination", "later holder"] as const)("local recovery keeps creator and recipient distinct: %s", async scenario => {
+    const creator = OLD;
+    let destination = PEER;
+    const peer = rigs.getRig(rigs.findRigsByName("other")[0]!.id)!.nodes.find(node => node.logicalId === "dev.peer")!;
+    const earlier = scenario === "later holder" ? null : await queue.create({ sourceSession: creator, destinationSession: destination, body: "local task", nudge: false });
+    if (earlier) pinSlackConversationOwner(db, earlier.qitemId, destination);
+    if (scenario === "renamed destination") {
+      await service.apply({ renameId: "rename-recipient", plan: await service.preview(peer.id, "build.peer"), reason: "role", actor: "operator@other" });
+      destination = "build-peer@other";
+    } else {
+      await rename();
+      add("demo", "dev.maker");
+    }
+    const row = earlier ?? await queue.create({ sourceSession: creator, destinationSession: destination, body: "new holder's local task", nudge: false });
+    if (!earlier) pinSlackConversationOwner(db, row.qitemId, destination);
+    add("other", "dev.rescue");
+    const rescueAddress = "dev-rescue@other";
+    let pane = 0;
+    for (const rig of rigs.listRigs()) for (const session of sessions.getSessionsForRig(rig.id)) {
+      sessions.updateStatus(session.id, "running");
+      sessions.updateBinding(session.nodeId, { tmuxSession: session.sessionName, tmuxPane: `%${++pane}` });
+    }
+    db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(peer.id);
+    queue.attachOutbox(new OutboxHandler(db));
+    const result = await runStuckSweep({ db, queueRepo: queue, status: createStuckSweepStatus(), now: new Date(Date.now() + 90 * 60_000),
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => rescueAddress, resolveOperatorSeat: () => null, log: () => {} });
+    const finding = queue.list({ limit: 100 }).find(item => item.tags?.includes(findingDedupTag("unclaimed-obligation", row.qitemId)));
+    expect(finding, JSON.stringify(result)).toMatchObject({ destinationSession: scenario === "renamed destination" ? OLD : rescueAddress });
+    expect(queue.getById(row.qitemId)).toMatchObject({ sourceSession: creator, destinationSession: destination, state: "pending" });
+  });
+
+  it.each(["released", "later holder", "unrenamed"].flatMap(epoch =>
+    ["mixed backlog", "backlog refile", "failed wake", "missing owner", "blocker loop", "parked failure", "unconsumed wait", "staged pull", "orphan finding", "custody"].map(path => ({ epoch, path }))))("creator routing keeps every row: $epoch / $path", async ({ epoch, path }) => {
+    const conversation = "conversation-0123456789cd@kernel", rescue = "dev-rescue@other", first = "dev-first@other";
+    add("other", "dev.rescue"); add("other", "dev.first"); add("other", "dev.target");
+    const destination = path === "custody" ? "human@kernel" : ["mixed backlog", "backlog refile"].includes(path) ? conversation : "dev-target@other";
+    const source = epoch === "unrenamed" ? PEER : OLD;
+    const work = async (from: string) => {
+      const row = await queue.create({ sourceSession: from, destinationSession: destination, body: path === "orphan finding" ? "STUCK SWEEP FINDING (unclaimed-obligation)" : "owed work", nudge: false,
+        summary: "Synthetic scope decision", evidenceRef: "synthetic local fixture",
+        ...(path === "orphan finding" ? { tags: [STUCK_SWEEP_FINDING_TAG, findingDedupTag("unclaimed-obligation", "qitem-original")] } : {}),
+        returnRoute: conversation, returnRouteBasis: "issued" });
+      db.prepare("UPDATE queue_items SET last_nudge_result=? WHERE qitem_id=?").run(path === "failed wake" ? "failed:no_route" : "awaiting-pickup:issued", row.qitemId);
+      return row;
+    };
+    const earlier = epoch === "released" ? await work(source) : null;
+    await rename(); add("demo", "dev.maker");
+    let pane = 0;
+    for (const rig of rigs.listRigs()) for (const session of sessions.getSessionsForRig(rig.id)) {
+      sessions.updateStatus(session.id, "running");
+      sessions.updateBinding(session.nodeId, { tmuxSession: session.sessionName, tmuxPane: `%${++pane}` });
+    }
+    const sweep = () => runStuckSweep({ db, queueRepo: queue, status: createStuckSweepStatus(), now: new Date(Date.now() + 90 * 60_000),
+      isRegisteredHost: () => false, isPullReceiver: () => true, resolveRecoveryAgentSeat: () => path === "missing owner" ? null : rescue, resolveOperatorSeat: () => null, log: () => {} });
+    queue.attachOutbox(new OutboxHandler(db));
+    let originalNotice: string | undefined;
+    if (path === "backlog refile") {
+      // A creator-owned standing notice already exists, but its creator's row is now resolved.
+      const seed = await work(first);
+      if (earlier) queue.update({ qitemId: earlier.qitemId, actorSession: source, state: "done", closureReason: "no-follow-on" });
+      await sweep();
+      originalNotice = queue.list({ limit: 100 }).find(item => item.tags?.includes(`stuck-sweep:unclaimed-backlog:${conversation}`))?.qitemId;
+      expect(originalNotice).toBeDefined();
+      queue.update({ qitemId: seed.qitemId, actorSession: first, state: "done", closureReason: "no-follow-on" });
+    }
+    const row = path === "backlog refile" ? await work(source) : earlier ?? await work(source);
+    if (path === "custody") queue.update({ qitemId: row.qitemId, actorSession: source, state: "done", closureReason: "handed_off_to", closureTarget: "qitem-missing-successor" });
+    if (path === "staged pull") {
+      queue.update({ qitemId: row.qitemId, actorSession: source, state: "done", closureReason: "no-follow-on" });
+      stagePull(db, { qitemId: "staged-creator", receiver: "synthetic-receiver", now: new Date(),
+        payload: { create: { qitemId: "staged-creator", sourceSession: source, destinationSession: "dev@remote", body: "staged work" }, carriedProvenance: "transport:v1" } });
+      const result = await sweep();
+      const notice = queue.list({ limit: 100 }).find(item => item.tags?.includes(findingDedupTag("pull-wait", `${source}~>synthetic-receiver`)));
+      if (epoch === "unrenamed") expect(notice).toMatchObject({ destinationSession: PEER });
+      else { expect(notice).toBeUndefined(); expect(result.findings).toContainEqual(expect.objectContaining({ kind: "pull-wait", action: "unreported" })); }
+      return;
+    }
+    if (path === "missing owner") {
+      const target = rigs.getRig(rigs.findRigsByName("other")[0]!.id)!.nodes.find(node => node.logicalId === "dev.target")!;
+      for (const session of sessions.getSessionsForRig(target.rigId).filter(session => session.nodeId === target.id)) sessions.updateStatus(session.id, "detached");
+      sessions.clearBinding(target.id);
+    }
+    if (path === "blocker loop") {
+      const a = await work(first), b = await work(first);
+      queue.update({ qitemId: a.qitemId, actorSession: destination, state: "blocked", blockedOn: b.qitemId });
+      queue.update({ qitemId: b.qitemId, actorSession: destination, state: "blocked", blockedOn: a.qitemId });
+      queue.update({ qitemId: row.qitemId, actorSession: destination, state: "blocked", blockedOn: a.qitemId });
+    }
+    if (path === "parked failure") {
+      queue.update({ qitemId: row.qitemId, actorSession: destination, state: "blocked", blockedOn: "external:synthetic" });
+      for (const note of ["parked-owner wake reserved: episode", "parked-owner wake delivery failed: episode; code retained_quota_full; input not_reached;"])
+        queue.transitionLog.append({ qitemId: row.qitemId, state: "blocked", actorSession: "daemon@system", transitionNote: note });
+      db.prepare("UPDATE queue_items SET last_nudge_result='failed: parked-owner wake delivery' WHERE qitem_id=?").run(row.qitemId);
+    }
+    if (path === "unconsumed wait") {
+      queue.update({ qitemId: row.qitemId, actorSession: destination, state: "blocked", blockedOn: "external:synthetic", wakeAfterSeconds: 600, wakeMaxSeconds: 2400 });
+      const jobId = queue.getParkWakeStatus(row.qitemId)!.ref!;
+      const job = new WatchdogJobsRepository(db).getByIdOrThrow(jobId), spec = JSON.parse(job.specYaml);
+      spec.context.queue_wait.notice = { transition: null, at: new Date(Date.now() + 1).toISOString(), deliveryStatus: "ok" };
+      db.prepare("UPDATE watchdog_jobs SET spec_yaml=? WHERE job_id=?").run(JSON.stringify(spec), jobId);
+    }
+    if (path === "orphan finding") {
+      db.prepare("UPDATE queue_items SET destination_session='dev-worker@gone' WHERE qitem_id=?").run(row.qitemId);
+      queue = new QueueRepository(db, bus, { validateRig: destination => !destination.endsWith("@gone"), resolveSessionAddresses: address => sessions.sessionAddresses(address) });
+      queue.attachOutbox(new OutboxHandler(db));
+    }
+    const other = path === "mixed backlog" ? await work(rescue) : null;
+    const result = await sweep();
+    const notices = queue.list({ limit: 100 }).filter(item => item.state === "pending" && item.tags?.includes(STUCK_SWEEP_FINDING_TAG));
+    const notice = notices.find(item => item.body.includes(row.qitemId) || item.handedOffFrom === row.qitemId);
+    if (["blocker loop", "parked failure", "unconsumed wait", "orphan finding", "missing owner"].includes(path) && epoch !== "unrenamed") {
+      expect(notices.filter(item => item.qitemId !== row.qitemId).some(item => item.body.includes(row.qitemId))).toBe(false);
+      return;
+    }
+    expect(notice, JSON.stringify({ result, notices })).toBeDefined();
+    expect(notice!.destinationSession).toBe(path === "mixed backlog" || epoch !== "unrenamed" ? rescue : PEER);
+    if (other) {
+      expect(notice!.body).toContain(other.qitemId);
+      expect(notice!.tags?.some(tag => tag.startsWith("stuck-sweep-backlog-to-creator:"))).toBe(false);
+      db.prepare("UPDATE queue_items SET body=? WHERE qitem_id=?").run(notice!.body.split("\n").filter(line => !line.startsWith("Every row this notice stands for: ")).join("\n"), notice!.qitemId);
+      await sweep();
+      expect(queue.getById(notice!.qitemId)!.body).toContain(row.qitemId);
+      expect(queue.getById(notice!.qitemId)!.body).toContain(other.qitemId);
+    }
+    if (originalNotice) expect(queue.getById(originalNotice)!.state).toBe("done");
+  });
+
+  it.each([false, true])("account erasure removes a surviving released return before deleting its releases, removed node=%s", async removed => {
+    const row = await closedReturn();
+    await rename();
+    if (removed) rigs.deleteNode(nodeId);
+    const options = { scope: { kind: "members" as const, rig: rigId, members: [OLD, NEW] } };
+    await eraseQueue(db, { ...options, apply: false });
+    expect(queue.getById(row.qitemId)?.returnRoute).toBe(OLD);
+    await eraseQueue(db, { ...options, apply: true });
+    expect(queue.getById(row.qitemId)?.returnRoute ?? null).toBeNull();
+    expect(db.prepare("SELECT return_node_id AS owner FROM queue_seat_owners WHERE qitem_id=?").get(row.qitemId)).toEqual({ owner: null });
+    expect(db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=?").get(nodeId)).toBeUndefined();
+    add("demo", "dev.maker");
+    const successor = await queue.create({ sourceSession: PEER, destinationSession: PEER,
+      handedOffFrom: row.qitemId, body: "follow up without erased route", nudge: false });
+    expect(successor.returnRoute ?? null).toBeNull();
+  });
+
+  it("an existing inbox wait sees carried work only after the rename commits", async () => {
+    const row = await queue.create({ sourceSession: PEER, destinationSession: OLD, body: "new role work", nudge: false });
+    const controller = new AbortController();
+    const wait = waitForInboxWork(queue, bus, NEW, null, 2, controller.signal);
+    void wait.catch(() => {}); // Cleanup also handles a setup/rename failure before the awaited observation.
+    const observations: Array<{ inTransaction: boolean; logicalId: string | undefined }> = [];
+    const unsubscribe = bus.subscribe(event => {
+      if (event.type === "queue.updated" && event.qitemId === row.qitemId) observations.push({ inTransaction: db.inTransaction,
+        logicalId: rigs.getRig(rigId)?.nodes.find(node => node.id === nodeId)?.logicalId });
+    });
+    try {
+      await rename();
+      expect(await wait).toMatchObject({ outcome: "work", items: [{ qitemId: row.qitemId, destinationSession: NEW }] });
+      expect(observations).toEqual([{ inTransaction: false, logicalId: "build.maker" }]);
+    } finally { unsubscribe(); controller.abort(); }
+  });
+
+  it("a rolled back identity carry publishes nothing and leaves the original inbox intact", async () => {
+    const row = await queue.create({ sourceSession: PEER, destinationSession: OLD, body: "same work", nudge: false });
+    const changes: string[] = [];
+    const unsubscribe = bus.subscribe(event => { if (event.type === "queue.updated") changes.push(event.qitemId); });
+    try {
+      expect(() => identity.carry(identity.preview(nodeId), NEW, "rollback", () => { throw new Error("interrupted"); })).toThrow("interrupted");
+      expect(changes).toEqual([]);
+      expect(queue.getById(row.qitemId)?.destinationSession).toBe(OLD);
+    } finally { unsubscribe(); }
+  });
+});

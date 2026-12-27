@@ -158,15 +158,15 @@ export class SeatRenameLifecycle {
           previewSeatOwnedFiles({ home: native.home, transcriptsRoot: native.transcriptsRoot, from: plan.from, to: plan.nextSession, rig: node.name, cwd: node.cwd });
         }
         if (json(previewSeatRenamePaths(plan.moves)) !== json(plan.moves)) throw new Error("Seat files changed since preview; nothing renamed");
-        this.db.transaction(() => {
+        this.identity.carry(plan.work, plan.nextSession, input.renameId, () => {
+          renameSeatDefinition(this.db, plan.nodeId, plan.to, plan.sessionId);
+          this.db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+            VALUES (?,?,?,?,?,?,?,?,?)`).run(input.renameId, plan.nodeId, plan.logicalId, plan.to, plan.from, plan.nextSession, request, json(result), this.folders.native || plan.moves.some(path => path.source) ? 1 : 0);
+        }, () => {
           this.assertInboxClear(plan.from);
           assertSeatRenameConfigClear(plan.from, this.folders.configConflicts(plan.from));
           if (this.definitionCheck(plan.nodeId) !== plan.definitionCheck) throw new Error("seat definition changed during preflight");
-          this.identity.carry(plan.work, plan.nextSession, input.renameId,
-            () => renameSeatDefinition(this.db, plan.nodeId, plan.to, plan.sessionId));
-          this.db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
-            VALUES (?,?,?,?,?,?,?,?,?)`).run(input.renameId, plan.nodeId, plan.logicalId, plan.to, plan.from, plan.nextSession, request, json(result), this.folders.native || plan.moves.some(path => path.source) ? 1 : 0);
-        }).immediate();
+        });
         this.guard.rebindLifecycle(plan.nodeId);
         // Native invalidation may persist its final history record. Do that while its old folder still exists;
         // otherwise it could recreate the old folder after the move. No live holder can reuse the name yet.

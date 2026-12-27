@@ -7067,7 +7067,8 @@ export class QueueRepository {
   private returnConversationClose(question: QueueItem, input: QueueUpdateInput, closureReason: string | null): PersistedEvent[] {
     const words = input.resolution?.trim();
     const conversation = question.destinationSession;
-    const asker = question.sourceSession;
+    const asker = slackSeatAddress(this.db, "source", question.qitemId, question.sourceSession);
+    if (asker === null) return []; // The answer stays on this closed question if its recorded requester is unavailable.
     const outside = input.actorSession !== conversation && this.isConversationQuestion(question)
       && this.answersAsk(question, input.actorSession);
     if (input.state !== "done" || closureReason !== "no-follow-on" || !words || !isBlockerLive(question.state)
@@ -8372,7 +8373,7 @@ export class QueueRepository {
       if (item.relayedAnswers || (item.humanAnswers && Object.keys(item.humanAnswers).length > 0) || this.keptAnswer(item.qitemId)) {
         return refuse("person-answering", "they've started answering; their answer stands");
       }
-      if (item.sourceSession !== input.actorSession) {
+      if (slackSeatAddress(this.db, "source", item.qitemId, item.sourceSession) !== input.actorSession) {
         return refuse("not-the-asking-agent", `only the agent that asked (${item.sourceSession}) can record a decision on this ask`);
       }
       const app = input.currentApplication(person.local);
@@ -10004,7 +10005,7 @@ export class QueueRepository {
            WHERE qitem_id = ?`
         )
         .run(fallbackDestination, ts, newChain, nextResolution, qitemId);
-      pinQueueSeatOwners(this.db, qitemId);
+      pinQueueSeatOwners(this.db, qitemId, "destination");
       // A park timer targets the owner that parked the row. Once the row belongs to someone else it must not keep
       // waking the old owner, so it ends here like any other exit from the park. A repeating wait is left running:
       // it resolves its recipient from the row's current owner at delivery (evaluateQueueWait).
@@ -11001,6 +11002,10 @@ export class QueueRepository {
 
   /** Rename's identity writer. The caller holds the transaction that changes the same node's address. Neither a
    * claim nor a park is released, and the old source/actor text remains its historical spelling. */
+  withSeatIdentityTransaction<T>(change: () => T): T {
+    return this.eventBus.withNotifyEnvelope(change, { immediate: true });
+  }
+
   carrySeatIdentity(qitemId: string, nodeId: string, address: string, renameId: string,
     fields: { destination: boolean; returns: boolean }): void {
     const row = this.getById(qitemId);
@@ -11016,6 +11021,10 @@ export class QueueRepository {
     this.transitionLog.append({ qitemId, state: row.state, actorSession: "system:seat-rename",
       transitionNote: `seat-renamed: ${nodeId} ${row.destinationSession} -> ${address} (rename ${renameId}; destination=${fields.destination}; return=${fields.returns})`,
       closureTarget: row.state === "in-progress" ? this.retainedClaimBlocker(qitemId) : undefined });
+    const event = this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId,
+      fromState: row.state, toState: row.state, closureReason: null, closureTarget: null,
+      actorSession: "system:seat-rename", summary: row.summary ?? null });
+    this.eventBus.registerPersistedWithinActiveEnvelope(event);
   }
 
   /** Resolve only an explicit rename. Closed records stay historical until work becomes live again; an ordinary
