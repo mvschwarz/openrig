@@ -358,6 +358,14 @@ describe("hostReadThrough — a paired seat's current conversation", () => {
       ]);
     }));
 
+  it("a one-read tail (tailBytes) reaches the seat's machine unchanged too", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      const tail = expected.replace("sinceBytes=10", "tailBytes=262144");
+      expect((await app.request(`${tail}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } })).status).toBe(200);
+      expect(fetchCalls.map((x) => x.url)).toEqual([`http://vps-a:7433${tail}`]);
+    }));
+
   it("the seat's machine checks the identity: its refusal of another conversation comes back as it answered", () =>
     withBearerEnv(async () => {
       const refusal = { error: "expected_identity_mismatch", message: "The opened record does not identify the selected native conversation." };

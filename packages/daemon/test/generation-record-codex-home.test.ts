@@ -270,3 +270,39 @@ it.each(["plain", "expected"] as const)("%s record ignores a codex-named tool ch
   expect(response.status, JSON.stringify(body)).toBe(200);
   expect(body.sessionId).toBe(A);
 });
+
+// tailBytes (one read for a first open): the record's newest WHOLE lines in at most N bytes, with totalBytes and startBytes, the line
+// start those lines begin at. One more option on the same record routes, never beside sinceBytes. A daemon without it ignores it and
+// answers identity and size alone, which a caller tells by the missing startBytes.
+it("tailBytes serves the newest whole lines with totalBytes and their line start, on both record routes", async () => {
+  const f = fixture();
+  const whole = await (await f.request("/generation-record?sinceBytes=0")).json() as { suffix: string; totalBytes: number };
+  const bytes = Buffer.from(whole.suffix, "utf8"), total = whole.totalBytes, second = bytes.indexOf(0x0a) + 1;   // where line 2 starts
+  expect(bytes.length).toBe(total);
+  const ask = async (route: string) => { const r = await f.request(route); return { status: r.status, body: await r.json() as { suffix: string; totalBytes: number; startBytes: number; truncated: boolean } }; };
+  for (const [tail, start, why] of [[total - second, second, "exactly the last line"], [total - second + 5, second, "starts mid-line: from the next line start"],
+    [10, total, "the newest line is longer than the window: no whole lines"], [total + 1000, 0, "more than the record holds: all of it"]] as const) {
+    for (const route of [`/generation-record?tailBytes=${tail}`, `/generation-record-expected?tailBytes=${tail}&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${A}`]) {
+      const { status, body } = await ask(route);
+      expect(status, `${why}: ${route}`).toBe(200);
+      expect([body.totalBytes, body.startBytes, body.truncated], `${why}: ${route}`).toEqual([total, start, false]);
+      expect(body.suffix, `${why}: ${route}`).toBe(bytes.subarray(start).toString("utf8"));
+    }
+  }
+});
+
+it("tailBytes is refused outside 1 to 8 MiB, and beside sinceBytes", async () => {
+  const f = fixture();
+  for (const [q, error] of [["tailBytes=0", "invalid_tail_bytes"], ["tailBytes=-5", "invalid_tail_bytes"], ["tailBytes=", "invalid_tail_bytes"], ["tailBytes=2.5", "invalid_tail_bytes"],
+    ["tailBytes=x", "invalid_tail_bytes"], [`tailBytes=${8 * 1024 * 1024 + 1}`, "invalid_tail_bytes"], ["tailBytes=10&sinceBytes=0", "invalid_byte_range"]] as const) {
+    const res = await f.request(`/generation-record?${q}`), body = await res.json() as { error: string; suffix?: string };
+    expect(res.status, q).toBe(400); expect(body.error, q).toBe(error); expect(body.suffix, q).toBeUndefined();
+  }
+});
+
+it("tailBytes still checks the record's identity first: a mismatch serves no bytes", async () => {
+  const f = fixture();
+  const res = await f.request(`/generation-record-expected?tailBytes=20&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${B}`);
+  const body = await res.json() as { error: string; suffix?: string };
+  expect(res.status).toBe(409); expect(body.suffix).toBeUndefined();
+});
