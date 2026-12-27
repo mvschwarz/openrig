@@ -1177,7 +1177,16 @@ async function projectMissions(c, daemon, roots, project) {
         ...(x.cited ? { cited: { done: x.cited.done.length, open: x.cited.open.length, next: x.cited.next.length } } : {}), ...(x.notes ? { notes: { files: x.notes.files, updated: x.notes.updated } } : {}), ...(x.proposed ? { proposed: x.proposed } : {}),
         ...(x.area ? { area: (({ docs, items, ...sum }) => sum)(x.area) } : {}) })), noWork: plan.itemsKnown !== false && items === 0 && (plan.slices ?? []).every((x) => !x.itemCount) };
   };
-  const names = (await subdirs(root, 50)).sort(), got = new Array(names.length);
+  // No missions folder is no missions; one that's there and can't be listed (or a paired machine out of reach) is a failed read, never an
+  // empty answer: that would replace the last good missions, and be kept for the next start.
+  let names;
+  try { names = (await fs.readdir(root, { withFileTypes: true })).filter((e) => e.isDirectory() && !e.name.startsWith(".")).slice(0, 50).map((e) => e.name).sort(); }
+  catch (e) {
+    const err = /** @type {any} */ (e);
+    if ((err?.code !== "ENOENT" && err?.code !== "ENOTDIR") || err?.down) return { ok: false, why: `Studio couldn't list project ${project}'s missions just now.` };
+    names = [];
+  }
+  const got = new Array(names.length);
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(MISSION_READS, names.length) }, async () => { while (next < names.length) { const i = next++; got[i] = await one(names[i]); } }));
   const out = got.filter(Boolean);
@@ -1773,7 +1782,10 @@ export async function handle(req, res, args) {
     // nothing to fall back on (no entry), nor a list with a machine unread (a partial list would become the next start's baseline and
     // drop that machine's rows), nor one whose machine list or one of whose own roots couldn't be read (incomplete).
     if (scanned?.ids && scanned.ids === projects && !unread.length && !scanned.incomplete) kept.put("projects", pkey, answer, scanned.scannedAt ?? Date.now());
-    return json(res, 200, { ...answer, ...(unread.length ? { machinesUnread: unread } : {}) });
+    // An incomplete scan says so (incomplete: one of this Studio's own roots, or the machine list, couldn't be read), so the page keeps
+    // the rows a served list named until a complete scan leaves them out, as it does while a machine is unread.
+    const incomplete = !!(scanned?.incomplete && scanned.ids === projects);
+    return json(res, 200, { ...answer, ...(unread.length ? { machinesUnread: unread } : {}), ...(incomplete ? { incomplete: true } : {}) });
   }
 
   // Home's "Latest", the five items

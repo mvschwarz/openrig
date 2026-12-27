@@ -908,13 +908,14 @@ async function overviewMain(el, k, ctx, signal, r = /** @type {any} */ ({})) {
   });
   const reads = ordered.map(readOne);
   // The recorded projects, when their scan lands: each new one starts reading; one listed per machine replaces its single id.
-  // A served list's projects the tree didn't name (servedOnly) leave once the current list (read in full: no machine unread) doesn't name them.
+  // A served list's projects the tree didn't name (servedOnly) leave once the current list (read in full: no machine unread, the scan not
+  // incomplete) doesn't name them.
   const fromTree = new Set(ids), servedOnly = new Set();
   const listed = projectsThen(ctx, (rec) => {
     listing = false; if (signal.aborted) return;
     const keys = recordedKeys(rec), next = new Set(ordered);
     if (rec?.servedAt) { for (const id of keys) if (!fromTree.has(id) && !next.has(id)) servedOnly.add(id); }
-    else if (rec?.ok && !rec.machinesUnread?.length) { const now = new Set(keys); for (const id of servedOnly) if (!now.has(id)) next.delete(id); servedOnly.clear(); }
+    else if (rec?.ok && !rec.machinesUnread?.length && !rec.incomplete) { const now = new Set(keys); for (const id of servedOnly) if (!now.has(id)) next.delete(id); servedOnly.clear(); }
     for (const id of keys) next.add(id);
     for (const [id, copies] of Object.entries(rec?.ok ? rec.perMachine ?? {} : {})) if (Array.isArray(copies) && copies.length > 1) next.delete(id);   // listed per machine instead
     const added = [...next].filter((id) => !ordered.includes(id));
@@ -1090,12 +1091,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       ctx.api("/api/places/decisions/?light=1").catch(() => null).then((x) => { decs = x; drawTree(); }),   // the count only: no actions reads
       Promise.resolve(ctx.api("/api/places/needs/badge")).catch(() => null).then((x) => { needsBadge = x; drawTree(); }),   // Needs you's own count
       ...projects.map(sideRead),
-      // A served list (the last good one) then the current one: a project only the served list named, and the current one doesn't,
-      // is gone, so its row goes too.
+      // A served list (the last good one) then the current one: a project only the served list named, and the current one (read in
+      // full: no machine unread, the scan not incomplete) doesn't, is gone, so its row goes too.
       projectsThen(ctx, (r) => { const ids = recordedKeys(r), had = new Set(projects.map((p) => p.id));
         let gone = false;
         if (r?.servedAt) { for (const id of ids) if (!had.has(id)) servedOnly.add(id); }
-        else if (servedOnly.size && !r?.machinesUnread?.length) { const now = new Set(ids); for (let i = projects.length - 1; i >= 0; i--) if (servedOnly.has(projects[i].id) && !now.has(projects[i].id)) { projects.splice(i, 1); gone = true; } servedOnly.clear(); }
+        else if (servedOnly.size && !r?.machinesUnread?.length && !r?.incomplete) { const now = new Set(ids); for (let i = projects.length - 1; i >= 0; i--) if (servedOnly.has(projects[i].id) && !now.has(projects[i].id)) { projects.splice(i, 1); gone = true; } servedOnly.clear(); }
         addRecorded(ids);
         unread = Array.isArray(r?.machinesUnread) ? r.machinesUnread.filter((/** @type {any} */ u) => typeof u?.name === "string") : [];
         homes = r?.ok && Array.isArray(r.machines) ? r.machines : []; if (gone || unread.length || homes.length) drawTree();

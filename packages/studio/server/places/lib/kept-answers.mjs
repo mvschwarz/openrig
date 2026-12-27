@@ -7,7 +7,7 @@
 // (the next read replaces it). One file, work-kept.json, beside the Studio's own records (data/studio-ui); written only by the Studio that
 // holds those records' writer lock (store.mjs; checked strictly when the write happens), atomically (temp file, then rename), a few
 // seconds after a change, merged with what's on disk (another Studio may have written since this one read it: the newer answer of each
-// wins, and an answer removed here stays removed), and size-capped: the oldest answers go first, and one answer too large isn't kept.
+// wins, and an answer removed here stays removed unless another Studio wrote a newer one since), and size-capped: the oldest answers go first, and one answer too large isn't kept.
 import fs from "node:fs";
 import path from "node:path";
 import { storeFor } from "./context.mjs";
@@ -18,7 +18,7 @@ export const KEPT_MAX_BYTES = 8 * 1024 * 1024, KEPT_ONE_MAX_BYTES = 2 * 1024 * 1
 export let KEPT_WRITE_MS = 3_000;
 /** Tests: a shorter wait before a write. @param {number} ms */
 export const setKeptWrite = (ms) => { KEPT_WRITE_MS = ms; };
-const all = new Map();   // file -> { data: { schema, projects: {}, missions: {} }, timer, removed: Set<kind + "\0" + key> }
+const all = new Map();   // file -> { data: { schema, projects: {}, missions: {} }, timer, removed: Map<kind + "\0" + key, at of the answer removed> }
 
 /** The keep for this Studio's data folder (the folder its records use), or one that keeps nothing when it has none.
  *  writable(strict): whether this Studio holds the records' writer lock; strict (when a write happens) checks the lock itself now.
@@ -28,8 +28,8 @@ export function keptAnswers(cfg, { writable } = {}) {
   if (!dir) return { get: () => null, put: () => {} };
   const file = path.join(String(dir), KEPT_FILE);
   const canWrite = writable ?? ((strict = false) => { try { const s = storeFor(cfg); return (strict ? s.writableNow : s.writable) === true; } catch { return false; } });
-  if (!all.has(file)) all.set(file, { data: load(file), timer: null, removed: new Set() });
-  const e = /** @type {{ data: any, timer: any, removed: Set<string> }} */ (all.get(file));
+  if (!all.has(file)) all.set(file, { data: load(file), timer: null, removed: new Map() });
+  const e = /** @type {{ data: any, timer: any, removed: Map<string, number> }} */ (all.get(file));
   const later = () => {
     if (e.timer) return;
     // A removal is forgotten only once a write has carried it to disk; a write that failed keeps it for the next write (no retry here).
@@ -44,8 +44,8 @@ export function keptAnswers(cfg, { writable } = {}) {
       if (!canWrite()) return;   // a Studio that can't write keeps nothing here (its answers stay in memory as before, bounded there)
       let size = 0; try { size = Buffer.byteLength(JSON.stringify(value)); } catch { return; }
       // Too large to keep: an older copy goes too, on disk as well (else a restart would bring it back), even one only another writer put
-      // there after this one read the file.
-      if (size > KEPT_ONE_MAX_BYTES) { delete e.data[kind][key]; e.removed.add(`${kind}\0${key}`); later(); return; }
+      // there after this one read the file. A newer one another Studio writes later is its answer, not this one's, and stays.
+      if (size > KEPT_ONE_MAX_BYTES) { delete e.data[kind][key]; e.removed.set(`${kind}\0${key}`, at); later(); return; }
       delete e.data[kind][key]; e.data[kind][key] = { at, value };   // re-added last: the newest is kept longest
       e.removed.delete(`${kind}\0${key}`);
       later();
@@ -61,15 +61,18 @@ function load(file) {
     return { schema: SCHEMA, projects: j.projects, missions: j.missions };
   } catch { return empty; }
 }
-/** Merged with the file as it is now (the newer of each answer; one removed here stays removed), then under the cap (the oldest answers
+/** Merged with the file as it is now (the newer of each answer; one removed here stays removed unless the file's is newer than the answer
+ *  that removed it), then under the cap (the oldest answers
  *  of either kind go first), then a temp file and a rename, so a reader never sees half a file. Whether the rename happened.
- *  @param {string} file @param {any} data @param {Set<string>} removed @returns {boolean} */
-function save(file, data, removed = new Set()) {
+ *  @param {string} file @param {any} data @param {Map<string, number>} removed @returns {boolean} */
+function save(file, data, removed = new Map()) {
   let tmp = null;
   try {
     const disk = load(file);
     for (const k of ["projects", "missions"]) for (const [key, v] of Object.entries(disk[k])) {
-      if (removed.has(`${k}\0${key}`) || typeof (/** @type {any} */ (v))?.at !== "number") continue;
+      if (typeof (/** @type {any} */ (v))?.at !== "number") continue;
+      const gone = removed.get(`${k}\0${key}`);
+      if (gone !== undefined && /** @type {any} */ (v).at <= gone) continue;
       const mine = data[k][key];
       if (!mine || mine.at < /** @type {any} */ (v).at) data[k][key] = v;
     }

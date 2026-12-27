@@ -175,22 +175,80 @@ for (const [what, unreadable] of /** @type {const} */ ([["the root itself", "roo
         json: (_req, _res, value) => { body = value; return true; }, daemon: async () => ({ status: 200, body: [] }) });
       return body; };
     _forgetProjects(); _forgetKept();
-    assert.deepEqual((await ask("?join=1")).projects, ["shop"]);
+    const good = await ask("?join=1");
+    assert.deepEqual(good.projects, ["shop"]); assert.equal("incomplete" in good, false, "a complete scan says nothing");
     await settle();
     const file = path.join(dataDir, KEPT_FILE), keptIds = () => Object.values(JSON.parse(fs.readFileSync(file, "utf8")).projects ?? {}).map((v) => v.value?.projects);
     assert.deepEqual(keptIds(), [["shop"]]);
     const target = unreadable === "root" ? root : path.join(root, "projects");
     fs.chmodSync(target, 0o000);   // it can't be listed for a moment
+    let unreadAnswer = null;
     try {
       let listable = true; try { fs.readdirSync(target); } catch { listable = false; }
       if (listable) { t.skip("this user can list a folder with no permissions (root), so the unread folder can't be made"); return; }
       _forgetProjects();
-      await ask("?join=1");
+      unreadAnswer = await ask("?join=1");
       await settle();
     } finally { fs.chmodSync(target, 0o700); }
     assert.deepEqual(keptIds(), [["shop"]], `the last good list stands; ${what} unread isn't kept as an empty list`);
+    assert.equal(unreadAnswer?.incomplete, true, `the answer says the scan was incomplete, so the page keeps the served list's rows`);
   });
 }
+
+test("a project's missions folder that can't be listed is a failed read, never an empty answer that replaces the last good missions", async (t) => {
+  const root = tmp("kept-missions-unread-"), dataDir = tmp("kept-missions-unread-data-");
+  const p = path.join(root, "projects/shop"); fs.mkdirSync(path.join(p, "missions/launch/slices/one"), { recursive: true });
+  fs.writeFileSync(path.join(p, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: shop\n  name: Shop\n");
+  const cfg = { daemon: "http://invented", daemonId: `kept-${path.basename(root)}`, dataDir, roots: { workspace: root } };
+  const ask = async () => { let body;
+    await handle({ method: "GET", url: "http://x/api/places/work/plan?project=shop&missions=1" }, {}, { path: "/plan", cfg, viewer: { owner: true, entityId: "maya" },
+      json: (_req, _res, value) => { body = value; return true; }, daemon: async () => ({ status: 200, body: [] }) });
+    return body; };
+  _forgetMissions(); _forgetProjects(); _forgetKept();
+  const good = await ask();
+  assert.equal(good.ok, true, good.why); assert.deepEqual(good.missions.map((m) => m.id), ["launch"]);
+  const missions = path.join(p, "missions");
+  fs.chmodSync(missions, 0o000);
+  try {
+    let listable = true; try { fs.readdirSync(missions); } catch { listable = false; }
+    if (listable) { t.skip("this user can list a folder with no permissions (root), so the unread folder can't be made"); return; }
+    _forgetMissions();
+    const unread = await ask();
+    assert.notEqual(unread.ok === true && Array.isArray(unread.missions) && unread.missions.length === 0, true, "not an apparently good empty answer");
+    assert.equal(unread.ok, false); assert.match(String(unread.why), /couldn't list project shop's missions/);
+  } finally { fs.chmodSync(missions, 0o700); }
+  // A project with no missions folder at all still reads as no missions.
+  fs.rmSync(missions, { recursive: true, force: true }); _forgetMissions();
+  const none = await ask();
+  assert.equal(none.ok, true, none.why); assert.deepEqual(none.missions, []);
+});
+
+test("the page keeps a served list's rows while the current scan is incomplete, as it does while a machine is unread", () => {
+  // Both places that drop a served-only project (Work's overview and its sidebar) wait for a complete current list.
+  const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /else if \(rec\?\.ok && !rec\.machinesUnread\?\.length && !rec\.incomplete\)/, "the overview");
+  assert.match(src, /else if \(servedOnly\.size && !r\?\.machinesUnread\?\.length && !r\?\.incomplete\)/, "the sidebar");
+});
+
+test("a removal kept after a refused write never deletes a newer answer another Studio wrote meanwhile; an older copy still goes", async () => {
+  const dataDir = tmp("kept-gone-newer-"), file = path.join(dataDir, KEPT_FILE);
+  let lock = false;
+  const mine = keptAnswers({ dataDir }, { writable: (strict) => (strict ? lock : true) });   // holds the lock, then loses it at the write
+  mine.put("missions", "k", { ok: true, blob: "x".repeat(KEPT_ONE_MAX_BYTES + 1) }, 6000);   // too large: removed, the write refused
+  mine.put("missions", "old", { ok: true, blob: "x".repeat(KEPT_ONE_MAX_BYTES + 1) }, 6000);
+  await settle();
+  // Meanwhile another Studio holds the lock and writes: a newer answer for k, and an older one for "old".
+  fs.writeFileSync(file, JSON.stringify({ schema: "openrig.studio-work-kept.v1", projects: {}, missions: {
+    k: { at: 7000, value: { ok: true, missions: ["theirs, newer"] } }, old: { at: 5000, value: { ok: true, missions: ["theirs, older"] } } } }));
+  lock = true;   // this Studio holds the lock again; an unrelated answer is written
+  mine.put("missions", "other", { ok: true, missions: ["other"] }, 8000);
+  await settle();
+  _forgetKept();
+  const again = keptAnswers({ dataDir }, { writable: () => true });
+  assert.deepEqual(again.get("missions", "k")?.value.missions, ["theirs, newer"], "the newer answer another Studio wrote stays");
+  assert.equal(again.get("missions", "old"), null, "an answer older than the removal still goes");
+  assert.deepEqual(again.get("missions", "other")?.value.missions, ["other"]);
+});
 
 test("a removal whose write failed is still carried by the next write, so a later unrelated write and a reload don't bring it back", async (t) => {
   const dataDir = tmp("kept-gone-"), w = { writable: () => true };
