@@ -43,3 +43,10 @@ test("the slow places use it: Work, Agents (the list, a machine's group, a conve
   assert.match(read("agents/machine-seat.mjs"), /reading: `Reading \$\{who\.agent\}'s conversation on \$\{who\.machineName \?\? who\.machine\}…`/, "another machine's: named");
   for (const p of ["needs/index.mjs", "files/index.mjs", "accounts/index.mjs"]) assert.match(read(p), /trusted\(waiting\(/, p);
 });
+
+// The kit's 1.35.3 fix, as the kit's home Studio has it: a busy Add a location card has room for one line, so the waiting mark's 15 s line
+// (.or-wait-long) is left out there instead of spilling out of the card; the moving mark still says it's checking.
+test("Add a location's busy card leaves the waiting mark's 15 s line out (it can't fit the card's one line)", () => {
+  const studio = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  assert.match(studio, /\.ad-act \.or-wait-long\{display:none\}/);
+});
