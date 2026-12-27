@@ -66,7 +66,8 @@ export const MWORDS = {
   cut: (/** @type {number} */ shown, /** @type {{ rigs: number, agents: number, services: number }} */ t) => (t.agents
     ? `Showing ${shown} of ${t.rigs ? "more than " : ""}${shown + t.agents} agents${t.rigs ? `; ${t.rigs} more rigs weren't read` : ""}.`
     : t.rigs ? `Showing ${shown} agents; ${t.rigs} more rigs weren't read.`
-    : `Showing all ${shown} agents; some of this machine's services weren't read.`),
+    // Only the number shown: whether every agent was read isn't known here (a rig that couldn't be read is said on its own line).
+    : `Showing ${shown} agents; some of this machine's services weren't read.`),
   notInPart: (/** @type {string} */ name) => `This agent isn't in the part of ${name}'s agents Studio read: the list was cut short.`,
   noMachine: "That machine isn't connected to your Studio.",
   // Its conversation is the Conversation tab now (live Talk through home's Core); only a terminal Core doesn't relay opens there.
