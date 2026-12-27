@@ -34,7 +34,8 @@ themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
 Say what that costs before you set it: under a chosen mode the default's allowances don't apply, so in Manual a seat
 asks before most commands and edits, OpenRig's own housekeeping included, which can mean dozens of prompts before the
-team's first result. Recommend the default unless they ask for Manual; if they do, set it. The kernel's seats start once
+team's first result. Recommend the default unless they ask for Manual, or to be asked before every step (a general "ask me
+first", which is a Manual choice); if they do, set it. The kernel's seats start once
 with the default, so start OpenRig the usual way and set the choice once they exist (for a new team, the operator sets it before
 the team first starts), not by skipping the kernel (`--no-kernel`) or by starting it or a team from copied specs. A
 choice applies from that seat's next launch, or at once, on their yes, with
