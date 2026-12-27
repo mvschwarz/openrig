@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
 import { readWindowsProcessFactsBatch } from "./windows-process-facts.js";
 import { PendingNativeReads } from "./pending-native-reads.js";
+import { recordSlowDiagnostic } from "./sync-site-wrap.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_PIDS = 128;
@@ -142,11 +143,29 @@ export async function parseMacProcessArgumentsForTest(bytes: Buffer): Promise<st
 export async function readNativeProcessArguments(requested: number[]): Promise<Map<number, string[]>> {
   const pids = [...new Set(requested.filter(pid => Number.isInteger(pid) && pid > 0 && pid <= 2147483647))].slice(0, MAX_PIDS);
   if (pids.length === 0) return new Map();
-  if (process.platform === "darwin") {
-    const result = await pendingMacArguments.read(pids, () => readProcessArguments(pids));
-    return new Map([...result].map(([pid, argv]) => [pid, [...argv]]));
+  return timedArgumentRead(pids.length, async () => {
+    if (process.platform === "darwin") {
+      const result = await pendingMacArguments.read(pids, () => readProcessArguments(pids));
+      return new Map([...result].map(([pid, argv]) => [pid, [...argv]]));
+    }
+    return readProcessArguments(pids);
+  });
+}
+
+/** Measurement only: an argument read (macOS's helper process, or Linux's /proc reads) that took the slow threshold or
+ *  more is offered as one record with its time and how many processes it read. The read and its result are unchanged. */
+export async function timedArgumentRead<T>(pids: number, read: () => Promise<T>, clock: () => number = () => performance.now()): Promise<T> {
+  const started = clock();
+  let outcome: "ok" | "failed" = "failed";
+  try {
+    const value = await read();
+    outcome = "ok";
+    return value;
+  } finally {
+    const elapsedMs = clock() - started;
+    recordSlowDiagnostic(elapsedMs, { schema: "openrig.process-arguments/v1", utc: new Date().toISOString(),
+      elapsedMs: Math.round(elapsedMs), processes: pids, platform: process.platform, outcome });
   }
-  return readProcessArguments(pids);
 }
 
 async function readProcessArguments(pids: number[]): Promise<Map<number, string[]>> {

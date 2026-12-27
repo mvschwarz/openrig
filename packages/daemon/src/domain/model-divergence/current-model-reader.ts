@@ -8,6 +8,7 @@ import type { ContextUsageStore } from "../context-usage-store.js";
 import { ompProcessInPane, type OmpSeatState } from "../../adapters/omp-seat-protocol.js";
 import { parseSqliteUtcMs } from "../sqlite-time.js";
 import { ProcessCensus } from "../process-census.js";
+import { recordSlowDiagnostic } from "../sync-site-wrap.js";
 import {
   resolveIdentityVerifiedClaudeRecord, resolveIdentityVerifiedPiRecord,
   resolveLiveCodexThreadId, readCurrentPiOccupantModel,
@@ -46,6 +47,16 @@ interface Deps {
   census: ProcessCensus;
   readAllPaneProcesses?: () => Promise<Map<string, { pid: number | null }> | null>;
   now?: () => number;
+  /** Monotonic clock for the slow-observation record only (default performance.now). Never used for a decision. */
+  clock?: () => number;
+}
+
+/** Calls `mark` once `value` settles, when it's a promise, without changing what the caller gets: the caller keeps the
+ *  same promise (or plain value), and a rejection is still the caller's to handle. Measurement only. */
+function whenSettled<T>(value: T, mark: () => void): T {
+  if (value && typeof (value as { then?: unknown }).then === "function") (value as unknown as Promise<unknown>).then(mark, mark);
+  else mark();
+  return value;
 }
 type InventoryNode = { nodeId: string; canonicalSessionName: string | null; runtime: string | null; sessionStatus: string | null };
 type PendingObservation = {
@@ -203,27 +214,77 @@ export class CurrentModelReader {
 
   private async observeNodes(nodes: InventoryNode[], listProcesses: CurrentGenerationDeps["listProcesses"],
     readAllPanes?: Deps["readAllPaneProcesses"]): Promise<ModelObservation[]> {
+    // Measurement only: each phase's time, offered as one record when the whole observation is slow. The timers sit
+    // beside the reads; every read, its order and its result are as they were.
+    const clock = this.deps.clock ?? (() => performance.now());
+    const started = clock();
+    const time = { firstPaneRead: null as number | null, census: null as number | null, censusCalls: 0,
+      prepare: 0, secondPaneRead: null as number | null, ompCensus: null as number | null };
+    let censusFrom: number | null = null;
+    const timedListProcesses: CurrentGenerationDeps["listProcesses"] = () => {
+      const at = clock();
+      censusFrom ??= at;
+      time.censusCalls++;
+      return whenSettled(listProcesses(), () => { time.census = Math.max(time.census ?? 0, clock() - censusFrom!); });
+    };
     let before: ReturnType<NonNullable<typeof readAllPanes>> | undefined;
     const getPanePid = readAllPanes ? async (pane: string) => {
-      before ??= readAllPanes();
+      if (!before) {
+        const at = clock();
+        before = whenSettled(readAllPanes(), () => { time.firstPaneRead = clock() - at; });
+      }
       return (await before)?.get(pane)?.pid ?? null;
     } : this.deps.native.getPanePid;
-    const prepared = await Promise.all(nodes.map(node => this.prepare(node, { ...this.deps.native, listProcesses, getPanePid })));
+    const prepareFrom = clock();
+    const prepared = await Promise.all(nodes.map(node => this.prepare(node, { ...this.deps.native, listProcesses: timedListProcesses, getPanePid })));
+    time.prepare = clock() - prepareFrom;
     let after: ReturnType<NonNullable<typeof readAllPanes>> | undefined;
     const panes = await Promise.all(prepared.map(async observation => {
       if (!("finish" in observation) || observation.pane === null) return { pid: null };
       try {
         if (!readAllPanes) return { pid: await this.deps.native.getPanePid(observation.pane) };
-        after ??= readAllPanes();
+        if (!after) {
+          const at = clock();
+          after = whenSettled(readAllPanes(), () => { time.secondPaneRead = clock() - at; });
+        }
         const rows = await after;
         return { pid: rows?.get(observation.pane)?.pid ?? null, reason: rows ? "pane-unavailable" : "native-read-unavailable" };
       } catch { return { pid: null, reason: "native-read-unavailable" }; }
     }));
     const needsProcesses = prepared.some((observation, i) => "finish" in observation && observation.recheckOmpWriter && panes[i]!.pid !== null);
+    const ompFrom = clock();
     const finalProcesses = needsProcesses ? await this.processCensus.listFresh().catch(() => null) : null;
+    if (needsProcesses) time.ompCensus = clock() - ompFrom;
     // No await between the final process snapshot, occupant/sidecar rechecks and publication.
-    return prepared.map((observation, i) => "finish" in observation
+    const results = prepared.map((observation, i) => "finish" in observation
       ? observation.finish(panes[i]!.pid, panes[i]!.reason, finalProcesses) : observation);
+    this.recordSlowObservation(clock() - started, nodes, results, time, readAllPanes !== undefined);
+    return results;
+  }
+
+  /** One record for an observation that took the slow threshold or more: phase times, counts and runtimes only, never
+   *  a session name, path, model or process detail. Below the threshold nothing is written. */
+  private recordSlowObservation(totalMs: number, nodes: InventoryNode[], results: ModelObservation[],
+    time: { firstPaneRead: number | null; census: number | null; censusCalls: number; prepare: number; secondPaneRead: number | null; ompCensus: number | null },
+    batchPanes: boolean): void {
+    const round = (ms: number | null) => ms === null ? null : Math.round(ms);
+    const runtimes: Record<string, number> = {};
+    for (const node of nodes) { const key = node.runtime ?? "unknown"; runtimes[key] = (runtimes[key] ?? 0) + 1; }
+    recordSlowDiagnostic(totalMs, {
+      schema: "openrig.model-observation/v1",
+      utc: new Date().toISOString(),
+      totalMs: round(totalMs),
+      seats: nodes.length,
+      observed: results.filter(r => r.status === "observed").length,
+      runtimes,
+      batchPanes,
+      firstPaneReadMs: round(time.firstPaneRead),
+      prepareMs: round(time.prepare),
+      censusMs: round(time.census),
+      censusCalls: time.censusCalls,
+      secondPaneReadMs: round(time.secondPaneRead),
+      ompCensusMs: round(time.ompCensus),
+    });
   }
 
   private async prepare(node: InventoryNode, native: CurrentGenerationDeps): Promise<ModelObservation | PendingObservation> {
