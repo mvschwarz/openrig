@@ -17,6 +17,8 @@ test("the pair shows on the person's own card here, open or answered; never on s
   // An update telling them their notes changed isn't a card to have fewer or more of: pressing would record nothing.
   assert.equal(canTeach({ ...mine, notesChange: { person: "maya", revision: "0123456789abcdef" } }, data, true), false);
   assert.equal(canTeach(mine, data, false), false);
+  // A context repair comes from OpenRig's context check, which doesn't read the notes: "fewer like this" would say what isn't true.
+  assert.equal(canTeach({ ...mine, contextRepair: "0123456789abcdef" }, data, true), false);
 });
 
 test("the pair, then the line that says it was noted, or why it wasn't", () => {
