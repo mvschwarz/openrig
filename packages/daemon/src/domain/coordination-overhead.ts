@@ -128,8 +128,63 @@ export function writeTargetKind(path: string): "orient" | "scratch" | "prod" {
   return "prod";
 }
 
-// git's global options, some taking a value, before its subcommand: `git -C <dir> commit` is a commit, not a read (rules v2).
-const GIT_GLOBAL = /^git(\s+(-[Cc]\s+("[^"]*"|'[^']*'|\S+)|--(git-dir|work-tree|namespace)(=|\s+)("[^"]*"|'[^']*'|\S+)|--no-pager|--no-optional-locks|-P))+(?=\s|$)/;
+// git's global options, some taking a value, before its subcommand: `git -C <dir> commit` is a commit, not a read (rules v2). Read by a
+// linear scan, never a regex: the earlier one (`^git(\s+(-[Cc]\s+VALUE|--(git-dir|work-tree|namespace)(=|\s+)VALUE|--no-pager|
+// --no-optional-locks|-P))+(?=\s|$)`, VALUE `"[^"]*"|'[^']*'|\S+`) was flagged by code scanning as exponential backtracking, and
+// overhead reads every command line in the seats' transcripts. Same results: an option, and a value, ends at whitespace or the line's end; a quoted value
+// is taken only when whitespace or the end follows its closing quote, else the value is the run of non-space characters; the strip ends
+// after the last option that reads whole.
+const isWs = (c: string | undefined) => c !== undefined && /\s/.test(c);
+const GIT_FLAGS = ["--no-pager", "--no-optional-locks", "-P"];
+const GIT_VALUED = ["--git-dir", "--work-tree", "--namespace"];
+
+/** The end of the value starting at `i` (it ends at whitespace or the line's end), or -1 when there's none. */
+function gitValueEnd(s: string, i: number): number {
+  if (i >= s.length || isWs(s[i])) return -1;
+  const q = s[i];
+  if (q === '"' || q === "'") {
+    const close = s.indexOf(q, i + 1);
+    if (close >= 0 && (close + 1 === s.length || isWs(s[close + 1]))) return close + 1;
+  }
+  let j = i;
+  while (j < s.length && !isWs(s[j])) j++;
+  return j;
+}
+
+/** The end of the global option starting at `i` (and its value), ending at whitespace or the line's end, or -1. */
+function gitOptionEnd(s: string, i: number): number {
+  const endsHere = (j: number) => j === s.length || isWs(s[j]);
+  for (const f of GIT_FLAGS) if (s.startsWith(f, i) && endsHere(i + f.length)) return i + f.length;
+  if (s[i] === "-" && (s[i + 1] === "C" || s[i + 1] === "c") && isWs(s[i + 2])) {
+    let j = i + 2;
+    while (isWs(s[j])) j++;
+    return gitValueEnd(s, j);
+  }
+  for (const f of GIT_VALUED) {
+    if (!s.startsWith(f, i)) continue;
+    let j = i + f.length;
+    if (s[j] === "=") return gitValueEnd(s, j + 1);
+    if (!isWs(s[j])) return -1;
+    while (isWs(s[j])) j++;
+    return gitValueEnd(s, j);
+  }
+  return -1;
+}
+
+/** `git <global options> <rest>` -> `git <rest>`; any other line unchanged. Linear in the line's length. */
+export function stripGitGlobals(s: string): string {
+  if (!s.startsWith("git")) return s;
+  let end = -1, i = 3;
+  while (isWs(s[i])) {
+    let j = i;
+    while (isWs(s[j])) j++;
+    const k = gitOptionEnd(s, j);
+    if (k < 0) break;
+    end = k;
+    i = k;
+  }
+  return end < 0 ? s : `git${s.slice(end)}`;
+}
 
 const REDIR_TARGET = /(?<![<>\d&=-])>>?\s*(?!&|\/dev\/null)([^\s;&|<>()]+)/g;
 const DEVNULL_RE = /\d?>&\d|\d?>\s*\/dev\/null|&>\s*\/dev\/null/g;
@@ -148,7 +203,7 @@ function segKind(seg: string): SegKind | null {
   if (!s || startsWithAny(s, SEG_SKIP_PREFIXES)) {
     if (!startsWithAny(s, SEG_LOOP_PREFIXES)) return null;
   }
-  s = s.replace(GIT_GLOBAL, "git");
+  s = stripGitGlobals(s);
   const toks = splitWs(s);
   if (toks.length === 0) return null;
   const w0 = basename(stripQuotes(toks[0]!));
