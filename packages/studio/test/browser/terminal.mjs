@@ -271,6 +271,29 @@ window.harness.run = async () => {
       check(`${isMacLike() ? "Cmd" : "Ctrl"}-click opens the link, once`, opened.length === 1 && opened[0] === "https://example.com/docs/terminal", JSON.stringify(opened));
     } finally { window.open = realOpen; }
   }
+  // 12b'. The agent's own links (OSC 8 hyperlinks, which Claude Code writes) follow the same rules: the hint, a plain click opens nothing
+  // (never xterm's own "navigate…dangerous" confirm), Cmd-click (Ctrl-click off a Mac) opens it once.
+  await open({ geometry: { cols: 80, rows: 24 }, width: 900, height: 700, stream: ["see \x1b]8;;https://example.com/osc-link\x07the guide\x1b]8;;\x07 here\r\n"] });
+  await until(() => main().querySelector(".xterm-rows")?.textContent?.includes("the guide"), 2000); await sleep(150);
+  {
+    const opened = [], asked = [], realOpen = window.open, realConfirm = window.confirm;
+    window.open = (/** @type {any} */ u) => { opened.push(String(u)); return null; };
+    window.confirm = (/** @type {any} */ m) => { asked.push(String(m)); return true; };
+    try {
+      const scr = main().querySelector(".xterm-screen"), xt = main().querySelector(".xterm");
+      const r = scr?.getBoundingClientRect(), cw = (r?.width ?? 0) / 80, rh = (r?.height ?? 0) / 24;
+      const at = (type, mods = {}) => scr?.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, button: 0, buttons: type === "mousedown" ? 1 : 0,
+        clientX: (r?.left ?? 0) + 6.5 * cw, clientY: (r?.top ?? 0) + 0.5 * rh, ...mods }));
+      at("mousemove");
+      await until(() => xt?.getAttribute("title"), 1500);
+      check("the agent's own link (OSC 8): hovering says how to open it", xt?.getAttribute("title") === (isMacLike() ? LINK_WORDS.mac : LINK_WORDS.other), JSON.stringify({ title: xt?.getAttribute("title") }));
+      const click = async (mods) => { at("mousedown", mods); at("mouseup", mods); at("click", mods); await sleep(150); };
+      await click({});
+      check("the agent's own link: a plain click opens nothing and never asks xterm's own confirm", opened.length === 0 && asked.length === 0, JSON.stringify({ opened, asked }));
+      await click(isMacLike() ? { metaKey: true } : { ctrlKey: true });
+      check(`the agent's own link: ${isMacLike() ? "Cmd" : "Ctrl"}-click opens it, once`, opened.length === 1 && opened[0] === "https://example.com/osc-link" && asked.length === 0, JSON.stringify({ opened, asked }));
+    } finally { window.open = realOpen; window.confirm = realConfirm; }
+  }
   // 12c. Text size: Aa in the terminal's bar (not inside Watch | Type) opens Smaller text and Larger text. Larger draws bigger in Watch and
   // this browser keeps it; Esc closes it. In Type, while this page holds the agent's size, Larger asks for fewer columns at once, and says so.
   store.delete("termTextSize"); store.set("termRenderer", "dom"); store.set("termMode", "watch");

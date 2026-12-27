@@ -22,22 +22,26 @@ export const safeLink = (uri) => {
   try { const u = new URL(uri); return u.protocol === "http:" || u.protocol === "https:" ? u.href : null; } catch { return null; }
 };
 
-/** Loads the links addon into `term`. -> the addon (disposed with the terminal).
- *  @param {any} term @param {any} Addon the addon's class
+/** The links in `term` follow these rules, both kinds:
+ *  - the agent's own links (OSC 8 hyperlinks, which Claude Code writes), through xterm's linkHandler, so they never get xterm's own
+ *    "Do you want to navigate…?" confirm and its unchecked open;
+ *  - URLs in plain text, through the web-links addon when it's given (null: it couldn't load, and the agent's links still follow the rules).
+ *  -> the addon, or null (disposed with the terminal).
+ *  @param {any} term @param {any} Addon the addon's class, or null
  *  @param {{ mac?: boolean, touch?: boolean, open?: (url: string) => void }} [opts] */
 export function wireLinks(term, Addon, { mac = isMacLike(), touch = !!globalThis.matchMedia?.(LINK_TOUCH_MEDIA)?.matches, open = (url) => { globalThis.open?.(url, "_blank", "noopener,noreferrer"); } } = {}) {
   const hint = touch ? "" : mac ? LINK_WORDS.mac : LINK_WORDS.other;
-  const addon = new Addon(
-    (/** @type {MouseEvent} */ e, /** @type {string} */ uri) => {
-      const url = safeLink(uri);
-      if (!url || !linkOpens(e, { mac, touch })) return;
-      e.preventDefault?.();
-      open(url);
-    },
-    {
-      hover: () => { if (hint && term.element) term.element.title = hint; },
-      leave: () => { term.element?.removeAttribute("title"); },
-    });
+  const activate = (/** @type {MouseEvent} */ e, /** @type {string} */ uri) => {
+    const url = safeLink(uri);
+    if (!url || !linkOpens(e, { mac, touch })) return;
+    e.preventDefault?.();
+    open(url);
+  };
+  const hover = () => { if (hint && term.element) term.element.title = hint; };
+  const leave = () => { term.element?.removeAttribute("title"); };
+  if (term.options) term.options.linkHandler = { activate, hover, leave };
+  if (!Addon) return null;
+  const addon = new Addon(activate, { hover, leave });
   term.loadAddon(addon);
   return addon;
 }

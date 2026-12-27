@@ -34,7 +34,7 @@ test("Cmd is the modifier on a Mac, an iPhone and an iPad", () => {
 function fakes() {
   const loaded = [], opened = [];
   const term = { element: { title: "", attrs: /** @type {Record<string,string>} */ ({}), removeAttribute(n) { if (n === "title") this.title = ""; } },
-    loadAddon(a) { loaded.push(a); } };
+    options: /** @type {Record<string, any>} */ ({}), loadAddon(a) { loaded.push(a); } };
   class Addon { constructor(handler, options) { this.handler = handler; this.options = options; } }
   return { term, Addon, loaded, opened, open: (u) => opened.push(u) };
 }
@@ -57,6 +57,22 @@ test("wired with a mouse on a Mac: hover says Cmd-click, a Cmd-click opens it, a
   assert.deepEqual(f.opened, ["https://example.com/x"]);
 });
 
+test("the agent's own links (OSC 8) follow the same rules through xterm's linkHandler, even when the addon couldn't load", () => {
+  const f = fakes();
+  assert.equal(wireLinks(f.term, null, { mac: true, touch: false, open: f.open }), null);
+  const h = f.term.options.linkHandler;
+  assert.ok(h && typeof h.activate === "function", "xterm's own confirm() is never the handler");
+  h.hover({}, "https://example.com/osc", {});
+  assert.equal(f.term.element.title, LINK_WORDS.mac);
+  h.activate({}, "https://example.com/osc", {});
+  assert.deepEqual(f.opened, [], "a plain click");
+  h.activate({ metaKey: true }, "https://example.com/osc", {});
+  h.activate({ metaKey: true }, "file:///etc/passwd", {});
+  assert.deepEqual(f.opened, ["https://example.com/osc"]);
+  h.leave({}, "https://example.com/osc", {});
+  assert.equal(f.term.element.title, "");
+});
+
 test("wired elsewhere the hint says Ctrl-click; on a touch screen there's no hint and a tap opens", () => {
   const f = fakes();
   const pc = wireLinks(f.term, f.Addon, { mac: false, touch: false, open: f.open });
@@ -77,6 +93,7 @@ test("the words, and the Terminal tab loads the vendored addon and wires it", ()
   const page = read("web/places/agents/index.mjs");
   assert.match(page, /\/shell\/vendor\/xterm\/addon-web-links\.js/);
   assert.match(page, /wireLinks\(term, /);
+  assert.match(page, /wireLinks\(term, null\);/, "the agent's own links follow the rules before the addon loads");
   assert.match(read("web/shell/vendor/xterm/VERSION"), /@xterm\/addon-web-links 0\.12\.0/);
   assert.match(read("NOTICE"), /@xterm\/addon-web-links/);
 });

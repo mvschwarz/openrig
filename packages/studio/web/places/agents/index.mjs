@@ -1551,7 +1551,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Then WebGL where the browser has it (measured on the DOM rows first: WebGL draws to a canvas). Its cells can come out a pixel
     // different, so the fit runs again once it draws.
     useWebgl(term, ctx.store, signal, () => { if (!signal.aborted) refit(); });
-    // Links open in a new tab: Cmd-click (Ctrl-click off a Mac), or a tap on a touch screen.
+    // Links open in a new tab: Cmd-click (Ctrl-click off a Mac), or a tap on a touch screen. The agent's own links (OSC 8) follow the rules at
+    // once; URLs in plain text once the addon has loaded.
+    wireLinks(term, null);
     loadLinks().then((Links) => { if (Links && !signal.aborted) wireLinks(term, Links); });
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
     // While this page holds the size (it's the one typing), a box that changes (a phone turned, a window resized, an iPad split) sends its
