@@ -25,9 +25,7 @@ import type { LegacyRigSpec as RigSpec, LegacyRigSpecEdge as RigSpecEdge, Instan
 import { resolveLaunchCwd, ProjectCwdError } from "./cwd-resolution.js";
 import type { RecordCreated } from "./operation-correlation.js";
 import { markRigBuilding, unmarkRigBuilding } from "./rigs-being-built.js";
-
-// Only these edge kinds constrain launch order
-const LAUNCH_DEPENDENCY_KINDS = new Set(["delegates_to", "spawned_by"]);
+import { computeLaunchOrder, computePodLaunchOrder } from "./launch-order.js";
 
 /** Two process-limit values are the same request: none, `{}` and undefined all mean no limit. */
 function sameProcessLimits(a: { tasksMax?: number; memoryMax?: number } | null | undefined,
@@ -107,7 +105,7 @@ export class RigInstantiator {
     // 3. Compute launch order BEFORE materialization (detect cycles early)
     let launchOrder: string[];
     try {
-      launchOrder = this.computeLaunchOrder(spec);
+      launchOrder = computeLaunchOrder(spec.nodes.map((n) => n.id), spec.edges);
     } catch (err) {
       return {
         ok: false,
@@ -261,75 +259,6 @@ export class RigInstantiator {
     };
   }
 
-  private computeLaunchOrder(spec: RigSpec): string[] {
-    const nodes = spec.nodes;
-    const edges = spec.edges;
-
-    const inDegree: Record<string, number> = {};
-    const adjacency: Record<string, string[]> = {};
-
-    for (const node of nodes) {
-      inDegree[node.id] = 0;
-      adjacency[node.id] = [];
-    }
-
-    for (const edge of edges) {
-      if (!LAUNCH_DEPENDENCY_KINDS.has(edge.kind)) continue;
-
-      let from: string;
-      let to: string;
-
-      if (edge.kind === "delegates_to") {
-        from = edge.from;
-        to = edge.to;
-      } else {
-        // spawned_by: target (parent) before source (child)
-        from = edge.to;
-        to = edge.from;
-      }
-
-      if (adjacency[from]) {
-        adjacency[from]!.push(to);
-        inDegree[to] = (inDegree[to] ?? 0) + 1;
-      }
-    }
-
-    // Topological sort with alphabetical tiebreaker
-    const queue = Object.keys(inDegree)
-      .filter((id) => inDegree[id] === 0)
-      .sort();
-
-    const order: string[] = [];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      order.push(current);
-
-      const neighbors = (adjacency[current] ?? []).slice().sort();
-      for (const neighbor of neighbors) {
-        inDegree[neighbor] = (inDegree[neighbor] ?? 1) - 1;
-        if ((inDegree[neighbor] ?? 0) === 0) {
-          // Insert sorted
-          let inserted = false;
-          for (let i = 0; i < queue.length; i++) {
-            if (queue[i]!.localeCompare(neighbor) > 0) {
-              queue.splice(i, 0, neighbor);
-              inserted = true;
-              break;
-            }
-          }
-          if (!inserted) queue.push(neighbor);
-        }
-      }
-    }
-
-    // Cycle detection: if not all nodes reached, there's a cycle
-    if (order.length !== nodes.length) {
-      const missing = nodes.filter((n) => !order.includes(n.id)).map((n) => n.id);
-      throw new Error(`Dependency cycle detected among nodes: ${missing.join(", ")}`);
-    }
-
-    return order;
-  }
 }
 
 // -- Pod-aware instantiator (AgentSpec reboot) --
@@ -1172,7 +1101,7 @@ export class PodRigInstantiator {
     cwdOverride?: string,
     launchOpts?: { keepRecordedAdditions?: boolean; authoredKeepAlive?: boolean; onSessionRegistered?: (sessionId: string) => void },
   ): Promise<LaunchMaterializedOutcome> {
-    const launchOrder = this.computePodLaunchOrder(rigSpec);
+    const launchOrder = computePodLaunchOrder(rigSpec);
     const podWarnings: string[] = [];
     const nodeResults: LaunchMaterializedNodeResult[] = [];
 
@@ -1685,7 +1614,7 @@ export class PodRigInstantiator {
     // restore-target" UX trap on the very next `rig up <builtin>` retry.
     let launchOrder: string[];
     try {
-      launchOrder = this.computePodLaunchOrder(rigSpec);
+      launchOrder = computePodLaunchOrder(rigSpec);
     } catch (err) {
       return { ok: false, code: "cycle_error", message: (err as Error).message };
     }
@@ -2170,68 +2099,6 @@ export class PodRigInstantiator {
       ok: true,
       result: { rigId, specName: rigSpec.name, specVersion: rigSpec.version, nodes: resultNodes, warnings: podInstantiateWarnings.length > 0 ? podInstantiateWarnings : undefined },
     };
-  }
-
-  private computePodLaunchOrder(rigSpec: PodRigSpec): string[] {
-    const LAUNCH_DEP_KINDS = new Set(["delegates_to", "spawned_by"]);
-    const allIds: string[] = [];
-    const inDegree: Record<string, number> = {};
-    const adjacency: Record<string, string[]> = {};
-
-    // Collect all qualified member ids
-    for (const pod of rigSpec.pods) {
-      for (const member of pod.members) {
-        const qid = `${pod.id}.${member.id}`;
-        allIds.push(qid);
-        inDegree[qid] = 0;
-        adjacency[qid] = [];
-      }
-    }
-
-    // Build adjacency from pod-local edges (qualify them) and cross-pod edges (already qualified)
-    for (const pod of rigSpec.pods) {
-      for (const edge of pod.edges) {
-        if (!LAUNCH_DEP_KINDS.has(edge.kind)) continue;
-        const from = `${pod.id}.${edge.kind === "delegates_to" ? edge.from : edge.to}`;
-        const to = `${pod.id}.${edge.kind === "delegates_to" ? edge.to : edge.from}`;
-        if (adjacency[from]) { adjacency[from]!.push(to); inDegree[to] = (inDegree[to] ?? 0) + 1; }
-      }
-    }
-    for (const edge of rigSpec.edges) {
-      if (!LAUNCH_DEP_KINDS.has(edge.kind)) continue;
-      const from = edge.kind === "delegates_to" ? edge.from : edge.to;
-      const to = edge.kind === "delegates_to" ? edge.to : edge.from;
-      if (adjacency[from] && adjacency[to]) {
-        adjacency[from]!.push(to);
-        inDegree[to] = (inDegree[to] ?? 0) + 1;
-      }
-    }
-
-    // Topological sort with alphabetical tiebreaker
-    const queue = allIds.filter((id) => inDegree[id] === 0).sort();
-    const order: string[] = [];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      order.push(current);
-      for (const neighbor of (adjacency[current] ?? []).sort()) {
-        inDegree[neighbor]! -= 1;
-        if (inDegree[neighbor] === 0) {
-          let inserted = false;
-          for (let i = 0; i < queue.length; i++) {
-            if (queue[i]!.localeCompare(neighbor) > 0) { queue.splice(i, 0, neighbor); inserted = true; break; }
-          }
-          if (!inserted) queue.push(neighbor);
-        }
-      }
-    }
-
-    // Cycle detection: if any nodes remain unvisited, the graph has a cycle
-    if (order.length < allIds.length) {
-      const cycled = allIds.filter((id) => !order.includes(id));
-      throw new Error(`Dependency cycle detected among nodes: ${cycled.join(", ")}`);
-    }
-
-    return order;
   }
 
   private async processTerminalMember(
