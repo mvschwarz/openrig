@@ -427,6 +427,7 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
   async function statusAcrossHosts(
     client: DaemonClient,
     opts: { json?: boolean; refresh?: boolean; provider?: string; hosts?: string },
+    rig?: { path: string; view: Record<string, unknown> },
   ): Promise<void> {
     const hosts = (opts.hosts ?? "").split(",").map((h) => h.trim()).filter(Boolean);
     if (opts.hosts !== undefined && hosts.length === 0) {
@@ -471,19 +472,39 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
       if (handleHttpError(res, "read usage across hosts")) return;
       view = res.data;
     }
+    let rigView = rig?.view;
+    if (rig && opts.refresh) {
+      // The view read before the refresh only settled the rig: read it again so it shows what the refresh left.
+      const res = await client.get<Record<string, unknown>>(rig.path);
+      if (handleHttpError(res, "read provider status") || ignoredRig(res.data)) return;
+      rigView = res.data;
+      console.error(RIG_REFRESH_NOTE);
+    }
     // A host not heard from in time is listed like any host that couldn't be read; only a failed refresh leg sets the exit.
     if (refreshExit > 0) process.exitCode = refreshExit;
-    if (opts.json) console.log(JSON.stringify(view));
-    else renderAcrossHosts(view);
+    // #2771: usage across hosts spans rigs, so --rig can't narrow it: this host's rig view prints first, then it, host-wide.
+    const hostWide = "usage across hosts is host-wide, with every rig's seats; --rig doesn't narrow it";
+    if (opts.json) {
+      if (rigView) console.error(`note: ${hostWide} (the rig view is under rigView)`);
+      console.log(JSON.stringify(rigView ? { ...view, rigView } : view));
+      return;
+    }
+    if (rigView) {
+      renderStatusHuman(rigView);
+      console.log(`HOST-WIDE: ${hostWide}`);
+    }
+    renderAcrossHosts(view);
   }
 
-  // #2771: a daemon that applied ?rig= names the scope. One that predates it answers for every rig: print none of it.
+  // #2771: a daemon that applied ?rig= names the scope. Without it the reply may cover every rig: print none of it.
   function ignoredRig(data: Record<string, unknown>): boolean {
     if (data["scope"]) return false;
-    console.error("This daemon predates --rig and answered for every rig, so nothing is printed. Restart it on this version, or run without --rig.");
+    console.error("This daemon didn't confirm it applied --rig, so nothing is printed (one without --rig answers for every rig). Restart it on this version, or run without --rig.");
     process.exitCode = 1;
     return true;
   }
+
+  const RIG_REFRESH_NOTE = "note: --refresh reads for the whole host; this rig view leaves usage windows out (run without --rig to see them).";
 
   const RIG_OPTION_HELP = "Only this rig's view (rig name or id); it narrows the output and isn't a security boundary";
 
@@ -512,7 +533,9 @@ windows are on. Configured and applied are what the seat's next launch uses and 
 login a running session uses.
 
 --rig shows one rig's seats, their configured Codex accounts and the signals tied to them. It leaves out what spans rigs
-(host usage, usage windows and cross-seat summaries), so it can't be combined with --refresh, --all-hosts or --hosts.`)
+(host usage, usage windows and cross-seat summaries). --refresh still reads for the whole host, and the rig view leaves
+the windows out. With --all-hosts or --hosts, this host's rig view is followed by the usage across hosts, host-wide (with
+--json, the rig view is under rigView).`)
     .option("--rig <rig>", RIG_OPTION_HELP)
     .option("--json", "Output as parseable JSON")
     .option("--refresh", "First read the Codex login's usage windows and the Claude login's identity natively (up to 35 s here, 75 s with --all-hosts/--hosts; provider.usage_windows is off by default: rig config set provider.usage_windows true)")
@@ -525,11 +548,6 @@ login a running session uses.
     .action(async (opts: { json?: boolean; refresh?: boolean; provider?: string; allHosts?: boolean; hosts?: string; claudeTokenFile?: string; credentialLabel?: string; host?: string; rig?: string }) => {
       if (opts.provider !== undefined && opts.provider !== "codex" && opts.provider !== "claude") {
         console.error(`--provider must be codex or claude (got ${opts.provider})`);
-        process.exitCode = 1;
-        return;
-      }
-      if (opts.rig !== undefined && (opts.refresh || opts.allHosts || opts.hosts !== undefined)) {
-        console.error("--rig leaves out usage windows, which span rigs: drop --refresh, --all-hosts and --hosts, or run them without --rig.");
         process.exitCode = 1;
         return;
       }
@@ -553,8 +571,17 @@ login a running session uses.
         process.exitCode = 1;
         return;
       }
-      if (opts.allHosts || opts.hosts !== undefined) {
-        await statusAcrossHosts(client, opts);
+      const statusPath = `/api/provider/status${opts.rig !== undefined ? `?rig=${encodeURIComponent(opts.rig)}` : ""}`;
+      const across = opts.allHosts || opts.hosts !== undefined;
+      // #2771: settle the rig before a refresh or a read across hosts, so a rig the daemon refuses starts neither.
+      let rigView: Record<string, unknown> | undefined;
+      if (opts.rig !== undefined && (opts.refresh || across)) {
+        const res = await client.get<Record<string, unknown>>(statusPath);
+        if (handleHttpError(res, "read provider status") || ignoredRig(res.data)) return;
+        rigView = res.data;
+      }
+      if (across) {
+        await statusAcrossHosts(client, opts, rigView && { path: statusPath, view: rigView });
         return;
       }
       let refreshExit = 0;
@@ -564,6 +591,7 @@ login a running session uses.
         // a slow-dying child never turns the daemon's answer into a transport error here. Both providers are
         // read in parallel unless --provider names one.
         const providers = opts.provider ? [opts.provider] : ["codex", "claude"];
+        if (tokenSelected && rigView) console.error("note: this rig view leaves usage windows out, so the token probe's result isn't shown here; read it with rig provider status without --rig.");
         const answered = await Promise.all(providers.map(async (provider) => ({
           provider,
           answer: await client.post<Record<string, unknown>>("/api/provider/usage/refresh", { provider, ...(tokenSelected ? { claudeToken: { label: opts.credentialLabel, tokenFile: opts.claudeTokenFile } } : {}) }, { timeoutMs: 60_000 }),
@@ -595,18 +623,25 @@ login a running session uses.
         }
         // A counted provider's refusal or error is printed, and the status is still read and printed for the
         // other; the exit code then says the refresh didn't fully succeed.
-        for (const { answer } of counted) {
+        for (const { provider, answer } of counted) {
           if (handleHttpError(answer, "refresh usage windows")) {
             refreshExit = Math.max(refreshExit, process.exitCode === 2 ? 2 : 1);
+            // The daemon's message may not say which leg it was.
+            if (rigView) console.error(`refresh ${provider} failed (HTTP ${answer.status})`);
             continue;
           }
-          if ((answer.data["refresh"] as Record<string, unknown> | undefined)?.["outcome"] === "failed") refreshExit = Math.max(refreshExit, 1);
+          const refresh = answer.data["refresh"] as Record<string, unknown> | undefined;
+          if (refresh?.["outcome"] !== "failed") continue;
+          // The rig view carries no usage rows, which is where a failed leg otherwise shows.
+          if (rigView) console.error(`refresh ${provider} failed: ${failureText(refresh)}`);
+          refreshExit = Math.max(refreshExit, 1);
         }
         process.exitCode = undefined;
       }
-      const res = await client.get<Record<string, unknown>>(`/api/provider/status${opts.rig !== undefined ? `?rig=${encodeURIComponent(opts.rig)}` : ""}`);
+      const res = await client.get<Record<string, unknown>>(statusPath);
       if (handleHttpError(res, "read provider status")) return;
       if (opts.rig !== undefined && ignoredRig(res.data)) return;
+      if (rigView) console.error(RIG_REFRESH_NOTE);
       if (refreshExit > 0) process.exitCode = refreshExit;
       if (opts.json) console.log(JSON.stringify(res.data));
       else renderStatusHuman(res.data);

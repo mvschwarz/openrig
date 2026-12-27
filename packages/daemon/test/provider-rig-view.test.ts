@@ -178,6 +178,34 @@ describe("provider signals and status for one rig (?rig=)", () => {
     expect(viewOf("beta", "switched by a@alpha.")).toMatch(/withheld/);
   });
 
+  it("doesn't keep a requester name that a seat in another rig also uses", () => {
+    const row = (seatSession: string, requestedBy: string) => ({
+      accountId: null, seatSession, rigName: "gamma", boundAt: null, bindingSource: null, anomalies: [],
+      assignment: { provider: "codex" as const, state: "not_applied" as const, applied: null,
+        intended: { label: "max", reference: "ref", requestedBy, at: ASOF } },
+    });
+    const model: FourBlockReadModel = {
+      accounts: [], signals: [], asOf: ASOF,
+      bindings: [row("same@gamma", "same@gamma"), row("one@gamma", "one@gamma"), row("same@gamma", "same@gamma")],
+    };
+    const view = scopeReadModelToRig(model, ["rig-g1", "rig-g1", "rig-g2"], { id: "rig-g1", name: "gamma" });
+    expect(view.bindings.map((b) => b.assignment!.intended!.requestedBy)).toEqual(["a seat that can't be tied to this rig", "one@gamma"]);
+  });
+
+  it("doesn't read another rig's seat name inside a longer dotted name", () => {
+    const row = (seatSession: string, detail: string) => ({
+      accountId: null, seatSession, rigName: "alpha", boundAt: null, bindingSource: null, anomalies: [],
+      assignment: { provider: "codex" as const, state: "not_applied" as const, intended: null,
+        applied: { kind: "unknown", label: "max", detail, at: ASOF } },
+    });
+    const model: FourBlockReadModel = {
+      accounts: [], signals: [], asOf: ASOF,
+      bindings: [row("dev.a@alpha", "switched by dev.a@alpha."), row("a@alpha", "ok")],
+    };
+    const view = scopeReadModelToRig(model, ["rig-a", "rig-b"], { id: "rig-a", name: "alpha" });
+    expect(view.bindings[0]!.assignment!.applied!.detail).toBe("switched by dev.a@alpha.");
+  });
+
   it("drops other seats' names from a seat's observation and stored assignment result", () => {
     const unknown = { state: "unknown" as const, reason: "r" };
     const row = (seatSession: string, detail: string) => ({

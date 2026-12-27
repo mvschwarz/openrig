@@ -122,8 +122,8 @@ export function scopeReadModelToRig(model: FourBlockReadModel, rigIds: string[],
     [...text.matchAll(/\bin rig ([\w.@-]+)(?: \(([\w-]+)\))?/g)].some(([, named, id]) =>
       (named !== rig.id && named !== rig.name) || (id !== undefined && id !== "archived" && id !== rig.id));
   const scopeAssignment = (a: SeatAssignment): SeatAssignment => {
-    const intended = a.intended?.requestedBy && !mine.some((b) => b.seatSession === a.intended!.requestedBy)
-      ? { ...a.intended, requestedBy: "a seat not currently listed in this rig" } : a.intended;
+    const intended = a.intended?.requestedBy && !sessions.has(a.intended.requestedBy)
+      ? { ...a.intended, requestedBy: "a seat that can't be tied to this rig" } : a.intended;
     let applied = a.applied;
     const stored = `${applied?.detail}\n${applied?.recovery ?? ""}`;
     if (applied && (namesForeignSeat(stored) || namesForeignRig(stored))) {

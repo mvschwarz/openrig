@@ -246,6 +246,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(seen.length).toBe(before);
   });
 
+  let codexLegStatus = 200;
+
   beforeAll(async () => {
     server = http.createServer(async (req, res) => {
       let body = "";
@@ -263,7 +265,14 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
           dropped: [{ setting: "Codex profile", value: "old-profile" }], costs: ["A fresh conversation carries only the handover."],
           ...(request.tokenFile ? { accountToken: { label: request.accountLabel, tokenFile: request.tokenFile } } : {}) });
       }
-      // #2771: rig=alpha is a daemon that applies the rig; any other value stands for one that predates it.
+      // #2771: rig=alpha is applied, rig=nope is refused, and any other value stands for a daemon that ignores it.
+      if ((req.url ?? "").includes("rig=nope")) return send(404, { error: "unknown_rig", message: "no rig nope" });
+      // A Claude leg answers 200 and fails; a Codex leg reads, unless a test sets it to an HTTP error.
+      if (path === "/api/provider/usage/refresh" && codexLegStatus !== 200 && JSON.parse(body).provider === "codex") return send(codexLegStatus, { error: "boom" });
+      if (path === "/api/provider/usage/refresh") return send(200, { refresh: JSON.parse(body).provider === "claude"
+        ? { outcome: "failed", reason: "timeout", detail: "no answer" } : { outcome: "ok" } });
+      if (path === "/api/provider/usage/hosts/refresh") return send(200, { refresh: [], view: { hosts: [{ hostId: "b", status: "ok", usage: "served" }] } });
+      if (path === "/api/provider/usage/hosts") return send(200, { hosts: [{ hostId: "b", status: "ok", usage: "served" }] });
       const scoped = (req.url ?? "").includes("rig=alpha") ? { scope: { rigId: "rig-a", rigName: "alpha", note: "one rig's view" } } : {};
       if (path === "/api/provider/status") return send(200, { ...FOUR_BLOCK, ...scoped });
       if (path === "/api/provider/accounts") {
@@ -315,16 +324,72 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(JSON.parse(applied.logs.join("\n")).scope.rigId).toBe("rig-a");
     const older = await run([verb, "--rig", "older", "--json"], runningDeps(port));
     expect(older.exitCode).toBe(1);
-    expect(older.logs).toEqual([expect.stringContaining("predates --rig")]);
+    expect(older.logs).toEqual([expect.stringContaining("didn't confirm it applied --rig")]);
   });
 
-  it("status text names the rig view, and --rig refuses the host-wide usage reads", async () => {
-    expect((await run(["status", "--rig", "alpha"], runningDeps(port))).logs).toContain("RIG alpha (rig-a): one rig's view");
+  it("status --rig --refresh refreshes, then shows the rig view and says the windows are left out", async () => {
     seen.length = 0;
-    for (const extra of [["--refresh"], ["--all-hosts"], ["--hosts", "b"]]) {
-      expect((await run(["status", "--rig", "alpha", ...extra], runningDeps(port))).exitCode).toBe(1);
+    const { logs, exitCode } = await run(["status", "--rig", "alpha", "--refresh", "--provider", "codex"], runningDeps(port));
+    expect(exitCode).toBeFalsy();
+    expect(seen.map((r) => r.url)).toEqual(["/api/provider/status?rig=alpha", "/api/provider/usage/refresh", "/api/provider/status?rig=alpha"]);
+    expect(logs).toContain("RIG alpha (rig-a): one rig's view");
+    expect(logs).toContainEqual(expect.stringContaining("this rig view leaves usage windows out"));
+  });
+
+  it.each([[[]], [["--json"]]])("status --rig --refresh %j names a leg that failed", async (extra) => {
+    const { logs, exitCode } = await run(["status", "--rig", "alpha", "--refresh", ...extra], runningDeps(port));
+    expect(exitCode).toBe(1);
+    expect(logs.filter((line) => line.includes("failed"))).toEqual(["refresh claude failed: timeout (no answer)"]);
+  });
+
+  it("status --rig --refresh names a leg the daemon answered with an HTTP error", async () => {
+    codexLegStatus = 500;
+    try {
+      const { logs, exitCode } = await run(["status", "--rig", "alpha", "--refresh", "--provider", "codex"], runningDeps(port));
+      expect(exitCode).toBe(2);
+      expect(logs).toContain("boom");
+      expect(logs).toContain("refresh codex failed (HTTP 500)");
+    } finally {
+      codexLegStatus = 200;
     }
-    expect(seen).toEqual([]);
+  });
+
+  it("status --rig with a token probe says, before the turn is spent, that the rig view doesn't show its result", async () => {
+    const { logs, exitCode } = await run(["status", "--rig", "alpha", "--refresh", "--provider", "claude",
+      "--claude-token-file", "/synthetic/work.token", "--credential-label", "work"], runningDeps(port));
+    expect(exitCode).toBe(1);
+    expect(logs).toContainEqual(expect.stringContaining("the token probe's result isn't shown here"));
+    expect(logs).toContain("refresh claude failed: timeout (no answer)");
+  });
+
+  it.each([["--all-hosts"], ["--hosts", "b"], ["--all-hosts", "--refresh"]])("status --rig %s shows the rig view, then usage across hosts marked host-wide", async (...extra) => {
+    const refreshed = extra.includes("--refresh");
+    const note = expect.stringContaining("this rig view leaves usage windows out");
+    seen.length = 0;
+    const text = await run(["status", "--rig", "alpha", ...extra], runningDeps(port));
+    expect(text.exitCode).toBeFalsy();
+    // A refresh is followed by a second read of the rig view, which is the one printed.
+    if (refreshed) {
+      expect(seen.map((r) => r.url)).toEqual(["/api/provider/status?rig=alpha", "/api/provider/usage/hosts/refresh", "/api/provider/status?rig=alpha"]);
+      expect(text.logs).toContainEqual(note);
+    } else expect(text.logs).not.toContainEqual(note);
+    const rig = text.logs.indexOf("RIG alpha (rig-a): one rig's view");
+    const hostWide = text.logs.findIndex((line) => line.startsWith("HOST-WIDE: usage across hosts"));
+    expect(rig).toBeGreaterThanOrEqual(0);
+    expect(hostWide).toBeGreaterThan(rig);
+    expect(text.logs.slice(hostWide)).toContainEqual(expect.stringContaining("USAGE ACROSS HOSTS"));
+    const json = await run(["status", "--rig", "alpha", ...extra, "--json"], runningDeps(port));
+    expect(json.logs).toContainEqual(expect.stringContaining("host-wide"));
+    if (refreshed) expect(json.logs).toContainEqual(note);
+    expect(JSON.parse(json.logs.at(-1)!)).toMatchObject({ hosts: [{ hostId: "b" }], rigView: { scope: { rigId: "rig-a" } } });
+  });
+
+  it.each([["--refresh"], ["--all-hosts"]])("status --rig with %s starts nothing for a rig the daemon refuses", async (flag) => {
+    seen.length = 0;
+    const { logs, exitCode } = await run(["status", "--rig", "nope", flag], runningDeps(port));
+    expect(exitCode).toBe(1);
+    expect(logs).toEqual(["no rig nope"]);
+    expect(seen.map((r) => r.url)).toEqual(["/api/provider/status?rig=nope"]);
   });
 
   it("accounts --provider passes the filter as a query param and --json emits the block", async () => {
