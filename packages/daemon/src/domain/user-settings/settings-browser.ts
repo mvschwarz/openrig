@@ -97,8 +97,12 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
   // The daemon's two allowlists: shown as written when Core's own check of the list finds nothing it couldn't use (an origin
   // with a path, query or user; a host with a port), else withheld. Credential-bearing text was withheld above.
   if (kind === "hosts" || kind === "origins") {
-    return allowedListProblem(kind === "hosts" ? "daemon.allowed_hosts" : "daemon.allowed_origins", value) === null
-      ? { value, reason: null } : hidden("Entries this allowlist can't use withheld.");
+    if (allowedListProblem(kind === "hosts" ? "daemon.allowed_hosts" : "daemon.allowed_origins", value) !== null) return hidden("Entries this allowlist can't use withheld.");
+    // Core's check looks for a user, path, query or fragment only under http(s). Shown, every entry with a scheme is an origin alone
+    // (scheme://host[:port]) under any scheme; one carrying anything more is withheld with the list. What can be saved doesn't change.
+    const ORIGIN_ALONE = /^[a-z][a-z0-9+.-]*:\/\/[a-z0-9.-]+(?::\d{1,5})?\/?$/i;
+    return value.split(",").every((item) => !item.includes(":") || ORIGIN_ALONE.test(item.trim()) || /^\[?[0-9a-f:.]+\]?$/i.test(item.trim()))
+      ? { value, reason: null } : hidden("Origin entries with more than an origin withheld.");
   }
   if (value.includes("://")) return hidden("URI contents withheld outside the target-address view.");
   if (kind === "path" && (!isAbsolute(value) && !value.startsWith("~/") && !/^[A-Za-z0-9_. /-]+$/.test(value))) {

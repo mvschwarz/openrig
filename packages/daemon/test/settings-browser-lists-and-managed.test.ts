@@ -57,8 +57,9 @@ describe("a host entry's list", () => {
 });
 
 describe("who can reach this computer", () => {
-  // Studio asks before changing these two lists (a wrong value can shut it out). Once set, the view must still show them, so the person
-  // can see and change what they set: a list Core itself would accept is shown; one it wouldn't (or credential-bearing text) is withheld.
+  // Studio offers Change on these two lists. Once set, the view must still show them, so the person can see and change what they set: a list
+  // Core itself would accept, each entry an origin or a host name alone, is shown; one it wouldn't, or any entry carrying a user, a path, a
+  // query or a fragment under any scheme, is withheld.
   // (Before: after one change, daemon.allowed_origins read "Unreviewed string value withheld." with no way to change it back.)
   const set = (daemon: Record<string, string>) => writeFileSync(join(home, "config.json"), JSON.stringify({ daemon }));
   const entry = (key: string) => read().entries.find((x) => x.key === key);
@@ -79,6 +80,18 @@ describe("who can reach this computer", () => {
     expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "withheld", value: null });
     vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "https://studio.example");
     expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "https://studio.example", source: "env" });
+  });
+
+  it("withholds an entry under any other scheme that carries a user, a path, a query or a fragment; an origin alone under it shows", () => {
+    for (const v of ["custom://fixture-user:fixture-pass@studio.example", "custom://studio.example/fixture-opaque", "custom://studio.example?fixture-q=1",
+      "https://studio.example, custom://studio.example#fixture-frag"]) {
+      vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", v);
+      const result = read();
+      expect(result.entries.find((x) => x.key === "daemon.allowed_origins"), v).toMatchObject({ visibility: "withheld", value: null });
+      expect(JSON.stringify(result)).not.toMatch(/fixture-(user|pass|opaque|q|frag)/);
+    }
+    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "chrome-extension://abcdefghijklmnop, custom://studio.example:8443");
+    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "chrome-extension://abcdefghijklmnop, custom://studio.example:8443" });
   });
 });
 
