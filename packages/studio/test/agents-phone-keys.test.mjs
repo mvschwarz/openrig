@@ -429,7 +429,7 @@ test("a phone upright, in Type with the keyboard down: the terminal takes the sc
   assert.match(block, /:has\(\.v2a-typing\) > \.v2a-full-done\{display:inline-flex/, "Done shows there");
   assert.match(block, /\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(:has\(\.v2a-typing\)\)\{min-height:max\(320px,60dvh\)!important\}/, "Watch upright: a terminal at least ~60% of the screen tall, the page scrolling");
   assert.match(css, /#studio > openrig-shell > \.vmain\{[^}]*overflow:auto/, "the page that scrolls");
-  assert.match(block, /\.agentview\.v2a:has\(\.bigterm\.v2a-term:not\(\[data-kbfit\]\) \.v2a-watching\) \.v2a-body\{flex:none;overflow:visible\}/,
+  assert.match(block, /\.agentview\.v2a:has\(\.bigterm\.v2a-term:not\(\[data-kbfit\]\) #tl\.v2a-watching\) \.v2a-body\{flex:none;overflow:visible\}/,
     "and in Watch upright the body below the tabs doesn't scroll on its own (the header and tabs scroll away with the page, not pinned over the terminal)");
   const { FULL_MEDIA, wireFullDone } = await import("../web/places/agents/term-full.mjs");
   assert.deepEqual(FULL_MEDIA, ["(pointer: coarse) and (max-height: 520px)", "(orientation: portrait)"], "two lists, each flipping on a turn (one OR'd query matches upright and sideways alike, so it never changes)");
