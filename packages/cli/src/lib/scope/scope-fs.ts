@@ -788,24 +788,13 @@ export { tryClaimSliceNN } from "./slice-claims.js";
  *  but the number returned is never one that a recorded ID already ends in. When there is no safe
  *  integer left to return, it throws. */
 export function nextSliceNN(missionAbsPath: string): number {
+  const { recorded, folders, claims } = sliceNumbers(missionAbsPath);
   let max = 0;
-  const recorded = new Set<string>();
-  for (const { id } of listSlices({ name: path.basename(missionAbsPath), absPath: missionAbsPath }, "all")) {
-    const tail = id === null ? null : /\.(\d+)$/.exec(id);
-    if (!tail) continue;
-    recorded.add(tail[1]!);
-    if (tail[1]!.length <= 9) max = Math.max(max, Number(tail[1]));
+  for (const tail of recorded) {
+    if (tail.length <= 9) max = Math.max(max, Number(tail));
   }
-  for (const subdir of ["slices", "closed"]) {
-    const root = path.join(missionAbsPath, subdir);
-    if (!fs.existsSync(root)) continue;
-    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      const marker = subdir === "slices" ? /^\.nn-(\d+)$/.exec(entry.name) : null;
-      const m = marker ?? (entry.isDirectory() ? SLICE_DIRNAME_RE.exec(entry.name) : null);
-      if (!m) continue;
-      const n = Number(m[1]);
-      if (Number.isFinite(n) && n > max) max = n;
-    }
+  for (const n of [...folders, ...claims]) {
+    if (Number.isFinite(n) && n > max) max = n;
   }
   let next = max + 1;
   // Past the safe integers next++ can stop advancing, so neither the loop nor the result may go there.
@@ -818,6 +807,36 @@ export function nextSliceNN(missionAbsPath: string): number {
     });
   }
   return next;
+}
+
+/** Whether a slice folder or a recorded ID already has this number. A create asks while it holds
+ *  the claim, so a number taken since its count (by hand, or by a move) is not used. */
+export function isSliceNNTaken(missionAbsPath: string, nn: number): boolean {
+  const { recorded, folders } = sliceNumbers(missionAbsPath);
+  return folders.has(nn) || recorded.has(String(nn));
+}
+
+/** What a mission's slices hold now: the number ending each recorded ID, the number of each
+ *  folder under slices/ and closed/, and the number of each ordinal claim. */
+function sliceNumbers(missionAbsPath: string): { recorded: Set<string>; folders: Set<number>; claims: Set<number> } {
+  const recorded = new Set<string>();
+  const folders = new Set<number>();
+  const claims = new Set<number>();
+  for (const { id } of listSlices({ name: path.basename(missionAbsPath), absPath: missionAbsPath }, "all")) {
+    const tail = id === null ? null : /\.(\d+)$/.exec(id);
+    if (tail) recorded.add(tail[1]!);
+  }
+  for (const subdir of ["slices", "closed"]) {
+    const root = path.join(missionAbsPath, subdir);
+    if (!fs.existsSync(root)) continue;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      const marker = subdir === "slices" ? /^\.nn-(\d+)$/.exec(entry.name) : null;
+      if (marker) claims.add(Number(marker[1]));
+      const folder = !marker && entry.isDirectory() ? SLICE_DIRNAME_RE.exec(entry.name) : null;
+      if (folder) folders.add(Number(folder[1]));
+    }
+  }
+  return { recorded, folders, claims };
 }
 
 /** Mint or read the dot-ID for a mission. If the mission's README has

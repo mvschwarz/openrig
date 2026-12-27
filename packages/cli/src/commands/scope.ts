@@ -58,6 +58,7 @@ import {
   rollbackMovedSlice,
   nextSliceNN,
   tryClaimSliceNN,
+  isSliceNNTaken,
   NOTES_FILE_PRECEDENCE,
   pad2,
   readFrontmatter,
@@ -513,30 +514,42 @@ function buildSliceCreateCommand(): Command {
           ["--depends-on", dependsOn],
           ["--execution-depends-on", executionDependsOn ?? []],
         ];
-        // Validate before reserving any number; re-check self-dependency if a
-        // competing creator claimed the initial candidate.
+        // Validate before reserving any number, and again whenever the number changes. A
+        // create keeps a number only if it claims it and then, holding the claim, finds no
+        // slice folder or recorded ID with it. Otherwise it counts again. A claim stays.
         let sliceFolder: string;
         let sliceAbs: string;
+        const countAgain = () => {
+          nn = nextSliceNN(mission.absPath);
+          id = sliceIdFromMission(missionId, nn);
+        };
         for (;;) {
           validateSliceDependencies(id, missionId, dependencyLists, "Slice not created.");
           sliceFolder = `${pad2(nn)}-${slug}`;
           sliceAbs = path.join(mission.absPath, "slices", sliceFolder);
-          if (fs.existsSync(sliceAbs)) {
-            throw new ScopeCliError({
-              fact: `Slice folder ${sliceAbs} already exists.`,
-              consequence: "Refusing to overwrite.",
-              action: "Pick a different slug, or rm -rf the existing folder first.",
-            });
+          try {
+            if (fs.existsSync(sliceAbs)) {
+              throw new ScopeCliError({
+                fact: `Slice folder ${sliceAbs} already exists.`,
+                consequence: "Refusing to overwrite.",
+                action: "Pick a different slug, or rm -rf the existing folder first.",
+              });
+            }
+            // Validate an explicit manifest before reserving an ordinal. The
+            // post-scaffold write re-plans from the latest manifest and disk.
+            planMissionMembershipAdd(
+              mission.absPath, `slices/${pad2(nn)}-${slug}/slice.yaml`,
+            );
+          } catch (error) {
+            // Another create can take the number after the count. Its folder or manifest
+            // entry is then in the way, which is no reason to refuse this one.
+            if (nextSliceNN(mission.absPath) === nn) throw error;
+            countAgain();
+            continue;
           }
-          // Validate an explicit manifest before reserving an ordinal. The
-          // post-scaffold write re-plans from the latest manifest and disk.
-          planMissionMembershipAdd(
-            mission.absPath, `slices/${pad2(nn)}-${slug}/slice.yaml`,
-          );
-          if (tryClaimSliceNN(mission.absPath, nn, `slices/${sliceFolder}/slice.yaml`)) break;
-          // Lost the claim: number again, so an ID recorded since the first look counts too.
-          nn = nextSliceNN(mission.absPath);
-          id = sliceIdFromMission(missionId, nn);
+          if (tryClaimSliceNN(mission.absPath, nn, `slices/${sliceFolder}/slice.yaml`)
+            && !isSliceNNTaken(mission.absPath, nn)) break;
+          countAgain();
         }
         const createdDate = todayDateISO();
         const body = renderSliceTemplate(kind, {
