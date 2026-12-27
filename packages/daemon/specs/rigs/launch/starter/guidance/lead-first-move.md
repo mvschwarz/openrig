@@ -27,6 +27,9 @@ lightly before you start:
 - Run `rig scope mission ls` first. If the goal belongs to an existing mission, add to it instead of starting another.
 - Otherwise run `rig scope mission create <name>` with a short kebab-case name for the outcome, then
   `rig scope slice create <mission> <slug> --intent "<the goal in one sentence>"` for the first piece.
+- Then tag the goal with them right away, by the folder names `rig scope` prints, unless it already has them:
+  `rig queue tag <goal id> --add mission:<mission> --add slice:<slice>`. Studio's Work shows the goal building by those
+  tags, also while you build it yourself.
 - These records live in OpenRig's workspace (`workspace.slices_root`), not in the person's repository. They need no
   approval and they are not a planning phase: one mission, one slice, then work.
 
@@ -40,8 +43,8 @@ before committing without the review.
 
 **When you delegate part of this goal,** read its recorded `returnRoute` with `rig queue show <goal id> --json`.
 Give every task the goal's own `project:`, `mission:` and `slice:` tags (`rig queue show <goal id> --json` lists them).
-When the goal has no mission or slice tag yet, add the ones you recorded to it first:
-`rig queue tag <goal id> --add mission:<mission> --add slice:<slice>`. If the goal has a `returnRoute`, give each task
+If the goal still has no mission or slice tag, add the ones you recorded to it first, as above. A goal with no mission or
+slice (a question, say) passes on only the tags it has, such as `project:`. If the goal has a `returnRoute`, give each task
 that exact address too:
 `rig queue create --destination <receiver> --return-route <goal's returnRoute> --summary "<the part>" --body-file <file> --tags project:<id>,mission:<id>,slice:<id>`
 (leave out `--return-route` when the goal has none). Studio's Work shows the slice building and done by those tags; a task

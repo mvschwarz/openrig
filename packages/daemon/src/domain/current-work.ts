@@ -281,8 +281,13 @@ export function inspectWorkNodeDirs(
     // The same signature-keyed id cache as resolveWorkNodeDirs: a settled, unchanged SPEC.md isn't read again. A read
     // error still marks the inspection incomplete, exactly as without the cache.
     const file = path.join(childPath, "SPEC.md");
+    // Only a regular SPEC.md is read: a FIFO or a device there would block this read, and the daemon's request with it.
     let before: string | null = null;
-    try { before = specSignature(file); } catch { /* the read below decides */ }
+    try { before = specSignature(file); } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") incomplete = true;
+      continue;
+    }
     let id: unknown;
     if (before !== null && cached?.signature === before) {
       id = cached.id;
@@ -330,7 +335,8 @@ export function resolveWorkNodeDirs(root: string, wanted: string): Match[] {
     try {
       before = specSignature(file);
     } catch {
-      // Gone, not a regular file or not statable: the read below decides, exactly as without the cache.
+      // Gone, not a regular file or not statable: nothing to read. A FIFO or a device would block the read.
+      continue;
     }
     let id: unknown;
     if (before !== null && cached?.signature === before) {

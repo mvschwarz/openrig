@@ -174,6 +174,11 @@ describe("catalog project identity across work reads", () => {
     const escaped = (await get("/api/scopes/projects")).body.projects.find((p: { id: string }) => p.id === "a");
     expect(escaped.missionsRootUnknown).toBe(true);
     expect(escaped.error).toContain("outside selected project");
+    // A dangling project.yaml is a manifest that can't be read, never an absent one with the default missions folder.
+    fs.rmSync(path.join(root, "b/project.yaml")); fs.symlinkSync(path.join(root, "b/gone.yaml"), path.join(root, "b/project.yaml"));
+    const dangling = (await get("/api/scopes/projects")).body.projects.find((p: { id: string }) => p.id === "b");
+    expect(dangling.missionsRootUnknown).toBe(true);
+    expect(dangling.error).toContain("ENOENT");
     file(path.join(root, "workspace.yaml"), "projects: [broken");
     expect((await get("/api/scopes/projects")).status).toBe(409);
   });

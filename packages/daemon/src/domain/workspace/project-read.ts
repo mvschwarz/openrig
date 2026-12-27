@@ -55,13 +55,19 @@ function declaredMissionsRoot(root: string, value: Record<string, any>): string 
   if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
   return path.resolve(root, missions);
 }
+/** Whether anything is at `file`, a link to nothing included: only ENOENT means absent; any other failure is thrown. */
+function present(file: string): boolean {
+  try { fs.lstatSync(file); return true; }
+  catch (err) { if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false; throw err; }
+}
 function projectEntry(id: string, root: string, aliases: string[] = [], aliasWarnings: string[] = [], onError?: (err: unknown) => void): ProjectRead {
   let p: ProjectRead = { id, root, name: id, sourcePath: null, missionsRoot: path.join(root, "missions"), aliases, ...(aliasWarnings.length ? { aliasWarnings } : {}) };
   let established = false;
   try {
     p.root = fs.realpathSync(root);
     const manifest = path.join(p.root, "project.yaml");
-    const value = fs.existsSync(manifest) ? yamlObject(insideProject(p.root, manifest)) : {};
+    // Absent only when nothing is there: a dangling project.yaml link is a manifest that can't be read, never the defaults.
+    const value = present(manifest) ? yamlObject(insideProject(p.root, manifest)) : {};
     const declared = value.id ?? value.metadata?.id;
     if (declared && declared !== id) throw new ProjectReadError("project_identity_conflict", `Catalog ${id} conflicts with project identity ${declared}`);
     p.name = typeof value.metadata?.name === "string" ? value.metadata.name : id;
