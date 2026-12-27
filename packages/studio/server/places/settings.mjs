@@ -54,7 +54,7 @@ export function entryOf(e) {
   };
 }
 /** Whether this page may change a setting: Core accepts a write for its key, Core shows its value, and no environment variable sets it.
- *  (A profile that manages this machine may set one back: the page says so, and the change is still the person's to make.) @param {any} e */
+ *  (A profile that manages this machine may set one: the page says so with the profile's reason, and the change is still the person's to make.) @param {any} e */
 export const editable = (e) => !!e && e.writeRoute === true && e.visibility === "shown" && e.source !== "env" && e.source !== "unavailable";
 /** The rules a new value must meet, as Core gives them. @param {any} e */
 function editOf(e) {

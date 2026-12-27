@@ -105,7 +105,7 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
 }
 
 /** The settings a profile that manages this machine sets, from `<home>/profile-managed.json`:
- * `{ profile, source?, keys: [{ key, reason? }] }`. Read only, and only to note those settings (the profile may set them back); it changes no
+ * `{ profile, source?, keys: [{ key, reason? }] }`. Read only, and only to note those settings (what a change means for the profile is its reason to say); it changes no
  * value and refuses no write. A file that isn't that shape marks nothing and reads as malformed. */
 function profileManaged(home: string, redact: (v: unknown) => string | null) {
   const path = join(home, "profile-managed.json");

@@ -17,7 +17,11 @@ const entries = {
   "ui.theme": { key: "ui.theme", group: "general", value: "light", source: "file", visibility: "shown", edit: { type: "enum", choices: ["light", "dark"] } },
   "daemon.allowed_hosts": { key: "daemon.allowed_hosts", group: "general", value: "", source: "file", visibility: "shown", edit: { type: "string" }, managed: { profile: "team-box", reason: "The profile decides which addresses reach this machine." } },
   "ui.motto": { key: "ui.motto", group: "general", value: "first", source: "file", visibility: "shown", edit: { type: "string" } },
+  "ui.note": { key: "ui.note", group: "general", value: "old", source: "file", visibility: "shown", edit: { type: "string" } },
 };
+// ui.note's save waits for release(), then answers as hold.answer says: "readback" (not confirmed; OpenRig reads the saved value), "unread"
+// (not confirmed; nothing reads back, the page's read fails too), or "ok" (saved).
+const hold = { answer: "readback", release: null };
 const net = { viewFails: false, mottoAnswers: false };   // the page's own read failing; ui.motto's save getting no answer until this is true
 const posts = [];
 const wire = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -26,13 +30,19 @@ window.fetch = async (u, init = {}) => {
   if (p === "/api/places/settings/" && (init.method ?? "GET") === "GET") {
     if (net.viewFails) return wire(200, { ok: false, why: "The settings couldn't be read just now." });
     return wire(200, { ok: true, machine: null, canChange: true, observedAt: "2026-01-01T10:00:00.000Z", sources: [], exclusions: [],
-      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host", "daemon.allowed_origins", "ui.theme", "daemon.allowed_hosts", "ui.motto"].map((k) => ({ ...entries[k] })) }, { id: "slack", entries: [entries["slack.bot_token"]] }] }); }
+      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host", "daemon.allowed_origins", "ui.theme", "daemon.allowed_hosts", "ui.motto", "ui.note"].map((k) => ({ ...entries[k] })) }, { id: "slack", entries: [entries["slack.bot_token"]] }] }); }
   if (p === "/api/places/settings/set" || p === "/api/places/settings/reset") {
     const b = JSON.parse(init.body); posts.push([p.split("/").pop(), b]);
     if (b.key === "daemon.port" && !/^\d+$/.test(b.value)) return wire(400, { ok: false, why: "daemon.port must be a whole number from 1 to 65535" });
     const e = entries[b.key];
     if (b.key === "ui.compact" && p.endsWith("/set")) { e.value = b.value === "true"; e.source = "file"; return wire(200, { ok: true, unread: true }); }   // saved, read again failed
     // Sent, no answer from Core, and not read back: the host says it isn't known (the page reads the settings again).
+    if (b.key === "ui.note") {
+      await new Promise((r) => { hold.release = r; });
+      if (hold.answer === "unread") { net.viewFails = true; return wire(200, { ok: false, why: "x", unread: true }); }
+      entries["ui.note"].value = b.value;
+      return wire(200, { ok: hold.answer === "ok", ...(hold.answer === "ok" ? {} : { why: "OpenRig didn't confirm the change. The setting is shown as OpenRig reads it now." }), entry: { ...entries["ui.note"] } });
+    }
     // ui.motto: the save gets no answer and nothing reads back (the host's { ok: false, unread: true }); nothing is changed.
     if (b.key === "ui.motto" && !net.mottoAnswers) return wire(200, { ok: false, why: "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.", unread: true });
     if (b.key === "ui.theme") { e.value = b.value; return wire(200, { ok: false, why: "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.", unread: true }); }
@@ -134,6 +144,24 @@ window.harness = {
     await until(() => motto().textContent.includes(SWORDS.saved) && !motto().querySelector("[data-setting-input]"));
     check("saving it again, confirmed: closed, with the new value and Saved", motto().querySelector("[data-value]")?.textContent === "a long new motto" && motto().textContent.includes(SWORDS.saved)
       && posts.filter(([, b]) => b.key === "ui.motto").length === 2, motto().textContent);
+    // 9. Typed after Save, while the save is on its way: the newer text stays in the editor, said as not saved, and nothing sends it by
+    //    itself, whether OpenRig then reads the saved value, reads nothing, or confirms the save.
+    const note = () => row("ui.note");
+    for (const answer of ["readback", "unread", "ok"]) {
+      hold.answer = answer; net.viewFails = false;
+      if (!note().querySelector("[data-setting-input]")) { note().querySelector("[data-setting-edit]")?.click(); await until(() => !!note().querySelector("[data-setting-input]")); }
+      const sent = posts.filter(([, b]) => b.key === "ui.note").length;
+      note().querySelector("[data-setting-input]").value = `A-${answer}`; note().querySelector("[data-setting-save]").click();
+      await until(() => typeof hold.release === "function");
+      const input = note().querySelector("[data-setting-input]"); if (input) input.value = `B-${answer}`;   // typed while the save is pending
+      const release = hold.release; hold.release = null; release();
+      await until(() => !!note().querySelector("[data-setting-said]") && !note().querySelector("[data-setting-save]")?.disabled);
+      await new Promise((r) => setTimeout(r, 150));
+      check(`typed during an unconfirmed or confirmed save (${answer}): the newer text stays, said as not saved, and nothing more is sent`,
+        note().querySelector("[data-setting-input]")?.value === `B-${answer}` && note().querySelector("[data-setting-said]")?.textContent.includes(SWORDS.newerUnsent)
+        && posts.filter(([, b]) => b.key === "ui.note").length === sent + 1, `${note().textContent} | input=${note().querySelector("[data-setting-input]")?.value}`);
+    }
+    net.viewFails = false;
     return out;
   },
 };

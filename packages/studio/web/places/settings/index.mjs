@@ -40,6 +40,8 @@ export const SWORDS = Object.freeze({
   // Not confirmed, and OpenRig doesn't read the value now: the person's value stays in the editor (nothing is sent again by itself).
   keptUnknown: "OpenRig didn't confirm the change, and the setting couldn't be read again. Your value is still here: save it again, or Cancel.",
   keptUnconfirmed: "OpenRig didn't confirm the change, and it doesn't read your value now. Your value is still here: save it again, or Cancel.",
+  // Typed after Save, while that save was on its way: the newer text stays in the editor, never sent by itself.
+  newerUnsent: "What you typed since isn't saved: save it, or Cancel.",
 });
 /** The settings that decide who can reach OpenRig on this computer: their editor says when a change takes effect and how to undo it. */
 export const DOOR_KEYS = new Set(["daemon.host", "daemon.allowed_hosts", "daemon.allowed_origins"]);
@@ -153,7 +155,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const can = !route.machine && d?.ok === true && d?.canChange === true;
     /** Put Core's read-back entry in place of the old one. @param {any} entry */
     const replace = (entry) => { for (const g of d?.groups ?? []) g.entries = g.entries.map((/** @type {any} */ x) => (x.key === entry.key ? entry : x)); };
-    const send = async (/** @type {"set" | "reset"} */ what, /** @type {string} */ key, /** @type {string} */ value) => {
+    /** shown: what the editor held when Save or Reset was pressed (for a save, the value sent). */
+    const send = async (/** @type {"set" | "reset"} */ what, /** @type {string} */ key, /** @type {string} */ value, /** @type {string} */ shown = value) => {
       st.busy = true; draw();
       const r = await Promise.resolve(ctx.api(`/api/places/settings/${what}`, { method: "POST", body: what === "set" ? { key, value } : { key } })).catch(() => null);
       st.busy = false;
@@ -171,17 +174,26 @@ export default /** @satisfies {import("../../types").Place} */ ({
           now = (again.groups ?? []).flatMap((/** @type {any} */ g) => g.entries ?? []).find((/** @type {any} */ x) => x.key === key) ?? null;
         }
       }
+      // What the editor holds now: the person may have typed on while this save was on its way. A newer text than the one sent is theirs
+      // and unsaved, whatever this answer says about the one sent: it stays in the editor, said so, and is never sent by itself.
+      const field = root.querySelector(`[data-setting="${CSS.escape(key)}"] [data-setting-input]`);
+      const typed = field && typeof field.value === "string" ? field.value : shown;
+      const newer = st.open === key && !!field && typed !== shown;
+      const keep = (/** @type {string} */ text) => { st.said = { key, text, bad: true }; st.open = key; st.draft = { key, value: typed }; };
       if (r?.ok === true) {
-        st.said = { key, text: !now ? SWORDS.savedUnread : r.restart ? SWORDS.savedRestart : SWORDS.saved };
-        st.open = null; st.draft = null;
+        const saved = !now ? SWORDS.savedUnread : r.restart ? SWORDS.savedRestart : SWORDS.saved;
+        if (newer) keep(`${saved} ${SWORDS.newerUnsent}`);
+        else { st.said = { key, text: saved }; st.open = null; st.draft = null; }
       } else if (sent && now && (what === "reset" || asText(now.value) === value)) {
-        // Not confirmed, but OpenRig reads the person's value now (or reads it at all, after a reset): closed on that.
-        st.said = { key, text: SWORDS.unconfirmed, bad: true }; st.open = null; st.draft = null;
+        // Not confirmed, but OpenRig reads the sent value now (or reads it at all, after a reset): closed on that, unless newer text waits.
+        if (newer) keep(`${SWORDS.unconfirmed} ${SWORDS.newerUnsent}`);
+        else { st.said = { key, text: SWORDS.unconfirmed, bad: true }; st.open = null; st.draft = null; }
       } else {
-        // Not confirmed and not read as the person's value, or refused: the value stays in the editor to check and save again (nothing
-        // is sent again by itself) until a confirmed save or Cancel.
-        st.said = { key, text: !sent ? String(r?.why || SWORDS.failed) : now ? SWORDS.keptUnconfirmed : SWORDS.keptUnknown, bad: true };
-        st.open = key; st.draft = what === "set" ? { key, value } : null;
+        // Not confirmed and not read as the sent value, or refused: the editor keeps what it holds (the sent value, or newer text typed
+        // since) to check and save again, nothing sent by itself, until a confirmed save or Cancel.
+        const said = !sent ? String(r?.why || SWORDS.failed) : now ? SWORDS.keptUnconfirmed : SWORDS.keptUnknown;
+        if (what === "set" || newer) keep(newer && what === "set" ? `${said} ${SWORDS.newerUnsent}` : said);
+        else { st.said = { key, text: said, bad: true }; st.open = key; st.draft = null; }
       }
       draw();
     };
@@ -190,7 +202,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (st.busy) return;
       if (what === "open") { st.open = key; st.said = null; st.draft = null; draw(); root.querySelector(`[data-setting="${CSS.escape(key)}"] [data-setting-input]`)?.focus?.(); return; }
       else if (what === "cancel") { st.open = null; st.said = null; st.draft = null; }
-      else if (what === "reset") return void send("reset", key, "");
+      else if (what === "reset") {
+        const el = root.querySelector(`[data-setting="${CSS.escape(key)}"] [data-setting-input]`);
+        return void send("reset", key, "", typeof el?.value === "string" ? el.value : "");
+      }
       else if (what === "save") {
         const el = row?.querySelector?.("[data-setting-input]");
         // A number field the browser emptied (it drops "abc"): said here, never sent to Core as an empty value.
