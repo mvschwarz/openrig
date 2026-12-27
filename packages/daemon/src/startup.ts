@@ -14,7 +14,7 @@ import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
 import { isBoundTerminalSeat } from "./domain/terminal-seat.js";
 import { seatRuntimeHomeBySession, codexObservationHomeForSession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime, type CodexObservationHomeCache } from "./domain/seat-runtime-home.js";
-import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
+import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, settleRestoreUptakeNotice, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
 import { readPlatformEnv } from "./domain/platform-env.js";
 import { ClaudeTokenUsage, claudeTokenUsageReader } from "./domain/provider/claude-token-usage.js";
 import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
@@ -25,11 +25,11 @@ import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-del
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
-import { SeatDeliveryGuard, resolveExternalCliOccupant, resolveGuardTarget } from "./domain/seat-delivery-guard.js";
+import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddressedOccupantGeneration, resolveGuardTarget, watchdogTargetNameCarried } from "./domain/seat-delivery-guard.js";
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -833,9 +833,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   seatStructuralActivityService.attachActivityChanged(retryPromptWakes);
   // A held message whose last try met the person's recent typing, a drain or a restore is offered again from the same
   // per-tick sweep, even when the seat's state stays the same (#3991). No capture or delivery path of its own.
+  // The same offer gives OpenRig's own paste the draft-aware guard left unsubmitted its bounded follow-up: the wake
+  // ladder's retry cap of tries, its retry interval apart.
   attachDraftHeldReoffer(seatStructuralActivityService, queueRepoInstance, sessionName => currentSeatActivity(sessionName).activity?.state,
     { onError: error => console.warn(`Draft-held message re-offer: ${error instanceof Error ? error.name : typeof error}`),
-      quietUntil: sessionName => deliveryGuard.inputQuietUntil(sessionName) });
+      quietUntil: sessionName => deliveryGuard.inputQuietUntil(sessionName),
+      withheldTries: resolveWakeRetryCap, withheldIntervalMs: () => resolveWakeRetryIntervalSeconds() * 1000 });
   eventBus.subscribe(event => { if (event.type === "agent.activity") retryPromptWakes(event.sessionName); });
   // #3315 — whether the daemon reaches its tmux server is state of its own (terminal-server-seats.ts): recorded once
   // per change, delivery to its seats held meanwhile, its return noticed by a read-only probe and owed work offered
@@ -1101,7 +1104,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       await codexAdapter.upgradeCorePluginForResume(row?.node_id, home);
     } catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
   };
-  const codexResume = new CodexResumeAdapter(tmuxAdapter, { ensureManagedConfig: async (home?: string) => { await codexAdapter.ensureManagedConfig(home); }, conversationPluginOff: (home, seat, preResolvedVersion) => codexAdapter.conversationPluginOff(home, seat, preResolvedVersion), upgradeCorePlugin: upgradeCorePluginForRestore, prepareTeamWorkspace, prepareSeatFolder, resolveGitAddDirs: resolveCodexGitAddDirs, seatLaunchEnvironment, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, codexVersion: (seat) => detectCodexVersion(seat ?? {}) });
+  const codexResume = new CodexResumeAdapter(tmuxAdapter, { ensureManagedConfig: async (home?: string) => { await codexAdapter.ensureManagedConfig(home); }, conversationPluginOff: (home, seat, preResolvedVersion) => codexAdapter.conversationPluginOff(home, seat, preResolvedVersion), approvalsReviewerArg: (home, seat, approval) => codexAdapter.approvalsReviewerArg(home, seat, approval), upgradeCorePlugin: upgradeCorePluginForRestore, prepareTeamWorkspace, prepareSeatFolder, resolveGitAddDirs: resolveCodexGitAddDirs, seatLaunchEnvironment, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, codexVersion: (seat) => detectCodexVersion(seat ?? {}) });
   // OPR.0.4.6.PI1 — the Pi seat-state root + the compiled runner entry (daemon
   // dist). Shared by the Pi runtime adapter, the resume adapter, and the
   // resume-token capture sidecar reader.
@@ -3017,6 +3020,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const seatPoolArmed = seatPoolArming(seatPoolExecutor);
     const seatPoolRegistration = { db, rigRepo, jobsRepo: watchdogJobsRepoInstance, warn: (message: string) => console.warn(message) };
     lateSeatPoolArm.fn = (nodeId) => armSeatPoolOnLaunch(seatPoolRegistration, nodeId, seatPoolArmed);
+    const resolveWatchdogTargetGeneration = (sessionName: string) => {
+      return resolveAddressedOccupantGeneration(db, sessionRegistry, sessionName);
+    };
     const watchdogPolicyEngine = new WatchdogPolicyEngine({
       deliveryDeferred: (jobId, session) => queueRepoInstance.deliveryDrains.holds(session, jobId),
       jobsRepo: watchdogJobsRepoInstance,
@@ -3045,8 +3051,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // seat the name addresses, not the newest row with that name: an archived generation of the same
       // seat can hold a newer one, and a context watchdog would then read that node's telemetry. An external-CLI seat
       // addressed by its external session name, which the guard's address rules don't match, reads its own.
-      resolveTargetGeneration: (s) => { const target = resolveGuardTarget(db, s); return target ? target.occupant ?? null : resolveExternalCliOccupant(db, s); },
-      targetNameCarried: (s) => sessionRegistry.carriesSessionName(s),
+      resolveTargetGeneration: resolveWatchdogTargetGeneration,
+      resolveLastRecordedTargetGeneration: sessionName => resolveAddressedLastRecordedGeneration(db, sessionName),
+      targetNameCarried: (s) => watchdogTargetNameCarried(db, sessionRegistry, s),
       // Issue #1180 — sampled context use for token/percent context watchdogs,
       // generation-guarded against a predecessor's frozen telemetry.
       resolveContextUsage: (s, occupantGeneration) =>
@@ -3171,7 +3178,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             const guard = deliveryGuard.configuration(target.nodeId);
             return JSON.stringify([target.nodeId, guard.desired.revision, guard.effective.revision, outboxHandlerInstance.retentionUsage(target.nodeId)]);
           },
-          occupantGeneration: (sessionName) => sessionRegistry.currentOccupantGenerationForSession(sessionName),
+          occupantGeneration: resolveWatchdogTargetGeneration,
           // The enforcer is constructed below; read its shared instance at evaluation time.
           hasPendingPostCompactStage: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
           // A seat signed out of its provider gets no reminder until it signs in.
@@ -3279,6 +3286,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         installations: new NetworkInstallationStore(queueRepoInstance.db, OPENRIG_HOME, { selfHostId, log,
           onBindingEnded: (ended) => noteEndedBindingRequests({ db: queueRepoInstance.db, queueRepo: queueRepoInstance }, ended, log),
           machineName: () => thisMachineName({ setting: () => new ContextPackSettingsStore().resolveOne("host.name"), rigNames: () => rigRepo.listUnarchivedRigNames() }) }),
+        // The shared roots an answer's file is read from, as Slack reads a row's evidence.
+        filesAllowlist: () => deps.filesAllowlist ?? [],
         log,
       }, Number.isFinite(pollSeconds) && pollSeconds >= 5 ? { intervalMs: pollSeconds * 1000 } : {});
     }
@@ -3586,6 +3595,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           onRestoreDeliveryFailure: (failure) => reportRestoreDeliveryFailure(db, queueRepoInstance, failure, { unable: recoveryInability }),
           onRestoreDeliveryComplete: (receipt) => reportRestoreDeliveryFailure(db, queueRepoInstance, receipt, { completed: true, unable: recoveryInability }),
           onRestoreUptakeUnknown: (unknown) => reportRestoreUptakeUnknown(db, queueRepoInstance, unknown, recoveryInability),
+          onRestoreUptakeSettled: (settled) => settleRestoreUptakeNotice(queueRepoInstance, settled),
           // #3688: a cancel, a new attempt or a replaced occupant settles the notices its debt opened.
           onCompactionDebtEnded: (ended) => settleCompactionNotices(queueRepoInstance, ended),
           terminalPolicies: new TerminalPolicyStore(db),
@@ -3638,6 +3648,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   deps.compactionEnforcer = compactionEnforcer;
   // #3688: a removed seat's open compaction notices close; nothing is left to deliver to or take up their steps.
   wireCompactionNoticeSeatRemoval(eventBus, queueRepoInstance, seatNameCarried(db));
+  // A person's accept on a context repair's Needs you card applies it, whichever surface it was answered on.
+  {
+    const { wireContextRepairAnswers, daemonCheckDeps } = await import("./domain/context-check-service.js");
+    wireContextRepairAnswers(eventBus, queueRepoInstance, () => daemonCheckDeps(db, contextPackLibrary));
+  }
   const { PiCompactionService } = await import("./domain/pi-compaction-service.js");
   const { PiCompactionRequestStore } = await import("./domain/pi-compaction-request-store.js");
   if (sessionTransport) deps.piCompactionService = new PiCompactionService({

@@ -3,8 +3,8 @@
 // agent decision isn't the person's answer. Another machine's item isn't recorded yet: Core's `act`, which keeps a record
 // from retention, needs the source row on this machine (a named v1 gap).
 import { writeRecord, invalidateDecisions } from "./decisions.mjs";
-import { askerArea } from "./decision-area.mjs";
-import { oneLine, proposalOf, REACH, reachScope, areaKey } from "./decision-record.mjs";
+import { askReach } from "./decision-area.mjs";
+import { oneLine, proposalOf, reachScope, areaKey } from "./decision-record.mjs";
 // ONE title rule for the card's "Saves as" and the record (a pure module, importable from both sides).
 import { savedTitle, subjectOf, decisionText } from "../../../web/places/needs/decision-title.mjs";
 
@@ -31,13 +31,19 @@ export async function recordFromAnswer(daemon, { it, choices, text, edit, person
   // The asker: the row's sender when it's a seat (not a person's own @external address).
   const addr = typeof it.from?.address === "string" ? it.from.address : "";
   const asker = /^[A-Za-z0-9][\w.-]*@[A-Za-z0-9][\w.-]*$/.test(addr) && !addr.endsWith("@external") ? addr : undefined;
-  // An ask with no work tags of its own was asked from the asker's open work (decision-area.mjs), as the card showed it.
+  // The area and its reaches come from askReach, the function Needs you's card reads them from (the names route), so the save never
+  // keeps a reach the person wasn't shown: the ask's own project or mission (a kernel's asks carry a mission and no project), else the
+  // asker's open work (decision-area.mjs), else none.
   const own = { project: it.project ?? undefined, mission: it.mission ?? undefined, slice: it.mission ? it.slice ?? undefined : undefined };
-  const area = own.project || !asker ? own : (await askerArea(daemon, asker, now)) ?? own;
-  // Never save a reach the person wasn't shown. With no work area (no project), a Standing decision reaches the asker's whole
-  // rig; the card shows that and sends reach 'rig'. Without that acknowledgement it's saved one-time.
-  const kind = asked === "standing" && !area.project && edit?.reach !== "rig" ? "one-time" : asked;
-  const scope = reachScope(area, kind === "standing" ? (REACH.includes(edit?.reach) ? edit.reach : "mission") : "slice");
+  const rf = await askReach(daemon, { ...own, asker }, now);
+  const area = rf.area ?? own;
+  // With no area, a Standing decision reaches the asker's whole rig; the card shows that and sends reach 'rig'. Without that
+  // acknowledgement it's saved one-time. A reach the card didn't offer gets the card's default (the mission, else the project).
+  // Standing only with the reach the card showed (it sends the level on its "Applies to" line, or 'rig'): a card that showed no line
+  // sends none, and its Decide's own read may name an area the person never saw, so that's saved one-time (fail narrow). An asker whose
+  // rows couldn't be read gives no reach at all, so the answer is one-time whatever the card sent.
+  const kind = asked === "standing" && (rf.unread || !edit?.reach || (!rf.area && edit.reach !== "rig")) ? "one-time" : asked;
+  const scope = reachScope(area, kind === "standing" ? (rf.reaches.includes(edit?.reach) ? edit.reach : rf.reach) : "slice");
   invalidateDecisions();   // the next read shows it (and again after the write)
   const written = await writeRecord(daemon, {
     title, decision: decision.slice(0, 600), reason: oneLine(edit?.reason ?? "").slice(0, 600), kind,

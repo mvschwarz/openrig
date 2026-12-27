@@ -257,6 +257,15 @@ export function makeQueuePorts(
   queueRepo: QueueRepository,
   opts: { loadHumanRegistry?: () => LoadResult; sharedChannels?: () => ReadonlyArray<{ address: string }> } = {},
 ): InboundQueuePort & OutboundQueuePort & { listOpenAsks(filter: AlertFilterOpts): Promise<OpenAskEpisode[]> } {
+  /** The rows a listing covers, read as one batch (one select, one projection) rather than one getById each: each
+   *  getById ran the listing projection on its one row, so thousands of open rows to a person paid its reads that many
+   *  times. A queue without getByIds reads them one by one, as before. */
+  const readRows = (qitemIds: string[]): ((qitemId: string) => RepoQueueItem | null) => {
+    if (qitemIds.length === 0) return () => null;
+    if (typeof queueRepo.getByIds !== "function") return (qitemId) => queueRepo.getById(qitemId, { waiting: false });
+    const rows = queueRepo.getByIds(qitemIds, { waiting: false });
+    return (qitemId) => rows.get(qitemId) ?? null;
+  };
   /** Each active row's current owner-notification episode, projected to its person or shared channel. Posted episodes
    *  are skipped unless asked for (the alert sweep never wants them). Null when nobody is registered.
    *
@@ -272,8 +281,9 @@ export function makeQueuePorts(
     // A person with no connector binding is reached in the Feed and Steering only, so nothing posts for them.
     const slackPeople = people.filter((person) => person.connectorBindings.length > 0);
     const episodes = queueRepo.transitionLog.activeOwnerNotificationEpisodes(includePosted);
+    const rowOf = readRows(episodes.map(({ qitemId }) => qitemId));
     return episodes.flatMap(({ qitemId, transition, posted }) => {
-      const row = queueRepo.getById(qitemId, { waiting: false });
+      const row = rowOf(qitemId);
       if (!row) return [];
       const item = project(row, transition, slackPeople, channels);
       if (item?.sharedChannel && queueRepo.isBoundLateAnswerDelivery(qitemId)) return [];
@@ -304,6 +314,11 @@ export function makeQueuePorts(
     const content = receipt?.transitionNote?.split(/\s+/).find((field) => field.startsWith("content="))?.slice("content=".length);
     return content && content === askContentKey(item) ? { askedAt: transition.ts } : null;
   };
+  /** A listing's row reads share one registry load, however many rows it covers. Each row's read (getById) otherwise
+   *  loads it again from its files, so a backlog of thousands of open rows to a person held the daemon's one thread for
+   *  that many registry loads. */
+  const onePass = <T>(run: () => Promise<T>): Promise<T> =>
+    typeof queueRepo.withMemoizedHumanRegistry === "function" ? queueRepo.withMemoizedHumanRegistry(run) : run();
   /** #4401: rows their sender closed before they were posted, still owed to their person as closed notices. */
   const closedNotices = (): QueueItem[] => {
     const people = registeredPeople((opts.loadHumanRegistry ?? (() => loadHumanRegistry()))());
@@ -311,8 +326,10 @@ export function makeQueuePorts(
     const channels = (opts.sharedChannels ?? (() => sharedChannelAddresses()))();
     const slackPeople = people.filter((person) => person.connectorBindings.length > 0);
     const since = new Date(Date.now() - CLOSED_NOTICE_WINDOW_MS).toISOString();
-    return queueRepo.transitionLog.senderClosedUnpostedEpisodes(since).flatMap(({ qitemId, transition, closing }) => {
-      const row = queueRepo.getById(qitemId, { waiting: false });
+    const closed = queueRepo.transitionLog.senderClosedUnpostedEpisodes(since);
+    const rowOf = readRows(closed.map(({ qitemId }) => qitemId));
+    return closed.flatMap(({ qitemId, transition, closing }) => {
+      const row = rowOf(qitemId);
       if (!row) return [];
       // The person's own answer on the row is theirs: such a row was never only a sender's close.
       if (queueRepo.getHumanAnswer(qitemId, row.destinationSession)) return [];
@@ -363,13 +380,13 @@ export function makeQueuePorts(
       return (created as unknown as { qitemId: string }).qitemId;
     },
     async listHumanAlerts(filter: AlertFilterOpts): Promise<QueueItem[]> {
-      return filterHumanAlerts([...(currentEpisodes(false) ?? []).map(({ item }) => item), ...closedNotices()], filter);
+      return onePass(async () => filterHumanAlerts([...(currentEpisodes(false) ?? []).map(({ item }) => item), ...closedNotices()], filter));
     },
     /** Every open ask (a human-required episode, posted or not, at any level), each marked posted and eligible. */
     async listOpenAsks(filter: AlertFilterOpts): Promise<OpenAskEpisode[]> {
-      return (currentEpisodes(true) ?? [])
+      return onePass(async () => (currentEpisodes(true) ?? [])
         .filter(({ item }) => item.ownerNotificationKind === "human-required")
-        .map(({ item, posted }) => ({ item, posted, eligible: filterHumanAlerts([item], filter).length === 1 }));
+        .map(({ item, posted }) => ({ item, posted, eligible: filterHumanAlerts([item], filter).length === 1 })));
     },
   };
 }

@@ -16,6 +16,7 @@ import {
   type LifecycleDeps, daemonStatusGuard } from "../daemon-lifecycle.js";
 import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
+import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice, type AttentionCheck } from "../seat-attention.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 
@@ -35,6 +36,7 @@ interface PlanPreviewNode {
   logicalId: string;
   intendedAction: string;
   reason?: string;
+  restoreCommand?: string;
   // OPR.0.4.3.20 FR-6 — per-seat token truth on the wire (rig start's picker
   // only aggregates intendedAction; `rig up --plan` renders these per seat).
   tokenState?: "present" | "missing" | "stale" | "unverified";
@@ -323,6 +325,14 @@ ever run). Left-out rigs don't change the exit code.
       // Restoring an existing kernel a reboot left down: before that restore existed the kernel read
       // `skipped` here and start went on to the other rigs, so it still does, saying what it saw.
       let kernelRestore: { state: "restoring" | "failed"; kernelState: string | null; detail: string | null } | undefined;
+      // #5275: a kernel that failed with its Claude sign-in unconfirmed has each Claude seat checked. Its detail drops the advice to
+      // continue a seat whose sign-in failed, and the seat lines printed after it give that seat's one recovery, the fresh launch.
+      const failedSignIn = async (): Promise<{ detail: string; lines: string[] }> => {
+        const check = kernelResult.signInUnconfirmed ? await checkKernelAttention(client) : null;
+        const detail = kernelResult.detail ? withoutContinueAdvice(kernelResult.detail, check?.signIn?.signedOut ?? []) : "";
+        return { detail: detail || "none",
+          lines: check ? [`  ${kernelResult.signInUnconfirmed}`, ...attentionLines(check, "pane").map(line => `  ${line}`)] : [] };
+      };
       if (!kernelResult.ok && kernelResult.entrance) {
         // OPENRIG_URL's entrance (a sign-in door) stopped the wait, so this says nothing about the kernel: name the entrance. It comes
         // first, since a restore an earlier poll read is no longer known.
@@ -334,7 +344,10 @@ ever run). Left-out rigs don't change the exit code.
         const failed = kernelResult.existingRestore === "finished" || kernelResult.kernelState === "bootstrap_failed";
         kernelRestore = { state: failed ? "failed" : "restoring", kernelState: kernelResult.kernelState, detail: kernelResult.detail };
         if (failed) {
-          console.error(`Kernel restore did not bring the kernel up: state=${kernelResult.kernelState ?? "unknown"}, detail=${kernelResult.detail ?? "none"}`);
+          const { detail, lines } = await failedSignIn();
+          kernelRestore.detail = detail === "none" ? null : detail;
+          console.error(`Kernel restore did not bring the kernel up: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
+          for (const line of lines) console.error(line);
           console.error("Recover it with: rig up kernel --existing");
           process.exitCode = 1;
         } else if (!opts.json) {
@@ -348,14 +361,30 @@ ever run). Left-out rigs don't change the exit code.
           if (!opts.json) console.log(skippedKernelMessage(kernelResult.detail));
         } else {
           const terminalFailure = kernelStartupFailed(kernelResult.kernelState);
-          console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${kernelResult.detail ?? "none"}`);
+          const { detail, lines } = await failedSignIn();
+          console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
+          for (const line of lines) console.error(line);
           console.error("Cannot proceed to rig restore without a working kernel.");
           console.error("Fix: resolve the kernel issue, then rerun: rig start");
           process.exitCode = 1;
           return;
         }
-      } else if (!opts.json) {
-        console.log("Kernel ready.");
+      }
+      // The kernel started Claude while its sign-in check couldn't decide: its seats having started doesn't show they can work. Each
+      // Claude seat is checked; the kernel reads as ready only once every one has answered a turn (--json: kernelSignIn).
+      let kernelSignIn: { claudeSignIn: "confirmed" | "unconfirmed"; note: string; attention: AttentionCheck } | undefined;
+      if (kernelResult.ok && kernelResult.signInUnconfirmed) {
+        const attention = await checkKernelAttention(client);
+        kernelSignIn = { claudeSignIn: kernelSignInConfirmed(attention.signIn) ? "confirmed" : "unconfirmed", note: kernelResult.signInUnconfirmed, attention };
+      }
+      if (kernelResult.ok && !opts.json) {
+        if (kernelSignIn?.claudeSignIn === "unconfirmed") {
+          console.log("Kernel started, but its Claude seats' sign-in isn't confirmed.");
+          console.log(`  ${kernelSignIn.note}`);
+        } else {
+          console.log("Kernel ready.");
+        }
+        for (const line of kernelSignIn ? attentionLines(kernelSignIn.attention, "pane") : []) console.log(`  ${line}`);
       }
 
       // Verify UI is actually serving before announcing the URL.
@@ -478,7 +507,7 @@ ever run). Left-out rigs don't change the exit code.
             restoredRigs: [],
             previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
             leftOut: leftOut.length > 0 ? leftOut : undefined,
-            kernelRestore,
+            kernelRestore, kernelSignIn,
           }));
         } else {
           const notRestored = leftOut.filter((entry) => !entry.neverLaunched).length;
@@ -528,7 +557,7 @@ ever run). Left-out rigs don't change the exit code.
           console.error("No TTY available. Use --last, --all, or --rigs <names> for headless mode.");
           if (opts.json) {
             console.log(JSON.stringify({ status: "started", candidates: candidates.map((c) => ({ rigName: c.rigName, lifecycleState: c.lifecycleState })), restoredRigs: [],
-              leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore }));
+              leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore, kernelSignIn }));
           }
           process.exitCode = 1;
           return;
@@ -570,7 +599,7 @@ ever run). Left-out rigs don't change the exit code.
             restoredRigs: [],
             previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
             leftOut: leftOut.length > 0 ? leftOut : undefined,
-            kernelRestore,
+            kernelRestore, kernelSignIn,
           }));
         }
         if (lastOnly && previewErrors.length > 0) process.exitCode = 1;
@@ -585,8 +614,9 @@ ever run). Left-out rigs don't change the exit code.
         const error = `${message} No selected rigs were restored.`;
         console.error(error);
         if (opts.json) console.log(JSON.stringify({ status: "started_with_errors", error, restoredRigs: [], previewErrors,
-          leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore,
-          kernelStatus: { state: kernelResult.kernelState, detail: kernelResult.detail } }));
+          leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore, kernelSignIn,
+          // A failed kernel restore's detail is the one failedSignIn already took the sign-in failure's continue advice out of.
+          kernelStatus: { state: kernelResult.kernelState, detail: kernelRestore ? kernelRestore.detail : kernelResult.detail } }));
         process.exitCode = 1;
       };
       for (const ref of opts.fresh ?? []) {
@@ -639,7 +669,7 @@ ever run). Left-out rigs don't change the exit code.
       // ---- PHASE 5: restore each selected rig via id-based route (compose slice-02 path) ----
       if (!opts.json) console.log(`\nRestoring ${selectedCandidates.length} rig(s)...\n`);
 
-      const results: Array<{ rigId: string; rigName: string; status: string; nodes: Array<{ logicalId: string; status: string; error?: string }>; error?: string; warnings?: string[]; freshRequestedNotApplied?: string[]; freshOutcomeUnknown?: string[]; followUpFailures?: Array<{ logicalId: string; error: string }> }> = new Array(selectedCandidates.length);
+      const results: Array<{ rigId: string; rigName: string; status: string; nodes: Array<{ logicalId: string; status: string; error?: string }>; keptDown?: unknown; error?: string; warnings?: string[]; freshRequestedNotApplied?: string[]; freshOutcomeUnknown?: string[]; followUpFailures?: Array<{ logicalId: string; error: string }> }> = new Array(selectedCandidates.length);
       // Prompts may not overlap even when restores do. Release the next prompt on every exit path.
       let promptTail = Promise.resolve();
       const serializePrompt = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -688,6 +718,7 @@ ever run). Left-out rigs don't change the exit code.
             const requested = freshByRig.get(rigId) ?? [];
             const preLaunchRefusal = code === "pre_restore_validation_failed" || code === "rig_not_stopped";
             const restoreWarnings = (res.data["warnings"] as string[] | undefined) ?? [];
+            const keptDownSeats = res.data["keptDown"];
             await serializePrompt(async () => { if (code === "pre_restore_validation_failed") {
               console.error(`  ${rigLabel}: restore blocked (pre-validation failed)`);
               const blockers = (res.data["blockers"] as Array<{ message: string; remediation: string }>) ?? [];
@@ -701,10 +732,19 @@ ever run). Left-out rigs don't change the exit code.
             if (!opts.json) {
               for (const id of requested) console.log(preLaunchRefusal
                 ? `    ${id}: fresh requested, not applied.` : `    ${id}: fresh outcome unknown; inspect the rig before retrying.`);
+              if (Array.isArray(keptDownSeats)) {
+                for (const seat of keptDownSeats as Array<{ logicalId?: string; reason?: string; restoreCommand?: string }>) {
+                  if (!seat?.logicalId) continue;
+                  const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
+                  const cmd = code !== "service_boot_failed" && seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+                  console.log(`    ${seat.logicalId}${reason}${cmd}`);
+                }
+              }
               for (const warning of restoreWarnings) console.log(`    Warning: ${warning}`);
             } });
             results[index] = { rigId, rigName, status: code ?? "error", error: errorText, nodes: [], ...(requested.length ? preLaunchRefusal
               ? { freshRequestedNotApplied: requested } : { freshOutcomeUnknown: requested } : {}),
+              ...(keptDownSeats !== undefined ? { keptDown: keptDownSeats } : {}),
               ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}) };
             return;
           }
@@ -729,6 +769,7 @@ ever run). Left-out rigs don't change the exit code.
           }
 
           const confirmed: (typeof results)[number] = { rigId, rigName, status: rigResult ?? resStatus, nodes, ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}),
+            ...(res.data["keptDown"] !== undefined ? { keptDown: res.data["keptDown"] } : {}),
             ...(notApplied.length ? { freshRequestedNotApplied: notApplied } : {}) };
           results[index] = confirmed;
           // Handle the awaiting-decision ASK (compose the slice-02 TTY flow). A seat with no saved startup context can't be
@@ -808,7 +849,7 @@ ever run). Left-out rigs don't change the exit code.
           restoredRigs: results,
           previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
           leftOut: leftOut.length > 0 ? leftOut : undefined,
-          kernelRestore,
+          kernelRestore, kernelSignIn,
           warnings: warnings.length > 0 ? warnings : undefined,
           skippedFresh: skippedFresh.length ? skippedFresh : undefined,
         }));
@@ -835,17 +876,19 @@ function keptDownEntry(c: StartCandidate): { rigName: string; restoreCommand: st
   return { rigName: c.rigName, restoreCommand: restoreCommand(c) };
 }
 
-/** The kept-down reason restore gives a drained pool agent; any other kept-down seat was stopped before its first start. */
+/** The kept-down reason restore gives a drained pool agent. */
 const DRAINED_POOL_REASON = "drained pool agent, not started";
 
 /** What restore keeps down, by reason: drained pool agents, and seats stopped before their first start. */
 function keptDownText(nodes: PlanPreviewNode[]): string {
   const kept = nodes.filter((n) => n.intendedAction === "kept-down");
   const pool = kept.filter((n) => n.reason === DRAINED_POOL_REASON).length;
-  const stopped = kept.length - pool;
+  const stoppedAfterStart = kept.filter((n) => n.restoreCommand).length;
+  const stopped = kept.length - pool - stoppedAfterStart;
   return [
     ...(pool ? [`${pool} pool ${pool === 1 ? "agent" : "agents"} kept down`] : []),
     ...(stopped ? [`${stopped} ${stopped === 1 ? "seat" : "seats"} stopped before first start, kept down`] : []),
+    ...(stoppedAfterStart ? [`${stoppedAfterStart} deliberately stopped ${stoppedAfterStart === 1 ? "seat" : "seats"}, kept down`] : []),
   ].join("; ");
 }
 

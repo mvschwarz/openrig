@@ -71,6 +71,8 @@ export function reduceExecution(/** @type {any} */ row) {
       id: str(l.slice_id), dir: str(l.dir), wave: known(care?.build_wave) ? care.build_wave : null, reviewModel: known(care?.review_model) ? care.review_model : null,
       dial: known(care?.planning_dial) ? care.planning_dial : null, outcomeKnown: !!f.readiness?.configured, state: f.state, mark: MARK[f.state] ?? "○", problem: f.problem, next: f.next,
       owners: [...new Set(work.map((/** @type {any} */ w) => String(w.seat ?? "").split("@")[0]).filter(Boolean))],
+      // Their seats too, so the page can name two owners with one short name apart (Live's one rule), as its slice table does.
+      ownerSeats: [...new Set(work.map((/** @type {any} */ w) => String(w.seat ?? "")).filter(Boolean))],
       planned: (seq?.planned_owners ?? []).map((/** @type {any} */ p) => `${p.component}: ${String(p.owner).split("@")[0]}`),
       after: Array.isArray(seq?.depends_on) ? seq.depends_on : null, afterBasis: Array.isArray(seq?.depends_on) ? null : str(seq?.next_up_basis),
       work: work.slice(0, 5).map((/** @type {any} */ w) => ({ id: str(w.qitem_id), summary: str(w.summary), state: str(w.state) ?? str(w.pickup?.state), seat: String(w.seat ?? "").split("@")[0] || null })),

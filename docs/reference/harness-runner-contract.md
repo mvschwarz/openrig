@@ -425,6 +425,75 @@ Pi never clears queued words for managed cancellation. Unknown or person-owned n
 
 ## 7. Permissions: a person answers, and the default is permit
 
+### Optional fail-closed runner policy (agy example)
+
+The updated [agy runner example](community-harness-examples/agy/openrig-agy-runner.mjs) supports an opt-in policy on the
+existing permission-request endpoint. It checks only callbacks the agent emits; it does not make every tool ask for
+permission. Select it in that member's existing, persisted `env:` block in `rig.yaml`:
+
+```yaml
+env:
+  RUNNER_PERMISSION_POLICY: >-
+    {"version":1,"rules":[
+      {"effect":"allow","kind":"execute","rawInput":{"command":"printf policy-ok","cwd":"/fixture"}},
+      {"effect":"deny","kind":"execute","rawInput":{"command":"printf blocked","cwd":"/fixture"}}
+    ]}
+```
+
+This is an example of **synthetic input**, not a promise that an agy version uses these operand names. Inspect the
+structured input that your agent actually supplies before authoring a rule. The policy is JSON, version 1, with a
+`rules` array. Each rule has exactly `effect` (`allow` or `deny`), an ACP `kind`, and the complete non-null `rawInput`
+JSON value. Objects match without regard to key order; arrays, strings and all operands match exactly. Extra or
+missing operands do not match. Deny wins over allow; unmatched input is refused. There are no patterns, command
+parsing, title matching, path expansion or path canonicalization. The default fallback cannot be changed to allow.
+Unknown policy fields, malformed JSON and missing structured input are refused.
+
+Apply the member environment through the ordinary rig workflow and relaunch the runner to change its selection.
+The daemon reads the saved effective seat environment; a request cannot choose its own server policy. The runner
+knows the selected mode **before** making a network request and sends a SHA-256 digest of its launch-time policy.
+In this selected runner mode, only a successful policy grant acknowledging the same digest is recognized. Different
+selections (including after a policy edit), an older daemon, an unavailable endpoint, a failed response or an unknown
+answer refuse. If an older daemon creates a human ask, the runner attempts to withdraw it before refusing and reports
+an unconfirmed withdrawal. Removing the selection and relaunching returns to the ordinary answered path. An inherited
+selection with no matching saved server selection refuses too. Use this updated runner, not an older copy that
+ignores the mode.
+
+Blanket `--deny` is checked before policy evaluation or predecessor cleanup. A selected policy answers every
+request itself: no person is asked, even if `rig seat set-permissions-to` names one. Only policy decisions and
+the ordinary path that opens an ask retire pending asks from an earlier seat generation; an unselected default
+permit leaves those asks unchanged.
+
+When the daemon has a saved policy, absent or mismatched request digests are refused using the existing
+`denied_by_seat` response, which older unselected agy and dsh examples already treat as a refusal. Policy refusals also
+carry `refusalSource: "policy"`; the selected agy runner uses its offered once rejection and displays the daemon's
+reason. Blanket `--deny` does not carry that marker and keeps its existing cancellation behavior. This compatibility
+does not change an unselected runner's
+ordinary endpoint-outage fallback. Successful policy grants use the existing best-effort, idempotent stream permit
+record with the policy digest; raw tool input is not recorded there.
+
+The runner retains `kind` and `rawInput` from ACP v1 `tool_call` and `tool_call_update` notifications and the permission
+request's own patch, keyed by `toolCallId` in the current turn. A provided field replaces its old value; omitted/null
+input retains it. It never borrows another call's or an earlier turn's input. Duplicate initial call identities are
+ambiguous and refused. Input changed while the daemon was deciding cannot receive that earlier grant, even if a later
+patch restores the original kind and input. Unchanged content, metadata-only changes and null patches retain the grant.
+
+A matching allow uses only one unambiguous offered `allow_once`; `allow_always` is never an automatic substitute.
+A policy refusal uses an unambiguous offered `reject_once`, or ACP `cancelled` when none is available, and holds the
+seat at needs input until the next prompt. It never chooses `reject_always`. Existing blanket `--deny` takes priority
+and retains its cancelled/needs-input behavior. Native permission hooks and seats without the selection keep their
+current behavior. The plain agy terminal launcher and other runners do not implement this policy mode.
+
+**Boundary:** this checks only permission requests the agent sends to the runner, using the inputs it reports. It
+does not constrain tools run without asking, verify the agent's account of its execution, resolve filesystem aliases,
+or provide process isolation. Use a separate isolation layer where that is needed. Protocol-fixture tests prove
+transport and decisions, not every native tool's permission behavior.
+
+In a native check with agy 1.5.25 using its subscription login, an exact permitted shell write created its marker;
+a selected-policy command was refused when the permission endpoint was unavailable and created no marker. The agent
+ended its refused turn without retrying, and a new plain prompt received a response. An in-workspace `read_file`
+operation returned a synthetic canary without emitting a permission callback. Read refusal was therefore not
+qualified: this mode is not general read enforcement, including for paths named in a deny rule.
+
 ### The first version: refuse every request (history; still what `--deny` does)
 
 - **Refuse at once:** answer every permission request immediately with a refusal (for ACP,
@@ -487,8 +556,11 @@ that runs without asking gains no approval step. Ordinary conversation and `rig 
   answer, the question and the options, and the person is told once who decides and in what recorded state.
 - **The runner keeps reading `pending`.** The agent decides with `rig seat decide-permission <askId> --option <id>
   --reason "…"` (`POST <base>/api/activity/permission-requests/<askId>/decide` with `{"optionId", "reason"}`).
-  - A team seat named as `agents.operator_session` runs it with no prompt. Any other team Claude seat asks its person
-    first, so a seat can't approve its own waiting tool call.
+  - A team seat named as `agents.operator_session` runs it with no prompt. Any other team Claude Code seat asks its
+    person first, so that seat's `rig seat decide-permission` doesn't approve its own waiting tool call without its
+    person. That ask covers only a team Claude Code seat's `rig seat decide-permission` command: a kernel seat or a
+    Codex seat runs it with no ask from OpenRig, and the route itself (over HTTP, or the `rig_seat_decide_permission`
+    MCP tool) doesn't check who is calling. The decision records who decided.
   - It accepts only an option the agent offered.
   - It records an agent's decision: who decided, why, and the person's words.
   - A request that's no longer pending comes back as it is, and nothing is written.
@@ -559,6 +631,8 @@ that runs without asking gains no approval step. Ordinary conversation and `rig 
    `POST <base>/api/activity/permission-requests/<askId>/withdraw` with
    `{"reason": "turn_cancelled" | "turn_ended" | "exited"}`.
    - A later answer isn't sent.
+   - A `withdrawn` response's `approvalWorkClosed` says whether this host also closed the routed approval work.
+     `false` means the handoff could not be followed; absence on an older daemon leaves that closure unconfirmed.
    - A relaunch makes the earlier occupant's open requests stale on its own.
 
 **Refusals, at submit or while reading.** One rule covers both. Cancel only a request that certainly isn't the current
@@ -567,7 +641,7 @@ answer. Only the seat's opt-in refuses and holds attention.
 
 | Code | Status | Meaning | The runner |
 |---|---|---|---|
-| `denied_by_seat` | 409 | The seat's operator opted in to refusal (`--deny`). | refuses and holds attention |
+| `denied_by_seat` | 409 | Blanket `--deny`, or a policy refusal marked `refusalSource: "policy"`. | refuses and holds attention; a selected agy policy uses an offered `reject_once` |
 | `options_unsupported` | 422 | No one can be asked, and the agent offered no allow option to permit. | refuses and holds attention |
 | `stale_generation` | 409 | With the activity token: the post isn't from the seat's current occupant. | answers `cancelled` |
 | `activity_grant_wrong_seat` | 403 | The grant speaks for another seat. | answers `cancelled` |

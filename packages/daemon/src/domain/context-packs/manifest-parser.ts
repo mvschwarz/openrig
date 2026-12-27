@@ -10,10 +10,9 @@ import {
   ATOM_PRIORITIES,
   ATOM_PURPOSES,
   ATOM_REGIONS,
-  ATOM_RUNTIMES,
   ATOM_SITUATIONS,
   ATOM_TAXONOMIES,
-  CONTEXT_PROFILE_RUNTIMES,
+  isContextProfileRuntime,
   CONTEXT_PROFILE_SOURCES,
   TAXONOMY_TEACHING,
   ContextPackError,
@@ -281,7 +280,10 @@ function parseAtoms(raw: unknown, files: ContextPackManifestFile[], sourcePath: 
     const taxonomy = enumField(a["taxonomy"], ATOM_TAXONOMIES, "taxonomy", sourcePath, i);
     const purpose = enumField(a["purpose"], ATOM_PURPOSES, "purpose", sourcePath, i);
     const priority = enumField(a["priority"], ATOM_PRIORITIES, "priority", sourcePath, i);
-    const runtime = a["runtime"] === undefined ? "any" : enumField(a["runtime"], ATOM_RUNTIMES, "runtime", sourcePath, i);
+    const runtime = a["runtime"] === undefined ? "any" : a["runtime"];
+    if (runtime !== "any" && !isContextProfileRuntime(runtime)) {
+      throw atomError(sourcePath, i, `'runtime' must name a built-in profile runtime, community harness, or any (got: ${JSON.stringify(runtime)})`);
+    }
     if (a["profile_only"] !== undefined && typeof a["profile_only"] !== "boolean") {
       throw atomError(sourcePath, i, `'profile_only' must be a boolean when present (got: ${JSON.stringify(a["profile_only"])})`);
     }
@@ -475,9 +477,14 @@ function parseProfiles(raw: unknown, atoms: ContextPackAtom[], sourcePath: strin
 
     const runtimesRaw = profile["runtimes"];
     if (!Array.isArray(runtimesRaw) || runtimesRaw.length === 0) {
-      throw profileError(sourcePath, i, `'runtimes' must be a non-empty array of ${CONTEXT_PROFILE_RUNTIMES.join(" | ")}`);
+      throw profileError(sourcePath, i, "'runtimes' must be a non-empty array of built-in profile runtime or community harness names");
     }
-    const runtimes = runtimesRaw.map((value) => profileEnumField(value, CONTEXT_PROFILE_RUNTIMES, "runtimes", sourcePath, i));
+    const runtimes = runtimesRaw.map((value: unknown) => {
+      if (!isContextProfileRuntime(value)) {
+        throw profileError(sourcePath, i, `'runtimes' must name built-in profile runtimes or community harnesses (got: ${JSON.stringify(value)})`);
+      }
+      return value;
+    });
     if (new Set(runtimes).size !== runtimes.length) throw profileError(sourcePath, i, "'runtimes' must not repeat values");
 
     const phasesRaw = profile["phases"];

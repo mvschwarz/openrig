@@ -398,6 +398,13 @@ Neither is a Google-supported integration.
 
 ### The runner: `agy.yaml` and `openrig-agy-runner.mjs`
 
+For optional automatic per-request decisions, see the runner contract's
+[fail-closed policy](harness-runner-contract.md#optional-fail-closed-runner-policy-agy-example). It uses the member's
+saved environment and the updated example runner. It enforces only permission callbacks; it does not force tools to
+ask. A native agy 1.5.25 check exercised an allowed write, offline command refusal and plain continuation, while an
+in-workspace file read ran without asking. See the contract for that scope and its limits. The older native runs
+below predate that policy and do not qualify it.
+
 - **What one run checked,** with agy 1.5.13, a Gemini API key and Gemini 4 Neon High, on OpenRig 0.7.20:
   - idle and working;
   - the model line in `rig ps`, `gemini-4-neon-high`, reported by the runner;

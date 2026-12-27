@@ -89,10 +89,24 @@ function teamPressAllow(): string[] {
     .flatMap(at => PRESS_OPERATIONS.flatMap(operation => [`Bash(node ${at} ${operation})`, `Bash(node ${at} ${operation} *)`]));
 }
 
-/** The team default's Claude allowances: the shared list, then the Press writer's operations. The team's roster file comes with
+/** The decisions reader's own commands, so a team seat reads the person's decisions for its work before acting or asking, and cites
+ *  the one it acts on, without stopping for a prompt: the bundled script bare (the list), with --json, `show <id>` and `cite <id> <row>`,
+ *  by the vendored plugin's absolute path, as the decisions skill runs them. Exactly these, never node itself or a wildcard command.
+ *  None when the skill isn't vendored, or when the path holds a character that would change the rule's meaning. */
+function teamDecisionsAllow(): string[] {
+  const plugin = vendoredCorePluginDir();
+  const script = plugin && path.join(plugin, "skills", "decisions", "scripts", "decisions.mjs");
+  if (!script || !existsSync(script)) return [];
+  let real = script;
+  try { real = realpathSync(script); } catch { /* the path as vendored */ }
+  return [...new Set([script, real])].filter(at => !/[\s*()]/.test(at))
+    .flatMap(at => [`Bash(node ${at})`, `Bash(node ${at} --json)`, `Bash(node ${at} show *)`, `Bash(node ${at} cite *)`]);
+}
+
+/** The team default's Claude allowances: the shared list, then the Press writer's operations, then the decisions reader's. The team's roster file comes with
  *  the launch itself (teamRosterEditRules), which replaced this line's earlier roster-folder rule. */
 export function teamClaudeAllow(): string[] {
-  return [...TEAM_CLAUDE_ALLOW, ...teamPressAllow()];
+  return [...TEAM_CLAUDE_ALLOW, ...teamPressAllow(), ...teamDecisionsAllow()];
 }
 
 /** Selects a built-in hook policy; keeps native allow/ask settings when the optional hook is absent. */
