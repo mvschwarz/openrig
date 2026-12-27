@@ -36,6 +36,7 @@ test("lined facts and the select: a rule under each fact; the select 30px on the
 test("forced colours: the new parts keep their edges, and only in the final block", () => {
   const fc = css.slice(css.lastIndexOf("@media (forced-colors: active) {"));
   assert.equal(css.indexOf("@media (forced-colors: active) {"), css.lastIndexOf("@media (forced-colors: active) {"), "one block");
+  assert.match(fc, /\.or-cbox \{ outline: 1px solid CanvasText;[^}]*\} \.or-cbox:focus-within \{ outline: 2px solid Highlight;/, "the chat box's edge and focus are outlines, as its shadows are dropped (1.35.3)");
   for (const s of [".or-select", ".or-msg.me .or-msg-text", ".or-composer { border-top", ".or-kv.lined > :is(dt, dd) { border-bottom"]) assert.ok(fc.includes(s), s);
 });
 
