@@ -69,6 +69,16 @@ const markOf = (q, now, lateMs) => (q.st === "done" ? "done" : onHold(q, now) ? 
 const VIEWS = ["work", "rows", "board", "diagram", "agents"];
 /** Whether Work is shown Live here. @param {any} r */
 export const isLive = (r) => r?.live === true;
+/** Live's fresh reads of one thing (a list, a roster, a plan), numbered: each answer is applied when it arrives, unless a later read of
+ *  the same thing was applied already. read() gives the usable answer or null. @param {AbortSignal} signal */
+export function newest(signal) {
+  let asked = 0, applied = 0;
+  return async (/** @type {() => any} */ read, /** @type {(v: any) => void} */ apply) => {
+    const n = ++asked, v = await Promise.resolve().then(read).catch(() => null);
+    if (signal.aborted || !v || n < applied) return;
+    applied = n; apply(v);
+  };
+}
 /** The view a project (Rows by default) or a mission (Board by default) is shown in. @param {any} r */
 export const viewOf = (r) => (VIEWS.includes(r?.as) ? r.as : defaultView(r));
 /** A level's own view: the workspace's Work, a project's Rows, a mission's Board. @param {any} r */

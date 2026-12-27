@@ -6,7 +6,7 @@
 // draw into the same element updates only what changed (the sidebar redraws as each read answers).
 import { liveClient, aboutItem } from "../../live.mjs";
 import { liveMain } from "./live.mjs";
-import { runLevel, isLive, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
+import { runLevel, isLive, newest, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
 import { SIDEBAR_KINDS, sidebarPeek } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice and an agent
 import { lastUpdated } from "../../shell/times.mjs";
 import { html, nothing, render, trusted, mount, appIcon, live } from "../../shell/tpl.mjs";
@@ -339,13 +339,10 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
   };
   const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
   // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the plan (it carries the
-  // mission's items) is read fresh once and with each reread, and painted in place. Only the newest read is applied.
-  let n = 0;
-  const reread = async () => {
-    const mine = ++n, p = await Promise.resolve(ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { signal, fresh: true })).catch(() => null);
-    if (signal.aborted || mine !== n) return;
-    if (p?.ok) { cur = p; if (last) paint(last.body, last.o); }
-  };
+  // mission's items) is read fresh once and with each reread, and painted in place, unless a later read was painted already.
+  const freshPlan = newest(signal);
+  const reread = () => freshPlan(() => ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { signal, fresh: true }).then((/** @type {any} */ p) => (p?.ok ? p : null)),
+    (p) => { cur = p; if (last) paint(last.body, last.o); });
   const run = runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }], reread });
   if (isLive(r)) void reread();
   return run;
@@ -1170,21 +1167,18 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A project, Calm or Live (live-work.mjs): its missions as Rows (or the Diagram, By agent), the level line and switches on top.
     const projectViews = viewsOf(r, stepsRecorded((planNow?.missions ?? []).filter((/** @type {any} */ m) => m.ok !== false && !m.ended && m.workshape !== "service")));
     // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the list and the roster are
-    // read fresh once, and with the plan at each reread, and drawn in place. Only the newest read is applied.
-    let n = 0;
-    const liveFresh = async (withPlan = false) => {
-      const mine = ++n, [l, ro, p] = await Promise.all([ctx.api(listUrl, { signal, fresh: true }), ctx.api("/api/studio/agents", { signal, fresh: true }),
-        withPlan ? askMissions(ctx, String(r.project), {}, { signal, fresh: true }) : null].map((x) => Promise.resolve(x).catch(() => null)));
-      if (signal.aborted || mine !== n) return;
-      if (l && l.ok !== false) { d = l; items = d.items ?? []; }
-      if (ro && ro.ok !== false) agents = agentsOf(ro);
-      if (p) planNow = p;
-      drawList();
+    // read fresh once and with each reread (the reread waits only on the plan, as before), and each answer is drawn in place when it
+    // arrives, unless a later read of the same thing was drawn already.
+    const fresh = { list: newest(signal), roster: newest(signal), plan: newest(signal) }, usable = (/** @type {any} */ x) => (x && x.ok !== false ? x : null);
+    const liveFresh = () => {
+      void fresh.list(() => ctx.api(listUrl, { signal, fresh: true }).then(usable), (l) => { d = l; items = d.items ?? []; drawList(); });
+      void fresh.roster(() => ctx.api("/api/studio/agents", { signal, fresh: true }).then(usable), (ro) => { agents = agentsOf(ro); drawList(); });
     };
     if (k === "project" && r.project) void runLevel(el, { r, ctx, signal, head: { at: 1, project: r.project, projectTitle: planNow?.title ?? "", views: projectViews }, missions: () => (planNow?.missions ?? []).map((/** @type {any} */ x) => ({ ...x, project: x.project ?? r.project ?? "" })),
-      paint: (body, o) => { lwBody = body; lwP = o; drawList(); }, reread: () => liveFresh(true) });
+      paint: (body, o) => { lwBody = body; lwP = o; drawList(); },
+      reread: () => { liveFresh(); return fresh.plan(() => askMissions(ctx, String(r.project), {}, { signal, fresh: true }), (p) => { planNow = p; drawList(); }); } });
     else drawList();
-    if (k === "project" && r.project && isLive(r)) void liveFresh();
+    if (k === "project" && r.project && isLive(r)) liveFresh();
     globalThis.document?.addEventListener?.("work-find", drawList, { signal });
     if (ts) drawTrust(ts, ctx, signal).catch(() => {});
     if (latestRead) { const x = await latestRead; if (signal.aborted) return; latestTpl = latest(x, ctx, { fleet }); drawList(); }

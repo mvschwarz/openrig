@@ -1,11 +1,12 @@
 // Work's Live isn't redrawn by the shell (#5589: it keeps the feed's scroll), and that redraw was what applied the page cache's newer
 // answers. Live draws at once from the cache, then reads fresh once and draws in place: at project level the list (with its notes) and
-// the roster, at mission level the plan (it carries the mission's items, as the host's does). Calm keeps the shell's redraw and reads no
-// more than before. Invented names only.
+// the roster, at mission level the plan (it carries the mission's items, as the host's does). Each answer is drawn when it arrives,
+// unless a later read of the same thing was drawn already. Calm keeps the shell's redraw and reads no more than before. Invented names only.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { toHtml } from "./browser/tpl-string.mjs";
 import workPlace from "../web/places/work/index.mjs";
+import { newest } from "../web/places/work/live-work.mjs";
 
 // A stand-in document for the whole file (Live's timers can still run a moment after a page's signal is aborted): each element keeps
 // what was last drawn into it.
@@ -19,7 +20,8 @@ const item = (id, title) => ({ id, title, state: "pending", from: "lead@demo", a
 const plan = (fresh) => ({ ok: true, mission: { id: "site", title: "New website" }, slices: [], itemsKnown: true,
   items: [fresh ? item("q2", "Newer item from the host") : item("q1", "Earlier item from the cache")] });
 
-async function page(r) {
+// hold: fresh reads (by path) that never answer, a stalled request.
+async function page(r, { hold = [] } = {}) {
   const drawn = new Map(), doc = { createElement: () => mk() };
   function mk() { const e = /** @type {any} */ ({ style: {}, parentNode: null, ownerDocument: doc, isConnected: false, querySelector: () => null, querySelectorAll: () => [],
     append(...kids) { for (const k of kids) k.parentNode = e; }, insertBefore(k) { k.parentNode = e; }, addEventListener() {}, setAttribute() {}, removeAttribute() {},
@@ -29,6 +31,7 @@ async function page(r) {
   // The page cache's answer is an earlier one; the host's (a fresh read) is the newer one.
   const api = async (p, init = {}) => {
     reads.push(`${init.fresh ? "fresh " : ""}${p.split("?")[0]}`);
+    if (init.fresh && hold.includes(p.split("?")[0])) return new Promise(() => {});
     if (p.startsWith("/api/places/work/list")) return init.fresh ? { items: [item("q2", "Newer item from the host")], unreadable: 1 } : { items: [item("q1", "Earlier item from the cache")] };
     if (p.startsWith("/api/places/work/plan")) return r.mission ? plan(!!init.fresh) : { ok: false, status: 404 };
     if (p === "/api/studio/agents") return { agents: [] };
@@ -48,6 +51,33 @@ test("a project in Live: the cached list draws at once, then the fresh list, its
   assert.match(html, /1 item couldn't be read\./);
   assert.ok(reads.includes("/api/places/work/list") && reads.includes("fresh /api/places/work/list"), reads.join(", "));
   assert.ok(reads.includes("fresh /api/studio/agents"), reads.join(", "));
+});
+
+test("a project in Live: a fresh read that doesn't answer holds back nothing else (the list is drawn while the roster waits, and the other way round)", async () => {
+  const noRoster = await page({ project: "bakery", live: true }, { hold: ["/api/studio/agents"] });
+  assert.match(noRoster.html, /Newer item from the host/); assert.match(noRoster.html, /1 item couldn't be read\./);
+  const noList = await page({ project: "bakery", live: true }, { hold: ["/api/places/work/list"] });
+  assert.match(noList.html, /Earlier item from the cache/);   // the cached list stays until its fresh read answers
+  assert.ok(noList.reads.includes("fresh /api/studio/agents"), noList.reads.join(", "));
+});
+
+test("an older answer never replaces a newer one of the same thing; each answer is applied when it arrives", async () => {
+  const later = () => { /** @type {any} */ let open; const p = new Promise((r) => { open = r; }); return { p, open }; };
+  const ac = new AbortController(), shown = [], one = newest(ac.signal);
+  // The second read answers first and is applied; the first one's answer, older, then arrives and is dropped.
+  const a = later(), b = later();
+  const ra = one(() => a.p, (v) => shown.push(v)), rb = one(() => b.p, (v) => shown.push(v));
+  b.open("second"); await rb; a.open("first"); await ra;
+  assert.deepEqual(shown, ["second"]);
+  // In order, both are applied as they arrive; an unusable answer (null) is skipped and doesn't block a later one.
+  const c = later(), e = later(), f = later();
+  const rc = one(() => c.p, (v) => shown.push(v)), re = one(() => e.p, (v) => shown.push(v)), rf = one(() => f.p, (v) => shown.push(v));
+  c.open("third"); await rc; e.open(null); await re; f.open("fifth"); await rf;
+  assert.deepEqual(shown, ["second", "third", "fifth"]);
+  // Another thing's reads are numbered apart; after the page goes, nothing is applied.
+  const other = newest(ac.signal), g = later(); const rg = other(() => g.p, (v) => shown.push(v));
+  ac.abort(); g.open("gone"); await rg;
+  assert.deepEqual(shown, ["second", "third", "fifth"]);
 });
 
 test("a project in Calm: no extra fresh reads (the shell's redraw still applies newer answers)", async () => {
