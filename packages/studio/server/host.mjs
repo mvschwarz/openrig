@@ -1326,9 +1326,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat);
   const contextPropose = (p, b) => /^\/api\/context\/repairs\/[0-9a-f]{16}\/propose$/.test(p) && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b)) === JSON.stringify(["person"]) && typeof b.person === "string" && /^[^\s,]{1,200}$/.test(b.person);
+  // An app's id as Core's enable route takes it (server.ts /api/studio/apps/enable).
+  const APP_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+  // Apps (places/apps): turn on one app this Studio's release ships, exactly { id, wait: false } with a plain app id. Core restarts the
+  // Studio with it on (this host restarts with it, so it never waits on that); the page then waits for the app to be listed.
+  const appTurnOn = (p, b) => p === "/api/studio/apps/enable" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["id", "wait"])
+    && typeof b.id === "string" && APP_ID.test(b.id) && b.wait === false;
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !appTurnOn(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -3027,6 +3033,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             return json(res, 200, { unknown: true, why: String(r?.why ?? "Delivery isn't confirmed. Check this conversation before sending again.") });
           }
         } catch { return req.method === "POST" ? json(res, 200, { unknown: true, why: "Delivery isn't confirmed. Check this conversation before sending again." }) : json(res, 503, { ok: false, why: "Network agents aren't available right now." }); }
+      }
+      // The apps this Studio's release ships, each on or off (Core's list); and Turn on for one that's off. No Turn off: the SDK has no
+      // step that takes an app out of studio.json yet.
+      if (p === "/api/studio/apps/shipped" && req.method === "GET") {
+        const r = await daemon("/api/studio/apps/shipped");
+        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id))
+          .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true })) });
+        return json(res, 200, { apps: [], why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The apps this Studio ships couldn't be read just now." });
+      }
+      if (p === "/api/studio/apps/turn-on" && req.method === "POST") {
+        // A Studio set not to make changes refuses it, as settings and file saves do: it changes this machine's Studio and restarts it.
+        if (cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes." });
+        let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { b = null; }
+        if (!(b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["id"]) && typeof b.id === "string" && APP_ID.test(b.id)))
+          return json(res, 400, { ok: false, why: "Give one app's id, as this Studio lists it." });
+        const r = await daemonPost("/api/studio/apps/enable", { id: b.id, wait: false }, 15000);
+        if ((r.status === 200 || r.status === 202) && r.body && typeof r.body.state === "string") return json(res, 200, r.body);
+        // No answer from Core: it may have taken the ask before its answer was lost, so the outcome is unknown and the page checks Apps.
+        if (r.status === 503 && !r.body) return json(res, 200, { id: b.id, state: "unknown" });
+        return json(res, r.status >= 400 ? r.status : 502, { ok: false, why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The app couldn't be turned on just now." });
       }
       const am = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9-]{0,63})\/(archive|restore)$/);
       if (am && req.method === "POST") {

@@ -94,22 +94,30 @@ export async function installStudioApp(opts: {
     if (/was installed but could not be enabled/.test(words)) throw new StudioAppPartial(words, output);
     throw new StudioAppRefused(words, output);
   }
-  // The installer's last write is the registration record with a fresh marker; the runtime reports on that marker.
-  const record = readJson(path.join(workspace, ".studio-release", "extensions.json"));
-  const marker = typeof record?.marker === "string" ? record.marker : null;
   const id = manifest.id, name = typeof manifest.name === "string" && manifest.name ? manifest.name : manifest.id;
-  for (let waited = 0; marker && waited <= waitMs; waited += pollMs) {
-    const status = readJson(path.join(workspace, ".runtime", "extensions-status.json"));
-    if (status?.marker === marker && (status.state === "active" || status.state === "failed")) {
+  return { id, name, ...(await runtimeReport({ workspace, id, waitMs, pollMs, sleep })), output };
+}
+
+/** The runtime's report on the registration record's current marker, for app `id`: active, failed (with its reason), or pending when it
+ *  hasn't reported within `waitMs`. An install's last write is that record, with a fresh marker. After a Studio restart (an enable) the
+ *  marker can be the same, so `since` takes only a report the runtime wrote from then on: an older one is never read as this start's. */
+export async function runtimeReport(o: { workspace: string; id: string; waitMs: number; pollMs: number; sleep: (ms: number) => Promise<unknown>; since?: number }):
+  Promise<{ state: "active" | "failed" | "pending"; error?: string; missing?: string[] }> {
+  const record = readJson(path.join(o.workspace, ".studio-release", "extensions.json"));
+  const marker = typeof record?.marker === "string" ? record.marker : null;
+  for (let waited = 0; marker && waited <= o.waitMs; waited += o.pollMs) {
+    const status = readJson(path.join(o.workspace, ".runtime", "extensions-status.json"));
+    const fresh = o.since === undefined || (typeof status?.at === "string" && Date.parse(status.at) >= o.since);
+    if (fresh && status?.marker === marker && (status.state === "active" || status.state === "failed")) {
       const missing: string[] = Array.isArray(status.missing) ? status.missing.map(String) : [];
       // The runtime can be active while it left this app out: its own entries say "<id>: no app.json at …" or "<id>: surface entry missing
       // (…)". Then the app isn't running, and that entry is the reason. Another "<id>: …" entry (a provider conflict) leaves it running.
-      const left = status.state === "active" ? missing.find((m) => m.startsWith(`${id}: no app.json at`) || m.startsWith(`${id}: surface entry missing`)) : undefined;
-      return { id, name, state: left ? "failed" : status.state,
+      const left = status.state === "active" ? missing.find((m) => m.startsWith(`${o.id}: no app.json at`) || m.startsWith(`${o.id}: surface entry missing`)) : undefined;
+      return { state: left ? "failed" : status.state,
         ...(status.error ? { error: String(status.error) } : left ? { error: left } : {}),
-        ...(missing.length ? { missing } : {}), output };
+        ...(missing.length ? { missing } : {}) };
     }
-    await sleep(pollMs);
+    await o.sleep(o.pollMs);
   }
-  return { id, name, state: "pending", output };
+  return { state: "pending" };
 }
