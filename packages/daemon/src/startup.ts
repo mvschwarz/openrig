@@ -253,7 +253,7 @@ import { restoreExistingRigUnattended } from "./domain/existing-rig-restore.js";
 import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
-import { seatFreshnessBeforeCompaction, tellRestoredSeat } from "./domain/seat-freshness.js";
+import { seatFreshnessBeforeCompaction, seatFreshnessDelivered, tellRestoredSeat } from "./domain/seat-freshness.js";
 import { readFootprintAnswer } from "./domain/footprint-choice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
 import {
@@ -3633,11 +3633,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             );
           },
           // Seat freshness: OpenRig's unedited blocks are refreshed just before /compact, and the restore request says once
-          // what changed.
+          // what changed, recorded as told when that request is delivered.
           seatFreshnessBeforeCompact: (seat) => seatFreshnessBeforeCompaction({ db,
             claudeManagedBlockFile: (rigId) => rigRepo.getRigClaudeManagedBlockFile(rigId),
             seatSkillsLineYes: () => { try { return readFootprintAnswer(new ContextPackSettingsStore()).state === "yes"; } catch { return false; } },
             claudeLaunch: (nodeId) => sessionRegistry.latestClaudeLaunch(nodeId) }, seat),
+          seatFreshnessDelivered: (seat, text) => seatFreshnessDelivered({ db }, seat, text),
         },
       )
     : undefined;

@@ -11,8 +11,8 @@ import { managedBlockBodyHash, managedBlockRecords, type ManagedBlockRecords } f
 import { putBackSeatGuidance } from "../src/domain/restore-guidance.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import {
-  SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, noticeSeatFreshness, seatFreshnessBeforeCompaction, seatFreshnessLines,
-  writeCodexSeatBlocks,
+  SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, noticeSeatFreshness, seatFreshnessBeforeCompaction, seatFreshnessDelivered,
+  seatFreshnessLines, writeCodexSeatBlocks,
 } from "../src/domain/seat-freshness.js";
 import type { NodeStartupSnapshot } from "../src/domain/types.js";
 
@@ -29,10 +29,10 @@ function recordsOf(entries: Record<string, string> = {}): ManagedBlockRecords {
   return { get: (file, id) => entries[`${file}#${id}`], set: (file, id, body) => { entries[`${file}#${id}`] = managedBlockBodyHash(body); } };
 }
 
-/** A seat's saved startup selection naming one guidance startup file, SOP.md, in `spec`. */
-function startupWithSop(spec: string, runtime = "claude-code"): NodeStartupSnapshot {
-  return { projectionEntries: [], startupActions: [], runtime, resolvedStartupFiles: [{ path: "SOP.md", absolutePath: path.join(spec, "SOP.md"),
-    ownerRoot: spec, deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] }] } as unknown as NodeStartupSnapshot;
+/** A seat's saved startup selection naming guidance startup files (SOP.md by default) in `spec`. */
+function startupWithSop(spec: string, runtime = "claude-code", files = ["SOP.md"]): NodeStartupSnapshot {
+  return { projectionEntries: [], startupActions: [], runtime, resolvedStartupFiles: files.map((name) => ({ path: name, absolutePath: path.join(spec, name),
+    ownerRoot: spec, deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] })) } as unknown as NodeStartupSnapshot;
 }
 
 describe("seatFreshnessLines", () => {
@@ -83,6 +83,25 @@ describe("noticeSeatFreshness: a row from OpenRig, once per change", () => {
     expect(await noticeSeatFreshness({ lines, destinationSession: "s@r", paths, create: failing })).toBe("failed");
     const create = vi.fn(async () => ({ qitemId: "q2" }));
     expect(await noticeSeatFreshness({ lines, destinationSession: "s@r", paths, create })).toBe("sent");
+  });
+
+  it("tells each line once: a line that stays true isn't sent again, and something new is sent alone", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+    const kept = ["guidance_block_edited: /w/CLAUDE.md: CULTURE.md was edited by hand since OpenRig wrote it"];
+    const at = (updated: string[]) => seatFreshnessLines({ guidance: { file: "/w/CLAUDE.md", updated, kept }, skillsBehind: ["tdd"] }, "s@r");
+    expect(await noticeSeatFreshness({ lines: at(["SOP.md"]), destinationSession: "s@r", paths, create })).toBe("sent");
+    // The next restore: SOP.md is current, the edited block is still kept and the skill still behind. Nothing is new.
+    expect(await noticeSeatFreshness({ lines: at([]), destinationSession: "s@r", paths, create })).toBe("unchanged");
+    // A newly updated block is told by itself.
+    expect(await noticeSeatFreshness({ lines: at(["RULES.md"]), destinationSession: "s@r", paths, create })).toBe("sent");
+    expect(create).toHaveBeenCalledTimes(2);
+    const body = create.mock.calls[1]![0].body;
+    expect(body).toContain("OpenRig updated its blocks RULES.md");
+    expect(body).not.toContain("CULTURE.md");
+    expect(body).not.toContain("tdd");
+    expect(body.startsWith(SEAT_FRESHNESS_LINE)).toBe(true);
+    expect(body).toContain("reference/whats-new.md");
   });
 });
 
@@ -149,7 +168,8 @@ describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", (
       expect(text).toContain(SEAT_FRESHNESS_LINE);
       expect(text).toContain(`OpenRig updated its blocks SOP.md in ${file}`);
       expect(fs.readFileSync(file, "utf8")).toContain("v2: the upgrade's text");
-      // Told once: the next compaction with nothing new says nothing.
+      // Told once its restore request is delivered: the next compaction with nothing new says nothing.
+      seatFreshnessDelivered({ db }, { nodeId: node.id }, text!);
       expect(seatFreshnessBeforeCompaction(deps, { sessionName: "impl@team", nodeId: node.id })).toBeNull();
       expect(fs.existsSync(path.join(seatSkillPaths({ rigId: rig.id, logicalId: "impl", runtime: "claude-code" }).root, "freshness-notice.json"))).toBe(true);
       // A person's edit is kept and named, never overwritten.
@@ -160,6 +180,58 @@ describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", (
       expect(fs.readFileSync(file, "utf8")).toContain("my own wording");
       // No node id, or a seat that isn't Claude: nothing.
       expect(seatFreshnessBeforeCompaction(deps, { sessionName: "impl@team" })).toBeNull();
+    } finally { db.close(); }
+  });
+
+  /** A Claude seat whose CLAUDE.md holds SOP.md and RULES.md as OpenRig wrote them; then a person edits RULES.md's block and
+   *  an upgrade changes both sources. */
+  function upgradedSeatWithAnEdit(db: ReturnType<typeof createFullTestDb>) {
+    const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+    fs.mkdirSync(spec); fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(spec, "SOP.md"), "sop v1");
+    fs.writeFileSync(path.join(spec, "RULES.md"), "rules v1");
+    const rig = new RigRepository(db).createRig("team");
+    const node = new RigRepository(db).addNode(rig.id, "impl", { role: "impl", runtime: "claude-code", cwd });
+    const ctx = startupWithSop(spec, "claude-code", ["SOP.md", "RULES.md"]);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'claude-code')")
+      .run(node.id, JSON.stringify(ctx.resolvedStartupFiles));
+    const file = path.join(cwd, "CLAUDE.md");
+    for (const [id, body] of [["SOP.md", "sop v1"], ["RULES.md", "rules v1"]] as const) {
+      mergeManagedBlock(realFs, file, id, body);
+      managedBlockRecords(db).set(file, id, body);
+    }
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("rules v1", "my own rules"));
+    fs.writeFileSync(path.join(spec, "SOP.md"), "sop v2");
+    fs.writeFileSync(path.join(spec, "RULES.md"), "rules v2");
+    return { node, file, deps: { db, claudeManagedBlockFile: () => null, seatSkillsLineYes: () => false, claudeLaunch: () => null } };
+  }
+
+  it("a line that stays true (an edited block kept) is told once, not at every later compaction", () => {
+    const db = createFullTestDb();
+    try {
+      const { node, deps } = upgradedSeatWithAnEdit(db);
+      const seat = { sessionName: "impl@team", nodeId: node.id };
+      const first = seatFreshnessBeforeCompaction(deps, seat);
+      expect(first).toContain("OpenRig updated its blocks SOP.md");
+      expect(first).toContain("guidance_block_edited");
+      seatFreshnessDelivered({ db }, { nodeId: node.id }, first!);
+      // The next compaction: SOP.md is current and RULES.md is still kept, which the seat was told.
+      expect(seatFreshnessBeforeCompaction(deps, seat)).toBeNull();
+    } finally { db.close(); }
+  });
+
+  it("an attempt whose /compact is never sent leaves its lines for the next attempt, which finds the blocks already current", () => {
+    const db = createFullTestDb();
+    try {
+      const { node, file, deps } = upgradedSeatWithAnEdit(db);
+      const seat = { sessionName: "impl@team", nodeId: node.id };
+      const unsent = seatFreshnessBeforeCompaction(deps, seat);
+      expect(unsent).toContain("OpenRig updated its blocks SOP.md");
+      expect(fs.readFileSync(file, "utf8")).toContain("sop v2");
+      // No delivery: a fresh attempt carries the same lines, the refresh's included.
+      expect(seatFreshnessBeforeCompaction(deps, seat)).toBe(unsent);
+      seatFreshnessDelivered({ db }, { nodeId: node.id }, unsent!);
+      expect(seatFreshnessBeforeCompaction(deps, seat)).toBeNull();
     } finally { db.close(); }
   });
 });

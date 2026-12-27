@@ -1307,6 +1307,8 @@ export class ClaudeCompactionEnforcer {
   /** Just before /compact: refresh OpenRig's unedited blocks in the seat's guidance file, so the compacted conversation
    *  reloads the current text, and return what to tell the seat in its restore request (null: nothing). Never throws. */
   private readonly seatFreshnessBeforeCompact?: (seat: { sessionName: string; nodeId?: string; cwd?: string | null }) => string | null;
+  /** The restore request carrying that text reached the seat, so its lines are told. Never throws. */
+  private readonly seatFreshnessDelivered?: (seat: { sessionName: string; nodeId?: string }, text: string) => void;
 
   private readonly onPreparationFailure?: (failure: PreparationFailure) => Promise<void | PreparationNoticeUnaddressed>;
   private readonly onHeldNoticesRecheck?: (sessionName: string) => Promise<void> | void;
@@ -1369,9 +1371,11 @@ export class ClaudeCompactionEnforcer {
         saturationBoundPercentage: number;
       }) => Promise<void> | void;
       seatFreshnessBeforeCompact?: (seat: { sessionName: string; nodeId?: string; cwd?: string | null }) => string | null;
+      seatFreshnessDelivered?: (seat: { sessionName: string; nodeId?: string }, text: string) => void;
     },
   ) {
     this.seatFreshnessBeforeCompact = opts?.seatFreshnessBeforeCompact;
+    this.seatFreshnessDelivered = opts?.seatFreshnessDelivered;
     this.onRestoreDeliveryFailure = opts?.onRestoreDeliveryFailure;
     this.onRestoreDeliveryComplete = opts?.onRestoreDeliveryComplete;
     this.onRestoreUptakeUnknown = opts?.onRestoreUptakeUnknown;
@@ -2088,6 +2092,14 @@ export class ClaudeCompactionEnforcer {
       this.pendingPostCompactRestore.set(input.sessionName, "compliance_prompt");
       this.pendingStageSince.set(input.sessionName, compliancePendingSince);
       this.persistStage(input.sessionName, "compliance_prompt", undefined, this.overUnreadableDelivery("restore_prompt", restore), compliancePendingSince);
+      // The seat now holds the restore request: what it told about seat freshness is told.
+      const toldFreshness = this.restoreCarry.get(input.sessionName)?.seatFreshness;
+      if (toldFreshness) {
+        try {
+          const nodeId = input.nodeId ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.nodeId;
+          this.seatFreshnessDelivered?.({ sessionName: input.sessionName, ...(nodeId ? { nodeId } : {}) }, toldFreshness);
+        } catch { /* the lines stay pending: a later compaction tells them again */ }
+      }
       this.restoreCarry.delete(input.sessionName);
       // OPR.0.4.3.14 — surface manual-trigger progress (no-op for auto seats).
       this.advanceManualStage(input.sessionName, "compact-sent", "restore-sent");
@@ -2792,8 +2804,9 @@ export class ClaudeCompactionEnforcer {
     };
     const composed = composeManagedCompactCommand({ compactInstruction: attempt.compactInstruction, mapPath: skipMap ? null : attempt.mapPath });
     // Seat freshness, once per attempt and before anything is sent: OpenRig's unedited blocks in the seat's guidance file are
-    // refreshed now, so the compacted conversation reloads today's text, and the restore request says what changed. It never
-    // stops or delays the /compact.
+    // refreshed now, so the compacted conversation reloads today's text, and the restore request says what changed. The
+    // lines are told only once that request is delivered (seatFreshnessDelivered); an attempt that never sends /compact
+    // leaves them for the next one. It never stops or delays the /compact.
     if (attempt.seatFreshness === undefined) {
       try {
         const nodeId = input.nodeId ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.nodeId;

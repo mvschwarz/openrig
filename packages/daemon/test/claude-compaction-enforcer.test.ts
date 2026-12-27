@@ -1622,12 +1622,21 @@ describe("ClaudeCompactionEnforcer", () => {
   it("seat freshness runs once just before /compact, and the restore request says what it changed", async () => {
     const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
     const { transport, send } = makeSessionTransport();
-    const seatFreshnessBeforeCompact = vi.fn((seat: { sessionName: string; nodeId?: string }) =>
-      `OpenRig: what OpenRig keeps for this seat changed since this conversation began.\n- OpenRig updated its blocks SOP.md in /w/CLAUDE.md for ${seat.nodeId}.`);
-    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: TEST_HOME, seatFreshnessBeforeCompact });
+    const told = (nodeId?: string) =>
+      `OpenRig: what OpenRig keeps for this seat changed since this conversation began.\n- OpenRig updated its blocks SOP.md in /w/CLAUDE.md for ${nodeId}.`;
+    const seatFreshnessBeforeCompact = vi.fn((seat: { sessionName: string; nodeId?: string }) => told(seat.nodeId));
+    const seatFreshnessDelivered = vi.fn();
+    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: TEST_HOME, seatFreshnessBeforeCompact, seatFreshnessDelivered });
     const sample = (usedPercentage: number) => ({ sessionName: "claude-seat@rig", nodeId: "node-1", runtime: "claude-code" as const, usedPercentage,
       ...(usedPercentage === 0 ? { transcriptPath: "/tmp/claude.jsonl" } : {}) });
-    for (const used of [95, 95, 0, 0]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    for (const used of [95, 95]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    // /compact is sent, but the restore request isn't yet: nothing is told.
+    expect(seatFreshnessDelivered).not.toHaveBeenCalled();
+    for (const used of [0, 0]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    // Told once the restore request carrying it is delivered.
+    expect(seatFreshnessDelivered).toHaveBeenCalledTimes(1);
+    expect(seatFreshnessDelivered).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "claude-seat@rig", nodeId: "node-1" }), told("node-1"));
+    expect(seatFreshnessDelivered.mock.invocationCallOrder[0]!).toBeGreaterThan(send.mock.invocationCallOrder[3]!);
     expect(seatFreshnessBeforeCompact).toHaveBeenCalledTimes(1);
     expect(seatFreshnessBeforeCompact).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "claude-seat@rig", nodeId: "node-1" }));
     const compactCall = send.mock.calls.findIndex((call) => String(call[1]).startsWith("/compact"));

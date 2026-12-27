@@ -7,11 +7,13 @@
 // named, by OpenRig's record of writing it. A saved skill copy stays saved (on_restore keep_saved); one whose source has
 // moved on is named with the command that takes today's.
 //
-// What changed is told to the seat once: in the post-compaction restore prompt for a compaction, else as a queue row from
-// OpenRig (`noticeSeatFreshness`), recorded only after the row exists and keyed to what it says, so a daemon restart or a
-// later restore with nothing new sends nothing. A resumed Codex conversation keeps the instructions it started with,
-// whatever a resume passes it, so a Codex seat's notice points to a file in its own storage holding OpenRig's current
-// blocks for it (`writeCodexSeatBlocks`). Nothing here refuses, delays or fails a restore: a failure is a note.
+// What changed is told to the seat once, line by line: in the post-compaction restore prompt for a compaction, else as a
+// queue row from OpenRig (`noticeSeatFreshness`). Each line is recorded as told only once it reached the seat (the row
+// exists, or the restore request carrying it was delivered), so a daemon restart or a later restore with nothing new sends
+// nothing, and a line that stays true (a block kept because it was edited) isn't told again. A resumed Codex conversation
+// keeps the instructions it started with, whatever a resume passes it, so a Codex seat's notice points to a file in its own
+// storage holding OpenRig's current blocks for it (`writeCodexSeatBlocks`). Nothing here refuses, delays or fails a
+// restore: a failure is a note.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -61,9 +63,17 @@ export function seatFreshnessLines(change: SeatFreshnessChange, session: string)
   if (change.skillsBehind && change.skillsBehind.length > 0) {
     lines.push(`- Skills whose source changed since OpenRig copied them for this seat: ${change.skillsBehind.join(", ")}. Your saved copies stay as they are; \`rig skill loadout --seat ${session} --apply\` takes today's (an edited copy is kept).`);
   }
-  if (lines.length === 0) return [];
-  return [SEAT_FRESHNESS_LINE, ...lines, "- What changed in this release: `rig context get reference/whats-new.md`."];
+  return noticeOf(lines);
 }
+
+/** The notice's last line. */
+const WHATS_NEW_LINE = "- What changed in this release: `rig context get reference/whats-new.md`.";
+/** How the Codex file's line begins: its key also covers what the file holds. */
+const CODEX_FILE_LINE = "- OpenRig's current blocks for this seat are in ";
+/** A notice around its body lines, or nothing without any. */
+const noticeOf = (body: readonly string[]): string[] => (body.length > 0 ? [SEAT_FRESHNESS_LINE, ...body, WHATS_NEW_LINE] : []);
+/** A notice's body lines: what it tells, without its first line and What's new. */
+const bodyOf = (lines: readonly string[]): string[] => lines.filter((line) => line.trim() !== "" && line !== SEAT_FRESHNESS_LINE && line !== WHATS_NEW_LINE);
 
 /** Where a seat's notice record lives: beside its skills, in the storage OpenRig keeps for the seat. */
 export function seatFreshnessRecordPath(paths: Pick<SeatSkillPaths, "root">): string {
@@ -72,31 +82,52 @@ export function seatFreshnessRecordPath(paths: Pick<SeatSkillPaths, "root">): st
 
 export type SeatFreshnessNotice = "sent" | "unchanged" | "nothing" | "failed";
 
-/** The key a notice is recorded under: its lines, and `key` (what they point to, such as the Codex file's content). */
-const noticeKey = (lines: readonly string[], key = ""): string => createHash("sha256").update(`${lines.join("\n")}\n\0${key}`).digest("hex");
+/** A line's key in the record: its text, and for the Codex file's line `key` (what the file holds), so a changed file is
+ *  told again while the line reads the same. */
+const lineKey = (line: string, key = ""): string =>
+  createHash("sha256").update(`${line}\n\0${line.startsWith(CODEX_FILE_LINE) ? key : ""}`).digest("hex");
 
-/** Whether the seat was already told exactly this (its record holds this notice's key). */
-export function seatFreshnessAlreadyTold(paths: Pick<SeatSkillPaths, "root">, lines: readonly string[], key?: string): boolean {
-  try { return (JSON.parse(fs.readFileSync(seatFreshnessRecordPath(paths), "utf8")) as { sha256?: string }).sha256 === noticeKey(lines, key); }
-  catch { return false; }
+/** The seat's record: the keys of the lines it was told, and the lines a compaction carries that haven't reached it yet. */
+interface FreshnessRecord { told: string[]; pending: string[] }
+
+function readFreshnessRecord(paths: Pick<SeatSkillPaths, "root">): FreshnessRecord {
+  try {
+    const record = JSON.parse(fs.readFileSync(seatFreshnessRecordPath(paths), "utf8")) as Partial<FreshnessRecord>;
+    const strings = (value: unknown) => (Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
+    return { told: strings(record.told), pending: strings(record.pending) };
+  } catch { return { told: [], pending: [] }; }
 }
 
-/** Record that the seat was told this notice, or (for a conversation that started with it) already has what it says.
- *  Best effort: without the record a later restore may tell it once more. */
-export function markSeatFreshnessTold(paths: Pick<SeatSkillPaths, "root">, lines: readonly string[], key?: string): void {
+/** Best effort: without the record a later restore may tell a line once more. */
+function writeFreshnessRecord(paths: Pick<SeatSkillPaths, "root">, record: FreshnessRecord): void {
   try {
     const recordPath = seatFreshnessRecordPath(paths);
     fs.mkdirSync(paths.root, { recursive: true });
     const scratch = `${recordPath}.${process.pid}.tmp`;
-    fs.writeFileSync(scratch, `${JSON.stringify({ sha256: noticeKey(lines, key), at: new Date().toISOString() })}\n`);
+    // The newest keys are enough: a line told long ago that comes back true would be news again.
+    fs.writeFileSync(scratch, `${JSON.stringify({ told: [...new Set(record.told)].slice(-500), pending: record.pending, at: new Date().toISOString() })}\n`);
     fs.renameSync(scratch, recordPath);
   } catch { /* best effort */ }
 }
 
+/** The notice still to tell: the body lines the seat's record doesn't hold, in the notice's first line and What's new;
+ *  empty when every line was told. */
+export function seatFreshnessUntold(paths: Pick<SeatSkillPaths, "root">, lines: readonly string[], key?: string): string[] {
+  const told = new Set(readFreshnessRecord(paths).told);
+  return noticeOf(bodyOf(lines).filter((line) => !told.has(lineKey(line, key))));
+}
+
+/** Record that each body line of `lines` reached the seat (a row it holds, or a restore request delivered to it). */
+export function markSeatFreshnessTold(paths: Pick<SeatSkillPaths, "root">, lines: readonly string[], key?: string): void {
+  const record = readFreshnessRecord(paths);
+  const body = bodyOf(lines);
+  writeFreshnessRecord(paths, { told: [...record.told, ...body.map((line) => lineKey(line, key))], pending: record.pending.filter((line) => !body.includes(line)) });
+}
+
 /**
- * Tell a seat what changed, once, as a queue row from OpenRig with the queue's own durable wake. Keyed to the notice's lines
- * and `key`: a notice the seat was already sent isn't sent again. The record is written only after the row exists, so a
- * failed one is tried again at the next restore. Never throws.
+ * Tell a seat what changed as a queue row from OpenRig with the queue's own durable wake: only the lines it wasn't told
+ * already, and nothing when there are none. The lines are recorded only after the row exists, so a failed one is tried
+ * again at the next restore. Never throws.
  */
 export async function noticeSeatFreshness(deps: {
   lines: string[];
@@ -107,14 +138,15 @@ export async function noticeSeatFreshness(deps: {
   paths: Pick<SeatSkillPaths, "root">;
   create: (row: { sourceSession: string; destinationSession: string; summary: string; body: string; tags: string[]; wakeTrigger: "openrig" }) => Promise<{ qitemId: string }>;
 }): Promise<SeatFreshnessNotice> {
-  if (deps.lines.length === 0) return "nothing";
-  if (seatFreshnessAlreadyTold(deps.paths, deps.lines, deps.key)) return "unchanged";
-  const body = [...deps.lines, "", "Read what changed, adjust your work if it affects it, then mark this row done."].join("\n");
+  if (bodyOf(deps.lines).length === 0) return "nothing";
+  const untold = seatFreshnessUntold(deps.paths, deps.lines, deps.key);
+  if (untold.length === 0) return "unchanged";
+  const body = [...untold, "", "Read what changed, adjust your work if it affects it, then mark this row done."].join("\n");
   try {
     await deps.create({ sourceSession: OPENRIG_SENDER, destinationSession: deps.destinationSession, summary: SEAT_FRESHNESS_LINE,
       body, tags: [SEAT_FRESHNESS_TAG], wakeTrigger: "openrig" });
   } catch { return "failed"; }
-  markSeatFreshnessTold(deps.paths, deps.lines, deps.key);
+  markSeatFreshnessTold(deps.paths, untold, deps.key);
   return "sent";
 }
 
@@ -211,10 +243,20 @@ export async function tellRestoredSeat(deps: {
   } catch { return "failed"; }
 }
 
+/** A Claude seat's storage, from its node; undefined for another runtime or an unknown node. */
+function claudeSeatPaths(db: Database.Database, nodeId: string): { paths: SeatSkillPaths; rigId: string; cwd: string | null } | undefined {
+  const node = db.prepare("SELECT rig_id, logical_id, runtime, cwd FROM nodes WHERE id = ?").get(nodeId) as
+    { rig_id: string; logical_id: string; runtime: string | null; cwd: string | null } | undefined;
+  if (!node || node.runtime !== "claude-code") return undefined;
+  return { paths: seatSkillPaths({ rigId: node.rig_id, logicalId: node.logical_id, runtime: node.runtime }), rigId: node.rig_id, cwd: node.cwd };
+}
+
 /**
  * A Claude seat's managed compaction, just before /compact: refresh OpenRig's unedited blocks in its guidance file and return
- * what to tell it in its restore request, once (null: nothing new to tell, or not a Claude seat). The record is written here,
- * since the restore request carries the text through a daemon restart. Never throws.
+ * what to tell it in its restore request (null: nothing new to tell, or not a Claude seat). The lines wait in the seat's
+ * record as pending until `seatFreshnessDelivered` says the restore request carrying them reached the seat: an attempt
+ * that never sends /compact leaves them pending, and the next attempt carries them again with anything new, although its
+ * own refresh finds the blocks already current. Never throws.
  */
 export function seatFreshnessBeforeCompaction(deps: {
   db: Database.Database;
@@ -224,18 +266,26 @@ export function seatFreshnessBeforeCompaction(deps: {
 }, seat: { sessionName: string; nodeId?: string; cwd?: string | null }): string | null {
   try {
     if (!seat.nodeId) return null;
-    const node = deps.db.prepare("SELECT rig_id, logical_id, runtime, cwd FROM nodes WHERE id = ?").get(seat.nodeId) as
-      { rig_id: string; logical_id: string; runtime: string | null; cwd: string | null } | undefined;
-    if (!node || node.runtime !== "claude-code") return null;
+    const node = claudeSeatPaths(deps.db, seat.nodeId);
+    if (!node) return null;
     const guidance = refreshSeatGuidanceBeforeCompaction({ db: deps.db, nodeId: seat.nodeId, cwd: seat.cwd ?? node.cwd,
-      claudeManagedBlockFile: deps.claudeManagedBlockFile(node.rig_id), seatSkillsLineYes: deps.seatSkillsLineYes() });
-    const paths = seatSkillPaths({ rigId: node.rig_id, logicalId: node.logical_id, runtime: node.runtime });
-    const lines = seatFreshnessLines({ ...(guidance ? { guidance } : {}), skillsBehind: seatSkillsBehindSource(paths),
-      rig: seatRigMove(deps.claudeLaunch(seat.nodeId)) }, seat.sessionName);
-    if (lines.length === 0 || seatFreshnessAlreadyTold(paths, lines)) return null;
-    markSeatFreshnessTold(paths, lines);
-    return lines.join("\n");
+      claudeManagedBlockFile: deps.claudeManagedBlockFile(node.rigId), seatSkillsLineYes: deps.seatSkillsLineYes() });
+    const fresh = bodyOf(seatFreshnessLines({ ...(guidance ? { guidance } : {}), skillsBehind: seatSkillsBehindSource(node.paths),
+      rig: seatRigMove(deps.claudeLaunch(seat.nodeId)) }, seat.sessionName));
+    const record = readFreshnessRecord(node.paths);
+    const untold = seatFreshnessUntold(node.paths, noticeOf([...new Set([...record.pending, ...fresh])]));
+    writeFreshnessRecord(node.paths, { told: record.told, pending: bodyOf(untold) });
+    return untold.length > 0 ? untold.join("\n") : null;
   } catch { return null; }
+}
+
+/** The restore request carrying a compaction's notice (`text`) reached the seat: its lines are told. Never throws. */
+export function seatFreshnessDelivered(deps: { db: Database.Database }, seat: { nodeId?: string }, text: string): void {
+  try {
+    if (!seat.nodeId) return;
+    const node = claudeSeatPaths(deps.db, seat.nodeId);
+    if (node) markSeatFreshnessTold(node.paths, text.split("\n"));
+  } catch { /* best effort */ }
 }
 
 /** The seat's skill folders behind their source, for the notice; empty when its storage can't be read. */
