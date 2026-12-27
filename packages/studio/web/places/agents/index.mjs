@@ -24,7 +24,8 @@ import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, 
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE, scrollToKeep } from "./term-fit.mjs";
-import { wireLinks } from "./term-links.mjs";
+import { wireLinks, isMacLike } from "./term-links.mjs";
+import { FIND_WORDS, isFindKey, finder, matchCell } from "./term-find.mjs";
 import { SIZE_WORDS, SIZE_KEY, textStep, nextStep, stepFont, fitFontFor } from "./term-size.mjs";
 import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
 import { wireFullDone, FULL_WORDS } from "./term-full.mjs";   // Done: out of the full-screen terminal on a phone on its side
@@ -1455,8 +1456,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
   // Text size: "Aa" beside the LIVE line (not with Watch | Type, which is tight on a phone), opening Smaller and Larger (./term-size.mjs).
   let step = textStep(ctx.store);
+  const mac = isMacLike();
   const sizeTpl = html`<span class="v2a-tsize" style="position:relative;flex:none"><button type="button" class="or-btn small" data-tsize aria-label=${SIZE_WORDS.label} title=${SIZE_WORDS.label} aria-haspopup="true" aria-expanded="false">${SIZE_WORDS.button}</button><div class="v2a-tsize-pop" role="group" aria-label=${SIZE_WORDS.label} hidden><button type="button" class="or-btn small" data-tsize-by="-1" aria-label=${SIZE_WORDS.smaller} title=${SIZE_WORDS.smaller}>A−</button><button type="button" class="or-btn small" data-tsize-by="1" aria-label=${SIZE_WORDS.larger} title=${SIZE_WORDS.larger}>A+</button>${mode === "type" && !paired ? html`<p class="lab lab2" data-tsize-note>${SIZE_WORDS.note(a.name)}</p>` : nothing}</div></span>`;
-  const bar = html`<div class="row sb v2a-termbar"><span class="row v2a-livewrap"><span class="v2a-live" id="tlive"></span>${sizeTpl}</span><div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
+  const bar = html`<div class="row sb v2a-termbar"><span class="row v2a-livewrap"><span class="v2a-live" id="tlive"></span>${sizeTpl}<button type="button" class="or-btn small" data-tfind-open title=${FIND_WORDS.tip(mac)}>${FIND_WORDS.button}</button></span><div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
   // The view takes the agent's real pane size (the host reads it from tmux); unknown, Core's canonical 90 columns, said plainly.
   const known = geometryOf(r.geometry), size = known ?? FALLBACK_GEOMETRY;
   const sizeNote = known ? nothing : html`<span class="lab lab2" id="tsz" style="margin-left:auto">${a.name}'s terminal size isn't known, so it's shown ${size.cols} columns wide.</span>`;
@@ -1465,7 +1467,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0"><button type="button" class="or-btn small v2a-full-done" data-full-done aria-label=${FULL_WORDS.leave}>${FULL_WORDS.done}</button>${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div><div id="tback" class="twatch" role="status" style="top:12px;bottom:auto" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0"><button type="button" class="or-btn small v2a-full-done" data-full-done aria-label=${FULL_WORDS.leave}>${FULL_WORDS.done}</button>${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div><div id="tback" class="twatch" role="status" style="top:12px;bottom:auto" hidden></div><div id="tfind" class="twatch tfind" role="search" style="top:12px;bottom:auto" hidden><input type="search" data-tfind-box placeholder=${FIND_WORDS.placeholder} aria-label=${FIND_WORDS.placeholder} enterkeyhint="search"><span data-tfind-count class="lab lab2" role="status"></span><span class="row" style="gap:6px"><button type="button" class="or-btn small" data-tfind-prev aria-label=${FIND_WORDS.prev} title=${FIND_WORDS.prev}>↑</button><button type="button" class="or-btn small" data-tfind-next aria-label=${FIND_WORDS.next} title=${FIND_WORDS.next}>↓</button><button type="button" class="or-btn small" data-tfind-close aria-label=${FIND_WORDS.close} title=${FIND_WORDS.close}>×</button></span></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${
     // Type on a phone: Esc, Tab, the arrows, Ctrl-C, Enter and 1-4, which its keyboard lacks (./term-keys.mjs). Never in Watch.
     mode === "type" && r.ws ? keyRowTpl() : nothing}${mode === "type" && r.ws && !paired ? html`<form id="tcompose" class="row v2a-compose" style="gap:6px;align-items:flex-end" aria-label=${COMPOSER_WORDS.label}><textarea id="tcbox" rows="1" style="flex:1;min-height:40px;font-size:16px" placeholder=${COMPOSER_WORDS.placeholder} data-compose-box></textarea><label class="or-btn small" data-compose-picture>${COMPOSER_WORDS.picture}<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="tcfile"></label><button class="or-btn small primary" type="submit" data-compose-send>${COMPOSER_WORDS.send}</button></form><p id="tcsaid" class="lab lab2" role="status" style="margin:4px 0 0"></p>` : nothing}</div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
@@ -1590,6 +1592,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Scrolling back (./term-scroll.mjs): the wheel or a swipe moves this viewer through the pane's history; a bar says so, with Back to live.
     const tback = el.querySelector("#tback");
     let lookingBack = false;
+    let findOpen = false;   // Find (below) has the top of the box while it's open: the looking-back bar waits
+    let foundHeard = (/** @type {{ total: number, index: number, offset: number, row: number, searched: number }} */ _f) => {};   // Find (below) sets this
     const back = scrollBack({ send: (f) => conn?.send(f), onChange: (offset) => {
       if (signal.aborted || !tback) return;
       // Back to live puts the prompt in view, as a terminal does, even on an idle agent (nothing written, so the cursor-follow never ran):
@@ -1599,7 +1603,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         const once = term.onWriteParsed?.(() => { once?.dispose(); if (!signal.aborted) keepCursor(); });
       }
       lookingBack = offset !== 0;
-      tback.hidden = offset === 0;
+      tback.hidden = offset === 0 || findOpen;
       if (offset) render(html`<span>${SCROLL_WORDS.back}</span><button class="or-btn small" type="button" data-term-live @click=${() => back.live()}>${SCROLL_WORDS.live}</button>`, tback);
     } });
     scrollGestures(tv, back, () => (screenH() / term.rows) || 16, () => term.rows, signal);
@@ -1615,6 +1619,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // Core held the composer's words back: a menu was on the screen before the agent's state said so.
       onRefused: (why) => { if (!signal.aborted) composerHeld(why); },
       onScroll: (where) => { if (!signal.aborted) back.heard(where); },
+      onFound: (f) => { if (!signal.aborted) foundHeard(f); },
       // Whoever is typing sets the size: typing here takes it (takeSize, below).
       onInput: () => { if (!signal.aborted) { back.live(); takeSize(); } },   // typing goes back to live first, as a terminal does
       onState: (s, info) => {
@@ -1724,6 +1729,47 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       }; });
       document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !tsPop.hidden) { showSize(false); tsBtn.focus(); } }, { signal });
       document.addEventListener("pointerdown", (e) => { if (!tsPop.hidden && !/** @type {Element} */ (e.target)?.closest?.(".v2a-tsize")) showSize(false); }, { signal });
+    }
+    // Find in the agent's whole history (./term-find.mjs): Core scrolls this view to each match and says which row it's on; the match is
+    // then selected there. Enter goes to the next (older) match, Shift-Enter the previous; Esc or Close goes back to live.
+    const tfind = /** @type {HTMLElement | null} */ (el.querySelector("#tfind")), fbox = /** @type {HTMLInputElement | null} */ (el.querySelector("[data-tfind-box]"));
+    const fcount = el.querySelector("[data-tfind-count]");
+    if (tfind && fbox && fcount) {
+      const find = finder({ send: (f) => conn?.send(f) });
+      const say = (/** @type {string} */ w) => { fcount.textContent = w; };
+      const showFind = () => { findOpen = true; tfind.hidden = false; if (tback) tback.hidden = true; fbox.focus(); fbox.select(); };
+      const closeFind = () => {
+        if (!findOpen) return;
+        findOpen = false; tfind.hidden = true; say(""); find.reset(); term.clearSelection(); back.live(); term.focus();
+      };
+      const go = (/** @type {"search" | "prev"} */ how) => {
+        if (!open) { say(FIND_WORDS.down); return; }
+        // The same words again move on; changed words start again at the newest match.
+        if (how === "prev" && fbox.value === find.text) find.prev(); else find.search(fbox.value);
+      };
+      el.querySelector("[data-tfind-open]")?.addEventListener("click", showFind, { signal });
+      tfind.querySelector("[data-tfind-next]")?.addEventListener("click", () => go("search"), { signal });
+      tfind.querySelector("[data-tfind-prev]")?.addEventListener("click", () => go("prev"), { signal });
+      tfind.querySelector("[data-tfind-close]")?.addEventListener("click", closeFind, { signal });
+      fbox.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); go(e.shiftKey ? "prev" : "search"); }
+        else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeFind(); }
+      }, { signal });
+      // Cmd-F (Ctrl-Shift-F off a Mac) opens it here rather than the browser's find, which can't see the history; plain Ctrl-F stays the agent's.
+      document.addEventListener("keydown", (e) => { if (isFindKey(e, mac)) { e.preventDefault(); e.stopPropagation(); showFind(); } }, { signal, capture: true });
+      foundHeard = (f) => {
+        find.heard(f);
+        if (!findOpen) return;
+        if (!f.total) { say(FIND_WORDS.none(f.searched)); term.clearSelection(); return; }
+        say(FIND_WORDS.count(f.index + 1, f.total));
+        // After the painted view is parsed (it came first, on the same socket), select the match on its row.
+        const words = find.text;
+        term.write("", () => {
+          if (signal.aborted || f.row < 0) return;
+          const y = term.buffer.active.viewportY + f.row, col = matchCell(term.buffer.active.getLine(y), term.cols, words);
+          if (col >= 0) term.select(col, y, words.length);
+        });
+      };
     }
     // The composer (./term-composer.mjs): words to the prompt through this socket, and a picture through Core's image route.
     const form = el.querySelector("#tcompose"), box = el.querySelector("#tcbox"), said = el.querySelector("#tcsaid");

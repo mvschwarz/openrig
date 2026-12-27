@@ -4,6 +4,7 @@
 import place from "/web/places/agents/index.mjs";
 import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
 import { isMacLike, LINK_WORDS } from "/web/places/agents/term-links.mjs";
+import { FIND_WORDS } from "/web/places/agents/term-find.mjs";
 
 const ID = "builder@team";
 const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [] };
@@ -302,6 +303,49 @@ window.harness.run = async () => {
     check("holding the size, Larger text asks for fewer columns at once", !!first && !!second && second.cols < first.cols, JSON.stringify(fitsSent()));
   }
   store.delete("termTextSize");
+  // 12d. Find in the history: the Find button (or Cmd-F / Ctrl-Shift-F) opens a bar over the box; Enter asks Core for the newest match, again
+  // for the next, Shift-Enter for the previous; Core's found frame gives the count and the row, where the match is selected; nothing found
+  // says how far Core looked; Esc goes back to live; disconnected, it says it can't search.
+  store.set("termRenderer", "dom"); store.set("termMode", "watch");
+  await open({ geometry: { cols: 80, rows: 24 }, width: 900, height: 700, stream: ["live line\r\n"] });
+  await until(() => main().querySelector(".xterm-rows"), 2000); await sleep(100);
+  {
+    const fbar = /** @type {HTMLElement | null} */ (main().querySelector("#tfind")), fbox = /** @type {HTMLInputElement | null} */ (main().querySelector("[data-tfind-box]"));
+    const finds = () => frames().filter((f) => f.type === "find"), count = () => main().querySelector("[data-tfind-count]")?.textContent ?? "";
+    const opener = /** @type {HTMLButtonElement | null} */ (main().querySelector("[data-tfind-open]"));
+    check("Find is in the terminal's bar with its tooltip, and the bar starts closed", opener?.textContent === "Find" && opener?.title === FIND_WORDS.tip(isMacLike()) && fbar?.hidden === true, opener?.outerHTML);
+    opener?.click();
+    check("Find opens the bar with the box focused", fbar?.hidden === false && document.activeElement === fbox && fbox?.placeholder === "Find in the terminal"
+      && !!fbar?.querySelector('[aria-label="Previous match"]') && !!fbar?.querySelector('[aria-label="Next match"]') && !!fbar?.querySelector('[aria-label="Close find"]'), fbar?.outerHTML);
+    const enter = (shiftKey = false) => fbox?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey, bubbles: true, cancelable: true }));
+    if (fbox) fbox.value = "error";
+    enter(); await until(() => finds().length, 1000);
+    check("Enter asks Core for the newest match", finds().length === 1 && finds()[0].text === "error" && finds()[0].index === 0, JSON.stringify(finds()));
+    const sock = FakeSocket.last, binary = (o) => sock?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify(o)).buffer });
+    // Core paints this view's window (the match on row 2), says where it landed, then what it found.
+    sock?.onmessage?.({ data: "\x1b[0m\x1b[2J\x1b[1;1Hearlier line\x1b[2;1Hstill earlier\x1b[3;1Han error was here" });
+    binary({ type: "scroll", offset: 28, top: false });
+    binary({ type: "found", total: 3, index: 0, offset: 28, row: 2, searched: 60 });
+    await until(() => count() === "1 of 3", 1000); await sleep(150);
+    check("Core's answer: the count, and the match selected on its row", count() === "1 of 3" && main().querySelectorAll(".xterm-selection div").length > 0, JSON.stringify({ count: count(), sel: main().querySelector(".xterm-selection")?.innerHTML.slice(0, 120) }));
+    check("while Find is open the looking-back bar waits", main().querySelector("#tback")?.hasAttribute("hidden") === true, "");
+    enter(); await until(() => finds().length === 2, 1000);
+    enter(true); await until(() => finds().length === 3, 1000);
+    check("Enter again asks for the next (older) match, Shift-Enter the previous", finds()[1]?.index === 1 && finds()[2]?.index === 0, JSON.stringify(finds()));
+    binary({ type: "found", total: 0, index: 0, offset: 0, row: -1, searched: 10000 });
+    await until(() => /No matches/.test(count()), 1000);
+    check("nothing found says how far Core looked", count() === "No matches in the last 10,000 lines", count());
+    const before = frames().length;
+    fbox?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await sleep(150);
+    check("Esc closes it and goes back to live", fbar?.hidden === true && frames().slice(before).some((f) => f.type === "scroll" && f.offset === 0), JSON.stringify(frames().slice(before)));
+    document.querySelector(".xterm-helper-textarea")?.dispatchEvent(new KeyboardEvent("keydown", isMacLike() ? { key: "f", metaKey: true, bubbles: true, cancelable: true } : { key: "F", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    check(`${isMacLike() ? "Cmd-F" : "Ctrl-Shift-F"} opens it again`, fbar?.hidden === false, "");
+    sock?.onclose?.({ code: 1006, reason: "" }); await sleep(100);
+    if (fbox) fbox.value = "warn";
+    enter(); await sleep(100);
+    check("disconnected, it says it can't search, and asks Core nothing", count() === FIND_WORDS.down && !finds().some((f) => f.text === "warn"), count());
+  }
   // 13. Scrolling back through history: the wheel asks Core for this viewer's place in the pane's history (a scroll frame, the latest
   // ask only), a bar says it's looking back with Back to live, Core's answer at the top of the history stops the count, and Back to live
   // or a key goes back to the bottom. xterm keeps no history of its own (no scrollbar beside the screen).

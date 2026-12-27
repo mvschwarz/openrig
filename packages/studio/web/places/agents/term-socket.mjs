@@ -13,6 +13,7 @@ import { fitFrame } from "./term-fit-phone.mjs";
 import { notWaitingNow } from "./term-composer.mjs";
 import { KEY_ROW } from "./term-keys.mjs";
 import { scrollFrame } from "./term-scroll.mjs";
+import { foundFrame } from "./term-find.mjs";
 
 // Keys Core's terminal takes by name (tmux key names); everything else goes as literal text.
 const NAMED = { "\r": "Enter", "\x7f": "BSpace", "\t": "Tab", "\x1b": "Escape", "\x03": "C-c", "\x04": "C-d", "\x1a": "C-z", "\x0c": "C-l",
@@ -67,11 +68,12 @@ const OPEN = 1;
  * onRefused: Core held input from this socket back (its binary frame {"type":"input","sent":false,"why":"choice_waiting"}: the composer's
  * words and Enter would have answered a menu on the screen); the page keeps the words and says why.
  * onScroll: where this viewer's scroll-back landed (./term-scroll.mjs), from Core's scroll frame on the same binary channel.
+ * onFound: what this viewer's Find found (./term-find.mjs), from Core's found frame on the same binary channel.
  * onInput: typing went out on this socket (a key, the key row, a character xterm dropped, a paste); never a control frame. The page uses
  * it so whoever is typing takes the size (term-fit-phone.mjs typingTakes).
- * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onRefused?: ((why: string) => void) | null, onScroll?: ((where: { offset: number, top: boolean }) => void) | null, onInput?: (() => void) | null }} o
+ * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onRefused?: ((why: string) => void) | null, onScroll?: ((where: { offset: number, top: boolean }) => void) | null, onFound?: ((f: { total: number, index: number, offset: number, row: number, searched: number }) => void) | null, onInput?: (() => void) | null }} o
  */
-export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null, onRefused = null, onScroll = null, onInput = null }) {
+export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null, onRefused = null, onScroll = null, onFound = null, onInput = null }) {
   let ws = null, gen = 0, state = "", opened = false;
   const set = (s, info) => {
     state = s;
@@ -86,7 +88,7 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     const my = ++gen; opened = false;
     set("connecting");
     ws = connect();
-    if (onGeometry || onFit || onRefused || onScroll) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
+    if (onGeometry || onFit || onRefused || onScroll || onFound) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
     ws.onopen = () => { if (my === gen) { opened = true; set("open"); } };
     ws.onmessage = (m) => {
       if (my !== gen) return;
@@ -98,7 +100,9 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
       const i = onRefused ? inputFrame(m.data) : null;
       if (i) { onRefused(i.why); return; }
       const s = onScroll ? scrollFrame(m.data) : null;
-      if (s) onScroll(s);
+      if (s) { onScroll(s); return; }
+      const found = onFound ? foundFrame(m.data) : null;
+      if (found) onFound(found);
     };
     ws.onclose = (e) => {
       if (my !== gen) return;
