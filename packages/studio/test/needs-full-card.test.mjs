@@ -33,7 +33,8 @@ test("a bare id opens its card on another machine; a read that missed a machine 
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   // One search across views (searchViews), shared by Go to a ref, ?ref= and a bare id; filters cleared.
   assert.match(src, /const s = await searchViews\(ctx, r, d, byOpenId\(r\.open\), signal\); if \(!s\) return;\n\s+if \(s\.item\) \{ ctx\.go\(ctx\.href\(\{ needs: \{ layer: s\.layer, open: keyOf\(s\.item\) \} \}\), \{ replace: true \}\); return; \}/);
-  assert.match(src, /if \(s\.failed\) viewsUnread = true; else bareRef = r\.open;/, "a failed view: the unread note; in no view: find's fallback");
+  assert.match(src, /if \(s\.failed\) viewsUnread = true; else if \(!String\(r\.open\)\.includes\("\/"\)\) bareRef = r\.open;/, "a failed view: the unread note; in no view: find's fallback, for a bare id only");
+  assert.match(src, /if \(r\.open && d\?\.known && !\(d\.items \?\? \[\]\)\.some/, "any key is searched in every view, another machine's <machine>/<id> included");
   assert.match(src, /\? \(viewsUnread \|\| incompleteRead\(d\)/, "a failed view is a read that may be missing it");
   assert.equal((src.match(/for \(const layer of \[r\.layer, \.\.\./g) ?? []).length, 1, "one copy of the view search");
   assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);

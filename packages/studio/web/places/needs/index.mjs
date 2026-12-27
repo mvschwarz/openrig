@@ -990,13 +990,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // opens as answered), the way "Go to a ref" finds it; the address becomes that card's own. No card: the view says so.
     // A link with a bare id (?open=qitem-…, as a message or the Press names it) opens that card on whichever machine it's on
     // (cards can live on another machine of home's, keyed <machine>/<id>, so the bare id said "isn't waiting on you any more").
-    // Not in this view: every view (searchViews), and in none of them, find's fallback as a ref's link has (older than History holds). Filters
+    // Not in this view: every view (searchViews), for any key (a copied link names another machine's card as <machine>/<id>), and for a bare
+    // id in none of them, find's fallback as a ref's link has (older than History holds). Filters
     // are cleared, as a ref's link does. A view that couldn't be read says so, never "isn't waiting".
     let viewsUnread = false, bareRef = "";
-    if (r.open && !String(r.open).includes("/") && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open)) {
+    if (r.open && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open)) {
       const s = await searchViews(ctx, r, d, byOpenId(r.open), signal); if (!s) return;
       if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
-      if (s.failed) viewsUnread = true; else bareRef = r.open;
+      if (s.failed) viewsUnread = true; else if (!String(r.open).includes("/")) bareRef = r.open;   // a machine's key is searched, never found: find knows home's rows only
     }
     let refMiss = "", pinned = /** @type {any} */ (null);   // a card find supplied: kept through every reread while it's open
     if ((r.ref && !r.open) || bareRef) {

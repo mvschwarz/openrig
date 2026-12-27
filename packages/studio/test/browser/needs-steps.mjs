@@ -5,6 +5,7 @@
 //   3. Undo on "Saved for later" refused: the line stays, saying why, with Undo to try again.
 //   4. Grouped by workstream, a card answered by click leaves its line where the card was on the screen, inside its own group.
 //   5. A card opened on an earlier visit, opened again on a new one (after leaving Needs you), scrolls into view.
+//   6. A card on another machine: its copied link, opened after the card was saved for later, opens it in Saved for later.
 import needs, { answerTiming } from "/web/places/needs/index.mjs";
 
 const fx = await (await fetch("./needs-fixtures.json")).json();
@@ -128,6 +129,20 @@ window.harness.run = async () => {
     const t = top(head("qitem-v-9"));
     check("a card opened on an earlier visit, opened again on a new one: it's in view", t >= 0 && t < vm().clientHeight, `first visit ${shown1}; now ${t} of ${vm().clientHeight}`);
   } finally { hrefBase = ""; }
+
+  scene();
+  // 6. Another machine's card (keyed <machine>/<id>): its copied link still opens it after Later moved it.
+  data.items = [card("qitem-m-a", 1, { machine: "studio2", reference: { ref: "ND-0077" } }), card("qitem-m-b", 2)]; setAside.length = 0;
+  await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+  const chip = [...host().querySelectorAll(".or-ref[data-copy]")].map((b) => decodeURIComponent(b.getAttribute("data-copy") ?? "")).find((l) => l.includes("studio2/qitem-m-a")) ?? "";
+  let route = null; try { route = JSON.parse(chip.replace(/^[^#]*#/, "")); } catch {}
+  setAside.push(byId("qitem-m-a")); data.items = data.items.filter((i) => i.id !== "qitem-m-a");   // saved for later, elsewhere
+  scene(); const since = went.length;
+  if (route) { await open({ stream: "all", ...route }); await wait(1200); }
+  check("another machine's card: its copied link, opened after Later, opens it in Saved for later",
+    !!route && current.layer === "later" && current.open === "studio2/qitem-m-a" && !!head("studio2/qitem-m-a") && !/isn't waiting on you/.test(host().textContent ?? ""),
+    `link ${chip || "none"}; went ${went.slice(since).map((u) => decodeURIComponent(u)).join(" ")}; now ${current.layer} ${current.open}; head ${!!head("studio2/qitem-m-a")}`);
+  data.items = []; setAside.length = 0;
   return out;
 };
 window.harnessReady = true;
