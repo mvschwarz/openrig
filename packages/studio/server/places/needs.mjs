@@ -3,7 +3,7 @@
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
-import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
+import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, OPENRIG_SENDER } from "./lib/items.mjs";
 import { projectDirOf } from "./work.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
 import nodePath from "node:path";
@@ -742,9 +742,11 @@ export async function handle(req, res, args) {
     let rec = !hasRecovery ? await recP : await Promise.race([recP, needsClock.wait(RECOVERY_GRACE_MS).then(() => RECOVERY_LATE)]);
     const conditionsRefreshing = rec === RECOVERY_LATE;
     if (conditionsRefreshing) rec = await Promise.resolve(args.recovery(c, { keptOnly: true })).catch(() => null);
-    // Still being read with nothing kept: the badge's count is partial (n+), so neither it nor Home says a sure "nothing" without them.
-    const conditionsUnknown = conditionsRefreshing && rec == null;
     const recNow = (Array.isArray(rec?.current) ? rec.current : []).filter((x) => !askedAlready(x, w.items)), recCleared = Array.isArray(rec?.cleared) ? rec.cleared : [];
+    // Conditions the badge can't vouch for make its count partial (n+), so neither it nor Home says a sure "nothing" without them: none
+    // read (failed, or still being read with nothing kept), this machine's roster unread (rec.unread), or still being read past the grace
+    // with none kept. A kept count above 0 stays as it was while its read runs; a clearing shows at the next read.
+    const conditionsUnknown = hasRecovery && (rec == null || rec.unread === true || (conditionsRefreshing && recNow.length === 0));
     // One card per thing waiting: a machine's own "sign in" ask is its current Sign-in card, never a second card or count.
     let own = w.items.filter((i) => !signinAskFolded(i, recNow));
     // An open update (Core's intent 'update') is for the person's information, not waiting on them: it lists under FYI and is counted
@@ -1296,7 +1298,33 @@ const judgedWords = (/** @type {any} */ card) => card === undefined || card?.ans
  *  asked); notNotified: that agent wasn't notified (its held messages were full). row: Core's row as it is now, for a runner's permission
  *  request Core handed to its receiving agent (passedOn: it went to that agent to decide or judge). reply: the person's own words on a
  *  team's ordinary question, one of their replies (Your replies), kept once per operation; a failure to keep it changes nothing. */
-async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotified, reply, operationId }) {
+/** A context repair card's outcome after the answer, as Core recorded it on the repair (Core applies an Accept while it records the
+ *  answer): fixed, changed but still found, or not applied with Core's reason. Null for any other card, a card on another machine, or an
+ *  answer that applied nothing (Not now). */
+export async function repairReceipt(daemon, row, machine) {
+  const tag = !machine && Array.isArray(row?.tags) ? row.tags.find((t) => typeof t === "string" && /^context-repair:[0-9a-f]{16}$/.test(t)) : null;
+  if (!tag || typeof daemon !== "function") return null;
+  // Only an Accept applies anything; Not now (or an answer this read can't see as Accept) gets no receipt.
+  const picked = row?.humanAnswers?.repair ?? row?.ask?.answers?.repair ?? null;
+  if (picked !== null && picked !== "accept") return null;
+  const id = tag.slice("context-repair:".length);
+  // The apply runs as Core records the answer; a short second look covers a read that lands just before its record is written.
+  for (let i = 0; i < 3; i++) {
+    const r = await daemon(`/api/context/repairs/${id}`).catch(() => null);
+    const rep = r?.status === 200 ? r.body : null;
+    if (!rep) return null;
+    const seat = typeof rep.session === "string" ? rep.session : null;
+    const base = { id, seat, file: typeof rep.file === "string" ? rep.file.split("/").at(-1) : null, line: rep.line ?? null, after: typeof rep.after === "string" ? rep.after.trim() : null };
+    // A refusal from an earlier card for the same repair isn't this answer's: only a fresh one counts. With both fresh, the newer is this answer's.
+    const appliedAt = rep.applied ? Date.parse(rep.applied.at ?? "") : NaN, refusedAt = rep.refused?.message ? Date.parse(rep.refused.at ?? "") : NaN;
+    const freshApplied = Date.now() - appliedAt < 60_000, freshRefused = Date.now() - refusedAt < 60_000;
+    if (freshApplied && !(freshRefused && refusedAt > appliedAt)) return { ...base, outcome: rep.applied.gone ? "fixed" : "changed" };
+    if (freshRefused) return { ...base, outcome: "refused", why: rep.refused.message, ...(typeof rep.refused.code === "string" ? { code: rep.refused.code } : {}) };
+    if (i < 2) await new Promise((ok) => setTimeout(ok, 150));
+  }
+  return null;
+}
+async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotified, reply, operationId, daemon }) {
   const passedTo = !machine && !judging && Array.isArray(row?.tags) && row.tags.includes("runner-permission")
     && (row.state === "handed-off" || (row.state === "done" && row.closureReason === "handed_off_to"))
     && typeof row.handedOffTo === "string" && row.handedOffTo ? row.handedOffTo : null;
@@ -1310,7 +1338,10 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
       return { data: { ...d, byPerson }, result: null };
     }).catch(() => null);
   }
-  return { sentTo: judging ? null : passedTo ?? (convo ? it?.asker?.address : null) ?? it?.from?.address ?? null,
+  const repair = await repairReceipt(daemon, row ?? it, machine);
+  // OpenRig's own asks (a context repair) aren't "sent" anywhere a person knows: the receipt says what happened instead.
+  const to = judging ? null : passedTo ?? (convo ? it?.asker?.address : null) ?? it?.from?.address ?? null;
+  return { sentTo: to === OPENRIG_SENDER ? null : to, ...(repair ? { repair } : {}),
     ...(judging ? { toConversation: true, ...(notNotified ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}) };
 }
 async function answer(c, body, { daemon, json, res }) {
@@ -1350,7 +1381,7 @@ async function answer(c, body, { daemon, json, res }) {
     const landedMine = (!machine || now.direct === true) && typeof rec?.text === "string" && (rec.text === sentWords || (!!setWords && rec.text === setWords))
       && (by?.kind === "you" || by?.address === c.actor || by?.address === personAddress(c.person));
     const mine = !!machine && landedMine;
-    const receipt = landedMine ? await landedReceipt(c, { id, it, row: now.row, convo: false, machine, judging: false, notNotified: false, reply: replyWords, operationId }) : null;
+    const receipt = landedMine ? await landedReceipt(c, { id, it, row: now.row, convo: false, machine, judging: false, notNotified: false, reply: replyWords, operationId, daemon }) : null;
     const asker = mine && typeof now.row?.sourceSession === "string" ? now.row.sourceSession : null;
     const next = asker ? await continuation(daemon, machine, asker, id, []) : null;
     if (mine) await keepRemoteDecided(c, { machine, id, title: it.title ?? null, from: asker, words: rec.text, held: [], by: typeof by?.address === "string" ? by.address : c.actor }).catch(() => null);
@@ -1374,7 +1405,7 @@ async function answer(c, body, { daemon, json, res }) {
     const judgeable = isConvo && !machine && typeof text === "string" && !!text.trim() && Array.isArray(row?.tags) && row.tags.includes("runner-permission");
     const seen = judgeable ? card ?? await openedAttention(c, daemon, id).catch(() => undefined) : null;
     const judging = judgeable && judgedWords(seen);
-    const receipt = await landedReceipt(c, { id, it: item ?? it, row, convo: isConvo, machine, judging, notNotified: judging && seen?.answered?.notNotified === true, reply: replyWords, operationId });
+    const receipt = await landedReceipt(c, { id, it: item ?? it, row, convo: isConvo, machine, judging, notNotified: judging && seen?.answered?.notNotified === true, reply: replyWords, operationId, daemon });
     return json(res, 200, { ok: true, outcome: "already", item, ...receipt });
   };
   // A question from the person's own conversation that's closed: answered (where, when, the words, from Core's own item), or ended
@@ -1483,7 +1514,8 @@ async function answer(c, body, { daemon, json, res }) {
   const card = looked ? await openedAttention(c, daemon, id).catch(() => undefined) : null;
   const judging = last?.answer?.judging === true || (looked && judgedWords(card));
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
-  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging ? await decide(c, daemon, it, body, actor) : null;
+  // A context repair's answer is no Decision (recordFromAnswer says why), Accept or Not now: nothing is saved, and nothing is said about saving.
+  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging && !it?.contextRepair ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer
@@ -1491,7 +1523,7 @@ async function answer(c, body, { daemon, json, res }) {
   if (machine && outcome === "recorded" && afterItem?.open === false) await keepRemoteDecided(c, { machine, id, title: it.title ?? null,
     from: askerAddr, words: sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
   // Where the answer actually went, and Your replies' note of it, by the same rule a retry that finds it landed uses (landedReceipt).
-  const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId });
+  const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId, daemon });
   return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt,
     ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
@@ -1565,7 +1597,12 @@ async function reply(c, body, { daemon, json, res }) {
   const it = now.item, actor = writerFor(c, whose ? forOf({}, whose) : null), pid = pidOf(c);
   if (!it.open) return json(res, 409, { ok: false, outcome: "refused", why: `This is ${it.stateWords?.toLowerCase() ?? "closed"} now, so a note can't be added to it.` });
   // Bound to the version the person saw. A changed item refuses (the draft stays) rather than land on what they didn't read.
-  if (!sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your reply wasn't sent. Read it again, then send." });
+  // An open update joins the list from rows that carry no revision, so its card has nothing to compare, and a plain note on it is harmless.
+  // Anything else (a park that now waits on this person, another machine's row, a non-update) keeps the check.
+  const resumes = !machine && now.row?.state === "blocked" && typeof now.row.blockedOn === "string"
+    && (PERSON_ADDR.test(now.row.blockedOn) || [actor, personAddress(c.person)].includes(now.row.blockedOn)) && now.row.destinationSession !== now.row.blockedOn;
+  const plainUpdateNote = revision === null && !machine && !resumes && it.ask?.intent === "update";
+  if (!plainUpdateNote && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your reply wasn't sent. Read it again, then send." });
   const rec = { id, kind: "note", fingerprint, title: it.title ?? null, preview: text.trim().slice(0, 140), ...(machine ? { machine } : {}) };
   // Reserve the operation id first (one store write), so two sends of it never both reach Core.
   const reserved = await c.store.update("sent", (d) => {
@@ -1590,8 +1627,6 @@ async function reply(c, body, { daemon, json, res }) {
   // resolve, which un-parks the row to in-progress with the person's words as its note and nudges the agent with them. Annotate tells
   // nobody, so the agent never heard a reply here. Another machine's park keeps the note until resolve's forwarding
   // there is proved.
-  const resumes = !machine && now.row?.state === "blocked" && typeof now.row.blockedOn === "string"
-    && (PERSON_ADDR.test(now.row.blockedOn) || [actor, personAddress(c.person)].includes(now.row.blockedOn)) && now.row.destinationSession !== now.row.blockedOn;
   const r = resumes
     ? relayed(await daemon.post("/api/mission-control/action", { verb: "resolve", qitemId: id, actorSession: actor, decision: text.trim(), auditNotes: { operationId, ...(c.actedBy ? { actedBy: c.actedBy } : {}) } }))
     : relayed(await daemon.post("/api/mission-control/action", { verb: "annotate", qitemId: id, actorSession: actor, annotation: text.trim(), auditNotes: { operationId, ...(c.actedBy ? { actedBy: c.actedBy } : {}) }, ...(machine ? { hostId: machine } : {}) }), machine, machine ? machinesPlace.names(daemon).get(machine) ?? null : null);
