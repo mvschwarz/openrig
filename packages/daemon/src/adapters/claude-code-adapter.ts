@@ -1808,7 +1808,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (cwd) {
       const projects = this.readJsonObjectField(state, "projects");
       if (Object.hasOwn(state, "projects") && projects !== state["projects"]) throw new Error("Claude bootstrap projects must be a JSON object; existing state preserved.");
-      for (const trustKey of this.workspaceTrustKeys(cwd)) {
+      for (const trustKey of this.workspaceTrustKeys(cwd, projects)) {
         const projectState = this.readJsonObjectField(projects, trustKey);
         if (Object.hasOwn(projects, trustKey) && projectState !== projects[trustKey]) throw new Error("Claude bootstrap project state must be a JSON object; existing state preserved.");
         if (projectState["hasTrustDialogAccepted"] === true) continue;
@@ -1833,8 +1833,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   // policy; the harness-native permission surface is the control surface. Existing provenance-marked
   // user files are NOT retro-scrubbed — the new code simply never touches settings.json.
 
-  private workspaceTrustKeys(cwd: string): string[] {
-    const keys = new Set<string>([nodePath.resolve(cwd)]);
+  private workspaceTrustKeys(cwd: string, projects: Record<string, unknown>): string[] {
+    const resolved = nodePath.resolve(cwd);
+    const keys = new Set<string>([resolved]);
     try {
       keys.add(fs.realpathSync.native(cwd));
     } catch {
@@ -1844,6 +1845,22 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // canonical git root of the cwd, so a seat below that root also needs the root trusted. Never an ancestor above it.
     const gitRoot = claudeStrictTrustRoot(cwd);
     if (gitRoot) keys.add(gitRoot);
+    // Both C:/ and c:/ keys have been observed in Claude's Windows state.
+    if (process.platform === "win32") {
+      const lowerDrive = /^[a-z]:/.test(resolved);
+      const addSlashKey = (key: string) => {
+        if (!Object.hasOwn(projects, key) || isPlainObject(projects[key])) keys.add(key);
+      };
+      for (const key of Array.from(keys)) {
+        const forward = key.replaceAll("\\", "/");
+        const lower = forward.replace(/^[A-Z]:\//, drive => drive.toLowerCase());
+        const upper = forward.replace(/^[a-z]:\//, drive => drive.toUpperCase());
+        const [primary, alternate] = lowerDrive ? [lower, upper] : [upper, lower];
+        addSlashKey(primary);
+        // Don't create the alternate if the trusted spelling matches the launch drive's case.
+        if (this.readJsonObjectField(projects, primary).hasTrustDialogAccepted !== true) addSlashKey(alternate);
+      }
+    }
     return Array.from(keys);
   }
 
