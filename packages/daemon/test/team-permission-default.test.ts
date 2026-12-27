@@ -323,9 +323,13 @@ describe("team launch permission defaults", () => {
     }
     // The team default carries the ~ spelling too, beside the absolute one it already had.
     expect(reads(allow({ teamPermissionDefault: true, launchPosture: "floor" }))).toEqual(expect.arrayContaining(forms(tilde)));
-    // The kernel's own list and a launch that skips permissions are as before.
+    // The kernel's own list and a launch that really skips permissions are as before.
     expect(allow({ kernelAuthority: true }).filter((rule) => rule.includes("decisions.mjs"))).toEqual([]);
     expect(launch({ nonInterruptive: true, launchPosture: "full_bypass" }).join(" ")).not.toContain("decisions.mjs");
+    expect(launch({ nonInterruptive: true, launchPosture: "full_bypass", permissionMode: "bypassPermissions" }).join(" ")).not.toContain("decisions.mjs");
+    // An explicit Manual selection beside a retained full_bypass posture (a handover keeps the rig's posture with the mode it
+    // selects) is Manual, as claudePostureFlag and nonInterruptiveArgs judge it: it gets the rules.
+    expect(reads(allow({ nonInterruptive: true, launchPosture: "full_bypass", permissionMode: "manual" }))).toEqual(expect.arrayContaining([...expected, ...forms(tilde)]));
     // The team hook leaves a `~` command to Claude Code's own rules (it never expands it), which is why the ~ rule is written.
     const hook = createRequire(import.meta.url)(fileURLToPath(new URL("../assets/claude-team-permissions.cjs", import.meta.url)));
     const typed = `node ${tilde}`;

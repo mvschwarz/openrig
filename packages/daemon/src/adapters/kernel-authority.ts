@@ -112,6 +112,16 @@ export function decisionsReaderAllow(home: string = os.homedir()): string[] {
     .flatMap(at => [`Bash(node ${at})`, `Bash(node ${at} --json)`, `Bash(node ${at} show *)`, `Bash(node ${at} cite *)`]);
 }
 
+/** The decisions reader's rules this Claude launch carries: none for a kernel seat (its own list allows node) or a launch that
+ *  really skips permissions, judged as nonInterruptiveArgs and claudePostureFlag judge it (an explicit mode other than
+ *  bypassPermissions wins over a retained full_bypass posture, as a handover can keep one beside the mode it selects). */
+export function decisionsReaderRules(choice: Pick<LaunchChoice, "kernelAuthority" | "nonInterruptive" | "launchPosture" | "permissionMode">): string[] {
+  if (choice.kernelAuthority) return [];
+  const bypasses = choice.nonInterruptive === true && choice.launchPosture === "full_bypass"
+    && (!choice.permissionMode || choice.permissionMode === "bypassPermissions");
+  return bypasses ? [] : decisionsReaderAllow();
+}
+
 /** The team default's Claude allowances: the shared list, then the Press writer's operations, then the decisions reader's. The team's roster file comes with
  *  the launch itself (teamRosterEditRules), which replaced this line's earlier roster-folder rule. */
 export function teamClaudeAllow(): string[] {
@@ -145,9 +155,9 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
   if (runtime === "claude-code") {
     let args = withHookBridge(withIdleCompactionOff(claudeOperationalArgs(choice), choice.managedCompaction ?? managedCompactionActive()), choice.hookBridge === true);
     // The decisions reader under every permission mode, not only the team default: a seat in Manual mode, or with its own settings,
-    // reads the person's decisions on each pickup and before each ask. Kernel seats already allow node. Native deny and ask rules,
-    // and the seat's own rules below, still apply.
-    if (!choice.kernelAuthority && !(choice.nonInterruptive && choice.launchPosture === "full_bypass")) args = withAllowRules(args, decisionsReaderAllow());
+    // reads the person's decisions on each pickup and before each ask. A continuation that keeps captured arguments gets them
+    // through its additive grants instead (both Claude resume paths). Native deny and ask rules, and the seat's own rules below, still apply.
+    args = withAllowRules(args, decisionsReaderRules(choice));
     if (choice.claudePermissions !== undefined) {
       const rules = validateClaudePermissionRules(choice.claudePermissions);
       args = withSettings(args, settings => {
