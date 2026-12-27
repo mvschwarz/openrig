@@ -1231,7 +1231,7 @@ export function cachedProjects(roots, now = Date.now(), scan = recordedProjects)
     // this entry was last tried, for PROJECTS_MS). unread: the scan's own record of the machines it couldn't read (the roots discovery
     // these roots came from, and every machine read that failed while it ran), kept with its ids, so a machine read well during or
     // after the scan (by any read) doesn't make a list that misses its projects look complete.
-    const started = Date.now(), watch = watchMachineFailures(), rootsDown = machineRootsKept?.roots === roots ? machineRootsKept.down : [];
+    const started = Date.now(), watch = watchMachineFailures(), rootsDown = rootsDownOf.get(roots) ?? [];
     e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started, unread: unreadOf(watch.failed, rootsDown) }); return ids; },
       () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now(), scannedAt: e.scannedAt ?? e.at, unread: e.unread ?? [] }); return e.ids; } projectsCache.delete(k); return []; })
       .finally(() => { watch.stop(); const cur = projectsCache.get(k); if (cur) delete cur.inflight; });
@@ -1449,7 +1449,10 @@ export async function closersFor(daemon, items, c, { max = CLOSER_MAX, budgetMs 
  *  Core lists as unreachable, or one whose folders can't be listed now, adds none this time; the list is kept MACHINE_ROOTS_MS.
  *  @param {any} cfg @param {any} daemon */
 const MACHINE_ROOTS_MS = 60_000;
-let machineRootsKept = /** @type {{ at: number, roots: Record<string, string>, down: [string, string][] } | null} */ (null), machineRootsFlight = /** @type {Promise<any> | null} */ (null);
+let machineRootsKept = /** @type {{ at: number, roots: Record<string, string> } | null} */ (null), machineRootsFlight = /** @type {Promise<any> | null} */ (null);
+// The machines a roots discovery couldn't read, kept WITH the roots object it made: a request that took those roots scans them later (after
+// its other reads), by which time a newer discovery may have replaced the kept roots; that one's failures are its own.
+const rootsDownOf = /** @type {WeakMap<object, [string, string][]>} */ (new WeakMap());
 // Each machine's last good folder list and its name, so a machine out of reach keeps its folders (and their kept reads) for a while
 // instead of vanishing from Work: { at, names: [folder] }. Its name is the machine list's.
 const machineFolders = new Map(), machineNames = new Map();
@@ -1479,7 +1482,7 @@ export async function workRoots(cfg, daemon, { machines = machinesDefault, now =
     }));
     const roots = {};
     for (const [id, name] of got.flat()) { const base = machineBase(id, name); if (base) roots[`m:${id}:${name}`] = base; }
-    machineRootsKept = { at: Date.now(), roots, down: downs };
+    machineRootsKept = { at: Date.now(), roots }; rootsDownOf.set(roots, downs);
     return roots;
   })().finally(() => { machineRootsFlight = null; }));
 }

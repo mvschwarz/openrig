@@ -697,3 +697,35 @@ test("a projects scan that couldn't read a machine stays partial when that machi
     assert.deepEqual(keptProjects, [], "the partial list isn't kept as the next start's baseline");
   } finally { release(); setKeptWrite(wait); }
 });
+
+test("a request scanning roots taken while a machine was unread stays partial when another request finds new roots meanwhile", async () => {
+  const { daemon: a } = core(STATION_B, { machine: "station-a" });
+  let bDown = true, release = () => {}, holding = false, gateOn = false; const gate = new Promise((r) => { release = r; });
+  const daemon = async (/** @type {string} */ u) => {
+    const url = new URL(u, "http://invented"), host = url.searchParams.get("host");
+    if (url.pathname === "/api/hosts") return { status: 200, body: { hosts: [{ id: "station-a", transport: "http", name: "Station A" }, { id: "station-b", transport: "http", name: "Station B" }] } };
+    if (host === "station-b") return bDown ? { status: 502, body: { error: "remote_read_failed", failureClass: "unreachable" } } : { status: 200, body: { roots: [] } };
+    if (gateOn && url.pathname === "/api/rigs") { holding = true; await gate; }   // the first request's context read, held open
+    return a(u);
+  };
+  const dataDir = data(), cfg = { daemon: "http://invented", dataDir, daemonId: "roots-handoff", roots: {} }, wait = KEPT_WRITE_MS;
+  const { createMachines } = await import("../server/places/machines.mjs");
+  forgetMachineRoots(); _forgetProjects(); setKeptWrite(5);
+  try {
+    await workRoots(cfg, daemon, { machines: createMachines() });   // roots without Station B (it couldn't be read)
+    gateOn = true;
+    const first = get(cfg, daemon, "/projects", "join=1");   // takes those roots, then waits on its context
+    for (let i = 0; i < 200 && !holding; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(holding, "the first request holds the old roots");
+    gateOn = false; bDown = false; expireMachineRoots();
+    await workRoots(cfg, daemon, { machines: createMachines() });   // another request: new roots, Station B read well
+    release();
+    const out = await first;
+    assert.deepEqual(out.projects, ["ops"]);
+    assert.equal(out.machinesUnread?.[0]?.id, "station-b", "the old roots' discovery couldn't read Station B, whatever roots are kept now");
+    await new Promise((r) => setTimeout(r, 50));
+    const file = path.join(dataDir, "work-kept.json");
+    const keptProjects = fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).projects ?? {}) : [];
+    assert.deepEqual(keptProjects, [], "the partial list isn't kept as the next start's baseline");
+  } finally { release(); setKeptWrite(wait); }
+});
