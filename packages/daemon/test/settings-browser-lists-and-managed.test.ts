@@ -93,6 +93,19 @@ describe("who can reach this computer", () => {
     vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "chrome-extension://abcdefghijklmnop, custom://studio.example:8443");
     expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "chrome-extension://abcdefghijklmnop, custom://studio.example:8443" });
   });
+
+  it("shows an IPv6 origin Core accepts, alone or in a list, and still withholds one carrying more", () => {
+    for (const v of ["http://[::1]:44989", "https://studio.example, http://[::1]:44989, ::1", "[::1], http://[fe80::1]"]) {
+      vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", v);
+      expect(entry("daemon.allowed_origins"), v).toMatchObject({ visibility: "shown", value: v });
+    }
+    for (const v of ["http://fixture-user@[::1]:44989", "http://[::1]:44989/fixture-opaque", "custom://[::1]?fixture-q=1"]) {
+      vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", v);
+      const result = read();
+      expect(result.entries.find((x) => x.key === "daemon.allowed_origins"), v).toMatchObject({ visibility: "withheld", value: null });
+      expect(JSON.stringify(result)).not.toMatch(/fixture-(user|opaque|q)/);
+    }
+  });
 });
 
 describe("settings a profile manages", () => {
