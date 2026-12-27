@@ -2317,8 +2317,8 @@ reaching them is ordinary work rather than an escalation.
   instead of reporting it unsaved. Behind an optional sign-in door (reached with `--headers-file`), an
   expired pass now says so in `rig start`, `rig daemon status`, `rig stream watch` and `rig chatroom
   watch`.
-- **`rig network`** — **experimental, unsupported and at your own risk.** It connects one local seat
-  to a hub you already have. The daemon starts the connector, sweeps leftover credential folders and
+- **`rig network`** — connects local seats to a network: through an enrollment in an account's network
+  (`rig network enroll`, then `rig network connect <seat>`), or to a hub you already have (`--hub`). The daemon starts the connector, sweeps leftover credential folders and
   schedules local rounds even with no binding, so it isn't inert, and its migrations apply on upgrade.
   Since 0.7.32 an enrolled daemon can share its fleet inventory (its registered machines, rigs and seats)
   with the network's account page: when the person chooses it (`--share-inventory` at enrollment, or

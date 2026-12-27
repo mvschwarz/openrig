@@ -9,8 +9,6 @@ participants.
 The connector opens no port: your daemon makes every connection outward, and the hub never connects to your machine. Work the hub
 sends that participant runs on your seat, under your accounts, and the result goes back to the hub item.
 
-**The network connector is experimental and unsupported.** Use it only if you choose to, at your own risk.
-
 ## Addresses and connections
 
 - **An agent's address on a network is `pod-seat@rig@location`:** the seat's name here, `pod-seat@rig`, at this
