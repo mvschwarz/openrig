@@ -103,6 +103,21 @@ export const NWORDS = {
   checkingTeam: "Still checking whether any of your agents is stuck. Anything that needs you will show here in a moment.",
   nothingSoFar: "Nothing is waiting on you so far.",
   teamsElsewhere: "Prompts from your agents show here. Questions your teams ask you don't reach this Studio yet.",
+  /** Paired machines that aren't connected (never yet, or not for a day), each said once: nothing from them is missing that we know of, so
+   *  the count stands without them. @param {{ name: string | null, since: string | null }[]} off */
+  notConnected: (off) => {
+    const who = (/** @type {(string | null)[]} */ names) => {
+      const named = names.filter(Boolean), rest = names.length - named.length;
+      const list = [...named, ...(rest ? [named.length ? `${rest} other ${rest === 1 ? "machine" : "machines"}` : rest === 1 ? "One of your machines" : `${rest} of your machines`] : [])];
+      return list.length <= 1 ? String(list[0]) : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+    };
+    const day = (/** @type {string} */ t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+    const never = off.filter((m) => !m.since), gone = off.filter((m) => m.since);
+    const lines = [];
+    if (never.length) lines.push(`${who(never.map((m) => m.name))} ${never.length === 1 ? "isn't" : "aren't"} connected yet, so questions from ${never.length === 1 ? "its" : "their"} teams will show here once ${never.length === 1 ? "it is" : "they are"}.`);
+    for (const m of gone) lines.push(`${who([m.name])} hasn't been connected since ${day(/** @type {string} */ (m.since))}, so questions from its teams will show here once it's back.`);
+    return lines.join(" ");
+  },
   /** The machines Core's cross-machine read didn't ask, named (an unnamed one is counted): their teams' questions don't show here yet. */
   teamsOn: (/** @type {(string | null)[]} */ names) => {
     const named = names.filter(Boolean), rest = names.length - named.length;

@@ -146,6 +146,13 @@ test("Needs you with paired machines its read didn't ask: the line, beside (neve
   assert.match(part.innerHTML, /Needs you may be incomplete: Dock couldn't be checked just now/); assert.match(part.innerHTML, /Questions your teams on Rosa's laptop and Dock ask you don't show here yet/);
 });
 
+test("Needs you with a paired machine that isn't connected: said once, never as 'may be incomplete'", async () => {
+  const e = fakeEl({ innerHTML: "" });
+  await needs.main(e, { layer: "current", stream: "all" }, needsCtx(needsBody({ machinesCovered: ["laptop", "m-dock"], machinesOff: [{ name: "Dock", since: null }] }), MACHINES), signal); await settle();
+  assert.equal((e.innerHTML.match(/Dock isn't connected yet, so questions from its teams will show here once it is\./g) ?? []).length, 1, e.innerHTML);
+  assert.doesNotMatch(e.innerHTML, /may be incomplete|couldn't be checked/);
+});
+
 test("Needs you with no paired machines, or every one asked: no line", async () => {
   for (const [body, machines] of [[needsBody({ machinesCovered: [] }), NONE], [needsBody({ machinesCovered: ["laptop", "m-dock"] }), MACHINES], [needsBody({ machinesCovered: null }), MACHINES]]) {
     const e = fakeEl({ innerHTML: "" });

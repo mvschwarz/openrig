@@ -1154,6 +1154,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // a host built without loadConfig refuses the same way.
   if (cfg.frontDoor !== undefined && cfg.frontDoor !== null && cfg.frontDoor !== "desk") throw new Error(`${NO_SIGNIN} (frontDoor is ${JSON.stringify(cfg.frontDoor)})`);
   const reloadLead = () => reloadConfig();
+  // Paired machines' names and when each last answered, kept in the data folder from the start: Needs you reads them (which machine
+  // isn't connected) before anyone opens Machines, which used to be the first to name the file.
+  if (cfg?.dataDir) machinesPlace.useKeepFile?.(path.join(cfg.dataDir, "machine-names.json"));
   const archive = createArchive(cfg);
   // A Work slice's folder for "Ask about": {root id, relative path} -> its absolute path inside that root (null if it isn't one), and back.
   // No "(", ")" or line breaks, so the reference line reads back exactly.

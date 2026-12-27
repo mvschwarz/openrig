@@ -53,6 +53,10 @@ export const LIST_MS = 15_000;          // home's list is reused this long (Core
 export const AGENTS_MS = 15_000;        // a machine's agents are reused this long (5 s missed on every tab switch; the list is 15 s too)
 export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
 export const KEEP_MS = 10 * 60_000;     // a machine that can't be read shows its last good agents this long, marked with when
+// A paired machine not heard from this long is off (a computer shut for the weekend, a Studio turned off by choice), not failing: Needs
+// you names it once as not connected, and its silence no longer makes every count uncertain. Shorter than that, it's a failure to check.
+export const OFF_MS = 24 * 60 * 60_000;
+const ANSWERED_SAVE_MS = 10 * 60_000;   // a machine's last answer is written down at most this often (it's read on every Needs you read)
 const MAX_MACHINES = 20, MAX_RIGS = 50, MAX_AGENTS = 300, AT_ONCE = 4;
 export const WORDS = {
   list: "Your other machines couldn't be listed just now. Check again in a moment.",
@@ -221,6 +225,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // two machines running one 'kernel' rig don't share a name once Core names them.
   const fallback = new Set();
   let keepPath = keepFile, kept = /** @type {Map<string, string> | null} */ (null);
+  // When each paired machine last answered this Studio's reads (Needs you's cross-machine read), kept beside the names so a restart
+  // remembers: a machine heard from before isn't "not connected yet" because Core's channel record started again.
+  let answered = /** @type {Map<string, number>} */ (new Map());
   const keptNames = () => {
     if (kept) return kept;
     kept = new Map();
@@ -228,6 +235,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const j = keepPath ? JSON.parse(readFileSync(keepPath, "utf8")) : null;
       for (const [k, v] of Object.entries(j?.names ?? {})) if (HOST_ID.test(k) && typeof v === "string" && v.trim()) kept.set(k, v.trim().slice(0, 60));
       for (const k of Array.isArray(j?.fallback) ? j.fallback : []) if (kept.has(k)) fallback.add(k);
+      for (const [k, v] of Object.entries(j?.answered ?? {})) { const t = typeof v === "string" ? Date.parse(v) : NaN; if (HOST_ID.test(k) && Number.isFinite(t) && t > (answered.get(k) ?? -Infinity)) answered.set(k, t); }
     } catch { /* none kept yet */ }
     return kept;
   };
@@ -236,14 +244,18 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     try {
       mkdirSync(path.dirname(keepPath), { recursive: true });
       const tmp = `${keepPath}.tmp`;
-      writeFileSync(tmp, `${JSON.stringify({ names: Object.fromEntries(kept), ...(fallback.size ? { fallback: [...fallback] } : {}) }, null, 1)}\n`, { mode: 0o600 });
+      writeFileSync(tmp, `${JSON.stringify({ names: Object.fromEntries(kept), ...(fallback.size ? { fallback: [...fallback] } : {}),
+        ...(answered.size ? { answered: Object.fromEntries([...answered].map(([k, t]) => [k, new Date(t).toISOString()])) } : {}) }, null, 1)}\n`, { mode: 0o600 });
       renameSync(tmp, keepPath);
     } catch { /* kept for this run only */ }
   };
   const useKeepFile = (/** @type {string | null} */ f) => {
     if (!f || f === keepPath) return;
-    const mem = kept; keepPath = f; kept = null;
-    if (mem?.size) { const k = keptNames(); let added = false; for (const [id, n] of mem) if (!k.has(id)) { k.set(id, n); added = true; } if (added) saveKept(); }
+    const mem = kept, memAnswered = answered; keepPath = f; kept = null; answered = new Map();
+    const k = keptNames(); let added = false;
+    for (const [id, n] of mem ?? []) if (!k.has(id)) { k.set(id, n); added = true; }
+    for (const [id, t] of memAnswered) if (t > (answered.get(id) ?? -Infinity)) { answered.set(id, t); added = true; }
+    if (added) saveKept();
   };
   /** The machine's one name. keep: this read may fix it (a name Core or the entry note gave, or a fresh read of its agents). */
   const nameFor = (/** @type {{ id: string, name?: string, unnamed?: boolean }} */ m, /** @type {any[] | undefined} */ agentList, keep = false) => {
@@ -285,6 +297,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         if (at && seenAt.has(at)) continue;
         if (at) seenAt.add(at);
         const link = h.transport === "reverse" && ["connected", "down", "refused", "never-connected"].includes(h.link?.state) ? { link: h.link.state } : {};
+        // When its channel was last up, as Core says (a machine that dials in): the end of its last channel, else when that one began.
+        const linkUntil = h.transport === "reverse" ? [h.link?.endedAt, h.link?.lastConnectedAt].find((t) => typeof t === "string" && Number.isFinite(Date.parse(t))) : undefined;
+        if (linkUntil) /** @type {any} */ (link).linkUntil = linkUntil;
         if (h.transport === "reverse") given.add(h.id); else given.delete(h.id);
         const shown = nameFor({ id: h.id, name: name ?? undefined, unnamed: !name }, byMachine.get(h.id)?.value.agents, !!name);
         const named = given.has(h.id) || !!name || shown !== h.id;
@@ -396,6 +411,34 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       .filter(([m, n]) => n !== m.id || given.has(m.id) || !m.unnamed).map(([m, n]) => [m.id, n]));
   };
   handle.agents = agents;
+  /** These paired machines answered just now (Needs you's cross-machine read): written down, at most every ANSWERED_SAVE_MS each.
+   *  @param {string[]} ids */
+  handle.noteAnswered = (ids) => {
+    keptNames();
+    const t = now(); let save = false;
+    for (const id of ids) {
+      if (!HOST_ID.test(String(id))) continue;
+      if (t - (answered.get(id) ?? -Infinity) >= ANSWERED_SAVE_MS) save = true;
+      answered.set(id, t);
+    }
+    if (save) saveKept();
+  };
+  /** The paired machines that aren't connected, WITHOUT waiting (the last good list, as names()): one that has never connected (Core says
+   *  its channel never came up and it has never answered here), or one not heard from for OFF_MS (since: when it last was). A machine
+   *  connected now, one heard from within OFF_MS, or one this Studio knows nothing about is none of these: its failure to answer is a failure.
+   *  @returns {Map<string, { since: string | null }>} */
+  handle.notConnected = (daemon) => {
+    if (!list || now() - list.at >= LIST_MS) machines(daemon).catch(() => {});
+    keptNames();
+    const out = new Map(), t = now();
+    for (const m of list?.value.machines ?? []) {
+      if (m.link === "connected") continue;
+      const heard = Math.max(answered.get(m.id) ?? -Infinity, m.linkUntil ? Date.parse(m.linkUntil) : -Infinity);
+      if (heard === -Infinity) { if (m.link === "never-connected") out.set(m.id, { since: null }); continue; }
+      if (t - heard >= OFF_MS) out.set(m.id, { since: new Date(heard).toISOString() });
+    }
+    return out;
+  };
   // A paired machine's Terminal (host.mjs: its info route and terminalUpgrade): the machine as home's registry lists it now, with Core's
   // terminal: true, and the seat as that machine lists it now (never a last-seen list), as machineask.mjs checks an Ask. Never a raw id.
   handle.terminalSeat = async (daemon, id, seat) => {
@@ -418,7 +461,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
   handle.drop = (/** @type {string | undefined} */ id) => {
     list = null; listFlight = null;
-    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); if (keptNames().delete(id)) saveKept(); }
+    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); const had = answered.delete(id); if (keptNames().delete(id) || had) saveKept(); }
   };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
