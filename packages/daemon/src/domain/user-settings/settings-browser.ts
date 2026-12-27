@@ -77,21 +77,21 @@ export function maskAllowlist(text: string): string {
     return u ? `${scheme}${u.name}:${ALLOWLIST_MASK}@${u.host}` : all;
   });
 }
-/** A list saved from the settings view: each entry whose password still reads as the mask gets the stored password back, from the stored
- *  entry with the same scheme, user and host. The mask is never written over a stored password; one the person typed is kept; an entry
- *  with no stored match is written as given. @param next the list as saved @param stored the list as configured now */
+/** A list saved from the settings view: an entry whose whole text is exactly what the view showed for a stored entry (its password masked)
+ *  gets that stored entry back, so the mask is never written over its password. Stored entries that showed the same text are matched in
+ *  the order they appear. Any other entry (changed, new, or with no stored entry left that showed it) is saved as written.
+ *  @param next the list as saved @param stored the list as configured now */
 export function restoreMaskedAllowlist(next: string, stored: string): string {
   if (!next.includes(ALLOWLIST_MASK)) return next;
-  const passwords = new Map<string, string>();
-  for (const m of stored.matchAll(AUTHORITY)) {
-    const u = userAndHost(m[2]!);
-    if (u) passwords.set(`${m[1]!.toLowerCase()}${u.name}@${u.host.toLowerCase()}`, u.password);
+  const shown = new Map<string, string[]>();
+  for (const item of stored.split(",")) {
+    const entry = item.trim(), display = maskAllowlist(entry);
+    if (entry && display !== entry) shown.set(display, [...(shown.get(display) ?? []), entry]);
   }
-  return next.replace(AUTHORITY, (all, scheme: string, auth: string) => {
-    const u = userAndHost(auth);
-    const kept = u && u.password === ALLOWLIST_MASK ? passwords.get(`${scheme.toLowerCase()}${u.name}@${u.host.toLowerCase()}`) : undefined;
-    return kept !== undefined && u ? `${scheme}${u.name}:${kept}@${u.host}` : all;
-  });
+  return next.split(",").map((item) => {
+    const text = item.trim(), kept = text.includes(ALLOWLIST_MASK) ? shown.get(text)?.shift() : undefined;
+    return kept === undefined ? item : item.replace(text, kept);
+  }).join(",");
 }
 
 /** Value/type policy first; credential and terminal-control checks are defense in depth.

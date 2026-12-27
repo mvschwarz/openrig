@@ -56,6 +56,16 @@ describe("a host entry's list", () => {
   });
 });
 
+/** The config route over this test's store: save one allowed_origins value, and read what the file holds. */
+function route() {
+  const http = new Hono();
+  http.use("*", async (c, next) => { c.set("settingsStore" as never, store as never); await next(); });
+  http.route("/api/config", configRoutes({ home }));
+  const save = (value: string) => http.request("/api/config/daemon.allowed_origins", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value }) });
+  const fileValue = () => (JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as { daemon: { allowedOrigins: string } }).daemon.allowedOrigins;
+  return { save, fileValue };
+}
+
 describe("who can reach this computer", () => {
   // Studio offers Change on these two lists. Each shows as its own configured text, never withheld, so the person can see and change what
   // they set (the page escapes it). Only a secret is masked: a password in an entry's user part, and a configured credential's value.
@@ -90,11 +100,7 @@ describe("who can reach this computer", () => {
   it("a save that leaves a masked password as shown keeps the stored one", async () => {
     const stored = "https://studio.example, custom://fixture-user:pre@fixture-pass@studio.example";
     set({ allowedOrigins: stored });
-    const http = new Hono();
-    http.use("*", async (c, next) => { c.set("settingsStore" as never, store as never); await next(); });
-    http.route("/api/config", configRoutes({ home }));
-    const save = (value: string) => http.request("/api/config/daemon.allowed_origins", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value }) });
-    const fileValue = () => (JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as { daemon: { allowedOrigins: string } }).daemon.allowedOrigins;
+    const { save, fileValue } = route();
     const shown = entry("daemon.allowed_origins")!.value as string;
     expect((await save(shown)).status).toBe(200);
     expect(fileValue(), "saved unchanged").toBe(stored);
@@ -106,6 +112,44 @@ describe("who can reach this computer", () => {
     expect(fileValue(), "a password the person typed").toBe("custom://fixture-user:typed-new@studio.example");
     expect((await save("custom://someone:•••@elsewhere.example")).status).toBe(200);
     expect(fileValue(), "no stored entry to restore from: written as given").toBe("custom://someone:•••@elsewhere.example");
+  });
+
+  // A password comes back only to an entry whose whole text is exactly what the view showed for one stored entry: two entries with the same
+  // scheme, user and host each keep their own; identical ones are matched in order; anything else is saved as written.
+  it("entries with the same scheme, user and host each keep their own password", async () => {
+    const stored = "custom://fixture-user:first-pass@studio.example/one, custom://fixture-user:second-pass@studio.example/two";
+    set({ allowedOrigins: stored });
+    const { save, fileValue } = route();
+    const shown = entry("daemon.allowed_origins")!.value as string;
+    expect(shown).toBe("custom://fixture-user:•••@studio.example/one, custom://fixture-user:•••@studio.example/two");
+    expect((await save(shown)).status).toBe(200);
+    expect(fileValue(), "each its own").toBe(stored);
+    expect((await save("custom://fixture-user:•••@studio.example/two, custom://fixture-user:•••@studio.example/one")).status).toBe(200);
+    expect(fileValue(), "reordered: each still its own").toBe("custom://fixture-user:second-pass@studio.example/two, custom://fixture-user:first-pass@studio.example/one");
+    const twins = "custom://fixture-user:a-pass@studio.example, custom://fixture-user:b-pass@studio.example";
+    set({ allowedOrigins: twins });
+    expect((await save(entry("daemon.allowed_origins")!.value as string)).status).toBe(200);
+    expect(fileValue(), "identical displays: matched in order").toBe(twins);
+    expect((await save("custom://fixture-user:•••@studio.example/three")).status).toBe(200);
+    expect(fileValue(), "changed text: no exact match, saved as written").toBe("custom://fixture-user:•••@studio.example/three");
+  });
+
+  // A save Core rejects says why, quoting the entry as the person sees it: never a stored password put back into it.
+  it("a rejected save's error carries no stored password, and the stored value is unchanged", async () => {
+    const stored = "custom://fixture-user:fixture-pass@studio.example";
+    set({ allowedOrigins: stored });
+    const { save, fileValue } = route();
+    const r = await save("custom://fixture-user:•••@studio.example/bad path");
+    expect(r.status).toBe(400);
+    const body = await r.text();
+    expect(body).not.toContain("fixture-pass");
+    expect(body).toContain("custom://fixture-user:•••@studio.example/bad path");
+    expect(body).toMatch(/has a space or a control character/);
+    expect(fileValue()).toBe(stored);
+    // A stored password the person's text repeats is masked in the error too.
+    const again = await save("custom://fixture-user:fixture-pass@studio.example/bad path");
+    expect(again.status).toBe(400);
+    expect(await again.text()).not.toContain("fixture-pass");
   });
 });
 
