@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseCopyRate, formatCopyRate } from "../src/lib/copy-rate.js";
-import { planFileCopy, buildRsyncArgv, runFileCopy, type CopyPlan } from "../src/lib/file-transfer.js";
+import { planFileCopy, buildRsyncArgv, runFileCopy, pacedKib, retainedPartialLocation, type CopyPlan } from "../src/lib/file-transfer.js";
 import { validateHostRegistry, type SshHostEntry } from "../src/host-registry.js";
 import { fileCommand } from "../src/commands/file.js";
 
@@ -54,13 +54,37 @@ describe("the effective rate: the copy's flag, else the remote host's entry, els
     expect(plan("/tmp/a", "fast-box:/srv/a", "32KiB/s").rate).toEqual({ limit: { kibPerSecond: 32 }, origin: "flag" });
   });
 
-  it("a malformed flag, or a rate on a copy that can't be paced, is refused before anything runs", () => {
+  it("a malformed flag is refused before anything runs", () => {
     const bad = planFileCopy("/tmp/a", "slow-box:/srv/a", { registryLoader, rateLimit: "64" });
     expect(bad).toMatchObject({ ok: false, code: "bad_rate" });
+  });
+
+  it("a rate on a local copy isn't refused: the copy runs unpaced, as before, and says the rate wasn't applied", () => {
     const local = planFileCopy("/tmp/a", "/tmp/b", { registryLoader, rateLimit: "64KiB/s" });
-    expect(local).toMatchObject({ ok: false, code: "rate_unsupported" });
+    if (!local.ok) throw new Error(local.error);
+    expect(local.plan.rateNotApplied).toMatch(/a rate limit applies to copies over ssh; this local copy runs unpaced/);
+    expect(pacedKib(local.plan)).toBeNull();
+    expect(buildRsyncArgv(local.plan)).toEqual(buildRsyncArgv(plan("/tmp/a", "/tmp/b")));
+    expect(retainedPartialLocation(local.plan)).toBeNull();
     // An explicit unlimited asks for nothing a local copy can't do.
-    expect(planFileCopy("/tmp/a", "/tmp/b", { registryLoader, rateLimit: "unlimited" }).ok).toBe(true);
+    const unlimited = plan("/tmp/a", "/tmp/b", "unlimited");
+    expect(unlimited.rateNotApplied).toBeUndefined();
+  });
+
+  it("a rate on a native Windows SFTP copy isn't refused: it runs unpaced and says so, with the choices", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const planned = planFileCopy("C:\\data\\a.bin", "slow-box:/srv/a", { registryLoader });
+      if (!planned.ok) throw new Error(planned.error);
+      expect(planned.plan.rate).toMatchObject({ origin: "host", hostId: "slow-box" });
+      expect(planned.plan.rateNotApplied).toMatch(/native Windows copies over SFTP can't be paced yet, so this copy runs unpaced/);
+      expect(planned.plan.rateNotApplied).toMatch(/--rate-limit unlimited/);
+      expect(planned.plan.rateNotApplied).toMatch(/copy_rate_limit on host 'slow-box'/);
+      expect(pacedKib(planned.plan)).toBeNull();
+      expect(retainedPartialLocation(planned.plan)).toBeNull();
+      expect(planned.plan.expected).toBeUndefined();
+    } finally { Object.defineProperty(process, "platform", platform); }
   });
 });
 
@@ -109,7 +133,10 @@ describe("expected duration", () => {
     expect(plan(path.join(dir, "a.bin"), "slow-box:/srv/a").expected).toEqual({ bytes: 128 * 1024, seconds: 2 });
     expect(plan(dir, "slow-box:/srv/d").expected).toEqual({ bytes: 192 * 1024, seconds: 3 });
     expect(plan("slow-box:/srv/a", path.join(dir, "out")).expected).toEqual({ bytes: null, seconds: null });
-    expect(plan(path.join(dir, "a.bin"), "fast-box:/srv/a").expected).toEqual({ bytes: 128 * 1024, seconds: null });
+    // An unpaced copy doesn't walk its source: no size, no duration, as before this change.
+    expect(plan(path.join(dir, "a.bin"), "fast-box:/srv/a").expected).toBeUndefined();
+    expect(plan(dir, "slow-box:/srv/d", "unlimited").expected).toBeUndefined();
+    expect(plan(dir, path.join(dir, "copy"), "64KiB/s").expected).toBeUndefined();
   });
 });
 
@@ -132,6 +159,22 @@ describe("a paced copy that stops", () => {
     expect(child.killed).toEqual(["SIGTERM"]);
     expect(result).toMatchObject({ ok: false, failedStep: "cancelled", retainedPartial: "slow-box:/srv/.rig-partial" });
     expect(signals.listenerCount("SIGTERM")).toBe(0);
+  });
+
+  it("a second stop signal ends an rsync that hasn't ended on the first", async () => {
+    const child = fakeChild();
+    child.kill = (signal = "SIGTERM") => { child.killed.push(signal); if (signal === "SIGKILL") setImmediate(() => child.emit("close", null, signal)); return true; };
+    const signals = new EventEmitter();
+    const running = runFileCopy(plan("/tmp/a", "slow-box:/srv/a"), { spawn: (() => child) as never, signals });
+    await new Promise(r => setImmediate(r));
+    signals.emit("SIGINT");
+    await new Promise(r => setImmediate(r));
+    expect(child.killed).toEqual(["SIGTERM"]);
+    signals.emit("SIGINT");
+    const result = await running;
+    expect(child.killed).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(result).toMatchObject({ ok: false, failedStep: "cancelled" });
+    expect(signals.listenerCount("SIGINT")).toBe(0);
   });
 
   it("a failed paced upload names where its partial data is kept, and how to finish it", async () => {
@@ -178,12 +221,25 @@ describe("rig file copy output", () => {
   it("JSON says the rate and where it came from, and the expected duration", async () => {
     const { out } = await runCommand(["/etc/hostname", "slow-box:/srv/a", "--json", "--dry-run"]);
     const json = JSON.parse(out);
-    expect(json.rate).toEqual({ limit: "64KiB/s", kibPerSecond: 64, origin: "host", hostId: "slow-box" });
+    expect(json.rate).toEqual({ limit: "64KiB/s", kibPerSecond: 64, origin: "host", hostId: "slow-box", applied: true, notApplied: null });
     expect(json.expected).toMatchObject({ bytes: expect.any(Number) });
     const unset = JSON.parse((await runCommand(["/etc/hostname", "fast-box:/srv/a", "--json"])).out);
-    expect(unset.rate).toEqual({ limit: "unlimited", kibPerSecond: null, origin: "unset" });
+    expect(unset.rate).toEqual({ limit: "unlimited", kibPerSecond: null, origin: "unset", applied: true, notApplied: null });
+    expect(unset.expected).toEqual({ bytes: null, seconds: null });
     const flag = JSON.parse((await runCommand(["/etc/hostname", "slow-box:/srv/a", "--json", "--rate-limit", "unlimited"])).out);
-    expect(flag.rate).toEqual({ limit: "unlimited", kibPerSecond: null, origin: "flag" });
+    expect(flag.rate).toEqual({ limit: "unlimited", kibPerSecond: null, origin: "flag", applied: true, notApplied: null });
+    const local = JSON.parse((await runCommand(["/etc/hostname", "/tmp/rig-copy-out", "--json", "--rate-limit", "64KiB/s"])).out);
+    expect(local.ok).toBe(true);
+    expect(local.rate).toMatchObject({ limit: "64KiB/s", origin: "flag", applied: false, notApplied: expect.stringContaining("this local copy runs unpaced") });
+    expect(local.expected).toEqual({ bytes: null, seconds: null });
+  });
+
+  it("a local copy given a rate says before it starts that the rate isn't applied, then copies", async () => {
+    const local = await runCommand(["/etc/hostname", "/tmp/rig-copy-out", "--rate-limit", "64KiB/s"]);
+    expect(local.err).toMatch(/^Rate not applied: a rate limit applies to copies over ssh; this local copy runs unpaced/m);
+    expect(local.err).not.toContain("Copying at");
+    expect(local.ran && pacedKib(local.ran)).toBeNull();
+    expect(local.out).toContain("Copied /etc/hostname");
   });
 
   it("human output names the rate and its origin, before a paced transfer with its expected duration", async () => {

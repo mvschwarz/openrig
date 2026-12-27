@@ -242,8 +242,12 @@ export interface CopyPlan {
   /** The rate this copy runs at, and where it came from: the copy's --rate-limit, the remote host's copy_rate_limit, or
    *  neither (unlimited). Absent on plans built by hand, which read as unset. */
   rate?: CopyRate;
-  /** Before the transfer: the local source's size, and how long it takes at the rate. Unknown reads null. */
+  /** Before a paced transfer only: the local source's size, and how long it takes at the rate. Unknown reads null. An
+   *  unpaced copy doesn't walk its source, so it has none. */
   expected?: { bytes: number | null; seconds: number | null };
+  /** A rate this copy can't apply (a local copy, or native Windows SFTP): why, in words the person reads before the
+   *  transfer. The copy runs unpaced, exactly as one with no rate. */
+  rateNotApplied?: string;
 }
 
 export type CopyRate = { limit: CopyRateLimit; origin: "flag" | "unset" } | { limit: CopyRateLimit; origin: "host"; hostId: string };
@@ -252,10 +256,11 @@ export type CopyRate = { limit: CopyRateLimit; origin: "flag" | "unset" } | { li
  *  creates it where it's needed, excludes it on the sending side, and removes it once the file is complete. */
 export const PARTIAL_DIR = ".rig-partial";
 
-/** A paced copy: one with a rate limit in effect. Only these change rsync's argv; unset and unlimited copies run as before. */
+/** A paced copy: one with a rate limit in effect that this copy applies. Only these change rsync's argv; unset and
+ *  unlimited copies, and ones whose rate can't be applied, run as before. */
 export function pacedKib(plan: CopyPlan): number | null {
   const limit = plan.rate?.limit;
-  return limit && limit !== "unlimited" ? limit.kibPerSecond : null;
+  return limit && limit !== "unlimited" && plan.rateNotApplied === undefined ? limit.kibPerSecond : null;
 }
 
 export type PlanResult = { ok: true; plan: CopyPlan } | { ok: false; error: string; code: string };
@@ -320,18 +325,23 @@ export function planFileCopy(rawSrc: string, rawDst: string, opts: { dryRun?: bo
   const [src, dst] = [sides[0]!, sides[1]!];
   const rate = effectiveRate(src, dst, opts.rateLimit);
   if (!rate.ok) return rate;
-  const paced = rate.rate.limit !== "unlimited";
-  // A rate OpenRig can't apply is refused, never dropped: local copies and native Windows SFTP don't take one.
-  if (paced && src.kind === "local" && dst.kind === "local") {
-    return { ok: false, code: "rate_unsupported", error: "a rate limit applies to copies over ssh; this copy is local to local. Leave out --rate-limit (or give unlimited)." };
+  const limited = rate.rate.limit !== "unlimited";
+  // A rate this copy can't apply isn't refused: the copy runs unpaced, as it would with no rate, and says so before it
+  // starts. Local copies and native Windows SFTP don't take one.
+  const notApplied = !limited ? undefined
+    : src.kind === "local" && dst.kind === "local"
+      ? "a rate limit applies to copies over ssh; this local copy runs unpaced."
+      : process.platform === "win32"
+        ? `native Windows copies over SFTP can't be paced yet, so this copy runs unpaced. To copy without a limit on purpose, give --rate-limit unlimited${rate.rate.origin === "host" ? ` (or clear copy_rate_limit on host '${rate.rate.hostId}')` : ""}; to keep the limit, copy from a POSIX shell with rsync instead.`
+        : undefined;
+  const planned: CopyPlan = { src, dst, dryRun: opts.dryRun === true, rate: rate.rate, ...(notApplied ? { rateNotApplied: notApplied } : {}) };
+  // Only a paced copy walks its source, for the expected duration it prints: an unpaced one starts as it always did.
+  const kib = pacedKib(planned);
+  if (kib !== null) {
+    const bytes = src.kind === "local" ? localSize(src.path) : null;
+    planned.expected = { bytes, seconds: bytes !== null ? Math.ceil(bytes / (kib * 1024)) : null };
   }
-  if (paced && process.platform === "win32") {
-    return { ok: false, code: "rate_unsupported", error: `native Windows copies over SFTP can't be paced yet, so this copy would run unlimited. Give --rate-limit unlimited to copy without a limit${rate.rate.origin === "host" ? `, or clear copy_rate_limit on host '${rate.rate.hostId}'` : ""}.` };
-  }
-  const bytes = src.kind === "local" ? localSize(src.path) : null;
-  const kib = rate.rate.limit === "unlimited" ? null : rate.rate.limit.kibPerSecond;
-  const expected = { bytes, seconds: bytes !== null && kib !== null ? Math.ceil(bytes / (kib * 1024)) : null };
-  return { ok: true, plan: { src, dst, dryRun: opts.dryRun === true, rate: rate.rate, expected } };
+  return { ok: true, plan: planned };
 }
 
 /** The copy's own --rate-limit wins (unlimited included); else the remote side's host entry; else unlimited. */
@@ -395,7 +405,7 @@ export function buildRsyncArgv(plan: CopyPlan): string[] {
   const argv = ["--archive", "--itemize-changes", "--stats"];
   if (plan.dryRun) argv.push("--dry-run");
   const remote = plan.src.kind === "remote" ? plan.src : plan.dst.kind === "remote" ? plan.dst : null;
-  // A paced copy (local-to-local and Windows plans with a rate are refused in planFileCopy): rsync's own rate limit, in
+  // A paced copy (local-to-local and Windows plans never apply a rate; see planFileCopy): rsync's own rate limit, in
   // KiB/s with no suffix, which GNU rsync and macOS openrsync both read as 1024-byte units; an interrupted file kept aside
   // for a retry, never written over the destination (no --partial, --append or --inplace); and its progress.
   const kib = remote ? pacedKib(plan) : null;
@@ -506,11 +516,14 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn; signa
   const stdoutDecoder = new StringDecoder("utf8");
   const stderrDecoder = new StringDecoder("utf8");
   let spawnFailed: NodeJS.ErrnoException | null = null;
-  // Stopping this command stops its copy: the signal goes on to rsync, which ends its ssh, so no transfer runs on
-  // without it. Without this, a caller that ends only this process leaves rsync sending.
+  // Stopping this command (SIGINT, SIGTERM or SIGHUP) stops its copy: the signal goes on to rsync as SIGTERM, which ends
+  // its ssh, so no transfer runs on without it. Without this, a caller that ends only this process leaves rsync sending.
+  // A second such signal, while rsync hasn't ended, sends SIGKILL, so a hung rsync can still be stopped from the keyboard.
   let cancelled: string | null = null;
   const signals = deps.signals ?? process;
-  const onSignal = (signal: string) => () => { if (cancelled === null) { cancelled = signal; child.kill?.("SIGTERM"); } };
+  const onSignal = (signal: string) => () => {
+    if (cancelled === null) { cancelled = signal; child.kill?.("SIGTERM"); } else child.kill?.("SIGKILL");
+  };
   const handlers = CANCEL_SIGNALS.map(signal => [signal, onSignal(signal)] as const);
   for (const [signal, handler] of handlers) signals.on(signal, handler);
   // rsync --progress rewrites one line with carriage returns; each complete reading goes to the caller.

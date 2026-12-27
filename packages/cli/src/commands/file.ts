@@ -30,12 +30,12 @@ function operandLabel(side: CopyPlan["src"]): string {
 function rateJson(plan: CopyPlan) {
   const rate = plan.rate ?? { limit: "unlimited" as const, origin: "unset" as const };
   return { limit: formatCopyRate(rate.limit), kibPerSecond: rate.limit === "unlimited" ? null : rate.limit.kibPerSecond, origin: rate.origin,
-    ...(rate.origin === "host" ? { hostId: rate.hostId } : {}) };
+    ...(rate.origin === "host" ? { hostId: rate.hostId } : {}), applied: plan.rateNotApplied === undefined, notApplied: plan.rateNotApplied ?? null };
 }
 function rateWords(plan: CopyPlan): string {
   const rate = plan.rate ?? { limit: "unlimited" as const, origin: "unset" as const };
   const from = rate.origin === "host" ? `from host ${rate.hostId}` : rate.origin === "flag" ? "from --rate-limit" : "not set";
-  return `${formatCopyRate(rate.limit)} (${from})`;
+  return `${formatCopyRate(rate.limit)} (${from})${plan.rateNotApplied ? ", not applied" : ""}`;
 }
 
 export function fileCommand(deps: FileCommandDeps = {}): Command {
@@ -58,7 +58,8 @@ one copy, not all traffic to the host. A paced copy keeps an interrupted file in
 .rig-partial folder beside the destination, never over it: run the same copy again to
 finish from it. It shows progress, and ssh keepalives fail a dead link after about a
 minute; there is no overall time limit. Before a paced upload, it prints the expected
-duration from the local source's size. Local copies and native Windows SFTP can't be paced.
+duration from the local source's size. Local copies and native Windows SFTP can't be paced:
+a rate given for one isn't applied, and the copy says so before it starts and runs unpaced.
 
 Native Windows uses OpenSSH's SFTP subsystem. To address a remote Windows drive,
 use an absolute path such as windows-box:/C:/Users/me/report.txt.
@@ -89,6 +90,8 @@ IPv6 targets when using rsync:
       const dstLabel = operandLabel(plan.dst);
       const run = deps.run ?? runFileCopy;
       const paced = pacedKib(plan) !== null;
+      // A rate this copy can't apply: said before anything runs, on stderr (JSON on stdout stays one object).
+      if (plan.rateNotApplied) console.error(`Rate not applied: ${plan.rateNotApplied}`);
       // Before a paced transfer, on stderr (JSON on stdout stays one object): how much, and how long at that rate, so a
       // caller can give it time. An unknown size says so.
       if (paced && !plan.dryRun) {
