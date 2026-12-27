@@ -279,7 +279,9 @@ plain view prints them on one `credits:` line under the row. An older daemon's r
 A Claude row read by the token probe carries `items[].observations[].row.claudeCredits` in the same way, with
 `creditAvailability` and `availabilityReason` taken only from the overage status a fresh probe reported: `allowed` or
 `allowed_warning` is `available`, `rejected` is `unavailable`, anything else is `unknown`. It says what the provider
-reported, not that credits remain.
+reported, not that credits remain. `--all-hosts` shows it only for the machine you run the check on: another machine
+that serves a token-probe row is refused whole, so none of its rows show, and its `hosts[].usageReason` says the shape
+isn't recognized.
 
 **Never put `--refresh` in the timer's check.** `rig provider status --all-hosts --refresh` starts a native read of the
 accounts on every machine. Run it only when the person asks for a fresh reading now.
@@ -318,7 +320,7 @@ accounts on every machine. Run it only when the person asks for a fresh reading 
 | `seatAccounts[].seats[].observed` | What the seat itself was seen reporting: whether its status line has sent windows and when (`seatAccounts[].seats[].observed.lastSampledAt`), and `seatAccounts[].seats[].observed.differsFrom`, the seats whose readings disagree with it. Observed facts, still not a link to an allowance |
 
 **The decision on each fire,** using the table in "Every time the timer fires". A usable reading is a `fresh`
-observation of the chosen window whose `level` isn't `unknown`.
+observation of the chosen window whose `level` isn't `unknown` and whose `remainingPercent` is a number.
 - **Met:** a usable reading is below the threshold. Tell them the lowest one, with its machine, `observedAt` and
   `resetsAt`. If the linkage is `conflict`, also tell them the machines disagree, from `items[].notes`, rather than
   presenting the lowest as the reading.
@@ -327,10 +329,11 @@ observation of the chosen window whose `level` isn't `unknown`.
   saying the account is also observed under another login email (or with none), its linkage reads `unknown` on one
   machine, or `same` on several. Use its own usable readings as above. When you tell the person, say that login's
   observations are unlinked: not added, and not merged.
-- **Can't tell:** no usable reading: none `fresh`, or the fresh ones' `level` is `unknown`, which includes a null
-  `remainingPercent`. Also when the allowance is missing from the answer or its key is null, or (Codex) no login email
-  was recorded, or no item, or more than one, carries both the key and the recorded email. Use the once-then-quiet
-  unknown rule, and give the reason (`freshnessReason`, `levelReason`, or the machine's `usageReason`).
+- **Can't tell:** no usable reading: none `fresh`, or the fresh ones have `level` `unknown` or a null
+  `remainingPercent` (an `exhausted` window can have one). Also when the allowance is missing from the answer or its key
+  is null, or (Codex) no login email was recorded, or no item, or more than one, carries both the key and the recorded
+  email. Use the once-then-quiet unknown rule, and give the reason (`freshnessReason`, `levelReason`, or the
+  machine's `usageReason`).
 
 The task body, for the person's own allowance, window and threshold:
 
@@ -339,15 +342,15 @@ Person's words: "Warn me when my Claude allowance drops below 20% of its 5-hour 
 Check: `rig provider status --all-hosts --json` (served readings only; never --refresh).
 Allowance: key <allowance key>, provider claude, window five_hour. Chosen with the person.
 (For Codex, also: login email <email shown in the label>.)
-Usable: a fresh observation of that window whose level isn't unknown.
+Usable: a fresh observation of that window whose level isn't unknown and whose remainingPercent is a number.
 Met: a usable reading with remainingPercent below 20. Report the lowest, with its machine, observedAt and resetsAt.
 Never add machines' numbers. If the linkage is conflict, say the machines disagree (items[].notes).
 Claude: say the windows come from seats' status lines and aren't proven to be the identity's login (identityNote).
 Codex: the one item with the recorded key and email is theirs even if its linkage is unknown; say the other login's
 observations are unlinked (items[].notes).
-Can't tell: no usable reading (none fresh, or level unknown: give its levelReason), the allowance missing or its key
-null, or (Codex) no email recorded, or no item, or more than one, carries both the key and the recorded email. Give the
-reason.
+Can't tell: no usable reading (none fresh, level unknown or remainingPercent null: give its levelReason), the allowance
+missing or its key null, or (Codex) no email recorded, or no item, or more than one, carries both the key and the
+recorded email. Give the reason.
 Interval: 30m.
 Tell them: <entityId>@external (human channel), once, when met.
 Stop: after telling them once, or when they say stop.

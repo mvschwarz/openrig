@@ -725,10 +725,13 @@ Detail reads remain separate; clients need not fetch every body just to label co
   readings as one account rests on the deployment assumption the row's `provenance` names (one account per
   host), not on a measured identity. Only current readings decide a Claude row's `state`: a percentage from 0 to
   100, a reset that hasn't passed, and not yet past the reading's own freshness limit (15 minutes after `asOf` when it has none).
-  One exception: an old 100% whose reset is still ahead keeps the row `limited`, unless a current reading of the
-  same `window` exists. Current readings whose reset times disagree are reported as `anomalies`, and the row's
-  `state` can then be `explicit_unknown`. It is also `explicit_unknown` when no reading can decide, and
-  `unknownReason` says why; it starts with `stale_reading:` for an old reading or a passed reset, and with
+  Two exceptions: an old 100% whose reset is still ahead keeps the row `limited`, unless a current reading of the
+  same `window` exists, and so does fresh limit evidence from the provider (a seat's usage-limit failure). A `limited`
+  Claude row has `resetsAt` only when the reset of every window that is, or may be, at its limit is known. Current
+  readings whose reset times disagree are reported as `anomalies`, and the row's `state` can then be
+  `explicit_unknown`. It is also `explicit_unknown` when no reading can decide, or when no
+  window is at its limit but one that no reading decides was last read at 100%, unless its reset is known to have
+  passed. `unknownReason` says why; it starts with `stale_reading:` for an old reading or a passed reset, and with
   `unreadable_reading:` for a value that can't be read, which it names. Readings that don't decide stay in
   `windows`. The row says nothing about paid credits. Show the row's `state`, `anomalies` and each reading's seat and
   `asOf` as reported, rather than merging readings that happen to match.

@@ -144,6 +144,8 @@ interface ReadingProblem {
   reason: string;
   /** its reset is known and still to come */
   resetAhead: boolean;
+  /** its reset is known and has passed */
+  resetPassed: boolean;
 }
 
 /** #5537: why a status-line reading says nothing about the present, or null when it does. It is current until its own
@@ -154,7 +156,8 @@ function readingProblem(s: ProviderSignal, now: string): ReadingProblem | null {
   const staleAfterMs = typeof s.staleAfter === "string" ? Date.parse(s.staleAfter) : NaN;
   const resetMs = typeof s.resetsAt === "string" ? Date.parse(s.resetsAt) : null;
   const problem = (kind: ReadingProblem["kind"], reason: string): ReadingProblem => ({
-    kind, reason: `${s.seatSession ?? "a seat"}'s ${s.window ?? "unnamed"} window ${reason}`, resetAhead: resetMs !== null && resetMs > nowMs,
+    kind, reason: `${s.seatSession ?? "a seat"}'s ${s.window ?? "unnamed"} window ${reason}`,
+    resetAhead: resetMs !== null && resetMs > nowMs, resetPassed: resetMs !== null && resetMs <= nowMs,
   });
   if (!isReadablePercent(s.usedPercent)) return problem("unreadable", unreadablePercentReason(s.usedPercent));
   if (resetMs !== null && !Number.isFinite(resetMs)) return problem("unreadable", unreadableResetReason(s.resetsAt));
@@ -208,6 +211,11 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
   const heldAtLimit = judged.filter(({ signal, problem }) => problem?.kind === "stale" && problem.resetAhead && signal.usedPercent === 100
     && !usable.some((u) => u.window === signal.window)).map((r) => r.signal);
   const deciding = [...usable, ...heldAtLimit];
+  // A window that no reading decides may still be exhausted when its reading says 100%, or a percentage that can't be
+  // read, and its reset isn't known to have passed. Then nobody knows when the limit lifts.
+  const maybeExhausted = judged.filter(({ signal, problem }) => problem !== null && !problem.resetPassed
+    && (signal.usedPercent === 100 || !isReadablePercent(signal.usedPercent))
+    && !deciding.some((d) => d.window === signal.window));
 
   const anomalies = conflictingSeatWindows(usable, input.now);
   if (anomalies.length > 0) {
@@ -233,12 +241,12 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
     const exhausted = deciding.filter((s) => s.usedPercent! >= 100);
     // Every exhausted window must reset before the provider limit can lift.
     // Preserve source timestamps, compare instants (not lexical offsets), and
-    // omit a lift time when any blocking window has no usable reset evidence.
+    // omit a lift time when any window that blocks, or may block, has no usable reset evidence.
     const resets = exhausted.map((s) => s.resetsAt);
     const knownResets = resets.filter((reset): reset is string =>
       typeof reset === "string" && Number.isFinite(Date.parse(reset)),
     );
-    const resetsAt = knownResets.length === resets.length
+    const resetsAt = knownResets.length === resets.length && maybeExhausted.length === 0
       ? knownResets.reduce((latest, reset) => Date.parse(reset) > Date.parse(latest) ? reset : latest)
       : undefined;
     return { ...base, state: "limited", ...(resetsAt !== undefined ? { resetsAt } : {}) };
@@ -246,6 +254,9 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
   // A failure proves interruption even when an earlier meter was below 100%; it does not
   // identify a window or its reset. Preserve conflicting-window handling above this branch.
   if (freshAtLimit.length > 0) return { ...base, state: "limited" };
+  // A 100% that can't decide still contradicts the lower readings of the other windows.
+  const atLimit = maybeExhausted.find(({ signal }) => signal.usedPercent === 100)?.problem;
+  if (atLimit) return { ...base, state: "explicit_unknown", unknownReason: `${atLimit.kind}_reading: ${atLimit.reason}` };
   if (maxUsed >= NEARING_THRESHOLD_PERCENT) return { ...base, state: "nearing" };
   return { ...base, state: "ok" };
 }
