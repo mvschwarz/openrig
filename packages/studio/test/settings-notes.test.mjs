@@ -199,3 +199,45 @@ test("a change the person couldn't be told of says so, and tells the one who mad
   assert.equal(doneWords({ ok: true, told: "qitem-1" }, "Maya", BRING_WORDS.saved), BRING_WORDS.saved);
   assert.equal(doneWords({ ok: true, told: null }, "Maya", BRING_WORDS.undone), BRING_WORDS.undone);
 });
+
+test("Edit and Undo only where a change can be made: a Studio with writes off offers neither", async () => {
+  assert.equal((await run("GET", "/notes")).body.canEdit, true);
+  assert.equal((await run("GET", "/notes", { writes: false })).body.canEdit, false);
+});
+
+test("a change sent with no answer back says it may have gone through, never that it wasn't saved; a refusal still says so", async () => {
+  const lost = await run("POST", "/notes/save", { daemon: core({ put: { status: 0, body: null } }), body: { person: "maya", text: "- New\n", expect: "abc123" } });
+  assert.equal(lost.code, 502); assert.equal(lost.body.unconfirmed, true); assert.equal(lost.body.why, NOTES_WORDS.unconfirmedSave);
+  const lostUndo = await run("POST", "/notes/undo", { daemon: core({ undo: { status: 0, body: null } }), body: { person: "maya", of: "abc123" } });
+  assert.equal(lostUndo.body.why, NOTES_WORDS.unconfirmedUndo);
+  const refused = await run("POST", "/notes/save", { daemon: core({ put: { status: 503, body: { ok: false, error: "write_failed" } } }), body: { person: "maya", text: "- New\n", expect: "abc123" } });
+  assert.equal(refused.body.why, NOTES_WORDS.failed); assert.equal(refused.body.unconfirmed, undefined);
+});
+
+test("a save refused because the notes changed shows the newer notes, and the next save waits for the person's choice", async () => {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const { bringMain } = await import("../web/places/settings/notes.mjs");
+  const newer = { ...page().notes, text: "- Someone else's newer line\n", revision: "zzz999" };
+  let reads = 0; const posts = [];
+  const ctx = { href: () => "/settings/notes", api: async (/** @type {string} */ _u, /** @type {any} */ o) => {
+    if (o?.method === "POST") { posts.push(o.body); return posts.length === 1 ? { ok: false, stale: true, why: NOTES_WORDS.stale } : { ok: true, changed: true, revision: "new000", told: null }; }
+    reads++; return reads === 1 ? page() : page({ notes: newer });
+  } };
+  let typed = "- My own words\n", onClick = /** @type {any} */ (null);
+  const el = fakeEl({}); const make = el.ownerDocument.createElement;
+  el.ownerDocument.createElement = () => { const r = make(); r.addEventListener = (/** @type {string} */ t, /** @type {any} */ fn) => { if (t === "click") onClick = fn; };
+    r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? { value: typed, focus() {} } : null; return r; };
+  await bringMain(el, { notes: true }, ctx, new AbortController().signal);
+  const press = async (/** @type {string} */ key) => { onClick({ target: { closest: () => ({ dataset: { [key]: "" } }) } }); await new Promise((ok) => setTimeout(ok, 20)); };
+  await press("bringEdit");
+  await press("bringSave");
+  assert.equal(posts[0].expect, "abc123", "saved from the version the edit started from");
+  const h = el.innerHTML.replace(/&#39;/g, "'");
+  assert.match(h, /data-bring-newer>[\s\S]*Someone else's newer line/, "the newer notes are shown");
+  assert.match(h, /<button class="btn pri sm" type="button" data-bring-save disabled/, "no save until the person chooses");
+  assert.match(h, /data-bring-said>Your notes changed since you opened them/);
+  await press("bringKeepMine");
+  assert.doesNotMatch(el.innerHTML, /data-bring-newer/);
+  await press("bringSave");
+  assert.deepEqual(posts[1], { person: "maya", text: "- My own words\n", expect: "zzz999" }, "saved over the newer version on purpose, from it");
+});

@@ -62,13 +62,16 @@ Put the observations you didn't turn into principles, and any retired lines with
 ## 3. Save it, and tell them in one sentence
 
 ```bash
-rig gateway human notes set <person> --distill --file <notes file> --archive-file <archive file> --expect <revision> --reason "<one sentence>"
+rig gateway human notes set <person> --distill --file <notes file> --archive-file <archive file> --expect <revision> --observed <through> --reason "<one sentence>"
 ```
 
 - `--distill` records it as a distill; without it, a change is a hand edit by whoever made it.
 - If it says they weren't told (the update to them couldn't be filed), tell them another way.
 
 - `--expect` is the revision gather printed: if the person edited their notes meanwhile, it's refused; gather again and start from theirs.
+- `--observed` is where the signals you read end (gather prints it): the next read starts there, so a card that came in while you
+  wrote, or one past a read's limit, is still read next time. Gather says when one person has more cards than one read holds: save,
+  then gather again.
 - `--reason` is what the person reads in Needs you, as an update with Undo: what changes for them, in their terms. For example:
   "I'll group routine build updates into one at the end of the day: you acknowledged 5 of 5 without replying."
 - The daemon keeps the last 10 versions, so the person (or you, at their word) can undo it:

@@ -10,6 +10,7 @@ import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 // as the distiller of their Needs you notes reads it: titles and the person's own words, never a card's body.
 const PERSON = "maya@external", ASKER = "dev-build@greystone";
 const registry = { ok: true as const, entities: [{ entityId: "maya", class: "human" as const, displayName: "Maya", address: PERSON,
+  connectorBindings: [], prefs: { deliveryClass: "B" as const } }, { entityId: "rosa", class: "human" as const, displayName: "Rosa", address: "rosa@external",
   connectorBindings: [], prefs: { deliveryClass: "B" as const } }] };
 const questions = [{ id: "q1", question: "Merge the README edit?", options: [{ id: "yes", label: "Merge it" }, { id: "no", label: "Not yet" }] }];
 
@@ -96,5 +97,73 @@ describe("a person's signals", () => {
   it("refuses an id that isn't a person id", () => {
     const f = fixture();
     expect(personSignals(f.db, "../x", { since: "2026-12-01T00:00:00.000Z", now: f.now })).toMatchObject({ ok: false });
+  });
+  // A teammate may answer or close another person's ask as themselves: that's not what the person wants, so it's set apart.
+  it("an answer someone else gave the person's card isn't theirs: set apart, and not counted as answered", async () => {
+    const f = fixture();
+    const card = await f.ask("Merge the release notes");
+    await f.contract.act({ verb: "answer", qitemId: card, actorSession: "rosa@external", questionId: "q1", optionId: "no" });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    const c = read.cards.find((x) => x.title === "Merge the release notes");
+    expect(c?.answer).toBeUndefined();
+    expect(c).toMatchObject({ answeredBySomeoneElse: true });
+    expect(read.counts.answered).toBe(0);
+  });
+
+  it("an answer to an ask with no questions keeps the person's words", async () => {
+    const f = fixture();
+    const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",
+      evidenceRef: "/fixture", nudge: false })).qitemId;
+    await f.contract.act({ verb: "answer", qitemId: plain, actorSession: PERSON, decision: "Ship it on Monday" });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.cards.find((x) => x.title === "When should we ship?")).toMatchObject({ answer: { words: "Ship it on Monday" } });
+    expect(read.counts.answered).toBe(1);
+  });
+
+  it("feedback is a touch: an old open card the person just gave a signal on isn't stale; an untouched one is", async () => {
+    const f = fixture();
+    const touched = await f.ask("Old, but the person said more like this");
+    f.age(touched, "2026-12-10T12:00:00.000Z");
+    f.db.prepare("INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, audit_notes_json) VALUES ('a-1', 'feedback', ?, ?, '2026-12-25T12:00:00.000Z', '{\"signal\":\"more\"}')").run(touched, PERSON);
+    const untouched = await f.ask("Old and untouched");
+    f.age(untouched, "2026-12-10T12:00:00.000Z");
+    const read = personSignals(f.db, "maya", { since: "2026-12-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.cards.find((x) => x.title === "Old, but the person said more like this")).toMatchObject({ stale: false });
+    expect(read.cards.find((x) => x.title === "Old and untouched")).toMatchObject({ stale: true });
+  });
+
+  it("a card that went stale after the last distill is news: read again, as stale", async () => {
+    const f = fixture();
+    const quiet = await f.ask("Nobody touched this");
+    f.age(quiet, "2026-12-17T12:00:00.000Z");   // stale from 12-24, after a distill on 12-20
+    const read = personSignals(f.db, "maya", { since: "2026-12-20T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.cards.find((x) => x.title === "Nobody touched this")).toMatchObject({ open: true, stale: true });
+    // Already stale at the last distill (it was read then): not again.
+    const older = personSignals(f.db, "maya", { since: "2026-12-25T00:00:00.000Z", now: f.now });
+    expect(older.ok && older.cards.map((x) => x.title)).toEqual([]);
+  });
+
+  it("a read past its limit holds the oldest cards, and its through leaves none behind: the next read from there has the rest", () => {
+    const f = fixture();
+    const insert = f.db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body, summary, human_intent)
+      VALUES (?, ?, ?, ?, ?, 'done', 'routine', 'b', ?, 'update')`);
+    for (let n = 0; n < 501; n++) {
+      const at = new Date(Date.parse("2026-12-01T00:00:00.000Z") + n * 60_000).toISOString();
+      insert.run(`q-${n}`, at, at, ASKER, PERSON, `Card ${n}`);
+    }
+    const first = personSignals(f.db, "maya", { since: "2026-11-01T00:00:00.000Z", now: f.now });
+    if (!first.ok) throw new Error(first.error);
+    expect(first.truncated).toBe(true);
+    expect(first.cards).toHaveLength(500);
+    expect(first.cards.some((c) => c.title === "Card 500")).toBe(false);
+    expect(first.cards[0]!.title).toBe("Card 499");   // newest first, of the oldest 500
+    expect(first.through).toBe(first.cards[0]!.createdAt);
+    const next = personSignals(f.db, "maya", { since: first.through, now: f.now });
+    expect(next.ok && next.cards.map((c) => c.title)).toEqual(["Card 500", "Card 499"]);
+    expect(next.ok && next.truncated).toBe(false);
   });
 });

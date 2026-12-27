@@ -5,6 +5,8 @@ import fs from "node:fs";
 import { canTeach, teachRow, TEACH_WORDS } from "../web/places/needs/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
+/** Every regular-expression character escaped, backslash included. */
+const escapeRe = (/** @type {string} */ t) => t.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 const mine = { id: "qitem-20261226010000-aaaaaaaaaaaaaaaa", assignee: { kind: "you" }, open: false };
 const data = { canAnswer: true, canWrite: true };
 
@@ -12,7 +14,9 @@ test("the pair shows on the person's own card here, open or answered; never on s
   assert.equal(canTeach(mine, data, true), true);
   assert.equal(canTeach({ ...mine, assignee: { kind: "agent" } }, data, true), false);
   assert.equal(canTeach({ ...mine, machine: "station-b" }, data, true), false);
-  assert.equal(canTeach({ ...mine, link: { id: "x" } }, data, true), false);
+  // A link request, as the page gets one (items.mjs: its evidence names the pair request), never a `link` field.
+  assert.equal(canTeach({ ...mine, evidence: "pair-request:0123456789abcdef" }, data, true), false);
+  assert.equal(canTeach({ ...mine, evidence: "/work/report.md" }, data, true), true, "any other evidence: an ordinary card");
   assert.equal(canTeach(mine, { ...data, canWrite: false }, true), false);
   // An update telling them their notes changed isn't a card to have fewer or more of: pressing would record nothing.
   assert.equal(canTeach({ ...mine, notesChange: { person: "maya", revision: "0123456789abcdef" } }, data, true), false);
@@ -55,8 +59,23 @@ test("its card: Undo it and See what I bring you, then what came of the Undo", (
   const h = toHtml(notesChangeRow(i, notes, { href: () => "/settings/notes" }));
   assert.match(h, /data-notes-undo="qitem-20261226020000-bbbbbbbbbbbbbbbb" data-person="maya" data-of="def456">Undo it<\/button> <a class="or-link" href="\/settings\/notes">See what I bring you<\/a>/);
   notes.set(`notes-undo:${i.id}`, { ok: true });
-  assert.match(toHtml(notesChangeRow(i, notes, null)), new RegExp(`${NOTES_CHANGE_WORDS.undone.replace(/\./g, "\\.")} <a`));
+  assert.match(toHtml(notesChangeRow(i, notes, null)), new RegExp(`${escapeRe(NOTES_CHANGE_WORDS.undone)} <a`));
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(ds\.notesUndo\) \{[^\n]*writeApi\("\/api\/places\/settings\/notes\/undo", \{ method: "POST", body: \{ person: ds\.person, of: ds\.of \} \}\)/);
   assert.match(src, /i\.notesChange && i\.assignee\?\.kind === "you" && data\.canWrite !== false \? notesChangeRow\(i, notes, ctx\) : nothing/);
+});
+
+test("a press that didn't go through says why and keeps its buttons to try again; one that did is final", () => {
+  const notes = new Map(), k = mine.id;
+  notes.set(`teach:${k}`, { ok: false, why: "That wasn't recorded." });
+  const failed = toHtml(teachRow(mine, notes));
+  assert.match(failed, /That wasn't recorded\. <button class="or-link" type="button" data-signal="fewer"/);
+  assert.match(failed, /data-signal="more"/);
+  notes.set(`teach:${k}`, { ok: true, signal: "fewer" });
+  assert.doesNotMatch(toHtml(teachRow(mine, notes)), /data-signal/, "Fewer like this, once recorded, isn't offered again here");
+  const i = { id: "qitem-20261226020000-bbbbbbbbbbbbbbbb", notesChange: { person: "maya", revision: "def456" } }, undo = new Map();
+  undo.set(`notes-undo:${i.id}`, { ok: false, why: "That wasn't undone." });
+  assert.match(toHtml(notesChangeRow(i, undo, null)), /That wasn't undone\. <button[^>]*data-notes-undo=/);
+  undo.set(`notes-undo:${i.id}`, { ok: true });
+  assert.doesNotMatch(toHtml(notesChangeRow(i, undo, null)), /data-notes-undo=/);
 });

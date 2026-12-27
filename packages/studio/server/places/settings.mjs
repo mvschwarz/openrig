@@ -94,6 +94,9 @@ export const NOTES_WORDS = Object.freeze({
   undoStale: "That change isn't the newest any more, so it wasn't undone. Read the notes again.",
   nothingToUndo: "There's nothing to undo.",
   failed: "That wasn't saved. Try again in a moment.",
+  // Sent, and no answer came back: it may have gone through.
+  unconfirmedSave: "Studio couldn't tell whether that was saved. Check the notes below before saving again.",
+  unconfirmedUndo: "Studio couldn't tell whether that was undone. Check the notes below before trying again.",
 });
 const PERSON = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 /** Who's acting, as a person id: a signed-in person, or on this computer's own route the person it acts as; never a visitor. Anyone acting
@@ -104,8 +107,8 @@ export const notesActor = (v) => !v ? null : "actorEntityId" in v ? (v.actorEnti
  *  unattributed person (human@host) or an agent's seat is nobody's notes. @param {unknown} s */
 const ownSession = (s) => typeof s === "string" && /^[a-z0-9][a-z0-9._-]{0,63}@external$/i.test(s) ? s.slice(0, -"@external".length) : null;
 
-/** @param {any} daemon @param {any} viewer @param {string | null} id @returns {Promise<[number, any]>} */
-async function notesRead(daemon, viewer, id) {
+/** @param {any} daemon @param {any} viewer @param {string | null} id @param {any} cfg @returns {Promise<[number, any]>} */
+async function notesRead(daemon, viewer, id, cfg) {
   const pr = await daemon.get("/api/gateway/participants").catch(() => null);
   if (pr?.status !== 200 || !Array.isArray(pr.body?.participants)) return [503, { ok: false, why: NOTES_WORDS.unread }];
   const people = pr.body.participants.filter((/** @type {any} */ x) => x?.kind === "person" && typeof x.id === "string")
@@ -119,7 +122,8 @@ async function notesRead(daemon, viewer, id) {
   const nr = await daemon.get(`/api/gateway/human/${encodeURIComponent(who.id)}/notes`).catch(() => null);
   if (nr?.status !== 200 || !nr.body?.ok) return [503, { ok: false, why: NOTES_WORDS.unread }];
   const n = nr.body;
-  return [200, { ...base, person: { id: who.id, name: who.name }, canEdit: !!notesActor(viewer),
+  // Edit and Undo only where a change can be made: a Studio with writes off would offer both and refuse each.
+  return [200, { ...base, person: { id: who.id, name: who.name }, canEdit: cfg?.writes === true && !!notesActor(viewer),
     notes: { text: String(n.text ?? ""), revision: String(n.revision ?? ""), bytes: Number(n.bytes ?? 0), last: n.last ?? null,
       history: (Array.isArray(n.history) ? n.history : []).map((/** @type {any} */ h) => ({ revision: h.revision, at: h.at, by: h.by, kind: h.kind, reason: h.reason ?? "", text: String(h.text ?? "") })) } }];
 }
@@ -139,8 +143,10 @@ async function notesChange(what, daemon, viewer, cfg, readBody) {
   const r = await (what === "save" ? daemon.notes.put(person, { text: b.text, expect: b.expect }, session) : daemon.notes.undo(person, b.of, session)).catch(() => ({ status: 0, body: null }));
   const code = r?.body?.error;
   if (r?.status === 200 && r.body?.ok) return [200, { ok: true, changed: r.body.changed !== false, revision: r.body.revision, previous: r.body.previous ?? "", told: r.body.told ?? null }];
-  if (r?.status === 409) return [409, { ok: false, why: what === "save" ? NOTES_WORDS.stale : code === "nothing_to_undo" ? NOTES_WORDS.nothingToUndo : NOTES_WORDS.undoStale }];
+  if (r?.status === 409) return [409, { ok: false, ...(what === "save" ? { stale: true } : {}), why: what === "save" ? NOTES_WORDS.stale : code === "nothing_to_undo" ? NOTES_WORDS.nothingToUndo : NOTES_WORDS.undoStale }];
   if (r?.status === 413) return [413, { ok: false, why: NOTES_WORDS.tooLong }];
+  // No answer from Core (status 0): the change may have been made, so never "it wasn't saved".
+  if (!r?.status) return [502, { ok: false, unconfirmed: true, why: what === "save" ? NOTES_WORDS.unconfirmedSave : NOTES_WORDS.unconfirmedUndo }];
   return [r?.status >= 400 && r.status < 500 ? r.status : 502, { ok: false, why: NOTES_WORDS.failed }];
 }
 
@@ -153,7 +159,7 @@ export function createSettings({ machines = machinesDefault } = {}) {
     if (nm && req.method === "GET") {
       let id = null; try { id = nm[1] ? decodeURIComponent(nm[1]) : null; } catch { return json(404, { ok: false, why: NOTES_WORDS.noPerson }), true; }
       if (id && !PERSON.test(id)) return json(404, { ok: false, why: NOTES_WORDS.noPerson }), true;
-      return json(...(await notesRead(daemon, viewer, id))), true;
+      return json(...(await notesRead(daemon, viewer, id, cfg))), true;
     }
     if ((at === "/set" || at === "/reset") && req.method === "POST") return json(...(await change(at === "/set", daemon, cfg, readBody))), true;
     const here = at === "/" || at === "";

@@ -297,7 +297,10 @@ export function gatewayRoutes(opts: {
   // A person's Needs you notes (person-notes.ts): what OpenRig learned to bring them. Read by anyone (routing, not a wall); written by
   // the person's own edit (Studio's What I bring you) or a distill (the Operator), and undone one change at a time. Whose edit it is
   // comes from who's acting, never from the body. A change by anyone but the person tells them once, as an update in Needs you.
-  const notesRoute = (verb: string, handler: (input: { entityId: string; actor: string; body: Record<string, unknown>; home: string; nameOf: (session: string) => string }) =>
+  // The person's own edit (their words, kept verbatim by every distill, and no update to them) needs the person named by the transport
+  // (X-OpenRig-Session, as Studio sends it). Named only in the body, or by a request whose origin isn't known, it's recorded as an
+  // edit in their name, and they're told, so a claim can neither protect lines as their own words nor keep the change from them.
+  const notesRoute = (verb: string, handler: (input: { entityId: string; actor: string; asPerson: boolean; body: Record<string, unknown>; home: string; nameOf: (session: string) => string }) =>
     ReturnType<typeof writePersonNotes> & { kind?: string }) =>
     async (c: import("hono").Context) => {
       const entityId = c.req.param("entityId") ?? "";
@@ -313,26 +316,29 @@ export function gatewayRoutes(opts: {
       const identity = requireSenderIdentity(c, { verb, bodyClaim: typeof body.actor === "string" ? body.actor : null });
       if (!identity.ok) return identity.response;
       const actor = identity.session;
+      const person = `${entityId}@external`;
+      const asPerson = actor === person && identity.provenance === "transport:v1";
       // Who someone is, in words: a person by their name, anyone else by their seat's name.
       const nameOf = (session: string) => {
         const id = /^(.+)@external$/.exec(session)?.[1];
         return (id && registry.entities.find((e) => e.entityId === id)?.displayName) || session.split("@")[0] || session;
       };
-      const result = handler({ entityId, actor, body, home, nameOf });
+      const result = handler({ entityId, actor, asPerson, body, home, nameOf });
       if (!result.ok) {
-        const status = result.code === "stale" || result.code === "nothing_to_undo" ? 409 : result.code === "too_long" ? 413 : result.code === "bad_id" ? 400 : 503;
+        const status = result.code === "stale" || result.code === "nothing_to_undo" ? 409 : result.code === "too_long" ? 413 : result.code === "bad_id" || result.code === "bad_request" ? 400 : 503;
         return c.json({ ok: false, error: result.code, message: result.error }, status);
       }
       // The update's id; false when it couldn't be filed (the change stands, and the one making it is told to tell them another way);
       // null when nobody needs telling (the person's own change, or nothing changed).
       let told: string | false | null = null;
-      const person = `${entityId}@external`;
-      if (result.changed && actor !== person) {
+      if (result.changed && !asPerson) {
         const queue = c.get("queueRepo" as never) as Pick<QueueRepository, "create"> | undefined;
         const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.replace(/\s+/g, " ").trim().slice(0, 300) : `${nameOf(actor)} changed what I bring you.`;
         try {
           const row = await queue?.create({ sourceSession: actor, destinationSession: person, humanIntent: "update", summary: reason,
-            body: `Changed by ${nameOf(actor)}. Undo it here, or change it yourself in What I bring you.`,
+            body: actor === person
+              ? `Changed in your name by a request this machine couldn't confirm came from you. Undo it here, or change it yourself in What I bring you.`
+              : `Changed by ${nameOf(actor)}. Undo it here, or change it yourself in What I bring you.`,
             tags: ["person-notes", `person-notes-revision:${result.revision}`] });
           told = row?.qitemId ?? false;
         } catch { told = false; }
@@ -340,13 +346,16 @@ export function gatewayRoutes(opts: {
       return c.json({ ok: true, entityId, changed: result.changed, revision: result.revision, previous: result.previous, ...(result.kind ? { kind: result.kind } : {}), told });
     };
   app.get("/human/:entityId/notes", notesRoute("reading notes", () => { throw new Error("unreachable"); }));
-  app.put("/human/:entityId/notes", notesRoute("writing a person's notes", ({ entityId, actor, body, home }) => {
+  app.put("/human/:entityId/notes", notesRoute("writing a person's notes", ({ entityId, actor, asPerson, body, home }) => {
+    // The notes' new text, always said: a body without it (or one that isn't JSON) is a malformed request, never an empty note.
+    // An explicit "" clears them.
+    if (typeof body.text !== "string") return { ok: false, code: "bad_request", error: "Say the notes' text (\"text\", a string; \"\" clears them)." };
     // The person's own edit only when the person is acting; a distill when the one writing says so (the needs-notes skill's --distill);
     // anyone else's change is their edit, recorded as theirs.
-    const kind = actor === `${entityId}@external` ? "person" as const : body.kind === "distill" ? "distill" as const : "edit" as const;
-    return { ...writePersonNotes(entityId, { text: typeof body.text === "string" ? body.text : "", by: actor, kind,
+    const kind = asPerson ? "person" as const : body.kind === "distill" ? "distill" as const : "edit" as const;
+    return { ...writePersonNotes(entityId, { text: body.text, by: actor, kind,
       reason: typeof body.reason === "string" ? body.reason : "", expect: typeof body.expect === "string" ? body.expect : undefined,
-      archive: typeof body.archive === "string" ? body.archive : undefined }, home), kind };
+      archive: typeof body.archive === "string" ? body.archive : undefined, observed: typeof body.observed === "string" ? body.observed : undefined }, home), kind };
   }));
   app.post("/human/:entityId/notes/undo", notesRoute("undoing a change to a person's notes", ({ entityId, actor, body, home, nameOf }) =>
     undoPersonNotes(entityId, { of: typeof body.of === "string" ? body.of : "", by: actor, nameOf }, home)));
@@ -363,8 +372,10 @@ export function gatewayRoutes(opts: {
     if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
     const asked = c.req.query("since");
     const notes = readPersonNotes(entityId, home);
-    // The later of the last change and the last look (a distill that kept the notes as they were has seen what came before it).
-    const lastLook = notes.ok ? [notes.last?.at, notes.observedAt].filter((t): t is string => typeof t === "string").sort().at(-1) : undefined;
+    // Where the last distill's review ended (the `through` it saved with); notes from before that was kept: the later of the last change
+    // and the last look.
+    const lastLook = !notes.ok ? undefined : notes.observedThrough
+      ?? [notes.last?.at, notes.observedAt].filter((t): t is string => typeof t === "string").sort().at(-1);
     const since = asked ?? lastLook ?? new Date(now().getTime() - 30 * 86_400_000).toISOString();
     const result = personSignals(db, entityId, { since, now: now() });
     if (!result.ok) return c.json({ error: result.code, message: result.error }, 400);

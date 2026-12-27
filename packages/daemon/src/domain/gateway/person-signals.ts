@@ -23,10 +23,14 @@ export interface PersonSignalCard {
   createdAt: string;
   open: boolean;
   stale: boolean;
-  /** How it closed, when it did: its state and closure (dismissed, no-follow-on ...). */
-  closed?: { state: string; as: string | null; at: string };
-  /** What the person answered: the options they chose, and their own typed words. */
+  /** How it closed, when it did: its state and closure (dismissed, no-follow-on ...), and whether the person closed it or someone else
+   *  did (a teammate may settle another person's ask as themselves); null when the record doesn't say. */
+  closed?: { state: string; as: string | null; at: string; by: "them" | "someone else" | null };
+  /** What the person answered: the options they chose, and their own typed words. Only the person's: an answer someone else gave
+   *  their card isn't here (see answeredBySomeoneElse). */
   answer?: { choices?: string[]; words?: string };
+  /** Someone else answered this card, not the person: what they chose says nothing about what the person wants. */
+  answeredBySomeoneElse?: true;
   /** Seconds from the card's creation to the person's first act on it. */
   answeredAfterSeconds?: number;
   /** The person's acts on it, oldest first (answer, dismiss, approve, deny ...), feedback apart. */
@@ -35,7 +39,10 @@ export interface PersonSignalCard {
 }
 
 export type PersonSignalsResult =
-  | { ok: true; personId: string; address: string; since: string; readAt: string; cards: PersonSignalCard[];
+  | { ok: true; personId: string; address: string; since: string; readAt: string;
+      /** Where this read's review ends: save a distill of it with this (--observed), and the next default read starts here. readAt,
+       *  or when the read was cut at its limit (truncated), the newest card it holds: the cards past it come in the next read. */
+      through: string; cards: PersonSignalCard[];
       counts: { cards: number; answered: number; open: number; stale: number } & Record<FeedbackSignal, number>; truncated: boolean }
   | { ok: false; code: "bad_id" | "bad_since"; error: string };
 
@@ -45,7 +52,8 @@ const parse = <T>(raw: unknown, fallback: T): T => {
 };
 const words = (s: unknown) => (typeof s === "string" && s.trim() ? s.trim().slice(0, WORDS_MAX) : undefined);
 
-/** The person's signals on cards created since `since`, or that they acted on since then, newest first. Only cards someone brought them:
+/** The person's signals on cards created since `since`, or that they acted on since then, or that went stale since then; newest first.
+ *  Past the limit it holds the oldest of them, so `through` (the newest it holds) leaves none behind. Only cards someone brought them:
  *  never a row they sent themselves (a recovery notice about their own answer comes back from them), a stuck-sweep finding, or the update
  *  telling them their notes changed (person-notes), which would otherwise teach the next distill about the notes themselves. */
 export function personSignals(db: Database.Database, personId: string, opts: { since: string; now?: Date }): PersonSignalsResult {
@@ -54,21 +62,29 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   const since = new Date(opts.since).toISOString();
   const now = opts.now ?? new Date();
   const address = `${personId}@external`;
-  const rows = db.prepare(`SELECT qitem_id, summary, source_session, human_intent, human_questions, human_answers, tags, state, closure_reason,
+  // An open card untouched since before `since` that went stale after it is news too (a weak "didn't need this"): its last change fell
+  // in the week before `since`, or later, and at least a week before now.
+  const staleFrom = new Date(Date.parse(since) - STALE_AFTER_MS).toISOString(), staleTo = new Date(now.getTime() - STALE_AFTER_MS).toISOString();
+  const picked = db.prepare(`SELECT qitem_id, summary, source_session, human_intent, human_questions, human_answers, tags, state, closure_reason,
       ts_created, ts_updated FROM queue_items
     WHERE destination_session = ? AND source_session != ?
       AND (tags IS NULL OR (tags NOT LIKE '%"person-notes"%' AND tags NOT LIKE '%"stuck-sweep-finding"%'))
       AND (ts_created >= ? OR ts_updated >= ?
-      OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?))
-    ORDER BY ts_created DESC LIMIT ?`).all(address, address, since, since, address, since, CARD_LIMIT + 1) as Array<Record<string, string | null>>;
-  const truncated = rows.length > CARD_LIMIT;
-  const actsOf = db.prepare(`SELECT action_verb, acted_at, annotation, audit_notes_json FROM mission_control_actions
+      OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?)
+      OR (state IN ('pending', 'in-progress', 'blocked') AND ts_updated >= ? AND ts_updated <= ?))
+    ORDER BY ts_created ASC LIMIT ?`).all(address, address, since, since, address, since, staleFrom, staleTo, CARD_LIMIT + 1) as Array<Record<string, string | null>>;
+  const truncated = picked.length > CARD_LIMIT;
+  const rows = picked.slice(0, CARD_LIMIT).reverse();
+  const actsOf = db.prepare(`SELECT action_verb, acted_at, reason, annotation, audit_notes_json FROM mission_control_actions
     WHERE qitem_id = ? AND actor_session = ? ORDER BY acted_at, rowid`);
+  // Whether anyone else answered the card: a teammate may answer another person's ask as themselves.
+  const answeredByOther = db.prepare(`SELECT 1 FROM mission_control_actions WHERE qitem_id = ? AND actor_session != ?
+    AND action_verb IN ('answer', 'approve', 'deny') LIMIT 1`);
   const closingOf = db.prepare(`SELECT ts, state, closure_target, actor_session FROM queue_transitions
     WHERE qitem_id = ? AND state IN ('done', 'failed', 'handed-off', 'denied', 'canceled') ORDER BY transition_id DESC LIMIT 1`);
   const firstByPerson = db.prepare("SELECT MIN(ts) AS ts FROM queue_transitions WHERE qitem_id = ? AND actor_session = ? AND transition_note != 'created'");
 
-  const cards: PersonSignalCard[] = rows.slice(0, CARD_LIMIT).map((r) => {
+  const cards: PersonSignalCard[] = rows.map((r) => {
     const id = String(r.qitem_id);
     const tags: Record<string, string> = {};
     for (const t of parse<unknown[]>(r.tags, [])) {
@@ -76,7 +92,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       const i = t.indexOf(":");
       if (i > 0 && i < t.length - 1) tags[t.slice(0, i)] = t.slice(i + 1);
     }
-    const acts = actsOf.all(id, address) as Array<{ action_verb: string; acted_at: string; annotation: string | null; audit_notes_json: string | null }>;
+    const acts = actsOf.all(id, address) as Array<{ action_verb: string; acted_at: string; reason: string | null; annotation: string | null; audit_notes_json: string | null }>;
     const signals: PersonSignalCard["signals"] = [];
     const did: string[] = [];
     for (const a of acts) {
@@ -99,12 +115,23 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
         typed = words((v as { text?: unknown }).text) ?? typed;
       }
     }
-    const answer = choices.length || typed ? { ...(choices.length ? { choices } : {}), ...(typed ? { words: typed } : {}) } : undefined;
+    // An ask with no questions keeps no structured answer: the person's words are on their answer itself.
+    const answering = acts.filter((a) => a.action_verb === "answer" || a.action_verb === "approve" || a.action_verb === "deny");
+    if (!choices.length && !typed && !questions.length) {
+      const said = [...answering].reverse().map((a) => a.reason).find((t) => typeof t === "string" && t.trim() && !/^answered \S+$/.test(t.trim()));
+      typed = words(said);
+    }
+    // The answer is the person's when they answered; one someone else gave is set apart. With no record of who answered at all (an
+    // older card), it stays the person's.
+    const byOther = !answering.length && !!answeredByOther.get(id, address);
+    const answer = !byOther && (choices.length || typed) ? { ...(choices.length ? { choices } : {}), ...(typed ? { words: typed } : {}) } : undefined;
     const state = String(r.state);
     const open = OPEN_STATES.has(state);
     const created = String(r.ts_created);
-    const lastTouch = Date.parse(String(r.ts_updated ?? created));
-    const closing = open ? undefined : closingOf.get(id) as { ts: string; state: string; closure_target: string | null } | undefined;
+    // The last touch: the row's last change, or the person's last act on it (feedback changes no row).
+    const lastTouch = Math.max(...[String(r.ts_updated ?? created), ...acts.map((a) => a.acted_at)].map((t) => Date.parse(t)).filter(Number.isFinite));
+    const closing = open ? undefined : closingOf.get(id) as { ts: string; state: string; closure_target: string | null; actor_session: string | null } | undefined;
+    const closedBy = closing?.actor_session ? (closing.actor_session === address ? "them" as const : "someone else" as const) : null;
     const firstAct = [acts.find((a) => a.action_verb !== "feedback")?.acted_at, (firstByPerson.get(id, address) as { ts: string | null } | undefined)?.ts]
       .filter((t): t is string => typeof t === "string").sort()[0];
     return {
@@ -112,8 +139,9 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       kind: r.human_intent === "decision" || r.human_intent === "update" ? r.human_intent : null,
       tags, createdAt: created, open,
       stale: open && Number.isFinite(lastTouch) && now.getTime() - lastTouch >= STALE_AFTER_MS,
-      ...(open ? {} : { closed: { state, as: closing?.closure_target ?? r.closure_reason ?? null, at: closing?.ts ?? String(r.ts_updated ?? created) } }),
+      ...(open ? {} : { closed: { state, as: closing?.closure_target ?? r.closure_reason ?? null, at: closing?.ts ?? String(r.ts_updated ?? created), by: closedBy } }),
       ...(answer ? { answer } : {}),
+      ...(byOther && (choices.length || typed) ? { answeredBySomeoneElse: true as const } : {}),
       ...(firstAct ? { answeredAfterSeconds: Math.max(0, Math.round((Date.parse(firstAct) - Date.parse(created)) / 1000)) } : {}),
       acts: did, signals,
     };
@@ -122,5 +150,6 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   const counts = { cards: cards.length, answered: cards.filter((c) => c.answer).length, open: cards.filter((c) => c.open).length,
     stale: cards.filter((c) => c.stale).length } as { cards: number; answered: number; open: number; stale: number } & Record<FeedbackSignal, number>;
   for (const s of FEEDBACK_SIGNALS) counts[s] = cards.reduce((n, c) => n + c.signals.filter((x) => x.signal === s).length, 0);
-  return { ok: true, personId, address, since, readAt: now.toISOString(), cards, counts, truncated };
+  const readAt = now.toISOString();
+  return { ok: true, personId, address, since, readAt, through: truncated && rows[0] ? String(rows[0].ts_created) : readAt, cards, counts, truncated };
 }

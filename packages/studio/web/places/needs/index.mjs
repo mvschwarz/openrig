@@ -344,20 +344,22 @@ export const TEACH_WORDS = {
 };
 /** On an update saying an agent changed the person's notes: Undo it, and where to see them. */
 export const NOTES_CHANGE_WORDS = { undo: "Undo it", see: "See what I bring you", undone: "Undone. Your notes are back as they were." };
-/** The update's Undo and its link, or what came of the Undo. @param {any} i @param {Map<string, any>} notes @param {any} ctx */
+/** The update's Undo and its link, or what came of the Undo: done, or why not, with Undo still there to try again.
+ *  @param {any} i @param {Map<string, any>} notes @param {any} ctx */
 export const notesChangeRow = (i, notes, ctx) => {
   const k = keyOf(i), said = notes.get(`notes-undo:${k}`), href = ctx?.href ? ctx.href({ settings: { notes: true } }) : "/settings/notes";
-  return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said ? html`${said.ok ? NOTES_CHANGE_WORDS.undone : said.why} ` : html`<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
+  return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said?.ok ? html`${NOTES_CHANGE_WORDS.undone} ` : html`${said ? html`${said.why} ` : nothing}<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
 };
 /** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request, and never on
  *  a context repair OpenRig's context check asks about (its asks don't come from the notes, so "fewer like this" would change nothing). */
 export const canTeach = (/** @type {any} */ i, /** @type {any} */ data, /** @type {boolean} */ canAct) =>
-  !!canAct && data?.canWrite !== false && !i?.link && !i?.machine && i?.assignee?.kind === "you" && !i?.notesChange && !i?.contextRepair;
-/** The pair, or what came of a press: the noted line, or why it wasn't recorded. @param {any} i @param {Map<string, any>} notes */
+  !!canAct && data?.canWrite !== false && !linkRequestOf(i) && !i?.machine && i?.assignee?.kind === "you" && !i?.notesChange && !i?.contextRepair;
+/** The pair, or what came of a press: the noted line (a press that went through stays: it can't be taken back here), or why it wasn't
+ *  recorded, with the pair still there to try again. @param {any} i @param {Map<string, any>} notes */
 export const teachRow = (i, notes) => {
   const k = keyOf(i), said = notes.get(`teach:${k}`);
-  return html`<p class="muted nd-teach" data-teach=${k} title=${TEACH_WORDS.title}>${said ? (said.ok ? TEACH_WORDS.noted(said.signal) : said.why)
-    : html`<button class="or-link" type="button" data-signal="fewer" data-id=${k}>${TEACH_WORDS.fewer}</button> · <button class="or-link" type="button" data-signal="more" data-id=${k}>${TEACH_WORDS.more}</button>`}</p>`;
+  return html`<p class="muted nd-teach" data-teach=${k} title=${TEACH_WORDS.title}>${said?.ok ? TEACH_WORDS.noted(said.signal)
+    : html`${said ? html`${said.why} ` : nothing}<button class="or-link" type="button" data-signal="fewer" data-id=${k}>${TEACH_WORDS.fewer}</button> · <button class="or-link" type="button" data-signal="more" data-id=${k}>${TEACH_WORDS.more}</button>`}</p>`;
 };
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 

@@ -509,6 +509,12 @@ export function addHumanFragment(
   // conflicting fragment on disk with a failed re-projection). projectHumans is the load-time backstop.
   const conflict = handleConflict(v.fragment, home);
   if (conflict) return { ok: false, error: conflict };
+  // A new person with an id whose earlier person's Needs you notes are still live (their removal couldn't move them) would read them
+  // as their own: refused, with the folder to move.
+  const leftNotes = join(home, "gateway", "notes", v.fragment.entityId);
+  if (!existsSync(file) && existsSync(leftNotes)) {
+    return { ok: false, error: `"${v.fragment.entityId}" was someone's id before, and their Needs you notes are still at ${leftNotes} (their removal couldn't move them). Move that folder aside (for example into ${join(humansDir(home), ".archive")}), then add the person again, so they don't start with someone else's notes.` };
+  }
   const w = atomicWrite(file, stringifyYaml(v.fragment));
   if (!w.ok) return { ok: false, error: w.error };
   // A new or replaced record may author any availability: it's a change of its own.
@@ -606,7 +612,10 @@ export type SetHumanFieldResult =
   | { ok: false; error: string; changeId?: string };
 
 export type RemoveHumanResult =
-  | { ok: true; removed: string; archivedPath: string; orphanRecordPath?: string }
+  | { ok: true; removed: string; archivedPath: string; orphanRecordPath?: string;
+      /** Their Needs you notes couldn't be moved with the record: where they still are, and what to do. A re-add of the id is refused
+       *  until they're moved (it would hand the new person the old one's notes). */
+      notesLeft?: { path: string; error: string } }
   | { ok: false; error: string; inflight?: InflightItem[] };
 
 /** --binding / set-binding spec: kind:connectorRef:secretsRef:role[:handle=<id>]. secretsRef is
@@ -961,14 +970,19 @@ export function removeHumanFragment(
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   let archivedPath = join(archiveDir, `${entityId}.${stamp}.yaml`);
   for (let n = 1; existsSync(archivedPath); n++) archivedPath = join(archiveDir, `${entityId}.${stamp}-${n}.yaml`);
+  let notesLeft: { path: string; error: string } | undefined;
   try {
     renameSync(path, archivedPath);
     // A later re-add of the same id starts a fresh change record, never inheriting this one.
     rmSync(availabilityChangePath(entityId, home), { force: true });
     // Their Needs you notes (person-notes.ts, gateway/notes/<id>/) go with the archived fragment: kept, never inherited by a re-add.
     const notesDir = join(home, "gateway", "notes", entityId);
-    // Best effort: the person is removed either way, and a folder that can't move stays where it is.
-    if (existsSync(notesDir)) { try { renameSync(notesDir, archivedPath.replace(/\.yaml$/, ".notes")); } catch { /* the notes stay in place; a re-add of the id would see them */ } }
+    // The person is removed either way. A folder that can't move stays where it is, and the result says so; a re-add of the id is
+    // refused until it's moved (addHumanFragment).
+    if (existsSync(notesDir)) {
+      try { renameSync(notesDir, archivedPath.replace(/\.yaml$/, ".notes")); }
+      catch (err) { notesLeft = { path: notesDir, error: `their Needs you notes couldn't be moved (${(err as Error).message}); move ${notesDir} aside before anyone else gets the id "${entityId}"` }; }
+    }
   } catch (err) {
     return { ok: false, error: `failed to archive ${path}: ${(err as Error).message}` };
   }
@@ -983,7 +997,7 @@ export function removeHumanFragment(
 
   const proj = writeProjection(home);
   if (!proj.ok) return { ok: false, error: `fragment archived to ${archivedPath} but re-projection failed: ${proj.error}` };
-  const base = { ok: true as const, removed: entityId, archivedPath };
+  const base = { ok: true as const, removed: entityId, archivedPath, ...(notesLeft ? { notesLeft } : {}) };
   return orphanRecordPath !== undefined ? { ...base, orphanRecordPath } : base;
 }
 

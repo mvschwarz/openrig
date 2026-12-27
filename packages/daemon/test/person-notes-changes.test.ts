@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -94,9 +94,16 @@ describe("each notes change has its own id", () => {
     chmodSync(dir, 0o500);   // a folder without write permission can't be moved to another folder
     try {
       const r = removeHumanFragment("rosa", { inflight: [] }, home);
-      expect(r).toMatchObject({ ok: true });
+      expect(r).toMatchObject({ ok: true, notesLeft: { path: dir } });
+      expect(r.ok && r.notesLeft?.error).toMatch(/move .* aside before anyone else gets the id "rosa"/);
       expect(readdirSync(join(home, "gateway", "humans", ".archive")).some((f) => f.startsWith("rosa.") && f.endsWith(".yaml"))).toBe(true);
+      // Someone new under the id would read the old person's notes as theirs: refused until the folder is moved.
+      const again = addHumanFragment({ entityId: "rosa", class: "human", displayName: "Rosa Two", address: "rosa@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home);
+      expect(again).toMatchObject({ ok: false });
+      expect(!again.ok && again.error).toMatch(/their Needs you notes are still at .*Move that folder aside/);
     } finally { chmodSync(dir, 0o700); }
+    renameSync(dir, join(home, "rosa-old-notes"));
+    expect(addHumanFragment({ entityId: "rosa", class: "human", displayName: "Rosa Two", address: "rosa@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home).ok).toBe(true);
   });
 
   it("removing a person archives their notes; someone re-added under the id starts with none", async () => {
