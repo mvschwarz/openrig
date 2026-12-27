@@ -1627,7 +1627,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Back in Current (Bring back): it's shown there again, this visit too.
       if (res.ok === true && res.record?.layer === "current") viewState(d.viewKey).away?.delete(id);
       if (res.ok === true && res.record?.layer === "later" && r.layer !== "later" && it0)
-        notes.set("saved:last", { key: id, id: it0.id, machine: it0.machine ?? null, title: it0.title ?? "", layer: r.layer, at: Date.now() });
+        notes.set("saved:last", { key: id, id: it0.id, machine: it0.machine ?? null, title: it0.title ?? "", layer: r.layer, at: Date.now(), savedAt: typeof res.record?.at === "string" ? res.record.at : null });
       // An update's Acknowledge or Hide (this Studio's own record of it): its own plain line.
       if (res.ok === true && ["acknowledged", "hidden"].includes(res.record?.layer) && it0)
         notes.set("update:last", { key: id, title: it0.title ?? "", hidden: res.record.layer === "hidden", layer: r.layer, at: Date.now() });
@@ -1730,8 +1730,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (!again && notes.get(keyOf(i))?.outcome === "unknown") {
         const mine = notes.get(keyOf(i)), here = location.href;
         // The same operation's last step: A's origin (fromKey) carries to here, so once this confirms it, the next card opens as on a first
-        // send. A newer word on the card (Decide, Check) supersedes it, and the check doesn't run.
-        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return;
+        // send. A newer word on the card (Decide, Check), noted or still being sent (a newer turn), supersedes it, and the check doesn't run.
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine || latestAnswer.get(keyOf(i)) !== turn) return;
           await answer(i, body, { quick, again: true, fromKey }); fresh();
           const k = nextOpen; nextOpen = null;
           if (!signal.aborted) { if (k) reenter(ctx.href({ needs: { ...r, open: k } })); else draw(); }
@@ -1795,10 +1795,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (ds.unlater) {
         const sv = notes.get("saved:last"); if (!sv || sv.key !== ds.unlater) return;
         t.disabled = true;
-        const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: sv.id, layer: "current", viewKey: viewOf(null), ...(sv.machine ? { machine: sv.machine } : {}) } });
+        const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: sv.id, layer: "current", viewKey: viewOf(null), ...(sv.machine ? { machine: sv.machine } : {}), ...(sv.savedAt ? { ifSavedAt: sv.savedAt } : {}) } });
         // Refused: the card stays in Saved for later, so its line stays, saying why. Undo is there to try again only while the save it
-        // describes is still the record: when that's gone or changed (brought back, perhaps saved again, elsewhere), this Undo ends, so a
-        // retry never undoes a newer save.
+        // describes is still the record: it names that save (ifSavedAt), so when it's gone or changed (brought back, saved again or declined,
+        // elsewhere), Studio refuses it as changed (409) and this Undo ends; a retry after a passing failure never undoes a newer save.
         if (res?.ok === false) { const ended = res.status === 404 || res.status === 409; notes.set("saved:last", { ...sv, refused: res.why || NWORDS.undoRefused, ended }); t.disabled = ended; draw(); return; }
         notes.delete("saved:last"); viewState(d.viewKey).away?.delete(sv.key); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {});
         ctx.go(location.pathname + location.search, { replace: true }); return;

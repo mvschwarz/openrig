@@ -485,3 +485,20 @@ test("a code forwarded from the other machine is never the words: answer_not_rec
   assert.equal((await answer(failed("remote-error", 400, "Not yours to answer."), 64)).why, "Not yours to answer.");
   assert.equal(MACHINES_WORDS.notRecorded("Maya's laptop").startsWith("Maya's laptop didn't record your answer."), true);
 });
+
+test("Undo of a save names that save: once the card was brought back and saved again, or declined, it's refused as changed; Bring back still needs nothing", async () => {
+  const f = fake(), cfg = cfgOf();
+  const later = async () => (await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "later" } })).body;
+  const back = (extra = {}) => call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "current", ...extra } });
+  const first = await later();
+  assert.equal(first.ok, true, JSON.stringify(first)); assert.equal(typeof first.record?.at, "string", "the save says when it was made");
+  let r = await back({ ifSavedAt: first.record.at });
+  assert.equal(r.code, 200, "the save it names is the record: brought back " + JSON.stringify(r.body));
+  const second = await later(); await new Promise((ok) => setTimeout(ok, 5));
+  r = await back(); assert.equal(r.code, 200, "Bring back from Saved for later names no save");
+  const third = await later();
+  assert.notEqual(third.record.at, second.record.at);
+  r = await back({ ifSavedAt: second.record.at });
+  assert.equal(r.code, 409, "an Undo of an earlier save never undoes a newer one: " + JSON.stringify(r.body)); assert.equal(r.body.outcome, "changed");
+  assert.equal((await call(f.d, cfg, { p: "items?layer=later" })).body.items.some((i) => i.id === HOME), true, "the newer save stands");
+});

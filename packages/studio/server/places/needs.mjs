@@ -1686,7 +1686,13 @@ async function setLayer(c, body, { daemon, json, res }) {
   const key = itemKey(id, mm.machine);   // (machine, id): the same qitem id on another machine is another item
   const had = c.mine?.[key] ?? null;
   /** @type {any} */ let mine = null;
-  if (layer === "current") { if (!had) return json(res, 409, { ok: false, outcome: "changed", why: "That item isn't in your Later or Withdrawn list." }); }
+  if (layer === "current") {
+    if (!had) return json(res, 409, { ok: false, outcome: "changed", why: "That item isn't in your Later or Withdrawn list." });
+    // An Undo names the save it undoes (when that save was made): saved again since, or declined, it's another record, and this Undo leaves it.
+    // Bring back from Saved for later or Declined names none.
+    if (typeof body.ifSavedAt === "string" && (had.layer !== "later" || had.at !== body.ifSavedAt))
+      return json(res, 409, { ok: false, outcome: "changed", why: "It was saved again or moved since, so this Undo did nothing." });
+  }
   else {
     const w = await oneAsk(c, daemon, id, mm.machine, now);
     mine = w.item;

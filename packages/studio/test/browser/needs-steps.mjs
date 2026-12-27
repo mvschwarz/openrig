@@ -12,6 +12,8 @@
 //  10. Leaving through Your replies ends the visit too: a card opened earlier, opened on a new visit, is in view.
 //  11. L still being sent, the page entered again, then a click on Later that's confirmed first: a click, so no other card opens.
 //  12. A unknown, its automatic check still being sent when Decide is clicked, the check confirmed first: no other card opens.
+//  13. A unknown, Decide clicked and still being sent when A's automatic check comes due: the check doesn't run, no other card opens.
+//  14. Undo refused by a passing failure, then the card saved again elsewhere: the retry names its own save, so it's refused, and ends.
 import needs, { answerTiming } from "/web/places/needs/index.mjs";
 
 const fx = await (await fetch("./needs-fixtures.json")).json();
@@ -23,7 +25,8 @@ const card = (id, n, extra = {}) => ({ ...clone(proto), id, title: `Card ${id}`,
 const data = { ...clone(fx.seatListed), canAnswer: true, items: [], workstreams: [] };
 const setAside = [], unknownFirst = new Set(), went = [], store = new Map();
 let layerRefuseOnce = /** @type {any} */ (null), keepInCurrent = false, hrefBase = "";
-const layerDelays = [], answerDelays = [];
+const layerDelays = [], answerDelays = [], savedAt = new Map();
+let saves = 0;
 const byId = (id) => data.items.find((x) => x.id === id);
 let current = { layer: "current", stream: "all", open: "" };
 const baseCtx = {
@@ -39,9 +42,13 @@ const baseCtx = {
     if (path === "/api/places/needs/layer") {
       await wait(layerDelays.shift() ?? 0);
       if (layerRefuseOnce) { const r = layerRefuseOnce; layerRefuseOnce = null; return { ok: false, ...r }; }
+      // As Studio does: an Undo names its save (ifSavedAt), and a newer save is another record.
+      if (opts.body.layer === "current" && typeof opts.body.ifSavedAt === "string" && savedAt.get(opts.body.id) !== opts.body.ifSavedAt)
+        return { ok: false, status: 409, outcome: "changed", why: "It was saved again or moved since, so this Undo did nothing." };
+      if (opts.body.layer === "later") savedAt.set(opts.body.id, new Date(Date.UTC(2026, 11, 1) + ++saves * 1000).toISOString());
       if (opts.body.layer === "current") { const back = setAside.find((i) => i.id === opts.body.id); if (back) { setAside.splice(setAside.indexOf(back), 1); data.items.push(back); } }
       else { const it = byId(opts.body.id); if (it) setAside.push(it); if (!keepInCurrent) data.items = data.items.filter((i) => i.id !== opts.body.id); }
-      return { ok: true, id: opts.body.id, record: { layer: opts.body.layer } };
+      return { ok: true, id: opts.body.id, record: { layer: opts.body.layer, ...(opts.body.layer === "later" ? { at: savedAt.get(opts.body.id) } : {}) } };
     }
     if (path.startsWith("/api/places/needs/answer")) {
       await wait(answerDelays.shift() ?? 0);
@@ -233,6 +240,37 @@ window.harness.run = async () => {
     check("A's check in flight, Decide clicked, the check confirmed first: no other card opens", !byId("qitem-dc-a") && !opensOther(g12, "qitem-dc-a") && current.open !== "qitem-dc-b",
       `listed ${!!byId("qitem-dc-a")}; open ${current.open}; went ${went.slice(g12).map(decodeURIComponent).join(" | ")}`);
   } finally { answerTiming.recheckMs = recheck0; answerDelays.length = 0; data.items = []; }
+
+  scene();
+  // 13. A unknown; Decide clicked and its write still on its way when A's check comes due.
+  data.items = [card("qitem-dw-a", 1), card("qitem-dw-b", 2)];
+  unknownFirst.add("qitem-dw-a"); answerTiming.recheckMs = 600; answerDelays.push(0, 2000, 0);
+  try {
+    await open({ layer: "current", stream: "all", open: "qitem-dw-a" }); await wait(600);
+    head("qitem-dw-a")?.focus(); head("qitem-dw-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    await wait(answerTiming.undoMs + 150);   // A sent and unknown; its check due in 600 ms
+    const g13 = went.length;
+    host().querySelector('[data-opt="qitem-dw-a"][data-q="q1"][data-o="g"]')?.click(); await wait(50);
+    host().querySelector('[data-decide="qitem-dw-a"]')?.click(); await wait(3000);   // the check comes due while Decide's write is out
+    check("Decide being sent when A's check comes due: the check doesn't run, and no other card opens", !byId("qitem-dw-a") && !opensOther(g13, "qitem-dw-a") && current.open !== "qitem-dw-b",
+      `listed ${!!byId("qitem-dw-a")}; open ${current.open}; went ${went.slice(g13).map(decodeURIComponent).join(" | ")}`);
+  } finally { answerTiming.recheckMs = recheck0; answerDelays.length = 0; data.items = []; }
+
+  scene();
+  // 14. Undo refused by a passing failure; then saved again elsewhere; Undo again.
+  data.items = [card("qitem-us-a", 1), card("qitem-us-b", 2)];
+  await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+  host().querySelector('[data-layer="later"][data-id="qitem-us-a"]')?.click(); await wait(1200);
+  layerRefuseOnce = { status: 503, why: "Studio is busy; try again in a moment." };
+  host().querySelector('[data-unlater="qitem-us-a"]')?.click(); await wait(1000);
+  const kept = !!host().querySelector('[data-saved-line] [data-unlater="qitem-us-a"]:not([disabled])');
+  savedAt.set("qitem-us-a", new Date(Date.UTC(2026, 11, 2)).toISOString());   // brought back and saved again on another tab
+  host().querySelector('[data-unlater="qitem-us-a"]')?.click(); await wait(1200);
+  const line14 = host().querySelector("[data-saved-line]");
+  check("Undo after a passing failure, the card saved again elsewhere: refused as changed, and no Undo is left",
+    kept && !!line14 && /saved again or moved since/.test(line14.textContent ?? "") && !line14.querySelector("[data-unlater]") && setAside.some((i) => i.id === "qitem-us-a"),
+    `kept ${kept}; ${line14?.textContent ?? "no line"}; still saved ${setAside.some((i) => i.id === "qitem-us-a")}`);
+  data.items = []; setAside.length = 0;
   return out;
 };
 window.harnessReady = true;
