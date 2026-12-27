@@ -359,6 +359,32 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
     } finally { await b.dispose(); }
   });
 
+  it("a viewer whose socket closes while its fit is being made leaves no pin behind: a reconnect's fit and give-back restore the size", async () => {
+    // Its leave came before the fit was recorded, so there was nothing to give back then; kept, the fit's pin record held the window at
+    // the phone's size for good, past every later fit and give-back (a page that lost its connection just after a key in Type).
+    for (const gap of [0, 20, 60]) {
+      const name = `fit-drop-${gap}`;
+      await tmux("new-session", "-d", "-s", name, "-x", "80", "-y", "24");
+      const first = broker(name), phone = viewer();
+      await first.attach(phone.sub);
+      const fitting = first.fitTo(phone.sub, 118, 28, "a Mac").catch(() => false);
+      if (gap) await sleep(gap);
+      first.detach(phone.sub);   // the last viewer: this broker tears down
+      await fitting;
+      await sleep(100);
+      expect(await record(name), `${gap} ms: no holder left once the first broker is gone`).toBe("");
+      const again = broker(name), back = viewer();
+      try {
+        await again.attach(back.sub);
+        expect(await again.fitTo(back.sub, 118, 29, "a Mac")).toBe(true);
+        expect(await again.releaseFit(back.sub, "given-back")).toBe(true);
+        expect(await size(name), `${gap} ms`).toBe("80x24");
+        expect(await record(name), `${gap} ms`).toBe("");
+        expect(await ownSizing(name).catch(() => ""), `${gap} ms: the window's own sizing is back (unset)`).toBe("");
+      } finally { await again.dispose(); await first.dispose(); }
+    }
+  });
+
   it("after a daemon crashed mid-fit, the next fit's give-back restores the size that fit recorded, not the phone's", async () => {
     await tmux("new-session", "-d", "-s", "fit-crash", "-x", "120", "-y", "40");
     // What a crash leaves: the window pinned at the phone's size, its record naming a holder that's gone, and the recorded size.

@@ -1215,6 +1215,13 @@ export class TerminalSessionBroker {
       if (gen === this.fitGen && !this.fit) throw Object.assign(new Error("This terminal's size is fixed here, so it can't be fitted."), { code: "fit_unavailable" });
       return false;
     }
+    // The viewer left (its socket closed) or the broker was torn down while the fit was being made: its leave found no fit to give back,
+    // so give it back now. Kept, its pin record would hold the window at this size for good, past every later fit and give-back.
+    if (this.fit?.gen === gen && (this.torndown || !this.subscribers.has(sub))) {
+      await this.dropFit();
+      if (!this.torndown) this.notifyFit();
+      return false;
+    }
     this.external = null;
     void this.noteFitStart();
     this.notifyFit();
