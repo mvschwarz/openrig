@@ -363,13 +363,18 @@ test("two overlapping touches on the key row: each swallows its own click, so ne
 
 test("a phone on its side with the keyboard down: the terminal takes the screen in Watch as in Type (Watch had a 38-62 px sliver)", () => {
   const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
-  const block = css.match(/@media \(pointer: coarse\) and \(max-height: 520px\)\{\n([^}]*\{[^}]*\}\n[^}]*\{[^}]*\})\n\}/);
-  assert.ok(block, "the short-and-coarse block (a phone on its side)");
-  const full = block[1].match(/:root \.agentview\.v2a \.bigterm\.v2a-term:not\(\[data-kbfit\]\)([^{]*)\{position:fixed;inset:0/);
+  const at = css.indexOf("@media (pointer: coarse) and (max-height: 520px){\n  :root .agentview.v2a .bigterm");
+  assert.ok(at > 0, "the short-and-coarse block (a phone on its side)");
+  const block = css.slice(at, css.indexOf("\n}\n", at));
+  const full = block.match(/:root \.agentview\.v2a \.bigterm\.v2a-term:not\(\[data-kbfit\]\)([^{]*)\{position:fixed;inset:0/);
   assert.ok(full, "the terminal is fixed to the whole screen there");
   assert.doesNotMatch(full[1], /v2a-typing|v2a-watching/, "in Watch and in Type alike, not only while typing");
-  assert.match(block[1], /\.v2a-term :is\(\.v2a-live,\.herdr\)\{display:none\}/, "the path line and Open all terminals step aside in both");
-  assert.doesNotMatch(block[1], /v2a-termbar\{display:none|\.in\{display:none/, "the bar, with Watch/Type, stays");
+  assert.match(full[1], /:not\(\[data-unfull\]\)/, "until Done takes it out of full screen");
+  assert.match(block, /\.v2a-term:not\(\[data-unfull\]\) :is\(\.v2a-live,\.herdr\)\{display:none\}/, "the path line and Open all terminals step aside in both");
+  assert.doesNotMatch(block, /v2a-termbar\{display:none|\.in\{display:none/, "the bar, with Watch/Type, stays");
+  assert.match(block, /:not\(\[data-unfull\]\) > \.v2a-full-done\{display:inline-flex;position:absolute;top:6px;right:8px/, "Done shows in its top corner only while it's full screen");
+  assert.match(css, /^\.v2a-full-done\{display:none\}$/m, "and nowhere else");
+  assert.match(block, /\.v2a-full-done\[data-faded\]\{opacity:0;pointer-events:none\}/, "faded, it takes no taps");
 });
 
 test("iOS Safari pans the page for the keyboard instead of shrinking it: the keyboard still reads as up, and the fit engages", () => {
@@ -384,4 +389,29 @@ test("iOS Safari pans the page for the keyboard instead of shrinking it: the key
   followKeyboard(row, undefined, { innerHeight: 664, visualViewport: { ...ios.vv, addEventListener() {} } });
   assert.ok(attrs.has("data-kb"), "the key row knows the keyboard is up"); assert.equal(style.get("--v2a-kb"), "0px", "and sits at the bottom of what's in view");
   assert.equal(keyboardGap({ innerHeight: 664, vv: { height: 664, offsetTop: 120, scale: 1 } }), 0, "a page scrolled with no keyboard: none");
+});
+
+test("Done on the full-screen terminal: back to the tabs as turning upright does; fades after a while (longer the first time), back on a tap near the top", async () => {
+  const { wireFullDone, FULL_WORDS, FULL_FIRST_MS, FULL_FADE_MS, FULL_TOP_PX } = await import("../web/places/agents/term-full.mjs");
+  assert.equal(FULL_WORDS.leave, "Leave the full-screen terminal"); assert.equal(FULL_WORDS.done, "Done");
+  const el = () => { const attrs = new Set(), on = {}; return { attrs, on, hasAttribute: (n) => attrs.has(n), setAttribute: (n) => attrs.add(n), removeAttribute: (n) => attrs.delete(n),
+    addEventListener: (t, f) => { on[t] = f; }, getBoundingClientRect: () => ({ top: 0 }) }; };
+  const term = el(), btn = el(), kv = new Map(), store = { get: (k, d) => (kv.has(k) ? kv.get(k) : d), set: (k, v) => kv.set(k, v) };
+  const mq = { matches: true, on: null, addEventListener(_t, f) { this.on = f; } };
+  let timers = []; const later = (fn, ms) => { const t = { fn, ms, off: false }; timers.push(t); return () => { t.off = true; }; };
+  const fire = () => { for (const t of timers.splice(0)) if (!t.off) t.fn(); };
+  wireFullDone(term, btn, { store, mq, later });
+  assert.equal(timers.at(-1)?.ms, FULL_FIRST_MS, "the first time it's seen, it stays longer");
+  assert.ok(!btn.attrs.has("data-faded")); fire(); assert.ok(btn.attrs.has("data-faded"), "then it fades");
+  term.on.pointerdown({ clientY: FULL_TOP_PX + 40 }); assert.ok(btn.attrs.has("data-faded"), "a tap lower down leaves it faded (the tap is the terminal's)");
+  term.on.pointerdown({ clientY: 10 }); assert.ok(!btn.attrs.has("data-faded"), "a tap near the top brings it back");
+  assert.equal(timers.at(-1)?.ms, FULL_FADE_MS, "for a few seconds");
+  btn.on.click(); assert.ok(term.attrs.has("data-unfull"), "Done: out of full screen, back to the tabs");
+  mq.matches = false; mq.on(); assert.ok(!term.attrs.has("data-unfull"), "turning upright resets it");
+  mq.matches = true; timers = []; mq.on(); assert.equal(timers.at(-1)?.ms, FULL_FADE_MS, "onto its side again: full screen, Done for a few seconds (seen before)");
+});
+
+test("the terminal's screen keeps xterm's layers inside it, so Back to live and the other bars over it take clicks (WebGL's link layer sat over them)", () => {
+  const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  assert.match(css, /^\.bigterm \.tv\{[^}]*isolation:isolate[^}]*\}$/m);
 });

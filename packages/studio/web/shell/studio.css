@@ -158,7 +158,9 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 .st2{min-height:36px;padding:0 12px;font-size:14px;line-height:24px;color:var(--dim);box-shadow:inset 0 -2px 0 transparent;white-space:nowrap;flex:none}
 .st2[aria-selected="true"]{color:var(--ink);box-shadow:inset 0 -2px 0 var(--ink)}
 .bigterm{margin:20px 28px 24px;border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--term);font:400 13px/20px var(--mono);color:var(--term-ink);padding:16px 20px;white-space:pre-wrap;min-height:360px;display:flex;flex-direction:column}
-.bigterm .tv{overflow:auto;white-space:normal;line-height:normal}
+/* isolation: xterm's own layers (its link layer and canvases, z-index up to 11) stay inside the screen, so what's drawn over it (Back to
+   live, Watching, the disconnected notice) takes clicks; under WebGL the link layer sat over Back to live and a click did nothing. */
+.bigterm .tv{overflow:auto;white-space:normal;line-height:normal;isolation:isolate}
 .bigterm .herdr a{font-weight:400;font-size:14px;line-height:24px}   /* the same weight as Watch/Type beside it */   /* xterm sizes itself to the agent's pane; past the smallest font it scrolls sideways */
 .bigterm .in{margin-top:auto;display:flex;gap:8px;align-items:center;padding-top:12px;box-shadow:inset 0 1px 0 #262822}
 
@@ -853,10 +855,14 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
 @media (pointer: coarse){ .agentview.v2a[data-short] :is(.v2a-acts,.v2a-pin){display:none} }
 /* And with the keyboard down, in Type and in Watch alike (a phone on its side is short and coarse): the terminal takes the screen, as it does
    with the keyboard up ([data-kbfit]), so the agent gets rows to read rather than a sliver (Watch had 38-62 px under the header and
-   tabs). Watch/Type stays; turning the phone upright gives the page back. The path line and Open all terminals step aside. */
+   tabs). Watch/Type stays; turning the phone upright, or Done in the top corner ([data-unfull], term-full.mjs), gives the page back. The
+   path line and Open all terminals step aside. Done fades after a few seconds ([data-faded]) and comes back on a tap near the top. */
+.v2a-full-done{display:none}
 @media (pointer: coarse) and (max-height: 520px){
-  :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]){position:fixed;inset:0;z-index:40;margin:0;padding:6px 8px;min-height:0;border-radius:0;box-shadow:none}
-  .agentview.v2a .v2a-term :is(.v2a-live,.herdr){display:none}
+  :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]){position:fixed;inset:0;z-index:40;margin:0;padding:6px 8px;min-height:0;border-radius:0;box-shadow:none}
+  .agentview.v2a .v2a-term:not([data-unfull]) :is(.v2a-live,.herdr){display:none}
+  .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]) > .v2a-full-done{display:inline-flex;position:absolute;top:6px;right:8px;z-index:2;transition:opacity .3s}
+  .agentview.v2a .v2a-full-done[data-faded]{opacity:0;pointer-events:none}
 }
 /* The account menu: who, the links, Viewing as, Your mode, Sign out. */
 .st-acct .or-menu-panel{width:300px;max-width:calc(100vw - 24px);background:var(--or-popover);box-shadow:0 0 0 1px var(--or-selected-ring),0 14px 40px var(--or-scrim)}

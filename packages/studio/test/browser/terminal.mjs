@@ -88,6 +88,9 @@ window.harness.run = async () => {
   let r = await open({ geometry: { cols: 132, rows: 40 }, width: 1100, stream: ["$ npm test\r\n\x1b[32m✓ 14 passed\x1b[0m\r\n"] });
   const screen = main().querySelector(".xterm-screen"), box = main().querySelector("#tv");
   check("the terminal takes the agent's 40 rows", r.rows === 40, `rows ${r.rows}`);
+  const fullDone = main().querySelector("[data-full-done]");
+  check("Done (out of the full-screen terminal on a phone on its side) is there by its name, and hidden on a computer's screen",
+    !!fullDone && fullDone.getAttribute("aria-label") === "Leave the full-screen terminal" && getComputedStyle(fullDone).display === "none", fullDone?.outerHTML ?? "none");
   check("once its socket is open, the tab says it's watching, never still connecting", main().textContent.includes("Watching. Choose Type to take part.") && !main().textContent.includes("Connecting to"),
     main().textContent.match(/(Watching[^.]*\.|Connecting to[^…]*…)/)?.[0] ?? "neither");
   check("the font grows to fill a wide box", r.font > FONT_MIN, `font ${r.font}`);
@@ -254,6 +257,9 @@ window.harness.run = async () => {
   wheel(-3); wheel(-2); await until(() => scrollsSent().length, 1000); await sleep(150);
   check("the wheel up asks once for this viewer's place: 5 lines above the live bottom", scrollsSent().length === 1 && scrollsSent()[0].offset === 5, JSON.stringify(scrollsSent()));
   check("a bar says it's looking back, with Back to live", !backBar()?.hidden && /looking back/.test(backBar()?.textContent ?? "") && !!backBar()?.querySelector("[data-term-live]"), backBar()?.outerHTML);
+  { const b = backBar()?.querySelector("[data-term-live]"); b?.scrollIntoView({ block: "center", inline: "center" });
+    const rc = b?.getBoundingClientRect(), hit = rc ? document.elementFromPoint(rc.left + rc.width / 2, rc.top + rc.height / 2) : null;
+    check("Back to live is on top where it's drawn, so a click reaches it (no xterm layer over it)", !!b && (hit === b || b.contains(hit)), hit ? `${hit.tagName}.${hit.className}` : "nothing"); }
   FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "scroll", offset: 3, top: true })).buffer });
   await sleep(50); wheel(-4); await sleep(200);
   check("at the top of the history (Core's answer), more wheel up asks nothing", scrollsSent().length === 1, JSON.stringify(scrollsSent()));
