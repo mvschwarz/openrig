@@ -248,3 +248,15 @@ describe("who changed a setting", () => {
     } finally { f.close(); }
   });
 });
+
+// CodeRabbit on #5651: an entry left as shown gets its stored text back literally, even when that text holds `$` replacement patterns.
+describe("restoreMaskedAllowlist keeps a stored entry's text literally", () => {
+  it("a stored password with $ and $& comes back unchanged", async () => {
+    const { restoreMaskedAllowlist, allowlistShown } = await import("../src/domain/user-settings/settings-browser.js");
+    for (const stored of ["custom://user:pa$$@studio.example", "custom://user:a$&b@studio.example", "custom://user:x$'y$`z@studio.example"]) {
+      const shown = allowlistShown(stored, () => null);
+      expect(shown).not.toBe(stored);
+      expect(restoreMaskedAllowlist(` ${shown}`, stored)).toBe(` ${stored}`);
+    }
+  });
+});

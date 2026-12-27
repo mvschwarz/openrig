@@ -97,7 +97,7 @@ export function restoreMaskedAllowlist(next: string, stored: string, redact: (v:
   if (!shown.size) return next;
   return next.split(",").map((item) => {
     const text = item.trim(), kept = shown.get(text)?.shift();
-    return kept === undefined ? item : item.replace(text, kept);
+    return kept === undefined ? item : item.replace(text, () => kept);   // a function: `$` in the stored text is never a replacement pattern
   }).join(",");
 }
 

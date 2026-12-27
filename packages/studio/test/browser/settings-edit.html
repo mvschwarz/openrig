@@ -18,6 +18,9 @@ const entries = {
   "daemon.allowed_hosts": { key: "daemon.allowed_hosts", group: "general", value: "", source: "file", visibility: "shown", edit: { type: "string" }, managed: { profile: "team-box", reason: "The profile decides which addresses reach this machine." } },
   "ui.motto": { key: "ui.motto", group: "general", value: "first", source: "file", visibility: "shown", edit: { type: "string" } },
   "ui.note": { key: "ui.note", group: "general", value: "old", source: "file", visibility: "shown", edit: { type: "string" } },
+  // CodeRabbit on #5651: a choice Core lists as empty (shown Not set) is a value to save; a confirmed save nothing reads back.
+  "ui.badge": { key: "ui.badge", group: "general", value: "a", source: "file", visibility: "shown", edit: { type: "enum", choices: ["", "a"] } },
+  "ui.flag": { key: "ui.flag", group: "general", value: "old-flag", source: "file", visibility: "shown", edit: { type: "string" } },
 };
 // ui.note's save waits for release(), then answers as hold.answer says: "readback" (not confirmed; OpenRig reads the saved value), "unread"
 // (not confirmed; nothing reads back, the page's read fails too), or "ok" (saved).
@@ -30,11 +33,12 @@ window.fetch = async (u, init = {}) => {
   if (p === "/api/places/settings/" && (init.method ?? "GET") === "GET") {
     if (net.viewFails) return wire(200, { ok: false, why: "The settings couldn't be read just now." });
     return wire(200, { ok: true, machine: null, canChange: true, observedAt: "2026-01-01T10:00:00.000Z", sources: [], exclusions: [],
-      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host", "daemon.allowed_origins", "ui.theme", "daemon.allowed_hosts", "ui.motto", "ui.note"].map((k) => ({ ...entries[k] })) }, { id: "slack", entries: [entries["slack.bot_token"]] }] }); }
+      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host", "daemon.allowed_origins", "ui.theme", "daemon.allowed_hosts", "ui.motto", "ui.note", "ui.badge", "ui.flag"].map((k) => ({ ...entries[k] })) }, { id: "slack", entries: [entries["slack.bot_token"]] }] }); }
   if (p === "/api/places/settings/set" || p === "/api/places/settings/reset") {
     const b = JSON.parse(init.body); posts.push([p.split("/").pop(), b]);
     if (b.key === "daemon.port" && !/^\d+$/.test(b.value)) return wire(400, { ok: false, why: "daemon.port must be a whole number from 1 to 65535" });
     const e = entries[b.key];
+    if (b.key === "ui.flag") { e.value = b.value; net.viewFails = true; return wire(200, { ok: true, unread: true }); }   // saved; neither read back
     if (b.key === "ui.compact" && p.endsWith("/set")) { e.value = b.value === "true"; e.source = "file"; return wire(200, { ok: true, unread: true }); }   // saved, read again failed
     // Sent, no answer from Core, and not read back: the host says it isn't known (the page reads the settings again).
     if (b.key === "ui.note") {
@@ -177,6 +181,21 @@ window.harness = {
     await until(() => !!note().querySelector("[data-setting-said]") && !note().querySelector("[data-setting-save]")?.disabled);
     await new Promise((r) => setTimeout(r, 150));
     check("a save that settles after the person moved on leaves their focus where it is", document.activeElement === elsewhere && !!elsewhere, document.activeElement?.outerHTML?.slice(0, 120));
+    // 11. A choice Core lists as empty ("Not set") is saved like any other choice; only the placeholder of an unset one is refused.
+    net.viewFails = false; hold.answer = "ok";
+    const badge = () => row("ui.badge");
+    badge().querySelector("[data-setting-edit]").click(); await until(() => !!badge().querySelector("select[data-setting-input]"));
+    const bsel = badge().querySelector("select[data-setting-input]"); bsel.value = ""; badge().querySelector("[data-setting-save]").click();
+    await until(() => !!badge().querySelector("[data-setting-said]"));
+    check("an empty choice Core lists is saved, never 'Choose a value first'", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "ui.badge", value: "" }])
+      && badge().querySelector("[data-setting-said]")?.textContent === SWORDS.saved, badge().textContent);
+    // 12. Saved, and neither the answer nor the page's read gives the value back: the row never shows the old value beside Saved.
+    const flag = () => row("ui.flag");
+    flag().querySelector("[data-setting-edit]").click(); await until(() => !!flag().querySelector("[data-setting-input]"));
+    flag().querySelector("[data-setting-input]").value = "new-flag"; flag().querySelector("[data-setting-save]").click();
+    await until(() => !!flag().querySelector("[data-setting-said]"));
+    check("saved but not read back at all: Saved and reload, and the value said as not read, never the old one", flag().querySelector("[data-setting-said]")?.textContent === SWORDS.savedUnread
+      && !flag().textContent.includes("old-flag") && flag().querySelector("[data-value-unread]")?.textContent === SWORDS.unreadValue, flag().textContent);
     net.viewFails = false;
     return out;
   },

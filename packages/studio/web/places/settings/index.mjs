@@ -31,7 +31,7 @@ export const SWORDS = Object.freeze({
   fromEnv: "Set by an environment variable, which wins over this page. Change it where OpenRig is started.",
   yes: "Yes", no: "No", range: (/** @type {number | undefined} */ min, /** @type {number | undefined} */ max) => min !== undefined && max !== undefined ? `From ${min} to ${max}.` : min !== undefined ? `At least ${min}.` : `At most ${max}.`,
   failed: "The change couldn't be sent. Try again.",
-  savedUnread: "Saved. Reload to see it as OpenRig reads it now.",
+  savedUnread: "Saved. Reload to see it as OpenRig reads it now.", unreadValue: "Not read since the change",
   unconfirmed: "OpenRig didn't confirm the change. The setting is shown as OpenRig reads it now.",
   wholeNumber: "Enter a whole number.", chooseFirst: "Choose a value first.",
   managed: (/** @type {string | null} */ profile) => profile ? `The ${profile} profile sets this.` : "A profile that manages this machine sets this.",
@@ -75,7 +75,7 @@ export function matching(groups, q) {
  *  draft: a value the person tried that OpenRig didn't confirm, shown in place of the current one. @param {any} e @param {string} [draft] */
 export const inputTpl = (e, draft) => {
   const t = e.edit?.type, cur = typeof draft === "string" ? draft : e.value === undefined || e.value === null ? "" : Array.isArray(e.value) ? e.value.join(", ") : String(e.value);
-  const unset = html`<option value="" selected>${SWORDS.empty}</option>`;
+  const unset = html`<option value="" selected data-setting-unset>${SWORDS.empty}</option>`;   // the placeholder, never a value
   if (t === "boolean") {
     const on = cur === "true", off = cur === "false";
     return html`<select data-setting-input aria-label=${SWORDS.edit(e.key)}>${on || off ? nothing : unset}<option value="true" ?selected=${on}>${SWORDS.yes}</option><option value="false" ?selected=${off}>${SWORDS.no}</option></select>`;
@@ -87,9 +87,11 @@ export const inputTpl = (e, draft) => {
 /** One setting's row. ed: this page's edit state (which key is open, a save on its way, a value OpenRig didn't confirm, the last answer's line).
  *  @param {any} e @param {{ open?: string | null, busy?: boolean, draft?: { key: string, value: string } | null, said?: { key: string, text: string, bad?: boolean } | null, on?: (what: string, key: string, el?: any) => void, can?: boolean }} [ed] */
 export const rowTpl = (e, ed = {}) => {
-  const val = e.visibility === "withheld" ? html`<span class="muted">${SWORDS.withheld}</span>`
+  // Saved, but neither the answer nor a fresh read gave the value back: the old value would read as the new one beside "Saved".
+  const val = e.unread ? html`<span class="muted" data-value-unread>${SWORDS.unreadValue}</span>`
+    : e.visibility === "withheld" ? html`<span class="muted">${SWORDS.withheld}</span>`
     : e.visibility === "unavailable" ? html`<span class="muted">${SWORDS.unavailable}</span>` : html`<span data-value>${valueWords(e.value)}</span>`;
-  const differs = "defaultValue" in e && e.visibility === "shown" && valueWords(e.defaultValue) !== valueWords(e.value);
+  const differs = !e.unread && "defaultValue" in e && e.visibility === "shown" && valueWords(e.defaultValue) !== valueWords(e.value);
   const notes = [differs ? SWORDS.dflt(valueWords(e.defaultValue)) : "", e.visibility !== "shown" && e.reason ? e.reason : "", e.restart ? SWORDS.restart : "",
     e.fromEnv ? SWORDS.fromEnv : "", e.managed ? SWORDS.managed(e.managed.profile) : "", e.managed?.reason ?? ""].filter(Boolean);
   const open = ed.open === e.key, said = ed.said?.key === e.key ? ed.said : null, on = ed.on ?? (() => {});
@@ -181,6 +183,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const newer = st.open === key && !!field && typed !== shown;
       const keep = (/** @type {string} */ text) => { st.said = { key, text, bad: true }; st.open = key; st.draft = { key, value: typed }; };
       if (r?.ok === true) {
+        // Saved, and nothing read it back: the row says the value isn't read, never the pre-save one (CodeRabbit on #5651).
+        if (!now) for (const g of d?.groups ?? []) g.entries = g.entries.map((/** @type {any} */ x) => (x.key === key ? { ...x, unread: true } : x));
         const saved = !now ? SWORDS.savedUnread : r.restart ? SWORDS.savedRestart : SWORDS.saved;
         if (newer) keep(`${saved} ${SWORDS.newerUnsent}`);
         else { st.said = { key, text: saved }; st.open = null; st.draft = null; }
@@ -218,8 +222,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const el = row?.querySelector?.("[data-setting-input]");
         // A number field the browser emptied (it drops "abc"): said here, never sent to Core as an empty value.
         if (el?.type === "number" && (el.value === "" || el.validity?.badInput)) { st.said = { key, text: SWORDS.wholeNumber, bad: true }; draw(); return; }
-        // A Yes/No or choice still on Not set: nothing to send.
-        if (el?.tagName === "SELECT" && el.value === "") { st.said = { key, text: SWORDS.chooseFirst, bad: true }; draw(); return; }
+        // A Yes/No or choice still on the Not set placeholder: nothing to send. An empty choice Core lists is a value (CodeRabbit on #5651).
+        if (el?.tagName === "SELECT" && el.selectedOptions?.[0]?.hasAttribute("data-setting-unset")) { st.said = { key, text: SWORDS.chooseFirst, bad: true }; draw(); return; }
         return void send("set", key, String(el?.value ?? ""));
       }
       draw();
