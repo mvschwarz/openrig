@@ -164,30 +164,33 @@ test("the projects list: a kept list older than a day isn't served; a successful
   assert.deepEqual(next.projects, [], "the empty list, not the removed project");
 });
 
-test("one of this Studio's own roots that can't be listed: that scan isn't kept, so the next start still has the last good list", async (t) => {
-  const root = tmp("kept-unread-"), dataDir = tmp("kept-unread-data-");
-  const p = path.join(root, "projects/shop"); fs.mkdirSync(p, { recursive: true });
-  fs.writeFileSync(path.join(p, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: shop\n  name: Shop\n");
-  const cfg = { daemon: "http://invented", daemonId: `kept-${path.basename(root)}`, dataDir, roots: { workspace: root } };
-  const ask = async (q = "") => { let body; const u = new URL(`http://x/api/places/work/projects${q}`);
-    await handle({ method: "GET", url: u.href }, {}, { path: "/projects", cfg, viewer: { owner: true, entityId: "maya" },
-      json: (_req, _res, value) => { body = value; return true; }, daemon: async () => ({ status: 200, body: [] }) });
-    return body; };
-  _forgetProjects(); _forgetKept();
-  assert.deepEqual((await ask("?join=1")).projects, ["shop"]);
-  await settle();
-  const file = path.join(dataDir, KEPT_FILE), keptIds = () => Object.values(JSON.parse(fs.readFileSync(file, "utf8")).projects ?? {}).map((v) => v.value?.projects);
-  assert.deepEqual(keptIds(), [["shop"]]);
-  fs.chmodSync(root, 0o000);   // the root can't be listed for a moment
-  try {
-    let listable = true; try { fs.readdirSync(root); } catch { listable = false; }
-    if (listable) { t.skip("this user can list a folder with no permissions (root), so the unread root can't be made"); return; }
-    _forgetProjects();
-    await ask("?join=1");
+for (const [what, unreadable] of /** @type {const} */ ([["the root itself", "root"], ["its projects/ folder (Core's default home for projects)", "projects"]])) {
+  test(`one of this Studio's own roots that can't be listed (${what}): that scan isn't kept, so the next start still has the last good list`, async (t) => {
+    const root = tmp("kept-unread-"), dataDir = tmp("kept-unread-data-");
+    const p = path.join(root, "projects/shop"); fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: shop\n  name: Shop\n");
+    const cfg = { daemon: "http://invented", daemonId: `kept-${path.basename(root)}`, dataDir, roots: { workspace: root } };
+    const ask = async (q = "") => { let body; const u = new URL(`http://x/api/places/work/projects${q}`);
+      await handle({ method: "GET", url: u.href }, {}, { path: "/projects", cfg, viewer: { owner: true, entityId: "maya" },
+        json: (_req, _res, value) => { body = value; return true; }, daemon: async () => ({ status: 200, body: [] }) });
+      return body; };
+    _forgetProjects(); _forgetKept();
+    assert.deepEqual((await ask("?join=1")).projects, ["shop"]);
     await settle();
-  } finally { fs.chmodSync(root, 0o700); }
-  assert.deepEqual(keptIds(), [["shop"]], "the last good list stands; an unread root isn't kept as an empty one");
-});
+    const file = path.join(dataDir, KEPT_FILE), keptIds = () => Object.values(JSON.parse(fs.readFileSync(file, "utf8")).projects ?? {}).map((v) => v.value?.projects);
+    assert.deepEqual(keptIds(), [["shop"]]);
+    const target = unreadable === "root" ? root : path.join(root, "projects");
+    fs.chmodSync(target, 0o000);   // it can't be listed for a moment
+    try {
+      let listable = true; try { fs.readdirSync(target); } catch { listable = false; }
+      if (listable) { t.skip("this user can list a folder with no permissions (root), so the unread folder can't be made"); return; }
+      _forgetProjects();
+      await ask("?join=1");
+      await settle();
+    } finally { fs.chmodSync(target, 0o700); }
+    assert.deepEqual(keptIds(), [["shop"]], `the last good list stands; ${what} unread isn't kept as an empty list`);
+  });
+}
 
 test("a removal whose write failed is still carried by the next write, so a later unrelated write and a reload don't bring it back", async (t) => {
   const dataDir = tmp("kept-gone-"), w = { writable: () => true };

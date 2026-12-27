@@ -1259,12 +1259,17 @@ export async function projectDirOf(roots, id) {
 export { metadataId, readText };
 async function recordedProjects(roots) {
   const ids = new Set(), on = new Map(), titles = new Map();
-  // One of this Studio's own roots that can't be listed (no permission, a failing disk; not one that isn't there) makes the scan
-  // incomplete: its projects are missing because they weren't read, not because they're gone. (A paired machine's failed reads are
-  // recorded by the machine watch instead.)
+  // One of this Studio's own roots that can't be listed (no permission, a failing disk; not one that isn't there), or its projects/ folder
+  // (Core's default home for projects, which holds them all), makes the scan incomplete: its projects are missing because they weren't
+  // read, not because they're gone. projects/ is checked the way projectFolders lists it: a real folder of the root, not a link. (A
+  // paired machine's failed reads are recorded by the machine watch instead.)
   let incomplete = false;
+  const unread = (/** @type {any} */ err) => { if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") incomplete = true; };
   for (const [key, base] of Object.entries(roots ?? {})) {
-    if (!key.startsWith("m:")) await fs.readdir(base).catch((/** @type {any} */ err) => { if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") incomplete = true; });
+    if (key.startsWith("m:")) continue;
+    await fs.readdir(base).catch(unread);
+    const projects = nodePath.join(base, "projects");
+    if (await fs.lstat(projects).then((st) => st.isDirectory(), () => false)) await fs.readdir(projects).catch(unread);
   }
   for (const [key, base] of Object.entries(roots ?? {})) for (const d of await projectFolders(base)) {
     const text = (await readText(roots, nodePath.join(d, "project.yaml"))).text, id = metadataId(text, "openrig.project/v0alpha1");
