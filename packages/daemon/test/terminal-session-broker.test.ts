@@ -1860,54 +1860,56 @@ describe("pane size for a viewer that asked (geometry)", () => {
 });
 
 describe("a fit's sizes: nothing in between (each size costs the agent a redraw)", () => {
-  /** A window @1 with its options, the resizes and pin writes in order, and the clients tmux lists for the session. */
-  function windowTmux(clients: Array<{ name: string; focused: boolean; activity: number; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }>) {
-    const opts = new Map<string, string>(); let size: string | null = null;
+  /** A window @1 modelled the way tmux sizes it: a resize fixes it at that size; with its own window-size unset it follows a client that
+   *  sizes it (not ignore-size, not read-only), unless window-size manual is set globally. The resizes and option writes, in order. */
+  function windowTmux(clients: Array<{ name: string; focused: boolean; activity: number; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }>, globalManual = false) {
+    const opts = new Map<string, string>(); let own: string | null = null; let size = { w: 150, h: 45 };
     const events: string[] = [];
+    const follow = () => { const c = clients.find((x) => !x.ignoreSize && !x.readonly && x.height > 0); if (own === null && !globalManual && c) size = { w: c.width, h: c.height }; };
     const tmux = makeTmux({
       readWindow: async (_t: string, o: string) => ({ id: "@1", userOption: opts.get(o) ?? "" }),
-      getWindowLocalOption: async (_t: string, o: string) => (o === "window-size" ? size : null),
-      setWindowOption: async (_t: string, o: string, v: string) => { if (o === "window-size") { size = v; events.push(`window-size ${v}`); } else opts.set(o, v); return { ok: true as const }; },
-      restoreWindowOption: async (_t: string, o: string, v: string | null) => { if (o === "window-size") { size = v; events.push(`window-size ${v ?? "unset"}`); } else if (v === null) opts.delete(o); else opts.set(o, v); return { ok: true as const }; },
-      resizeWindow: async (_w: string, c: number, r: number) => { events.push(`resize ${c}x${r}`); return { ok: true as const }; },
-      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 150, height: 45 }),
+      getWindowLocalOption: async (_t: string, o: string) => (o === "window-size" ? own : null),
+      setWindowOption: async (_t: string, o: string, v: string) => { if (o === "window-size") { own = v; events.push(`window-size ${v}`); } else opts.set(o, v); return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, o: string, v: string | null) => { if (o === "window-size") { own = v; events.push(`window-size ${v ?? "unset"}`); follow(); } else if (v === null) opts.delete(o); else opts.set(o, v); return { ok: true as const }; },
+      resizeWindow: async (_w: string, c: number, r: number) => { size = { w: c, h: r }; own = "manual"; events.push(`resize ${c}x${r}`); return { ok: true as const }; },
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: size.w, height: size.h }),
       listSizingClients: async () => clients,
     } as Partial<BrokerTmux>);
-    return { tmux, events };
+    return { tmux, events, size: () => `${size.w}x${size.h}`, own: () => own };
   }
   const desk = { name: "/dev/pts/1", focused: false, activity: 0, width: 110, height: 35, control: false, readonly: false, ignoreSize: false };
-
-  it("a fit resizes the window before it fixes it, so the agent never sees tmux's default size on the way", async () => {
-    const { tmux, events } = windowTmux([desk]);
-    const b = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10 }));
+  const fitThenRelease = async (w: ReturnType<typeof windowTmux>) => {
+    const b = track(new TerminalSessionBroker("dev@rig", w.tmux, { pollMs: 10 }));
     const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
     await b.attach(phone);
     expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
-    expect(events.indexOf("resize 46x30")).toBeGreaterThanOrEqual(0);
-    expect(events.indexOf("resize 46x30")).toBeLessThan(events.indexOf("window-size manual"));
+    w.events.length = 0;
+    expect(await b.releaseFit(phone, "released")).toBe(true);
+  };
+
+  it("a fit resizes the window before it fixes it, so the agent never sees tmux's default size on the way", async () => {
+    const w = windowTmux([desk]);
+    const b = track(new TerminalSessionBroker("dev@rig", w.tmux, { pollMs: 10 }));
+    const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
+    await b.attach(phone);
+    expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
+    expect(w.events.indexOf("resize 46x30")).toBeGreaterThanOrEqual(0);
+    expect(w.events.indexOf("resize 46x30")).toBeLessThan(w.events.indexOf("window-size manual"));
   });
 
   it("the give-back leaves the window to an attached client that sizes it: no resize to the size from before the fit", async () => {
-    const { tmux, events } = windowTmux([desk]);
-    const b = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10 }));
-    const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
-    await b.attach(phone);
-    expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
-    events.length = 0;
-    expect(await b.releaseFit(phone, "released")).toBe(true);
-    expect(events).toEqual(["window-size unset"]);
+    const w = windowTmux([desk]);
+    await fitThenRelease(w);
+    expect(w.events).toEqual(["window-size unset"]);
+    expect(w.size()).toBe("110x35");
   });
 
-  it("with no client that sizes it (none, or only ignore-size ones), the give-back still puts the size from before the fit back", async () => {
-    for (const clients of [[], [{ ...desk, ignoreSize: true }], [{ ...desk, readonly: true }]]) {
-      const { tmux, events } = windowTmux(clients);
-      const b = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10 }));
-      const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
-      await b.attach(phone);
-      expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
-      events.length = 0;
-      expect(await b.releaseFit(phone, "released")).toBe(true);
-      expect(events).toEqual(["resize 150x45", "window-size unset"]);
+  it("when nothing resizes it (no client that sizes it, or window-size manual set globally), the size from before the fit goes back", async () => {
+    for (const [clients, globalManual] of [[[], false], [[{ ...desk, ignoreSize: true }], false], [[{ ...desk, height: 0, control: true }], false], [[desk], true]] as const) {
+      const w = windowTmux([...clients], globalManual);
+      await fitThenRelease(w);
+      expect(w.events, JSON.stringify({ clients, globalManual })).toEqual(["window-size unset", "resize 150x45", "window-size unset"]);
+      expect(w.size()).toBe("150x45"); expect(w.own()).toBe(null);
     }
   });
 });

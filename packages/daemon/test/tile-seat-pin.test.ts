@@ -368,7 +368,7 @@ describe("which tiles pin their seat", () => {
     expect(argv).toEqual(tileAttachArgv(argv[5]!, argv.slice(6), "a@r", false));
   });
 
-  it("opening a view clears an earlier tile's pin on each writable seat's window, once per seat in the daemon's lifetime", async () => {
+  it("each view open clears an earlier tile's pin on every writable seat's window, before its tiles open and after; a preview or a refused open never does", async () => {
     const provider = new Recording("herdr", true);
     const rows = [{ canonicalSessionName: "a@r", attachmentType: "tmux" as const, tmuxSession: "a@r", rigName: "r", logicalId: "pod.a" }];
     const unpinned: string[] = [];
@@ -380,10 +380,13 @@ describe("which tiles pin their seat", () => {
     } as TerminalServiceDeps);
     for (let i = 0; i < 2; i++) {
       const preview = await svc.previewView({ view: "rig:r", provider: "herdr" }) as { planId: string };
-      expect(unpinned).toEqual(i === 0 ? [] : ["a@r"]);   // a preview changes nothing
+      expect(unpinned.length).toBe(i * 2);   // a preview changes nothing
       expect((await svc.openView({ view: "rig:r", provider: "herdr", expectedPlan: preview.planId })).code).toBeUndefined();
     }
-    expect(unpinned).toEqual(["a@r"]);
+    // An old tile Herdr replays on a restart pins the window again; the next open clears it again (each open, before and after its tiles).
+    expect(unpinned).toEqual(["a@r", "a@r", "a@r", "a@r"]);
+    expect((await svc.openView({ view: "rig:r", provider: "herdr", expectedPlan: "stale-plan" })).code).toBe("preview_changed");
+    expect(unpinned.length).toBe(4);
   });
 
   it("a kept tile running the pinned command (before tiles attached plain) is an earlier attachment, so its view replaces it", () => {

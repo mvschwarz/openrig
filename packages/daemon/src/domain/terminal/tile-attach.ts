@@ -3,8 +3,11 @@ import { tileAttachArgv0711 } from "./earlier-tile-attach-0711.js";
 import { pinnedTileAttachArgv0723 } from "./earlier-tile-attach-0723.js";
 import { pinnedTileAttachArgv0724 } from "./earlier-tile-attach-0724.js";
 import { pinnedTileAttachArgv0726 } from "./earlier-tile-attach-0726.js";
-import { WINDOW_SIZE_PRIOR_OPTION, withWindowPin, type PinTmux } from "../../terminal/window-pin.js";
+import { WINDOW_SIZE_PRIOR_OPTION, readPinSizing, withWindowPin, type PinTmux } from "../../terminal/window-pin.js";
 
+/** The size from before a Studio fit, as the fit records it beside its pin (TerminalSessionBroker FIT_BEFORE_OPTION; not imported, since the
+ *  broker imports this file). */
+const FIT_BEFORE = "@openrig-fit-before";
 /** The window options recording a seat's standing size pin, as a writable tile sets it: the seat's width and height. */
 export const SEAT_PIN_WIDTH_OPTION = "@openrig-pin-width";
 export const SEAT_PIN_HEIGHT_OPTION = "@openrig-pin-height";
@@ -52,12 +55,20 @@ export function earlierTileAttachment(kept: readonly string[], current: readonly
  * it) gets its own sizing back, and the records go. Herdr tiles attach plain now: whenever no Studio fit holds the window, tmux's own
  * `latest` rule sizes it to the client that gains focus or types, and a closed tile can no longer leave it fixed with nobody holding it.
  * The old tile's hooks may stay on the session, but each acts only while the record is there, so they do nothing. A person's own fixed
- * window (manual with no tile record) and a window an OpenRig pin holds are left alone. Resolves to whether it unpinned. */
-export async function unpinTileWindow(tmux: PinTmux, target: string): Promise<boolean> {
+ * window (manual with no tile record) and a window a live OpenRig pin holds are left alone. A pin record whose holders are all gone (a
+ * daemon that stopped mid-fit over a tile's pin) doesn't hold it: that record goes too, with the size from before that fit put back.
+ * Resolves to whether it unpinned. */
+export async function unpinTileWindow(tmux: PinTmux & { resizeWindow?(target: string, cols: number, rows: number): Promise<unknown> }, target: string): Promise<boolean> {
   const tile = await tmux.readWindow?.(target, SEAT_PIN_WIDTH_OPTION).catch(() => null);
-  if (!tile?.userOption.trim()) return false;
+  if (!tile || !/^[1-9]\d{0,3}$/.test(tile.userOption.trim())) return false;   // a tile records the seat's width, a whole number
   return withWindowPin(tile.id, async () => {
-    if ((await tmux.readWindow?.(tile.id, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption.trim()) return false;
+    if ((await tmux.readWindow?.(tile.id, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption.trim()) {
+      const sizing = await readPinSizing(tmux, tile.id);
+      if (!sizing || sizing.holders.length > 0) return false;
+      const before = /^(\d{1,4})x(\d{1,4})$/.exec((await tmux.readWindow?.(tile.id, FIT_BEFORE).catch(() => null))?.userOption.trim() ?? "");
+      if (before) await tmux.resizeWindow?.(tile.id, Number(before[1]), Number(before[2])).catch(() => {});
+      for (const option of [WINDOW_SIZE_PRIOR_OPTION, FIT_BEFORE]) await tmux.restoreWindowOption?.(tile.id, option, null).catch(() => {});
+    }
     if ((await tmux.getWindowLocalOption?.(tile.id, "window-size").catch(() => undefined)) === "manual") {
       const restored = await tmux.restoreWindowOption?.(tile.id, "window-size", null).catch(() => null);
       if (!restored?.ok) return false;

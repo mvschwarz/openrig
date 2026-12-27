@@ -1584,6 +1584,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
         open = s === "open"; live();
+        if (s === "open") back.reset();   // a new socket is a new viewer, live: an earlier look back doesn't carry over
         keysRow?.querySelectorAll("button").forEach((/** @type {any} */ b) => { b.disabled = !open; });   // a key does nothing while it's down
         if (s !== "down") { tdown.style.display = "none"; render(nothing, tdown); tl.textContent = s === "open" ? idle() : TERM_DOWN.connecting(a.name); return; }
         // Down: the overlay says what happened, once (the footer used to say "<agent> isn't running." again under it).

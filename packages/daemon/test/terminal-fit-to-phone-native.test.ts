@@ -209,9 +209,17 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
     await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-pin-width", "90");
     await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-pin-height", "30");
     await tmux("set-option", "-w", "-t", "=fit-held:", "window-size", "manual");
-    await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-window-size-prior", `manual ${process.pid}.999999`);
+    await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-window-size-prior", `manual ${process.ppid}.1`);   // a live holder
     expect(await unpinTileWindow(adapter, "fit-held")).toBe(false);
     expect(await ownSizing("=fit-held:")).toBe("manual");
+    // Holders that have all stopped (a daemon that stopped mid-fit over a tile's pin) don't hold it: the record goes, and the size from
+    // before that fit comes back.
+    await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-window-size-prior", `manual ${process.pid}.999999`);
+    await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-fit-before", "100x35");
+    expect(await unpinTileWindow(adapter, "fit-held")).toBe(true);
+    expect(await ownSizing("=fit-held:")).toBe("");
+    expect(await record("fit-held")).toBe("");
+    expect(await tmux("show-options", "-q", "-w", "-v", "-t", "=fit-held:", "@openrig-fit-before")).toBe("");
   });
 
   /** The sizes a window passed through, as tmux resized it (its window-resized hook, appended to a file). */
@@ -232,6 +240,19 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       await until(async () => (await sizes()).includes("46x30"));
       expect([...new Set(await sizes())]).toEqual(["46x30"]);   // nothing in between (tmux's default size, the session's own)
     } finally { await b.dispose(); }
+  });
+
+  it("with window-size manual set globally (the person's own tmux), the give-back still puts the size from before the fit back", async () => {
+    await nativeSession("fit-global");
+    const b = broker("fit-global"), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
+      await tmux("set-option", "-g", "window-size", "manual");
+      expect(await b.releaseFit(phone.sub, "released")).toBe(true);
+      expect(await size("fit-global")).toBe("150x45");
+      expect(await ownSizing("=fit-global:")).toBe("");
+    } finally { await tmux("set-option", "-g", "window-size", "latest").catch(() => {}); await b.dispose(); }
   });
 
   // A real terminal client (a Herdr tile, a person's own tmux attach) on a pty: util-linux script, so Linux only.

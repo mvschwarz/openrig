@@ -399,19 +399,17 @@ export class TerminalService {
   private readonly rigViewers: RigViewerLedger;
 
   private unsubscribeScope?: () => void;
-  /** Seats whose window was checked for an earlier tile's pin in this daemon's lifetime. */
-  private readonly tilePinsChecked = new Set<string>();
-  /** Before writable tiles open: a window an earlier release's Herdr tile left pinned (manual, with nobody holding it) gets its own
-   *  sizing back, once per seat per daemon lifetime. Tiles attach plain now, so tmux sizes it to them. */
+  /** A window an earlier release's Herdr tile left pinned (manual, with nobody holding it) gets its own sizing back, for each writable
+   *  seat in a view that opens: before its tiles open, and again after, since an old tile still running its pinned command (Herdr
+   *  replays a tile's command on a restart) pins the window again before it's replaced. Idempotent: it acts only on the old record. */
   private async releaseTilePins(composed: ComposedView): Promise<void> {
     if (!this.deps.unpinTileWindow) return;
+    const sessions = new Set<string>();
     for (const pane of composed.opened) {
       const argv = pane.attachArgv;
-      const session = !pane.readOnly && argv?.[3] === "openrig-tile" ? argv[4] : undefined;
-      if (!session || this.tilePinsChecked.has(session)) continue;
-      this.tilePinsChecked.add(session);
-      await this.deps.unpinTileWindow(session).catch(() => {});
+      if (!pane.readOnly && argv?.[3] === "openrig-tile" && argv[4]) sessions.add(argv[4]);
     }
+    await Promise.all([...sessions].map((session) => this.deps.unpinTileWindow!(session).catch(() => {})));
   }
 
   constructor(private readonly deps: TerminalServiceDeps) {
@@ -466,7 +464,6 @@ export class TerminalService {
       if (!("code" in current)) composed = { ...current, opened: current.opened.map(p => this.viewerPane(p, selected.provider)) };
       else membershipError = `${current.code}: ${current.error}${/^(slice|mission):/.test(selector.view) ? ` Refresh or reopen the ${selector.view.split(":")[0]} under its current unambiguous key.` : ""}`;
     } catch { /* Unreadable membership is supplied as unknown, never empty. */ }
-    if (composed) await this.releaseTilePins(composed);
     const plan = composed && this.planId(selected.name, composed, selected.session);
     const stillCurrent = async () => {
       if (!composed?.task?.complete || !plan) return false;
@@ -474,7 +471,9 @@ export class TerminalService {
       return !("code" in current) && current.task?.complete === true && this.planId(selected.name,
         { ...current, opened: current.opened.map(p => this.viewerPane(p, selected.provider)) }, selected.session) === plan;
     };
+    if (composed) await this.releaseTilePins(composed);
     const result = await selected.provider.followView(selector.view, composed, controls, stillCurrent, membershipError);
+    if (composed) await this.releaseTilePins(composed);
     // Following resolves local task owners only, so its remote list is empty unless a composed tile says otherwise.
     return { ...result, remote: composed ? remoteOpened(composed, result.opened) : [], ...(selected.session !== undefined ? { session: selected.session } : {}),
       ...(composed?.task ? { task: composed.task } : {}), viewDescriptor: { kind: controls.enabled && result.following?.enabled !== false ? "following" : "fixed", name: composed?.task?.name ?? selector.view } };
@@ -562,6 +561,7 @@ export class TerminalService {
     }
     await this.releaseTilePins(composedView);
     const tracked = await this.openTrackedHerdr(provider, composedView, planId, req.reuseLive, rigViewer, true);
+    await this.releaseTilePins(composedView);   // the old tiles are replaced now: whatever they pinned on the way out goes too
     const result = tracked.result;
     notes.push(...tracked.extraNotes);
     // herdr-app opens in the client the request came from: its failure says why, never "attach by hand elsewhere".

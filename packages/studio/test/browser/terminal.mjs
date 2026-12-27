@@ -264,6 +264,16 @@ window.harness.run = async () => {
   wheel(-6); await until(() => scrollsSent().at(-1)?.offset === 6, 1000);
   typeIn("x"); await sleep(50);
   check("a key goes back to live first, as a terminal does", scrollsSent().at(-1)?.offset === 0 && frames().some((f) => f.type === "keys" && f.keys?.[0] === "x"), JSON.stringify(frames().slice(-3)));
+  // A new socket (an iPhone back from the background) is a new viewer, live at Core: the page's look back resets with it, so the next
+  // wheel down doesn't move the person into history.
+  wheel(-4); await until(() => scrollsSent().at(-1)?.offset === 4, 1000);
+  FakeSocket.last?.onclose?.({ code: 1006, reason: "" }); await sleep(50);
+  [...main().querySelectorAll("#tdown button")].find((x) => /Reconnect/.test(x.textContent ?? ""))?.click();
+  await sleep(100);
+  const sentBefore = scrollsSent().length;
+  check("after a reconnect: live again, the bar gone", !!backBar()?.hidden, backBar()?.outerHTML);
+  wheel(2); await sleep(200);
+  check("after a reconnect: a wheel down asks nothing (it's already live)", scrollsSent().length === sentBefore, JSON.stringify(scrollsSent().slice(sentBefore)));
   store.set("termMode", "watch");
   store.set("termRenderer", "dom");
   ctrl?.abort(); main().replaceChildren();

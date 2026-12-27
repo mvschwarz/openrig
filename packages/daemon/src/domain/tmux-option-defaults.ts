@@ -116,8 +116,8 @@ export class TmuxOptionDefaultsApplier {
   }
 
   /**
-   * Assert the SERVER-scope tmux defaults (`set-clipboard on`, `focus-events on` and
-   * the per-platform `copy-command`) on the daemon's OWN tmux server, ONCE per
+   * Assert the SERVER-scope tmux defaults (`set-clipboard on` + the
+   * per-platform `copy-command`) on the daemon's OWN tmux server, ONCE per
    * daemon lifetime. Written only through `setServerOption` (`set-option
    * -s`) — never a `-t` session target (guard b2 scope contract).
    *
@@ -137,13 +137,6 @@ export class TmuxOptionDefaultsApplier {
     const clip = await this.tmuxAdapter.setServerOption("set-clipboard", "on");
     if (!clip.ok) {
       warnings.push(`tmux "set-clipboard" server option not set: ${clip.message}`);
-    }
-
-    // A terminal's focus reaches tmux: under tmux's own `latest` rule the window follows the client that gains focus (a Herdr tile
-    // clicked), and under terminal.sizing "lease" a focused tile takes a held Studio fit back (TerminalSessionBroker takesSize).
-    const focus = await this.tmuxAdapter.setServerOption("focus-events", "on");
-    if (!focus.ok) {
-      warnings.push(`tmux "focus-events" server option not set: ${focus.message}`);
     }
 
     let copyCommand: string | null;

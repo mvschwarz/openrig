@@ -86,9 +86,10 @@ terminal reflows new output. A Herdr view's local writable tiles
 (`--provider herdr`, `rig terminal open --all`, and Herdr's following views and
 viewers) attach the same way: tmux sizes the agent to the tile that gains
 keyboard focus or is typed in (Herdr passes focus in and out to the tile), as
-for any client. Focus reaches tmux through its server option `focus-events`,
-which OpenRig turns on with its other server defaults when it launches a seat;
-with it off, typing alone moves the size. Read-only tiles remain observers: they neither
+for any client. Focus reaches tmux only with its server-wide option
+`focus-events` on (`set -g focus-events on` in `~/.tmux.conf`, then reattach).
+OpenRig doesn't change it: it's the person's own setting for every session on
+their server. With it off, typing alone moves the size. Read-only tiles remain observers: they neither
 resize nor type into another seat. An ordinary tmux detach ends the writable
 tile without stopping the agent. A replacement with a different managed seat
 identity is not followed. If no replacement returns in time, or a
@@ -111,7 +112,8 @@ to follow its inherited sizing again.
 Herdr tiles pinned their seat from 0.7.23 through 0.8.4: the window `manual`, with the seat's size recorded in its
 `@openrig-pin-width` and `@openrig-pin-height` options and hooks on the seat's session. That pin stayed after every viewer left, so
 the window kept its size whatever attached next. OpenRig clears it now: when Studio opens the seat's terminal, when a fit begins, and
-once per seat in a daemon's lifetime when a Herdr view opens it. The window gets its own sizing back and the record goes. The old
+each time a Herdr view opens it, before its tiles open and again after (an old tile Herdr replays on a restart runs its pinned command
+until its view is opened again and the tile replaced). A pin record whose holders have all stopped doesn't count as holding it. The window gets its own sizing back and the record goes. The old
 tile's hooks may stay on the session, but they act only while the record is there. A tile still running the pinned command is
 replaced when its view next opens. A window someone else made `manual` (no `@openrig-pin-width`), or one an OpenRig pin holds, is
 left alone.
@@ -165,8 +167,8 @@ lines back.)
   90 by 27. A window fixed by a person (a `manual` window with no OpenRig pin record) isn't fitted: the request answers
   `fit_unavailable`. A window an earlier Herdr tile pinned is cleared first, then fitted.
 - **No in-between sizes:** a fit resizes the window before fixing it, so the agent never sees tmux's default 80 by 24 on the way. The
-  give-back doesn't resize to the size from before the fit when an attached client will size the window: tmux sizes it to that client
-  at once. Each size the agent is given costs it a redraw.
+  give-back lets tmux size the window first; only when nothing resized it (no client sizes it, or `window-size manual` is set globally)
+  does the size from before the fit go back. Each size the agent is given costs it a redraw.
 - **Size range:** 20 to 300 columns and 5 to 200 rows (`fit_bad_size` otherwise).
 - **The size given back** is the pane's size from when the fit began. It's also written beside the pin record
   (`@openrig-fit-before`), so after a daemon crash mid-fit the next fit on that window gives back the real size, not the phone's. A fit

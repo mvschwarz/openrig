@@ -45,6 +45,11 @@ export function scrollBack({ send, onChange, everyMs = 80 }) {
       clearTimeout(timer); timer = null; offset = 0; top = false;
       send({ type: "scroll", offset: 0 }); onChange(0);
     },
+    /** A new socket is a new viewer, live at Core: back to 0 here too, asking nothing. */
+    reset() {
+      clearTimeout(timer); timer = null; top = false;
+      if (offset !== 0) { offset = 0; onChange(0); }
+    },
     /** @param {{ offset: number, top: boolean }} where */
     heard(where) {
       if (timer) return;   // a newer ask is on its way: its answer is the one that counts
