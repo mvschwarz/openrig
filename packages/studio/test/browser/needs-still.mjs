@@ -219,6 +219,24 @@ window.harness.run = async () => {
     check("A, its first send unknown: the card stays while it's checked", stillThere, `open: ${current.open}`);
     check("A, unknown, then the same answer confirmed by the automatic check: the next card opens", current.open === "qitem-still-unk-b", `open: ${current.open}`);
   } finally { answerTiming.recheckMs = recheck0; }
+  // A comes back unknown, and before its automatic check the person clicks Later on the same card: that's a click, so it stays in place.
+  // A's origin belongs to A's own operation, not to the card.
+  data.items.push(...["a", "b"].map((x, n) => ({ ...clone(proto), id: `qitem-still-ac-${x}`, title: `A then click ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
+    createdAt: new Date(Date.UTC(2026, 10, 21, 0, 1, 15 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green", recommended: true }, { id: "b", label: "Blue" }] }] } })));
+  unknownFirst.add("qitem-still-ac-a");
+  const recheck1 = answerTiming.recheckMs; answerTiming.recheckMs = 4000;
+  try {
+    await within("opening a card for A, then a click on its Later", () => open({ layer: "current", stream: "all", open: "qitem-still-ac-a" })); await wait(800);
+    head("qitem-still-ac-a")?.focus(); head("qitem-still-ac-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    await wait(answerTiming.undoMs + 400);
+    const goesAC = went.length, laterAC = host().querySelector('[data-layer="later"][data-id="qitem-still-ac-a"]');
+    check("A unknown, its check pending: the card's Later is there to click", !!laterAC && !laterAC.disabled && current.open === "qitem-still-ac-a", `button ${!!laterAC}, disabled ${laterAC?.disabled}, open ${current.open}`);
+    laterAC?.click(); await wait(1500);
+    check("A unknown, then Later by click before its check: it's set aside", !byId("qitem-still-ac-a"), `listed ${!!byId("qitem-still-ac-a")}`);
+    check("A unknown, then Later by click before its check: no other card opens", (!current.open || current.open === "qitem-still-ac-a")
+      && !went.slice(goesAC).some((u) => /"open":"qitem-still-(?!ac-a")[^"]+"/.test(decodeURIComponent(u))), `open: ${current.open}; went: ${went.slice(goesAC).map(decodeURIComponent).join(" | ")}`);
+    await wait(answerTiming.recheckMs);   // its check runs, and finds the card gone
+  } finally { answerTiming.recheckMs = recheck1; }
   // L, then the page left while its Later is pending, and that Later refused: back on the page, a click on Later stays in place. The key's
   // origin ended with its operation; it doesn't carry over to the click.
   data.items.push(...["a", "b"].map((x, n) => ({ ...clone(proto), id: `qitem-still-lr-${x}`, title: `Left ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,

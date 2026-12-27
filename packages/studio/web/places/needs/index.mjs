@@ -129,9 +129,11 @@ export { withPaths };
 // Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
 // the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
 const triageFocus = new Map();
-/** The cards whose step (L, A) came from a triage key, kept with the step until it's confirmed: a draw in between (a read, a callback) takes
- *  triageFocus, which only says where focus goes next, so the key-or-click rule can't read it. */
+/** The steps (L, A) that came from a triage key, kept with the step until it settles: a draw in between (a read, a callback) takes
+ *  triageFocus, which only says where focus goes next, so the key-or-click rule can't read it. Each mark names its own operation (that
+ *  card's Later, or that one answer), never the card, so a click on the same card while a key's step is pending stays a click. */
 const byKey = new Set();
+const laterMark = (/** @type {string} */ id) => `later:${id}`, answerMark = (/** @type {any} */ i, /** @type {any} */ body) => `answer:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
 // History's count (a counter that visibly goes up): History's own read,
 // plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
 const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
@@ -1584,7 +1586,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const moved = async (button, id, res) => {
       // The key's origin ends with this operation: read here, so a draw in between can't lose it, and retired even when the page was
       // left mid-way (its continuation no longer applies), so a later click never inherits it.
-      const keyed = byKey.delete(id);
+      const keyed = byKey.delete(laterMark(id));
       fresh();
       if (signal.aborted) return;
       const card = button.closest(".ask-card");
@@ -1684,7 +1686,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (closed && r.layer !== "decided") {
         historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
         // Triage keys move on to the next card; a click closes this one where it is and opens nothing (the page stays still).
-        if (r.open === keyOf(i)) { nextOpen = after0 && byKey.has(keyOf(i)) ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
+        if (r.open === keyOf(i)) { nextOpen = after0 && byKey.has(answerMark(i, body)) ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
       // A closed item can't take this draft any more: its words move to the receipt above (shown, with Copy), not a hidden store.
@@ -1694,8 +1696,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const mine = notes.get(keyOf(i)), here = location.href;
         // The same operation's last step: a key's origin (byKey) carries to here, so once this confirms it, the next card opens as on a
         // first send; then the origin is retired, whatever the check found.
-        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) { byKey.delete(keyOf(i)); return; }
-          await answer(i, body, { quick, again: true }).finally(() => byKey.delete(keyOf(i))); fresh();
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) { byKey.delete(answerMark(i, body)); return; }
+          await answer(i, body, { quick, again: true }).finally(() => byKey.delete(answerMark(i, body))); fresh();
           const k = nextOpen; nextOpen = null;
           if (!signal.aborted) { if (k) reenter(ctx.href({ needs: { ...r, open: k } })); else draw(); }
           else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
@@ -1959,7 +1961,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (e.key === "l" || e.key === "L") {
         // The card's own Later (closed or open): the same write the button makes.
         const later = /** @type {HTMLButtonElement | null} */ (t.closest(".ask-card")?.querySelector('[data-layer="later"]'));
-        if (later && !later.disabled) { e.preventDefault(); triageFocus.set(d.viewKey, at); byKey.add(id); later.click(); }
+        if (later && !later.disabled) { e.preventDefault(); triageFocus.set(d.viewKey, at); byKey.add(laterMark(id)); later.click(); }
         return;
       }
       if (e.key === "a" || e.key === "A") {
@@ -1971,7 +1973,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Held undoMs with Undo before it sends (holdAnswer), the same answer; a navigation in the meantime doesn't drop it.
         // Triage moves on to the next card when it sends, if the person is still on its Undo (not when they've moved elsewhere meanwhile).
         if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
-          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) { triageFocus.set(d.viewKey, at); byKey.add(k); } return act(() => answer(i, body, { quick: false })).then((o) => { if (o !== "unknown") byKey.delete(k); return o; }, (e) => { byKey.delete(k); throw e; }); };
+          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) { triageFocus.set(d.viewKey, at); byKey.add(answerMark(i, body)); } return act(() => answer(i, body, { quick: false })).then((o) => { if (o !== "unknown") byKey.delete(answerMark(i, body)); return o; }, (e) => { byKey.delete(answerMark(i, body)); throw e; }); };
           if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); } }
         else if (rec) { e.preventDefault(); refocus = keyOf(i); ctx.go(ctx.href({ needs: { ...r, open: keyOf(i) } }), { replace: true }); }
       }
