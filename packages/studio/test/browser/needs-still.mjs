@@ -28,12 +28,15 @@ const ctx = {
     if (path.startsWith("/api/places/needs/items")) return /layer=(later|withdrawn)/.test(path) ? { ...clone(data), items: clone(setAside) } : clone(data);
     if (path === "/api/places/needs/layer") {
       if (layerDelayMs) await wait(layerDelayMs);
+      if (layerRefuseOnce) { layerRefuseOnce = false; return { ok: false, why: "That can't be set aside right now." }; }
       if (opts.body.layer === "current") { const back = setAside.find((i) => i.id === opts.body.id); if (back) { setAside.splice(setAside.indexOf(back), 1); data.items.push(back); } }
       else if (!keepOnLater) { const it = byId(opts.body.id); if (it) setAside.push(it); data.items = data.items.filter((i) => i.id !== opts.body.id); }
       return { ok: true, id: opts.body.id, record: { layer: opts.body.layer } };
     }
     if (path.startsWith("/api/places/needs/answer")) {
       const it = byId(opts.body?.id); if (!it) return { ok: false, why: "gone" };
+      // The first answer to this card times out unconfirmed; the same operation, sent again by the automatic check, is recorded.
+      if (unknownFirst.delete(it.id)) return { ok: false, status: 0, outcome: "unknown", why: "This machine isn't answering." };
       const done = { ...clone(it), open: false, ask: { ...clone(it.ask), recorded: { by: { kind: "you", address: "owner@external" }, at: new Date().toISOString(), choices: opts.body?.choices ?? null } } };
       data.items = data.items.filter((x) => x.id !== it.id); data.counts = { ...data.counts, current: data.items.length };
       return { ok: true, outcome: "recorded", item: done, sentTo: "builder1@team" };
@@ -43,9 +46,12 @@ const ctx = {
 };
 const setAside = [];   // the cards set aside (Later, Decline): Saved for later lists them, and Bring back returns them
 let layerDelayMs = 0;   // how long a Later or Bring back takes to confirm
+let layerRefuseOnce = false;   // the next Later is refused
+const unknownFirst = new Set();   // cards whose first answer comes back unknown
 let ctrl = null, keepOnLater = false;   // keepOnLater: the read still lists a card after Later (the team's view, where Later is the person's own)
 const host = () => document.getElementById("host"), vm = () => document.getElementById("vm");
-async function open(r) { current = r; ctrl?.abort(); ctrl = new AbortController(); await needs.main(host(), r, ctx, ctrl.signal); }
+// Each entry draws into a fresh element, as the app's shell does (it rebuilds its main slot), so a page left behind keeps no listeners.
+async function open(r) { current = r; ctrl?.abort(); ctrl = new AbortController(); const h = host(), n = /** @type {HTMLElement} */ (h.cloneNode(true)); h.replaceWith(n); await needs.main(n, r, ctx, ctrl.signal); }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const head = (id) => host().querySelector(`.hd[data-open="${CSS.escape(id)}"]`);
 const cardOf = (id) => head(id)?.closest(".ask-card") ?? host().querySelector(`[data-line-for="${CSS.escape(id)}"]`);
@@ -198,6 +204,36 @@ window.harness.run = async () => {
   head("qitem-still-quick-c")?.focus(); head("qitem-still-quick-c")?.dispatchEvent(new KeyboardEvent("keydown", { key: "l", bubbles: true }));
   await wait(layerDelayMs + 1500); layerDelayMs = 0;
   check("L on an open card, a draw before its Later confirms: the next card opens", !!nextL && current.open === nextL, `next ${nextL}, open ${current.open}`);
+  // A on an open card whose first send comes back unknown: the automatic check confirms the same operation later, and then the next card
+  // opens, as it does when the first send is confirmed (the key's origin lasts until its answer settles).
+  data.items.push(...["a", "b"].map((x, n) => ({ ...clone(proto), id: `qitem-still-unk-${x}`, title: `Unknown ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
+    createdAt: new Date(Date.UTC(2026, 10, 21, 0, 1, 10 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green", recommended: true }, { id: "b", label: "Blue" }] }] } })));
+  unknownFirst.add("qitem-still-unk-a");
+  const recheck0 = answerTiming.recheckMs; answerTiming.recheckMs = 800;
+  try {
+    await within("opening a card for A, unknown first", () => open({ layer: "current", stream: "all", open: "qitem-still-unk-a" })); await wait(800);
+    head("qitem-still-unk-a")?.focus(); head("qitem-still-unk-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    await wait(answerTiming.undoMs + 300);
+    const stillThere = current.open === "qitem-still-unk-a";
+    await wait(answerTiming.recheckMs + 1500);
+    check("A, its first send unknown: the card stays while it's checked", stillThere, `open: ${current.open}`);
+    check("A, unknown, then the same answer confirmed by the automatic check: the next card opens", current.open === "qitem-still-unk-b", `open: ${current.open}`);
+  } finally { answerTiming.recheckMs = recheck0; }
+  // L, then the page left while its Later is pending, and that Later refused: back on the page, a click on Later stays in place. The key's
+  // origin ended with its operation; it doesn't carry over to the click.
+  data.items.push(...["a", "b"].map((x, n) => ({ ...clone(proto), id: `qitem-still-lr-${x}`, title: `Left ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
+    createdAt: new Date(Date.UTC(2026, 10, 21, 0, 1, 20 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green" }] }] } })));
+  await within("opening a card for L, then leaving", () => open({ layer: "current", stream: "all", open: "qitem-still-lr-a" })); await wait(800);
+  layerDelayMs = 1200; layerRefuseOnce = true;
+  head("qitem-still-lr-a")?.focus(); head("qitem-still-lr-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "l", bubbles: true })); await wait(100);
+  await within("leaving for Saved for later", () => open({ layer: "later", stream: "all", open: "" })); await wait(layerDelayMs + 500); layerDelayMs = 0;
+  await within("coming back to the card", () => open({ layer: "current", stream: "all", open: "qitem-still-lr-a" })); await wait(800);
+  const goesL = went.length, laterBtn = host().querySelector('[data-layer="later"][data-id="qitem-still-lr-a"]');
+  check("L, left, refused, back: the card is still here with its Later", !!laterBtn && !laterBtn.disabled && !!byId("qitem-still-lr-a"), `open ${current.open}; button ${!!laterBtn}, disabled ${laterBtn?.disabled}, listed ${!!byId("qitem-still-lr-a")}`);
+  laterBtn?.click(); await wait(1500);
+  check("L, left, refused, back, then Later by click: it's set aside", !byId("qitem-still-lr-a"), `listed ${!!byId("qitem-still-lr-a")}`);
+  check("L, left, refused, back, then Later by click: no other card opens", (!current.open || current.open === "qitem-still-lr-a")
+    && !went.slice(goesL).some((u) => /"open":"qitem-still-(?!lr-a")[^"]+"/.test(decodeURIComponent(u))), `open: ${current.open}; went: ${went.slice(goesL).map(decodeURIComponent).join(" | ")}`);
   // 3. An open from a link still brings its card into view.
   vm().scrollTop = 0; await wait(50);
   data.items.push({ ...clone(proto), id: "qitem-still-link", title: "Linked card", revision: "rev-1", parked: false, inTerminal: false, readOnly: false, createdAt: "2026-11-01T00:00:00Z",

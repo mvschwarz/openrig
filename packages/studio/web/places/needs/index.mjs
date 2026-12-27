@@ -1582,9 +1582,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     else if (r.open && !notes.get(`thread:${r.open}`)) threadPeek(r.open);
     // A confirmed move changes one card. Keep its siblings (and their drafts) mounted while the sidebar/counts refresh.
     const moved = async (button, id, res) => {
+      // The key's origin ends with this operation: read here, so a draw in between can't lose it, and retired even when the page was
+      // left mid-way (its continuation no longer applies), so a later click never inherits it.
+      const keyed = byKey.delete(id);
       fresh();
       if (signal.aborted) return;
-      const keyed = byKey.delete(id);   // the live page reads it (a page left mid-way returns above), so a draw in between can't lose it
       const card = button.closest(".ask-card");
       const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === id), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null, it0 = find(id);
       if (res.ok === true && ["later", "withdrawn"].includes(res.record?.layer) && r.layer === "current") (viewState(d.viewKey).away ??= new Set()).add(id);
@@ -1690,8 +1692,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Unconfirmed: check once, on its own, while this answer is still the card's latest word; then redraw whichever view is showing.
       if (!again && notes.get(keyOf(i))?.outcome === "unknown") {
         const mine = notes.get(keyOf(i)), here = location.href;
-        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return; await answer(i, body, { quick, again: true }); fresh();
-          if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
+        // The same operation's last step: a key's origin (byKey) carries to here, so once this confirms it, the next card opens as on a
+        // first send; then the origin is retired, whatever the check found.
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) { byKey.delete(keyOf(i)); return; }
+          await answer(i, body, { quick, again: true }).finally(() => byKey.delete(keyOf(i))); fresh();
+          const k = nextOpen; nextOpen = null;
+          if (!signal.aborted) { if (k) reenter(ctx.href({ needs: { ...r, open: k } })); else draw(); }
+          else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
         if (typeof tm === "object") tm.unref?.();   // in Node (the tests), a pending check never holds the process open
       }
       return notes.get(keyOf(i))?.outcome;
@@ -1964,7 +1971,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Held undoMs with Undo before it sends (holdAnswer), the same answer; a navigation in the meantime doesn't drop it.
         // Triage moves on to the next card when it sends, if the person is still on its Undo (not when they've moved elsewhere meanwhile).
         if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
-          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) { triageFocus.set(d.viewKey, at); byKey.add(k); } return act(() => answer(i, body, { quick: false })).finally(() => byKey.delete(k)); };
+          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) { triageFocus.set(d.viewKey, at); byKey.add(k); } return act(() => answer(i, body, { quick: false })).then((o) => { if (o !== "unknown") byKey.delete(k); return o; }, (e) => { byKey.delete(k); throw e; }); };
           if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); } }
         else if (rec) { e.preventDefault(); refocus = keyOf(i); ctx.go(ctx.href({ needs: { ...r, open: keyOf(i) } }), { replace: true }); }
       }
