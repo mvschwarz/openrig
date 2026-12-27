@@ -657,3 +657,58 @@ describe("host pairing, round 1: the kept answer where it's decided, and one who
     expect(forwards[0]!.body).toContain(`rig queue show ${f.ask} --full`);
   });
 });
+
+// Mission Control's `retract` on a pairing request's answer: withdrawing the answer is not undoing a pairing. Before a
+// decision, the request reads unanswered again; after one, the token already handed over stays handed over, and the
+// receiving agent (where there is one) is told something may already have happened.
+describe("a pairing request's answer taken back", () => {
+  it("with no receiving agent, before any decision: the request reads unanswered and pending again, with no row to anyone", async () => {
+    const f = await fixture();
+    const answered = await f.answer({ questionId: "pair", optionId: "approve" });
+    expect(f.repo.getById(f.ask)).toMatchObject({ state: "done", humanAnswers: { pair: "approve" } });
+    expect(await f.answer({ verb: "retract", answerId: answered.body.answerId })).toMatchObject({ status: 200,
+      body: { verb: "retract", createdQitemId: null, notifyAttempted: false, retract: { notices: [] } } });
+    expect(f.repo.getById(f.ask)).toMatchObject({ state: "pending", closureReason: null });
+    expect(f.repo.getById(f.ask)!.humanAnswers ?? null).toBeNull();
+    expect(f.replyRows()).toEqual([]);
+    expect(await f.poll()).toEqual({ http: 200, body: { status: "pending", code: f.issued.code }, leaksToken: false });
+    expect((await f.requests()).text).not.toContain('"answer"');
+    // The person answers again; that answer is the one kept.
+    await f.answer({ questionId: "pair", optionId: "deny" });
+    expect(f.repo.getById(f.ask)).toMatchObject({ state: "done", humanAnswers: { pair: "deny" } });
+  });
+
+  it("with no receiving agent, after the pairing was approved and collected: nothing is revoked, and the request is open again", async () => {
+    const f = await fixture();
+    const answered = await f.answer({ decision: "yes please" });
+    expect((await f.decide(f.issued.code, "approve")).status).toBe(200);
+    expect(await f.poll()).toEqual({ http: 200, body: { status: "approved", token: BEARER }, leaksToken: true });
+    expect(await f.answer({ verb: "retract", answerId: answered.body.answerId })).toMatchObject({ status: 200 });
+    expect(f.repo.getById(f.ask)?.state).toBe("pending");
+    // The collected pairing stands: OpenRig claims no reversal.
+    expect((await f.poll()).http).toBe(404);
+  });
+
+  it("with a receiving agent, before it decides: its reply is withdrawn and it's told, and the request waits on a decision", async () => {
+    const f = await fixture({ operator: "running" });
+    const answered = await f.answer({ questionId: "pair", optionId: "approve" });
+    const reply = String(answered.body.createdQitemId);
+    expect(await f.answer({ verb: "retract", answerId: answered.body.answerId })).toMatchObject({ status: 200 });
+    expect(f.repo.getById(reply)!.tags).toContain("answer-withdrawn");
+    const notices = f.repo.list({ limit: 1000 }).filter((row) => row.destinationSession === OPERATOR && row.tags?.includes("answer-withdrawn") && !row.tags.includes("human-answer"));
+    expect(notices).toEqual([expect.objectContaining({ sourceSession: PERSON,
+      body: expect.stringContaining("Something may already have happened because of it: stop what's left and check what already happened.") })]);
+    expect(await f.poll()).toEqual({ http: 200, body: { status: "pending", code: f.issued.code }, leaksToken: false });
+  });
+
+  it("with a receiving agent, after it approved and the token was collected: the token stays handed over, and the agent is told", async () => {
+    const f = await fixture({ operator: "running" });
+    const answered = await f.answer({ decision: "yes" });
+    expect((await f.decide(f.issued.code, "approve", OPERATOR)).status).toBe(200);
+    expect(await f.poll()).toEqual({ http: 200, body: { status: "approved", token: BEARER }, leaksToken: true });
+    expect(await f.answer({ verb: "retract", answerId: answered.body.answerId })).toMatchObject({ status: 200 });
+    expect((await f.poll()).http).toBe(404);
+    expect(f.repo.list({ limit: 1000 }).filter((row) => row.destinationSession === OPERATOR && row.tags?.includes("answer-withdrawn")
+      && !row.tags.includes("human-answer"))).toHaveLength(1);
+  });
+});

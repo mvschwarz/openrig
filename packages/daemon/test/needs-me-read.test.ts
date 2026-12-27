@@ -212,7 +212,7 @@ describe("team-operations.v1 capabilities", () => {
   it("names the contract, needs-me's capabilities and the build label separately", () => {
     expect(teamOperationsCapabilities({ semver: "9.9.9", commit: "abc", dirty: false, builtAt: null })).toEqual({
       contract: "team-operations.v1",
-      capabilities: { "needs-me.read": "supported", "needs-me.answer": "not-supported", "needs-me.follow": "not-supported" },
+      capabilities: { "needs-me.read": "supported", "needs-me.answer": "not-supported", "needs-me.follow": "not-supported", "needs-me.retract": "supported" },
       build: { semver: "9.9.9", commit: "abc" },
     });
     expect(teamOperationsCapabilities().build).toEqual({ semver: null, commit: null });

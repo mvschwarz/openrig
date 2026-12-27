@@ -1573,3 +1573,129 @@ describe("a seat whose live tenure can't be proven", () => {
     expect(replaced.queueRepo.getById(askId)?.state).toBe("canceled");
   });
 });
+
+// Mission Control's `retract` on a runner's permission request: withdrawing the answer is not undoing what it permitted.
+// On the production decider path the answer is kept on the pending request (no receiving agent) or handed to the receiving
+// agent to decide. Either way the request reads pending again, the seats it concerns are told something may already have
+// happened, and nothing is revoked, rolled back or decided in the answer's place.
+describe("a runner's permission answer taken back", () => {
+  const retract = (f: ReturnType<typeof fixture>, askId: string, answerId: unknown) => f.act(askId, "retract", { answerId });
+  const noticesTo = (f: ReturnType<typeof fixture>, to: string) => f.queueRepo.list({ limit: 100 })
+    .filter((row) => row.destinationSession === to && row.tags?.includes("answer-withdrawn") && row.handedOffFrom === null);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  /** The runner seat, and the receiving agent where there is one, in terminals, as real seats are: their notes have somewhere to go. */
+  const terminals = (f: ReturnType<typeof fixture>, decider = false) => {
+    f.db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-runner', ?, 'tmux', ?, '%1')").run(f.runner.id, SEAT);
+    if (!decider) return;
+    f.db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) SELECT 'node-lead', rig_id, 'lead', 'claude-code', '/tmp' FROM nodes WHERE id = ?").run(f.runner.id);
+    f.db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-lead', 'node-lead', ?, 'running', '2026-12-08 02:00:00')").run(DECIDER);
+    f.db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-lead', 'node-lead', 'tmux', ?, '%2')").run(DECIDER);
+  };
+
+  it("kept on the pending request (no receiving agent), before anyone decided: cleared, the runner still waits, the next answer is kept", async () => {
+    const f = fixture({ receiver: null });
+    terminals(f);
+    const askId = String((await f.submit()).body.askId);
+    const answered = await f.answer(askId, { optionId: "allow" });
+    expect(answered).toMatchObject({ status: 200 });
+    // What production does: the answer is kept on the pending request, and the person gets a receipt.
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "pending", humanAnswers: { permission: "allow" } });
+    await settle();
+    const kept = f.queueRepo.list({ limit: 100 }).find((row) => row.qitemId.startsWith("qitem-runner-permission-kept-"));
+    expect(kept).toMatchObject({ destinationSession: PERSON, state: "pending" });
+    expect(await f.read(askId)).toMatchObject({ body: { state: "pending" } });
+    const answerId = String(answered.body.answerId);
+    expect(answerId).toMatch(new RegExp(`^answer:${askId}:0:`));
+
+    const retracted = await retract(f, askId, answerId);
+    expect(retracted).toMatchObject({ status: 200, body: { retract: { answerId, notices: [{ to: SEAT, outcome: "wake_requested" }] } } });
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "pending" });
+    expect(f.queueRepo.getById(askId)!.humanAnswers ?? null).toBeNull();
+    expect(f.queueRepo.getById(kept!.qitemId)?.state).toBe("done");
+    expect(await f.read(askId)).toMatchObject({ body: { state: "pending" } });
+    expect(noticesTo(f, SEAT)).toHaveLength(1);
+    expect(noticesTo(f, SEAT)[0]!.body).toContain(`Something may already have happened because of it: stop what's left and check what already happened. The request is open again; read ${askId} again for its answer.`);
+
+    const again = await f.answer(askId, { optionId: "reject" });
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "pending", humanAnswers: { permission: "reject" } });
+    expect(again.body.answerId).not.toBe(answerId);
+  });
+
+  it("kept, then decided directly and run: taking the answer back reopens it, and nothing is revoked or decided in its place", async () => {
+    const f = fixture({ receiver: null });
+    const askId = String((await f.submit()).body.askId);
+    const answered = await f.answer(askId, { optionId: "always" });
+    expect((await f.decide(askId, "always")).status).toBe(200);
+    expect(await f.read(askId)).toMatchObject({ body: { state: "answered", optionId: "always" } });
+    const grantsBefore = JSON.stringify(f.grants.activeForNode(f.runner.id));
+    const permitsBefore = f.permits().length;
+    expect(await retract(f, askId, answered.body.answerId)).toMatchObject({ status: 200 });
+    expect(await f.read(askId)).toMatchObject({ body: { state: "pending" } });
+    expect(JSON.stringify(f.grants.activeForNode(f.runner.id))).toBe(grantsBefore);
+    expect(f.permits().length).toBe(permitsBefore);
+    expect(noticesTo(f, SEAT)).toHaveLength(1);
+    const audit = f.db.prepare("SELECT audit_notes_json FROM mission_control_actions WHERE qitem_id = ? AND action_verb = 'retract'").get(askId) as { audit_notes_json: string };
+    expect(JSON.parse(audit.audit_notes_json)).toMatchObject({ withdrawn: { answerId: answered.body.answerId, replyQitemId: null, humanAnswers: { permission: "always" } } });
+  });
+
+  it("kept, then decided otherwise by an agent: the person's answer is still theirs to take back, and the decision stays in history", async () => {
+    const f = fixture({ receiver: null });
+    const askId = String((await f.submit()).body.askId);
+    const first = await f.answer(askId, { optionId: "allow" });
+    expect((await f.decide(askId, "reject")).status).toBe(200);
+    expect(await f.read(askId)).toMatchObject({ body: { state: "answered", optionId: "reject" } });
+    // A later decision doesn't rename the person's answer.
+    expect(f.queueRepo.activeAnswer(f.queueRepo.getById(askId)!)?.answerId).toBe(first.body.answerId);
+    expect(await retract(f, askId, first.body.answerId)).toMatchObject({ status: 200 });
+    const audit = f.db.prepare("SELECT audit_notes_json FROM mission_control_actions WHERE qitem_id = ? AND action_verb = 'retract'").get(askId) as { audit_notes_json: string };
+    expect(JSON.parse(audit.audit_notes_json)).toMatchObject({ withdrawn: { answeredBy: PERSON,
+      permissionDecision: { by: DECIDER, note: expect.stringContaining("runner-permission-decided") } } });
+    expect(await f.read(askId)).toMatchObject({ body: { state: "pending" } });
+    // An agent's decision alone, after the withdrawal, isn't a person's answer: nothing to take back.
+    expect((await f.decide(askId, "allow")).status).toBe(200);
+    expect(f.queueRepo.activeAnswer(f.queueRepo.getById(askId)!)).toBeNull();
+    const before = JSON.stringify(f.queueRepo.list({ limit: 100 }));
+    expect(await retract(f, askId, first.body.answerId)).toMatchObject({ status: 200, body: { reconciled: true } });
+    expect(await retract(f, askId, "answer:anything")).toMatchObject({ status: 409, body: { error: "not_answered" } });
+    expect(JSON.stringify(f.queueRepo.list({ limit: 100 }))).toBe(before);
+  });
+
+  it("handed to the receiving agent, before it decided: its row closes, it and the runner are told, the runner reads pending, never a permit", async () => {
+    const f = fixture({ decider: DECIDER });
+    terminals(f, true);
+    const askId = String((await f.submit()).body.askId);
+    const answered = await f.answer(askId, { optionId: "allow" });
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "handed-off", handedOffTo: DECIDER });
+    const handed = f.queueRepo.list({ limit: 100 }).find((row) => row.handedOffFrom === askId)!;
+    expect(handed).toMatchObject({ destinationSession: DECIDER, state: "pending" });
+
+    const retracted = await retract(f, askId, answered.body.answerId);
+    expect(retracted).toMatchObject({ status: 200, body: { retract: { notices: [{ to: SEAT, outcome: "wake_requested" }, { to: DECIDER, outcome: "wake_requested" }] } } });
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "pending", handedOffTo: null });
+    expect(f.queueRepo.getById(handed.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(f.queueRepo.getById(handed.qitemId)!.tags).toContain("answer-withdrawn");
+    expect(noticesTo(f, DECIDER)).toEqual([expect.objectContaining({ body: expect.stringContaining("Your row for it is closed: there's no answer to decide on now.") })]);
+    expect(await f.read(askId)).toMatchObject({ body: { state: "pending" } });
+    // The next answer goes to the receiving agent again, as a new row, and its decision is the one the runner reads.
+    await f.answer(askId, { optionId: "reject" });
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "handed-off", handedOffTo: DECIDER });
+    expect(f.queueRepo.list({ limit: 100 }).filter((row) => row.handedOffFrom === askId)).toHaveLength(2);
+    expect((await f.decide(askId, "reject")).status).toBe(200);
+    expect(await f.read(askId)).toMatchObject({ body: { state: "answered", optionId: "reject" } });
+  });
+
+  it("handed to the receiving agent, after it decided and the runner read it: its decision stays recorded, and both are told", async () => {
+    const f = fixture({ decider: DECIDER });
+    const askId = String((await f.submit()).body.askId);
+    const answered = await f.answer(askId, { optionId: "allow" });
+    expect((await f.decide(askId, "allow")).status).toBe(200);
+    expect(await f.read(askId)).toMatchObject({ body: { state: "answered", optionId: "allow" } });
+    const handed = f.queueRepo.list({ limit: 100 }).find((row) => row.handedOffFrom === askId)!;
+    expect(await retract(f, askId, answered.body.answerId)).toMatchObject({ status: 200 });
+    expect(f.queueRepo.getById(handed.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+    expect(f.queueRepo.getById(handed.qitemId)!.tags).toContain("answer-withdrawn");
+    expect(noticesTo(f, DECIDER)).toEqual([expect.objectContaining({ body: expect.stringContaining("Your decision stays recorded; nothing was revoked.") })]);
+    expect(noticesTo(f, SEAT)).toHaveLength(1);
+    expect(await f.read(askId)).toMatchObject({ body: { state: "pending" } });
+  });
+});
