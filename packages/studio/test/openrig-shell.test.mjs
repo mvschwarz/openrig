@@ -485,7 +485,17 @@ test("1.15.0: a sidebar-foot slot pinned to the sidebar's bottom with a line abo
   add.dispatchEvent(e);
   assert.deepEqual(seen.map((d) => d.from), ["rail"]);
   const src = fs.readFileSync(new URL("../web/kit/openrig-shell.mjs", import.meta.url), "utf8");
-  assert.match(src, /\.ors-side-foot \{ position: sticky; bottom: -12px; margin: auto [^}]*box-shadow: inset 0 1px 0 var\(--_line\); \}/, "pinned to the bottom, a line above");
+  assert.match(src, /\.ors-side-foot \{ position: relative; z-index: 2; flex: none; margin: auto [^}]*background: var\(--_bg\); box-shadow: inset 0 1px 0 var\(--_line\); \}/, "at the bottom, a line above, solid and above the list");
+});
+
+// 1.36.4: on a long sidebar (Work, a mission, Agents, Apps) the tree's labels and toggles (z-index 1) printed over a sticky "Get help". The list
+// now scrolls inside itself and ends above the foot, so nothing scrolls under it; folded on a phone, the list scrolls with the page as before.
+test("1.36.4: a long sidebar's list scrolls above its foot, never under it; folded, it's part of the page", () => {
+  const src = fs.readFileSync(new URL("../web/kit/openrig-shell.mjs", import.meta.url), "utf8");
+  assert.match(src, /\.ors-side > \.ors-rail \{ flex: 0 1 auto; min-height: 0; overflow-y: auto;/, "the list is the scroller, and shrinks to leave the foot room");
+  assert.doesNotMatch(src, /\.ors-side-foot \{[^}]*position: sticky/, "the foot isn't sticky over the list any more");
+  // Folded (a phone), the rail keeps its own height (flex: none): the open menu is capped, and a shrinking rail let a long list spill over the foot.
+  assert.match(src, /:host\(\[narrow\]\) \.ors-side > \.ors-rail \{ flex: none; overflow: visible; \}/);
 });
 
 test("1.16.1: place-state='idle' (a network shown as last known) greys the chooser's name too, in the muted ink; the others keep its ink", () => {
