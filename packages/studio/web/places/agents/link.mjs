@@ -108,6 +108,9 @@ export const KWORDS = {
   dialName: "A name for it",
   dialGo: "Make the command",
   dialRun: (/** @type {string} */ m) => `Run this on ${m} within ten minutes:`,
+  // Under the command: a plain install of OpenRig has no operator token, which linking hands to this machine, so the command stops there
+  // and says how to make one (the CLI's own steps); said here first, so the person isn't surprised by it.
+  dialToken: (/** @type {string} */ m) => `On a plain install, the command on ${m} first stops and asks for an operator token. Follow the steps it shows, then run the same command again.`,
   copy: "Copy",
   copied: "Copied",
   dialWaiting: (/** @type {string} */ m) => `Waiting for ${m} to connect.`,
@@ -219,7 +222,8 @@ export async function dialMachine(/** @type {HTMLElement} */ slot, /** @type {st
   };
   const draw = (/** @type {string} */ line, cls = "muted", showCommand = true) => render(html`${showCommand ? html`<p class="sub" style="margin-top:8px">${KWORDS.dialRun(id)}</p>
     <p class="row" style="margin-top:4px"><code class="mono" data-dial-command style="flex:1;min-width:0;overflow-wrap:anywhere;user-select:all">${command}</code>
-    <button class="btn ghost sm" type="button" data-dial-copy @click=${copy}>${KWORDS.copy}</button></p>` : nothing}
+    <button class="btn ghost sm" type="button" data-dial-copy @click=${copy}>${KWORDS.copy}</button></p>
+    <p class="sub" data-dial-token>${KWORDS.dialToken(id)}</p>` : nothing}
     <p class=${cls} role="status" data-dial-state style="margin-top:8px">${line}</p>`, slot);
   draw(KWORDS.dialWaiting(id));
   const began = Date.now();

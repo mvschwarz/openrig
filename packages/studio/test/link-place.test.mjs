@@ -647,6 +647,10 @@ test("a link attempt survives a reload: kept in this tab's store (never the addr
     await new Promise((r) => setTimeout(r, 20));
     k = store.get("dialAttempt", null);
     assert.deepEqual([k?.id, k?.attempt, k?.expiresAt], ["preview-vps", "A".repeat(22), exp], "kept in the tab's store");
+    // Under the command: a plain install's operator token, said before the person meets it in the terminal.
+    assert.match(slot.innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /data-dial-command|rig host dial-home/);
+    assert.match(slot.innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "),
+      /On a plain install, the command on preview-vps first stops and asks for an operator token\. Follow the steps it shows, then run the same command again\./);
   } finally { ac.abort(); await run.catch(() => {}); }   // the follow loop ends even when an assertion fails
   // The reload: a fresh page with the same store follows the same attempt, without making another.
   calls.length = 0;
