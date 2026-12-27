@@ -50,3 +50,12 @@ test("Add a location's busy card leaves the waiting mark's 15 s line out (it can
   const studio = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
   assert.match(studio, /\.ad-act \.or-wait-long\{display:none\}/);
 });
+
+// The kit's keyboard state (1.36.0): while an on-screen keyboard is up on a phone the bottom bar isn't drawn, so Studio's frame drops the room
+// it keeps for that bar too, and the page (a conversation's box) gets the space back. With the bar showing, the room stays.
+test("on a phone, Studio's frame keeps the bottom bar's room only while the bar is drawn, not while the keyboard is up", () => {
+  const studio = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  // Scoped to the bar's presence, so with the keyboard up the kit's own keyboard gap (openrig-shell.mjs) stands, never overridden.
+  assert.match(studio, /#studio > openrig-shell\[narrow\]:not\(\[keyboard\]\)::part\(frame\)\{padding-bottom:calc\(72px \+ env\(safe-area-inset-bottom, 0px\)\)\}/);
+  assert.doesNotMatch(studio, /openrig-shell\[narrow\]\[keyboard\]::part\(frame\)/, "nothing overrides the kit's keyboard gap");
+});
