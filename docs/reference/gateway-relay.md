@@ -138,7 +138,7 @@ Both endpoints require a direct loopback TCP peer (`127.0.0.1/8` or `::1`), reje
 
 ### What `rig queue create --verify` reports
 
-`--verify` waits for the connector's receipt on the row and reports it the same way for Slack and the relay: `posted` is final success, `transport-failed` and `never-posted` are failures, and no receipt within the wait (30 seconds by default) is `still-pending`. A relay bridge's custody receipt (a push `2xx`, or a pull ack) is reported as `posted`; `rig queue show --json` still names it `accepted`. Neither says the person read it. `still-pending` is not a failure: a pull bridge that has not acked yet leaves the row without a receipt.
+`--verify` waits for the connector's receipt on the row. Two receipts are final success, and `--json` reports each under its own name with `connectorAccepted: true`: Slack's `posted`, and a relay bridge's `accepted`. `accepted` means the bridge has custody of the message (a push `2xx`, or a pull ack). It does not mean posted, seen, answered, or approved, and `--verify` never reports it as `posted`. `transport-failed` and `never-posted` are failures, and no receipt within the wait (30 seconds by default) is `still-pending`, which is not a failure: a pull bridge that has not acked yet leaves the row without a receipt. The failure and pending lines name no connector, so a person reached through a relay does not see Slack wording; only Slack's own lines (a `posted` receipt, a `--reply-to` thread) say Slack.
 
 ### Inbound Envelope (`POST /api/gateway/relay/inbound`)
 

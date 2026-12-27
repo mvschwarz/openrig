@@ -590,31 +590,46 @@ describe("rig queue CLI", () => {
       let now = 0;
       return { timeoutMs, intervalMs: 1, sleep: async (ms: number) => { now += ms; }, now: () => now };
     }
-    const verify = (rows: Array<Record<string, unknown>>, target: { destinationSession?: string; nudge?: boolean; parked?: boolean } = { destinationSession: "bob@rig" }) => {
+    const verify = (rows: Array<Record<string, unknown>>, target: { destinationSession?: string; nudge?: boolean; parked?: boolean; existingRow?: boolean } = { destinationSession: "bob@rig" }) => {
       const client = rowsClient(rows);
       return waitForDeliveryOutcome(client, "qitem-t", boundedDeps(), target).then((result) => ({ result, reads: client.reads }));
     };
 
-    // A relay bridge's custody receipt (`accepted`) is final success for verify, reported as Slack's `posted` is.
-    it("reports a relay's accepted receipt as posted, at once, with no Slack wording", async () => {
+    // A relay bridge's custody receipt (`accepted`) is final success for verify, reported as its own outcome, never as Slack's `posted`.
+    it("reports a relay's accepted receipt as accepted, at once, with no Slack wording", async () => {
       const { result, reads } = await verify([{ destinationClass: "gateway-routable", deliveryOutcome: "accepted" }], { destinationSession: "founder@external" });
       expect(reads).toBe(1);
-      expect(result).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true, nextAction: null });
-      expect(JSON.stringify(result)).not.toMatch(/Slack|accepted/);
+      expect(result).toMatchObject({ receiptSource: "gateway", outcome: "accepted", connectorAccepted: true, nextAction: null });
+      expect(JSON.stringify(result)).not.toMatch(/Slack|posted/);
     });
 
     it("a relay's accepted receipt reports no Slack thread, even for a --reply-to update", async () => {
       const { result } = await verify([{ destinationClass: "gateway-routable", deliveryOutcome: "accepted", replyTo: "qitem-earlier", replyToFallback: "thread not found" }], { destinationSession: "founder@external" });
-      expect(result).toMatchObject({ outcome: "posted", connectorAccepted: true });
+      expect(result).toMatchObject({ outcome: "accepted", connectorAccepted: true });
       expect(result).not.toHaveProperty("threaded");
       expect(JSON.stringify(result)).not.toMatch(/top-level|thread/);
     });
 
-    it("a pane-bound person whose gateway side is accepted settles like posted, in neutral words", async () => {
+    it("a pane-bound person whose gateway side is accepted settles like posted, with its own wording and no next action", async () => {
       const row = { destinationClass: "pane-bound", ownerNotificationLevel: "ALERT", lastNudgeResult: "verified", claimedAt: "2026-10-08T10:00:10.000Z", state: "in-progress", deliveryOutcome: "accepted" };
       const { result } = await verify([row], { destinationSession: "founder@kernel" });
-      expect(result).toMatchObject({ receiptSource: "terminal", gateway: { outcome: "posted", connectorAccepted: true }, nextAction: null });
-      expect(result.detail).toContain("Connector receipt: posted.");
+      expect(result).toMatchObject({ receiptSource: "terminal", gateway: { outcome: "accepted", connectorAccepted: true }, nextAction: null });
+      expect(result.detail).toContain("Relay receipt: accepted by the bridge.");
+      expect(result.detail).not.toMatch(/Slack|posted/);
+    });
+
+    it("a parked retry's history names an accepted receipt as a bridge's, not as posted", async () => {
+      const row = { destinationClass: "pane-bound", ownerNotificationLevel: "ALERT", lastNudgeResult: "verified", deliveryOutcome: "accepted" };
+      const { result } = await verify([row], { destinationSession: "founder@kernel", parked: true, existingRow: true });
+      expect(result.detail).toContain("Row history: a relay bridge accepted it.");
+      expect(result.detail).not.toMatch(/Slack|posted/);
+    });
+
+    it("keeps Slack's own wording for a posted receipt", async () => {
+      const row = { destinationClass: "pane-bound", ownerNotificationLevel: "ALERT", lastNudgeResult: "verified", claimedAt: "2026-10-08T10:00:10.000Z", state: "in-progress", deliveryOutcome: "posted" };
+      const { result } = await verify([row], { destinationSession: "founder@kernel" });
+      expect(result).toMatchObject({ gateway: { outcome: "posted", connectorAccepted: true } });
+      expect(result.detail).toContain("Slack receipt: posted.");
     });
 
     it("smoke-test case through create: settles on the first delivered-ack-pending read, not a failed handoff", async () => {
@@ -819,7 +834,7 @@ describe("rig queue CLI", () => {
       outcome: "not-requested",
       gateway: { outcome: "transport-failed", connectorAccepted: false, detail: "connector timeout" },
     });
-    expect(result.delivery.detail).toContain("Slack delivery transport-failed: connector timeout.");
+    expect(result.delivery.detail).toContain("Delivery transport-failed: connector timeout.");
     expect(result.delivery.detail).not.toContain("This is not a failed handoff.");
     expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
   });
@@ -866,14 +881,14 @@ describe("rig queue CLI", () => {
           outcome: "verified", wakeResult: "verified",
           gateway: { outcome: "posted", connectorAccepted: true },
         });
-        expect(result.detail).toContain("Connector receipt: posted.");
+        expect(result.detail).toContain("Slack receipt: posted.");
       });
 
       it("keeps the bounded wait when Slack has not posted, without failing the terminal side", async () => {
         const { result, reads } = await verify([{ ...PANE_PERSON, lastNudgeResult: "verified" }], target);
         expect(reads).toBeGreaterThan(1);
         expect(result).toMatchObject({ outcome: "verified", gateway: { outcome: "still-pending", connectorAccepted: null }, nextAction: "rig queue show qitem-t --json" });
-        expect(result.detail).toContain("No Slack receipt within 10ms.");
+        expect(result.detail).toContain("No connector receipt within 10ms.");
       });
 
       it("reports a Slack transport failure on its own side", async () => {
@@ -1481,7 +1496,7 @@ describe("rig queue CLI", () => {
         if (compact) {
           expect(output).toContain("\"outcome\":\"not-requested\"");
           expect(output).toContain("\"connectorAccepted\":null");
-          expect(output).toContain("This parked retry returned the existing row and started no new delivery. Row history: connector receipt was posted.");
+          expect(output).toContain("This parked retry returned the existing row and started no new delivery. Row history: Slack receipt was posted.");
           expect(output).not.toContain("\"outcome\":\"posted\"");
           expect(output).not.toContain("\"connectorAccepted\":true");
         } else {
@@ -1501,7 +1516,7 @@ describe("rig queue CLI", () => {
           });
           expect(result.delivery).not.toHaveProperty("threaded");
           expect(result.delivery.detail).toContain("This parked retry returned the existing row and started no new delivery.");
-          expect(result.delivery.detail).toContain("Row history: connector receipt was posted.");
+          expect(result.delivery.detail).toContain("Row history: Slack receipt was posted.");
         }
         expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
         expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
@@ -1513,15 +1528,15 @@ describe("rig queue CLI", () => {
       {
         label: "earlier Slack post",
         slackFields: { deliveryOutcome: "posted" },
-        expectedHistory: "Row history: connector receipt was posted.",
-        forbiddenCurrent: ". Connector receipt: posted.",
+        expectedHistory: "Row history: Slack receipt was posted.",
+        forbiddenCurrent: ". Slack receipt: posted.",
         expectNotFailed: true,
       },
       {
         label: "earlier Slack transport failure",
         slackFields: { deliveryOutcome: "transport-failed", deliveryFailureDetail: "old slack error" },
-        expectedHistory: "Row history: Slack delivery transport-failed: old slack error.",
-        forbiddenCurrent: ". Slack delivery transport-failed:",
+        expectedHistory: "Row history: delivery transport-failed: old slack error.",
+        forbiddenCurrent: ". Delivery transport-failed:",
         expectNotFailed: false,
       },
     ])("marks an $label as row history on a hybrid terminal+Slack parked --verify same-ID retry", async ({

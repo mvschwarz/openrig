@@ -85,12 +85,12 @@ interface DeliveryResultBase {
   refreshFailed?: true;
 }
 
-/** The gateway (Slack connector) owns delivery; its ledger is the receipt. */
+/** The gateway connector (Slack, or a relay bridge) owns delivery; its ledger is the receipt. */
 export interface GatewayDeliveryResult extends DeliveryResultBase {
   receiptSource: "gateway";
   /** not-alerted: an ask created without --alert to a person whose Slack subscription is urgent-only, so it's on Steering and the TUI and never sent to Slack.
    *  not-requested: a blocked same-ID retry returned an existing row and started no new delivery. */
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
+  outcome: "posted" | "accepted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
   /** null means no receipt can presently settle connector acceptance. */
   connectorAccepted: boolean | null;
   /** #96: present for a --reply-to update once posted; false = it posted top-level instead. */
@@ -111,7 +111,7 @@ export interface TerminalDeliveryResult extends DeliveryResultBase {
    *  pickup is the daemon's derived pickup receipt state, as the row reports it. */
   claim: { observed: boolean; claimedAt: string | null; pickup: string | null };
   /** Present when the gateway may also post this row: a registered person who is also a seat with
-   *  its own pane. The Slack receipt, kept apart from the terminal side; posted is not read. */
+   *  its own pane. The connector receipt, kept apart from the terminal side; neither posted nor accepted is read. */
   gateway?: GatewayReceipt;
 }
 
@@ -181,17 +181,17 @@ function terminalDestinationKind(destination: string | null, gatewaySide: boolea
   return gatewaySide || (destination !== null && isHumanSeatSessionRef(destination)) ? "human" : "agent";
 }
 
-/** The gateway (Slack connector) receipt on the row, in one place for both result shapes. */
+/** The gateway connector's receipt on the row (Slack's `posted`, or a relay bridge's `accepted`: it has custody, which is not posted), in one place for both result shapes. */
 interface GatewayReceipt {
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending";
+  outcome: "posted" | "accepted" | "transport-failed" | "never-posted" | "still-pending";
   connectorAccepted: boolean | null;
   detail?: string;
 }
 
 function gatewayReceiptOf(row: QueueRow): GatewayReceipt {
   const outcome = stringField(row, "deliveryOutcome");
-  // A relay bridge's `accepted` is the same final success as Slack's `posted`: the connector has it.
-  if (outcome === "posted" || outcome === "accepted") return { outcome: "posted", connectorAccepted: true };
+  // Either is final success; they stay apart because a relay bridge's custody is not a Slack post.
+  if (outcome === "posted" || outcome === "accepted") return { outcome, connectorAccepted: true };
   if (outcome === "transport-failed" || outcome === "never-posted") {
     const detail = stringField(row, "deliveryFailureDetail");
     return { outcome, connectorAccepted: false, ...(detail ? { detail } : {}) };
@@ -258,16 +258,18 @@ function terminalDeliveryResult(
   const currentGateway = gatewayHistoryOnly ? null : gateway;
   const slackText = gateway === null ? ""
     : gatewayHistoryOnly
-      ? gateway.outcome === "posted" ? " Row history: connector receipt was posted."
-        : gateway.outcome === "still-pending" ? " Row history: no Slack receipt recorded."
-          : ` Row history: Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
-      : gateway.outcome === "posted" ? " Connector receipt: posted."
-        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms.`)
-          : ` Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
+      ? gateway.outcome === "posted" ? " Row history: Slack receipt was posted."
+        : gateway.outcome === "accepted" ? " Row history: a relay bridge accepted it."
+        : gateway.outcome === "still-pending" ? " Row history: no connector receipt recorded."
+          : ` Row history: delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
+      : gateway.outcome === "posted" ? " Slack receipt: posted."
+        : gateway.outcome === "accepted" ? " Relay receipt: accepted by the bridge."
+        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No connector receipt yet." : ` No connector receipt within ${waitedMs}ms.`)
+          : ` Delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
   const gatewayFailed = gateway !== null && gateway.connectorAccepted === false;
   const notFailed = !claim.observed && !gatewayFailed && isKnownUnconfirmed(wakeResult, currentOutcome) ? " This is not a failed handoff." : "";
   const destinationKind = terminalDestinationKind(destination, gatewaySide);
-  const settled = !parked && claim.observed && (currentGateway === null || currentGateway.outcome === "posted");
+  const settled = !parked && claim.observed && (currentGateway === null || currentGateway.connectorAccepted === true);
   return {
     receiptSource: "terminal",
     destinationKind,
@@ -350,10 +352,12 @@ export async function waitForDeliveryOutcome(
       if (target.parked && target.existingRow) {
         const prior = gatewayReceiptOf(row);
         const historyText = prior.outcome === "posted"
-          ? "Row history: connector receipt was posted."
-          : prior.outcome === "still-pending"
-            ? "Row history: no Slack receipt recorded."
-            : `Row history: Slack delivery ${prior.outcome}${prior.detail ? `: ${prior.detail}` : ""}.`;
+          ? "Row history: Slack receipt was posted."
+          : prior.outcome === "accepted"
+            ? "Row history: a relay bridge accepted it."
+            : prior.outcome === "still-pending"
+              ? "Row history: no connector receipt recorded."
+              : `Row history: delivery ${prior.outcome}${prior.detail ? `: ${prior.detail}` : ""}.`;
         return {
           ...gateway,
           outcome: "not-requested",
@@ -373,7 +377,7 @@ export async function waitForDeliveryOutcome(
         const fallback = stringField(row, "replyToFallback");
         return {
           ...gateway,
-          outcome: "posted",
+          outcome,
           connectorAccepted: true,
           // Slack thread semantics: a relay's receipt says nothing about threading, so none is reported for it.
           ...(replyTo && outcome === "posted" ? { threaded: fallback === null } : {}),
