@@ -1309,7 +1309,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     scrollViewport().scrollTop = was.top;
   };
   const who = (/** @type {any} */ h) => (h.from === "user" ? "You" : h.from === "tool" ? SEARCH_WORDS.tool : a.name);
+  let searchBusy = false;
   function renderSearch() {
+    searchBusy = !!older.busy;   // what its Back shows (disabled while a read is in flight); draw redraws it once that's stale
     if (!searchEl || !searching) return;
     if (!search.open) { render(html`<p class="sub v2a-search-open"><button class="or-link" type="button" data-search-open @click=${() => { search.open = true; renderSearch(); /** @type {HTMLInputElement | null} */ (searchEl.querySelector("[data-search-q]"))?.focus(); }}>${SEARCH_WORDS.open}</button></p>`, searchEl); return; }
     if (search.folded) {
@@ -1562,6 +1564,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const nsig = `${today}|${JSON.stringify(messages)}|${sigOf(parts[ends.length])}`;
     if (nsig !== newestSig) { drawBlock(f.newest, parts[ends.length]); newestSig = nsig; }
     render(olderBar(), f.earlier); render(hello, f.hello); render(laterBar(), f.later);
+    // The search bar's Back is drawn disabled while a read is in flight, and a press's end redraws only the thread: drawn during that read,
+    // Back stayed disabled after it, so Back did nothing (seen under load in the paging harness). Redrawn once stale.
+    if (searchBusy !== !!older.busy) renderSearch();
     remark();
     // A hit that waited for a read in flight opens now that the paging is idle again.
     if (waitingHit && older.loaded && !older.busy) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }

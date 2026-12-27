@@ -128,7 +128,14 @@ window.harness = { run: async () => {
   check("Show later messages and Show earlier messages are both offered", !!document.querySelector("[data-later-show]") && !!document.querySelector("[data-older-show]"));
   document.querySelector("[data-later-show]").click(); await until(() => numbers().includes(56));
   check("Show later messages reads on forward from the page", numbers().slice(0, 20).join() === Array.from({ length: 20 }, (_, i) => 37 + i).join(), numbers().slice(0, 20).join());
-  document.querySelector("[data-older-show]").click(); await until(() => numbers()[0] < 37);
+  // The search bar redrawn while that read is in flight (searching again, here) draws Back disabled; once the read lands, Back works again.
+  // Under load the bar redrew mid-read by itself, and Back stayed disabled for good (this step's CI timeout).
+  olderDelay = 400;
+  document.querySelector("[data-older-show]").click(); await wait(50);
+  document.querySelector(".v2a-search-form").requestSubmit(); await wait(100);
+  check("while a page read is in flight, Back waits (disabled)", document.querySelector("[data-search-back]")?.disabled === true, document.querySelector("[data-search-back]")?.outerHTML);
+  await until(() => numbers()[0] < 37); olderDelay = 0;
+  check("once it lands, Back works again", document.querySelector("[data-search-back]")?.disabled === false, document.querySelector("[data-search-back]")?.outerHTML);
   check("Show earlier messages pages back from the hit", numbers()[0] === 27 && numbers().indexOf(37) === 10, numbers().slice(0, 12).join());
   document.querySelector("[data-search-back]").click(); await until(() => !numbers().includes(37));
   check("Back returns to where the person was: the newest window, no stretch to read", numbers().join() === Array.from({ length: 20 }, (_, i) => 100 + i).join() && !document.querySelector("[data-later-show]") && !document.querySelector("[data-search-back]"), numbers().join());
