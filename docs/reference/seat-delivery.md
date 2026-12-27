@@ -350,14 +350,15 @@ watchdog's reminders (one per job), and an unattributed sender.
 A backlog held before this change clears at that sender's next held message to the
 seat, or at once with `rig seat retire-held-message`.
 
-**Messages held for a draft.** In `draft-aware` mode, a plain message from an agent
-or a person that is held only because the input showed a draft (`draft_input_busy`,
-`draft_input_unknown` or `draft_input_changed`) is marked when it's first held, and
-its result says it goes once the input is clear.
+**Messages held for a draft.** In `draft-aware` mode, and at `openrig-urgent`,
+`urgent-only` or `queue-only` for a message that mode lets through, a plain message
+from an agent or a person that is held only because the input showed a draft
+(`draft_input_busy`, `draft_input_unknown` or `draft_input_changed`) is marked when
+it's first held, and its result says it goes once the input is clear.
 
-- When the seat is idle with `draft-aware` still on, marked messages are sent oldest
-  first, each through the same guarded delivery. That delivery reads the input again
-  and holds the message again if it still isn't clear.
+- When the seat is idle and still in one of those modes, the marked messages it lets
+  through are sent oldest first, each through the same guarded delivery. That delivery
+  reads the input again and holds the message again if it still isn't clear.
 - A try runs when the seat's activity changes, and the seat-activity check offers it
   again when the state stays the same: about every 4.5 seconds after a try that met
   recent typing, a drain, a restore or an input it couldn't read, and at once for a newly
@@ -367,7 +368,7 @@ its result says it goes once the input is clear.
 - Each message keeps its own outcome, and the pass stops at the first one that isn't
   delivered, except one whose own paste was just refused, which it goes past (below).
   A delivered or uncertain message is never sent again. A drain, a pending
-  restore or leaving `draft-aware` stops the pass until it clears, including one that
+  restore or leaving those modes stops the pass until it clears, including one that
   takes effect while the message waits for its turn to type, or just before its paste;
   nothing is typed then. One the pass gave to the seat's hook bridge waits there through
   a drain that starts later, as the bridge's automatic deliveries do (below).
@@ -400,8 +401,8 @@ its result says it goes once the input is clear.
   - other held reasons;
   - queue wakes, which have their own retry;
   - messages from OpenRig's own senders (the daemon, `system:*` actors, watchdogs).
-- Leaving `draft-aware` (to `off` or `hold`) leaves marked messages held until it's on
-  again.
+- Leaving those modes (to `off`, `sends-only` or `hold`), or moving to one that holds a
+  marked message, leaves it held until a mode that lets it through is on again.
 - Releasing `hold` tells the seat once what was held, with `rig seat held-messages`.
   Nothing held is typed. That notice is one best-effort attempt when the release takes
   effect: a daemon restart before then, or the notice itself being held, leaves no

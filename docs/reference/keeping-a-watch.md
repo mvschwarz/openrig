@@ -365,6 +365,8 @@ Unknown: not said yet.
   handed off or stopped, and a held-back wake doesn't use it up. Once this task's park has ended, though,
   a failure before input to that task is retried only up to `queue.wake_retry_cap` times (a permanent
   transport failure ends it at once), and then the timer ends. None of this is a delivery guarantee.
+  Known issue ([#5291](https://github.com/mvschwarz/openrig/issues/5291)): a timer two tasks share can keep firing
+  after both are closed or erased. Once no open task still uses it, stop it with `rig watchdog stop <jobId>`.
 - **An agent's context as "usage".** `context-usage-threshold` measures an agent's own context, not an account's
   allowance: its transcript bytes, or the tokens or percent of its context window in its usage samples
   (`--threshold-tokens`, `--threshold-percent`); it can also fire on the occupant's observed compaction count or on the floor in tokens after its latest compaction (`--threshold-compactions`, `--threshold-floor-tokens`), which read the observed compactions, not the current usage sample, and which need a recorded OpenRig launch of the seat (a seat adopted or attached without a recorded OpenRig launch has none: its watch says so once per occupant and doesn't act). On Claude Code 2.1.336 and later the percent is a share of the

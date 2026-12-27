@@ -215,7 +215,7 @@ test("cite prints only its outcome; outside a seat the script says so in one lin
     const env = { ...process.env, RIG_BIN: fake };
     // This fake can't list decisions, so the status isn't confirmed: cited anyway, and said so (an unknown never stops the work).
     const out = execFileSync(process.execPath, [src, "cite", "decision-20261123-0910-db", "qitem-w"], { encoding: "utf8", env });
-    assert.match(out.trim(), /^Cited decision-20261123-0910-db on qitem-w; its current status couldn't be confirmed \(the decisions couldn't be read: .*\), so check `node decisions\.mjs show decision-20261123-0910-db` later\.$/);
+    assert.match(out.trim(), /^Cited decision-20261123-0910-db on qitem-w; its current status couldn't be confirmed \(the decisions couldn't be read: .*\), so check `node <this skill's folder>\/scripts\/decisions\.mjs show decision-20261123-0910-db` later\.$/);
     assert.doesNotMatch(out, /Other work is already linked/);
     let err = "";
     try { execFileSync(process.execPath, [src], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }); } catch (e) { err = String(e.stderr); }

@@ -10,7 +10,7 @@ import { loadHostBindings, describeBindingConflict, type HostBindingsFile } from
  * the persisted selection only).
  *
  * 0.8.2: an agent's address is `pod-seat@rig@location`; `@<network id>` is
- * added only to leave a network. A 3-part target `X@Y@L` resolves in this
+ * added only to name your own network. A 3-part target `X@Y@L` resolves in this
  * order (CLI edge ONLY — the daemon never sees a 3-part session string):
  *   1. `L` is this daemon's own self-host id: this machine (the suffix is
  *      stripped, no cross-host route).
@@ -190,7 +190,7 @@ export async function resolveCrossHostTarget(
   if (parts.length < 3) {
     return { ok: true, target: rawTarget, sugarHost: undefined, hint: undefined };
   }
-  const notAnAddress = `'${rawTarget}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network.`;
+  const notAnAddress = `'${rawTarget}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to name your own network.`;
   if (parts.length > 4) return { ok: false, error: notAnAddress };
 
   // The network view is read at most once, and only when a target needs it. One the daemon can't give refuses nothing

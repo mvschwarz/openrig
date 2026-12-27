@@ -881,8 +881,9 @@ Codex 0.164.0 alone, on fresh launches without tools.
 - Managed launches pass `-c check_for_update_on_startup=false`, so Codex skips its startup update check; your Codex
   config is not changed.
 - On that plain `-s workspace-write` launch, and on a launch whose `codex_permissions` approval is `on-request` (fresh,
-  resume, fork, restore and an in-place restart), managed launches also pass `-c approvals_reviewer="user"`, so approval
-  requests come to you. Codex 0.180.0 otherwise hands them to automatic review, where a model approves or denies them,
+  resume, fork, restore and an in-place restart), managed launches also pass `-c approvals_reviewer="user"`, Codex's
+  setting for sending approval requests to you; OpenRig's tests prove the flag, not that Codex follows it. Codex 0.180.0
+  otherwise hands them to automatic review, where a model approves or denies them,
   for an OpenAI session with Codex's `guardian_approval` feature on, approval `on-request` and the workspace-write
   sandbox, and a conversation started that way keeps it when resumed. When the system config, the seat's Codex home
   `config.toml` (at its top level or in the selected profile's `[profiles.<name>]` table), the selected profile's
@@ -1104,8 +1105,9 @@ delivery is unchanged.
 **Removing a leftover shared role block by hand.** A kernel installed before 0.6.5
 may still hold one seat's old role in its working directory's `CLAUDE.md` (or the
 rig's configured `managed_blocks` file) or `AGENTS.md`. Upgrading doesn't remove it.
-`rig down` removes OpenRig's managed blocks from that file when no other running
-rig uses it, so it stays until then. To remove it sooner, by hand:
+`rig down` removes OpenRig's managed blocks from that file once no seat of another
+rig uses it, running or stopped (an archived rig's seats don't count), so it stays
+until then. To remove it sooner, by hand:
 
 1. Find the exact block: the lines from `<!-- BEGIN OpenRig MANAGED BLOCK: role -->`
    through `<!-- END OpenRig MANAGED BLOCK: role -->` (in older files, `RIGGED`
@@ -1139,7 +1141,8 @@ To move an existing kernel yourself, if you want to:
    durable context into a new one. Nothing does this for you.
 3. Tidy the old `<workspace.root>/CLAUDE.md` (or `AGENTS.md`) by hand, once no
    running rig's seat still works in that folder: a seat there still reads those
-   blocks, and `rig down` checks the same before it removes them. Remove only
+   blocks. (`rig down` keeps them longer: while a seat of any other rig that isn't
+   archived, running or stopped, uses the folder.) Remove only
    OpenRig's managed blocks, each from its `<!-- BEGIN OpenRig MANAGED BLOCK: … -->`
    line through its `END` line, as in the steps above, and keep everything else,
    including your own text. Don't move or delete the whole file.

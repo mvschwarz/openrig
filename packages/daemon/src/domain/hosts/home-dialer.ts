@@ -28,9 +28,10 @@ export type DialHomeState =
   | { state: "refused"; homeUrl: string; hostId: string; at: string; nextDialAt: string }
   | { state: "no-token"; homeUrl: string; hostId: string };
 
-/** What a machine started without an operator token needs before it can link: the token for OpenRig and for the terminal that runs
- *  the link command, in one remedy. Said before any dial, so the home's link attempt is still unused. */
-export const NO_OPERATOR_TOKEN_TO_LINK = "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN). Linking hands that "
+/** How a machine started without an operator token links with one: the token for OpenRig and for the terminal that runs the link
+ *  command, in one remedy. It also follows a link token file that couldn't be made ("Or:"), so it doesn't say the token is the only
+ *  way. Said before any dial, so the home's link attempt is still unused. */
+export const NO_OPERATOR_TOKEN_TO_LINK = "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN). To link with one: linking hands that "
   + "token to the home, so OpenRig needs one, and the terminal that links and approves needs the same one. Make one with "
   + "openssl rand -hex 32 and use that value below. If a systemd or launchd service starts OpenRig, set OPENRIG_AUTH_BEARER_TOKEN in that "
   + "service's environment (the unit's EnvironmentFile=, or the launchd job's EnvironmentVariables) and restart it through the service, not "

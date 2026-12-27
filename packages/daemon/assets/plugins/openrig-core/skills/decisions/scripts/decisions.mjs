@@ -164,12 +164,12 @@ function main(argv) {
     let d = null, unsure = "";
     try { const inc = []; d = readAll(rig, inc).find((x) => x.id === args[1]) ?? null; unsure = !d ? "it isn't among the decisions read" : inc.length ? "the decisions read stopped short" : ""; }
     catch (e) { unsure = `the decisions couldn't be read: ${String(e?.stderr || e?.message || e).trim().split("\n")[0]}`; }
-    if (d?.status === "changed") { console.error(`${args[1]} was changed: read ${d.replacedBy} (node decisions.mjs show ${d.replacedBy}) and cite that if it applies. Nothing was cited.`); process.exit(1); }
+    if (d?.status === "changed") { console.error(`${args[1]} was changed: read ${d.replacedBy} (node <this skill's folder>/scripts/decisions.mjs show ${d.replacedBy}) and cite that if it applies. Nothing was cited.`); process.exit(1); }
     if (d?.status === "retired") { console.error(`${args[1]} was retired: agents no longer follow it. Nothing was cited.`); process.exit(1); }
     // Many rows cite one decision, so the stream's "other work is already linked" advice doesn't apply: only the outcome is printed.
     try { execFileSync(RIG, ["stream", "act", args[1], "--work", args[2]], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
     catch (e) { console.error(`Couldn't cite ${args[1]} on ${args[2]}: ${String(e?.stderr || e?.message || e).trim()}`); process.exit(1); }
-    console.log(unsure ? `Cited ${args[1]} on ${args[2]}; its current status couldn't be confirmed (${unsure}), so check \`node decisions.mjs show ${args[1]}\` later.`
+    console.log(unsure ? `Cited ${args[1]} on ${args[2]}; its current status couldn't be confirmed (${unsure}), so check \`node <this skill's folder>/scripts/decisions.mjs show ${args[1]}\` later.`
       : `Cited ${args[1]} on ${args[2]}.`);
     return;
   }
@@ -183,14 +183,14 @@ function main(argv) {
   const asked = askedOnly(all, out, me?.session ?? null);
   if (json) { console.log(JSON.stringify({ work: out, asked, incomplete }, null, 2)); return; }
   if (incomplete.length) console.log(`Incomplete: this list may be missing decisions.\n${incomplete.map((x) => `- ${x}`).join("\n")}\n`);
-  if (!out.length && !asked.length) { console.log(`No work in progress${incomplete.length ? " was found" : ""}, so no decisions to show. \`node decisions.mjs show <id>\` reads one.`); return; }
+  if (!out.length && !asked.length) { console.log(`No work in progress${incomplete.length ? " was found" : ""}, so no decisions to show. \`node <this skill's folder>/scripts/decisions.mjs show <id>\` reads one.`); return; }
   for (const w of out) {
     console.log(`${w.row}${w.summary ? ` (${w.summary.slice(0, 80)})` : ""}`);
     console.log(w.own.length ? `Decided for this work:\n${w.own.map(line).join("\n")}` : "Decided for this work: none yet.");
     console.log(w.area.length ? `Standing for this area:\n${w.area.map(line).join("\n")}` : "Standing for this area: none.");
   }
   if (asked.length) console.log(`Answers to your own asks (cite one on the row it was for, so it stays with that work through handoffs):\n${asked.map(line).join("\n")}`);
-  console.log('\nActing on one? Say so in your words ("…, per <title>.") and record it: node decisions.mjs cite <id> <your row>.');
+  console.log(`\nActing on one? Say so in your words ("…, per <title>.") and record it: node <this skill's folder>/scripts/decisions.mjs cite <id> <your row>.`);
 }
 
 // Run as a program when this file is the one node was asked to run: compared as real paths, so a space (a %20 in the URL) or a symlinked

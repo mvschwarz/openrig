@@ -186,7 +186,7 @@ describe("resolveCrossHostTarget (§4 sugar + precedence)", () => {
     expect(r).toEqual({ ok: true, target: "dev-impl@my-rig", sugarHost: "vps-b", hint: undefined });
   });
 
-  // 0.8.2: a fourth part is the network id (an address adds @<network id> only to leave a network), so it's no longer
+  // 0.8.2: a fourth part is the network id (an address adds @<network id> only to name your own network), so it's no longer
   // read as a host candidate after an @-bearing name. One that isn't this machine's network is refused in words.
   it("a 4-part target names a network: not this machine's, so refused (crossing networks isn't supported yet)", async () => {
     const r = await resolveCrossHostTarget("weird@name@extra@vps-b", undefined, loader, undefined, noLearned, noNetwork);
@@ -959,7 +959,7 @@ describe("broadcast --host (net-new, CLI-direct POST)", () => {
 
 // ---------------------------------------------------------------------------
 // 0.8.2 — the address steps through the three terminal verbs.
-// An address is pod-seat@rig@location; @<network id> is added only to leave a network. These verbs never reach the
+// An address is pod-seat@rig@location; @<network id> is added only to name your own network. These verbs never reach the
 // network, so a location this machine doesn't know is refused when it's on one, and a network view that can't be read
 // refuses nothing. Capture and transcript read this machine's own id the way send does.
 // ---------------------------------------------------------------------------

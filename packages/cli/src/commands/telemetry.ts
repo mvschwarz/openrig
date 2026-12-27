@@ -73,7 +73,7 @@ export function overheadLines(r: OverheadReading): string[] {
 }
 /** Thin, single-page consumer: a printed cursor is never automatically followed. */
 export function telemetryCommand(depsOverride?: StatusDeps): Command {
-    const command = new Command("telemetry").description("Read one bounded page of retained metadata, with explicit history gaps");
+    const command = new Command("telemetry").description("Read retained metadata one bounded page at a time, with explicit history gaps, or one rig's coordination overhead (counts only)");
     const read = async (path: string, opts: ReadOptions) => {
         const deps = depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
         const daemon = await getDaemonStatus(deps.lifecycleDeps);

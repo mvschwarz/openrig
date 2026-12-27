@@ -76,7 +76,8 @@ describe("formatting", () => {
     const text = formatCheck(check(1));
     expect(text).toContain("dev1-impl@acme: 1 gap, 1 note (--all shows them)");
     expect(text).toContain("  gap   dev1-impl@acme is told to read /w/docs/playbook.md, which isn't on this machine.\n        at /w/seat/CLAUDE.md:4");
-    expect(text).toContain("          +Read /w/docs/team/playbook.md\n        apply it: rig context repair apply 0123456789abcdef");
+    expect(text).toContain("          +Read /w/docs/team/playbook.md\n        apply it from your own terminal: rig context repair apply 0123456789abcdef\n"
+      + "        or put it to a person: rig context repair propose 0123456789abcdef --to <person>");
     expect(text).not.toContain("another machine's path");
     expect(formatCheck(check(1), { all: true })).toContain("note  dev1-impl@acme is told about /Users/x/a.md");
     expect(text).toContain("Checked 1 seat of acme in 42 ms: 1 gap, 1 with a repair.");

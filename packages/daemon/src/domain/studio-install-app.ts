@@ -74,7 +74,7 @@ export async function installStudioApp(opts: {
   if (!fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()) throw new StudioAppRefused(`There's no app folder at ${source}.`, "");
   const manifest = readJson(path.join(source, "app.json"));
   if (!manifest || typeof manifest.id !== "string" || !manifest.id)
-    throw new StudioAppRefused(`${source} has no app.json with an id, so it isn't a Studio app. Build one with the building-studio-apps skill.`, "");
+    throw new StudioAppRefused(`${source} has no app.json with an id, so it isn't a Studio app. Build one with the Studio SDK's building-studio-apps guide: skills/building-studio-apps/SKILL.md in @openrig/studio, which @openrig/cli ships at daemon/assets/studio/sdk.`, "");
   const installer = studioInstallerPath(workspace);
   if (!fs.existsSync(installer)) throw new Error(`This Studio has no SDK installer at ${installer}; update Core so its Studio release includes one.`);
   const args = [source, "--enable", ...(provider ? ["--provider", provider] : []), ...(opts.replace ? ["--force"] : [])];
