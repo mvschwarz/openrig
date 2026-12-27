@@ -499,6 +499,28 @@ unseen — which makes messages the one delivery channel that never gets skipped
 **Your terminal buffer is not a record and your turn is not a container.** A durable row survives
 your context, your compaction and your replacement — and it is the only thing that does.
 
+**What carries over a restart, compaction or handover, and what may not.** The records always persist: queue rows,
+their history, missions and slices, and snapshots. Each rig keeps its newest periodic snapshots (10 by default, set by
+`snapshots.periodic.retention_keep`) and its newest 10 event snapshots. It also keeps an older event snapshot that's still
+the newest one restore can use, or that a pool comeback needs. The rest are pruned. A seat's transcript is different: it's a bounded copy of its pane's
+recent lines (1000 by default), rewritten as the pane changes, so only its session-boundary markers carry over. The conversation itself is conditional:
+`rig up --existing` resumes a seat's native conversation when its resume token still works (for a seat whose restore
+policy is `resume_if_possible`, an agent seat's default). When it doesn't,
+a seat that has run before isn't started fresh on its own: nothing is started for it, and the output names the command
+to start just that seat fresh (`rig seat launch <seat> --fresh --reason "<why>"`). A seat that has no saved startup
+context either is told it can't be started fresh, and asked to restore its original session by hand. When there was no
+resume token, `rig up` doesn't offer that seat a fresh start. When a resume was tried and failed, `rig up` may still
+offer one; the fresh start then stops for want of startup context, so restore the session by hand.
+A seat set to `relaunch_fresh` or `checkpoint_only` starts a fresh conversation without trying to resume (an ordinary
+terminal seat defaults to `relaunch_fresh`). OpenRig's managed compaction is off by default
+(`policies.claude_compaction.enabled`). When a Claude seat that loads the `openrig-core` plugin compacts, that
+plugin's restore packet helps it rebuild its working context. A Codex seat with that plugin gets a refocus reminder
+pointing at its project's context after it compacts, not a restore packet. A handover's successor gets its context from the
+handover's source: a fresh one gets a restore packet, a rebuild one a priming packet made from the seat's records, and
+a fork the native conversation itself. A discovered successor, already running, is adopted with nothing delivered.
+Whichever it is, have it read the records again. So "it keeps its work" means the work's records, plus a resume or a rebuild that may
+not be complete. Check the queue and the slice, not only what the agent remembers.
+
 - **`rig queue create`** — a row with an owner, a body and a transition history. Give it a `--summary` (its
   subject wherever it is listed) and, for project work, `project:`/`mission:`/`slice:` tags. Its reply, like
   `handoff`'s, confirms the row was saved; the owner is woken after that. Before you say they were
@@ -669,11 +691,13 @@ your context, your compaction and your replacement — and it is the only thing 
   (`retention.send_log_text_days`; `0` keeps it). Nothing is removed in the first 14 days after an
   install gets this setting, and the daemon log gives that date. After that the record stays, with who
   sent it, to whom, when and the outcome, and its text reads empty with `textScrubbedAt` set. To keep
-  messages that matter, copy them into your seat's or project's own files before then:
-  `rig queue outbox-list <seat> --limit -1 --json`, or `--rig <rig>` for everything sent from or to a
-  rig's seats. These keep their text: held, pending and in-flight messages (including old records
-  from before OpenRig tracked an outcome, which stay pending), the queue's own notifications, and
-  native-route requests. Upgrade steps and limits: `docs/reference/queue-erasure.md`.
+  messages that matter, copy them into your seat's or project's own files before then, on each
+  machine (each keeps its own send log; a message sent to another machine is in that machine's):
+  `rig queue outbox-list <seat> --limit -1 --json > <seat>-messages.json`, or, once for each rig,
+  `rig queue outbox-list --rig <rig> --limit -1 --json > <rig>-messages.json` for everything sent
+  from or to its seats. Check the file's count, and that the bodies aren't empty. These keep their
+  text: held, pending and in-flight messages (including old records from before OpenRig tracked an
+  outcome, which stay pending), the queue's own notifications, and native-route requests. Upgrade steps and limits: `docs/reference/queue-erasure.md`.
 - **`rig queue fallback`** — reroute a row whose destination cannot receive it, without losing it
   or rewriting its history.
 
@@ -2787,6 +2811,12 @@ your circumstances is configuration, and the ones that are not, another agent ca
   reports no cost. A missing figure reads missing, never $0, and no setting gates it. With
   `usage.pi_cost_facts` and `usage.pi_openrouter_charge` on (both off by default), Pi's estimate and
   OpenRouter's actual charge show beside each other, never added together.
+  Keep three things apart when you report them: **tokens** (what each harness reports it used),
+  **estimates** (a harness's own model-price figure, like Claude's, which isn't an invoice) and
+  **subscription allowance** (how much of a plan's window is left, from `rig provider status` with usage
+  windows on). None of the three is a measured bill, and OpenRig doesn't promise one. OpenRouter's actual charge, above, is the
+  provider's own figure, for Pi only and only with that setting on. Say which you're quoting,
+  and don't turn tokens into dollars or quote benchmark figures.
 - **`rig tui`** — the interactive view over rigs, pods, seats and specs. `rig` and `rig tui` open
   the status dashboard, not a conversation with an agent: talk to the operator through
   `rig terminal open saved:kernel --window`, which opens the dashboard and conversations together.

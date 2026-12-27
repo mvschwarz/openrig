@@ -14,7 +14,7 @@ import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir } from "node:os";
-import { randomUUID, createHash, randomBytes } from "node:crypto";
+import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { resolveFileReference } from "./file-reference.mjs";
@@ -33,7 +33,7 @@ const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
-import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
+import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
 import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
@@ -246,6 +246,9 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     agentPort: Number.isInteger(c.agentPort) && c.agentPort >= 1024 && c.agentPort <= 65535 ? c.agentPort : null,
     daemon: String(c.daemon ?? env.OPENRIG_URL ?? "http://127.0.0.1:7433").replace(/\/$/, ""),
     bearer: c.bearerEnv ? env[c.bearerEnv] ?? "" : "",
+    // The key this machine's OpenRig gives Studio when it starts it, so an agent's app request it carries (rig studio drive|focus|annotate)
+    // is told from anyone else's: the daemon's bearer is the wall in front of it. Empty: no agent's app request is taken.
+    daemonKey: String(env.OPENRIG_STUDIO_DAEMON_KEY ?? ""),
     workspace: String(c.workspace ?? ""),
     lead: c.lead ?? null,                 // member@rig
     customer: c.customer ?? null,         // the person's own seat address (who sends)
@@ -1139,6 +1142,10 @@ export function deliveredBlocks(text, { person = null } = {}) {
   return out;
 }
 
+/** Live's viewer read: at most this long, so the open requests never wait on a slow people read. */
+const LIVE_VIEWER_MS = 2_000;
+/** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
+const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
 export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
@@ -1312,9 +1319,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // A person notice's summary is its fields (needs-notify ownerNoticeSummary, cleaned by notifyOwner): one question is "asker=" (66) plus
     // its question (300), several are up to 11 lines of "<name>\t<question>" (a 120-character cap refused owner notices with longer questions).
     && b.summary.length <= (personNotice(b.peer) ? OWNER_NOTICE_SUMMARY_MAX : 120);
+  // Context Architect (places/agents/told.mjs): Core's check of one agent, exactly { seat }, and putting one of its repairs in front of one
+  // person, exactly { person }. The check keeps the repairs it finds; the propose files a Needs you card. Neither changes a file: the
+  // person's Accept on that card does, in Core.
+  const contextCheck = (p, b) => p === "/api/context/check" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["seat"])
+    && typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat);
+  const contextPropose = (p, b) => /^\/api\/context\/repairs\/[0-9a-f]{16}\/propose$/.test(p) && !!b && typeof b === "object"
+    && JSON.stringify(Object.keys(b)) === JSON.stringify(["person"]) && typeof b.person === "string" && /^[^\s,]{1,200}$/.test(b.person);
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -1886,6 +1900,24 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return actorOf(req);
   };
   const personId = async (req) => (await personOf(req)).id;
+  // Live's viewer ("waiting on you" is the person looking): their person address and every person's name by address, so a
+  // request to someone else reads "waiting on Maya". With no one registered, this machine's one person is the viewer of every person
+  // request (Core's unattributed view); with people registered but none resolved for this browser, the viewer is unknown: neutral words.
+  // One short budget for all of it (LIVE_VIEWER_MS): the open requests never wait on a slow people read; the read goes on and fills the
+  // cache for next time. A list that can't be read is an unknown viewer at once (its null isn't cached, so resolving the person would read it
+  // twice more); a list read is cached, and the pick, the config person and the only person resolve from it.
+  const liveViewer = (req) => soonOr(liveViewerOf(req), LIVE_VIEWER_MS, { viewer: { known: false }, people: {} });
+  const liveViewerOf = async (req) => {
+    let list = null, id = null;
+    try { list = await humans(); if (!Array.isArray(list)) return { viewer: { known: false }, people: {} }; id = await personId(req); } catch { return { viewer: { known: false }, people: {} }; }
+    // People the config hides (routing-only) are never published; whether anyone is registered still counts them.
+    const hidden = new Set(cfg.hiddenPeople ?? []);
+    const people = Object.fromEntries(list.filter((h) => !hidden.has(h.id)).map((h) => [`${h.id}@external`, h.name || h.id]));
+    // No one registered (a configured person who isn't registered included): the machine's one person.
+    if (list.length === 0) return { viewer: { known: true, everyone: true }, people };
+    const me = id && !hidden.has(id) && list.some((h) => h.id === id) ? `${id}@external` : null;
+    return { viewer: me ? { known: true, address: me, name: people[me] ?? null } : { known: false }, people };
+  };
   const actorId = async (req) => (await actorOf(req)).id;
   // The place servers: server/places/<id>.mjs, loaded once; a missing file is simply no server for that place.
   const placeServer = new Map();
@@ -1996,12 +2028,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       ...(stale.has(a.seat.split("@")[1]) ? { readAt: stale.get(a.seat.split("@")[1]) } : {}),
       state: ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
       // Agents wall: Core's terminal needs only the seat's session, not a Chat record, so a running agent without one
-      // (Pi) still has its own Terminal.
-      capabilities: { conversation: !!(a.available && a.conversation), terminal: !!a.available, work: true, requests: false },
-      // Why there's no Conversation, so the tab says so instead of vanishing: not running; a runtime
-      // whose conversation Studio can't read (no record, e.g. Pi); or its conversation isn't recorded yet (Core records the resume token
-      // after launch, a Codex one sometimes only at its next snapshot).
-      ...(a.available && a.conversation ? {} : { conversationWhy: !a.available ? "not-running" : CHAT_RUNTIMES.has(a.runtime) ? "pending" : "no-record" }),
+      // (Pi) still has its own Terminal. #5102: a Conversation is offered only for a runtime whose conversation box-chat can
+      // read (CHAT_RUNTIMES): a Pi seat carries a resume token, but a token alone doesn't make its conversation readable here,
+      // so the tab says why instead of offering a read that can only fail.
+      capabilities: { conversation: !!(a.available && a.conversation && CHAT_RUNTIMES.has(a.runtime)), terminal: !!a.available, work: true, requests: false },
+      // Why there's no Conversation, so the tab says so instead of vanishing: not running; a runtime whose conversation
+      // Studio can't read (no record — e.g. Pi, even one holding a resume token); or a chat runtime whose conversation isn't
+      // recorded yet (Core records the resume token after launch, a Codex one sometimes only at its next snapshot).
+      ...(a.available && a.conversation && CHAT_RUNTIMES.has(a.runtime) ? {} : { conversationWhy: !a.available ? "not-running" : CHAT_RUNTIMES.has(a.runtime) ? "pending" : "no-record" }),
     })) };
   };
 
@@ -2636,6 +2670,47 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     return toApps(req, res, seat, url, (r, o) => requestGuard(r, cfg, o));
   };
+  /** An agent's request to one of this machine's apps (the app contract's drive, focus and annotations), carried by this machine's OpenRig
+   *  (rig studio drive|focus|annotate, behind the daemon's bearer): the daemon's key, a live seat, a registered app, never a browser. The
+   *  contract's own body goes to the apps runtime, with the seat as `by`, so what the agent did is recorded as that agent's. */
+  const agentWrite = async (req, res, url) => {
+    const key = req.headers["x-openrig-daemon-key"];
+    if (!sameSecret(key, cfg.daemonKey)) return json(res, 403, { ok: false, why: "Only this machine's OpenRig can carry an agent's request to its apps." });
+    const bad = requestGuard(req, cfg);
+    if (bad) return json(res, 403, { ok: false, why: bad });
+    if (req.headers.origin !== undefined) return json(res, 403, { ok: false, why: "Use this machine's own page." });
+    const m = AGENT_WRITE.exec(url.pathname);
+    if (!m || !(req.method === "POST" || (req.method === "GET" && m[2] !== "annotations"))) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
+    const seat = req.headers["x-openrig-session"];
+    if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
+    const [, app, verb] = m;
+    if (!(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.id === app)) return json(res, 404, { ok: false, why: "That isn't one of this machine's apps." });
+    if (!cfg.sdkRuntime) return json(res, 404, { ok: false, why: "This machine's apps aren't running." });
+    const target = new URL(AGENT_VERB_PATH[verb], cfg.sdkRuntime);
+    // Drive goes to the surface the app's page polls: its own id, except the project app (catalog id local-preview), whose page is its
+    // registered surface (surface with its own address, else its frame's /surfaces/<surface>.html).
+    const surface = app !== "local-preview" ? app : (() => {
+      const e = (registeredApps(cfg) ?? cfg.apps ?? []).find((a) => a?.id === app);
+      return typeof e?.surface === "string" ? e.surface : /^\/surfaces\/([A-Za-z0-9._-]+)\.html$/.exec(e?.frame ?? "")?.[1] ?? app;
+    })();
+    let body;
+    if (req.method === "POST") {
+      let b = null; try { b = JSON.parse(await readBody(req, 256 * 1024) || "{}"); } catch { b = null; }
+      if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, why: "Send the app contract's request as a JSON object." });
+      // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
+      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
+    } else {
+      for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
+      if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
+    }
+    let r; try {
+      r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
+    } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
+    let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
+    if (text === null) return json(res, 502, { ok: false, why: "The apps runtime's answer was too long to carry back (over 1 MB)." });
+    res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC });
+    return res.end(text);
+  };
   /** The agent listener: the single-use link sets a session cookie for this listener only; every other request needs that cookie. */
   const agentListener = async (req, res) => {
     const url = new URL(req.url, "http://x");
@@ -2678,6 +2753,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return json(res, 403, { ok: false, why: "This machine isn't open here." });
     }
     const url = new URL(req.url, "http://x"), p = url.pathname;
+    if (p.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade) return agentWrite(req, res, url);
     if (p === REACH_PATH && !req.headers?.upgrade) {
       // A cross-origin read from the owner's other Studios and openrig.ai (studio-reach.mjs serveReach). The Host must still be one of this
       // Studio's own origins (requestGuard): a read isn't a write, so its Origin isn't checked, and a page elsewhere can read it. A refusal
@@ -2706,7 +2782,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (p === "/api/live/stream" && req.method === "GET") return serveLive(req, res, live);
     if (p === "/api/live/usual" && req.method === "GET") { const r = await liveReads.usual(); return json(res, r.status, r.body); }
     if (p === "/api/live/page" && req.method === "GET") { const r = await liveReads.page(new URL(req.url, "http://studio").searchParams); return json(res, r.status, r.body); }
-    if (p === "/api/live/open" && req.method === "GET") { const r = await liveReads.open(); return json(res, r.status, r.body); }
+    if (p === "/api/live/open" && req.method === "GET") {
+      const r = await liveReads.open();
+      return json(res, r.status, r.status === 200 && r.body && typeof r.body === "object" ? { ...r.body, ...(await liveViewer(req)) } : r.body);
+    }
     if (p === "/api/live/stuck" && req.method === "GET") { const r = await liveReads.stuck(); return json(res, r.status, r.body); }
     if (p === "/api/live/seen" && req.method === "GET") return json(res, 200, liveReads.seen());
     if (p === "/api/live/seen" && req.method === "PUT") {
@@ -3314,7 +3393,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { watch: true, type: typingNow === "on", ...(typingNow === "on" ? {} : { typing: typingNow }),
           ws: `/api/studio/machines/${encodeURIComponent(t.machine.id)}/agents/${encodeURIComponent(t.seat)}/terminal/ws`, session: t.seat, text: "" });
       }
-      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|work|knows|sessions|earlier)$/);
+      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|work|knows|told|check|propose|sessions|earlier)$/);
       if (m) {
         const id = decodeURIComponent(m[1]), what = m[2];
         if (what === "work") {
@@ -3355,6 +3434,35 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (what === "knows") return json(res, 200, url.searchParams.get("name") ? seatFile(a, url.searchParams.get("name"))
           // The roster entry here is { seat, key, … } with no id, so the session name is a.seat.
           : await seatKnowledge(a, { daemon: cfg.daemon, roots: cfg.roots, cwd: await seatCwdOf(daemon, cfg, a.seat ?? a.id).catch(() => null) }));
+        // What it was told: Core's read of the agent's context, in the order it reached it, each piece with where it came from (the same
+        // answer as `rig context seat`). Check: Core's `rig context check` for this one agent. Propose: one repair from that check put in
+        // front of the person viewing, in Needs you; their Accept there applies it (Core does, on the answer).
+        if (what === "told") {
+          const t = await daemon(`/api/context/seat?${new URLSearchParams({ seat: a.seat })}`);
+          // Each piece's file, where one of this Studio's roots holds it, so its page can open it in Files.
+          const filesRef = (f) => (typeof f === "string" && f.startsWith("/") ? filesRefOf(f, cfg.roots) : null);
+          if (t.status === 200 && Array.isArray(t.body?.pieces)) t.body.pieces = t.body.pieces.map((x) => ({ ...x, filesRef: filesRef(x.file) }));
+          return json(res, 200, t.status === 200 && t.body?.seat ? { ok: true, ...t.body } : { ok: false, why: t.body?.message ?? (t.status === 404 ? "This version of OpenRig doesn't say what an agent was told." : "What this agent was told couldn't be read just now.") });
+        }
+        if (what === "check" && req.method === "POST") {
+          const t = await daemonPost("/api/context/check", { seat: a.seat }, 30000);
+          if (t.status === 200 && Array.isArray(t.body?.seats)) for (const seat of t.body.seats) seat.findings = (seat.findings ?? []).map((f) => ({ ...f, filesRef: f.at?.file?.startsWith?.("/") ? filesRefOf(f.at.file, cfg.roots) : null }));
+          return json(res, 200, t.status === 200 && Array.isArray(t.body?.seats) ? { ok: true, ...t.body } : { ok: false, why: t.body?.message ?? (t.status === 404 ? "This version of OpenRig can't check an agent's context." : "The check couldn't run just now.") });
+        }
+        if (what === "propose" && req.method === "POST") {
+          let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a repair this check offered." }); }
+          const repair = String(b.repair ?? "");
+          if (!/^[0-9a-f]{16}$/.test(repair)) return json(res, 400, { ok: false, why: "Not a repair this check offered." });
+          const person = await personId(req).catch(() => null);
+          if (!person) return json(res, 200, { ok: false, why: "Choose who you are in People first, so it can wait for you in Needs you." });
+          const t = await daemonPost(`/api/context/repairs/${repair}/propose`, { person });
+          if (!((t.status === 200 || t.status === 201) && t.body?.qitemId)) return json(res, 200, { ok: false, why: t.body?.message ?? "It couldn't be put in Needs you just now." });
+          // An open card may ask someone else (Core names whom): the tab then says whom it waits for, by their name in People.
+          const asks = typeof t.body.person === "string" ? t.body.person.replace(/@external$/, "") : person;
+          const other = t.body.existing === true && asks !== person ? asks : "";
+          const name = other ? ((await humans().catch(() => null))?.find((h) => h.id === other)?.name ?? other) : "";
+          return json(res, 200, { ok: true, qitemId: t.body.qitemId, existing: t.body.existing === true, ...(name ? { waitingFor: name } : {}) });
+        }
         // Watch: THIS agent's own screen, read through box-chat's curtain (its seat, never a generic box terminal). Typing comes next.
         if (what === "terminal") {
           if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });
@@ -3577,6 +3685,16 @@ export function passHeaders(r, keys) {
   const decoded = Boolean(r.headers.get("content-encoding")), out = {};
   for (const k of keys) { if (decoded && (k === "content-length" || k === "content-range")) continue; const v = r.headers.get(k); if (v) out[k] = v; }
   return out;
+}
+
+/** An agent's app request (agentWrite): /api/studio/agent-write/<app>/<drive|focus|annotations>, and where each goes in the apps runtime. */
+export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations)$/;
+export const AGENT_VERB_PATH = Object.freeze({ drive: "/api/drive", focus: "/api/focus", annotations: "/api/annotations" });
+/** The same secret, compared in constant time; an empty one is never a match. */
+export function sameSecret(given, want) {
+  if (typeof given !== "string" || typeof want !== "string" || !want) return false;
+  const a = Buffer.from(given), b = Buffer.from(want);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o)) {
@@ -3988,6 +4106,23 @@ async function sendBytes(res, r, rel, { foreign = false } = {}) {
   if (base) h["content-disposition"] = inlineDisposition(base);
   res.writeHead(r.status, { ...SEC, ...h });   // studio-host's own sandbox CSP for html/svg wins over ours
   return pipeBody(res, r.body);
+}
+
+const AGENT_ANSWER_MAX = 1024 * 1024;
+
+/** A fetched body as text, read up to `max` bytes. Past that the read stops, the fetch is cancelled and the answer is null; a body that
+ *  stops partway throws. @param {ReadableStream<Uint8Array> | null} body @param {number} max @returns {Promise<string | null>} */
+export async function readCapped(body, max) {
+  if (!body) return "";
+  const rd = body.getReader(); const parts = []; let size = 0;
+  for (;;) {
+    const { done, value } = await rd.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) { rd.cancel().catch(() => {}); return null; }
+    parts.push(value);
+  }
+  return Buffer.concat(parts).toString("utf8");
 }
 
 /** A fetched body to `res`, chunk by chunk. A body that stops partway (its request's timeout, the far side closing) ends this response
