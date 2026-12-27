@@ -1954,6 +1954,45 @@ describe("pane size for a viewer that asked (geometry)", () => {
     expect(plain.received.some((d) => d.includes("SCREEN 117x28"))).toBe(false);
   });
 
+  it("the screen comes again only once the agent's redraw is over: not while the pane is still writing", async () => {
+    // A capture taken mid-redraw leaves out what the agent writes during the repaint (the viewer is out of the fanout then), so the
+    // viewer would keep a garbled screen: the repaint waits for the output to go quiet.
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    await vi.waitFor(() => expect(sized.sizes).toEqual([[80, 24], [117, 28]]), { timeout: 1000 });
+    // The agent redraws for ~800 ms after the resize.
+    let lastWrite = 0;
+    for (let i = 0; i < 16; i++) { fs.appendFileSync(broker.pipeOutputPath!, `redraw ${i}\n`); lastWrite = Date.now(); await new Promise((r) => setTimeout(r, 50)); }
+    let seededAt = 0;
+    await vi.waitFor(() => { const hit = sized.received.some((d) => d.includes("SCREEN 117x28")); if (hit && !seededAt) seededAt = Date.now(); expect(hit).toBe(true); }, { timeout: 2000, interval: 10 });
+    expect(seededAt - lastWrite).toBeGreaterThanOrEqual(100);
+    expect(sized.received.join("")).toContain("redraw 15");
+  });
+
+  it("an agent that never goes quiet still gets its viewers the screen again, within a few seconds of the size change", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    const changed = Date.now();
+    let writing = true;
+    const writer = (async () => { while (writing) { fs.appendFileSync(broker.pipeOutputPath!, "tick\n"); await new Promise((r) => setTimeout(r, 40)); } })();
+    try {
+      await vi.waitFor(() => expect(sized.received.some((d) => d.includes("SCREEN 117x28"))).toBe(true), { timeout: 5000, interval: 20 });
+      expect(Date.now() - changed).toBeLessThan(4500);
+    } finally { writing = false; await writer; }
+  }, 10000);
+
   it("a viewer scrolled back is told the new size but keeps its window: no screen until it returns to live", async () => {
     let size = { x: 0, y: 0, width: 80, height: 24 };
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({

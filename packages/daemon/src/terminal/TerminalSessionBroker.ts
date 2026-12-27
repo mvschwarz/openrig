@@ -27,8 +27,12 @@ const MAX_OUTPUT_BUFFER = 64 * 1024;
 const DEFAULT_LIVENESS_MS = 2000;
 /** Upper bound on a viewer's scroll-back offset in lines; tmux returns no more than its history anyway. */
 const MAX_SCROLL_OFFSET = 1_000_000;
-/** After the pane's size changes, how long to wait (ms) for the agent's redraw before each live viewer gets the screen again. */
+/** After the pane's size changes, each live viewer gets the screen again once the agent's redraw is over: at least RESEED_AFTER_RESIZE_MS
+ *  after the last size change, with no output for RESEED_QUIET_MS (a capture taken while the agent still writes would leave out what it
+ *  writes during the repaint), and at the latest RESEED_MAX_WAIT_MS after the first change, for an agent that never goes quiet. */
 const RESEED_AFTER_RESIZE_MS = 300;
+const RESEED_QUIET_MS = 150;
+const RESEED_MAX_WAIT_MS = 3000;
 /** How far back Find reads, in lines above the live screen (the found frame says how many it really searched). */
 export const FIND_LINES = 10_000;
 /** Escape sequences (CSI, OSC, and the two-byte ones) taken out of a captured line before Find matches it, so colour never splits a word. */
@@ -313,8 +317,12 @@ export class TerminalSessionBroker {
   private geometryReadInFlight = false;
   // A size read asked for while one was running (a fit's read during a liveness tick's): it runs again when that one ends.
   private geometryReadAgain = false;
-  // A pending repaint of every live viewer after a size change (each size change restarts it).
+  // A pending repaint of every live viewer after a size change: its timer, when it may land (each size change moves that on), and the
+  // latest it waits for the output to go quiet. lastOutputAt: when the pane last wrote anything.
   private reseedTimer: ReturnType<typeof setTimeout> | null = null;
+  private reseedDue = 0;
+  private reseedDeadline = 0;
+  private lastOutputAt = 0;
   // Broker-owned recent-output ring (AC-5): raw fanned-out bytes, bounded,
   // replayed to late subscribers so their scrollback matches the earlier ones.
   private history: string[] = [];
@@ -961,6 +969,7 @@ export class TerminalSessionBroker {
   }
 
   private fanout(data: string): void {
+    this.lastOutputAt = Date.now();
     // Feed the broker-owned ring from the SAME single tail that fans out, so
     // late subscribers can replay the recent window before going live (AC-5).
     this.appendHistory(data);
@@ -1030,18 +1039,30 @@ export class TerminalSessionBroker {
     if (this.geometryReadAgain) { this.geometryReadAgain = false; void this.refreshGeometry(); }
   }
 
-  /** Once the size has settled (each change restarts the wait), paint the current screen again to every live viewer that follows
-   *  the size, the way a joining viewer is seeded. A viewer scrolled back keeps its window; it gets the screen when it returns. */
+  /** Once the size has settled and the agent's redraw for it is over (see RESEED_QUIET_MS), paint the current screen again to every live
+   *  viewer that follows the size, the way a joining viewer is seeded. A viewer scrolled back keeps its window; it gets the screen when it
+   *  returns. */
   private reseedLive(): void {
+    const now = Date.now();
+    if (!this.reseedTimer) this.reseedDeadline = now + RESEED_MAX_WAIT_MS;
+    this.reseedDue = now + RESEED_AFTER_RESIZE_MS;
+    this.armReseed(RESEED_AFTER_RESIZE_MS);
+  }
+
+  private armReseed(ms: number): void {
     if (this.reseedTimer) clearTimeout(this.reseedTimer);
     this.reseedTimer = setTimeout(() => {
       this.reseedTimer = null;
       if (this.torndown) return;
+      const now = Date.now();
+      const quietAt = this.lastOutputAt + RESEED_QUIET_MS;
+      const wait = Math.min(Math.max(this.reseedDue, quietAt), this.reseedDeadline) - now;
+      if (wait > 0) { this.armReseed(wait); return; }
       for (const sub of this.subscribers) {
         if (!sub.geometry || this.scrollOffsets.has(sub)) continue;
         void this.reseed(sub);
       }
-    }, RESEED_AFTER_RESIZE_MS);
+    }, Math.max(0, ms));
     this.reseedTimer.unref?.();
   }
 
