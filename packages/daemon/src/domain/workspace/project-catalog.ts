@@ -5,9 +5,19 @@ import { parse } from "yaml";
 export class ProjectReadError extends Error {
   constructor(readonly code: string, message: string, readonly candidates?: string[]) { super(message); }
 }
+/** A project file's text, only when it's a regular file. It's opened without blocking and checked before it's read, as
+ *  readRegularFileText does: opening a FIFO for reading would wait for a writer, and every catalog read (a queue write's
+ *  project inference among them) would wait with it. Anything else throws "not a regular file". */
+export function readRegularText(file: string): string {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error("not a regular file");
+    return fs.readFileSync(fd, "utf8");
+  } finally { fs.closeSync(fd); }
+}
 export function yamlObject(file: string): Record<string, any> {
   try {
-    const value = parse(fs.readFileSync(file, "utf8"));
+    const value = parse(readRegularText(file));
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected a YAML object");
     return value;
   } catch (err) { throw new ProjectReadError("workspace_catalog_invalid", `${file}: ${(err as Error).message}`); }
@@ -180,7 +190,7 @@ function manifestAliases(root: string): string[] {
     const realRoot = fs.realpathSync(root);
     const manifest = fs.realpathSync(path.join(realRoot, "project.yaml"));
     if (!inside(realRoot, manifest)) return [];
-    const aliases: unknown = parse(fs.readFileSync(manifest, "utf8"))?.aliases;
+    const aliases: unknown = parse(readRegularText(manifest))?.aliases;
     return Array.isArray(aliases) ? aliases.filter((a): a is string => typeof a === "string" && a.trim() !== "").map(a => a.trim()) : [];
   } catch { return []; }
 }

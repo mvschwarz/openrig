@@ -109,6 +109,12 @@ vi.mock("node:fs", async (importOriginal) => {
     }
     return actual.readFileSync(...args);
   }) as typeof actual.readFileSync) as unknown as typeof actual.readFileSync;
+  // The workspace catalog is opened by path and read by descriptor (a regular-file check that can't block), so its read is
+  // counted at the open.
+  const openSync = vi.fn(((...args: Parameters<typeof actual.openSync>) => {
+    if (catalogReadObservation.activePath !== null && String(args[0]) === catalogReadObservation.activePath) catalogReadObservation.reads++;
+    return actual.openSync(...args);
+  }) as typeof actual.openSync) as unknown as typeof actual.openSync;
   const actualDefault = (actual as unknown as { default?: object }).default ?? actual;
   const defaultFs = Object.assign(Object.create(actualDefault), {
     existsSync,
@@ -118,8 +124,9 @@ vi.mock("node:fs", async (importOriginal) => {
     accessSync,
     readdirSync,
     readFileSync,
+    openSync,
   });
-  return { ...actual, existsSync, lstatSync, realpathSync, statSync, accessSync, readdirSync, readFileSync, default: defaultFs };
+  return { ...actual, existsSync, lstatSync, realpathSync, statSync, accessSync, readdirSync, readFileSync, openSync, default: defaultFs };
 });
 
 import { Hono } from "hono";

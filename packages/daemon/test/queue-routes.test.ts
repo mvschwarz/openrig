@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3939,6 +3939,35 @@ describe("queue routes", () => {
       const h = await handed.json() as { created: { qitemId: string }; advisories?: Array<{ code: string }> };
       expect(tagsOf(h.created.qitemId)).toEqual(["mission:pottery-website", "slice:01-site", "gate:build", "project:alpha"]);
       expect((h.advisories ?? []).map((a) => a.code)).toContain("project_from_mission");
+    });
+
+    // A FIFO where the inference reads (a project's root SPEC.md, or its project.yaml) never holds the write. A root source that
+    // can't be read leaves that project's missions folder known, so the one project holding the mission is still found; a
+    // project.yaml that can't be read leaves it unknown, so nothing is added. project-read-nonblocking.test.ts bounds the reads.
+    it.skipIf(process.platform === "win32")("a mission-tagged write completes when a project's root SPEC.md or project.yaml is a FIFO, and adds a project only when it's certain", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-fifo-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
+      for (const project of ["alpha", "beta"]) {
+        fs.mkdirSync(path.join(temporaryWorkspace, project, "missions"), { recursive: true });
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "project.yaml"), `id: ${project}\n`);
+      }
+      fs.mkdirSync(path.join(temporaryWorkspace, "beta", "missions", "pottery-website"));
+      fs.writeFileSync(path.join(temporaryWorkspace, "beta", "missions", "pottery-website", "SPEC.md"), "---\nid: pottery\n---\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "beta", "SPEC.md"), "---\nid: beta\n---\n");
+      execFileSync("mkfifo", [path.join(temporaryWorkspace, "alpha", "SPEC.md")]);
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace
+          : key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml") : null }) } });
+      const create = async () => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+        expect(res.status).toBe(201);
+        return queueRepo.getById((await res.json() as { qitemId: string }).qitemId)!.tags;
+      };
+      expect(await create()).toEqual(["mission:pottery-website", "project:beta"]);
+      fs.rmSync(path.join(temporaryWorkspace, "alpha", "project.yaml"));
+      execFileSync("mkfifo", [path.join(temporaryWorkspace, "alpha", "project.yaml")]);
+      expect(await create()).toEqual(["mission:pottery-website"]);
     });
 
     // In a walk, a second catalog project with no work source (its project.yaml read with an error) held the same mission folder, and

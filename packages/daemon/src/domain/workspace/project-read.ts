@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { parse, YAMLParseError } from "yaml";
 import type { SettingsStore } from "../user-settings/settings-store.js";
 import { NODE_FILE_PRECEDENCE } from "../scope/node-file.js";
-import { inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, rigFromSession, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
+import { inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, readRegularText, rigFromSession, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
 
 /** `aliases` are the former ids the project declares in its project.yaml; rows tagged with one are still this project's.
  *  `aliasWarnings` name the ones it declares that can't apply, and why (#3261). */
@@ -34,7 +34,13 @@ export function workSource(root: string, dir: string, validate = true): string {
   if (!source) throw new ProjectReadError("source_unavailable", `No work source at ${dir}`);
   insideProject(root, source);
   if (!validate) return source;
-  const text = fs.readFileSync(source, "utf8");
+  let text: string;
+  try { text = readRegularText(source); }
+  catch (err) {
+    // A FIFO or a device would hold the read: it's a source that can't be read, never one to wait on.
+    if ((err as Error).message === "not a regular file") throw new ProjectReadError("source_unavailable", `The work source isn't a regular file: ${source}`);
+    throw err;
+  }
   if (text.startsWith("---")) {
     const end = text.indexOf("\n---", 3);
     if (end < 0) throw new ProjectReadError("source_invalid", `Unterminated frontmatter: ${source}`);
@@ -55,12 +61,16 @@ function declaredMissionsRoot(root: string, value: Record<string, any>): string 
   if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
   return path.resolve(root, missions);
 }
-/** Whether anything is at `file`: only ENOENT from lstat means absent. A link to nothing is a project.yaml that can't be
- *  read, never a missing project, so catalog readers name the project unavailable. Any other failure is thrown. */
+/** Whether anything is at `file`: only ENOENT from lstat means absent. A link to nothing, or anything but a regular file
+ *  (a FIFO would hold the read), is a project.yaml that can't be read, never a missing project, so catalog readers name
+ *  the project unavailable. Any other failure is thrown. */
 function present(file: string): boolean {
   try { fs.lstatSync(file); }
   catch (err) { if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false; throw err; }
-  try { fs.statSync(file); return true; }
+  try {
+    if (!fs.statSync(file).isFile()) throw new ProjectReadError("manifest_unreadable", `project.yaml isn't a regular file: ${file}`);
+    return true;
+  }
   catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") throw new ProjectReadError("manifest_unreadable", `project.yaml links to a file that isn't there (ENOENT): ${file}`);
     throw err;
