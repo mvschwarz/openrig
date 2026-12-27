@@ -31,6 +31,8 @@ export interface BrowserEntry extends BrowserEntryMetadata {
   reason: string | null;
   scope: string;
   application: string;
+  /** Set by a profile that manages this machine (profile-managed.json): its name and why, each withheld (null) when unsafe. */
+  managed?: { profile: string | null; reason: string | null };
 }
 interface BrowserSource { id: string; state: State; path: string | null; detail: string; }
 
@@ -63,6 +65,16 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
   if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
     return kind === "scalar" ? { value, reason: null } : hidden("Unexpected value type withheld.");
   }
+  // A list of names (a host's typing_off sessions): each item checked as one value of the same kind, shown joined, or the
+  // whole list withheld with the first item's reason. Never a list of anything but text.
+  if (Array.isArray(value) && (kind === "identity" || kind === "names")) {
+    if (!value.every((item) => typeof item === "string")) return hidden("Unexpected value type withheld.");
+    for (const item of value) {
+      const checked = safeValue(item, kind, redact);
+      if (checked.reason) return hidden(checked.reason);
+    }
+    return { value: value.join(", "), reason: null };
+  }
   if (typeof value !== "string") return hidden("Unexpected value type withheld.");
   if (!value) return { value: "", reason: null };
   if (kind === "scalar") return hidden("Unreviewed string value withheld.");
@@ -90,6 +102,30 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
     return hidden("Unexpected named-path contents withheld.");
   }
   return { value, reason: null };
+}
+
+/** The settings a profile that manages this machine sets, from `<home>/profile-managed.json`:
+ * `{ profile, source?, keys: [{ key, reason? }] }`. Read only, and only to mark those settings; it changes no value. A file that
+ * isn't that shape marks nothing and reads as malformed. */
+function profileManaged(home: string, redact: (v: unknown) => string | null) {
+  const path = join(home, "profile-managed.json");
+  const file = sourceFile(path);
+  const keys = new Map<string, NonNullable<BrowserEntry["managed"]>>();
+  if (file.bytes === null) return { path, state: file.state, keys };
+  try {
+    const raw = JSON.parse(file.bytes) as { profile?: unknown; keys?: unknown };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || typeof raw.profile !== "string" || !raw.profile
+      || !Array.isArray(raw.keys) || raw.keys.length > 500) throw new Error("not a profile");
+    const profile = safeValue(raw.profile, "identity", redact).value as string | null;
+    for (const k of raw.keys as unknown[]) {
+      const item = k as { key?: unknown; reason?: unknown } | null;
+      if (!item || typeof item !== "object" || typeof item.key !== "string" || !item.key
+        || (item.reason !== undefined && typeof item.reason !== "string")) throw new Error("not a profile key");
+      const reason = typeof item.reason === "string" && item.reason ? safeValue(item.reason, "text", redact).value as string | null : null;
+      keys.set(item.key, { profile, reason });
+    }
+    return { path, state: "available" as State, keys };
+  } catch { return { path, state: "malformed" as State, keys: new Map() }; }
 }
 
 /** File state only. Resolution/defaulting stays with each existing domain owner. */
@@ -277,6 +313,14 @@ export function settingsBrowser(store: SettingsStore, gateway: Record<string, un
     }
   }
   policyLeaves(health, DEFAULT_HEALTH_POLICY);
+
+  // A profile that manages this machine: listed only when its file exists (no profile is the ordinary case).
+  const profile = profileManaged(home, redact);
+  if (profile.state !== "missing") {
+    sources.push({ id: "profile", state: profile.state, path: safePath(profile.path),
+      detail: "Settings a profile that manages this machine sets. Studio shows them read only; the profile may set them again." });
+  }
+  for (const e of entries) { const m = profile.keys.get(e.key); if (m) e.managed = m; }
   return { observedAt: new Date().toISOString(), home: safePath(home), sources, entries,
     exclusions: [
       "Rig/project/workflow/seat declarations remain in their owning Specs and rig views.",

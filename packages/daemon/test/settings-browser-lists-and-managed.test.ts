@@ -1,0 +1,132 @@
+// The settings view shows what a person needs to understand a machine's settings:
+// - a list a host entry holds (its typing_off list of sessions) as its items, each checked like a single value,
+//   never "withheld" only because it is a list;
+// - which settings a profile that manages this machine sets (profile-managed.json), so a page can show them read only;
+// - and the settings.changed record names the person a Studio says made the change (a claim).
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Hono } from "hono";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { stringify } from "yaml";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { settingsBrowser } from "../src/domain/user-settings/settings-browser.js";
+import { configRoutes } from "../src/routes/config.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { createDb } from "../src/db/connection.js";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+
+let home: string, store: SettingsStore;
+const read = () => settingsBrowser(store, null, home);
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "settings-lists-"));
+  store = new SettingsStore(join(home, "config.json"));
+  for (const key of Object.keys(process.env).filter((k) => /^(OPENRIG_|RIGGED_|SLACK_)/.test(k))) vi.stubEnv(key, "");
+  vi.stubEnv("OPENRIG_HOME", home);
+  vi.stubEnv("OPENRIG_WORKSPACE_ROOT", join(home, "workspace"));
+});
+afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
+
+describe("a host entry's list", () => {
+  // typing_off is read for a machine reached over http (or one that dials in); the registry takes any non-empty text items.
+  const far = (typing_off: unknown) => writeFileSync(join(home, "hosts.yaml"),
+    stringify({ hosts: [{ id: "far", transport: "http", url: "https://far.example", typing_off }] }));
+  const listOf = (result: ReturnType<typeof read>) => result.entries.find((x) => x.group === "hosts" && x.key.endsWith(".typing_off"));
+
+  it("shows a typing_off list as its sessions, not withheld", () => {
+    far(["desk@ops", "admin@ops"]);
+    expect(listOf(read())).toMatchObject({ visibility: "shown", value: "desk@ops, admin@ops", reason: null });
+  });
+
+  it("withholds the whole list when any item is unsafe, and shows none of its items", () => {
+    far(["desk@ops", "token=fixture-private-value"]);
+    const result = read();
+    expect(listOf(result)).toMatchObject({ visibility: "withheld", value: null });
+    expect(JSON.stringify(result)).not.toMatch(/fixture-private-value|desk@ops/);
+  });
+
+  // A guard: the registry refuses a list of anything but text, so nothing from it shows.
+  it("shows nothing from a list of anything but text", () => {
+    far([{ nested: "fixture-object" }]);
+    const result = read();
+    expect(result.sources.find((s) => s.id === "hosts")?.state).toBe("malformed");
+    expect(JSON.stringify(result)).not.toContain("fixture-object");
+  });
+});
+
+describe("settings a profile manages", () => {
+  const managed = (body: unknown) => writeFileSync(join(home, "profile-managed.json"), typeof body === "string" ? body : JSON.stringify(body));
+
+  it("marks each setting the profile lists with its profile and reason, and only those", () => {
+    managed({ profile: "team-box", source: "/etc/team-box", keys: [
+      { key: "daemon.allowed_hosts", reason: "The profile decides which addresses reach this machine." }] });
+    const result = read();
+    expect(result.entries.find((e) => e.key === "daemon.allowed_hosts")).toMatchObject({
+      managed: { profile: "team-box", reason: "The profile decides which addresses reach this machine." } });
+    expect(result.entries.filter((e) => "managed" in e).map((e) => e.key)).toEqual(["daemon.allowed_hosts"]);
+    expect(result.sources.find((s) => s.id === "profile")).toMatchObject({ state: "available" });
+  });
+
+  it("marks nothing without the file, and lists no profile (no profile is the ordinary case)", () => {
+    const result = read();
+    expect(result.entries.some((e) => "managed" in e)).toBe(false);
+    expect(result.sources.some((s) => s.id === "profile")).toBe(false);
+  });
+
+  it("marks nothing from a file it can't read as a profile, and says so", () => {
+    managed("{ not json");
+    let result = read();
+    expect(result.entries.some((e) => "managed" in e)).toBe(false);
+    expect(result.sources.find((s) => s.id === "profile")?.state).toBe("malformed");
+    managed({ profile: "team-box", keys: "daemon.allowed_hosts" });
+    result = read();
+    expect(result.entries.some((e) => "managed" in e)).toBe(false);
+    expect(result.sources.find((s) => s.id === "profile")?.state).toBe("malformed");
+  });
+
+  it("never shows an unsafe profile name or reason", () => {
+    managed({ profile: "team-box", keys: [{ key: "daemon.allowed_hosts", reason: "password=fixture-private-value" }] });
+    const result = read();
+    expect(JSON.stringify(result)).not.toContain("fixture-private-value");
+    expect(result.entries.find((e) => e.key === "daemon.allowed_hosts")).toMatchObject({ managed: { profile: "team-box", reason: null } });
+  });
+});
+
+describe("who changed a setting", () => {
+  function build() {
+    const db = createDb(":memory:");
+    migrate(db, ALL_MIGRATIONS);
+    const bus = new EventBus(db);
+    const seen: Array<Record<string, unknown>> = [];
+    bus.subscribe((event) => { seen.push(event as unknown as Record<string, unknown>); });
+    const app = new Hono();
+    app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("settingsStore" as never, store); await next(); });
+    app.route("/api/config", configRoutes({ home }));
+    const post = (key: string, value: string, by?: string) => app.request(`/api/config/${key}`, { method: "POST",
+      headers: { "Content-Type": "application/json", ...(by === undefined ? {} : { "x-openrig-by": by }) }, body: JSON.stringify({ value }) });
+    const del = (key: string, by?: string) => app.request(`/api/config/${key}`, { method: "DELETE", headers: by === undefined ? {} : { "x-openrig-by": by } });
+    return { post, del, changes: () => seen.filter((e) => e.type === "settings.changed"), close: () => db.close() };
+  }
+
+  it("records the person a Studio names for a set and a reset", async () => {
+    const f = build();
+    try {
+      expect((await f.post("files.allowlist", "workspace:/tmp/ws", JSON.stringify({ person: "alex" }))).status).toBe(200);
+      expect((await f.del("files.allowlist", JSON.stringify({ email: "sam@example.test" }))).status).toBe(200);
+      expect(f.changes()).toMatchObject([{ key: "files.allowlist", action: "set", by: "alex" }, { key: "files.allowlist", action: "reset", by: "sam@example.test" }]);
+    } finally { f.close(); }
+  });
+
+  it("names nobody without the header, or with one that isn't a person", async () => {
+    const f = build();
+    try {
+      await f.post("files.allowlist", "workspace:/tmp/ws");
+      await f.post("files.allowlist", "workspace:/tmp/ws2", JSON.stringify({ person: "alex", email: "x@example.test" }));
+      await f.post("files.allowlist", "workspace:/tmp/ws3", "not json");
+      expect(f.changes()).toHaveLength(3);
+      for (const e of f.changes()) expect(e).not.toHaveProperty("by");
+    } finally { f.close(); }
+  });
+});

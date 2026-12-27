@@ -27,6 +27,8 @@ import {
 import {
   ensureDefaultWorkspace,
 } from "../domain/workspace/default-workspace-scaffold.js";
+import { BY_HEADER } from "./require-sender-identity.js";
+import { personFromBy } from "../domain/files/studio-files.js";
 
 interface InitWorkspaceBody {
   root?: string;
@@ -37,7 +39,7 @@ interface InitWorkspaceBody {
 
 /** The event bus surface this route needs; the daemon's bus is wider than this. */
 interface SettingsEventBus {
-  emit?(event: { type: "settings.changed"; key: string; action: "set" | "reset" }): unknown;
+  emit?(event: { type: "settings.changed"; key: string; action: "set" | "reset"; by?: string }): unknown;
 }
 
 /**
@@ -47,9 +49,12 @@ interface SettingsEventBus {
  * find. Its own try/catch, and called after the write: this reads the database to allocate a sequence
  * number, and a failure here must not change the response to a write that already happened.
  */
-function recordSettingsChange(c: { get(key: never): unknown }, key: string, action: "set" | "reset"): void {
+function recordSettingsChange(c: { get(key: never): unknown; req: { header(name: string): string | undefined } }, key: string,
+  action: "set" | "reset"): void {
   try {
-    (c.get("eventBus" as never) as SettingsEventBus | undefined)?.emit?.({ type: "settings.changed", key, action });
+    // The person a Studio names for the change (x-openrig-by): a claim Core can't verify, recorded as who made it when given.
+    const by = personFromBy(c.req.header(BY_HEADER));
+    (c.get("eventBus" as never) as SettingsEventBus | undefined)?.emit?.({ type: "settings.changed", key, action, ...(by ? { by } : {}) });
   } catch (err) {
     console.error(`settings.changed for ${key} (${action}) could not be recorded:`, err);
   }
