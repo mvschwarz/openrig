@@ -15,21 +15,26 @@ const entries = {
   "slack.bot_token": { key: "slack.bot_token", group: "slack", source: "file", visibility: "withheld", reason: "Credential contents are withheld." },
   "daemon.allowed_origins": { key: "daemon.allowed_origins", group: "general", value: "", defaultValue: "", source: "default", visibility: "shown", restart: true, edit: { type: "string" } },
   "ui.theme": { key: "ui.theme", group: "general", value: "light", source: "file", visibility: "shown", edit: { type: "enum", choices: ["light", "dark"] } },
-  "daemon.allowed_hosts": { key: "daemon.allowed_hosts", group: "general", value: "", source: "file", visibility: "shown", managed: { profile: "team-box", reason: "The profile decides which addresses reach this machine." } },
+  "daemon.allowed_hosts": { key: "daemon.allowed_hosts", group: "general", value: "", source: "file", visibility: "shown", edit: { type: "string" }, managed: { profile: "team-box", reason: "The profile decides which addresses reach this machine." } },
+  "ui.motto": { key: "ui.motto", group: "general", value: "first", source: "file", visibility: "shown", edit: { type: "string" } },
 };
+const net = { viewFails: false, mottoAnswers: false };   // the page's own read failing; ui.motto's save getting no answer until this is true
 const posts = [];
 const wire = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 window.fetch = async (u, init = {}) => {
   const p = new URL(String(u), location.href).pathname;
-  if (p === "/api/places/settings/" && (init.method ?? "GET") === "GET")
+  if (p === "/api/places/settings/" && (init.method ?? "GET") === "GET") {
+    if (net.viewFails) return wire(200, { ok: false, why: "The settings couldn't be read just now." });
     return wire(200, { ok: true, machine: null, canChange: true, observedAt: "2026-01-01T10:00:00.000Z", sources: [], exclusions: [],
-      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host", "daemon.allowed_origins", "ui.theme", "daemon.allowed_hosts"].map((k) => ({ ...entries[k] })) }, { id: "slack", entries: [entries["slack.bot_token"]] }] });
+      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host", "daemon.allowed_origins", "ui.theme", "daemon.allowed_hosts", "ui.motto"].map((k) => ({ ...entries[k] })) }, { id: "slack", entries: [entries["slack.bot_token"]] }] }); }
   if (p === "/api/places/settings/set" || p === "/api/places/settings/reset") {
     const b = JSON.parse(init.body); posts.push([p.split("/").pop(), b]);
     if (b.key === "daemon.port" && !/^\d+$/.test(b.value)) return wire(400, { ok: false, why: "daemon.port must be a whole number from 1 to 65535" });
     const e = entries[b.key];
     if (b.key === "ui.compact" && p.endsWith("/set")) { e.value = b.value === "true"; e.source = "file"; return wire(200, { ok: true, unread: true }); }   // saved, read again failed
     // Sent, no answer from Core, and not read back: the host says it isn't known (the page reads the settings again).
+    // ui.motto: the save gets no answer and nothing reads back (the host's { ok: false, unread: true }); nothing is changed.
+    if (b.key === "ui.motto" && !net.mottoAnswers) return wire(200, { ok: false, why: "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.", unread: true });
     if (b.key === "ui.theme") { e.value = b.value; return wire(200, { ok: false, why: "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.", unread: true }); }
     if (p.endsWith("/reset")) { e.value = null; e.source = "default"; return wire(200, { ok: true, entry: { ...e } }); }
     e.value = b.key === "daemon.port" ? Number(b.value) : b.key === "ui.compact" ? b.value === "true" : b.value; e.source = "file";
@@ -96,22 +101,14 @@ window.harness = {
     row("ui.timezone").querySelector("[data-setting-reset]").click();
     await until(() => row("ui.timezone").textContent.includes(SWORDS.empty));
     check("Reset to default: Core's DELETE path, and the row reads Not set", JSON.stringify(posts.at(-1)) === JSON.stringify(["reset", { key: "ui.timezone" }]) && row("ui.timezone").textContent.includes(SWORDS.empty), row("ui.timezone").textContent);
-    // 5. Who can reach this computer: Save asks first, naming the effect; nothing is sent until Save it; Cancel sends nothing.
+    // 5. Who can reach this computer: beside Save, when it takes effect and how to put it back; Save sends at once, no extra step.
     const origins = () => row("daemon.allowed_origins");
     origins().querySelector("[data-setting-edit]").click(); await until(() => !!origins().querySelector("[data-setting-input]"));
-    let sent = posts.length; origins().querySelector("[data-setting-input]").value = "https://studio.example"; origins().querySelector("[data-setting-save]").click();
-    await until(() => !!origins().querySelector("[data-setting-confirm]"));
-    check("a door setting asks first, naming what it decides, and sends nothing yet", origins().querySelector("[data-setting-confirm]")?.textContent.includes(SWORDS.door("daemon.allowed_origins"))
-      && origins().querySelector("[data-setting-confirm]")?.getAttribute("role") === "alert" && posts.length === sent, origins().textContent);
-    origins().querySelector("[data-setting-confirm] .ghost").click(); await until(() => !origins().querySelector("[data-setting-input]"));
-    check("Cancel on the confirm closes it and sends nothing", posts.length === sent && !origins().querySelector("[data-setting-confirm]"));
-    origins().querySelector("[data-setting-edit]").click(); await until(() => !!origins().querySelector("[data-setting-input]"));
+    check("a door setting's editor says when it takes effect and how to put it back", origins().querySelector("[data-setting-door]")?.textContent === SWORDS.door("daemon.allowed_origins"), origins().textContent);
     origins().querySelector("[data-setting-input]").value = "https://studio.example"; origins().querySelector("[data-setting-save]").click();
-    await until(() => !!origins().querySelector("[data-setting-confirm-save]"));
-    origins().querySelector("[data-setting-confirm-save]").click();
     await until(() => !!origins().querySelector("[data-setting-said]"));
-    check("Save it sends exactly the value typed, then Saved with when it takes effect", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "daemon.allowed_origins", value: "https://studio.example" }])
-      && origins().textContent.includes(SWORDS.savedRestart), origins().textContent);
+    check("Save sends the value at once, then Saved with when it takes effect", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "daemon.allowed_origins", value: "https://studio.example" }])
+      && origins().textContent.includes(SWORDS.savedRestart) && !origins().querySelector("[data-setting-input]"), origins().textContent);
     // 6. Sent and not confirmed: the editor closes on the setting as the page reads it again, and says it wasn't confirmed.
     const theme = () => row("ui.theme");
     theme().querySelector("[data-setting-edit]").click(); await until(() => !!theme().querySelector("select[data-setting-input]"));
@@ -119,9 +116,24 @@ window.harness = {
     await until(() => !!theme().querySelector("[data-setting-said]"));
     check("not confirmed: the editor closes, the value as read again, and 'didn't confirm'", !theme().querySelector("[data-setting-input]") && theme().querySelector("[data-value]")?.textContent === "dark"
       && theme().querySelector("[data-setting-said]")?.textContent === SWORDS.unconfirmed, theme().textContent);
-    // 7. A setting a profile manages: no Change, and why.
-    check("a profile's setting: no Change, and the profile and its reason", !row("daemon.allowed_hosts").querySelector("[data-setting-edit]")
+    // 7. A setting a profile manages: says so with the profile's reason, and Change is still there.
+    check("a profile's setting: the profile and its reason, and Change still there", !!row("daemon.allowed_hosts").querySelector("[data-setting-edit]")
       && row("daemon.allowed_hosts").textContent.includes(SWORDS.managed("team-box")) && row("daemon.allowed_hosts").textContent.includes("The profile decides which addresses reach this machine."), row("daemon.allowed_hosts").textContent);
+    // 8. No answer and nothing reads back (the page's own read fails too): the typed value stays to check and save again; nothing is
+    //    sent again by itself; a second Save that's confirmed closes it.
+    const motto = () => row("ui.motto");
+    motto().querySelector("[data-setting-edit]").click(); await until(() => !!motto().querySelector("[data-setting-input]"));
+    net.viewFails = true;
+    motto().querySelector("[data-setting-input]").value = "a long new motto"; motto().querySelector("[data-setting-save]").click();
+    await until(() => !!motto().querySelector("[data-setting-said]"));
+    await new Promise((r) => setTimeout(r, 200));
+    check("not confirmed and not read back: the editor stays with the typed value, says so, and sent it once", motto().querySelector("[data-setting-input]")?.value === "a long new motto"
+      && motto().querySelector("[data-setting-said]")?.textContent === SWORDS.keptUnknown && posts.filter(([, b]) => b.key === "ui.motto").length === 1, motto().textContent);
+    net.viewFails = false; net.mottoAnswers = true;
+    motto().querySelector("[data-setting-save]")?.click();   // (absent when the editor closed and lost the value: the check below fails)
+    await until(() => motto().textContent.includes(SWORDS.saved) && !motto().querySelector("[data-setting-input]"));
+    check("saving it again, confirmed: closed, with the new value and Saved", motto().querySelector("[data-value]")?.textContent === "a long new motto" && motto().textContent.includes(SWORDS.saved)
+      && posts.filter(([, b]) => b.key === "ui.motto").length === 2, motto().textContent);
     return out;
   },
 };

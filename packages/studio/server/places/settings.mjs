@@ -48,13 +48,14 @@ export function entryOf(e) {
     ...(e.appliesAt === "daemon_restart" ? { restart: true } : {}),
     // How it may be changed, as Core describes the key (describeSettingKey): only these fields, only their known values.
     ...(editable(e) ? { edit: editOf(e) } : {}), ...(e.writeRoute === true && visible && e.source === "env" ? { fromEnv: true } : {}),
-    // Set by a profile that manages this machine: its name and why, as Core gives them (null when Core withheld one).
+    // Set by a profile that manages this machine: its name and, in its own words, why and what a change here means (null when withheld). A note,
+    // never a refusal.
     ...(e.managed && typeof e.managed === "object" ? { managed: { profile: str(e.managed.profile), reason: str(e.managed.reason) } } : {}),
   };
 }
-/** Whether this page may change a setting: Core accepts a write for its key, Core shows its value, no environment variable sets it, and
- *  no profile that manages this machine sets it. @param {any} e */
-export const editable = (e) => !!e && e.writeRoute === true && e.visibility === "shown" && e.source !== "env" && e.source !== "unavailable" && !e.managed;
+/** Whether this page may change a setting: Core accepts a write for its key, Core shows its value, and no environment variable sets it.
+ *  (A profile that manages this machine may set one back: the page says so, and the change is still the person's to make.) @param {any} e */
+export const editable = (e) => !!e && e.writeRoute === true && e.visibility === "shown" && e.source !== "env" && e.source !== "unavailable";
 /** The rules a new value must meet, as Core gives them. @param {any} e */
 function editOf(e) {
   const type = ["boolean", "integer", "string", "enum"].includes(e.type) ? e.type : "string";

@@ -105,8 +105,8 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
 }
 
 /** The settings a profile that manages this machine sets, from `<home>/profile-managed.json`:
- * `{ profile, source?, keys: [{ key, reason? }] }`. Read only, and only to mark those settings; it changes no value. A file that
- * isn't that shape marks nothing and reads as malformed. */
+ * `{ profile, source?, keys: [{ key, reason? }] }`. Read only, and only to note those settings (the profile may set them back); it changes no
+ * value and refuses no write. A file that isn't that shape marks nothing and reads as malformed. */
 function profileManaged(home: string, redact: (v: unknown) => string | null) {
   const path = join(home, "profile-managed.json");
   const file = sourceFile(path);
@@ -318,7 +318,7 @@ export function settingsBrowser(store: SettingsStore, gateway: Record<string, un
   const profile = profileManaged(home, redact);
   if (profile.state !== "missing") {
     sources.push({ id: "profile", state: profile.state, path: safePath(profile.path),
-      detail: "Settings a profile that manages this machine sets. Studio shows them read only; the profile may set them again." });
+      detail: "Settings a profile that manages this machine sets. A change here is still written; each key's reason says what it means for the profile." });
   }
   for (const e of entries) { const m = profile.keys.get(e.key); if (m) e.managed = m; }
   return { observedAt: new Date().toISOString(), home: safePath(home), sources, entries,

@@ -1,8 +1,8 @@
 // Settings on this computer, the cases a person can meet beyond a plain change: Core can't be read before a change (said, nothing
 // written); a change that gets no answer and can't be read again (said honestly, never "shown as OpenRig reads it now"); a machine's
-// feed key with capitals (offered and accepted alike); a setting a profile manages (read only, and says why); who made the change
-// (named to Core); an unset Yes/No or choice (nothing picked for the person); and a setting that decides who can reach this computer
-// (a confirm that names the effect). Through the host's real route, to a fake Core shaped as Core's routes answer. Invented values.
+// feed key with capitals (offered and accepted alike); a setting a profile manages (says so, with the profile's own reason; still the
+// person's to change); who made the change (named to Core); an unset Yes/No or choice (nothing picked for the person); and a setting that
+// decides who can reach this computer (when it takes effect and how to put it back, beside Save; no extra step). Through the host's real route, to a fake Core shaped as Core's routes answer. Invented values.
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -83,21 +83,21 @@ test("a machine's feed setting with capitals in its name changes like any other"
   assert.deepEqual(writes(core).map(([m, p, b]) => [m, p, b]), [["POST", `/api/config/${FEED}`, { value: "false" }]]);
 });
 
-test("a setting a profile manages: shown with why, never changed here", async (t) => {
+test("a setting a profile manages: says so with the profile's reason, and still changes here", async (t) => {
   const core = fakeCore(), s = await serve(t, core);
   const d = await (await s.get("/api/places/settings/")).json();
   const e = d.groups.flatMap((g) => g.entries).find((x) => x.key === "daemon.allowed_hosts");
   assert.deepEqual(e.managed, { profile: "team-box", reason: "The profile decides which addresses reach this machine." });
-  assert.equal(e.edit, undefined, "no Change");
+  assert.deepEqual(e.edit, { type: "string" }, "Change stays: a note, never a refusal");
   const r = await s.post("/api/places/settings/set", { key: "daemon.allowed_hosts", value: "example.test" });
-  assert.equal(r.status, 403); assert.deepEqual(writes(core), []);
-  assert.equal(editable({ writeRoute: true, visibility: "shown", source: "file", managed: { profile: "p", reason: null } }), false);
+  assert.equal(r.status, 200); assert.equal((await r.json()).ok, true);
+  assert.equal(editable({ writeRoute: true, visibility: "shown", source: "file", managed: { profile: "p", reason: null } }), true);
   const page = toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [e] }] }, "Bench", "", () => {}, { can: true }));
-  assert.match(page, /Set by the team-box profile, so it can't be changed here\. The profile decides which addresses reach this machine\./);
-  assert.doesNotMatch(page, /data-setting-edit/);
+  assert.match(page, /The team-box profile sets this\. The profile decides which addresses reach this machine\./);
+  assert.match(page, /data-setting-edit/);
   // A profile whose name or reason Core withheld: said without them.
   const bare = entryOf({ key: "ui.x", value: 1, source: "file", visibility: "shown", writeRoute: true, managed: { profile: null, reason: null } });
-  assert.match(toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [bare] }] }, "Bench", "", () => {}, { can: true })), /Set by a profile that manages this machine, so it can't be changed here\./);
+  assert.match(toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [bare] }] }, "Bench", "", () => {}, { can: true })), /A profile that manages this machine sets this\./);
 });
 
 test("a change names who made it to Core (x-openrig-by), and nobody when this Studio doesn't know", async (t) => {
@@ -135,10 +135,22 @@ test("an unset Yes/No or choice picks nothing for the person", () => {
   assert.doesNotMatch(toHtml(inputTpl(entryOf({ key: "ui.compact", value: false, source: "file", visibility: "shown", writeRoute: true, type: "boolean" }))), /Not set/);
 });
 
-test("a setting that decides who can reach this computer asks first, naming the effect", () => {
+test("a setting that decides who can reach this computer says, beside its Save, when it takes effect and how to put it back; no extra step", () => {
   const e = entryOf({ key: "daemon.allowed_origins", value: "", source: "default", visibility: "shown", writeRoute: true, type: "string", appliesAt: "daemon_restart" });
-  const page = toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [e] }] }, "Bench", "", () => {}, { can: true, open: "daemon.allowed_origins", confirm: { key: "daemon.allowed_origins", value: "https://x.example" } }));
-  assert.match(page, /daemon\.allowed_origins decides which pages and addresses can reach OpenRig on this computer\. A wrong value can shut this Studio out after OpenRig restarts; then fix it with rig config\./);
-  assert.match(page, /data-setting-confirm/);
-  assert.match(page, />Save it</);
+  const page = toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [e] }] }, "Bench", "", () => {}, { can: true, open: "daemon.allowed_origins" }));
+  assert.match(page, /This decides which pages and addresses can reach OpenRig on this computer\. It takes effect when OpenRig next starts; if this Studio can't reach OpenRig after that, run rig config reset daemon\.allowed_origins on this computer to put it back\./);
+  assert.match(page, /data-setting-save/); assert.doesNotMatch(page, /data-setting-confirm|Save it/);
+  // Only on those settings, and only while its editor is open.
+  const tz = entryOf({ key: "ui.timezone", value: "UTC", source: "file", visibility: "shown", writeRoute: true, type: "string" });
+  assert.doesNotMatch(toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [tz] }] }, "Bench", "", () => {}, { can: true, open: "ui.timezone" })), /data-setting-door/);
+  assert.doesNotMatch(toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [e] }] }, "Bench", "", () => {}, { can: true })), /data-setting-door/);
+});
+
+// (A text input's value is a property the string renderer doesn't print; settings-edit.html checks that path in a browser.)
+test("a value OpenRig didn't confirm stays in the editor: the input holds it in place of the current one", () => {
+  const theme = entryOf({ key: "ui.theme", value: "light", source: "file", visibility: "shown", writeRoute: true, type: "enum", choices: ["light", "dark"] });
+  const page = toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [theme] }] }, "Bench", "", () => {}, { can: true, open: "ui.theme", draft: { key: "ui.theme", value: "dark" } }));
+  assert.match(page, /<option value="dark"[^>]*selected[^>]*>dark<\/option>/); assert.doesNotMatch(page, /<option value="light"[^>]*selected/);
+  const yesNo = entryOf({ key: "ui.compact", value: false, source: "file", visibility: "shown", writeRoute: true, type: "boolean" });
+  assert.match(toHtml(inputTpl(yesNo, "true")), /<option value="true"[^>]*selected[^>]*>Yes<\/option>/);
 });
