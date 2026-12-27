@@ -234,7 +234,10 @@ host in front of you.
    target lacks that preservation, copy those trees first. Start it with
    `rig daemon start` or the host's known wrapper. Verify daemon status, process
    path, listener, version, and database integrity. Recovery copies retain bytes;
-   they do not promise custom behaviour remains active after refresh.
+   they do not promise custom behaviour remains active after refresh. The target's
+   start also points the seats' rig links that OpenRig made in this home at its own
+   CLI, so seats kept running use it at their next `rig` call; `daemon.log` names
+   any link it left as it is.
 8. Run the plugin refresh helper in plan mode. Its plan governs only the helper's
    later writes, not startup writes that already happened. Apply safe writes only
    after the three roots and classifications make sense; resolve preserved paths
@@ -306,3 +309,11 @@ Restore the database backup only when a migration or corruption finding requires
 it; a degraded projection alone is not proof that the database should be
 replaced. After rollback, repeat the same process, listener, database, plugin,
 and seat observations used during the forward path.
+
+When the previous runtime is 0.8.5 or earlier, it doesn't point the seats' rig
+links at its own CLI when it starts. With the daemon stopped and before starting
+it, run `rig daemon rig-links --point-to <its CLI package folder>` with the
+current `rig`. Without that step, its seat launches find their link pointing
+elsewhere and fall back to the previous launch command, and a seat with a launch
+wrapper or its own account starts no agent. The command changes only links
+OpenRig made, names any it leaves, and removes nothing.
