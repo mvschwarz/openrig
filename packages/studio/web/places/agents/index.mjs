@@ -1620,7 +1620,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         }
         // This machine's terminal down: if the agent has stopped since the page drew (its session left), the page is drawn again, as a fresh
         // load shows it ("Not running", Restart, no Terminal tab), rather than a connection error with a Reconnect that can't help.
-        if (!paired && !stoppedChecked) {
+        if (!paired && !stoppedChecked && !OFFLINE_STATES.has(a.state)) {   // drawn as running: has it stopped since? (never a loop for one drawn offline)
           stoppedChecked = true;
           Promise.resolve(ctx.api("/api/studio/agents", { fresh: true })).then((r) => {
             const now = r?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id);

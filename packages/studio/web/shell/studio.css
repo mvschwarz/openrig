@@ -871,7 +871,7 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
   :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not(:has(.v2a-typing)){min-height:max(320px,60dvh)!important}
   /* ...and the body below the tabs doesn't scroll on its own there (it did, so the header and tabs stayed pinned and the terminal's top
      slid under them, clipping Open all terminals): it grows, and the page scrolls the header and tabs away with it. */
-  .agentview.v2a:has(.bigterm.v2a-term:not([data-kbfit]):not(:has(.v2a-typing))) .v2a-body{flex:none;overflow:visible}
+  .agentview.v2a:has(.bigterm.v2a-term:not([data-kbfit]) .v2a-watching) .v2a-body{flex:none;overflow:visible}
   :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]):has(.v2a-typing){position:fixed;inset:0;z-index:40;margin:0;padding:6px 8px;min-height:0;border-radius:0;box-shadow:none}
   .agentview.v2a .v2a-term:not([data-unfull]):has(.v2a-typing) :is(.v2a-live,.herdr){display:none}
   .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]):has(.v2a-typing) > .v2a-full-done{display:inline-flex;position:absolute;top:6px;right:8px;z-index:2;transition:opacity .3s}

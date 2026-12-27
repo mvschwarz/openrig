@@ -425,11 +425,11 @@ test("a phone upright, in Type with the keyboard down: the terminal takes the sc
   assert.ok(at > 0, "a block for a phone held upright (narrow and coarse, not short)");
   const block = css.slice(at, css.indexOf("\n}\n", at));
   assert.match(block, /\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(\[data-unfull\]\):has\(\.v2a-typing\)\{position:fixed;inset:0/, "in Type, fixed to the whole screen until Done");
-  assert.doesNotMatch(block, /v2a-watching|\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(\[data-unfull\]\)\{position:fixed/, "never in Watch upright");
+  assert.doesNotMatch(block, /v2a-watching[^{]*\{position:fixed|\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(\[data-unfull\]\)\{position:fixed/, "never full screen in Watch upright");
   assert.match(block, /:has\(\.v2a-typing\) > \.v2a-full-done\{display:inline-flex/, "Done shows there");
   assert.match(block, /\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(:has\(\.v2a-typing\)\)\{min-height:max\(320px,60dvh\)!important\}/, "Watch upright: a terminal at least ~60% of the screen tall, the page scrolling");
   assert.match(css, /#studio > openrig-shell > \.vmain\{[^}]*overflow:auto/, "the page that scrolls");
-  assert.match(block, /\.agentview\.v2a:has\(\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(:has\(\.v2a-typing\)\)\) \.v2a-body\{flex:none;overflow:visible\}/,
+  assert.match(block, /\.agentview\.v2a:has\(\.bigterm\.v2a-term:not\(\[data-kbfit\]\) \.v2a-watching\) \.v2a-body\{flex:none;overflow:visible\}/,
     "and in Watch upright the body below the tabs doesn't scroll on its own (the header and tabs scroll away with the page, not pinned over the terminal)");
   const { FULL_MEDIA, wireFullDone } = await import("../web/places/agents/term-full.mjs");
   assert.deepEqual(FULL_MEDIA, ["(pointer: coarse) and (max-height: 520px)", "(orientation: portrait)"], "two lists, each flipping on a turn (one OR'd query matches upright and sideways alike, so it never changes)");
@@ -440,4 +440,15 @@ test("a phone upright, in Type with the keyboard down: the terminal takes the sc
   const store = { get: () => true, set() {} }, mq = { matches: true, addEventListener() {} };
   wireFullDone(el("static"), el(""), { store, mqs: [mq], later }); assert.equal(timers.length, 0, "upright Watch: not full screen, no Done");
   wireFullDone(el("fixed"), el(""), { store, mqs: [mq], later }); assert.equal(timers.length, 1, "upright Type: full screen, Done for a few seconds");
+});
+
+test("studio.css never nests :has() inside :has() (the spec forbids it, so a browser drops the whole rule)", () => {
+  const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const nested = [];
+  for (let i = css.indexOf(":has("); i >= 0; i = css.indexOf(":has(", i + 5)) {
+    let depth = 0, j = i + 4;
+    for (; j < css.length; j++) { if (css[j] === "(") depth++; else if (css[j] === ")" && --depth === 0) break; }
+    if (css.slice(i + 5, j).includes(":has(")) nested.push(css.slice(i, j + 1).slice(0, 120));
+  }
+  assert.deepEqual(nested, []);
 });

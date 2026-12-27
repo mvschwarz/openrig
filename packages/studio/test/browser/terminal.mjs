@@ -312,10 +312,14 @@ window.harness.run = async () => {
   check("after a reconnect: a wheel down asks nothing (it's already live)", scrollsSent().length === sentBefore, JSON.stringify(scrollsSent().slice(sentBefore)));
   check("a dropped socket while the agent still runs: the tab stays, with Reconnect (the page isn't drawn again)", lastCtx.went.length === 0, JSON.stringify(lastCtx.went));
   // The agent stops while its tab is open (its session left): the page is drawn again as a fresh load shows it, not "Couldn't connect".
-  { const before = lastCtx.went.length; H.agentState = "exited";
-    await open({ geometry: { cols: 80, rows: 24 }, stream: ["$ codex\r\n"] });
+  { await open({ geometry: { cols: 80, rows: 24 }, stream: ["$ codex\r\n"] });   // drawn while it runs
+    const before = lastCtx.went.length; H.agentState = "exited";                       // then it stops
     FakeSocket.last?.onclose?.({ code: 1006, reason: "" }); await until(() => lastCtx.went.length > 0, 1000);
     check("the agent stopped while its tab was open: the page is drawn again (Not running, Restart), not a connection error", lastCtx.went.at(-1) === `/agents/${encodeURIComponent(ID)}`, JSON.stringify(lastCtx.went));
+    // Drawn already stopped (a Terminal tab on an offline agent): a failing socket never sends the page round again (no loop).
+    await open({ geometry: { cols: 80, rows: 24 }, stream: ["$ codex\r\n"] }); const drawnOff = lastCtx.went.length;
+    FakeSocket.last?.onclose?.({ code: 1006, reason: "" }); await sleep(300);
+    check("an agent already stopped when its tab was drawn: a failing socket doesn't redraw the page (no loop)", lastCtx.went.length === drawnOff, JSON.stringify(lastCtx.went.slice(drawnOff)));
     H.agentState = undefined; }
   store.set("termMode", "watch");
   store.set("termRenderer", "dom");
