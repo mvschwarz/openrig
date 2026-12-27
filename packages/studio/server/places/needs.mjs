@@ -761,7 +761,11 @@ export async function handle(req, res, args) {
     // seconds never flashes into the badge. Needs you's list still shows it at once.
     const settled = (/** @type {any} */ i) => !i.permission || !(Date.now() - Date.parse(i.createdAt ?? i.at ?? "") < PERMISSION_SETTLE_MS);
     // The badge is routing: what waits on the viewed person (everything, with nobody chosen). The list below is the whole team's.
-    if (sub === "badge") return json(res, 200, { count: (w.refresh === "failed" ? 0 : own.filter((i) => i.layer === "current" && settled(i) && (everyone || ownItem(c, i))).length) + recNow.length, ...(machinesUnread || w.refresh === "failed" || !!w.partial || conditionsUnknown ? { partial: true } : {}) });   // a failed or partial read: 'n+', never a sure count
+    // refreshing: partial while the team's conditions are still being read (a cold first read, nothing kept yet) or are settling (the
+    // kernel still starting: host.mjs recoveryFor), so the badge's reader reads again until they're whole (needs badge()), as the list's
+    // page does on conditionsRefreshing. A partial read that has finished (genuinely unread) isn't refreshing: it stays n+.
+    const partial = machinesUnread || w.refresh === "failed" || !!w.partial || conditionsUnknown;
+    if (sub === "badge") return json(res, 200, { count: (w.refresh === "failed" ? 0 : own.filter((i) => i.layer === "current" && settled(i) && (everyone || ownItem(c, i))).length) + recNow.length, ...(partial ? { partial: true } : {}), ...(partial && (conditionsRefreshing || rec?.settling === true) ? { refreshing: true } : {}) });   // a failed or partial read: 'n+', never a sure count
     // References go on the team's served items themselves (allocated once each), then this view takes them.
     await numbered(c, team.items);
     const refOf = new Map(team.items.map((i) => [itemKey(i.id, i.machine ?? null), i.reference]));

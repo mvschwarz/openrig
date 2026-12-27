@@ -101,6 +101,34 @@ function statusTpl(d, layer) {
   return html`<div class="nd-status" role="note" data-needs-status><span class="nd-statusw">${NWORDS.mayBeOld}</span><button class="or-act" type="button" data-retry-read>Check again</button><details class="nd-statusd"><summary>${NWORDS.why}</summary>${why.map((t) => html`<p>${t}</p>`)}</details></div>`;
 }
 const atLeast = (n, unread) => (unread ? (n > 0 ? `${n}+` : "?") : n);
+/** When a read that isn't finished is read again (ms after it): the page's rereads, and the badge's. Past the last, every 15 s more while it's
+ *  still unfinished, up to BADGE_REREADS_MAX (a read that never finishes still stops). */
+export const REREAD_MS = [4000, 9000, 15000];
+const BADGE_REREADS_MAX = 40;
+/** The badge's answer as the nav shows it: "?" unread, "n+" partial, a sure count, or none. @param {any} d */
+const badgeOf = (d) => (d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
+let badgeSettling = /** @type {Promise<void> | null} */ (null);
+/** A badge read answered while the team's conditions were still being read (refreshing: a cold first read): read it again on the page's
+ *  schedule until it isn't refreshing, and set the nav's badge each time, so an idle page converges with no navigation. One at a time;
+ *  stops if the person viewing changes. A finished read that's still partial (genuinely unread) isn't refreshing and stays n+.
+ *  @param {any} ctx @param {number[]} [at] */
+export function settleBadge(ctx, at = REREAD_MS) {
+  if (badgeSettling) return badgeSettling;
+  const who = ctx.person;
+  badgeSettling = (async () => {
+    let prev = 0;
+    for (let i = 0; i < BADGE_REREADS_MAX; i++) {
+      const next = at[i] ?? at[at.length - 1] + 15_000 * (i - at.length + 1);
+      await new Promise((r) => setTimeout(r, next - prev)); prev = next;
+      if (ctx.person !== who) return;
+      const d = await Promise.resolve(ctx.api("/api/places/needs/badge", { fresh: true })).catch(() => null);
+      if (ctx.person !== who || !d) return;
+      ctx.badge(badgeOf(d));
+      if (d.refreshing !== true) return;
+    }
+  })().finally(() => { badgeSettling = null; });
+  return badgeSettling;
+}
 // An opened item's body, read open; only a very long one is clipped (about ten lines), and a click anywhere in it opens the rest (the
 // person shouldn't have to hit a small "Show all"). Its background is folded apart (card-parts.mjs), so the read stays short.
 const showAll = new Set();
@@ -1040,7 +1068,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Also after a failed refresh while a new read is running behind it (refreshing), so a recovery shows here.
     const timers = [];
     signal.addEventListener("abort", () => timers.forEach(clearTimeout), { once: true });
-    if (unfinished(d)) for (const ms of [4000, 9000, 15000]) timers.push(setTimeout(() => { if (!signal.aborted) reread(); }, ms));
+    if (unfinished(d)) for (const ms of REREAD_MS) timers.push(setTimeout(() => { if (!signal.aborted) reread(); }, ms));
     const inStream = (i) => r.stream === "all" || (r.stream === "none" ? !i.workstream : i.workstream === r.stream || (Array.isArray(i.alsoIn) && i.alsoIn.includes(r.stream)));
     const sname = () => r.stream === "all" ? "All workstreams" : r.stream === "none" ? NWORDS.notLinked : (d.workstreams ?? []).find((s) => s.id === r.stream)?.name ?? r.stream;
     const title = TITLES[r.layer];
@@ -1920,7 +1948,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
   },
 
   // A failed read is "?" (the unread zero), never no badge: no badge means nothing is waiting.
-  async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); return d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null; },
+  async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); if (d?.refreshing === true) void settleBadge(ctx); return badgeOf(d); },
 });
 
 /** 'Your replies': what you sent from here, with what happened next as Core records it. */

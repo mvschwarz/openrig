@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createHost } from "../server/host.mjs";
 import machinesPlace from "../server/places/machines.mjs";
+import * as needsWeb from "../web/places/needs/index.mjs";   // a namespace, so this file loads on a page without settleBadge (the red run)
+const needsPlace = needsWeb.default, settleBadge = (/** @type {any} */ ctx, /** @type {number[]} */ at) => (/** @type {any} */ (needsWeb).settleBadge?.(ctx, at) ?? Promise.resolve());
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Northwind", lead: null, customer: null, owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [], dataDir: null };
 const T0 = Date.parse("2026-12-08T15:00:00.000Z");
@@ -49,6 +51,7 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
   const handler = await createHost(cfg, { boxChat: chat, now: () => s.clock, fetchImpl });
   const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
   const get = async (p, warm = false) => (await fetch(`http://127.0.0.1:${cfg.port}${p}`, warm ? { headers: { "x-studio-warm": "1" } } : {})).json();
+  s.get = get;
   s.badge = () => get("/api/places/needs/badge");
   s.agents = () => get("/api/studio/agents");
   s.warm = async () => { await get("/api/studio/agents", true); await get("/api/places/needs/badge", true); await settle(); };
@@ -216,10 +219,11 @@ test("a rig the roster couldn't read keeps its cards as they were and makes the 
 });
 
 test("a Studio with no lead: its roster read that fails without throwing is unread (n+); box-chat's own 'isn't configured' answer isn't (CodeRabbit 5031458569, 4992001105)", async (t) => {
+  // A team on this machine (Core lists a rig), so a roster that can't be read is unread. With no team at all, see "no team" below.
   const nolead = async (answer) => {
     const cfg = { ...CFG, lead: null };
     const chat = { handle: async (_req, verb) => (verb === "roster" ? answer() : [404, {}]) };
-    const fetchImpl = async (url) => { const p = new URL(String(url)).pathname; const body = ({ "/api/ps": [], "/api/team-operations/capabilities": { capabilities: { "needs-me.read": "supported" } },
+    const fetchImpl = async (url) => { const p = new URL(String(url)).pathname; const body = ({ "/api/ps": [{ rigId: "r1", rigName: "team" }], "/api/rigs/r1/nodes": [], "/api/team-operations/capabilities": { capabilities: { "needs-me.read": "supported" } },
       "/api/attention": { items: [], sources: [{ source: "queue", state: "complete" }] } })[p]; return new Response(JSON.stringify(body ?? {}), { status: body ? 200 : 404 }); };
     const handler = await createHost(cfg, { boxChat: chat, now: () => T0, fetchImpl });
     const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
@@ -229,4 +233,107 @@ test("a Studio with no lead: its roster read that fails without throwing is unre
   assert.equal(failed.partial, true, `a failed read: ${JSON.stringify(failed)}`);
   const configured = await nolead(() => [200, { why: "No lead is configured on this machine.", groups: [] }]);
   assert.equal(configured.partial, undefined, `box-chat's own answer: ${JSON.stringify(configured)}`);
+});
+
+// 0.8.5 r2, a fresh install: the first Home's badge read came while the team's first conditions read was still running, with nothing
+// kept, so it answered partial ("?"), rightly; but the shell reads other places' badges only on a navigation, so an idle Home kept "?". The
+// badge now says it's refreshing, and its reader reads again until it isn't: the idle page converges with no navigation.
+test("a fresh Studio: the first badge read is partial while the conditions are first read, says so, and an idle page's badge converges with no navigation", async (t) => {
+  const s = await studio(t, { coreDelayMs: 1200 });   // no warm-up: nothing kept, and the first conditions read takes a while
+  const shown = /** @type {any[]} */ ([]);
+  const ctx = { person: null, api: (/** @type {string} */ p) => s.get(p), badge: (/** @type {any} */ n) => { shown.push(n); } };
+  const first = await s.badge();
+  assert.deepEqual(first, { count: 0, partial: true, refreshing: true }, "partial while the first read runs, and says it's still reading");
+  assert.equal(await needsPlace.badge(ctx), "?", "the nav shows ? at first");
+  // Nothing else happens on the page: badge() itself started the rereads (the page's 4 s, 9 s and 15 s).
+  for (let i = 0; i < 100 && shown.at(-1) !== null; i++) await new Promise((r) => setTimeout(r, 200));
+  assert.equal(shown.at(-1), null, `the idle page's badge becomes a sure nothing (no badge) once the read lands, with no navigation: ${JSON.stringify(shown)}`);
+  assert.deepEqual(await s.badge(), { count: 0 });
+});
+
+test("a finished read that's genuinely unread stays partial and isn't refreshing, so the reader stops rereading (never a sure 0)", async (t) => {
+  const s = await studio(t);
+  s.psFails = true;   // the roster can't be read: the conditions read finishes unread
+  await s.warm();
+  s.clock = T0 + 20_000;
+  const b = await s.badge();
+  assert.equal(b.partial, true); assert.equal(b.refreshing, undefined, JSON.stringify(b));
+  const shown = /** @type {any[]} */ ([]), asked = /** @type {string[]} */ ([]);
+  const ctx = { person: null, api: async (/** @type {string} */ p) => { asked.push(p); return b; }, badge: (/** @type {any} */ n) => { shown.push(n); } };
+  assert.equal(await needsPlace.badge(ctx), "?");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(asked, ["/api/places/needs/badge"], "no rereads: nothing is still being read");
+});
+
+test("the badge's rereads: on the page's schedule while refreshing, setting the nav each time; they stop when it isn't, or when the viewer changes", async () => {
+  const answers = [{ count: 0, partial: true, refreshing: true }, { count: 2, partial: true, refreshing: true }, { count: 3 }];
+  const shown = /** @type {any[]} */ ([]);
+  const ctx = { person: "maya", api: async () => answers.shift() ?? { count: 9 }, badge: (/** @type {any} */ n) => { shown.push(n); } };
+  await settleBadge(ctx, [5, 10, 15]);
+  assert.deepEqual(shown, ["?", "2+", 3], "each reread sets the nav; the sure answer ends them");
+  const seen = /** @type {any[]} */ ([]), who = { person: "maya" };
+  const ctx2 = { get person() { return who.person; }, api: async () => { who.person = "sam"; return { count: 1, partial: true, refreshing: true }; }, badge: (/** @type {any} */ n) => { seen.push(n); } };
+  await settleBadge(ctx2, [5, 10]);
+  assert.deepEqual(seen, [], "the viewer changed while it read: nothing set for the earlier one");
+});
+
+/** A Studio host with no lead over a Core that lists `ps` (no rigs: []), and a chat provider that answers `roster()`. */
+async function noTeamStudio(t, roster, ps = []) {
+  const cfg = { ...CFG, lead: null, agentRigs: "all" };
+  const chat = { handle: async (_req, verb) => (verb === "roster" ? roster() : [404, {}]) };
+  const fetchImpl = async (url) => { const p = new URL(String(url)).pathname; const body = ({ "/api/ps": ps, "/api/hosts": { hosts: [] }, "/api/team-operations/capabilities": { capabilities: { "needs-me.read": "supported" } },
+    "/api/attention": { items: [], sources: [{ source: "queue", state: "complete" }] } })[p]; return new Response(JSON.stringify(body ?? {}), { status: body ? 200 : 404 }); };
+  const handler = await createHost(cfg, { boxChat: chat, now: () => T0, fetchImpl });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+  return async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/places/needs/badge`)).json();
+}
+
+// 0.8.5 r2, a fresh install with no team (no kernel, no rigs, no paired machines): every read was n+ for ever, where 0.8.4 read a
+// sure 0. With no team on this machine there's nothing to recover, so its reading is known and empty, and kept like any reading.
+test("no team (no lead, Core lists no rigs, no paired machines): a sure 0 at once and on every read, whatever the roster answered", async (t) => {
+  for (const [label, roster] of [["the roster read throws", () => { throw new Error("box-chat is down"); }], ["conversations aren't set up (503)", () => [503, { reason: "Conversations aren't set up on this machine." }]],
+    ["box-chat's own 'not configured'", () => [200, { why: "No lead is configured on this machine.", groups: [] }]]]) {
+    const badge = await noTeamStudio(t, roster);
+    for (let i = 0; i < 3; i++) assert.deepEqual(await badge(), { count: 0 }, `${label}, read ${i + 1}`);
+  }
+});
+
+test("no lead but Core lists a rig, and the roster read fails: unread (n+), never a sure 0", async (t) => {
+  const badge = await noTeamStudio(t, () => { throw new Error("box-chat is down"); }, [{ rigId: "r1", rigName: "team" }]);
+  assert.equal((await badge()).partial, true);
+});
+
+test("no lead and Core's rig list can't be read: not 'no team', so a failed roster read stays n+", async (t) => {
+  const cfg = { ...CFG, lead: null, agentRigs: "all" };
+  const chat = { handle: async () => { throw new Error("box-chat is down"); } };
+  const fetchImpl = async (url) => { const p = new URL(String(url)).pathname; if (p === "/api/ps") return new Response("{}", { status: 503 });
+    const body = ({ "/api/hosts": { hosts: [] }, "/api/team-operations/capabilities": { capabilities: { "needs-me.read": "supported" } }, "/api/attention": { items: [], sources: [{ source: "queue", state: "complete" }] } })[p];
+    return new Response(JSON.stringify(body ?? {}), { status: body ? 200 : 404 }); };
+  const handler = await createHost(cfg, { boxChat: chat, now: () => T0, fetchImpl });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+  const b = await (await fetch(`http://127.0.0.1:${cfg.port}/api/places/needs/badge`)).json();
+  assert.equal(b.partial, true, JSON.stringify(b));
+});
+
+// 0.8.5 r2, a fresh install with the kernel: partial for the 13-15 s the kernel took to come up. While Core says the kernel is still
+// starting, a reading that isn't whole says refreshing, so the badge's reader reads again until it is; once the kernel is up, a sure count.
+test("the kernel still starting: an unread reading says refreshing; once it's up and listed, a sure 0", async (t) => {
+  let clock = T0, up = false;
+  const cfg = { ...CFG, lead: "advisor-lead@kernel", agentRigs: "all" };
+  const lead = { key: "k-lead", seat: "advisor-lead@kernel", runtime: "claude-code", logicalId: "advisor.lead", available: true, conversation: "c", state: "running", activity: { state: "idle", at: "2026-12-08T15:00:10.000Z" } };
+  const chat = { handle: async (_req, verb) => (verb !== "roster" ? [404, {}] : up ? [200, { groups: [{ rig: "kernel", agents: [lead] }] }] : [200, { why: "The team lead isn't running yet." }]) };
+  const fetchImpl = async (url) => {
+    const p = new URL(String(url)).pathname;
+    const body = ({ "/api/ps": up ? [{ rigId: "k", rigName: "kernel" }] : [], "/api/rigs/k/nodes": [{ logicalId: "advisor.lead", canonicalSessionName: "advisor-lead@kernel", runtime: "claude-code", startupStatus: "ready", activityState: { display: "idle" } }],
+      "/api/hosts": { hosts: [] }, "/api/kernel/status": { kernel_state: up ? "ready" : "booting", agents: [{ session_name: "advisor-lead@kernel", runtime: "claude", startup_status: up ? "ready" : "pending" }] },
+      "/api/team-operations/capabilities": { capabilities: { "needs-me.read": "supported" } }, "/api/attention": { items: [], sources: [{ source: "queue", state: "complete" }] } })[p];
+    return new Response(JSON.stringify(body ?? {}), { status: body ? 200 : 404 });
+  };
+  const handler = await createHost(cfg, { boxChat: chat, now: () => clock, fetchImpl });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+  const badge = async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/places/needs/badge`)).json();
+  assert.deepEqual(await badge(), { count: 0, partial: true, refreshing: true }, "starting: not whole, and says it's settling");
+  up = true; clock = T0 + 20_000;
+  await badge(); await settle();
+  assert.deepEqual(await badge(), { count: 0 }, "up and listed: a sure 0");
 });
