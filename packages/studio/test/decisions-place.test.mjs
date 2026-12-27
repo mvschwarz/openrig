@@ -282,6 +282,23 @@ test("behind a door, someone admitted with no person and no email who views as M
   assert.notEqual(r.body.decision.retiredBy, "Maya");
 });
 
+// Behind a door, a visitor with no person of their own changes or retires with no decider id, as a Decide already does: never this
+// computer's person (human@host), whose id the record would otherwise carry beside "Someone signed in to this Studio" or the visitor's email.
+test("behind a door, a visitor with no person changes or retires a decision with no decider id, never this computer's person", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const visitor = { owner: true, actorEntityId: null, actorSession: null, actorLocal: false, admittedEmail: "visitor@example.com" };
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: null, title: "Importer database: Postgres", decision: "Postgres everywhere.", reason: "Parity." }, who: visitor });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  const rec = JSON.parse(core.stream.find((x) => x.streamItemId === ch.body.decision.id).body);
+  assert.ok(!rec["decided-by-id"] && !rec.decidedBy?.entityId, `no decider id: ${JSON.stringify(rec.decidedBy ?? rec["decided-by-id"])}`);
+  assert.doesNotMatch(JSON.stringify(rec), /human@host/, "never this computer's person");
+  assert.equal(rec.decidedBy?.name ?? rec["decided-by"], "visitor@example.com", "who decided is the email they signed in with");
+  const rt = await call(decisions, core.d, cfg, { method: "POST", p: `/${ch.body.decision.id}/retire`, body: { viewKey: null }, who: visitor });
+  assert.equal(rt.code, 200, JSON.stringify(rt.body));
+  assert.ok(!core.stream.some((x) => /human@host/.test(String(x.body ?? ""))), "no stored record carries this computer's person");
+});
+
 // Keep Studio light on the daemon: Work's count reads no actions, and screens within CACHE_MS share one set of reads.
 test("light on the daemon: the count reads only the list; screens share the reads; a write drops the cache", async () => {
   const core = fakeCore(), cfg = cfgOf();
