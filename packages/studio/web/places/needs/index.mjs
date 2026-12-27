@@ -194,6 +194,20 @@ const endVisitIfLeft = (/** @type {any} */ ctx) => {
   let p = ""; try { p = new URL(ctx.href({ needs: {} }), globalThis.location.href).pathname; } catch {}
   if (p && globalThis.location?.pathname !== p) { openSeen.clear(); roomBelow.clear(); }
 };
+/** A card the person set aside on this visit (away: key -> { at, gone }) stays out of Current only while the reads still show it as it was
+ *  then (a team view, where Later is personal, or a read served from before). Once a complete read leaves it out (Studio has its Later),
+ *  its coming back means something new: brought back elsewhere, or changed in Core after it was set aside (a fresh look, as Studio's own
+ *  Later rule has it). Then it's in Current again. Only reads that land here settle it, never the page's own edits to its list.
+ *  @param {any} x a Current read */
+const settleAway = (/** @type {any} */ x) => {
+  const away = x?.known ? viewState(x.viewKey).away : null; if (!away?.size) return;
+  const listed = new Map((x.items ?? []).map((/** @type {any} */ i) => [keyOf(i), i]));
+  for (const [k, a] of [...away]) {
+    const i = listed.get(k);
+    if (i) { if (a.gone || Date.parse(i.updatedAt ?? "") > Date.parse(a.at ?? "")) away.delete(k); }
+    else if (!incompleteRead(x)) a.gone = true;
+  }
+};
 // The views whose team check a read has finished (viewKey -> when): after that, the server's own checks again in the background don't
 // bring "Still checking…" back on each read (it came and went every 20-odd seconds on a busy team).
 const teamChecked = new Map();
@@ -286,20 +300,26 @@ const SEARCH_ORDER = ["current", "later", "withdrawn", "fyi", "decided"];
  *  (incompleteRead), so a miss isn't "not waiting";
  *  null when the page moved on meanwhile. @param {any} ctx @param {any} r @param {any} d the view on screen, already read
  *  @param {(items: any[]) => any} match @param {AbortSignal} signal */
-export async function searchViews(ctx, r, d, match, signal) {
-  let failed = false;
+export async function searchViews(ctx, r, d, match, signal, loose = null) {
+  let failed = false, near = /** @type {{ layer: string, item: any } | null} */ (null);
   for (const layer of [r.layer, ...SEARCH_ORDER.filter((l) => l !== r.layer)]) {
     const x = layer === r.layer ? d : await Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: layer === "current" ? "" : layer })}`)).catch(() => null);
     if (signal.aborted) return null;
     if (!x?.known) { failed = true; continue; }
     const item = match(x.items ?? []);
     if (item) return { layer, item };
+    // loose: a match only when no view holds the exact one (every view is read for it first), and never on a read that may miss it.
+    if (loose && !near) { const l = loose(x.items ?? []); if (l) near = { layer, item: l }; }
     if (incompleteRead(x)) failed = true;   // read, but it may be missing the card
   }
-  return { failed };
+  return near && !failed ? near : { failed };
 }
+/** A link's own card: the card whose key is exactly the link's (a home card's key is its bare id). Searched in every view before byOpenId's
+ *  looser match, so a home card's link never opens another machine's card with the same id. @param {string} open */
+export const byOpenKey = (open) => (/** @type {any[]} */ items) => items.find((i) => keyOf(i) === open) ?? null;
 /** A bare id's card (?open=qitem-…, as a message or the Press names it): its own key, else the one card with that id on another machine
- *  (two machines with the same id: neither; the link can't say which). @param {string} open */
+ *  (two machines with the same id: neither; the link can't say which). As searchViews' loose match, only when no view holds the exact key.
+ *  @param {string} open */
 export const byOpenId = (open) => (/** @type {any[]} */ items) => items.find((i) => keyOf(i) === open)
   ?? ((m) => (m.length === 1 ? m[0] : null))(items.filter((i) => i.id === open && i.machine));
 /** The agent that sent a card when it's on this machine, so its terminal opens here: the asker, else the sender. A person, a
@@ -994,7 +1014,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // once the list is drawn, never holding it up; the page draws again when it says some are paired.
     let paired = /** @type {{ id: string }[] | null} */ (null);
     let feedWhy = "";   // "Show their questions here" didn't turn on: said under the button until the next read
+    // Leaving Needs you ends the visit (the shell has the new address before this page ends): a card opened on a later visit scrolls into
+    // view again, as the shell starts that visit at the top. Its own re-entries (a filter, the next card) keep the address's path. Set before
+    // the first read, so leaving while it runs ends the visit too.
+    signal.addEventListener("abort", () => endVisitIfLeft(ctx), { once: true });
     let d = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
+    if (r.layer === "current") settleAway(d);
     // The Press's link (?ref=ND-0141): the card with that ref, in this view first, then the others (Answered included, so an old page's ask
     // opens as answered), the way "Go to a ref" finds it; the address becomes that card's own. No card: the view says so.
     // A link with a bare id (?open=qitem-…, as a message or the Press names it) opens that card on whichever machine it's on
@@ -1006,7 +1031,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A card set aside on this visit (away) may still be in the team's read; it's not in this view, so it's looked for like any other.
     const awayNow = r.layer === "current" ? viewState(d?.viewKey).away : null;
     if (r.open && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open && !awayNow?.has(keyOf(i)))) {
-      const s = await searchViews(ctx, r, awayNow?.size ? { ...d, items: d.items.filter((i) => !awayNow.has(keyOf(i))) } : d, byOpenId(r.open), signal); if (!s) return;
+      const s = await searchViews(ctx, r, awayNow?.size ? { ...d, items: d.items.filter((i) => !awayNow.has(keyOf(i))) } : d, byOpenKey(r.open), signal, byOpenId(r.open)); if (!s) return;
       if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
       if (s.failed) viewsUnread = true; else if (!String(r.open).includes("/")) bareRef = r.open;   // a machine's key is searched, never found: find knows home's rows only
     }
@@ -1030,7 +1055,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
       } else if (f?.found && f.open && typeof f.id === "string") {
         // Still waiting, but the cached Current list doesn't hold it yet (a fresh Press page's ask): read Current again, then open it there.
         const cur = await Promise.resolve(ctx.api("/api/places/needs/items", { fresh: true })).catch(() => null); if (signal.aborted) return;
-        const hit = cur?.known ? (cur.items ?? []).find((i) => i.id === f.id && !i.machine) : null;
+        if (cur?.known) settleAway(cur);
+        // A card set aside on this visit isn't in Current, however this read lists it: the link says it isn't there yet, rather than going
+        // to the same address again and again.
+        const awayCur = cur?.known ? viewState(cur.viewKey).away : null;
+        const hit = cur?.known ? (cur.items ?? []).find((i) => i.id === f.id && !i.machine && !awayCur?.has(keyOf(i))) : null;
         if (hit) { memo.set(ctx, { key: "current|", p: Promise.resolve(cur) }); ctx.go(ctx.href({ needs: { layer: "current", open: keyOf(hit) } }), { replace: true }); return; }
         refMiss = NWORDS.refNotYet(shown);   // r.open stays: a later reread that brings the card in still opens it
       } else {
@@ -1071,7 +1100,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const answeredHere = (/** @type {any} */ i) => { const n = done.get(keyOf(i)); return r.layer !== "decided" && n?.layer === r.layer && (n.outcome === "recorded" || n.outcome === "already"); };
       // A card the person sent away from this view (Later, Decline) stays away for the visit even when a read still lists it (the team's
       // view, where Later is the person's own): its line, with Undo, is in its place, and a card coming back into view would move the rest.
-      const away = /** @type {Set<string>} */ (viewState(d.viewKey).away ?? new Set());
+      const away = /** @type {Map<string, any>} */ (viewState(d.viewKey).away ?? new Map());
       const base = d.items.filter((i) => !held.has(keyOf(i)) && !answeredHere(i) && !(r.layer === "current" && away.has(keyOf(i))));
       const items = base.filter(inStream);
       // History: newest ANSWERED first (your last answer on top), unless Most important first is chosen.
@@ -1360,13 +1389,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // The cards as they're drawn (Current groups them by workstream), so a line's place is where its card was on the screen.
       const groups = r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]];
       const keysNow = groups.flatMap(([, xs]) => xs).map((i) => keyOf(i));
-      state.slots ??= new Map();
-      for (const k of [...state.slots.keys()]) if (keysNow.includes(k)) state.slots.delete(k);   // back in the list (Undo, Bring back): its old place is gone
-      if (lineKey && !keysNow.includes(lineKey) && !state.slots.has(lineKey) && Array.isArray(state.order) && state.order.includes(lineKey))
-        state.slots.set(lineKey, state.order.slice(state.order.indexOf(lineKey) + 1));
-      const after = lineKey && !keysNow.includes(lineKey) ? state.slots.get(lineKey) : undefined;
+      // Each view keeps its own: looking at Saved for later (where the saved card is listed) never moves Current's line.
+      const placed = ((state.placed ??= {})[r.layer] ??= { slots: new Map(), order: /** @type {string[] | null} */ (null) });
+      for (const k of [...placed.slots.keys()]) if (keysNow.includes(k)) placed.slots.delete(k);   // back in the list (Undo, Bring back): its old place is gone
+      if (lineKey && !keysNow.includes(lineKey) && !placed.slots.has(lineKey) && Array.isArray(placed.order) && placed.order.includes(lineKey))
+        placed.slots.set(lineKey, placed.order.slice(placed.order.indexOf(lineKey) + 1));
+      const after = lineKey && !keysNow.includes(lineKey) ? placed.slots.get(lineKey) : undefined;
       const slotAt = Array.isArray(after) ? after.find((k) => keysNow.includes(k)) ?? null : undefined;
-      state.order = keysNow;
+      placed.order = keysNow;
       const inPlace = slotAt === undefined ? nothing : html`<article class="ask-card nd-doneat" data-line-for=${lineKey}>${doneLine}</article>`;
       // The page's parties (each card's asker, assignee, answerer and closer), named by Live's one rule: two with one short name read apart.
       const named = needsNames(page); pageNamed = named;
@@ -1437,9 +1467,6 @@ export default /** @satisfies {import("../../types").Place} */ ({
     let here = needsHref(ctx, r);
     const scroller = () => /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
     signal.addEventListener("abort", () => { if (!stillAt) { const was = placeOf(); if (was) stillAt = { was, at: Date.now() }; } }, { once: true });
-    // Leaving Needs you ends the visit (the shell has the new address before this page ends): a card opened on a later visit scrolls into
-    // view again, as the shell starts that visit at the top. Its own re-entries (a filter, the next card) keep the address's path.
-    signal.addEventListener("abort", () => endVisitIfLeft(ctx), { once: true });
     signal.addEventListener("abort", () => { const s = scroller(); if (s && here) { scrolledAt.set(here, s.scrollTop); if (scrolledAt.size > 50) scrolledAt.delete(scrolledAt.keys().next().value); } }, { once: true });
     // Give the card header a person just opened or closed its focus back, whenever a draw left focus on nothing here.
     function keepFocus() {
@@ -1462,6 +1489,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (signal.aborted || seq !== readSeq || mark !== writeMark) return;   // overtaken by a newer read, or by the person's own write
       if (!newer || newer.ok === false || JSON.stringify(newer) === JSON.stringify(d)) return;
       // A card find supplied stays while it's the open one: Decided's list (newest 50 of 14 days) doesn't hold it.
+      if (r.layer === "current") settleAway(newer);
       d = pinned && r.open === keyOf(pinned) && newer.known && !(newer.items ?? []).some((i) => keyOf(i) === keyOf(pinned)) ? { ...newer, items: [pinned, ...(newer.items ?? [])] } : newer; summary = null;
       holdNew();
       memo.set(ctx, { key: `${r.layer}|${r.window ?? ""}`, p: Promise.resolve(newer) });
@@ -1600,6 +1628,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A pressed answer says so at once: "Sending…", busy, and no second press.
     const pressed = (t) => { t.disabled = true; t.setAttribute?.("aria-busy", "true"); t.textContent = ANSWER_WORDS.sending; };
     const find = (id) => d.items.find((x) => keyOf(x) === id);
+    // A card's place and the one after it as the person sees them: the last draw's order (Current groups by workstream), else the list's.
+    const placeIn = (/** @type {string} */ id) => {
+      const sh = lists().shown, drawn = viewState(d.viewKey).placed?.[r.layer]?.order;
+      const order = Array.isArray(drawn) && drawn.includes(id) ? drawn.map((k) => sh.find((x) => keyOf(x) === k)).filter(Boolean) : sh;
+      const at = order.findIndex((x) => keyOf(x) === id);
+      return { at0: sh.findIndex((x) => keyOf(x) === id), after0: at < 0 ? null : order[at + 1] ?? order[at - 1] ?? null };
+    };
     // A question asked from a card vanished after a reload, because the thread lived only in this
     // page's memory. The thread is the owner's own conversation (threadOf), so an opened card with no thread state reads it once: if it holds
     // this item's thread, the card shows it again (and keeps reading while it waits on the agent); if not, the card is as it was. Once per
@@ -1622,8 +1657,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       fresh();
       if (signal.aborted) return;
       const card = button.closest(".ask-card");
-      const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === id), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null, it0 = find(id);
-      if (res.ok === true && ["later", "withdrawn"].includes(res.record?.layer) && r.layer === "current") (viewState(d.viewKey).away ??= new Set()).add(id);
+      const { at0, after0 } = placeIn(id), it0 = find(id);
+      if (res.ok === true && ["later", "withdrawn"].includes(res.record?.layer) && r.layer === "current")
+        (viewState(d.viewKey).away ??= new Map()).set(id, { at: typeof res.record?.at === "string" ? res.record.at : new Date().toISOString(), gone: false });
       // Back in Current (Bring back): it's shown there again, this visit too.
       if (res.ok === true && res.record?.layer === "current") viewState(d.viewKey).away?.delete(id);
       if (res.ok === true && res.record?.layer === "later" && r.layer !== "later" && it0)
@@ -1676,19 +1712,23 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
       const recheck = again || notes.get(keyOf(i))?.answerUnconfirmed === true;
       const res = recheck && sent?.outcome === "unread" ? { ...sent, outcome: "unknown" } : sent;
-      const words = answerWords(i, body, done);
       // Decided only when the item Core returns after the answer is closed (the server's own cache rule).
       // An item still open keeps its remaining questions usable; a sent answer whose item couldn't be read afterwards is unconfirmed.
       // The check after an unconfirmed answer: the first one landed only when Core's closed item holds THIS answer. The server answers every closed item 'changed', whoever closed it (Slack, another person, the agent, a withdraw).
       // A closed item holding THIS answer is this answer landing, on the automatic check or on any send (a second tab, a re-send).
-      const landed = !res.ok && res.outcome === "changed" && res.item?.open === false && holdsAnswer(res.item, body);
+      // An earlier answer to this card that's still unconfirmed (A whose check a newer Decide stood down) is accounted for here too: a closed
+      // item holding it is that answer landing, said with its own words, and an unconfirmed result keeps it for Check.
+      const prior = notes.get(keyOf(i)), earlier = prior?.answerUnconfirmed === true ? [prior.replay?.body, ...(prior.earlier ?? [])].filter((b) => b && JSON.stringify(b) !== JSON.stringify(body)) : [];
+      const heldBody = !res.ok && res.outcome === "changed" && res.item?.open === false ? (holdsAnswer(res.item, body) ? body : earlier.find((b) => holdsAnswer(res.item, b)) ?? null) : null;
+      const landed = !!heldBody;
+      const words = answerWords(i, heldBody ?? body, done);
       const closed = landed || (res.ok && (res.outcome === "recorded" || res.outcome === "already") && res.item?.open === false);
       // Closed WITHOUT this answer (canceled, or someone else's answer): nothing was sent, and the item leaves the list, so the card would
       // go with the person's words. Its receipt stays in this view, with the words they can copy; an old item is never answered.
       // Answered already in the other place (the person's conversation, Studio, or elsewhere): said where and when, with the words
       // given there, never as a failure; nothing was sent.
       const was = !landed && !res.ok && res.outcome === "changed" && res.already && typeof res.already.place === "string" ? res.already : null;
-      const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === keyOf(i)), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null;
+      const { at0, after0 } = placeIn(keyOf(i));
       const notSent = !landed && !was && !res.ok && res.outcome === "changed" && res.item?.open === false;
       // An answer in the person's own words may be one of Your replies now, confirmed on its first send or found landed on a retry: its
       // count is read again on the next sidebar draw (the sidebar reads it only while it has none).
@@ -1715,7 +1755,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
               ...(typeof res.terminalOf === "string" && res.terminalOf && !i.machine ? { terminalOf: res.terminalOf } : {}) } : {}),
             ...(outcome === "unknown" ? { answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream } : {}) }; })());
       // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id), for Check to send it again.
-      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick } }); }
+      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick }, ...(earlier.length ? { earlier } : {}) }); }
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {

@@ -502,3 +502,32 @@ test("Undo of a save names that save: once the card was brought back and saved a
   assert.equal(r.code, 409, "an Undo of an earlier save never undoes a newer one: " + JSON.stringify(r.body)); assert.equal(r.body.outcome, "changed");
   assert.equal((await call(f.d, cfg, { p: "items?layer=later" })).body.items.some((i) => i.id === HOME), true, "the newer save stands");
 });
+
+test("an Undo checks the save it names in the store's own turn: a card saved again while the Undo read Core keeps its newer save", async () => {
+  const f = fake(), cfg = cfgOf();
+  const later = async () => (await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "later" } })).body;
+  const first = await later(); await new Promise((ok) => setTimeout(ok, 5));
+  // The Undo's read of the card waits until another tab has brought it back and saved it again.
+  let release = () => {}, waiting = () => {};
+  const held = new Promise((ok) => { release = ok; }), reached = new Promise((ok) => { waiting = ok; });
+  const slow = async (p) => { if (new URL(p, "http://d").pathname === `/api/queue/${encodeURIComponent(HOME)}`) { waiting(); await held; } return f.d(p); };
+  slow.post = f.d.post;
+  const undo = call(slow, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "current", ifSavedAt: first.record.at } });
+  await reached;
+  assert.equal((await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "current" } })).code, 200, "brought back elsewhere");
+  const again = await later(); assert.notEqual(again.record.at, first.record.at);
+  release();
+  const r = await undo;
+  assert.equal(r.code, 409, "the Undo names the first save, which is gone: " + JSON.stringify(r.body)); assert.equal(r.body.outcome, "changed");
+  assert.equal((await call(f.d, cfg, { p: "items?layer=later" })).body.items.some((i) => i.id === HOME), true, "the newer save stands");
+});
+
+test("an Undo whose save isn't named as a time is refused as malformed, never run without its check", async () => {
+  const f = fake(), cfg = cfgOf();
+  await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "later" } });
+  for (const bad of [null, 0, { at: "x" }, ["x"]]) {
+    const r = await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "current", ifSavedAt: bad } });
+    assert.equal(r.code, 400, JSON.stringify(bad) + " " + JSON.stringify(r.body));
+  }
+  assert.equal((await call(f.d, cfg, { p: "items?layer=later" })).body.items.some((i) => i.id === HOME), true, "still saved for later");
+});

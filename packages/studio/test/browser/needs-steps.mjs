@@ -14,6 +14,14 @@
 //  12. A unknown, its automatic check still being sent when Decide is clicked, the check confirmed first: no other card opens.
 //  13. A unknown, Decide clicked and still being sent when A's automatic check comes due: the check doesn't run, no other card opens.
 //  14. Undo refused by a passing failure, then the card saved again elsewhere: the retry names its own save, so it's refused, and ends.
+//  15. A card set aside on this visit, brought back elsewhere on a team view, opened by its bare id: the page settles, never going round.
+//  16. A home card's link, the home card in Saved for later and another machine's card with the same id in Current: the home card opens.
+//  17. A card saved for later from Current, then Saved for later looked at: back in Current, its line is still where the card was.
+//  18. Leaving Needs you while a page's first read runs ends the visit too: the card opened before, opened on a new visit, is in view.
+//  19. Grouped by workstream, L or A on a card opens the next card as drawn (in its own group), not the next in the list's own order.
+//  20. A card set aside, then changed in Core (a fresh look) or brought back elsewhere, is in Current again on the next read.
+//  21. A lands but comes back unknown; Decide (another option) is still being sent when A's check comes due, and comes back unknown too;
+//      Check then finds the card closed with A's answer: that's A landing, said with A's words, never "your answer wasn't sent".
 import needs, { answerTiming } from "/web/places/needs/index.mjs";
 
 const fx = await (await fetch("./needs-fixtures.json")).json();
@@ -25,7 +33,9 @@ const card = (id, n, extra = {}) => ({ ...clone(proto), id, title: `Card ${id}`,
 const data = { ...clone(fx.seatListed), canAnswer: true, items: [], workstreams: [] };
 const setAside = [], unknownFirst = new Set(), went = [], store = new Map();
 let layerRefuseOnce = /** @type {any} */ (null), keepInCurrent = false, hrefBase = "";
-const layerDelays = [], answerDelays = [], savedAt = new Map();
+const layerDelays = [], answerDelays = [], itemsDelays = [], savedAt = new Map(), closedAs = new Map(), landUnknown = new Set();
+let findAnswer = /** @type {any} */ (null), unknownNext = 0;
+const answersSent = [];
 let saves = 0;
 const byId = (id) => data.items.find((x) => x.id === id);
 let current = { layer: "current", stream: "all", open: "" };
@@ -37,6 +47,8 @@ const baseCtx = {
   badge: () => {}, refreshSidebar: async () => {},
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
+    if (path.startsWith("/api/places/needs/find")) return findAnswer ?? { found: false };
+    if (path.startsWith("/api/places/needs/items")) await wait(itemsDelays.shift() ?? 0);
     if (path.startsWith("/api/places/needs/items")) return /layer=(later|withdrawn)/.test(path) ? { ...clone(data), items: clone(setAside) }
       : /layer=/.test(path) ? { ...clone(data), items: [] } : clone(data);   // FYI, History and Your replies: none here
     if (path === "/api/places/needs/layer") {
@@ -51,10 +63,16 @@ const baseCtx = {
       return { ok: true, id: opts.body.id, record: { layer: opts.body.layer, ...(opts.body.layer === "later" ? { at: savedAt.get(opts.body.id) } : {}) } };
     }
     if (path.startsWith("/api/places/needs/answer")) {
+      answersSent.push(`${opts.body?.id}:${JSON.stringify(opts.body?.choices ?? {})}`);
       await wait(answerDelays.shift() ?? 0);
+      if (unknownNext > 0) { unknownNext--; return { ok: false, status: 0, outcome: "unknown", why: "This machine isn't answering." }; }
+      if (closedAs.has(opts.body?.id)) return { ok: false, status: 409, outcome: "changed", item: clone(closedAs.get(opts.body.id)) };
       const it = byId(opts.body?.id); if (!it) return { ok: false, why: "gone" };
       if (unknownFirst.delete(it.id)) return { ok: false, status: 0, outcome: "unknown", why: "This machine isn't answering." };
       const done = { ...clone(it), open: false, ask: { ...clone(it.ask), answers: opts.body?.choices ?? {}, recorded: { by: { kind: "you", address: "owner@external" }, at: new Date().toISOString(), choices: opts.body?.choices ?? null } } };
+      // Landed in Core, but its answer never came back: unknown here, and the item is closed with this answer (the list read, served from
+      // before, still has it for now).
+      if (landUnknown.delete(it.id)) { closedAs.set(it.id, done); return { ok: false, status: 0, outcome: "unknown", why: "This machine isn't answering." }; }
       data.items = data.items.filter((x) => x.id !== it.id);
       return { ok: true, outcome: "recorded", item: done, sentTo: "builder1@team" };
     }
@@ -271,6 +289,117 @@ window.harness.run = async () => {
     kept && !!line14 && /saved again or moved since/.test(line14.textContent ?? "") && !line14.querySelector("[data-unlater]") && setAside.some((i) => i.id === "qitem-us-a"),
     `kept ${kept}; ${line14?.textContent ?? "no line"}; still saved ${setAside.some((i) => i.id === "qitem-us-a")}`);
   data.items = []; setAside.length = 0;
+
+  scene();
+  // 15. Set aside on a team view (the next read still lists it), brought back elsewhere, then opened by its bare id.
+  keepInCurrent = true;
+  data.items = [card("qitem-lp-a", 1), card("qitem-lp-b", 2)];
+  try {
+    await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+    host().querySelector('[data-layer="later"][data-id="qitem-lp-a"]')?.click(); await wait(1200);
+    setAside.splice(0, setAside.length);   // brought back on another tab: in no Later now, still in the team's Current
+    findAnswer = { found: true, open: true, id: "qitem-lp-a" };
+    scene(); const g15 = went.length;
+    void open({ layer: "current", stream: "all", open: "qitem-lp-a" }); await wait(2500);
+    const rounds = went.slice(g15).filter((u) => decodeURIComponent(u).includes('"open":"qitem-lp-a"')).length;
+    check("a card set aside here, brought back elsewhere, opened by its bare id: the page settles", rounds <= 1, `went to it ${rounds} times`);
+  } finally { keepInCurrent = false; findAnswer = null; data.items = []; setAside.length = 0; }
+
+  scene();
+  // 16. The home card is in Saved for later; another machine's card with the same id is in Current.
+  data.items = [card("qitem-hx", 1, { machine: "studio2" })]; setAside.length = 0; setAside.push(card("qitem-hx", 2));
+  { const g16 = went.length;
+    await open({ layer: "current", stream: "all", open: "qitem-hx" }); await wait(1500);
+    check("a home card's link opens the home card (in Saved for later), never another machine's card with the same id",
+      current.layer === "later" && current.open === "qitem-hx", `now ${current.layer} ${current.open}; went ${went.slice(g16).map(decodeURIComponent).join(" | ")}`); }
+  data.items = []; setAside.length = 0;
+
+  scene();
+  // 17. Later on A in Current [A, B, C]; Saved for later looked at; back in Current.
+  data.items = [card("qitem-sv-a", 1), card("qitem-sv-b", 2), card("qitem-sv-c", 3)];
+  await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+  host().querySelector('[data-layer="later"][data-id="qitem-sv-a"]')?.click(); await wait(1200);
+  const at17a = host().querySelector('[data-line-for="qitem-sv-a"]')?.nextElementSibling?.querySelector?.(".hd[data-open]")?.getAttribute("data-open") ?? "none";
+  await open({ layer: "later", stream: "all", open: "" }); await wait(800);
+  await open({ layer: "current", stream: "all", open: "" }); await wait(800);
+  const line17 = host().querySelector('[data-line-for="qitem-sv-a"]');
+  const at17 = line17?.nextElementSibling?.querySelector?.(".hd[data-open]")?.getAttribute("data-open") ?? "none";
+  check("Saved for later looked at, then Current again: the saved card's line is still where it was, before the next card",
+    at17 === "qitem-sv-b", `before ${at17a}; now ${at17}; drawn ${[...host().querySelectorAll(".hd[data-open], [data-line-for]")].map((e) => e.getAttribute("data-open") ?? `line:${e.getAttribute("data-line-for")}`).join(",")}`);
+  data.items = []; setAside.length = 0;
+
+  scene();
+  // 18. A card opened; another card clicked (the page enters again, the address still Needs you's); then Needs you is left while that
+  // page's first read runs. A new visit to the first card scrolls it into view.
+  data.items = Array.from({ length: 9 }, (_, n) => card(`qitem-fr-${n + 1}`, n + 1));
+  const path0 = location.pathname + location.search;
+  hrefBase = "/needs-elsewhere";
+  try {
+    history.replaceState(null, "", "/needs-elsewhere");   // on Needs you's own address, as the shell is while its views are open
+    await open({ layer: "current", stream: "all", open: "qitem-fr-9" }); await wait(800);
+    itemsDelays.push(1500); scene();
+    void open({ layer: "current", stream: "all", open: "qitem-fr-2" }); await wait(300);   // its first read is still running
+    history.replaceState(null, "", path0); ctrl?.abort();   // left for another place
+    await wait(3500); vm().scrollTop = 0; await wait(100);
+    scene(); await open({ layer: "current", stream: "all", open: "qitem-fr-9" }); await wait(800);
+    const t = top(head("qitem-fr-9"));
+    check("left Needs you while a page's first read ran: a card opened before, opened on a new visit, is in view", t >= 0 && t < vm().clientHeight, `now ${t} of ${vm().clientHeight}`);
+  } finally { hrefBase = ""; itemsDelays.length = 0; history.replaceState(null, "", path0); }
+  data.items = [];
+
+  // 19. Grouped by workstream: drawn A1, A2 | B1; the list's own order is A1, B1, A2. L, then A, on A1.
+  for (const k of ["l", "a"]) {
+    scene();
+    data.workstreams = [{ id: "wa", name: "Alpha" }, { id: "wb", name: "Beta" }];
+    data.items = [card(`qitem-gk${k}-a1`, 1, { workstream: "wa" }), card(`qitem-gk${k}-b1`, 2, { workstream: "wb" }), card(`qitem-gk${k}-a2`, 3, { workstream: "wa" })];
+    await open({ layer: "current", stream: "all", open: `qitem-gk${k}-a1` }); await wait(800);
+    head(`qitem-gk${k}-a1`)?.focus(); head(`qitem-gk${k}-a1`)?.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+    await wait(answerTiming.undoMs + 1500);
+    check(`grouped: ${k.toUpperCase()} on a card opens the next card as drawn, in its own group`, current.open === `qitem-gk${k}-a2`, `open ${current.open}`);
+    data.workstreams = []; data.items = []; setAside.length = 0;
+  }
+
+  scene();
+  // 20a. Set aside on a team view, then changed in Core after the save: a fresh look, so it's in Current again.
+  keepInCurrent = true;
+  data.items = [card("qitem-fl-a", 1, { updatedAt: "2026-11-01T00:00:00.000Z" }), card("qitem-fl-b", 2)];
+  try {
+    await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+    host().querySelector('[data-layer="later"][data-id="qitem-fl-a"]')?.click(); await wait(1200);
+    const hidden = !head("qitem-fl-a");
+    byId("qitem-fl-a").updatedAt = "2027-01-01T00:00:00.000Z";
+    scene(); await open({ layer: "current", stream: "all", open: "" }); await wait(800);
+    check("a card set aside, then changed in Core: it's in Current again on the next read", hidden && !!head("qitem-fl-a"), `hidden after Later ${hidden}; shown now ${!!head("qitem-fl-a")}`);
+  } finally { keepInCurrent = false; data.items = []; setAside.length = 0; }
+
+  scene();
+  // 20b. Set aside (the next read leaves it out), then brought back on another tab: in Current again.
+  data.items = [card("qitem-xt-a", 1), card("qitem-xt-b", 2)];
+  await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+  host().querySelector('[data-layer="later"][data-id="qitem-xt-a"]')?.click(); await wait(1200);
+  scene(); await open({ layer: "current", stream: "all", open: "" }); await wait(800);   // a read without it
+  { const back = setAside.find((i) => i.id === "qitem-xt-a"); setAside.splice(setAside.indexOf(back), 1); data.items.push(back); }   // brought back elsewhere
+  scene(); await open({ layer: "current", stream: "all", open: "" }); await wait(800);
+  check("a card set aside, then brought back on another tab: it's in Current again on the next read", !!head("qitem-xt-a"), `shown ${!!head("qitem-xt-a")}`);
+  data.items = []; setAside.length = 0;
+
+  scene();
+  // 21. A lands but comes back unknown; Decide (Blue) is still being sent when A's check comes due, and comes back unknown; Check.
+  data.items = [card("qitem-la-a", 1), card("qitem-la-b", 2)];
+  landUnknown.add("qitem-la-a"); answerTiming.recheckMs = 600; answerDelays.push(0, 2000);
+  try {
+    await open({ layer: "current", stream: "all", open: "qitem-la-a" }); await wait(600);
+    head("qitem-la-a")?.focus(); head("qitem-la-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    await wait(answerTiming.undoMs + 150);   // A sent (Green), landed, unknown here
+    unknownNext = 1;   // Decide's answer won't come back either
+    const picked = host().querySelector('[data-opt="qitem-la-a"][data-q="q1"][data-o="b"]'); picked?.click(); await wait(200);
+    host().querySelector('[data-decide="qitem-la-a"]')?.click(); await wait(2600);
+    data.items = data.items.filter((x) => x.id !== "qitem-la-a");   // the list catches up: it's closed
+    host().querySelector('[data-check="qitem-la-a"]')?.click(); await wait(1200);
+    const text = host().textContent ?? "";
+    check("A landed, then Decide unknown too: Check finds A's answer and says it, never 'wasn't sent'",
+      !/wasn.t sent/.test(text) && /Already answered/.test(text) && /Green/.test(text), `picked ${!!picked}; sent ${answersSent.filter((x) => x.startsWith("qitem-la-a")).join(" ")}; ${text.replace(/\s+/g, " ").slice(0, 300)}`);
+  } finally { answerTiming.recheckMs = recheck0; answerDelays.length = 0; unknownNext = 0; closedAs.clear(); landUnknown.clear(); data.items = []; }
   return out;
 };
 window.harnessReady = true;
