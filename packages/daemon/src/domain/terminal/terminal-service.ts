@@ -1,5 +1,5 @@
 import type { ScopeViewError } from "./scope-task-terminal-view.js";
-import { pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
+import { tileAttachArgv } from "./tile-attach.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, tmuxViewerCloseArgs, TMUX_VIEWER_OPTION_SNAPSHOT, TMUX_VIEWER_KEPT } from "./tmux-viewer-guard.js";
 import type { ViewerKey, ViewerResult } from "./herdr-viewer.js";
@@ -219,9 +219,8 @@ export interface CloseAllResult {
 export type BulkSeatRow = LiveSeatRow & { host?: string | null };
 
 export interface TerminalServiceDeps {
-  /** terminal.sizing: "lease" (default) pins a Herdr view's writable tiles for the terminal service; "latest" attaches them as plain
-   *  tmux clients under tmux's own latest-client rule (kept so the two can be compared). */
-  tileSizing?: () => "lease" | "latest";
+  /** A window an earlier release's Herdr tile left pinned gets its own sizing back (tile-attach.ts unpinTileWindow), by tmux session. */
+  unpinTileWindow?(tmuxSession: string): Promise<unknown>;
   eventBus?: Pick<EventBus, "subscribe">;
   followingStatePath?: string;
   /** Resolve a provider name to its adapter, or null for an unknown name. */
@@ -400,9 +399,19 @@ export class TerminalService {
   private readonly rigViewers: RigViewerLedger;
 
   private unsubscribeScope?: () => void;
-  /** Whether this provider's writable tiles pin their seat for the terminal service: only under terminal.sizing "lease" (the default). */
-  private pinsTiles(provider?: { pinsWritableSeats?: boolean } | null): boolean {
-    return !!provider?.pinsWritableSeats && (this.deps.tileSizing?.() ?? "lease") === "lease";
+  /** Seats whose window was checked for an earlier tile's pin in this daemon's lifetime. */
+  private readonly tilePinsChecked = new Set<string>();
+  /** Before writable tiles open: a window an earlier release's Herdr tile left pinned (manual, with nobody holding it) gets its own
+   *  sizing back, once per seat per daemon lifetime. Tiles attach plain now, so tmux sizes it to them. */
+  private async releaseTilePins(composed: ComposedView): Promise<void> {
+    if (!this.deps.unpinTileWindow) return;
+    for (const pane of composed.opened) {
+      const argv = pane.attachArgv;
+      const session = !pane.readOnly && argv?.[3] === "openrig-tile" ? argv[4] : undefined;
+      if (!session || this.tilePinsChecked.has(session)) continue;
+      this.tilePinsChecked.add(session);
+      await this.deps.unpinTileWindow(session).catch(() => {});
+    }
   }
 
   constructor(private readonly deps: TerminalServiceDeps) {
@@ -457,6 +466,7 @@ export class TerminalService {
       if (!("code" in current)) composed = { ...current, opened: current.opened.map(p => this.viewerPane(p, selected.provider)) };
       else membershipError = `${current.code}: ${current.error}${/^(slice|mission):/.test(selector.view) ? ` Refresh or reopen the ${selector.view.split(":")[0]} under its current unambiguous key.` : ""}`;
     } catch { /* Unreadable membership is supplied as unknown, never empty. */ }
+    if (composed) await this.releaseTilePins(composed);
     const plan = composed && this.planId(selected.name, composed, selected.session);
     const stillCurrent = async () => {
       if (!composed?.task?.complete || !plan) return false;
@@ -550,6 +560,7 @@ export class TerminalService {
         absent: composedView.absent, degraded: composedView.degraded, notes,
       };
     }
+    await this.releaseTilePins(composedView);
     const tracked = await this.openTrackedHerdr(provider, composedView, planId, req.reuseLive, rigViewer, true);
     const result = tracked.result;
     notes.push(...tracked.extraNotes);
@@ -622,7 +633,6 @@ export class TerminalService {
       localTmux: await this.resolveLocalTmux(),
       localTmuxServer: this.getTmuxServerArgs(),
       localTmuxServerMode: daemonTmuxServerInfo()?.mode,
-      ...(this.pinsTiles(provider) ? { pinWritableSeats: true } : {}),
       ...(viewportColumns !== undefined ? { viewportColumns } : {}),
     });
     composed.rigName = identity.name;
@@ -641,7 +651,7 @@ export class TerminalService {
     const resolved = await this.resolveView(view);
     if ("code" in resolved) return resolved;
     const rigViewer = resolved.rigViewer === true;
-    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(this.pinsTiles(provider) ? { pinWritableSeats: true } : {}) });
+    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode });
     if (resolved.rigName !== undefined) composed.rigName = resolved.rigName;
     const saved = view.startsWith("saved:") ? this.deps.viewsStore.get(view.slice(6))
       : !/^(qitem|mission|slice|pod|seat|rig):/.test(view) ? this.deps.viewsStore.get(view) : null;
@@ -1056,8 +1066,8 @@ export class TerminalService {
   private viewerPane(pane: import("./terminal-provider.js").ComposedPane, provider: TileProvider) {
     const original = pane.attachArgv;
     if (!original) return pane;
-    const attachArgv = this.pinsTiles(provider) ? pinnedTileAttachArgv(original[5]!, original.slice(6), original[4]!)
-      : tileAttachArgv(original[5]!, original.slice(6), original[4]!, false);
+    // Writable tiles attach plain under either terminal.sizing: tmux sizes the window whenever no Studio fit holds it.
+    const attachArgv = tileAttachArgv(original[5]!, original.slice(6), original[4]!, false);
     return { ...pane, readOnly: false, attachArgv, paneCommand: attachArgv.map(shellQuote).join(" ") };
   }
 

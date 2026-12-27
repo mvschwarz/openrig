@@ -57,6 +57,8 @@ describe("TmuxOptionDefaultsApplier", () => {
     expect(sessionKeys).not.toContain("set-clipboard");
     expect(sessionKeys).not.toContain("copy-command");
     expect(setServerOption).toHaveBeenCalledWith("set-clipboard", "on");
+    // focus-events: a terminal's focus reaches tmux, so the window follows the focused client (and a focused tile takes a held fit back).
+    expect(setServerOption).toHaveBeenCalledWith("focus-events", "on");
   });
 
   it("sets status on when the config reader returns statusBar=true (future-launches read at apply)", async () => {

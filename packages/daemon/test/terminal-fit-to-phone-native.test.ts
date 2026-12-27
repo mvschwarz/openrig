@@ -176,24 +176,61 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       expect(await record("fit-manual")).toBe("");
     } finally { await b.dispose(); }
   });
-  it("a window a Herdr tile pinned (manual, with the tile's size record) takes a fit, and the give-back puts the tile's pin and size back", async () => {
-    // Whoever is typing sets the size, Herdr tiles included: a tile's own pin is no longer a wall to a fit.
+  it("a window an earlier Herdr tile pinned gets its own sizing back when Studio opens it: never left manual with nobody holding it", async () => {
+    // Herdr tiles no longer pin (tmux's own rule sizes the window whenever no fit holds it). A window an earlier tile pinned (manual, with
+    // the tile's size record) stayed manual after every viewer left, through a daemon restart and a switch to "latest".
     await nativeSession("fit-tile");
-    await tmux("set-option", "-w", "-t", "=fit-tile:", "@openrig-pin-width", "150");
-    await tmux("set-option", "-w", "-t", "=fit-tile:", "@openrig-pin-height", "45");
+    await tmux("set-option", "-w", "-t", "=fit-tile:", "@openrig-pin-width", "100");
+    await tmux("set-option", "-w", "-t", "=fit-tile:", "@openrig-pin-height", "30");
     await tmux("set-option", "-w", "-t", "=fit-tile:", "window-size", "manual");
-    await tmux("resize-window", "-t", "=fit-tile:", "-x", "150", "-y", "45");
+    await tmux("resize-window", "-t", "=fit-tile:", "-x", "100", "-y", "30");
     const b = broker("fit-tile"), phone = viewer();
     try {
       await b.attach(phone.sub);
+      await until(async () => (await ownSizing("=fit-tile:")) === "");
+      expect(await tmux("show-options", "-q", "-w", "-v", "-t", "=fit-tile:", "@openrig-pin-width")).toBe("");
+      expect(await tmux("show-options", "-q", "-w", "-v", "-t", "=fit-tile:", "@openrig-pin-height")).toBe("");
+      await until(async () => (await size("fit-tile")) === "150x45");   // the attached client sizes it again
       expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
-      expect(await size("fit-tile")).toBe("46x30");
-      expect(phone.last()).toEqual({ holder: "an iPhone", you: true });
       expect(await b.releaseFit(phone.sub, "released")).toBe(true);
-      expect(await size("fit-tile")).toBe("150x45");
-      expect(await ownSizing("=fit-tile:")).toBe("manual");
-      expect(await tmux("show-options", "-q", "-w", "-v", "-t", "=fit-tile:", "@openrig-pin-width")).toBe("150");
-      expect(await record("fit-tile")).toBe("");
+      expect(await ownSizing("=fit-tile:")).toBe("");
+      await until(async () => (await size("fit-tile")) === "150x45");
+    } finally { await b.dispose(); }
+  });
+
+  it("a person's own fixed window and a window another pin holds keep their sizing: only an earlier tile's pin is cleared", async () => {
+    const { unpinTileWindow } = await import("../src/domain/terminal/tile-attach.js");
+    const adapter = new TmuxAdapter(exec);
+    await tmux("new-session", "-d", "-s", "fit-own", "-x", "90", "-y", "30");
+    await tmux("set-option", "-w", "-t", "=fit-own:", "window-size", "manual");
+    expect(await unpinTileWindow(adapter, "fit-own")).toBe(false);
+    expect(await ownSizing("=fit-own:")).toBe("manual");
+    await tmux("new-session", "-d", "-s", "fit-held", "-x", "90", "-y", "30");
+    await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-pin-width", "90");
+    await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-pin-height", "30");
+    await tmux("set-option", "-w", "-t", "=fit-held:", "window-size", "manual");
+    await tmux("set-option", "-w", "-t", "=fit-held:", "@openrig-window-size-prior", `manual ${process.pid}.999999`);
+    expect(await unpinTileWindow(adapter, "fit-held")).toBe(false);
+    expect(await ownSizing("=fit-held:")).toBe("manual");
+  });
+
+  /** The sizes a window passed through, as tmux resized it (its window-resized hook, appended to a file). */
+  async function sizeLog(name: string): Promise<() => Promise<string[]>> {
+    const file = `${(await import("node:os")).tmpdir()}/openrig-fit-sizes-${SOCK}-${name}`;
+    await exec(`rm -f '${file}'`);
+    await tmux("set-hook", "-w", "-t", `=${name}:`, "window-resized", `run-shell "echo #{window_width}x#{window_height} >> '${file}'"`);
+    return async () => (await exec(`cat '${file}' 2>/dev/null || true`)).split("\n").filter(Boolean);
+  }
+
+  it("a fit goes straight to the phone's size: never tmux's default size on the way", async () => {
+    await nativeSession("fit-flash");
+    const sizes = await sizeLog("fit-flash");
+    const b = broker("fit-flash"), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
+      await until(async () => (await sizes()).includes("46x30"));
+      expect([...new Set(await sizes())]).toEqual(["46x30"]);   // nothing in between (tmux's default size, the session's own)
     } finally { await b.dispose(); }
   });
 
@@ -222,6 +259,23 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       await until(async () => (await size("fit-take")) === "150x44");
       expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
       expect(await size("fit-take")).toBe("46x30");
+      expect(phone.last()).toEqual({ holder: "an iPhone", you: true });
+    } finally { await b.dispose(); }
+  });
+
+  it.skipIf(!linuxScript)("under the lease, the holder typing after a native client keeps the size: only typing after the holder's own takes it", async () => {
+    await tmux("new-session", "-d", "-s", "fit-race", "-x", "120", "-y", "40");
+    const tty = ptyClient("fit-race");
+    await until(async () => (await size("fit-race")) === "150x44");
+    const b = broker("fit-race", { livenessMs: 1500 }), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "an iPhone")).toBe(true);
+      await sleep(1100);
+      tty.stdin!.write("x"); await sleep(300);
+      await b.input({ type: "text", text: "" }, phone.sub).catch(() => {});   // the phone types after the desk, before the next tick
+      await sleep(2200);
+      expect(await size("fit-race")).toBe("46x30");
       expect(phone.last()).toEqual({ holder: "an iPhone", you: true });
     } finally { await b.dispose(); }
   });

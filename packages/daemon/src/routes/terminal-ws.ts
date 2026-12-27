@@ -332,6 +332,10 @@ export function registerTerminalWs(
             sub.refused = (why: string) => {
               try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "input", sent: false, why }))); } catch { /* closed socket */ }
             };
+            // Where this viewer's scroll-back landed (lines above the live bottom, and whether that's the top of the history).
+            sub.scrolled = (offset: number, top: boolean) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "scroll", offset, top }))); } catch { /* closed socket */ }
+            };
           }
           subscriber = sub;
           let b: TerminalSessionBroker;

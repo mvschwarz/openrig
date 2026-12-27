@@ -1123,6 +1123,22 @@ describe("terminal snapshot styling (#2598)", () => {
 // painted a static history window and SKIPPED by the live fanout until it returns to
 // the bottom (offset 0), where it repaints the live screen and rejoins the fanout.
 describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", () => {
+  it("a geometry viewer hears where its scroll-back landed: the offset, or less at the top of the history; 0 back at live", async () => {
+    const BUF = Array.from({ length: 20 }, (_, i) => `L${i + 1}`);
+    const ROWS = 3;
+    const capturePaneContent = vi.fn(async (_n: string, n: number) => BUF.slice(BUF.length - Math.min(BUF.length, n + ROWS)).join("\n"));
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ capturePaneContent, capturePaneScreen: async () => "L18\nL19\nL20" }), { pollMs: 10, rows: ROWS }));
+    const heard: Array<[number, boolean]> = [];
+    const a = { ...makeSub(), geometry: () => {}, scrolled: (o: number, top: boolean) => { heard.push([o, top]); } };
+    await broker.attach(a);
+    await broker.scroll(a, 5);
+    expect(heard.at(-1)).toEqual([5, false]);
+    await broker.scroll(a, 1000);   // past the top: the window starts at L1, which is 17 lines above the live bottom
+    expect(heard.at(-1)).toEqual([17, true]);
+    await broker.scroll(a, 0);
+    expect(heard.at(-1)).toEqual([0, false]);
+  });
+
   it("scroll(offset>0) paints a BOTTOM-anchored tmux history window (offset lines up) to ONLY that subscriber", async () => {
     // Model REAL tmux: `capture-pane -p -S -N` returns a buffer that ENDS at the live
     // bottom and contains ~N lines of history ABOVE the visible screen PLUS the screen
@@ -1840,5 +1856,58 @@ describe("pane size for a viewer that asked (geometry)", () => {
     await back;
     expect(sized.order.length).toBe(told);
     expect(sized.sizes).toEqual([[80, 24]]);
+  });
+});
+
+describe("a fit's sizes: nothing in between (each size costs the agent a redraw)", () => {
+  /** A window @1 with its options, the resizes and pin writes in order, and the clients tmux lists for the session. */
+  function windowTmux(clients: Array<{ name: string; focused: boolean; activity: number; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }>) {
+    const opts = new Map<string, string>(); let size: string | null = null;
+    const events: string[] = [];
+    const tmux = makeTmux({
+      readWindow: async (_t: string, o: string) => ({ id: "@1", userOption: opts.get(o) ?? "" }),
+      getWindowLocalOption: async (_t: string, o: string) => (o === "window-size" ? size : null),
+      setWindowOption: async (_t: string, o: string, v: string) => { if (o === "window-size") { size = v; events.push(`window-size ${v}`); } else opts.set(o, v); return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, o: string, v: string | null) => { if (o === "window-size") { size = v; events.push(`window-size ${v ?? "unset"}`); } else if (v === null) opts.delete(o); else opts.set(o, v); return { ok: true as const }; },
+      resizeWindow: async (_w: string, c: number, r: number) => { events.push(`resize ${c}x${r}`); return { ok: true as const }; },
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 150, height: 45 }),
+      listSizingClients: async () => clients,
+    } as Partial<BrokerTmux>);
+    return { tmux, events };
+  }
+  const desk = { name: "/dev/pts/1", focused: false, activity: 0, width: 110, height: 35, control: false, readonly: false, ignoreSize: false };
+
+  it("a fit resizes the window before it fixes it, so the agent never sees tmux's default size on the way", async () => {
+    const { tmux, events } = windowTmux([desk]);
+    const b = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10 }));
+    const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
+    await b.attach(phone);
+    expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
+    expect(events.indexOf("resize 46x30")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("resize 46x30")).toBeLessThan(events.indexOf("window-size manual"));
+  });
+
+  it("the give-back leaves the window to an attached client that sizes it: no resize to the size from before the fit", async () => {
+    const { tmux, events } = windowTmux([desk]);
+    const b = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10 }));
+    const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
+    await b.attach(phone);
+    expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
+    events.length = 0;
+    expect(await b.releaseFit(phone, "released")).toBe(true);
+    expect(events).toEqual(["window-size unset"]);
+  });
+
+  it("with no client that sizes it (none, or only ignore-size ones), the give-back still puts the size from before the fit back", async () => {
+    for (const clients of [[], [{ ...desk, ignoreSize: true }], [{ ...desk, readonly: true }]]) {
+      const { tmux, events } = windowTmux(clients);
+      const b = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10 }));
+      const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
+      await b.attach(phone);
+      expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
+      events.length = 0;
+      expect(await b.releaseFit(phone, "released")).toBe(true);
+      expect(events).toEqual(["resize 150x45", "window-size unset"]);
+    }
   });
 });

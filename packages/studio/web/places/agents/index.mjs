@@ -27,6 +27,7 @@ import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME
 import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
 import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } from "./term-keys.mjs";
 import { FIT_WORDS, fitLease, fitSize, typingTakes, deviceLabel, fitFont } from "./term-fit-phone.mjs";
+import { SCROLL_WORDS, scrollBack, scrollGestures } from "./term-scroll.mjs";
 import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
@@ -1277,8 +1278,13 @@ export async function useWebgl(term, store, signal, then) {
   if (!Addon || signal.aborted) return false;
   try {
     const gl = new Addon();
-    gl.onContextLoss(() => { try { gl.dispose(); } catch { /* already gone */ } then(); });
+    // The browser's own event, at once: the addon waits about 3 s for the context to come back first, and the canvas is a white box with a
+    // broken-image icon meanwhile (an iPhone coming back from the background).
+    let gone = false;
+    const drop = () => { if (gone) return; gone = true; try { gl.dispose(); } catch { /* already gone */ } then(); };
+    gl.onContextLoss(drop);
     term.loadAddon(gl);
+    term.element?.addEventListener("webglcontextlost", drop, { capture: true, once: true, signal });
     signal.addEventListener("abort", () => { try { gl.dispose(); } catch { /* the terminal went first */ } }, { once: true });
   } catch { return false; }
   then();
@@ -1444,7 +1450,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div><div id="tback" class="twatch" role="status" style="top:12px;bottom:auto" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${
     // Type on a phone: Esc, Tab, the arrows, Ctrl-C, Enter and 1-4, which its keyboard lacks (./term-keys.mjs). Never in Watch.
     mode === "type" && r.ws ? keyRowTpl() : nothing}${mode === "type" && r.ws && !paired ? html`<form id="tcompose" class="row v2a-compose" style="gap:6px;align-items:flex-end" aria-label=${COMPOSER_WORDS.label}><textarea id="tcbox" rows="1" style="flex:1;min-height:40px;font-size:16px" placeholder=${COMPOSER_WORDS.placeholder} data-compose-box></textarea><label class="or-btn small" data-compose-picture>${COMPOSER_WORDS.picture}<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="tcfile"></label><button class="or-btn small primary" type="submit" data-compose-send>${COMPOSER_WORDS.send}</button></form><p id="tcsaid" class="lab lab2" role="status" style="margin:4px 0 0"></p>` : nothing}</div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
@@ -1470,7 +1476,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const ratio = charRatio(MONO); let rowRatio = 1.2;
     const fitOf = (cols, rows) => fitTerminal({ width: tv.clientWidth, cols, ratio, height: tv.clientHeight, rows, rowRatio });
     const term = new Terminal({ cols: size.cols, rows: size.rows, disableStdin: mode !== "type", convertEol: false, cursorBlink: mode === "type", cursorStyle: "block",
-      scrollback: 5000, fontFamily: MONO, fontSize: fitOf(size.cols, size.rows).font, lineHeight: 1, theme: TERM_THEME });
+      // No local history: scrolling back reads the pane's own (./term-scroll.mjs), and a local one only put a scrollbar beside the screen.
+      scrollback: 0, fontFamily: MONO, fontSize: fitOf(size.cols, size.rows).font, lineHeight: 1, theme: TERM_THEME });
     term.open(tv);
     // Watch takes no input: a key that would type, or a paste, says so in the box with Type one click away, and nothing is sent
     // (./watch-hint.mjs). Only here, where this Studio can type at all.
@@ -1553,7 +1560,16 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const keysRow = typing ? el.querySelector("[data-term-keys]") : null;
     let quietTried = false;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
     let composerHeld = (/** @type {string} */ _why) => {};   // the composer (below) sets this: Core held its words back
-    const conn = termConnection({
+    // Scrolling back (./term-scroll.mjs): the wheel or a swipe moves this viewer through the pane's history; a bar says so, with Back to live.
+    const tback = el.querySelector("#tback");
+    const back = scrollBack({ send: (f) => conn?.send(f), onChange: (offset) => {
+      if (signal.aborted || !tback) return;
+      tback.hidden = offset === 0;
+      if (offset) render(html`<span>${SCROLL_WORDS.back}</span><button class="or-btn small" type="button" data-term-live @click=${() => back.live()}>${SCROLL_WORDS.live}</button>`, tback);
+    } });
+    scrollGestures(tv, back, () => (screenH() / term.rows) || 16, () => term.rows, signal);
+    /** @type {any} */ let conn = null;
+    conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
       // Every socket asks for geometry now: a local terminal follows a fit's size at once too, and hears who holds Fit to my phone.
@@ -1562,8 +1578,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       onFit: (f) => { if (!signal.aborted) drawFit(f); },
       // Core held the composer's words back: a menu was on the screen before the agent's state said so.
       onRefused: (why) => { if (!signal.aborted) composerHeld(why); },
+      onScroll: (where) => { if (!signal.aborted) back.heard(where); },
       // Whoever is typing sets the size: typing here takes it (takeSize, below).
-      onInput: () => { if (!signal.aborted) takeSize(); },
+      onInput: () => { if (!signal.aborted) { back.live(); takeSize(); } },   // typing goes back to live first, as a terminal does
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
         open = s === "open"; live();
@@ -1673,6 +1690,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waitingWords(a.name)); return; }
         const frames = sendFrames(box.value, { pictureWaiting });
         if (!frames.length) { sayC(COMPOSER_WORDS.empty); return; }
+        back.live();   // the words go, and this view goes back to live to see them land
         for (const f of frames) conn.send(f);
         lastSent = { words: box.value, picture: pictureWaiting };
         pictureWaiting = false; box.value = ""; sayC("");

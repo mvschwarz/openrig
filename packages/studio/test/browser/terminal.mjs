@@ -234,6 +234,37 @@ window.harness.run = async () => {
     hasGl ? !!glScreen?.querySelector("canvas") : !!main().querySelector(".xterm-rows"), JSON.stringify({ hasGl }));
   check("and the drawn screen fits its box", !!glScreen && !!glBox && glScreen.getBoundingClientRect().height <= glBox.getBoundingClientRect().height + 1,
     JSON.stringify({ screen: glScreen?.getBoundingClientRect().height, box: glBox?.getBoundingClientRect().height }));
+  if (hasGl) {
+    // A lost context (an iPhone back from the background) goes to the DOM renderer at once: never a white box while the addon waits ~3 s.
+    const canvas = main().querySelector(".xterm-screen canvas");
+    canvas?.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+    await sleep(300);
+    check("a lost WebGL context drops to the DOM renderer at once", !main().querySelector(".xterm-screen canvas") && !!main().querySelector(".xterm-rows"), main().querySelector(".xterm-screen")?.innerHTML.slice(0, 200));
+  }
+  // 13. Scrolling back through history: the wheel asks Core for this viewer's place in the pane's history (a scroll frame, the latest
+  // ask only), a bar says it's looking back with Back to live, Core's answer at the top of the history stops the count, and Back to live
+  // or a key goes back to the bottom. xterm keeps no history of its own (no scrollbar beside the screen).
+  store.set("termRenderer", "dom"); store.set("termMode", "type");
+  await open({ geometry: { cols: 80, rows: 24 }, width: 900, height: 700, stream: ["line one\r\n"] });
+  await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
+  const tvBox = main().querySelector("#tv"), backBar = () => main().querySelector("#tback");
+  const scrollsSent = () => frames().filter((f) => f.type === "scroll");
+  const wheel = (deltaY) => tvBox?.dispatchEvent(new WheelEvent("wheel", { deltaY, deltaMode: 1, bubbles: true, cancelable: true }));
+  check("no local history: xterm's scrollback is off", !main().querySelector(".xterm-scrollable-element > .scrollbar.visible"), "");
+  wheel(-3); wheel(-2); await until(() => scrollsSent().length, 1000); await sleep(150);
+  check("the wheel up asks once for this viewer's place: 5 lines above the live bottom", scrollsSent().length === 1 && scrollsSent()[0].offset === 5, JSON.stringify(scrollsSent()));
+  check("a bar says it's looking back, with Back to live", !backBar()?.hidden && /looking back/.test(backBar()?.textContent ?? "") && !!backBar()?.querySelector("[data-term-live]"), backBar()?.outerHTML);
+  FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "scroll", offset: 3, top: true })).buffer });
+  await sleep(50); wheel(-4); await sleep(200);
+  check("at the top of the history (Core's answer), more wheel up asks nothing", scrollsSent().length === 1, JSON.stringify(scrollsSent()));
+  wheel(2); await until(() => scrollsSent().length === 2, 1000);
+  check("wheel down moves toward live", scrollsSent().at(-1)?.offset === 1, JSON.stringify(scrollsSent()));
+  backBar()?.querySelector("[data-term-live]")?.click(); await sleep(50);
+  check("Back to live: offset 0 at once, and the bar goes", scrollsSent().at(-1)?.offset === 0 && !!backBar()?.hidden, JSON.stringify(scrollsSent()));
+  wheel(-6); await until(() => scrollsSent().at(-1)?.offset === 6, 1000);
+  typeIn("x"); await sleep(50);
+  check("a key goes back to live first, as a terminal does", scrollsSent().at(-1)?.offset === 0 && frames().some((f) => f.type === "keys" && f.keys?.[0] === "x"), JSON.stringify(frames().slice(-3)));
+  store.set("termMode", "watch");
   store.set("termRenderer", "dom");
   ctrl?.abort(); main().replaceChildren();
   return out;

@@ -10,7 +10,7 @@ import nodePath from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
-import { pinnedTileAttachArgv, SEAT_PIN_HEIGHT_OPTION, SEAT_PIN_WIDTH_OPTION, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
+import { earlierTileAttachment, pinnedTileAttachArgv, SEAT_PIN_HEIGHT_OPTION, SEAT_PIN_WIDTH_OPTION, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { WINDOW_SIZE_PRIOR_OPTION } from "../src/terminal/window-pin.js";
 import { composeView, type ViewMemberInput } from "../src/domain/terminal/view-composer.js";
@@ -353,8 +353,8 @@ describe("which tiles pin their seat", () => {
     }
   }
 
-  it.each([["herdr", true], ["cmux", undefined]] as const)("the service composes %s's tiles by the provider's own choice, and the preview's plan matches the open", async (name, pins) => {
-    const provider = new Recording(name, pins);
+  it.each([["herdr", true], ["cmux", undefined]] as const)("the service composes %s's tiles plain (the provider asks to pin: %s), and the preview's plan matches the open", async (name, asks) => {
+    const provider = new Recording(name, asks);
     const rows = [{ canonicalSessionName: "a@r", attachmentType: "tmux" as const, tmuxSession: "a@r", rigName: "r", logicalId: "pod.a" }];
     const svc = new TerminalService({
       resolveProvider: (n: string) => (n === name ? provider : null), viewsStore: { get: () => null, list: () => [] },
@@ -365,23 +365,31 @@ describe("which tiles pin their seat", () => {
     const res = await svc.openView({ view: "rig:r", provider: name, expectedPlan: preview.planId });
     expect(res.code).toBeUndefined();
     const argv = provider.last!.opened[0]!.attachArgv!;
-    expect(argv).toEqual(pins ? pinnedTileAttachArgv(argv[5]!, argv.slice(6), "a@r") : tileAttachArgv(argv[5]!, argv.slice(6), "a@r", false));
+    expect(argv).toEqual(tileAttachArgv(argv[5]!, argv.slice(6), "a@r", false));
   });
 
-  it.each([["lease", true], ["latest", false]] as const)("under terminal.sizing %s, a pinning provider's writable tiles pin: %s", async (sizing, pins) => {
+  it("opening a view clears an earlier tile's pin on each writable seat's window, once per seat in the daemon's lifetime", async () => {
     const provider = new Recording("herdr", true);
     const rows = [{ canonicalSessionName: "a@r", attachmentType: "tmux" as const, tmuxSession: "a@r", rigName: "r", logicalId: "pod.a" }];
+    const unpinned: string[] = [];
     const svc = new TerminalService({
-      tileSizing: () => sizing,
+      unpinTileWindow: async (session: string) => { unpinned.push(session); return true; },
       resolveProvider: (n: string) => (n === "herdr" ? provider : null), viewsStore: { get: () => null, list: () => [] },
       listRigSeats: (r: string) => (r === "r" ? rows : null), listPodSeats: () => null, listRigNames: () => ["r"],
       resolveHost: () => null, hasSession: () => true, resolveLocalTmux: () => "/usr/bin/tmux",
     } as TerminalServiceDeps);
-    const preview = await svc.previewView({ view: "rig:r", provider: "herdr" }) as { planId: string };
-    const res = await svc.openView({ view: "rig:r", provider: "herdr", expectedPlan: preview.planId });
-    expect(res.code).toBeUndefined();
-    const argv = provider.last!.opened[0]!.attachArgv!;
-    expect(argv).toEqual(pins ? pinnedTileAttachArgv(argv[5]!, argv.slice(6), "a@r") : tileAttachArgv(argv[5]!, argv.slice(6), "a@r", false));
+    for (let i = 0; i < 2; i++) {
+      const preview = await svc.previewView({ view: "rig:r", provider: "herdr" }) as { planId: string };
+      expect(unpinned).toEqual(i === 0 ? [] : ["a@r"]);   // a preview changes nothing
+      expect((await svc.openView({ view: "rig:r", provider: "herdr", expectedPlan: preview.planId })).code).toBeUndefined();
+    }
+    expect(unpinned).toEqual(["a@r"]);
+  });
+
+  it("a kept tile running the pinned command (before tiles attached plain) is an earlier attachment, so its view replaces it", () => {
+    const current = tileAttachArgv("/usr/bin/tmux", ["-L", "x"], "a@r", false);
+    expect(earlierTileAttachment(pinnedTileAttachArgv("/usr/bin/tmux", ["-L", "x"], "a@r"), current, false)).toBe(true);
+    expect(earlierTileAttachment(current, current, false)).toBe(false);
   });
 
   it("pinnedTileAttachArgv waits for a missing session to appear at start before attaching (#3873)", async () => {

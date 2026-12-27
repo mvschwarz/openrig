@@ -84,21 +84,16 @@ Writable tiles attach immediately, as in 0.7.10. Their visible terminal sizes
 the agent's PTY under tmux's normal client sizing policy, and resizing the
 terminal reflows new output. A Herdr view's local writable tiles
 (`--provider herdr`, `rig terminal open --all`, and Herdr's following views and
-viewers) pin the seat at its own size instead, so watching never resizes an
-agent. Before each attach, including a re-attach after the seat's session is
-replaced and after a Herdr restart, the tile pins the seat at the size it has
-then. A tile sizes the agent only while it has keyboard focus (Herdr passes
-focus in and out to the tile), and the agent goes back to its own size when the
-focus or the tile leaves. Focus reaches tmux
-only with its server option `focus-events` on (`tmux set -s focus-events on`,
-which OpenRig doesn't change); without it the agent simply keeps its size, and a
-tile smaller than it shows the part around the cursor. Read-only tiles remain observers: they neither
+viewers) attach the same way: tmux sizes the agent to the tile that gains
+keyboard focus or is typed in (Herdr passes focus in and out to the tile), as
+for any client. Focus reaches tmux through its server option `focus-events`,
+which OpenRig turns on with its other server defaults when it launches a seat;
+with it off, typing alone moves the size. Read-only tiles remain observers: they neither
 resize nor type into another seat. An ordinary tmux detach ends the writable
 tile without stopping the agent. A replacement with a different managed seat
 identity is not followed. If no replacement returns in time, or a
 session has no managed identity, reopen the rig view with
-`rig terminal open rig:<name> --window` (or your explicit provider). Views
-opened before this change must be closed and reopened to get this behavior.
+`rig terminal open rig:<name> --window` (or your explicit provider).
 
 As in published 0.7.10, Enter or Ctrl-C typed while a new writable tile is still
 attaching can close that viewer. The agent keeps running; reopen the view.
@@ -113,33 +108,13 @@ A deliberate `window-size manual` setting remains an explicit fixed-size choice.
 drops the window's own setting (`tmux set-window-option -t <window> -u window-size`
 with the daemon's server flags, to run on the daemon's host), for when you want it
 to follow its inherited sizing again.
-A Herdr tile's pin is OpenRig's own: the window is `manual` with the seat's size
-recorded in its `@openrig-pin-width` and `@openrig-pin-height` options, and
-hooks on the seat's session fit it to a focused client and give that size back on blur or
-detach. The tile also gives the size back itself when it closes, however it
-closes, since tmux doesn't read the seat's hook for a client that exits on a
-hangup. The pin stays after the view closes, since a Herdr restart brings tiles
-back without a new open. To unpin a seat, drop the window's setting and
-OpenRig's record together (with the daemon's server flags):
-`tmux set-window-option -t <window> -u window-size \; set-window-option -t <window> -u @openrig-pin-width \; set-window-option -t <window> -u @openrig-pin-height`.
-The hooks then do nothing, also while a browser terminal or a readable capture
-pins the window for a while, or after you fix its size yourself, and the seat
-follows its clients until a Herdr tile next attaches to it, which pins it again
-at its size then. Unsetting `window-size` alone leaves the record, so a size you
-fix later would be taken for OpenRig's pin. A seat an
-older tile had already shrunk is pinned at that size; to pin it at another
-size, set the record and the size together:
-`tmux set-window-option -t <window> @openrig-pin-width 160 \; set-window-option -t <window> @openrig-pin-height 50 \; resize-window -t <window> -x 160 -y 50`.
-A Herdr tile leaves a window someone else made `manual` (no `@openrig-pin-width`)
-as it is, hooks included. While a seat is pinned, a readable capture reads it as
-it is instead of resizing it for the read (and names the command that drops
-`window-size`; unpin with the command above), and a
-browser terminal's `terminal.fixed_geometry` doesn't fix its size: both treat a
-`manual` window they didn't pin as a fixed size. Unpin the seat to get them
-back. cmux, `--window`, herdr-app cells and SSH tiles don't pin, and they size
-a seat no Herdr tile has pinned as before. A pinned seat stays pinned for every
-client, so their tiles, and a person's own `tmux attach`, fit it only while
-focused, until it's unpinned.
+Herdr tiles pinned their seat from 0.7.23 through 0.8.4: the window `manual`, with the seat's size recorded in its
+`@openrig-pin-width` and `@openrig-pin-height` options and hooks on the seat's session. That pin stayed after every viewer left, so
+the window kept its size whatever attached next. OpenRig clears it now: when Studio opens the seat's terminal, when a fit begins, and
+once per seat in a daemon's lifetime when a Herdr view opens it. The window gets its own sizing back and the record goes. The old
+tile's hooks may stay on the session, but they act only while the record is there. A tile still running the pinned command is
+replaced when its view next opens. A window someone else made `manual` (no `@openrig-pin-width`), or one an OpenRig pin holds, is
+left alone.
 OpenRig's temporary layout and readable-capture pins release by unsetting the
 window's local `window-size` option; they do not restore an old local override.
 With the last pin released, the window inherits the global policy again.
@@ -188,16 +163,19 @@ lines back.)
 - **Given back safely:** each fit has a generation, so a stale holder's lease, renewal or release never undoes a newer one. The
   give-back goes through the pin record, so a newer pin keeps the window. With `terminal.fixed_geometry` on, the window returns to its
   90 by 27. A window fixed by a person (a `manual` window with no OpenRig pin record) isn't fitted: the request answers
-  `fit_unavailable`. A window a Herdr tile pinned is fitted, and its give-back puts the tile's pin and size back.
+  `fit_unavailable`. A window an earlier Herdr tile pinned is cleared first, then fitted.
+- **No in-between sizes:** a fit resizes the window before fixing it, so the agent never sees tmux's default 80 by 24 on the way. The
+  give-back doesn't resize to the size from before the fit when an attached client will size the window: tmux sizes it to that client
+  at once. Each size the agent is given costs it a redraw.
 - **Size range:** 20 to 300 columns and 5 to 200 rows (`fit_bad_size` otherwise).
 - **The size given back** is the pane's size from when the fit began. It's also written beside the pin record
   (`@openrig-fit-before`), so after a daemon crash mid-fit the next fit on that window gives back the real size, not the phone's. A fit
   that moves to another window (the session's current window changed) gives the first window back first.
 
-**Who sizes: `terminal.sizing`.** `lease`, the default, lets the terminal service decide as above, and writable Herdr tiles pin their
-seat and hand the size over through the same lease. `latest` attaches writable Herdr tiles as plain tmux clients under tmux's own
-`window-size latest` rule, and a terminal on this computer no longer takes a held fit by focus or typing; Studio's fit works as above.
-It's there to compare the two on one machine: `rig config set terminal.sizing latest`, then open the Herdr view again.
+**Who sizes: `terminal.sizing`.** Whenever no Studio fit holds the window, tmux's own `window-size latest` rule sizes it to the client
+that gains focus or is typed in, Herdr tiles included, under either setting. `lease`, the default: a Studio fit is the one lease, and a
+terminal on this computer takes it back by focus or typing, as above. `latest`: a terminal on this computer doesn't take a held fit
+back; it gets the size once the fit is given back. It's there to compare the two on one machine: `rig config set terminal.sizing latest`.
 
 A `{"type":"text","text":"…","submit":true}` frame writes the words and then presses Enter in the same guarded write, never Enter
 alone when the words didn't land. Studio's terminal composer sends its words this way. While a menu waits on the screen (a question's

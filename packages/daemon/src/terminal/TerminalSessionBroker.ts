@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/tmux.js";
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
-import { SEAT_PIN_WIDTH_OPTION, SEAT_PIN_HEIGHT_OPTION } from "../domain/terminal/tile-attach.js";
+import { SEAT_PIN_WIDTH_OPTION, SEAT_PIN_HEIGHT_OPTION, unpinTileWindow } from "../domain/terminal/tile-attach.js";
 import { CLAUDE_TRY_SUGGESTION, classifyPaneActivity, classifyStyledFrame, screenWithoutPromptSuggestion } from "../domain/session-transport.js";
 import { COLLAPSED_PASTE, composerRegion, QUEUED_PLACEHOLDER } from "../domain/startup-submission-evidence.js";
 
@@ -59,6 +59,9 @@ export interface TerminalSubscriber {
    *  (a menu on the screen), draft_waiting (text already in the input box) or words_changed (other text joined the words, which stay at
    *  the prompt without Enter). */
   refused?(why: string): void;
+  /** Present only for a viewer that asked for geometry: where its scroll-back landed, in lines above the live bottom (0: live again), and
+   *  whether that's the top of the history, so a page counting wheel turns can't run past what there is. */
+  scrolled?(offset: number, top: boolean): void;
 }
 
 /** The reasons the daemon's own screen reader gives for a menu waiting on the person: a question's choices, a permission, a hook's
@@ -394,7 +397,8 @@ export class TerminalSessionBroker {
     // Start the single pipe-open exactly once; every concurrent attach awaits
     // the SAME result before it seeds/adds.
     if (!this.openPromise) {
-      this.openPromise = this.openPipe();
+      // A window an earlier release's Herdr tile left pinned (manual, nobody holding it) gets its own sizing back as Studio opens it.
+      this.openPromise = (async () => { await unpinTileWindow(this.tmux, this.sessionName).catch(() => false); return this.openPipe(); })();
     }
     const open = await this.openPromise;
 
@@ -608,6 +612,7 @@ export class TerminalSessionBroker {
       } finally {
         if (painted && current()) this.scrollOffsets.delete(sub);
       }
+      if (painted && current()) { try { sub.scrolled?.(0, false); } catch { /* closed */ } }
       return;
     }
     this.scrollOffsets.set(sub, clamped);
@@ -628,7 +633,10 @@ export class TerminalSessionBroker {
       // No history to show: return this viewer to live the same way scroll(0) does. The offset still holds it out of
       // the fanout while the screen repaints, and is cleared only if the repaint landed; if it did not, the viewer
       // keeps its offset rather than get live bytes appended to a screen we could not refresh.
-      if (await this.repaintScreen(sub, current) && current()) this.scrollOffsets.delete(sub);
+      if (await this.repaintScreen(sub, current) && current()) {
+        this.scrollOffsets.delete(sub);
+        try { sub.scrolled?.(0, true); } catch { /* closed */ }
+      }
       return;
     }
     const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
@@ -640,6 +648,9 @@ export class TerminalSessionBroker {
     const window = lines.slice(firstRow, firstRow + this.rows);
     try {
       sub.send(screenSnapshotEscape(window.join("\n"), null, lines.slice(0, firstRow).join("\n")));
+      // Where it landed: the offset asked for, or less at the top of the history (the window then starts at its first line).
+      const landed = Math.max(0, lines.length - firstRow - window.length);
+      sub.scrolled?.(landed, firstRow === 0);
     } catch { /* dead subscriber */ }
   }
 
@@ -1011,6 +1022,8 @@ export class TerminalSessionBroker {
     // The session's current window changed since this broker's fit began: give that window back first, so its pin and
     // phone size never stay behind when the fit moves to another window.
     if (this.fit && this.fit.window !== window) { await this.dropFit(); this.notifyFit(); }   // viewers hear it even if the new fit fails
+    // An earlier tile's pin on it goes first (outside the window's queue, which it takes itself), so the fit starts from tmux's own sizing.
+    if (!this.fit) await unpinTileWindow(this.tmux, window).catch(() => false);
     const held = await withWindowPin(window, async () => {
       if (gen !== this.fitGen || this.torndown || !this.subscribers.has(sub)) return false;   // a newer request, or gone
       let holder = this.fit?.window === window ? this.fit.holder : null;
@@ -1038,6 +1051,9 @@ export class TerminalSessionBroker {
         }
         holder = newPinHolder();
         if (!(await recordPin(this.tmux, sizing, holder))) return false;
+        // Resized first: resize-window fixes the window at that size by itself, while setting manual first would show tmux's default
+        // size (80x24) for a moment, and Claude Code redraws for every size it's given.
+        await this.tmux.resizeWindow(window, cols, rows).catch(() => {});
         await this.tmux.setWindowOption(window, "window-size", "manual").catch(() => {});
         if (before) await this.tmux.setWindowOption(window, FIT_BEFORE_OPTION, `${before.width}x${before.height}`).catch(() => {});
       }
@@ -1085,7 +1101,10 @@ export class TerminalSessionBroker {
       if (this.fit && this.fitSeen) {
         const seen = this.fitSeen;
         for (const name of [...seen.focused]) if (!drivers.some((c) => c.name === name && c.focused)) seen.focused.delete(name);
-        const taker = drivers.find((c) => takesSize(c, seen));
+        // The holder's own typing counts too: a native client's activity before the holder's last key (both inside one tick) doesn't take it.
+        const typedAt = Math.floor(this.fit.lastInputAt / 1000);
+        const judged = typedAt > seen.at ? { ...seen, at: typedAt } : seen;
+        const taker = drivers.find((c) => takesSize(c, judged));
         if (taker) await this.handTo(taker);
       } else if (this.external && !this.fit) {
         const c = drivers.find((x) => x.name === this.external?.client);
@@ -1181,10 +1200,14 @@ export class TerminalSessionBroker {
     return Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0 ? { width, height } : null;
   }
 
-  private sizeBack(f: { window: string; before: { width: number; height: number } | null }): (() => Promise<void>) | undefined {
+  private sizeBack(f: { window: string; before: { width: number; height: number } | null; tilePinned?: boolean }): (() => Promise<void>) | undefined {
     const before = f.before;
     return async () => {
-      if (before) await this.tmux.resizeWindow(f.window, before.width, before.height).catch(() => {});
+      // A window getting tmux's own sizing back with a client attached that sizes it (a terminal, a tile, a control client with a size)
+      // takes that client's size at once: resizing it to the size from before the fit first would show that size for a moment.
+      const sized = !f.tilePinned && !!(await this.tmux.listSizingClients?.(this.sessionName).catch(() => null))
+        ?.some((c) => !c.readonly && !c.ignoreSize && c.width > 0 && c.height > 0);
+      if (before && !sized) await this.tmux.resizeWindow(f.window, before.width, before.height).catch(() => {});
       await this.tmux.restoreWindowOption?.(f.window, FIT_BEFORE_OPTION, null).catch(() => {});
     };
   }
