@@ -1,0 +1,63 @@
+import type { Context } from "hono";
+import { SeatRenameLifecycle } from "../domain/seat-rename-lifecycle.js";
+import { SeatAddressIdentity } from "../domain/seat-address-identity.js";
+import type { RigRepository } from "../domain/rig-repository.js";
+import type { QueueRepository } from "../domain/queue-repository.js";
+import { WatchdogJobsRepository } from "../domain/watchdog-jobs-repository.js";
+import type { TmuxAdapter } from "../adapters/tmux.js";
+import type { GatewaySubsystem } from "../domain/gateway/gateway-subsystem.js";
+import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
+import type { OccupantInvalidator } from "../domain/occupant-invalidator.js";
+import type { TranscriptStore } from "../domain/transcript-store.js";
+import { SettingsStore } from "../domain/user-settings/settings-store.js";
+import { seatRenameConfigConflicts } from "../domain/seat-rename-config.js";
+import { getCompatibleOpenRigPath, getOpenRigHome } from "../openrig-compat.js";
+import { transportSenderSession } from "./require-sender-identity.js";
+import type { SeatResolution } from "../domain/seat-move-work.js";
+
+/** No caller-supplied filesystem paths or plan objects. The daemon previews and applies its own native facts. */
+export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatResolution) {
+  const body: unknown = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body) || !("source" in body) || typeof body.source !== "string"
+    || !("to" in body) || typeof body.to !== "string" || ("dryRun" in body && typeof body.dryRun !== "boolean"))
+    return c.json({ ok: false, code: "invalid_request", message: "Name source, to and an optional boolean dryRun." }, 400);
+  const actor = transportSenderSession(c) ?? ("operator" in body && typeof body.operator === "string" ? body.operator.trim() : "");
+  if (!actor || actor.startsWith("daemon:")) return c.json({ ok: false, code: "actor_required", message: "Sender identity is required; pass --operator outside a managed seat." }, 400);
+  const dryRun = "dryRun" in body && body.dryRun === true;
+  const reason = "reason" in body && typeof body.reason === "string" ? body.reason.trim() : "";
+  const renameId = "renameId" in body && typeof body.renameId === "string" ? body.renameId : "";
+  if (!dryRun && (!reason || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(renameId))) return c.json({ ok: false, code: "invalid_request", message: "Apply needs a reason and a bounded renameId for retry." }, 400);
+  const repo = c.get("rigRepo" as never) as RigRepository;
+  const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+  const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter;
+  const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
+  const invalidator = c.get("occupantInvalidator" as never) as OccupantInvalidator | undefined;
+  const gateway = c.get("gatewaySubsystem" as never) as GatewaySubsystem | undefined;
+  const transcripts = c.get("transcriptStore" as never) as TranscriptStore | undefined;
+  if (!queue || !tmux.deliveryGuard || !enforcer || !invalidator) return c.json({ ok: false, code: "rename_unavailable", message: "The native queue, delivery guard, compaction controller and occupant invalidator must be available; nothing renamed." }, 503);
+  const settings = new SettingsStore(), home = getOpenRigHome();
+  const service = new SeatRenameLifecycle(repo.db, new SeatAddressIdentity(repo.db, queue, new WatchdogJobsRepository(repo.db)), tmux.deliveryGuard, tmux, {
+    topologyRoot: () => String(settings.resolveOne("topology.root").value),
+    configConflicts: session => seatRenameConfigConflicts(session, { home, settings, liveSlack: current => gateway?.seatRenameConflicts(current) ?? [] }),
+    native: { home, transcriptsRoot: transcripts?.transcriptsRoot ?? getCompatibleOpenRigPath("transcripts"),
+      beforeMove: from => enforcer.invalidateOccupant(from),
+      invalidate: (from, to) => invalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to }) },
+  });
+  try {
+    const retried = !dryRun ? await service.retry({ renameId, source: body.source, to: body.to, reason, actor }) : null;
+    if (retried) return c.json({ ok: true, ...retried });
+    const node = repo.db.prepare("SELECT n.id FROM nodes n JOIN rigs r ON r.id=n.rig_id WHERE n.id=? AND r.archived_at IS NULL").get(body.source) as { id: string } | undefined;
+    const resolved = node ? { ok: true as const, seat: { nodeId: node.id } } : resolveSeat(body.source);
+    if (!resolved.ok) return c.json(resolved, 404);
+    const plan = await service.preview(resolved.seat.nodeId, body.to);
+    const workRows = repo.db.prepare(`SELECT qitem_id AS qitemId,state,claimed_at AS claimedAt,blocked_on AS blockedOn,expires_at AS expiresAt,return_route AS returnRoute
+      FROM queue_items WHERE qitem_id IN (SELECT json_extract(value,'$.qitemId') FROM json_each(?)) ORDER BY qitem_id`).all(JSON.stringify(plan.work.rows));
+    const workJobs = repo.db.prepare(`SELECT job_id AS jobId,policy,state,target_session AS targetSession FROM watchdog_jobs
+      WHERE job_id IN (SELECT json_extract(value,'$.jobId') FROM json_each(?)) ORDER BY job_id`).all(JSON.stringify(plan.work.jobs));
+    if (dryRun) return c.json({ ok: true, dryRun: true, willMutate: false, ...plan, workRows, workJobs });
+    return c.json({ ok: true, ...await service.apply({ renameId, plan, reason, actor }) });
+  } catch (error) {
+    return c.json({ ok: false, code: "rename_refused_or_incomplete", renameId: dryRun ? null : renameId,
+      message: error instanceof Error ? error.message : "Rename did not complete; inspect or retry the same rename id." }, 409);
+  }
+}

@@ -11,7 +11,7 @@ import { assessSnapshotCurrentOccupants, followCurrentSeatSession, stoppedSnapsh
 import { nonInterruptiveNotice, nonInterruptiveSummary } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
-import { createHash } from "node:crypto";
+import { checkpointFileName } from "./seat-checkpoint-path.js";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
@@ -366,15 +366,6 @@ export interface RestoreOrchestratorDeps {
   /** Tells the resolved escalation owners which seats an attempt left with no agent running: bare shells, and seats whose
    *  failed resume was rolled back (noticeHarnessNotStarted). */
   harnessNotStartedNotice?: (input: { rigId: string; attempt: string; seats: Array<{ nodeId: string; logicalId: string; cause?: string; rolledBack?: true }> }) => Promise<HarnessNotStartedReport>;
-}
-
-/** A restored seat's checkpoint file in its working directory, named for the seat, so seats restored into one folder (a
- *  run's `--cwd`, or a saved folder they share) each keep their own: the session name made safe for a file name, then the
- *  first 8 hex of the SHA-256 of the exact name. Names that become the same safe text (`alpha beta`, `alpha-beta`) or
- *  differ only in case (on a case-insensitive filesystem) still get different files; no name is refused. */
-function checkpointFileName(sessionName: string): string {
-  const digest = createHash("sha256").update(sessionName).digest("hex").slice(0, 8);
-  return `.rigged-checkpoint-${sessionName.replace(/[^A-Za-z0-9._@-]/g, "-")}-${digest}.md`;
 }
 
 /** #4475 r2: startup's own final catalog scan ran and named each file once, so the early scan's notes, exactly as added

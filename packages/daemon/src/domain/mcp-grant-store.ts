@@ -121,11 +121,12 @@ export function writeGrants(file: string, grants: StoredMcpGrant[]): void {
 /** Pin a preview's local names before its database cutover, under the normal grant writer lock. This changes no
  * credential or capability. If the later cutover fails, the pins still name the same seats and are safe to retry.
  * Only explicit seat fields are considered; roots, rigs, object ids and arbitrary text are never rewritten. */
-export function pinGrantSeatIdentities(file: string, identities: Readonly<Record<string, string>>, expectedCheck?: string): Promise<void> {
+export function pinGrantSeatIdentities(file: string, identities: Readonly<Record<string, string>>, expectedCheck?: string,
+  afterPin?: () => void): Promise<void> {
   return withGrantsLock(file, () => {
     const grants = readStoredGrants(file);
     if (expectedCheck !== undefined && grantSeatPinCheck(grants, identities) !== expectedCheck) throw new Error("The token grants changed since preview");
-    if (!grants) return;
+    if (!grants) { afterPin?.(); return; }
     let changed = false;
     for (const grant of grants) {
       const references = [grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])];
@@ -141,6 +142,7 @@ export function pinGrantSeatIdentities(file: string, identities: Readonly<Record
       }
     }
     if (changed) writeGrants(file, grants);
+    afterPin?.();
   });
 }
 

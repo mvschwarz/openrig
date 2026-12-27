@@ -72,7 +72,7 @@ export function pinRenamedSlackSeat(db: Database.Database, nodeId: string, from:
     Array<{ qitem_id: string; source_session: string; destination_session: string; destination_node_id: string | null }>) {
     const renamedOwner = row.destination_node_id && db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(row.destination_node_id);
     const owner = renamedOwner ? row.destination_node_id : seatNodeAtAddress(db, row.destination_session);
-    if (owner === nodeId || (!owner && row.source_session === from)) claim("source", row.qitem_id);
+    if (owner === nodeId || (!owner && !row.destination_node_id && row.source_session === from)) claim("source", row.qitem_id);
   }
   for (const row of db.prepare("SELECT channel,thread_ts FROM thread_seat_map WHERE seat=?").all(from) as Array<{ channel: string; thread_ts: string }>)
     claim("root", slackMessageReference(row.channel, row.thread_ts));

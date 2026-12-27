@@ -37,7 +37,7 @@ export function seatRenameConfigConflicts(session: string, opts: {
     const matches = (value: unknown) => typeof value === "string" && (list
       ? value.split(",").map(s => s.trim()).includes(session)
       : value.trim() === session || (key === "stream.intake" && value.trim() === STREAM_INTAKE_KERNEL_SEAT.logicalId && session === streamDefaultSeat));
-    const removal = key === "stream.intake" ? `rig config set ${key} off before renaming`
+    const removal = key === "stream.intake" ? `rig config set ${key} <another-seat> (or off) before renaming`
       : matches(resolved.defaultValue) ? `rig config set ${key} <another-seat> before renaming`
         : `rig config reset ${key}`;
     const envRemoval = list ? "remove this seat from the environment override in the daemon launch"

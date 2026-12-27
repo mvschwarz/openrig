@@ -31,6 +31,7 @@ import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
+import { renameSeat } from "./seat-rename.js";
 
 export const seatRoutes = new Hono();
 
@@ -44,6 +45,8 @@ seatRoutes.use("*", async (c, next) => {
   if (refusal) return c.json(refusal.body, refusal.status);
   return next();
 });
+
+seatRoutes.post("/rename", c => renameSeat(c, ref => seatLifecycleService(c).resolveSeatForMove(ref)));
 
 seatRoutes.post("/set-input-route/:seatRef", async c => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => null);

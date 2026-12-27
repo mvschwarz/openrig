@@ -79,7 +79,7 @@ describe("rename's native configuration boundary", () => {
 
   it("refuses the stream's default kernel logical selector when renaming that seat", () => {
     expect(seatRenameConfigConflicts("queue-worker@kernel", { home, settings })).toEqual([
-      "stream.intake: rig config set stream.intake off before renaming",
+      "stream.intake: rig config set stream.intake <another-seat> (or off) before renaming",
     ]);
   });
 

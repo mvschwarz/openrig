@@ -27,7 +27,7 @@ import { seatRenameConfigConflicts } from "../src/domain/seat-rename-config.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
 import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
-import { slackSeatAddress } from "../src/domain/gateway/slack/seat-identity.js";
+import { slackSeatAddress, slackSeatNode } from "../src/domain/gateway/slack/seat-identity.js";
 
 // Production SQLite, work writers and lifecycle guard; only read-only tmux observation is simulated.
 describe("same-node rename lifecycle and immutable seat storage", () => {
@@ -76,6 +76,18 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
       { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
   });
   afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
+
+  it("renaming a sender does not take a removed recipient's Slack conversation", async () => {
+    const recipient = add("dev.peer", "dev-peer@demo");
+    const row = await work("dev-peer@demo");
+    rigs.deleteNode(recipient.nodeId);
+    await apply();
+    expect(slackSeatNode(db, "source", row.qitemId)).not.toBe(nodeId);
+    add("dev.peer", "dev-peer@demo");
+    const map = new ThreadSeatMap(db);
+    map.open({ threadTs: "96.1", channel: "C1", human: "U1", seat: "dev-peer@demo", conversationId: row.qitemId });
+    expect(map.resolveByThread("96.1", "C1")?.seat).toBe("dev-peer@demo");
+  });
 
   it.each(["node", "rig", "archive"] as const)("preserves ordinary Slack routing and reuse after an unrenamed %s replacement", async kind => {
     const row = await work("human@people"), map = new ThreadSeatMap(db);

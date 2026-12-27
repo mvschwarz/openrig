@@ -1,4 +1,4 @@
-import { lstatSync, renameSync, openSync, fsyncSync, closeSync, type Stats } from "node:fs";
+import { lstatSync, renameSync, openSync, fsyncSync, closeSync, accessSync, constants, type Stats } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import type Database from "better-sqlite3";
 import { SettingsStore } from "./user-settings/settings-store.js";
@@ -32,6 +32,7 @@ export function previewSeatRenamePaths(pairs: PathPair[]): SeatRenamePath[] {
     const source = stat(pair.from);
     if (source && !ordinary(source, pair.kind)) throw new Error(`Seat rename source is not an ordinary ${pair.kind}: ${pair.from}`);
     if (source && (!parent || source.dev !== parent.dev)) throw new Error(`Seat rename must stay on the same filesystem: ${pair.from} -> ${pair.to}`);
+    if (source) accessSync(dirname(pair.to), constants.W_OK | constants.X_OK);
     return { ...pair, source: source ? { device: String(source.dev), inode: String(source.ino) } : null };
   });
 }
