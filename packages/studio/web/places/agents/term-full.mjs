@@ -1,3 +1,4 @@
+// @ts-check
 // The full-screen terminal on a phone (studio.css: on its side in Watch and Type, upright in Type; the keyboard down) covers the agent's
 // tabs and the page. Done gives them back: a small button in its top corner that fades after a few seconds (longer the first time it's
 // seen) and comes back on a tap near the top or on keyboard focus. Done marks the terminal [data-unfull], which the full-screen rules skip,
