@@ -75,8 +75,13 @@ export function deskCurrent(networks, chosen = "") {
   // The host may say which one this page is (current: true): that wins over this browser's earlier choice.
   return on.find((n) => n.current === true) ?? on.find((n) => n.id === chosen) ?? on[0] ?? null;
 }
-/** A chooser entry's address, when the host gives one: a path on this origin or an https address; anything else is no link. @param {unknown} href */
-export const chooserHref = (href) => (typeof href === "string" && (/^\/(?![\/\\])/.test(href) || /^https:\/\//.test(href)) ? href : "");
+/** A chooser entry's address, when the host gives one: a path on this origin or an https address with a host; anything else is no link.
+ *  A control character refuses it: a browser drops tabs and line breaks from a URL, so "/\t/elsewhere" would leave this origin. @param {unknown} href */
+export const chooserHref = (href) => {
+  if (typeof href !== "string" || /[\u0000-\u001f\u007f]/.test(href)) return "";
+  if (/^\/(?![\/\\])/.test(href)) return href;
+  try { const u = new URL(href); return u.protocol === "https:" && !!u.hostname && /^https:\/\//.test(href) ? href : ""; } catch { return ""; }
+};
 /** A network's name, or "A network on <site>" when openrig.ai never named it. @param {{ name?: string, site?: string }} n */
 export const deskName = (n) => (String(n?.name ?? "").trim() || (n?.unnamed ? WORDS.yourNetwork : WORDS.onSite(String(n?.site ?? "openrig.ai"))));
 

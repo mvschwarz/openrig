@@ -59,6 +59,12 @@ test("a network the host gives an address for is a link to it, and the host's cu
   assert.equal(deskCurrent([P, Q], "p"), Q);
   // Only a path on this origin or an https address; anything else is the choice kept in place, as before.
   for (const bad of ["javascript:alert(1)", "//elsewhere.example/x", "/\\elsewhere", "http://elsewhere.example/", 7]) assert.equal(chooserHref(bad), "", String(bad));
+  // A browser drops tabs and line breaks from a URL, so a path carrying one could leave this origin ("/\t/elsewhere" reads as "//elsewhere").
+  for (const bad of ["/\u0009/elsewhere.example", "/\u000a/elsewhere.example", "/\u000d/elsewhere.example", "/home\u0000", "https://\u0009elsewhere.example/", "https://"])
+    assert.equal(chooserHref(bad), "", JSON.stringify(bad));
+  // The page's own in-place route never takes a network link: the browser opens that network's page.
+  const appSrc = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  assert.match(appSrc, /t\.tagName === "A" && !e\.defaultPrevented && t\.dataset\.networkLink === undefined\)/);
   assert.equal(chooserHref("https://app.invented.example/home?n=p"), "https://app.invented.example/home?n=p");
   assert.match(placesHtml({ desk: [{ ...P, href: "javascript:alert(1)" }] }), /href="#" aria-current="page" data-place="network" data-choose-network="p"/);
 });
