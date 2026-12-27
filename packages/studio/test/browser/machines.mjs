@@ -297,6 +297,12 @@ window.harness.run = async () => {
   await until(() => !!$("#main [data-conv-slow]"));
   check("Conversation: a slow link says so, with Try again, not the 'doesn't show here' line", $("#main [data-conv-slow] p")?.textContent === "That machine is too slow to answer just now. Trying again…"
     && $("#main [data-conv-again]")?.textContent === "Try again" && !$("#main [data-conv-gap]"), $("#main [data-conv-slot]")?.textContent);
+  // Past the automatic tries the words say it stopped (never "Trying again…" with nothing coming); Try again starts the count over.
+  for (let k = 0; k < 3; k++) { await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]")); }
+  check("Conversation: past its tries, a slow link says it stopped, with Try again", $("#main [data-conv-slow] p")?.textContent === MWORDS.convSlowStopped("laptop"), $("#main [data-conv-slow] p")?.textContent);
+  $("#main [data-conv-again]")?.click();
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: Try again starts the tries over", $("#main [data-conv-slow] p")?.textContent === "That machine is too slow to answer just now. Trying again…", $("#main [data-conv-slow] p")?.textContent);
   H.sessionsSlow = false;
   await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
   await until(() => !!$("#main [data-conv-gap]"));

@@ -1190,7 +1190,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const r = await Promise.resolve(api.search?.(ask, { signal })).catch(() => null);
     if (signal.aborted) return;
     search.busy = false;
-    if (ended !== search.ended) return;   // the record was replaced while it scanned: its answer is about the old one
+    if (ended !== search.ended) { renderSearch(); return; }   // the record was replaced while it scanned: its answer is about the old one (the box redrawn, no longer busy)
     if (!r?.ok) { search.err = r?.why ?? SEARCH_WORDS.cant; renderSearch(); return; }
     if (more && search.gen && r.generation !== search.gen) { Object.assign(search, { hits: [], until: undefined, done: false }); search.err = SEARCH_WORDS.cant; renderSearch(); return; }
     if (asked !== search.asked) return;   // the words changed while it scanned

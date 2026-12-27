@@ -32,6 +32,7 @@ export const SLOW_AGAIN_MS = 5000, SLOW_TRIES = 3;
 const slowTries = new Map();   // machine|seat -> tries since its last answer
 export const MWORDS = {
   convSlow: (/** @type {string} */ machine) => `The link to ${machine} is too slow to answer just now. Trying again…`,
+  convSlowStopped: (/** @type {string} */ machine) => `The link to ${machine} is still too slow to answer. Try again in a moment.`,
   loading: "Loading…",
   // A machine's group while its agents are read (say what it's waiting on, "Reading your Mac mini…").
   reading: (/** @type {string} */ machine) => `Reading ${machine}…`,
@@ -326,14 +327,18 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     // A link too slow to answer just now (the host's read_too_slow), or a read that didn't answer at all, is said in its own words and tried
     // again (SLOW_AGAIN_MS, at most SLOW_TRIES times, and with Try again), never "doesn't show in this Studio yet", which is for a machine
     // that can't serve it.
-    const slow = !probe || (probe.ok === false && typeof probe.error === "string" && /_too_slow$/.test(probe.error));
+    const slow = !probe || (probe.ok === false && ((typeof probe.error === "string" && /_too_slow$/.test(probe.error)) || probe.status === 0 || probe.unreached === true));
     const key = `${machine}|${seat}`;
     if (slow && slot) {
       const again = () => { if (!signal.aborted) ctx.go(ctx.href({ agent: route.agent, ...(route.tab ? { tab: route.tab } : {}) }), { replace: true }); };
       const tries = (slowTries.get(key) ?? 0) + 1; slowTries.set(key, tries);
-      render(html`<div class="v2a-note" role="status" data-conv-slow><p>${typeof probe?.why === "string" && probe.why ? probe.why : MWORDS.convSlow(name)}</p>
-        <p><button class="or-link" type="button" data-conv-again @click=${again}>Try again</button></p></div>`, mount(slot));
-      if (tries <= SLOW_TRIES) { const t = setTimeout(again, SLOW_AGAIN_MS); signal.addEventListener("abort", () => clearTimeout(t), { once: true }); }
+      // Trying again by itself SLOW_TRIES times; after that the words say it has stopped (never "Trying again…" with nothing coming), and
+      // the person's own Try again starts the count over.
+      const going = tries <= SLOW_TRIES;
+      const words = !going ? MWORDS.convSlowStopped(name) : typeof probe?.why === "string" && probe.why ? probe.why : MWORDS.convSlow(name);
+      render(html`<div class="v2a-note" role="status" data-conv-slow><p>${words}</p>
+        <p><button class="or-link" type="button" data-conv-again @click=${() => { slowTries.delete(key); again(); }}>Try again</button></p></div>`, mount(slot));
+      if (going) { const t = setTimeout(again, SLOW_AGAIN_MS); signal.addEventListener("abort", () => clearTimeout(t), { once: true }); }
       return;
     }
     slowTries.delete(key);
