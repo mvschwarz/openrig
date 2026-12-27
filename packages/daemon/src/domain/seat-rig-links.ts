@@ -169,6 +169,51 @@ export function pointSeatRigLinks(home: string, cli: string,
   return results.sort((a, b) => a.folder.localeCompare(b.folder));
 }
 
+/** Every seat rig folder in `home`, in name order: where its `rig` leads (null when it has no readable link) and whether
+ *  OpenRig can change it, with why not. Nothing is written. Empty on Windows. */
+export function listSeatRigLinks(home: string, opts: { ops?: SeatRigLinkOps; platform?: NodeJS.Platform } = {}):
+  Array<{ folder: string; target: string | null; owned: boolean; why?: string }> {
+  if ((opts.platform ?? process.platform) === "win32") return [];
+  const ops = opts.ops ?? realSeatRigLinkOps;
+  const root = path.join(home, "run", "seat-bin");
+  let names: string[];
+  try { names = ops.readdir(root).sort(); } catch { return []; }
+  const pointed = readPointed(home, ops);
+  return names.flatMap((name) => {
+    const folder = path.join(root, name);
+    try { if (!ops.lstat(folder).isDirectory()) return []; } catch { return []; }
+    let target: string | null = null;
+    try { target = ops.readlink(path.join(folder, "rig")); } catch { /* not a readable link */ }
+    const owned = ownedSeatRigLink(folder, pointed, ops);
+    return [owned.ok ? { folder, target, owned: true } : { folder, target, owned: false, why: owned.why }];
+  });
+}
+
+/** The real path of the rig entry file of the OpenRig CLI at `given`: its package folder (the one whose package.json is
+ *  named `@openrig/cli`), or that entry file itself. Null when `given` is neither, so nothing is pointed at another file. */
+export function openrigCliEntry(given: string): string | null {
+  let real: string;
+  try { real = fs.realpathSync(given); } catch { return null; }
+  const entryOf = (dir: string): string | null => {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as { name?: unknown; bin?: unknown };
+      const rig = pkg?.name === "@openrig/cli" && pkg.bin && typeof pkg.bin === "object" ? (pkg.bin as { rig?: unknown }).rig : undefined;
+      return typeof rig === "string" && rig ? fs.realpathSync(path.resolve(dir, rig)) : null;
+    } catch { return null; }
+  };
+  let isDir = false;
+  try { isDir = fs.statSync(real).isDirectory(); } catch { return null; }
+  if (isDir) return entryOf(real);
+  for (let dir = path.dirname(real), i = 0; i < 8; i++) {
+    const entry = entryOf(dir);
+    if (entry !== null) return entry === real ? real : null;
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return null;
+}
+
 /** One line per folder that wasn't already current, for a log or a command's output; empty when every link was current. */
 export function seatRigLinkLines(results: readonly SeatRigLinkResult[]): string[] {
   return results.flatMap((result) => {
