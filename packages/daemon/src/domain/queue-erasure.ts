@@ -1601,22 +1601,22 @@ async function eraseRigRecords(db: Database.Database, st: Statements,
   const add = (into: Record<string, number>, table: string, n: number) => {
     into[table] = (into[table] ?? 0) + n;
   };
-  for (const { table, where: predicate, byRigId } of RIG_RECORDS) {
+  for (const { table, where, byRigId } of RIG_RECORDS) {
     if (!tables.has(table)) continue;
-    const where = typeof predicate === "string" ? predicate : predicate(tables);
+    const condition = typeof where === "string" ? where : where(tables);
     if (byRigId && !rig.verified) {
       // An unverified id: its records are counted and left, never erased on a guess.
-      add(out.left, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, params));
+      add(out.left, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${condition}`, params));
       continue;
     }
     if (!apply) {
-      add(out.erased, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, params));
+      add(out.erased, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${condition}`, params));
       continue;
     }
     add(out.erased, table, 0);
     // In chunks by rowid (every one of these tables has one; a declared key can be NULL), so a large table (events)
     // never holds the daemon in one statement. A guard rechecks its proof in each chunk's own transaction.
-    const chunk = st.get(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${where} LIMIT ${RIG_RECORDS_CHUNK})`);
+    const chunk = st.get(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${condition} LIMIT ${RIG_RECORDS_CHUNK})`);
     const run = db.transaction(() => {
       guard?.();
       return chunk.run(params).changes;
