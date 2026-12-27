@@ -282,7 +282,10 @@ export class SeatDeliveryGuard {
    *  can use the record, and only for pastes from before `pastedBefore`, until the caller's cleanup ends
    *  (settleLeftoverDrop). A newer paste keeps its claim however often it's applied. */
   forgetLeftoverWhenResolved(name: string, pastedBefore: number): void {
-    if (!this.pendingLeftoverDrops.has(name)) this.pendingLeftoverDrops.set(name, { pastedBefore, settled: false });
+    // A retry of the same cleanup keeps its first cutoff. A new cleanup, after the earlier one's caller has ended it (settled,
+    // though not yet applied here), takes its own later cutoff, which covers the earlier one's too.
+    const pending = this.pendingLeftoverDrops.get(name);
+    if (!pending || pending.settled) this.pendingLeftoverDrops.set(name, { pastedBefore, settled: false });
   }
 
   /** The caller's cleanup has ended: applied once more if the seat resolves now, then ended; otherwise at the next lookup. */

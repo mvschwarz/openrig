@@ -8,7 +8,7 @@ import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTr
 import type { ClaudeCompactionPolicy, SettingsStore } from "./user-settings/settings-store.js";
 import type { ConversationActivity } from "./live-conversation-signal.js";
 import { compactionPacketRoot, postCompactExtraSetting } from "./managed-restore-read-access.js";
-import { claimRestorePacket, type RestorePacketClaim } from "./compaction-packet-retention.js";
+import { claimRestorePacket, releaseRestorePacketClaim, type RestorePacketClaim } from "./compaction-packet-retention.js";
 import * as fs from "node:fs";
 import { checkWindowsDirectoryWriteAccess, readWindowsOwnedText } from "./windows-owned-text.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -2443,6 +2443,12 @@ export class ClaudeCompactionEnforcer {
     // The box read empty at the yield (owedStageYields): a recorded paste of this step's is gone, and no later send may
     // treat it as OpenRig's own text to submit.
     if (inputOutstanding) this.forgetLeftover(session);
+    // A restore request that was never written to the seat leaves no reader for the packet claim taken for it: released, so
+    // the packet isn't kept from cleanup. One that may have reached the seat keeps its claim; the agent may be using it.
+    if (this.pendingPostCompactRestore.get(session) === "restore_prompt" && !inputOutstanding) {
+      releaseRestorePacketClaim({ openrigHome: this.openrigHome, sessionName: session, attemptId: holder.record.attemptId,
+        occupantGeneration: this.pendingStageGeneration.get(session) ?? holder.record.occupantGeneration ?? null });
+    }
     this.pendingPostCompactRestore.delete(session);
     this.pendingStageGeneration.delete(session);
     this.restoreCarry.delete(session);
@@ -2543,9 +2549,9 @@ export class ClaudeCompactionEnforcer {
         const box = await this.inputBoxStatus(input.sessionName);
         this.lastInputBox.set(input.sessionName, box.status);
         if (!box.clear) return drained;
-        // The conversation may have changed while the box was read: a stale observation begins nothing.
-        if (input.isObservationCurrent && !input.isObservationCurrent()) return drained;
       }
+      // The conversation may have changed during the notice's send or the box read: a stale observation begins nothing.
+      if (input.isObservationCurrent && !input.isObservationCurrent()) return drained;
       // beginPreparation then preserves input and drops the notice's paste record (retiresUnsentInput).
       const next = await this.autoCompactAfterDrain(input, policy);
       return next.triggered || !drained.triggered ? next : drained;
@@ -2935,12 +2941,23 @@ export class ClaudeCompactionEnforcer {
     // paste is dropped, so no other send submits it either. For every caller: the automatic follow-on and rig compact.
     const retiresUnsentInput = this.pendingPostCompactRestore.get(input.sessionName) === "unconfirmed_continuation"
       && this.owedInputOutstanding(input.sessionName);
+    // A continuation this attempt retires is put back if the attempt stops before it begins: it stays owed, with its own
+    // delivery and retries, instead of leaving its notice with no one to finish or disown it.
+    const continuation = this.pendingPostCompactRestore.get(input.sessionName) === "unconfirmed_continuation"
+      ? { holder: this.records.get(input.sessionName), generation: this.pendingStageGeneration.get(input.sessionName) } : undefined;
     // #5231: an attempt that takes the place of an owed step (the yield) holds it only once its own record is saved. Until
     // then a restart would recover the owed step, so nothing is sent for the replacement, the owed step stays as it was, and
     // its notices stay open: the supersede is announced only once the replacement holds the debt.
     const owed = replaces ? { holder: this.records.get(input.sessionName), stranded: this.stranded.get(input.sessionName),
       unconfirmed: this.unconfirmed.get(input.sessionName), uptake: this.restoreUptake.get(input.sessionName) } : undefined;
     const begun = (attempt: PreparationAttempt): PreparationAttempt => {
+      if (continuation?.holder && attempt.status === "stopped" && !this.records.has(input.sessionName)) {
+        this.records.set(input.sessionName, continuation.holder);
+        this.pendingPostCompactRestore.set(input.sessionName, "unconfirmed_continuation");
+        if (continuation.generation !== undefined) this.pendingStageGeneration.set(input.sessionName, continuation.generation);
+        this.persistStageFields(input.sessionName, { continuationOwed: true });
+        return attempt;
+      }
       if (owed && attempt.status !== "stopped" && this.records.get(input.sessionName)?.dirty) {
         // Put back what beginning the attempt changed. Its folder may stay, empty; its record was never written.
         this.pendingPreCompactPrep.delete(input.sessionName);

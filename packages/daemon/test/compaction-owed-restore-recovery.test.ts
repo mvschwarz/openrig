@@ -19,9 +19,13 @@ import {TerminalPolicyRefusal} from '../src/domain/terminal-policy.js';
 
 // Which attempt each restore packet claim names (the real claim still runs).
 const packetClaims = vi.hoisted(() => [] as Array<string | null>);
+// Which attempts' restore packet claims the enforcer releases (the real release still runs).
+const packetReleases = vi.hoisted(() => [] as Array<string | null>);
 vi.mock('../src/domain/compaction-packet-retention.js', async (original) => {
-  const actual = await original<typeof import('../src/domain/compaction-packet-retention.js')>();
-  return {...actual, claimRestorePacket: (input: Parameters<typeof actual.claimRestorePacket>[0]) => { packetClaims.push(input.attemptId); return actual.claimRestorePacket(input); }};
+  const actual = await original<typeof import('../src/domain/compaction-packet-retention.js')>() as Record<string, unknown> & typeof import('../src/domain/compaction-packet-retention.js');
+  const release = actual['releaseRestorePacketClaim'] as ((input: {attemptId: string | null}) => unknown) | undefined;
+  return {...actual, claimRestorePacket: (input: Parameters<typeof actual.claimRestorePacket>[0]) => { packetClaims.push(input.attemptId); return actual.claimRestorePacket(input); },
+    ...(release ? {releaseRestorePacketClaim: (input: {attemptId: string | null}) => { packetReleases.push(input.attemptId); return release(input); }} : {})};
 });
 
 const seat = 'writer@demo';
@@ -983,4 +987,79 @@ it('a replacement whose request never reached the seat: with the live-conversati
   expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
   expect(preparations(f)).toHaveLength(2);
   expect(preparations(f).at(-1)).toContain(`attempt ${first.attemptId}`);
+});
+
+// --- 11. Review round at 4053644af ------------------------------------------------------------------------------------
+
+it('an observation that goes stale while a never-pasted continuation is tried: no follow-on preparation begins', async () => {
+  const f = fixture(); const first = await compact(f); ranWithoutBoundary(f);
+  f.busy(true);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  await tick(first.e);
+  f.advance(60 * 60_000);
+  // The continuation's send finds the seat busy; while it waits, the conversation changes.
+  let stale = false;
+  const transport = f.transport as unknown as {classifySendReadiness: () => Promise<unknown>};
+  const busyRead = transport.classifySendReadiness;
+  transport.classifySendReadiness = async () => { stale = true; return busyRead(); };
+  await first.e.maybeAutoCompact(conv(f, {usedPercentage: 90, isObservationCurrent: () => !stale}));
+  expect(stale).toBe(true);
+  expect(preparations(f)).toHaveLength(1);
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'unconfirmed_continuation'});
+});
+
+/** An owed restore request, never written to the seat: the boundary went, then the seat stayed busy past the bound. */
+async function owedRestorePastBound(f: F) {
+  const first = await compact(f);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  await tick(first.e);
+  expect(boundaries(f)).toHaveLength(1);
+  f.busy(true);
+  await tick(first.e);
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'restore_prompt'});
+  expect(restores(f)).toHaveLength(0);
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  return first;
+}
+
+it('a restore request that never reached the seat, superseded by the yield: its packet claim is released', async () => {
+  const f = fixture(); const first = await owedRestorePastBound(f);
+  packetReleases.length = 0;
+  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(preparations(f)).toHaveLength(2);
+  expect(packetReleases).toEqual([first.attemptId]);
+});
+
+it('a restore request that may have reached the seat keeps its packet claim when superseded: the agent may be using it', async () => {
+  const f = fixture(); const first = await compact(f);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  await tick(first.e);
+  // The restore request is pasted and its Enter is lost: it may be in the box, or may have gone.
+  const tmux = (f.transport as unknown as {tmuxAdapter: {sendKeys: ReturnType<typeof vi.fn>}}).tmuxAdapter;
+  tmux.sendKeys.mockImplementationOnce(async () => { throw new Error('tmux went away mid-Enter'); });
+  await tick(first.e);
+  expect(first.e.getOwedRestore(seat)?.lastDelivery).toMatchObject({stage: 'restore_prompt', sent: true});
+  f.draft('');
+  f.busy(true);
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  packetReleases.length = 0;
+  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(packetReleases).toEqual([]);
+});
+
+it('a manual compaction over a pasted continuation that can\'t begin leaves the notice owed, its paste still OpenRig\'s to finish', async () => {
+  const f = fixture(); const first = await continuationPastedEnterLost(f);
+  const forgotten: string[] = [];
+  const transport = f.transport as unknown as {forgetOwnLeftover?: (session: string) => boolean};
+  const own = transport.forgetOwnLeftover?.bind(f.transport);
+  transport.forgetOwnLeftover = (session) => { forgotten.push(session); return own?.(session) ?? true; };
+  const root = join(f.home, 'denied-root'); mkdirSync(root); lock(root);
+  f.policy.preparationRoot = join(root, 'maps');
+  f.advance(POLL);
+  await first.e.triggerManualCompact({sessionName: seat, runtime: 'claude-code', usedPercentage: 30, sessionId: 'native-one', transcriptPath: f.transcript.path}, {operatorInitiated: true});
+  await new Promise((r) => setTimeout(r, 0));
+  expect(first.e.getPreparationState(seat)).toMatchObject({status: 'stopped'});
+  expect(forgotten).toEqual([]);
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'unconfirmed_continuation'});
+  expect(readRecord(first.record)).toMatchObject({continuationOwed: true});
 });

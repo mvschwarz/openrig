@@ -38,7 +38,9 @@ function fixture() {
     guardResolves = ok;
     t.getSessionMeta = ok ? realMeta : () => { throw new Error("database is locked"); };
   };
-  return { node, transport, t, g, guard, paste, lookups, advance: (ms: number) => { clock += ms; } };
+  /** Only the transport's lookup, as when the seat's record reads again while the guard's target still doesn't. */
+  const transportLookup = (ok: boolean) => { t.getSessionMeta = ok ? realMeta : () => { throw new Error("database is locked"); }; };
+  return { node, transport, t, g, guard, paste, lookups, transportLookup, advance: (ms: number) => { clock += ms; } };
 }
 
 it("a cleanup that can't resolve the seat drops the retired paste as soon as the seat resolves again, before anything can use it", () => {
@@ -153,6 +155,61 @@ it("a second, separate cleanup after the first has ended uses its own bound", ()
   f.advance(5_000);
   f.paste("second notice");
   f.advance(1_000);
+  c.forget();
+  expect(f.t.ownLeftovers.has(f.node.id)).toBe(false);
+  expect(f.g.leftovers.has(f.node.id)).toBe(false);
+});
+
+it("the split state: the transport's lookup recovers first; the guard's record stays until the guard resolves, then goes", () => {
+  const f = fixture();
+  const c = caller(f.transport);
+  f.paste("retired notice");
+  f.lookups(false);
+  c.forget();
+  // Only the transport's lookup recovers.
+  f.transportLookup(true);
+  f.advance(1_000);
+  c.forget();
+  expect(c.owed()).toBe(false);
+  expect(f.t.ownLeftovers.has(f.node.id)).toBe(false);
+  expect(f.g.leftovers.get(f.node.id)?.text).toBe("retired notice");
+  f.lookups(true);
+  f.guard.maybeTarget(seat);
+  expect(f.g.leftovers.has(f.node.id)).toBe(false);
+});
+
+it("a second cleanup while the first's guard part still waits for the seat uses its own, later cutoff", () => {
+  const f = fixture();
+  const c = caller(f.transport);
+  f.paste("first notice");
+  f.lookups(false);
+  c.forget();
+  // The transport recovers and ends the first cleanup; the guard still can't resolve the seat.
+  f.transportLookup(true);
+  f.advance(1_000);
+  c.forget();
+  expect(c.owed()).toBe(false);
+  // A later notice is pasted and retired in turn, while the guard still can't resolve the seat.
+  f.advance(5_000);
+  f.paste("second notice");
+  f.advance(1_000);
+  c.forget();
+  expect(f.t.ownLeftovers.has(f.node.id)).toBe(false);
+  // The guard resolves: the second notice, pasted after the first cleanup's cutoff, goes too.
+  f.lookups(true);
+  f.guard.maybeTarget(seat);
+  expect(f.g.leftovers.has(f.node.id)).toBe(false);
+});
+
+it("a paste recorded in the same millisecond as the cleanup counts as before it: the cutoff includes its own millisecond", () => {
+  const f = fixture();
+  const c = caller(f.transport);
+  f.paste("retired notice");
+  f.lookups(false);
+  c.forget();
+  // No time passes: a paste in the cleanup's own millisecond.
+  f.paste("a paste in the same millisecond");
+  f.lookups(true);
   c.forget();
   expect(f.t.ownLeftovers.has(f.node.id)).toBe(false);
   expect(f.g.leftovers.has(f.node.id)).toBe(false);
