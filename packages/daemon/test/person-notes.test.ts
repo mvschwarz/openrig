@@ -154,6 +154,10 @@ describe("person notes", () => {
     const kept = writePersonNotes("maya", { text: long, by: "operator-agent@kernel", kind: "distill", reason: "r", archive: "- 12-27: noted", observed: "2026-12-27T10:00:00.000Z" }, home);
     expect(kept).toMatchObject({ ok: true, changed: false });
     expect(readPersonNotes("maya", home)).toMatchObject({ text: long, observedThrough: "2026-12-27T10:00:00.000Z" });
+    // A time after the save (a hand-run save with a wrong --observed) stops at the save: the next reads skip nothing.
+    writePersonNotes("maya", { text: long, by: "operator-agent@kernel", kind: "distill", reason: "r", observed: "2099-01-01T00:00:00.000Z" }, home);
+    const n = readPersonNotes("maya", home);
+    expect(n.ok && n.observedThrough).toBe(n.ok && n.observedAt);
     expect(readFileSync(personNotesPaths("maya", home).archive, "utf8")).toContain("12-27: noted");
     expect(writePersonNotes("maya", { text: long + "- more\n", by: "operator-agent@kernel", kind: "distill", reason: "r" }, home)).toMatchObject({ ok: false, code: "too_long" });
   });

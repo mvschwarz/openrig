@@ -135,7 +135,9 @@ function commit(personId: string, home: string, text: string, change: Omit<Notes
   const paths = personNotesPaths(personId, home);
   const at = new Date().toISOString();
   // A distill's look: when it looked, and the end of the signals it reviewed (only that far: anything after its read is still new).
-  const looked: Pick<HistoryFile, "observedAt" | "observedThrough"> = change.kind === "distill" ? { observedAt: at, observedThrough: observed ?? at }
+  // Where the reviewed read ended, never later than the save itself: a future time (a hand-run save) would make the next reads skip
+  // everything before it.
+  const looked: Pick<HistoryFile, "observedAt" | "observedThrough"> = change.kind === "distill" ? { observedAt: at, observedThrough: observed && observed < at ? observed : at }
     : { observedAt: now.observedAt, observedThrough: now.observedThrough };
   const current = now.last ? { ...now.last, ...(now.exists ? { text: now.text } : {}) } : null;
   if (text === now.text) {

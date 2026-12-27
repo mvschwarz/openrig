@@ -513,7 +513,7 @@ export function addHumanFragment(
   // as their own: refused, with the folder to move.
   const leftNotes = join(home, "gateway", "notes", v.fragment.entityId);
   if (!existsSync(file) && existsSync(leftNotes)) {
-    return { ok: false, error: `"${v.fragment.entityId}" was someone's id before, and their Needs you notes are still at ${leftNotes} (their removal couldn't move them). Move that folder aside (for example into ${join(humansDir(home), ".archive")}), then add the person again, so they don't start with someone else's notes.` };
+    return { ok: false, error: `"${v.fragment.entityId}" was someone's id before, and their Needs you notes are still at ${leftNotes} (they weren't moved when that person was removed). Move that folder aside (for example into ${join(humansDir(home), ".archive")}), then add the person again, so they don't start with someone else's notes.` };
   }
   const w = atomicWrite(file, stringifyYaml(v.fragment));
   if (!w.ok) return { ok: false, error: w.error };

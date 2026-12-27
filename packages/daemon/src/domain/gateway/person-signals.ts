@@ -41,7 +41,8 @@ export interface PersonSignalCard {
 export type PersonSignalsResult =
   | { ok: true; personId: string; address: string; since: string; readAt: string;
       /** Where this read's review ends: save a distill of it with this (--observed), and the next default read starts here. readAt,
-       *  or when the read was cut at its limit (truncated), the newest card it holds: the cards past it come in the next read. */
+       *  or when the read was cut at its limit (truncated), the arrival of the last card it holds (never before `since`): the cards past it
+       *  come in the next read. */
       through: string; cards: PersonSignalCard[];
       counts: { cards: number; answered: number; open: number; stale: number } & Record<FeedbackSignal, number>; truncated: boolean }
   | { ok: false; code: "bad_id" | "bad_since"; error: string };
@@ -53,7 +54,7 @@ const parse = <T>(raw: unknown, fallback: T): T => {
 const words = (s: unknown) => (typeof s === "string" && s.trim() ? s.trim().slice(0, WORDS_MAX) : undefined);
 
 /** The person's signals on cards created since `since`, or that they acted on since then, or that went stale since then; newest first.
- *  Past the limit it holds the oldest of them, so `through` (the newest it holds) leaves none behind. Only cards someone brought them:
+ *  Past the limit it holds those that arrived first (by the activity that brought each in), so `through` leaves none behind. Only cards someone brought them:
  *  never a row they sent themselves (a recovery notice about their own answer comes back from them), a stuck-sweep finding, or the update
  *  telling them their notes changed (person-notes), which would otherwise teach the next distill about the notes themselves. */
 export function personSignals(db: Database.Database, personId: string, opts: { since: string; now?: Date }): PersonSignalsResult {
@@ -65,14 +66,24 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   // An open card untouched since before `since` that went stale after it is news too (a weak "didn't need this"): its last change fell
   // in the week before `since`, or later, and at least a week before now.
   const staleFrom = new Date(Date.parse(since) - STALE_AFTER_MS).toISOString(), staleTo = new Date(now.getTime() - STALE_AFTER_MS).toISOString();
-  const picked = db.prepare(`SELECT qitem_id, summary, source_session, human_intent, human_questions, human_answers, tags, state, closure_reason,
-      ts_created, ts_updated FROM queue_items
-    WHERE destination_session = ? AND source_session != ?
-      AND (tags IS NULL OR (tags NOT LIKE '%"person-notes"%' AND tags NOT LIKE '%"stuck-sweep-finding"%'))
-      AND (ts_created >= ? OR ts_updated >= ?
-      OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?)
-      OR (state IN ('pending', 'in-progress', 'blocked') AND ts_updated >= ? AND ts_updated <= ?))
-    ORDER BY ts_created ASC LIMIT ?`).all(address, address, since, since, address, since, staleFrom, staleTo, CARD_LIMIT + 1) as Array<Record<string, string | null>>;
+  // Each card is placed by the activity that brought it in (arrival): the latest of its last change, the person's last act on it, and, for
+  // an open card, the moment it went stale when that's passed. The read is sorted and cut by it, and `through` is the last held card's, so
+  // `through` is never before `since` and the next read from it holds every card this one left out (a card created long ago and touched
+  // now arrives now, not when it was created).
+  const picked = db.prepare(`WITH touched AS (
+      SELECT qitem_id, summary, source_session, human_intent, human_questions, human_answers, tags, state, closure_reason, ts_created, ts_updated,
+        MAX(COALESCE(ts_updated, ts_created), COALESCE((SELECT MAX(acted_at) FROM mission_control_actions m WHERE m.qitem_id = queue_items.qitem_id
+          AND m.actor_session = ?), '')) AS touch
+      FROM queue_items
+      WHERE destination_session = ? AND source_session != ?
+        AND (tags IS NULL OR (tags NOT LIKE '%"person-notes"%' AND tags NOT LIKE '%"stuck-sweep-finding"%'))
+        AND (ts_created >= ? OR ts_updated >= ?
+        OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?)
+        OR (state IN ('pending', 'in-progress', 'blocked') AND ts_updated >= ? AND ts_updated <= ?)))
+    SELECT *, MAX(touch, CASE WHEN state IN ('pending', 'in-progress', 'blocked')
+        AND strftime('%Y-%m-%dT%H:%M:%fZ', touch, '+7 days') <= ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', touch, '+7 days') ELSE '' END) AS arrival
+    FROM touched ORDER BY arrival ASC, qitem_id ASC LIMIT ?`).all(address, address, address, since, since, address, since, staleFrom, staleTo, now.toISOString(),
+    CARD_LIMIT + 1) as Array<Record<string, string | null>>;
   const truncated = picked.length > CARD_LIMIT;
   const rows = picked.slice(0, CARD_LIMIT).reverse();
   const actsOf = db.prepare(`SELECT action_verb, acted_at, reason, annotation, audit_notes_json FROM mission_control_actions
@@ -151,5 +162,5 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     stale: cards.filter((c) => c.stale).length } as { cards: number; answered: number; open: number; stale: number } & Record<FeedbackSignal, number>;
   for (const s of FEEDBACK_SIGNALS) counts[s] = cards.reduce((n, c) => n + c.signals.filter((x) => x.signal === s).length, 0);
   const readAt = now.toISOString();
-  return { ok: true, personId, address, since, readAt, through: truncated && rows[0] ? String(rows[0].ts_created) : readAt, cards, counts, truncated };
+  return { ok: true, personId, address, since, readAt, through: truncated && rows[0] ? String(rows[0].arrival) : readAt, cards, counts, truncated };
 }

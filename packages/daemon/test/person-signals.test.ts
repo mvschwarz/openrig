@@ -166,4 +166,32 @@ describe("a person's signals", () => {
     expect(next.ok && next.cards.map((c) => c.title)).toEqual(["Card 500", "Card 499"]);
     expect(next.ok && next.truncated).toBe(false);
   });
+  // Cards created long before the last look and touched since (a week away, then 600 old updates acknowledged) arrive when they were
+  // touched: the read is cut by that, so `through` never goes back before `since`, and the read after it reaches a new card.
+  it("past its limit with old cards touched since, `through` stays at or after `since` and the next read reaches the new card", () => {
+    const f = fixture();
+    const insert = f.db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body, summary, human_intent)
+      VALUES (?, ?, ?, ?, ?, 'done', 'routine', 'b', ?, 'update')`);
+    const since = "2026-12-20T00:00:00.000Z";
+    for (let n = 0; n < 600; n++) {
+      const made = new Date(Date.parse("2026-11-01T00:00:00.000Z") + n * 60_000).toISOString(), touched = new Date(Date.parse("2026-12-21T00:00:00.000Z") + n * 1000).toISOString();
+      insert.run(`q-old-${n}`, made, touched, ASKER, PERSON, `Old ${n}`);
+    }
+    insert.run("q-new", "2026-12-22T00:00:00.000Z", "2026-12-22T00:00:00.000Z", ASKER, PERSON, "New card");
+    const first = personSignals(f.db, "maya", { since, now: f.now });
+    if (!first.ok) throw new Error(first.error);
+    expect(first.truncated).toBe(true);
+    expect(first.through >= since).toBe(true);
+    let at = first.through, seen = new Set(first.cards.map((c) => c.title));
+    for (let i = 0; i < 3 && !seen.has("New card"); i++) {
+      const next = personSignals(f.db, "maya", { since: at, now: f.now });
+      if (!next.ok) throw new Error(next.error);
+      expect(next.through >= at).toBe(true);
+      for (const c of next.cards) seen.add(c.title);
+      at = next.through;
+    }
+    expect(seen.has("New card")).toBe(true);
+    expect(seen.size).toBe(601);
+  });
+
 });
