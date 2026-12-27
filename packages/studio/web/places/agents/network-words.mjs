@@ -20,6 +20,14 @@ export const NWORDS = Object.freeze({
   /** Sending to an agent the roster says is disconnected: the hub keeps the request until it reconnects (the page never
    *  said why it waited). The hub's own sentence when it gives one, else this. */
   waitsForReconnect: (/** @type {string} */ agent) => `${agent} isn't connected now. A request waits until it reconnects.`,
+  // A network agent the network holds offline (a person on the network disconnected it, so its computer's next connect doesn't bring it back
+  // by itself): said in these words whatever the hub's own sentence is, with Reconnect where the host says it works (row.actions).
+  held: (/** @type {string} */ agent) => `${agent} isn't connected now. Its conversation stays here.`,
+  reconnect: "Reconnect", reconnecting: "Reconnecting…",
+  reconnectFailed: (/** @type {string} */ why) => why || "Reconnect didn't go through. Try again in a moment.",
+  /** After Reconnect: nothing holds it now, so its computer's next connect brings it back, with its history. The paste for that computer's agent. */
+  bringBack: (/** @type {string} */ agent) => `To bring ${agent} back with its history, paste this to your rig's agent:`,
+  bringBackPaste: (/** @type {string} */ agent, /** @type {string} */ seat) => `Reconnect ${agent} to my OpenRig network and keep its history. Run on this computer: rig network connect ${seat}`,
   /** A read that failed after a good one: the last view, as of then. */
   // The composer when the network can't be reached: "Not sent" with its reason.
   notSentUnreachable: (/** @type {string} */ network) => `Not sent. ${network || "The network"} can't be reached right now. Your message is still here, so try again.`,

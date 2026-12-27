@@ -1692,8 +1692,15 @@ export function netWorkTitle(q) {
 }
 
 const networkSends = new Map();
-/** Under the box, for an agent the roster says is disconnected: the hub's own sentence when it gives one, else ours; "" when connected. @param {any} a @param {string} name */
-export const offlineLine = (a, name) => (a?.connection === "disconnected" ? (typeof a.unavailable === "string" && a.unavailable ? a.unavailable : NWORDS.waitsForReconnect(name)) : "");
+/** Under the box, for an agent the roster says is disconnected: held offline by a person on the network (row.hold), Studio's own words; else
+ *  the hub's own sentence when it gives one, else ours; "" when connected. @param {any} a @param {string} name */
+export const offlineLine = (a, name) => (a?.connection !== "disconnected" ? "" : a.hold && typeof a.hold === "object" ? NWORDS.held(name)
+  : typeof a.unavailable === "string" && a.unavailable ? a.unavailable : NWORDS.waitsForReconnect(name));
+/** Whether this host can bring a held network agent back (its row lists "reconnect" in actions: the host fills it only where the POST works).
+ *  @param {any} a */
+export const canReconnect = (a) => a?.connection === "disconnected" && Array.isArray(a?.actions) && a.actions.includes("reconnect");
+/** The rig address a computer's agent reconnects by (its pod-seat@rig, without the host). @param {unknown} address */
+export const rigSeatOf = (address) => String(address ?? "").split("@").slice(0, 2).join("@");
 /** Whether the request a composer sent has an outcome now (answered, failed or withdrawn), so its "Waiting" can go. @param {any} requests @param {string} id */
 export const requestsEnded = (requests, id) => Array.isArray(requests) && requests.some((q) => q?.id === id && ["done", "failed", "canceled"].includes(q.state));
 /**
@@ -1801,9 +1808,28 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // By its address (?view=agents&agent=<address>), the key both apps know it by: never a slug.
   const netPage = ctx.cloud?.site ? { url: `${ctx.cloud.site}/account${ctx.cloud.net ? `?n=${encodeURIComponent(ctx.cloud.net)}` : ""}` } : null;
   const back = networkAgentLink({ network: netPage, seat: a.address ?? "", label: NWORDS.onOpenrig, section: tab });
+  // Reconnect: a network agent held offline that this host can bring back (row.actions). One press lifts the hold; its computer's next
+  // connect brings it back with its history, so the page says what to paste there, and re-reads the roster now (the chip follows it; never
+  // "connected" before the roster says so). Both buttons (head, under the box) are the same action.
+  const pressReconnect = async () => {
+    const btns = [...el.querySelectorAll("[data-net-reconnect]")], said = el.querySelector("[data-net-reconnect-said]");
+    for (const b of btns) { b.disabled = true; b.textContent = NWORDS.reconnecting; }
+    const r = await ctx.api(`/api/studio/network/${encodeURIComponent(id)}/reconnect`, { method: "POST", body: {} });
+    if (signal.aborted) return;
+    if (r?.ok === true) {
+      for (const b of btns) b.hidden = true;
+      if (said) { said.hidden = false; render(html`<span>${NWORDS.bringBack(name)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(name, rigSeatOf(a.address))}</code>`, said); }
+      const shared = netShared.get(ctx.api); if (shared) shared.at = 0;
+      await followRoster().catch(() => {});
+    } else {
+      for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; }
+      if (said) { said.hidden = false; render(html`${NWORDS.reconnectFailed(String(r?.why ?? ""))}`, said); }
+    }
+  };
+  const reconnectTpl = (/** @type {string} */ where) => html`<button class="or-btn small" type="button" data-net-reconnect=${where} @click=${pressReconnect}>${NWORDS.reconnect}</button>`;
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
-  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}<p class="v2a-note" role="status" data-net-reconnect-said hidden></p></div>${back || canReconnect(a) ? html`<div class="v2a-actions">${canReconnect(a) ? reconnectTpl("head") : nothing}${back ? trusted(back) : nothing}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
   // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
   // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
   // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
@@ -1816,6 +1842,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (notice) { notice.textContent = staleNow ? NWORDS.asOf(String(l.why), l.asOf ? hhmm(l.asOf) : "") : ""; notice.hidden = !staleNow; }
     const now = l.agents.find((/** @type {any} */ x) => x.id === id);
     onRoster(now); if (!now) return;
+    for (const b of el.querySelectorAll("[data-net-reconnect]")) if (!b.disabled) b.hidden = !canReconnect(now);
     // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
     followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
       refHref: (ref) => ctx.href({ agent: `net:${now.address}`, tab: "conv", ref }),
@@ -1843,7 +1870,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     return;
   }
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span>${canReconnect(a) ? html`<span class="sub">${reconnectTpl("composer")}</span>` : nothing}<span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   const draftKey = "network-draft:" + id;
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.
