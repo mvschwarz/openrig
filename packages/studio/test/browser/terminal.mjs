@@ -3,6 +3,7 @@
 // list (e2e/specs/harnesses.spec.mjs); open() draws one scenario for the screenshot spec (e2e/specs/terminal.spec.mjs).
 import place from "/web/places/agents/index.mjs";
 import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
+import { isMacLike, LINK_WORDS } from "/web/places/agents/term-links.mjs";
 
 const ID = "builder@team";
 const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [] };
@@ -245,6 +246,29 @@ window.harness.run = async () => {
     canvas?.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
     await sleep(300);
     check("a lost WebGL context drops to the DOM renderer at once", !main().querySelector(".xterm-screen canvas") && !!main().querySelector(".xterm-rows"), main().querySelector(".xterm-screen")?.innerHTML.slice(0, 200));
+  }
+  // 12b. Links: hovering one says how to open it, Cmd-click (Ctrl-click off a Mac) opens it in a new tab, and a plain click doesn't.
+  store.set("termRenderer", "dom"); store.set("termMode", "watch");
+  await open({ geometry: { cols: 80, rows: 24 }, width: 900, height: 700, stream: ["docs at https://example.com/docs/terminal for more\r\n"] });
+  await until(() => main().querySelector(".xterm-rows")?.textContent?.includes("https://example.com"), 2000);
+  await until(() => globalThis.WebLinksAddon, 2000); await sleep(100);
+  {
+    const opened = [], realOpen = window.open;
+    window.open = (/** @type {any} */ u) => { opened.push(String(u)); return null; };
+    try {
+      const scr = main().querySelector(".xterm-screen"), xt = main().querySelector(".xterm");
+      const r = scr?.getBoundingClientRect(), cw = (r?.width ?? 0) / 80, rh = (r?.height ?? 0) / 24;
+      const at = (type, mods = {}) => scr?.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, button: 0, buttons: type === "mousedown" ? 1 : 0,
+        clientX: (r?.left ?? 0) + 12.5 * cw, clientY: (r?.top ?? 0) + 0.5 * rh, ...mods }));
+      at("mousemove");
+      await until(() => xt?.getAttribute("title"), 1500);
+      check("hovering a link says how to open it", xt?.getAttribute("title") === (isMacLike() ? LINK_WORDS.mac : LINK_WORDS.other), JSON.stringify({ title: xt?.getAttribute("title") }));
+      const click = async (mods) => { at("mousedown", mods); at("mouseup", mods); at("click", mods); await sleep(150); };
+      await click({});
+      check("a plain click on a link doesn't open it (it selects or focuses)", opened.length === 0, JSON.stringify(opened));
+      await click(isMacLike() ? { metaKey: true } : { ctrlKey: true });
+      check(`${isMacLike() ? "Cmd" : "Ctrl"}-click opens the link, once`, opened.length === 1 && opened[0] === "https://example.com/docs/terminal", JSON.stringify(opened));
+    } finally { window.open = realOpen; }
   }
   // 13. Scrolling back through history: the wheel asks Core for this viewer's place in the pane's history (a scroll frame, the latest
   // ask only), a bar says it's looking back with Back to live, Core's answer at the top of the history stops the count, and Back to live

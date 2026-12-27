@@ -24,6 +24,7 @@ import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, 
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE, scrollToKeep } from "./term-fit.mjs";
+import { wireLinks } from "./term-links.mjs";
 import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
 import { wireFullDone, FULL_WORDS } from "./term-full.mjs";   // Done: out of the full-screen terminal on a phone on its side
 import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } from "./term-keys.mjs";
@@ -1268,6 +1269,15 @@ function loadWebgl() {
     js.onload = () => ok(globalThis.WebglAddon?.WebglAddon ?? null); js.onerror = () => { webglReady = null; ok(null); }; document.head.append(js);
   });
 }
+// xterm's link detection (vendored beside it), loaded once, for the Terminal tab: ./term-links.mjs says which click opens a link.
+// Resolves to the addon's class, or null when it can't load (the terminal works the same, links just don't open).
+let linksReady = null;
+function loadLinks() {
+  return linksReady ??= new Promise((ok) => {
+    const js = document.createElement("script"); js.src = "/shell/vendor/xterm/addon-web-links.js";
+    js.onload = () => ok(globalThis.WebLinksAddon?.WebLinksAddon ?? null); js.onerror = () => { linksReady = null; ok(null); }; document.head.append(js);
+  });
+}
 /** Draws `term` with WebGL where the browser can, and keeps the DOM renderer where it can't: no WebGL2, the addon failing to load, or
  *  the person's choice (store "termRenderer": "dom"). A lost context (a phone that backgrounded the page, a GPU reset) drops back to the
  *  DOM renderer by itself: the addon is disposed and xterm redraws with its own. `then` runs after a switch either way (the fit measures
@@ -1532,6 +1542,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Then WebGL where the browser has it (measured on the DOM rows first: WebGL draws to a canvas). Its cells can come out a pixel
     // different, so the fit runs again once it draws.
     useWebgl(term, ctx.store, signal, () => { if (!signal.aborted) refit(); });
+    // Links open in a new tab: Cmd-click (Ctrl-click off a Mac), or a tap on a touch screen.
+    loadLinks().then((Links) => { if (Links && !signal.aborted) wireLinks(term, Links); });
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
     // While this page holds the size (it's the one typing), a box that changes (a phone turned, a window resized, an iPad split) sends its
     // new size too, so the agent reflows to it straight away (resizeHeld, below).
