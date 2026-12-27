@@ -56,9 +56,9 @@ export const ago2 = (iso, now = Date.now()) => {
 // input keeps the caller's words (the Conversation says "To <agent>": in a shared workspace it could be anyone's).
 export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
-/** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
 /** How long the page waits for Core's answer to a fit it drew ahead of that answer before putting the line back. */
 const FIT_ANSWER_MS = 4000;
+/** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
 const withGeometry = (p) => `${p}${p.includes("?") ? "&" : "?"}geometry=1`;
 export const chatLabel = (m, name, mine = "You") => m.from === "me" ? (m.by === "you" ? "You" : m.byName ? m.byName : mine) : m.from === "other" ? `${m.handoff ? "Handoff from" : "From"} ${m.sender}` : name;
 export const when = (iso, now = new Date()) => {
