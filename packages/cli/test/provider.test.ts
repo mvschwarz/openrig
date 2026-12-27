@@ -385,6 +385,16 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(out).toContain("codex profile present but no usage meter");
   });
 
+  it("#5537 human: a host row prints its reason and each reading with its time", async () => {
+    const before = FOUR_BLOCK.hostUsage;
+    const unknownReason = "stale_reading: seat-c's five_hour window was last read at 2026-08-03T12:00:00.000Z";
+    FOUR_BLOCK.hostUsage = [{ ...before[0]!, state: "explicit_unknown", unknownReason }] as typeof before;
+    try {
+      const out = (await run(["status"], runningDeps(port))).logs.join("\n");
+      expect(out).toContain(`  claude  unknown  (${unknownReason})  [five_hour 10% read 2026-08-03T12:00:00.000Z]`);
+    } finally { FOUR_BLOCK.hostUsage = before; }
+  });
+
   it("S-C human: the conflict anomaly renders both-facts-visible (never a silent merge)", async () => {
     const out = (await run(["status"], runningDeps(port))).logs.join("\n");
     expect(out.toLowerCase()).toContain("conflict");

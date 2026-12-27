@@ -6,7 +6,10 @@
 // reading is kept on disk, so a daemon restart starts from the last readings, marked as from before the restart.
 
 import { NEARING_THRESHOLD_PERCENT } from "./host-usage-rollup.js";
+import { isReadablePercent, unreadablePercentReason, unreadableResetReason, USAGE_CLOCK_TOLERANCE_MS, USAGE_FRESH_FOR_MS } from "./usage-reading.js";
 import type {
+  ClaudeCreditsFact,
+  ClaudeTokenProbe,
   CodexCreditsFact,
   CodexReportedFacts,
   ProviderKind,
@@ -16,10 +19,7 @@ import type {
   UsageWindowRow,
 } from "./provider-types.js";
 
-/** A reading is too old to claim current capacity after this (Ops' openrig.subscription-usage.v1 rule). */
-export const USAGE_FRESH_FOR_MS = 15 * 60_000;
-/** An observation up to this far in the future is clock skew within tolerance (same rule). */
-export const USAGE_CLOCK_TOLERANCE_MS = 60_000;
+export { USAGE_CLOCK_TOLERANCE_MS, USAGE_FRESH_FOR_MS };
 
 /** Whether two readings' reset times name the same window: equal, or within the clock tolerance. */
 export function sameReset(a: string | null, b: string | null): boolean {
@@ -40,6 +40,10 @@ export interface UsageReadWindow {
   durationMins: number | null;
   usedPercent: number | null;
   resetsAt: string | null;
+  /** #5537: the provider reported a reset time that can't be read; `resetsAt` is then null. */
+  resetUnreadable?: true;
+  /** #5537: the provider reported something other than a number as the percentage; `usedPercent` is then null. */
+  percentUnreadable?: true;
 }
 
 export interface UsageReading<I> {
@@ -109,15 +113,22 @@ export function usageFreshness(observedAt: string, now: string, failedAfter: { a
 export function usageLevel(window: UsageReadWindow, limitEvidence: string | null, now: string):
   Pick<UsageWindowRow, "level" | "levelReason"> {
   if (window.status === "rejected" && !(window.resetsAt && Date.parse(now) >= Date.parse(window.resetsAt))) return { level: "exhausted", levelReason: "provider rejected this window (percentage may be unknown)" };
-  if (window.usedPercent === null) return { level: "unknown", levelReason: "no usage reported for this window" };
+  if (window.usedPercent === null && !window.percentUnreadable) return { level: "unknown", levelReason: "no usage reported for this window" };
+  const percent = isReadablePercent(window.usedPercent) ? window.usedPercent : null;
   const resetMs = window.resetsAt === null ? NaN : Date.parse(window.resetsAt);
   const nowMs = Date.parse(now);
   if (Number.isFinite(resetMs) && Number.isFinite(nowMs) && nowMs >= resetMs) {
     return { level: "unknown", levelReason: `reset passed at ${window.resetsAt}; a new reading is needed` };
   }
-  if (window.usedPercent >= 100) return { level: "exhausted", levelReason: "at the limit" };
+  // #5537: a value nobody can read is unknown, not room left or a limit; the provider's own limit evidence still counts.
+  const unreadable = window.percentUnreadable ? "reported a percentage that isn't a number"
+    : percent === null ? unreadablePercentReason(window.usedPercent)
+      : window.resetUnreadable ? "reported a reset time that can't be read"
+        : window.resetsAt !== null && !Number.isFinite(resetMs) ? unreadableResetReason(window.resetsAt) : null;
+  if (unreadable !== null && limitEvidence === null) return { level: "unknown", levelReason: unreadable };
+  if (unreadable === null && percent !== null && percent >= 100) return { level: "exhausted", levelReason: "at the limit" };
   if (limitEvidence !== null) return { level: "exhausted", levelReason: `provider limit evidence: ${limitEvidence}` };
-  if (window.usedPercent >= NEARING_THRESHOLD_PERCENT) return { level: "nearing", levelReason: `${NEARING_THRESHOLD_PERCENT}% or more used` };
+  if (percent !== null && percent >= NEARING_THRESHOLD_PERCENT) return { level: "nearing", levelReason: `${NEARING_THRESHOLD_PERCENT}% or more used` };
   return { level: "ok" };
 }
 
@@ -145,6 +156,23 @@ export function codexCreditsFact(
     ...freshness,
     ...availability,
   };
+}
+
+/** #5537: the same for a Claude token probe, from its `overageStatus` alone. Nothing is inferred from the windows or
+ *  from isUsingOverage. */
+export function claudeCreditsFact(
+  probe: Pick<ClaudeTokenProbe, "overageStatus">,
+  observedAt: string,
+  freshness: Pick<UsageWindowRow, "freshness" | "freshnessReason">,
+): ClaudeCreditsFact {
+  const status = probe.overageStatus;
+  const availability: Pick<ClaudeCreditsFact, "creditAvailability" | "availabilityReason"> = freshness.freshness !== "fresh"
+    ? { creditAvailability: "unknown", availabilityReason: `not a current reading (${freshness.freshnessReason ?? freshness.freshness})` }
+    : status === "allowed" || status === "allowed_warning"
+      ? { creditAvailability: "available", availabilityReason: `the provider reports overage allowed (overageStatus: ${status})` }
+      : status === "rejected" ? { creditAvailability: "unavailable", availabilityReason: "the provider reports overage rejected (overageStatus: rejected)" }
+        : { creditAvailability: "unknown", availabilityReason: "overageStatus not reported" };
+  return { observedAt, ...freshness, ...availability };
 }
 
 /** Whether a window's known reset has passed. No reset, no expectation: one is never invented. */
@@ -318,7 +346,7 @@ export class UsageWindows<I extends { source: string }, R> {
         window: w.window,
         durationMins: w.durationMins,
         usedPercent: w.usedPercent,
-        remainingPercent: w.usedPercent === null ? null : Math.max(0, 100 - w.usedPercent),
+        remainingPercent: isReadablePercent(w.usedPercent) ? 100 - w.usedPercent : null,
         resetsAt: w.resetsAt,
         observedAt: reading.observedAt,
         ...usageLevel(w, reading.limitEvidence, now),
@@ -343,6 +371,7 @@ export class UsageWindows<I extends { source: string }, R> {
         windows,
         limitEvidence: reading.limitEvidence,
         ...(provider === "codex" ? { codexCredits: codexCreditsFact(reading.codexReported, reading.observedAt, readingFreshness) } : {}),
+        ...(provider === "claude" && reading.probe ? { claudeCredits: claudeCreditsFact(reading.probe, reading.observedAt, readingFreshness) } : {}),
         latestFromSource: reading.latest,
         lastRefresh: this.lastRefresh,
         currentAvailability: known ? "known" : "unknown",

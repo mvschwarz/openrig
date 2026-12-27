@@ -92,6 +92,17 @@ describe("level and freshness are separate questions", () => {
     expect(usageLevel(w(null), "rate_limit_reached", T0)).toEqual({ level: "unknown", levelReason: "no usage reported for this window" });
   });
 
+  it.each([-5, 250, NaN, Infinity])("#5537: %s is no percentage: unknown with the value named, unless the provider itself reports the limit", (used) => {
+    expect(usageLevel(w(used), null, T0)).toEqual({ level: "unknown", levelReason: `reported ${used}, not a percentage from 0 to 100` });
+    expect(usageLevel(w(used), "rate_limit_reached", T0)).toEqual({ level: "exhausted", levelReason: "provider limit evidence: rate_limit_reached" });
+  });
+
+  it("#5537: 0% is a reading; a reset time that can't be read is unknown with a reason", () => {
+    expect(usageLevel(w(0), null, T0)).toEqual({ level: "ok" });
+    expect(usageLevel(w(10, "soon"), null, T0)).toEqual({ level: "unknown", levelReason: `reported a reset time that can't be read: "soon"` });
+    expect(usageLevel(w(10, null), null, T0)).toEqual({ level: "ok" });
+  });
+
   it("freshness ages from the observation: fresh to 15 min, stale after; future beyond 60 s is unavailable", () => {
     expect(usageFreshness(T0, at(15), null)).toEqual({ freshness: "fresh" });
     expect(usageFreshness(T0, at(16), null)).toEqual({ freshness: "stale", freshnessReason: "observed 16 min ago (fresh for 15 min)" });
@@ -118,6 +129,15 @@ describe("CodexUsageWindows: rows, failed refresh, identity, coalescing", () => 
     const weekly = row!.windows.find((x) => x.durationMins === 10080)!;
     expect(weekly).toMatchObject({ level: "exhausted", levelReason: "at the limit", freshness: "fresh", observedAt: T0, remainingPercent: 0 });
     expect(row!.currentAvailability).toBe("known");
+  });
+
+  it.each(["soon", "2030", -1, 1e300, {}])("#5537: a reported reset of %j is unknown through the real parser; a missing one is a window without a reset", async (resetsAt) => {
+    const answer = (primary: Record<string, unknown>) => ({ accountId: "acct-1", rateLimits: null, rateLimitsByLimitId: { codex: { limitId: "codex", primary, secondary: null } } });
+    const { windows } = scripted([okRead(answer({ usedPercent: 10, windowDurationMins: 300, resetsAt })), okRead(answer({ usedPercent: 10, windowDurationMins: 300, resetsAt: null }))]);
+    await windows.refresh();
+    expect(windows.project(T0)[0]!.windows[0]).toMatchObject({ usedPercent: 10, resetsAt: null, level: "unknown", levelReason: "reported a reset time that can't be read" });
+    await windows.refresh();
+    expect(windows.project(T0)[0]!.windows[0]).toMatchObject({ usedPercent: 10, resetsAt: null, level: "ok" });
   });
 
   it("limit evidence is shown once on the row and labels each window it upgrades", async () => {

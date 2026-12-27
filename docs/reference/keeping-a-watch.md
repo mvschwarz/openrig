@@ -276,6 +276,11 @@ windows. A reading from before a restart, superseded by a later read, older than
 These facts say nothing about whether a request used credits or whether a seat can run, and nothing acts on them. The
 plain view prints them on one `credits:` line under the row. An older daemon's rows don't carry the field.
 
+A Claude row read by the token probe carries `items[].observations[].row.claudeCredits` in the same way, with
+`creditAvailability` and `availabilityReason` taken only from the overage status a fresh probe reported: `allowed` or
+`allowed_warning` is `available`, `rejected` is `unavailable`, anything else is `unknown`. It says what the provider
+reported, not that credits remain.
+
 **Never put `--refresh` in the timer's check.** `rig provider status --all-hosts --refresh` starts a native read of the
 accounts on every machine. Run it only when the person asks for a fresh reading now.
 
@@ -292,8 +297,8 @@ accounts on every machine. Run it only when the person asks for a fresh reading 
 - **The window:** `items[].observations[].row.windows[].window`. Claude's are `five_hour` and `weekly`; Codex's are
   `primary` and `secondary`, with `items[].observations[].row.windows[].durationMins` saying which is which.
 - **The threshold:** on `items[].observations[].row.windows[].remainingPercent`. It's a percentage, and no absolute
-  amount is served. Remaining is 100 minus `items[].observations[].row.windows[].usedPercent`, never below 0. Both are
-  null when the machine reported no usage for the window.
+  amount is served. Remaining is 100 minus `items[].observations[].row.windows[].usedPercent`. Both are null when the
+  machine reported no usage for the window. Remaining alone is null when the reported percentage isn't from 0 to 100.
 
 **What each part of the answer means:**
 
