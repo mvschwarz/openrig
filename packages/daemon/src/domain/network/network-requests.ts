@@ -520,6 +520,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     /** The connection of the agent the caller chose as the peer (a team read's member `connection`): the request goes to
      *  that agent, whatever its address is now. */
     peerConnection?: unknown;
+    /** false files the request without the bound seat's continuation: for a caller that reads the request's own outcome itself,
+     *  so no seat holds a parked resume item for work it never asked for. Default true. */
+    continuation?: unknown;
     /** The route records the actual caller; direct/internal callers keep the binding seat as before. */
     caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags">;
     /** The caller's own check of a new request, run again inside the local commit that records it, before anything is
@@ -539,6 +542,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (requesterLocal && text(input.peer)) throw new NetworkBindingError("invalid_request_route", "Choose a peer or --requester-of, not both.");
   if (!requestId || /\s/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "Give the request an id of your own with no spaces, unique to this request; retry only with the same id.");
   if (!body.trim()) throw new NetworkBindingError("invalid_body", "The request needs a body: what to do and what to return.");
+  if (input.continuation !== undefined && typeof input.continuation !== "boolean") {
+    throw new NetworkBindingError("invalid_continuation", "continuation is true or false: false files the request without a continuation for the bound seat.");
+  }
+  const parkContinuation = input.continuation !== false;
   let token = usableToken(deps, binding);
   // A seat on an account's network whose name breaks the network's rule is held there, as the connector's pass holds it: its
   // binding, connection and work are kept, and no new request goes out through it under its old address until its seat is
@@ -721,13 +728,14 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
           "Local cancellation does not cancel the hub task. A local close may precede dispatch, and a wake is not proof that a peer answered. Report an unknown or missing result as unknown.",
           `Original request: ${requestId}${requesterLocal ? ` (about imported work ${requesterLocal})` : ""}. Read its body for the question and context.`,
         ].join("\n\n");
-        const previous = deps.queueRepo.getById(waitId);
+        // Without a continuation, none is looked for or made.
+        const previous = parkContinuation ? deps.queueRepo.getById(waitId) : null;
         // The wait is this request's by its tags: the hub item (derived from the connection), the request and its body. Its
         // text names the participant's address for display, which a rename moves, so the text isn't compared.
         if (previous && (previous.sourceSession !== OPENRIG_SENDER || previous.destinationSession !== session
           || !previous.tags?.includes(`network-request-hub:${hubId}`) || !previous.tags.includes(`network-request:${requestId}`)
           || !previous.tags.includes(`network-request-body:${bodySha}`))) throw reused();
-        if (!previous) {
+        if (!previous && parkContinuation) {
           const waiting = deps.queueRepo.createWithinTransaction({
             qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: session,
             summary: `Resume network request ${requestId}`, body: waitBody,
