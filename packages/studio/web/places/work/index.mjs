@@ -1178,12 +1178,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       void fresh.list(() => ctx.api(listUrl, { signal, fresh: true }).then(usable), (l) => { d = l; items = d.items ?? []; drawList(); });
       void fresh.roster(() => ctx.api("/api/studio/agents", { signal, fresh: true }).then(usable), (ro) => { agents = agentsOf(ro); drawList(); });
     };
-    // A fresh plan also gives the heading its title and the views it offers (the Diagram once steps are recorded).
+    // A fresh plan also gives the heading its title and the views it offers (the Diagram once steps are recorded); a failed read keeps
+    // what was drawn.
     const projectHead = { at: 1, project: r.project, projectTitle: planNow?.title ?? "", views: projectViews };
     let drawTop = () => {};
     if (k === "project" && r.project) void runLevel(el, { r, ctx, signal, head: projectHead, missions: () => (planNow?.missions ?? []).map((/** @type {any} */ x) => ({ ...x, project: x.project ?? r.project ?? "" })),
       paint: (body, o) => { lwBody = body; lwP = o; drawList(); }, onTop: (f) => { drawTop = f; },
-      reread: () => { liveFresh(); return fresh.plan(() => askMissions(ctx, String(r.project), {}, { signal, fresh: true }), (p) => {
+      reread: () => { liveFresh(); return fresh.plan(() => askMissions(ctx, String(r.project), {}, { signal, fresh: true }).then(usable), (p) => {
         planNow = p; projectViews = viewsNow(); Object.assign(projectHead, { projectTitle: planNow?.title ?? "", views: projectViews }); drawList(); drawTop(); }); } });
     else drawList();
     if (k === "project" && r.project && isLive(r)) liveFresh();
