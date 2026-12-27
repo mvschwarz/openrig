@@ -2976,7 +2976,7 @@ export class RestoreOrchestrator {
         }
         for (const kept of repair.kept) warnings?.push(`Restore guidance: ${node.logicalId}: ${kept}`);
         for (const gap of repair.gaps) warnings?.push(`Restore guidance: ${node.logicalId}: ${gap}`);
-        this.guidanceRepairs.set(node.id, { file: guidance.targetPath, updated: [...repair.refreshed, ...repair.restoredChanged], kept: repair.kept });
+        this.guidanceRepairs.set(node.id, { file: guidance.targetPath, updated: [...repair.refreshed, ...repair.restoredChanged], kept: repair.keptBehind });
         if (startupCtx?.runtime === "codex" && liveRuntime === "codex"
           && resolve(guidance.targetPath) === resolve(launchCwd, "AGENTS.md")) {
           recordCodexGuidanceWrite(opts?.codexGuidance, guidance.targetPath, repair.writtenBytes);

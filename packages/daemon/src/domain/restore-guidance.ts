@@ -258,6 +258,17 @@ export interface GuidanceRepair {
    *  they are. A block written whose record wasn't saved is named here too (`guidance_block_record_not_saved`), and so are
    *  a kept block's removed repeats (`guidance_block_copies_removed`). */
   kept: string[];
+  /** Of `kept`, what a seat is told (seat-freshness): a block kept because someone edited it counts only when OpenRig's
+   *  own text for it moved since OpenRig last wrote it, so the seat lacks today's text; one kept for another reason counts. */
+  keptBehind: string[];
+}
+
+/** Whether OpenRig's text for a block moved since it last wrote it there: the source differs from the recorded write. */
+function openRigTextMoved(records: ManagedBlockRecords, targetPath: string, blockId: string, source: string): boolean {
+  try {
+    const recorded = records.get(targetPath, blockId);
+    return recorded === undefined || recorded !== managedBlockBodyHash(source);
+  } catch { return true; }
 }
 
 const KEPT_GUIDANCE_PREFIXES = ["guidance_block_edited: ", "guidance_block_may_be_stale: ", "guidance_block_record_unreadable: ",
@@ -301,7 +312,7 @@ export function restoreMissingGuidance(guidance: SeatGuidance, fs: ManagedBlockM
 }
 
 function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps, records?: ManagedBlockRecords): GuidanceRepair {
-  const repair: GuidanceRepair = { restored: [], restoredChanged: [], gaps: [], refreshed: [], kept: [] };
+  const repair: GuidanceRepair = { restored: [], restoredChanged: [], gaps: [], refreshed: [], kept: [], keptBehind: [] };
   let states: Map<string, BlockState>;
   let existing: string | null;
   try {
@@ -328,7 +339,10 @@ function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps
       }
       // #2456: the same decision every adapter's guidance write makes; an exact resume and a handover keep an unrecorded block.
       const decision = decideManagedBlock(existing ?? "", item.blockId, source, records, guidance.targetPath, { unrecorded: "keep", sourcePath: item.sourcePath });
-      if (decision.note) repair.kept.push(decision.note);
+      if (decision.note) {
+        repair.kept.push(decision.note);
+        if (decision.standing !== "edited" || openRigTextMoved(records, guidance.targetPath, item.blockId, source)) repair.keptBehind.push(decision.note);
+      }
       if (decision.write && decision.standing !== "current") {
         toWrite.push({ blockId: item.blockId, content: source, refresh: true });
         continue;
@@ -445,7 +459,7 @@ export function putBackSeatGuidance(input: {
   if (repair.restored.length > 0) notes.push(`OpenRig put back ${repair.restored.length} missing startup block${repair.restored.length === 1 ? "" : "s"} (${repair.restored.join(", ")}) in ${guidance.targetPath}`);
   if (repair.refreshed.length > 0) notes.push(`refreshed blocks ${repair.refreshed.join(", ")} in ${guidance.targetPath} from their current source files`);
   return { notes: [...notes, ...repair.kept, ...repair.gaps], startedWithoutRequired: withoutRequired(),
-    repair: { targetPath: guidance.targetPath, updated: [...repair.refreshed, ...repair.restoredChanged], kept: repair.kept },
+    repair: { targetPath: guidance.targetPath, updated: [...repair.refreshed, ...repair.restoredChanged], kept: repair.keptBehind },
     ...(input.startupCtx?.runtime === "codex" && input.cwd && nodePath.resolve(guidance.targetPath) === nodePath.resolve(input.cwd, "AGENTS.md")
       ? { codexGuidanceBytes: repair.writtenBytes } : {}) };
 }

@@ -12,7 +12,7 @@ import { putBackSeatGuidance } from "../src/domain/restore-guidance.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import {
   SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, noticeSeatFreshness, seatFreshnessBeforeCompaction, seatFreshnessDelivered,
-  seatFreshnessLines, writeCodexSeatBlocks,
+  seatFreshnessLines, tellRestoredSeat, writeCodexSeatBlocks,
 } from "../src/domain/seat-freshness.js";
 import type { NodeStartupSnapshot } from "../src/domain/types.js";
 
@@ -143,6 +143,66 @@ describe("putBackSeatGuidance names the blocks that hold other text than OpenRig
     fs.writeFileSync(path.join(spec, "SOP.md"), "v3");
     expect(putBack().repair).toMatchObject({ updated: ["SOP.md"] });
     expect(fs.readFileSync(file, "utf8")).toContain("v3");
+  });
+
+  it("names a block someone edited only once OpenRig's own text for it moved: before, it isn't news", () => {
+    const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+    fs.mkdirSync(spec); fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(spec, "SOP.md"), "v1");
+    const file = path.join(cwd, "CLAUDE.md");
+    const records = recordsOf();
+    mergeManagedBlock(realFs, file, "SOP.md", "v1");
+    records.set(file, "SOP.md", "v1");
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("v1", "my own wording"));
+    const putBack = () => putBackSeatGuidance({ startupCtx: startupWithSop(spec), cwd, claudeManagedBlockFile: null, seatSkillsLineYes: false,
+      fs: realFs, linkInfo: () => null, records });
+    // The source is as OpenRig last wrote it: the edit is the person's own, and the restore's notes still name it.
+    const same = putBack();
+    expect(same.repair).toMatchObject({ updated: [], kept: [] });
+    expect(same.notes.join("\n")).toContain("guidance_block_edited");
+    // The source moved: the seat lacks today's text, which is news.
+    fs.writeFileSync(path.join(spec, "SOP.md"), "v2");
+    expect(putBack().repair?.kept).toEqual([expect.stringMatching(/^guidance_block_edited: .*SOP\.md was edited by hand/)]);
+    expect(fs.readFileSync(file, "utf8")).toContain("my own wording");
+  });
+});
+
+describe("tellRestoredSeat: two exact resumes after one upgrade tell what changed once", () => {
+  const kept = (file: string) => [`guidance_block_edited: ${file}: RULES.md was edited by hand since OpenRig wrote it, so it wasn't refreshed from /spec/RULES.md`];
+
+  it("Claude: the first resume tells the updated block and the edited one behind it; the second sends nothing", async () => {
+    const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+    const seat = { rigId: `rig-${path.basename(tmp())}`, nodeId: "n1", logicalId: "dev.impl", runtime: "claude-code", sessionName: "dev-impl@team",
+      startupCtx: null, cwd: "/w" };
+    const deps = { create, claudeLaunch: () => null };
+    expect(await tellRestoredSeat(deps, { ...seat, guidance: { file: "/w/CLAUDE.md", updated: ["SOP.md"], kept: kept("/w/CLAUDE.md") } })).toBe("sent");
+    expect(create.mock.calls[0]![0].body).toContain("OpenRig updated its blocks SOP.md");
+    expect(create.mock.calls[0]![0].body).toContain("RULES.md was edited by hand");
+    // The next resume: SOP.md is current; RULES.md is still kept, which the seat was told.
+    expect(await tellRestoredSeat(deps, { ...seat, guidance: { file: "/w/CLAUDE.md", updated: [], kept: kept("/w/CLAUDE.md") } })).toBe("unchanged");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("Codex: the first resume tells the updated block and the file; the second sends nothing; a changed file is told again", async () => {
+    const root = tmp(), spec = path.join(root, "spec");
+    fs.mkdirSync(spec); fs.mkdirSync(path.join(root, "work"));
+    fs.writeFileSync(path.join(spec, "SOP.md"), "sop v2");
+    const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+    const seat = { rigId: `rig-${path.basename(root)}`, nodeId: "n1", logicalId: "dev.impl", runtime: "codex", sessionName: "dev-impl@team",
+      startupCtx: startupWithSop(spec, "codex"), cwd: path.join(root, "work") };
+    const deps = { create };
+    const agents = path.join(seat.cwd, "AGENTS.md");
+    expect(await tellRestoredSeat(deps, { ...seat, guidance: { file: agents, updated: ["SOP.md"], kept: [] } })).toBe("sent");
+    expect(create.mock.calls[0]![0].body).toContain("OpenRig updated its blocks SOP.md");
+    expect(create.mock.calls[0]![0].body).toContain("OpenRig's current blocks for this seat are in");
+    expect(await tellRestoredSeat(deps, { ...seat, guidance: { file: agents, updated: [], kept: [] } })).toBe("unchanged");
+    // An upgrade later changes the source: the file's line is told again, by itself.
+    fs.writeFileSync(path.join(spec, "SOP.md"), "sop v3");
+    expect(await tellRestoredSeat(deps, { ...seat, guidance: { file: agents, updated: [], kept: [] } })).toBe("sent");
+    const third = create.mock.calls[1]![0].body;
+    expect(third).toContain("OpenRig's current blocks for this seat are in");
+    expect(third).not.toContain("OpenRig updated its blocks");
+    expect(create).toHaveBeenCalledTimes(2);
   });
 });
 
