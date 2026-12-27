@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { callerAncestors, callerOwnsPane, tmuxNamesServer, type CallerAncestors } from "../caller-pane.js";
 import { Command } from "commander";
 import { readOwnHostName, resolveEffectiveHost } from "../host-selection.js";
 import { execSync } from "node:child_process";
@@ -217,10 +218,14 @@ function buildPartialWhoamiResult(source: { nodeId?: string; sessionName?: strin
  * 6. TMUX_PANE → @rigged_session_name tmux metadata
  * 7. TMUX_PANE → tmux display-message (raw session name)
  * 8. fail
+ * Steps 5-7 apply only to the caller's own pane (callerOwnsPane): with TMUX set, tmux asks the caller's own server;
+ * without it, the default server, whose pane with that id may be another seat, so it counts only when its process is
+ * one of this command's own. Otherwise the identity is unknown, never another seat's.
  */
 export function resolveIdentitySource(
   opts: { nodeId?: string; session?: string },
   tmuxExec: TmuxExecFn = defaultTmuxExec,
+  ancestors: CallerAncestors = callerAncestors,
 ): { nodeId?: string; sessionName?: string } | null {
   if (opts.nodeId) return { nodeId: opts.nodeId };
   if (opts.session) return { sessionName: opts.session };
@@ -237,7 +242,11 @@ export function resolveIdentitySource(
 
   // TMUX_PANE fallback — try OpenRig metadata first, then raw session name
   const tmuxPane = process.env["TMUX_PANE"];
-  if (tmuxPane) {
+  const panePid = (pane: string) => {
+    const value = tmuxExec(`tmux display-message -p -t ${JSON.stringify(pane)} "#{pane_pid}"`);
+    return /^\d+$/.test(value) ? Number(value) : null;
+  };
+  if (tmuxPane && callerOwnsPane(tmuxPane, { panePid, ancestors })) {
     // Step 5: @rigged_node_id metadata (strongest adopted-session anchor)
     try {
       const nodeId = tmuxExec(`tmux show-option -v -t ${JSON.stringify(tmuxPane)} @rigged_node_id`);
@@ -333,7 +342,9 @@ left out. --all-peers lists every one (today's compact output).`)
 
       const source = resolveIdentitySource(opts);
       if (!source) {
-        console.error("Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.");
+        console.error(process.env["TMUX_PANE"] && !tmuxNamesServer()
+          ? "Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and it isn't this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME."
+          : "Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.");
         process.exitCode = 1;
         return;
       }
