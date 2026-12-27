@@ -131,6 +131,10 @@ test("an unset Yes/No or choice picks nothing for the person", () => {
   assert.match(yesNo, /<option value=""[^>]*selected[^>]*>Not set<\/option>/);
   const choice = toHtml(inputTpl(entryOf({ key: "terminal.tmux_server", value: null, source: "default", visibility: "shown", writeRoute: true, type: "enum", choices: ["default", "openrig"] })));
   assert.match(choice, /<option value=""[^>]*selected[^>]*>Not set<\/option>/);
+  // Core's own empty choice (provider.selected offers "") reads Not set, never a blank line.
+  const withEmpty = toHtml(inputTpl(entryOf({ key: "provider.selected", value: "", source: "default", visibility: "shown", writeRoute: true, type: "enum", choices: ["", "claude", "codex"] })));
+  assert.match(withEmpty, /<option value=""[^>]*selected[^>]*>Not set<\/option>/, "the empty choice is named");
+  assert.equal((withEmpty.match(/<option value=""/g) ?? []).length, 1, "one empty option, not two");
   // A set one stays as it was: no empty choice offered.
   assert.doesNotMatch(toHtml(inputTpl(entryOf({ key: "ui.compact", value: false, source: "file", visibility: "shown", writeRoute: true, type: "boolean" }))), /Not set/);
 });

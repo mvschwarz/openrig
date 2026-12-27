@@ -80,7 +80,7 @@ export const inputTpl = (e, draft) => {
     const on = cur === "true", off = cur === "false";
     return html`<select data-setting-input aria-label=${SWORDS.edit(e.key)}>${on || off ? nothing : unset}<option value="true" ?selected=${on}>${SWORDS.yes}</option><option value="false" ?selected=${off}>${SWORDS.no}</option></select>`;
   }
-  if (t === "enum" && e.edit.choices?.length) return html`<select data-setting-input aria-label=${SWORDS.edit(e.key)}>${e.edit.choices.includes(cur) ? nothing : unset}${e.edit.choices.map((/** @type {string} */ c) => html`<option value=${c} ?selected=${c === cur}>${c}</option>`)}</select>`;
+  if (t === "enum" && e.edit.choices?.length) return html`<select data-setting-input aria-label=${SWORDS.edit(e.key)}>${e.edit.choices.includes(cur) ? nothing : unset}${e.edit.choices.map((/** @type {string} */ c) => html`<option value=${c} ?selected=${c === cur}>${c === "" ? SWORDS.empty : c}</option>`)}</select>`;
   if (t === "integer") return html`<input type="number" step="1" data-setting-input aria-label=${SWORDS.edit(e.key)} .value=${cur} min=${e.edit.range?.min ?? nothing} max=${e.edit.range?.max ?? nothing}>`;
   return html`<input type="text" data-setting-input aria-label=${SWORDS.edit(e.key)} .value=${cur} autocomplete="off" spellcheck="false" style="width:100%">`;
 };
@@ -196,12 +196,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
         else { st.said = { key, text: said, bad: true }; st.open = key; st.draft = null; }
       }
       draw();
+      // Keyboard: Save was disabled while sending, so focus fell to the page. The editor closed: back to the row's Change. Still open
+      // (refused, or kept to save again): on its value. Only when focus is on the page or still in this row: never pulled from elsewhere.
+      const active = document.activeElement, rowEl = root.querySelector(`[data-setting="${CSS.escape(key)}"]`);
+      if (!active || active === document.body || (rowEl && rowEl.contains(active))) {
+        if (st.open !== key) backTo(key); else rowEl?.querySelector("[data-setting-input]")?.focus?.();
+      }
     };
+    /** Focus a row's Change after its editor closes. @param {string} key */
+    const backTo = (key) => root.querySelector(`[data-setting="${CSS.escape(key)}"] [data-setting-edit]`)?.focus?.();
     /** @param {string} what @param {string} key @param {any} [row] */
     const on = (what, key, row) => {
       if (st.busy) return;
       if (what === "open") { st.open = key; st.said = null; st.draft = null; draw(); root.querySelector(`[data-setting="${CSS.escape(key)}"] [data-setting-input]`)?.focus?.(); return; }
-      else if (what === "cancel") { st.open = null; st.said = null; st.draft = null; }
+      else if (what === "cancel") { st.open = null; st.said = null; st.draft = null; draw(); backTo(key); return; }
       else if (what === "reset") {
         const el = root.querySelector(`[data-setting="${CSS.escape(key)}"] [data-setting-input]`);
         return void send("reset", key, "", typeof el?.value === "string" ? el.value : "");

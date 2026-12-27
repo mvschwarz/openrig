@@ -76,17 +76,20 @@ window.harness = {
     check("a save sends exactly the key and the new value", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "ui.timezone", value: "Europe/Berlin" }]), JSON.stringify(posts));
     check("after the save: the value as read back, Saved, the editor closed", row("ui.timezone").textContent.includes("Europe/Berlin") && row("ui.timezone").textContent.includes(SWORDS.saved)
       && !row("ui.timezone").querySelector("[data-setting-input]"), row("ui.timezone").textContent);
+    // Keyboard: the editor closing leaves focus on the row's Change, never on the page (it fell to the body).
+    check("after the save, focus is on the row's Change", document.activeElement === row("ui.timezone").querySelector("[data-setting-edit]"), document.activeElement?.outerHTML?.slice(0, 120));
     // 2. A setting applied at a restart says so after the save, and nothing more happens.
     row("daemon.port").querySelector("[data-setting-edit]").click(); await until(() => !!row("daemon.port").querySelector("[data-setting-input]"));
     const port = row("daemon.port").querySelector("[data-setting-input]");
     check("a number setting gets a number input in Core's range", port.type === "number" && port.min === "1" && port.max === "65535" && row("daemon.port").textContent.includes("From 1 to 65535."), port.outerHTML);
     check("Change puts the cursor in the input", document.activeElement === port, document.activeElement?.outerHTML);
     // 3. Core refuses: its words, the editor stays open with what was typed.
-    port.value = "seventy"; port.type = "text"; port.value = "seventy"; row("daemon.port").querySelector("[data-setting-save]").click();
+    port.value = "seventy"; port.type = "text"; port.value = "seventy"; row("daemon.port").querySelector("[data-setting-save]").focus(); row("daemon.port").querySelector("[data-setting-save]").click();
     await until(() => !!row("daemon.port").querySelector("[data-setting-said]"));
     const said = row("daemon.port").querySelector("[data-setting-said]");
     check("Core's refusal in Core's words, as an alert; the editor stays open", said?.textContent === "daemon.port must be a whole number from 1 to 65535" && said.getAttribute("role") === "alert"
       && !!row("daemon.port").querySelector("[data-setting-input]"), row("daemon.port").textContent);
+    check("refused: focus is on the value to correct", document.activeElement === row("daemon.port").querySelector("[data-setting-input]"), document.activeElement?.outerHTML?.slice(0, 120));
     row("daemon.port").querySelector("[data-setting-input]").value = "7500"; row("daemon.port").querySelector("[data-setting-save]").click();
     await until(() => row("daemon.port").textContent.includes(SWORDS.savedRestart));
     check("a restart setting: Saved, and when it takes effect; nothing restarts", row("daemon.port").textContent.includes("7500") && row("daemon.port").textContent.includes(SWORDS.savedRestart), row("daemon.port").textContent);
@@ -102,6 +105,7 @@ window.harness = {
     check("a Yes/No setting gets Yes and No", [...yn.options].map((o) => o.textContent).join("/") === "Yes/No" && yn.value === "false");
     row("ui.compact").querySelector("[data-setting-cancel]").click(); await until(() => !row("ui.compact").querySelector("[data-setting-input]"));
     check("Cancel closes it and sends nothing", posts.filter(([, b]) => b.key === "ui.compact").length === 0);
+    check("after Cancel, focus is back on the row's Change", document.activeElement === row("ui.compact").querySelector("[data-setting-edit]"), document.activeElement?.outerHTML?.slice(0, 120));
     row("ui.compact").querySelector("[data-setting-edit]").click(); await until(() => !!row("ui.compact").querySelector("select[data-setting-input]"));
     row("ui.compact").querySelector("select[data-setting-input]").value = "true"; row("ui.compact").querySelector("[data-setting-save]").click();
     await until(() => !!row("ui.compact").querySelector("[data-setting-said]"));
@@ -134,11 +138,13 @@ window.harness = {
     const motto = () => row("ui.motto");
     motto().querySelector("[data-setting-edit]").click(); await until(() => !!motto().querySelector("[data-setting-input]"));
     net.viewFails = true;
-    motto().querySelector("[data-setting-input]").value = "a long new motto"; motto().querySelector("[data-setting-save]").click();
+    motto().querySelector("[data-setting-input]").value = "a long new motto"; motto().querySelector("[data-setting-save]").focus(); motto().querySelector("[data-setting-save]").click();   // focus first, as a real click does
     await until(() => !!motto().querySelector("[data-setting-said]"));
     await new Promise((r) => setTimeout(r, 200));
     check("not confirmed and not read back: the editor stays with the typed value, says so, and sent it once", motto().querySelector("[data-setting-input]")?.value === "a long new motto"
       && motto().querySelector("[data-setting-said]")?.textContent === SWORDS.keptUnknown && posts.filter(([, b]) => b.key === "ui.motto").length === 1, motto().textContent);
+    // Keyboard: the editor stays open to save again, so focus goes to its value, never to the page (Save was disabled while sending).
+    check("kept: focus is on the typed value, ready to save again", document.activeElement === motto().querySelector("[data-setting-input]"), document.activeElement?.outerHTML?.slice(0, 120));
     net.viewFails = false; net.mottoAnswers = true;
     motto().querySelector("[data-setting-save]")?.click();   // (absent when the editor closed and lost the value: the check below fails)
     await until(() => motto().textContent.includes(SWORDS.saved) && !motto().querySelector("[data-setting-input]"));
@@ -161,6 +167,16 @@ window.harness = {
         note().querySelector("[data-setting-input]")?.value === `B-${answer}` && note().querySelector("[data-setting-said]")?.textContent.includes(SWORDS.newerUnsent)
         && posts.filter(([, b]) => b.key === "ui.note").length === sent + 1, `${note().textContent} | input=${note().querySelector("[data-setting-input]")?.value}`);
     }
+    // 10. A save settles while the person has gone on to another row: focus stays where they put it, never pulled back to this editor.
+    hold.answer = "unread"; net.viewFails = false;
+    if (!note().querySelector("[data-setting-input]")) { note().querySelector("[data-setting-edit]")?.click(); await until(() => !!note().querySelector("[data-setting-input]")); }
+    note().querySelector("[data-setting-input]").value = "C"; note().querySelector("[data-setting-save]").focus(); note().querySelector("[data-setting-save]").click();
+    await until(() => typeof hold.release === "function");
+    const elsewhere = row("daemon.port").querySelector("[data-setting-edit]"); elsewhere?.focus();
+    { const release = hold.release; hold.release = null; release(); }
+    await until(() => !!note().querySelector("[data-setting-said]") && !note().querySelector("[data-setting-save]")?.disabled);
+    await new Promise((r) => setTimeout(r, 150));
+    check("a save that settles after the person moved on leaves their focus where it is", document.activeElement === elsewhere && !!elsewhere, document.activeElement?.outerHTML?.slice(0, 120));
     net.viewFails = false;
     return out;
   },
