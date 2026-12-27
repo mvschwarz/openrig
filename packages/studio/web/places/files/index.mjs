@@ -394,7 +394,16 @@ async function mainOf(el, route, ctx, signal, show, again) {
       const box = /** @type {HTMLTextAreaElement | null} */ (fv()?.querySelector("textarea[data-file-text]")), btn = /** @type {HTMLButtonElement | null} */ (fv()?.querySelector("[data-file-save]"));
       if (!box) return;
       busy = true; if (btn) btn.disabled = true; say(FWORDS.saving);
-      const a = await ctx.api("/api/studio/files/write", { method: "POST", body: { root, path, content: ends(box.value), baseMtime: base }, signal }); if (!current()) return;
+      const a = await ctx.api("/api/studio/files/write", { method: "POST", body: { root, path, content: ends(box.value), baseMtime: base }, signal }); if (signal.aborted) return;
+      // Closed while its save was on its way (Cancel stays pressable): the answer never touches any editor, but what happened is said on the
+      // page itself (saved, or may have been saved, in the server's words), and with no editor open the page shows what's there now.
+      if (!current()) {
+        const said = a && a.ok !== false ? FWORDS.saved(there) : a?.code === "maybe_saved" ? (a.why || "") : "";
+        if (!said) return;
+        ed.note = said; redrawHead();
+        if (!ed.editing) await view(fv(), root, path, ctx, signal);
+        return;
+      }
       busy = false;
       if (a && a.ok !== false) { await stop(FWORDS.saved(there)); return; }
       // Not saved, or not known: the person's text stays in the box, and the server's own words say which. A save that may have gone

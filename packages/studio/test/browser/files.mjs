@@ -188,6 +188,8 @@ window.harness.run = async () => {
     }
     if (u === "/api/studio/files/write" && init?.method === "POST") {
       const b = JSON.parse(init.body); A.posts.push(b);
+      // holdWrite: this write waits until the test lets it go (a save still on its way when the person presses Cancel).
+      if (A.holdWrite) { A.holdWrite = false; await new Promise((go) => { A.releaseWrite = go; }); }
       if (A.mode === "maybe") return wire(503, { ok: false, code: "maybe_saved", why: "It may have been saved. Open the file again to check before saving again." });
       if (b.baseMtime !== A.mtime) return wire(409, { ok: false, conflict: true, why: "It changed since you opened it, so nothing was saved.", text: A.text, mtime: A.mtime });
       A.text = b.content; A.mtime += 1; A.versions += 1; return wire(200, { ok: true, mtime: A.mtime, rev: "a".repeat(40) });
@@ -282,6 +284,17 @@ window.harness.run = async () => {
   const reopened = A.posts.length; type(pv, "one\ntwo\nthree\nfour\n"); pv.querySelector("[data-file-save]").click();
   await until(() => /Saved on Lab box\./.test(pv.textContent));
   check("…and the new editor saves with the file's own line endings, at its version", A.posts.length === reopened + 1 && A.posts.at(-1).content === "one\ntwo\nthree\nfour\n" && A.posts.at(-1).baseMtime === A.mtime - 1, JSON.stringify(A.posts.at(-1)));
+  // Save, then Cancel while the save is on its way: the editor is gone, but a save that landed is still said, on the page itself, and the
+  // page shows what's there now.
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.holdWrite = true; type(pv, "saved after cancel\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => A.releaseWrite);
+  pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+  A.releaseWrite?.(); A.releaseWrite = null;
+  await until(() => /Saved on Lab box\./.test(pv.textContent) && /saved after cancel/.test(pv.textContent));
+  check("Save then Cancel: the save that landed is still said, on the page, with the text there now", /Saved on Lab box\./.test(pv.textContent) && /saved after cancel/.test(pv.textContent)
+    && !pv.querySelector("textarea[data-file-text]"), pv.textContent.slice(0, 300));
   A.text = "first line\n";
   // Read-only controls: the folder says writes: false, or says nothing.
   for (const w of [false, undefined]) {
