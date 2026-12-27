@@ -483,6 +483,18 @@ describe("rig ui disable-extension", () => {
       return captureLogs(() => program.parseAsync(["node", "rig", "ui", "install-app", ...args]).then(() => undefined));
     };
 
+    // An agent with only `rig` built a plain page; the help says where an app comes from.
+    it("its help names the building-studio-apps skill and create-studio --app, and `rig ui` says it adds apps", () => {
+      const ui = uiCommand(runningDeps(1));
+      expect(ui.description()).toContain("add an app");
+      const install = ui.commands.find(c => c.name() === "install-app")!;
+      let out = "";
+      install.configureOutput({ writeOut: (text: string) => { out += text; } });
+      install.outputHelp();
+      expect(out).toContain("building-studio-apps skill");
+      expect(out).toContain("create-studio <name> --app");
+    });
+
     it("sends absolute folders with the operator bearer and says the app is in Apps", async () => {
       await withDaemon({ status: 200, body: { id: "releases", name: "Releases", state: "active", output: "" } }, async (port, seen) => {
         // Resolved first: on Windows the command resolves these to drive paths (the Windows job, review round on the PR).

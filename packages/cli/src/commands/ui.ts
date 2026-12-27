@@ -143,7 +143,7 @@ async function openClassicUi(overrideUrl: string | undefined, opts: { print?: bo
 const INSTALL_REFUSALS = new Set(["app_refused", "invalid_app_source"]);
 
 export function uiCommand(depsOverride?: UiDeps): Command {
-  const cmd = new Command("ui").description("UI commands");
+  const cmd = new Command("ui").description("UI commands: open the Studio, add an app to it");
   const getDeps = (): UiDeps => depsOverride ?? {
     lifecycleDeps: realDeps(),
     exec: async (cmd, args) => {
@@ -235,6 +235,8 @@ export function uiCommand(depsOverride?: UiDeps): Command {
     .option("--provider <dir>", "The app's provider folder, if it has one")
     .option("--replace", "Replace the app if it's already in Studio (after you change it)")
     .option("--json", "Print the result as JSON")
+    // Where an app comes from: an agent that doesn't know the skill is there builds a page, not an app.
+    .addHelpText("after", "\nTo build an app first, use the building-studio-apps skill that OpenRig installs for your agents. It scaffolds one with create-studio <name> --app.")
     .action(async (dir: string, options: { provider?: string; replace?: boolean; json?: boolean }) => {
       const deps = getDeps();
       const status = await getDaemonStatus(deps.lifecycleDeps);
