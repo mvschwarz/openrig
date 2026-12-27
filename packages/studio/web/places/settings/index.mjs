@@ -3,7 +3,8 @@
 // search. Core's browser-safe view is the one source (server/places/settings.mjs): a credential, token, key or instruction body is never on
 // this page, only that it's withheld and why. This computer's settings change here: each one Core says can be written gets Change, with
 // the input its rules call for (Yes/No, its choices, a number in its range, text). After a save, the page shows the setting as Core reads
-// it now. One that takes effect at a restart says so; nothing restarts by itself. A paired machine's stay read only.
+// it now. One that takes effect at a restart says so; nothing restarts by itself. One a profile that manages this machine sets is read only
+// and says why. One that decides who can reach this computer asks first, naming the effect. A paired machine's stay read only.
 import { html, render, nothing, mount, trusted } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";   // the kit's one waiting mark
 import { icon } from "../../kit/icons.mjs";
@@ -29,13 +30,20 @@ export const SWORDS = Object.freeze({
   yes: "Yes", no: "No", range: (/** @type {number | undefined} */ min, /** @type {number | undefined} */ max) => min !== undefined && max !== undefined ? `From ${min} to ${max}.` : min !== undefined ? `At least ${min}.` : `At most ${max}.`,
   failed: "The change couldn't be sent. Try again.",
   savedUnread: "Saved. Reload to see it as OpenRig reads it now.",
-  wholeNumber: "Enter a whole number.",
+  unconfirmed: "OpenRig didn't confirm the change. The setting is shown as OpenRig reads it now.",
+  wholeNumber: "Enter a whole number.", chooseFirst: "Choose a value first.",
+  managed: (/** @type {string | null} */ profile) => profile ? `Set by the ${profile} profile, so it can't be changed here.` : "Set by a profile that manages this machine, so it can't be changed here.",
+  // A setting that decides who can reach this computer: what it decides, then what a wrong value does and how it's fixed.
+  door: (/** @type {string} */ key) => `${key} ${key === "daemon.host" ? "decides which address OpenRig listens on" : "decides which pages and addresses can reach OpenRig on this computer"}. A wrong value can shut this Studio out after OpenRig restarts; then fix it with rig config.`,
+  saveIt: "Save it",
 });
+/** The settings that decide who can reach OpenRig on this computer: a change asks first. */
+export const DOOR_KEYS = new Set(["daemon.host", "daemon.allowed_hosts", "daemon.allowed_origins"]);
 
-/** Where a value comes from, in words (Core's source names; anything else as it came). @param {string} s */
 /** A settings source's state in words; the normal one (found) says nothing. @param {string} s */
 export const stateWords = (s) => ({ present: "", missing: "not created yet, so the defaults apply", malformed: "can't be read as settings",
   unavailable: "couldn't be read" })[s] ?? "";
+/** Where a value comes from, in words (Core's source names; anything else as it came). @param {string} s */
 export const sourceWords = (s) => ({ env: "Environment variable", environment: "Environment variable", file: "Settings file", default: "Default",
   derived: "Default", unavailable: "Not available", unknown: "Not known" })[s] ?? (s ? s.charAt(0).toUpperCase() + s.slice(1) : "Not known");
 /** A group's name ("slack" -> "Slack", "health_policy" -> "Health policy"). @param {string} id */
@@ -55,28 +63,35 @@ export function matching(groups, q) {
     || `${e.key} ${valueWords(e.value)} ${groupLabel(g.id)}`.toLowerCase().includes(t)) })).filter((g) => g.entries.length);
 }
 
-/** The input for a new value, by Core's rules for the key. @param {any} e */
+/** The input for a new value, by Core's rules for the key. An unset Yes/No or choice starts on Not set: nothing is picked for the person.
+ *  @param {any} e */
 export const inputTpl = (e) => {
   const t = e.edit?.type, cur = e.value === undefined || e.value === null ? "" : String(e.value);
-  if (t === "boolean") return html`<select data-setting-input aria-label=${SWORDS.edit(e.key)}><option value="true" ?selected=${e.value === true || cur === "true"}>${SWORDS.yes}</option><option value="false" ?selected=${!(e.value === true || cur === "true")}>${SWORDS.no}</option></select>`;
-  if (t === "enum" && e.edit.choices?.length) return html`<select data-setting-input aria-label=${SWORDS.edit(e.key)}>${e.edit.choices.map((/** @type {string} */ c) => html`<option value=${c} ?selected=${c === cur}>${c}</option>`)}</select>`;
+  const unset = html`<option value="" selected>${SWORDS.empty}</option>`;
+  if (t === "boolean") {
+    const on = cur === "true", off = cur === "false";
+    return html`<select data-setting-input aria-label=${SWORDS.edit(e.key)}>${on || off ? nothing : unset}<option value="true" ?selected=${on}>${SWORDS.yes}</option><option value="false" ?selected=${off}>${SWORDS.no}</option></select>`;
+  }
+  if (t === "enum" && e.edit.choices?.length) return html`<select data-setting-input aria-label=${SWORDS.edit(e.key)}>${e.edit.choices.includes(cur) ? nothing : unset}${e.edit.choices.map((/** @type {string} */ c) => html`<option value=${c} ?selected=${c === cur}>${c}</option>`)}</select>`;
   if (t === "integer") return html`<input type="number" step="1" data-setting-input aria-label=${SWORDS.edit(e.key)} .value=${cur} min=${e.edit.range?.min ?? nothing} max=${e.edit.range?.max ?? nothing}>`;
   return html`<input type="text" data-setting-input aria-label=${SWORDS.edit(e.key)} .value=${Array.isArray(e.value) ? e.value.join(", ") : cur} autocomplete="off" spellcheck="false" style="width:100%">`;
 };
-/** One setting's row. ed: this page's edit state (which key is open, a save on its way, the last answer's line).
- *  @param {any} e @param {{ open?: string | null, busy?: boolean, said?: { key: string, text: string, bad?: boolean } | null, on?: (what: string, key: string, el?: any) => void, can?: boolean }} [ed] */
+/** One setting's row. ed: this page's edit state (which key is open, a save on its way, a change waiting on its confirm, the last answer's line).
+ *  @param {any} e @param {{ open?: string | null, busy?: boolean, confirm?: { key: string, value: string } | null, said?: { key: string, text: string, bad?: boolean } | null, on?: (what: string, key: string, el?: any) => void, can?: boolean }} [ed] */
 export const rowTpl = (e, ed = {}) => {
   const val = e.visibility === "withheld" ? html`<span class="muted">${SWORDS.withheld}</span>`
     : e.visibility === "unavailable" ? html`<span class="muted">${SWORDS.unavailable}</span>` : html`<span data-value>${valueWords(e.value)}</span>`;
   const differs = "defaultValue" in e && e.visibility === "shown" && valueWords(e.defaultValue) !== valueWords(e.value);
   const notes = [differs ? SWORDS.dflt(valueWords(e.defaultValue)) : "", e.visibility !== "shown" && e.reason ? e.reason : "", e.restart ? SWORDS.restart : "",
-    e.fromEnv ? SWORDS.fromEnv : ""].filter(Boolean);
+    e.fromEnv ? SWORDS.fromEnv : "", e.managed ? SWORDS.managed(e.managed.profile) : "", e.managed?.reason ?? ""].filter(Boolean);
   const open = ed.open === e.key, said = ed.said?.key === e.key ? ed.said : null, on = ed.on ?? (() => {});
   const editor = !ed.can || !e.edit ? nothing : open
     ? html`<div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px" data-setting-editor>${inputTpl(e)}<button class="or-btn primary small" type="button" data-setting-save ?disabled=${ed.busy}
         @click=${(/** @type {any} */ ev) => on("save", e.key, ev.target.closest("tr"))}>${ed.busy ? SWORDS.saving : SWORDS.save}</button>${e.source === "file" ? html`<button class="or-btn small" type="button" data-setting-reset ?disabled=${ed.busy}
         @click=${() => on("reset", e.key)}>${SWORDS.reset}</button>` : nothing}<button class="or-btn ghost small" type="button" data-setting-cancel ?disabled=${ed.busy} @click=${() => on("cancel", e.key)}>${SWORDS.cancel}</button></div>
-      ${e.edit.range ? html`<div class="sub">${SWORDS.range(e.edit.range.min, e.edit.range.max)}</div>` : nothing}`
+      ${e.edit.range ? html`<div class="sub">${SWORDS.range(e.edit.range.min, e.edit.range.max)}</div>` : nothing}
+      ${ed.confirm?.key === e.key ? html`<div class="sub" role="alert" data-setting-confirm>${SWORDS.door(e.key)} <span class="row" style="gap:8px;display:inline-flex"><button class="or-btn danger small" type="button" data-setting-confirm-save ?disabled=${ed.busy}
+        @click=${() => on("confirm", e.key)}>${SWORDS.saveIt}</button><button class="or-btn ghost small" type="button" ?disabled=${ed.busy} @click=${() => on("cancel", e.key)}>${SWORDS.cancel}</button></span></div>` : nothing}`
     : html`<button class="or-link" type="button" data-setting-edit style="margin-left:12px" aria-label=${SWORDS.edit(e.key)} @click=${() => on("open", e.key)}>${SWORDS.editWord}</button>`;
   const line = said ? html`<div class="sub" role=${said.bad ? "alert" : "status"} data-setting-said>${said.text}</div>` : nothing;
   return html`<tr data-setting=${e.key}><td class="mono" style="width:34%;word-break:break-all">${e.key}</td><td>${open ? nothing : val}${notes.length ? html`<div class="sub">${notes.join(" ")}</div>` : nothing}${editor}${line}</td><td class="muted" style="width:18%">${sourceWords(e.source)}</td></tr>`;
@@ -128,8 +143,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const name = d?.machine?.name ?? where;
     let q = "";
     // This computer's settings change here (the server says whether this Studio may: canChange); a paired machine's never do.
-    /** @type {{ open: string | null, busy: boolean, said: { key: string, text: string, bad?: boolean } | null }} */
-    const st = { open: null, busy: false, said: null };
+    /** @type {{ open: string | null, busy: boolean, confirm: { key: string, value: string } | null, said: { key: string, text: string, bad?: boolean } | null }} */
+    const st = { open: null, busy: false, confirm: null, said: null };
     const can = !route.machine && d?.ok === true && d?.canChange === true;
     /** Put Core's read-back entry in place of the old one. @param {any} entry */
     const replace = (entry) => { for (const g of d?.groups ?? []) g.entries = g.entries.map((/** @type {any} */ x) => (x.key === entry.key ? entry : x)); };
@@ -139,28 +154,38 @@ export default /** @satisfies {import("../../types").Place} */ ({
       st.busy = false;
       if (signal.aborted) return;
       if (r?.entry) replace(r.entry);
-      // Saved, but the setting couldn't be read again: read the whole page again, so the row never shows the old value beside "Saved".
+      // Settled: saved, or sent and not confirmed (Core then shows the setting as it reads it now, or couldn't be read again). Either way
+      // the editor closes on what OpenRig reads; only a refusal (Core's words) keeps it open to try another value.
+      const settled = r?.ok === true || (r?.ok === false && (!!r.entry || r.unread === true));
+      // Not read back: read the whole page again, so the row never shows the old value beside "Saved".
       let unread = false;
-      if (r?.ok === true && !r.entry) {
+      if (settled && !r.entry) {
         const again = await Promise.resolve(ctx.api("/api/places/settings/", { signal })).catch(() => null);
         if (signal.aborted) return;
         if (again?.ok === true) { d.groups = again.groups; d.observedAt = again.observedAt; } else unread = true;
       }
-      st.said = r?.ok === true ? { key, text: unread ? SWORDS.savedUnread : r.restart ? SWORDS.savedRestart : SWORDS.saved } : { key, text: String(r?.why || SWORDS.failed), bad: true };
-      if (r?.ok === true) st.open = null;
+      st.said = r?.ok === true ? { key, text: unread ? SWORDS.savedUnread : r.restart ? SWORDS.savedRestart : SWORDS.saved }
+        : { key, text: settled && !r.entry && !unread ? SWORDS.unconfirmed : String(r?.why || SWORDS.failed), bad: true };
+      if (settled) st.open = null;
       draw();
     };
     /** @param {string} what @param {string} key @param {any} [row] */
     const on = (what, key, row) => {
       if (st.busy) return;
-      if (what === "open") { st.open = key; st.said = null; draw(); root.querySelector(`[data-setting="${CSS.escape(key)}"] [data-setting-input]`)?.focus?.(); return; }
-      else if (what === "cancel") { st.open = null; st.said = null; }
-      else if (what === "reset") return void send("reset", key, "");
+      if (what === "open") { st.open = key; st.said = null; st.confirm = null; draw(); root.querySelector(`[data-setting="${CSS.escape(key)}"] [data-setting-input]`)?.focus?.(); return; }
+      else if (what === "cancel") { st.open = null; st.said = null; st.confirm = null; }
+      else if (what === "reset") { st.confirm = null; return void send("reset", key, ""); }
+      else if (what === "confirm" && st.confirm?.key === key) { const value = st.confirm.value; st.confirm = null; return void send("set", key, value); }
       else if (what === "save") {
         const el = row?.querySelector?.("[data-setting-input]");
         // A number field the browser emptied (it drops "abc"): said here, never sent to Core as an empty value.
         if (el?.type === "number" && (el.value === "" || el.validity?.badInput)) { st.said = { key, text: SWORDS.wholeNumber, bad: true }; draw(); return; }
-        return void send("set", key, String(el?.value ?? ""));
+        // A Yes/No or choice still on Not set: nothing to send.
+        if (el?.tagName === "SELECT" && el.value === "") { st.said = { key, text: SWORDS.chooseFirst, bad: true }; draw(); return; }
+        const value = String(el?.value ?? "");
+        // Who can reach this computer: asked first, naming the effect; Save it sends exactly this value.
+        if (DOOR_KEYS.has(key)) { st.confirm = { key, value }; st.said = null; draw(); return; }
+        return void send("set", key, value);
       }
       draw();
     };

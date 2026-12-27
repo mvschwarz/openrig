@@ -1,0 +1,129 @@
+// Settings on this computer, the cases a person can meet beyond a plain change: Core can't be read before a change (said, nothing
+// written); a change that gets no answer and can't be read again (said honestly, never "shown as OpenRig reads it now"); a machine's
+// feed key with capitals (offered and accepted alike); a setting a profile manages (read only, and says why); who made the change
+// (named to Core); an unset Yes/No or choice (nothing picked for the person); and a setting that decides who can reach this computer
+// (a confirm that names the effect). Through the host's real route, to a fake Core shaped as Core's routes answer. Invented values.
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createHost } from "../server/host.mjs";
+import { entryOf, editable } from "../server/places/settings.mjs";
+import { pageTpl, inputTpl } from "../web/places/settings/index.mjs";
+import { toHtml } from "./browser/tpl-string.mjs";
+
+const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-bearer-test", workspace: "Bench", lead: null, customer: null, owner: { name: "Ada" }, writes: true, appsRoot: null, roots: {}, origins: [], dataDir: null };
+const FEED = "feed.subscriptions.Far-Box.enabled";
+function fakeCore() {
+  const state = { "ui.timezone": "America/Los_Angeles", [FEED]: true, "daemon.allowed_hosts": "" };
+  const calls = [], plan = { viewFails: new Set(), postThrows: false };
+  let views = 0;
+  const base = { group: "general", defaultKnown: true, visibility: "shown", reason: null, scope: "x", application: "x", appliesAt: "unknown" };
+  const view = () => ({ observedAt: "2026-01-01T10:00:00.000Z", sources: [], exclusions: [], readOnly: true, entries: [
+    { ...base, key: "ui.timezone", value: state["ui.timezone"], defaultValue: null, source: "file", writeRoute: true, type: "string" },
+    { ...base, key: FEED, value: state[FEED], defaultValue: true, source: "file", writeRoute: true, type: "boolean" },
+    { ...base, key: "daemon.allowed_hosts", value: state["daemon.allowed_hosts"], defaultValue: "", source: "default", writeRoute: true, type: "string",
+      managed: { profile: "team-box", reason: "The profile decides which addresses reach this machine." } },
+  ] });
+  const fetchImpl = async (u, init = {}) => {
+    const url = new URL(String(u)), p = url.pathname + url.search, method = init.method ?? "GET";
+    calls.push([method, p, init.body ? JSON.parse(init.body) : null, init.headers ?? {}]);
+    const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (method === "GET" && p === "/api/config?view=browser") return plan.viewFails.has(++views) ? new Response("{}", { status: 503 }) : reply(200, view());
+    const m = /^\/api\/config\/([A-Za-z0-9_.-]+)$/.exec(url.pathname);
+    if (m && method === "POST") {
+      state[m[1]] = m[1] === FEED ? JSON.parse(init.body).value === "true" : JSON.parse(init.body).value;
+      if (plan.postThrows) throw new TypeError("fetch failed");   // saved, and the answer never came back
+      return reply(200, { ok: true, key: m[1], resolved: { value: state[m[1]], source: "file" } });
+    }
+    return reply(404, {});
+  };
+  return { state, calls, plan, fetchImpl };
+}
+async function serve(t, core, over = {}) {
+  const cfg = { ...CFG, ...over };
+  const h = await createHost(cfg, { fetchImpl: core.fetchImpl, boxChat: { handle: async () => [200, { groups: [] }] } });
+  const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close());
+  cfg.port = s.address().port; const base = `http://127.0.0.1:${cfg.port}`;
+  return { post: (p, body) => fetch(base + p, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify(body) }),
+    get: (p) => fetch(base + p) };
+}
+const writes = (core) => core.calls.filter(([m]) => m !== "GET");
+
+test("Core's settings can't be read before a change: said as unread, and nothing is written", async (t) => {
+  const core = fakeCore(); core.plan.viewFails.add(1);
+  const s = await serve(t, core);
+  const r = await s.post("/api/places/settings/set", { key: "ui.timezone", value: "Europe/Berlin" });
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).why, "The settings couldn't be read just now.", "not 'That setting can't be changed here.'");
+  assert.deepEqual(writes(core), []);
+});
+
+test("a change with no answer, and the setting can't be read again: said as not known, never as shown now", async (t) => {
+  const core = fakeCore(); core.plan.postThrows = true; core.plan.viewFails.add(2);
+  const s = await serve(t, core);
+  const b = await (await s.post("/api/places/settings/set", { key: "ui.timezone", value: "Europe/Berlin" })).json();
+  assert.equal(b.ok, false); assert.equal(b.unread, true); assert.equal(b.entry, undefined);
+  assert.doesNotMatch(String(b.why), /shown as OpenRig reads it now/);
+  assert.equal(b.why, "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.");
+});
+
+test("a change with no answer that reads again: said as unconfirmed, with the setting as Core reads it now", async (t) => {
+  const core = fakeCore(); core.plan.postThrows = true;
+  const s = await serve(t, core);
+  const b = await (await s.post("/api/places/settings/set", { key: "ui.timezone", value: "Europe/Berlin" })).json();
+  assert.equal(b.ok, false); assert.equal(b.entry.value, "Europe/Berlin");
+  assert.equal(b.why, "OpenRig didn't confirm the change. The setting is shown as OpenRig reads it now.");
+});
+
+test("a machine's feed setting with capitals in its name changes like any other", async (t) => {
+  const core = fakeCore(), s = await serve(t, core);
+  const r = await s.post("/api/places/settings/set", { key: FEED, value: "false" });
+  assert.equal(r.status, 200, "not refused as 'That isn't a setting and a value.'");
+  assert.equal((await r.json()).entry.value, false);
+  assert.deepEqual(writes(core).map(([m, p, b]) => [m, p, b]), [["POST", `/api/config/${FEED}`, { value: "false" }]]);
+});
+
+test("a setting a profile manages: shown with why, never changed here", async (t) => {
+  const core = fakeCore(), s = await serve(t, core);
+  const d = await (await s.get("/api/places/settings/")).json();
+  const e = d.groups.flatMap((g) => g.entries).find((x) => x.key === "daemon.allowed_hosts");
+  assert.deepEqual(e.managed, { profile: "team-box", reason: "The profile decides which addresses reach this machine." });
+  assert.equal(e.edit, undefined, "no Change");
+  const r = await s.post("/api/places/settings/set", { key: "daemon.allowed_hosts", value: "example.test" });
+  assert.equal(r.status, 403); assert.deepEqual(writes(core), []);
+  assert.equal(editable({ writeRoute: true, visibility: "shown", source: "file", managed: { profile: "p", reason: null } }), false);
+  const page = toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [e] }] }, "Bench", "", () => {}, { can: true }));
+  assert.match(page, /Set by the team-box profile, so it can't be changed here\. The profile decides which addresses reach this machine\./);
+  assert.doesNotMatch(page, /data-setting-edit/);
+  // A profile whose name or reason Core withheld: said without them.
+  const bare = entryOf({ key: "ui.x", value: 1, source: "file", visibility: "shown", writeRoute: true, managed: { profile: null, reason: null } });
+  assert.match(toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [bare] }] }, "Bench", "", () => {}, { can: true })), /Set by a profile that manages this machine, so it can't be changed here\./);
+});
+
+test("a change names who made it to Core (x-openrig-by), and nobody when this Studio doesn't know", async (t) => {
+  const core = fakeCore(), s = await serve(t, core, { person: "ada" });
+  await s.post("/api/places/settings/set", { key: "ui.timezone", value: "Europe/Berlin" });
+  const [, , , headers] = writes(core)[0];
+  assert.equal(headers["x-openrig-by"], JSON.stringify({ person: "ada" }));
+  const core2 = fakeCore(), s2 = await serve(t, core2);
+  await s2.post("/api/places/settings/set", { key: "ui.timezone", value: "Europe/Berlin" });
+  assert.equal(writes(core2)[0][3]["x-openrig-by"], undefined);
+});
+
+test("an unset Yes/No or choice picks nothing for the person", () => {
+  const yesNo = toHtml(inputTpl(entryOf({ key: "ui.compact", value: null, source: "default", visibility: "shown", writeRoute: true, type: "boolean" })));
+  assert.doesNotMatch(yesNo, /<option value="false"[^>]*selected/, "not No");
+  assert.match(yesNo, /<option value=""[^>]*selected[^>]*>Not set<\/option>/);
+  const choice = toHtml(inputTpl(entryOf({ key: "terminal.tmux_server", value: null, source: "default", visibility: "shown", writeRoute: true, type: "enum", choices: ["default", "openrig"] })));
+  assert.match(choice, /<option value=""[^>]*selected[^>]*>Not set<\/option>/);
+  // A set one stays as it was: no empty choice offered.
+  assert.doesNotMatch(toHtml(inputTpl(entryOf({ key: "ui.compact", value: false, source: "file", visibility: "shown", writeRoute: true, type: "boolean" }))), /Not set/);
+});
+
+test("a setting that decides who can reach this computer asks first, naming the effect", () => {
+  const e = entryOf({ key: "daemon.allowed_origins", value: "", source: "default", visibility: "shown", writeRoute: true, type: "string", appliesAt: "daemon_restart" });
+  const page = toHtml(pageTpl({ ok: true, groups: [{ id: "general", entries: [e] }] }, "Bench", "", () => {}, { can: true, open: "daemon.allowed_origins", confirm: { key: "daemon.allowed_origins", value: "https://x.example" } }));
+  assert.match(page, /daemon\.allowed_origins decides which pages and addresses can reach OpenRig on this computer\. A wrong value can shut this Studio out after OpenRig restarts; then fix it with rig config\./);
+  assert.match(page, /data-setting-confirm/);
+  assert.match(page, />Save it</);
+});

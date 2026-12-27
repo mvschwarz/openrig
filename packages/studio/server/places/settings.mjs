@@ -26,6 +26,7 @@ export const SETTINGS_WORDS = Object.freeze({
   notHere: "That setting can't be changed here.",
   bad: "That isn't a setting and a value.",
   unconfirmed: "OpenRig didn't confirm the change. The setting is shown as OpenRig reads it now.",
+  unknown: "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.",
 });
 
 const str = (/** @type {unknown} */ v) => (typeof v === "string" ? v : null);
@@ -47,11 +48,13 @@ export function entryOf(e) {
     ...(e.appliesAt === "daemon_restart" ? { restart: true } : {}),
     // How it may be changed, as Core describes the key (describeSettingKey): only these fields, only their known values.
     ...(editable(e) ? { edit: editOf(e) } : {}), ...(e.writeRoute === true && visible && e.source === "env" ? { fromEnv: true } : {}),
+    // Set by a profile that manages this machine: its name and why, as Core gives them (null when Core withheld one).
+    ...(e.managed && typeof e.managed === "object" ? { managed: { profile: str(e.managed.profile), reason: str(e.managed.reason) } } : {}),
   };
 }
-/** Whether this page may change a setting: Core accepts a write for its key, Core shows its value, and no environment variable sets it.
- *  @param {any} e */
-export const editable = (e) => !!e && e.writeRoute === true && e.visibility === "shown" && e.source !== "env" && e.source !== "unavailable";
+/** Whether this page may change a setting: Core accepts a write for its key, Core shows its value, no environment variable sets it, and
+ *  no profile that manages this machine sets it. @param {any} e */
+export const editable = (e) => !!e && e.writeRoute === true && e.visibility === "shown" && e.source !== "env" && e.source !== "unavailable" && !e.managed;
 /** The rules a new value must meet, as Core gives them. @param {any} e */
 function editOf(e) {
   const type = ["boolean", "integer", "string", "enum"].includes(e.type) ? e.type : "string";
@@ -77,9 +80,11 @@ export function settingsAnswer(r) {
 
 /** @param {{ machines?: any }} [o] */
 export function createSettings({ machines = machinesDefault } = {}) {
-  return async function handle(/** @type {any} */ req, /** @type {any} */ _res, /** @type {any} */ { path: p, daemon, json, cfg, readBody }) {
+  return async function handle(/** @type {any} */ req, /** @type {any} */ _res, /** @type {any} */ { path: p, daemon, json, cfg, readBody, viewer }) {
     const at = String(p ?? "/");
-    if ((at === "/set" || at === "/reset") && req.method === "POST") return json(...(await change(at === "/set", daemon, cfg, readBody))), true;
+    // Who makes the change, for Core's record of it: the person this Studio acts as, else nobody.
+    const by = typeof viewer?.actorEntityId === "string" && viewer.actorEntityId ? { person: viewer.actorEntityId } : null;
+    if ((at === "/set" || at === "/reset") && req.method === "POST") return json(...(await change(at === "/set", daemon, cfg, readBody, by))), true;
     const here = at === "/" || at === "";
     const pm = /^\/m\/([^/]{1,64})\/?$/.exec(at);
     if (!here && !pm) return false;
@@ -99,31 +104,38 @@ export function createSettings({ machines = machinesDefault } = {}) {
   };
 }
 
-const KEY = /^[a-z][a-z0-9_.-]{0,159}$/;
-/** One setting as Core's browser view has it now, or null. @param {any} daemon @param {string} key */
+// A setting's name: Core's are lower case, and a machine's feed setting carries that machine's id as it was written (capitals too).
+const KEY = /^[a-z][A-Za-z0-9_.-]{0,159}$/;
+/** One setting as Core's browser view has it now; { unread: true } when the view couldn't be read; null when Core has no such setting.
+ *  @param {any} daemon @param {string} key */
 async function entryNow(daemon, key) {
   const r = await daemon.get(BROWSER_VIEW).catch(() => null);
-  const raw = r?.status === 200 && Array.isArray(r.body?.entries) ? r.body.entries.find((/** @type {any} */ x) => x?.key === key) : null;
+  if (r?.status !== 200 || !Array.isArray(r.body?.entries)) return { unread: true };
+  const raw = r.body.entries.find((/** @type {any} */ x) => x?.key === key);
   return raw ? { raw, entry: entryOf(raw) } : null;
 }
 /** Set (or reset) one setting on this computer: checked against Core's own view first, read again after. -> [status, body]
- *  @param {boolean} set @param {any} daemon @param {any} cfg @param {() => Promise<string>} readBody */
-async function change(set, daemon, cfg, readBody) {
+ *  @param {boolean} set @param {any} daemon @param {any} cfg @param {() => Promise<string>} readBody @param {{ person: string } | null} by */
+async function change(set, daemon, cfg, readBody, by) {
   if (cfg?.writes !== true) return [403, { ok: false, why: SETTINGS_WORDS.noWrites }];
   let b; try { b = JSON.parse(await readBody() || "null"); } catch { b = null; }
   const key = typeof b?.key === "string" && KEY.test(b.key) && b.key !== "init-workspace" ? b.key : null;
   const value = set ? (typeof b?.value === "string" && b.value.length <= 4000 ? b.value : null) : "";
   if (!key || value === null) return [400, { ok: false, why: SETTINGS_WORDS.bad }];
   const before = await entryNow(daemon, key);
-  if (!before || !editable(before.raw)) return [403, { ok: false, why: SETTINGS_WORDS.notHere }];
+  // Core couldn't be read: said so, never "can't be changed here" (which would read as a rule), and nothing is written.
+  if (before?.unread) return [503, { ok: false, why: SETTINGS_WORDS.unread }];
+  if (!before?.raw || !editable(before.raw)) return [403, { ok: false, why: SETTINGS_WORDS.notHere }];
   const path = `/api/config/${key}`;
-  const r = await (set ? daemon.post(path, { value }) : daemon.del(path)).catch(() => ({ status: 0, body: null }));
+  const r = await (set ? daemon.post(path, { value }, by) : daemon.del(path, by)).catch(() => ({ status: 0, body: null }));
   // Core's refusal (an invalid value, an unknown key), in Core's words; never its list of every valid key.
   if (r.status === 400) return [400, { ok: false, why: typeof r.body?.error === "string" && r.body.error ? r.body.error.slice(0, 500) : SETTINGS_WORDS.bad }];
-  const after = await entryNow(daemon, key);
+  const after = await entryNow(daemon, key), entry = after?.entry;
   const ok = r.status === 200 && r.body?.ok !== false;
-  // Saved, but the read again failed: said (unread), so the page reads the settings again rather than show the old value beside "Saved".
-  return [200, { ok, ...(ok ? {} : { why: SETTINGS_WORDS.unconfirmed }), ...(after?.entry ? { entry: after.entry } : ok ? { unread: true } : {}), ...(after?.entry?.restart ? { restart: true } : {}) }];
+  // Read again failed (unread): the page reads the settings again rather than show the old value beside "Saved". Not confirmed and not
+  // read again: said as not known, never "shown as OpenRig reads it now".
+  return [200, { ok, ...(ok ? {} : { why: entry ? SETTINGS_WORDS.unconfirmed : SETTINGS_WORDS.unknown }), ...(entry ? { entry } : { unread: true }),
+    ...(entry?.restart ? { restart: true } : {}) }];
 }
 
 export default createSettings();
