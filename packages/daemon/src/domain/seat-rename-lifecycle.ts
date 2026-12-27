@@ -67,6 +67,8 @@ export class SeatRenameLifecycle {
     const session = this.db.prepare("SELECT * FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(nodeId) as
       { id: string; session_name: string; origin: string; status: string; intentionally_stopped: number; stop_attempt: string | null } | undefined;
     if (!session || session.origin !== "launched") throw new Error("rename requires a managed session, not an adopted process");
+    const ownAddress = renameAddress(node.logical_id, rig.name).session;
+    if (session.session_name !== ownAddress) throw new Error(`Seat rename is unsupported in this version: saved session '${session.session_name}' differs from this seat's address '${ownAddress}'.`);
     assertSeatRenameConfigClear(session.session_name, this.folders.configConflicts(session.session_name));
     if (this.folders.native) {
       assertNoPendingSeatCompaction({ home: this.folders.native.home, session: session.session_name, conversationId: this.savedClaudeConversation(session.id) });

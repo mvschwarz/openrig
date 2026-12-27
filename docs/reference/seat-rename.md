@@ -33,6 +33,8 @@ writer before name release, without rotating a credential or changing capabiliti
 cutover. Preview exposes grant names and seat references; credential bytes and credential checks are not returned.
 If a later preflight fails, harmless identity pins can remain: they still name the same current seats.
 
+Every saved session row using a released source address moves to the new name; other old spellings stay with the seat and are not freed.
+
 The short file list uses rename on one filesystem: the public topology seat folder, OpenRig transcript log, current
 and legacy telemetry sidecars, default compaction history folders, the per-seat post-compaction instruction file,
 and the working-directory checkpoint. Existing destinations, links or unwritable parents refuse; no copy fallback,
@@ -52,6 +54,8 @@ is also history when its recorded conversation ID and the seat's saved resume ID
 including after a hook-recorded resume rotation. Otherwise an undelivered or unreadable marker refuses:
 resume its conversation and let the restore finish, then stop and preview again. Attempt records never block rename;
 the existing occupant invalidation clears their old in-memory state before the folders move.
+
+A seat whose latest saved session name differs from its own team-and-seat address is unsupported in this version.
 
 A packet build that outlasts its hook's wait can finish after rename and publish a marker under the old name.
 The renamed seat receives no packet notice from that build. A later holder with no known different conversation

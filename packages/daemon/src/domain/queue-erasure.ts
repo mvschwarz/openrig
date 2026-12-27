@@ -850,7 +850,9 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
     if (name !== null) {
       const outside = scope.members.filter((member) => member.split("@")[1] !== name);
       const rigSessions = (db.prepare(`SELECT DISTINCT s.session_name AS name FROM sessions s JOIN nodes n ON n.id = s.node_id
-          WHERE n.rig_id = ?`).all(scope.rig) as Array<{ name: string }>).map((row) => row.name);
+          WHERE n.rig_id = ?
+          UNION SELECT h.address AS name FROM seat_address_releases h JOIN nodes n ON n.id = h.node_id
+          WHERE n.rig_id = ?`).all(scope.rig, scope.rig) as Array<{ name: string }>).map((row) => row.name);
       const unlisted = rigSessions.filter((session) => !scope.members.includes(session));
       if (outside.length > 0 || unlisted.length > 0) {
         throw new EraseRefusal("erase_rig_mismatch", [

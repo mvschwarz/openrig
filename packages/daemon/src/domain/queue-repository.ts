@@ -5153,8 +5153,10 @@ export class QueueRepository {
    *  agent's, and stays its answer after the binding ends. */
   private heldNetworkBinding(session: string): boolean {
     try {
-      return this.db.prepare(`SELECT 1 FROM network_bindings b JOIN sessions s ON s.node_id = b.node_id
-        WHERE s.session_name = ? LIMIT 1`).get(session) !== undefined;
+      return this.db.prepare(`SELECT 1 FROM network_bindings b WHERE
+        EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = b.node_id AND s.session_name = ?)
+        OR EXISTS (SELECT 1 FROM seat_address_releases h WHERE h.node_id = b.node_id AND h.address = ?)
+        LIMIT 1`).get(session, session) !== undefined;
     } catch {
       return false;
     }

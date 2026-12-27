@@ -999,8 +999,9 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   }
 
   const from = currentSession(db, binding.nodeId) ?? binding.localSession;
-  // The names the old seat's work was addressed to: each session its node had, and the one it was bound as.
-  const oldNames = new Set([...(db.prepare("SELECT DISTINCT session_name AS name FROM sessions WHERE node_id = ?").all(binding.nodeId) as Array<{ name: string }>)
+  // Work keeps its historical address even after a same-node rename moved every saved session name.
+  const oldNames = new Set([...(db.prepare(`SELECT session_name AS name FROM sessions WHERE node_id = ?
+    UNION SELECT address AS name FROM seat_address_releases WHERE node_id = ?`).all(binding.nodeId, binding.nodeId) as Array<{ name: string }>)
     .map((row) => row.name), binding.localSession]);
   oldNames.delete(session);
   const { moved } = carryOwedWork(deps, { binding, to, session, note, from, oldNames });
@@ -1027,7 +1028,8 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   const leftBehind = (receipt: { local: string; hub: string }, item: QueueItem | null | undefined): item is QueueItem => {
     const connectionId = binding.connectionId;
     if (!item || !connectionId || item.qitemId !== receipt.local || !OPEN.has(item.state) || item.destinationSession === session) return false;
-    return (db.prepare("SELECT DISTINCT node_id AS nodeId FROM sessions WHERE session_name = ?").all(item.destinationSession) as Array<{ nodeId: string }>)
+    return (db.prepare(`SELECT node_id AS nodeId FROM sessions WHERE session_name = ?
+      UNION SELECT node_id AS nodeId FROM seat_address_releases WHERE address = ?`).all(item.destinationSession, item.destinationSession) as Array<{ nodeId: string }>)
       .some(({ nodeId }) => nodeId !== to && seatRetired(db, nodeId) && networkLocalItemId({ nodeId, connectionId }, receipt.hub) === receipt.local);
   };
   const moved: NetworkCarry["moved"] = [];

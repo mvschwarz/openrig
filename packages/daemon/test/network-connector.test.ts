@@ -6608,11 +6608,15 @@ describe("network connector", () => {
       };
 
       // Passes on the earlier version too: a carry of work that wasn't waiting does what it did.
-      it("an ordinary carry from an archived seat is unchanged: the work the network sent is handed to the new seat pending and woken there, its receipt follows it, and the binding keeps its key and is listed by its new name", async () => {
+      it.each([false, true])("an ordinary carry from an archived seat moves its work, receipt and key (released destination: %s)", async released => {
         const { reader, oldNode, lab } = await validSeat();
         hub.add("hub-plain-work", "Summarize the release notes", `${VALID}@${HOST}`, READER);
         expect(await pass(reader.id)).toMatchObject({ taken: 1 });
         const [work] = runs("hub-plain-work");
+        if (released) {
+          db.prepare("UPDATE queue_items SET destination_session = 'dev-earlier@lab' WHERE qitem_id = ?").run(work!.qitemId);
+          db.prepare("INSERT INTO seat_address_releases VALUES (?, 'dev-earlier@lab', 'fixture-rename')").run(oldNode);
+        }
         const renamed = relaunchRenamed(lab, oldNode);
         const carried = await carry(NEW, reader.id);
         expect(carried.status).toBe(200);
@@ -6654,7 +6658,7 @@ describe("network connector", () => {
 
       // Red before: the same carry again found the binding on the new seat and moved nothing, and every later pass found the
       // item's receipt and took nothing, so the work stayed at the archived seat.
-      it("the same carry again moves work a pass left at the seat the binding left, as one under way at an earlier version's carry could: to the new seat with its receipt, and its result reaches the hub item", async () => {
+      it.each([false, true])("the same carry collects work a pass left behind, including its result (released destination: %s)", async released => {
         const { reader, oldNode, lab } = await validSeat();
         relaunchRenamed(lab, oldNode);
         expect((await carry(NEW, reader.id)).body.carried).toMatchObject({ from: VALID, moved: [], listed: true });
@@ -6668,6 +6672,11 @@ describe("network connector", () => {
           body: `From assistant@team through the network hub ${MCP}, as ${VALID}@${HOST} (hub item ${LATE}).\n\nSummarize the release notes`,
           tags: [`network-binding:${reader.id}`, `network-hub-item:${LATE}`] });
         db.prepare("INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at) VALUES (?, ?, ?, ?)").run(left, reader.id, LATE, new Date().toISOString());
+        if (released) {
+          // Only the release ledger still associates this name with the retired original node.
+          db.prepare("UPDATE sessions SET session_name = 'dev-earlier@lab' WHERE node_id = ?").run(oldNode);
+          db.prepare("INSERT INTO seat_address_releases VALUES (?, ?, 'fixture-rename')").run(oldNode, VALID);
+        }
         expect(await pass(reader.id)).toMatchObject({ taken: 0 });
         const again = await carry(NEW, reader.id);
         expect(again.status).toBe(200);

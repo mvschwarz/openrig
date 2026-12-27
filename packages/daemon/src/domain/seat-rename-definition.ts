@@ -83,8 +83,11 @@ export function renameSeatDefinition(db: Database.Database, nodeId: string, logi
       .run(JSON.stringify({ ...recipe, rigSpec: renamedRigSpec(recipe.rigSpec, raw.logical_id, logicalId) }), node.id);
   }
   db.prepare("UPDATE nodes SET logical_id=?,pod_id=? WHERE id=?").run(logicalId, targetPod.id, nodeId);
-  const changed = db.prepare("UPDATE sessions SET session_name=? WHERE id=? AND node_id=?").run(next.session, sessionId, nodeId);
-  if (changed.changes !== 1) throw new Error("rename session changed");
+  // A session name is a current address, not a historical identity. Leaving older
+  // registrations at the released name lets every name-based reader find this
+  // node again. The release and rename ledgers retain the old address instead.
+  const changed = db.prepare("UPDATE sessions SET session_name=? WHERE node_id=? AND session_name=?").run(next.session, nodeId, previous);
+  if (changed.changes < 1) throw new Error("rename session changed");
   db.prepare("UPDATE bindings SET tmux_session=? WHERE node_id=? AND tmux_session IS NOT NULL").run(next.session, nodeId);
   // Node-ID edges already follow the seat. Full same-daemon escalation references retain their endpoint.
   db.prepare("UPDATE edges SET target_ref=? WHERE target_ref=? AND rig_id IN (SELECT id FROM rigs WHERE archived_at IS NULL)").run(next.session, previous);

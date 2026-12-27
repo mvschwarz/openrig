@@ -90,7 +90,7 @@ interface ForkSourceShape {
   label: string | null;
 }
 
-function resolveForkSourceNode(db: Database.Database, sourceSession: string): ForkSourceShape | null {
+export function resolveForkSourceNode(db: Database.Database, sourceSession: string): ForkSourceShape | null {
   sourceSession = physicalSessionName(db, sourceSession);
   // SELECT n.* so an older DB missing codex_config_profile simply yields
   // undefined for that key rather than throwing.
