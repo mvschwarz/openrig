@@ -228,4 +228,35 @@ describe("/api/context", () => {
     expect((await app.request("/api/context/seat?seat=lead-pm@retired")).status).toBe(404);
     expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: retiredId }), headers: { "content-type": "application/json" } })).status).toBe(200);
   });
+
+  it("prefers an exact stored adopted session name in another live rig over a derived canonical match in an unlaunched suffix rig", async () => {
+    const repo = new RigRepository(db);
+    // Archive `acme` (which has an unlaunched `dev1.impl` node and no stored session row), adopt `dev1-impl@acme` into live rig `beta`,
+    // then unarchive `acme`: both endpoints still resolve the adopted session in `beta` before falling back to `acme`'s derived node.
+    repo.archiveRig(rigId);
+
+    const betaId = repo.createRig("beta").id;
+    const betaCwd = path.join(root, "work", "beta-support");
+    const supportNode = repo.addNode(betaId, "support.pm", { runtime: "claude-code", cwd: betaCwd });
+    write(path.join(betaCwd, "CLAUDE.md"), "# support-pm\n");
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(supportNode.id, "[]", "[]", "[]", "claude-code");
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-adopted-beta', ?, 'dev1-impl@acme', 'running')").run(supportNode.id);
+
+    repo.unarchiveRig(rigId);
+    const app = checkApp();
+
+    const seatRes = await app.request("/api/context/seat?seat=dev1-impl@acme");
+    expect(seatRes.status).toBe(200);
+    expect(((await seatRes.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId: betaId, logicalId: "support.pm" });
+
+    const checkRes = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ seat: "dev1-impl@acme" }), headers: { "content-type": "application/json" } });
+    expect(checkRes.status).toBe(200);
+    expect(await checkRes.json()).toMatchObject({ rig: { id: betaId, name: "beta" }, counts: { gaps: 0 } });
+
+    // Explicitly naming `rig: "acme"` still scopes to `acme`'s own node.
+    const explicitAcme = await app.request("/api/context/seat?seat=dev1-impl@acme&rig=acme");
+    expect(explicitAcme.status).toBe(200);
+    expect(((await explicitAcme.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId, logicalId: "dev1.impl" });
+  });
 });

@@ -32,43 +32,52 @@ function rigIdOf(db: Database.Database, rig: string): string | null {
   return row?.id ?? null;
 }
 
+function storedSessionInRig(db: Database.Database, seat: string, rigId: string): { rigId: string; logicalId: string } | null {
+  try {
+    const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
+      FROM sessions s JOIN nodes n ON n.id = s.node_id
+      WHERE s.session_name = ? AND n.rig_id = ?
+      ORDER BY s.rowid DESC LIMIT 1`).get(seat, rigId) as { rigId: string; logicalId: string } | undefined;
+    return stored ?? null;
+  } catch {
+    return null; /* a database without sessions: the names below */
+  }
+}
+
+function derivedSeatInRig(db: Database.Database, seat: string, rigId: string): { rigId: string; logicalId: string } | null {
+  const nodes = db.prepare("SELECT logical_id FROM nodes WHERE rig_id = ?").all(rigId) as Array<{ logical_id: string }>;
+  const name = (db.prepare("SELECT name FROM rigs WHERE id = ?").get(rigId) as { name: string }).name;
+  const hit = nodes.find((n) => n.logical_id === seat) ?? nodes.find((n) => canonical(n.logical_id, name) === seat || canonical(n.logical_id, name) === `${seat}@${name}`);
+  return hit ? { rigId, logicalId: hit.logical_id } : null;
+}
+
 /** A seat named by its session name (dev1-impl@acme), or by its logical id within a named rig. */
 export function resolveSeatRef(db: Database.Database, seat: string, rig?: string | null): { rigId: string; logicalId: string } | null {
   // A rig named but not on this daemon finds nothing (IyK-i): never read as "any rig", so a same-named seat elsewhere isn't taken for it.
   if (rig) {
     const rigId = rigIdOf(db, rig);
     if (!rigId) return null;
-    try {
-      const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
-        FROM sessions s JOIN nodes n ON n.id = s.node_id
-        WHERE s.session_name = ? AND n.rig_id = ?
-        ORDER BY s.rowid DESC LIMIT 1`).get(seat, rigId) as { rigId: string; logicalId: string } | undefined;
-      if (stored) return stored;
-    } catch { /* a database without sessions: the names below */ }
-    const nodes = db.prepare("SELECT logical_id FROM nodes WHERE rig_id = ?").all(rigId) as Array<{ logical_id: string }>;
-    const name = (db.prepare("SELECT name FROM rigs WHERE id = ?").get(rigId) as { name: string }).name;
-    const hit = nodes.find((n) => n.logical_id === seat) ?? nodes.find((n) => canonical(n.logical_id, name) === seat || canonical(n.logical_id, name) === `${seat}@${name}`);
-    return hit ? { rigId, logicalId: hit.logical_id } : null;
+    return storedSessionInRig(db, seat, rigId) ?? derivedSeatInRig(db, seat, rigId);
   }
-  // When a session name carries `@<rig>`, resolve against that rig's newest live generation first so an older unarchived rig's
-  // stored session row cannot shadow a newly created seat with no session row yet. Nothing after `@` (`missing@`) names no rig (I1LoC).
+  // Nothing after `@` (`missing@`) names no rig (I1LoC).
   const at = seat.lastIndexOf("@");
   const rigSuffix = at > 0 && at < seat.length - 1 ? seat.slice(at + 1) : null;
-  if (rigSuffix) {
-    const scoped = resolveSeatRef(db, seat, rigSuffix);
-    if (scoped) return scoped;
+  const suffixRigId = rigSuffix ? rigIdOf(db, rigSuffix) : null;
+  // Exact stored session names win before derived matches (adopted seats keep their original name, #5439): check the newest live
+  // generation of `@<rig>` first, then other live rigs (excluding older shadowed generations of that same rig name), newest rig first.
+  if (suffixRigId) {
+    const storedInSuffix = storedSessionInRig(db, seat, suffixRigId);
+    if (storedInSuffix) return storedInSuffix;
   }
-  // Otherwise look up the stored session name across live rigs (adopted seats keep their original name, #5439), newest rig first.
-  // If `@<rig>` already resolved to a live rig name and missed there, do not fall back into an older shadowed generation of that rig.
-  const shadowedRigName = rigSuffix && rigIdOf(db, rigSuffix) ? rigSuffix : null;
+  const excludedRigName = suffixRigId ? rigSuffix : null;
   try {
     const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
       FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
       WHERE s.session_name = ? AND r.archived_at IS NULL AND (? IS NULL OR r.name != ?)
-      ORDER BY r.created_at DESC, r.rowid DESC, s.rowid DESC LIMIT 1`).get(seat, shadowedRigName, shadowedRigName) as { rigId: string; logicalId: string } | undefined;
+      ORDER BY r.created_at DESC, r.rowid DESC, s.rowid DESC LIMIT 1`).get(seat, excludedRigName, excludedRigName) as { rigId: string; logicalId: string } | undefined;
     if (stored) return stored;
   } catch { /* a database without sessions */ }
-  return null;
+  return suffixRigId ? derivedSeatInRig(db, seat, suffixRigId) : null;
 }
 function canonical(logicalId: string, rigName: string): string {
   const dot = logicalId.indexOf(".");
