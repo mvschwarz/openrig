@@ -2378,7 +2378,8 @@ export class ClaudeCompactionEnforcer {
         this.lastInputBox.set(input.sessionName, box);
         if (box !== "empty" && box !== "likely-suggestion") return drained;
       }
-      const next = await this.autoCompactAfterDrain(input, policy, false, reconcile);
+      // beginPreparation then preserves input and drops the notice's paste record (retiresUnsentInput).
+      const next = await this.autoCompactAfterDrain(input, policy);
       return next.triggered || !drained.triggered ? next : drained;
     }
     // #5231: an owed step never holds off every later preparation. Past the bound, a fresh sample of the same conversation
@@ -2388,7 +2389,7 @@ export class ClaudeCompactionEnforcer {
   }
 
   /** Everything after an owed step had its turn: the policy, the spacing windows and the preparation itself. */
-  private async autoCompactAfterDrain(input: EnforcerInput, policy: ClaudeCompactionPolicy, yielding = false, afterUnsentInput = false): Promise<EnforcerOutcome> {
+  private async autoCompactAfterDrain(input: EnforcerInput, policy: ClaudeCompactionPolicy, yielding = false): Promise<EnforcerOutcome> {
     if (input.usedPercentage == null) return { triggered: false, reason: "no_usage_data" };
     // No new automatic compaction while disabled. An already-owed stage above uses
     // drainPendingStage's existing operator-initiated manual exemption.
@@ -2452,9 +2453,7 @@ export class ClaudeCompactionEnforcer {
       const owedHolder = yielding ? this.records.get(input.sessionName) : undefined;
       const inputOutstanding = yielding && this.owedInputOutstanding(input.sessionName);
       const replaces = yielding ? this.owedStageSummary(input.sessionName) ?? undefined : undefined;
-      attempt = this.beginPreparation(input, "automatic", false, { source: "openrig" }, this.now(), replaces, afterUnsentInput);
-      // The continuation it followed is retired with it (dropOwedContinuation): no later send may submit its text.
-      if (afterUnsentInput && attempt.status !== "stopped") this.sessionTransport.forgetOwnLeftover?.(input.sessionName);
+      attempt = this.beginPreparation(input, "automatic", false, { source: "openrig" }, this.now(), replaces);
       const replacement = this.records.get(input.sessionName);
       if (owedHolder && attempt.status !== "stopped" && replacement && replacement !== owedHolder) {
         this.retireYieldedStage(input.sessionName, owedHolder, replacement, inputOutstanding);
@@ -2750,7 +2749,16 @@ export class ClaudeCompactionEnforcer {
   }
 
   private beginPreparation(input: EnforcerInput, mode: "automatic" | "manual", skipMap = false, policyActor: TerminalActor = { source: "openrig" },
-    startedAt = this.now(), replaces?: StrandedCompaction, preserveInput = false): PreparationAttempt {
+    startedAt = this.now(), replaces?: StrandedCompaction): PreparationAttempt {
+    // #5231: a continuation this attempt retires whose notice may be in the box, unsubmitted: every send of the attempt
+    // preserves input (it never submits or joins that notice), and once the attempt has begun, OpenRig's record of the
+    // paste is dropped, so no other send submits it either. For every caller: the automatic follow-on and rig compact.
+    const retiresUnsentInput = this.pendingPostCompactRestore.get(input.sessionName) === "unconfirmed_continuation"
+      && this.owedInputOutstanding(input.sessionName);
+    const begun = (attempt: PreparationAttempt): PreparationAttempt => {
+      if (retiresUnsentInput && attempt.status !== "stopped") this.sessionTransport.forgetOwnLeftover?.(input.sessionName);
+      return attempt;
+    };
     this.dropOwedContinuation(input.sessionName);
     const attemptId = randomUUID();
     this.restoreUptake.delete(input.sessionName); // a new attempt replaces the last one's uptake check
@@ -2778,7 +2786,7 @@ export class ClaudeCompactionEnforcer {
       && (replaces.sessionId == null || replaces.sessionId === (input.sessionId ?? null))) attempt.supersedes = replaces;
     else if (stranded) attempt.supersedes = strandedSummary(stranded);
     if (input.sessionId) attempt.sessionId = input.sessionId;
-    if (preserveInput) attempt.preserveInput = true;
+    if (retiresUnsentInput) attempt.preserveInput = true;
     // A manual compaction is explicit and replaces the ended attempt at once. An automatic one keeps the gate until its
     // request goes out (deliverPreparation).
     if (mode === "manual") this.lastEnded.delete(input.sessionName);
@@ -2793,7 +2801,7 @@ export class ClaudeCompactionEnforcer {
     // A map cannot satisfy an unknown occupant. Keep the failed attempt visible and
     // disarmed; explicit skip-map still bypasses only the artifact prerequisite.
     if (occupantGeneration === null && !skipMap) this.stopPreparation(input.sessionName, "occupant_generation_unavailable");
-    if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt); return attempt; }
+    if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt); return begun(attempt); }
     if (attempt.status !== "stopped" && (preparationRoot || (input.cwd && path.isAbsolute(input.cwd)))) {
       // An explicit root can be outside a workspace denied by Claude file permissions.
       // The daemon cannot prove those permissions; the operator grants access to this root.
@@ -2840,7 +2848,7 @@ export class ClaudeCompactionEnforcer {
       catch { /* Retain the existing path and deadline if the directory cannot be prepared. */ }
     }
     if (attempt.status !== "stopped") this.startRecord(input.sessionName, attempt);
-    return attempt;
+    return begun(attempt);
   }
 
   private mapReady(attempt: PreparationAttempt, publish = false): boolean {
@@ -2976,7 +2984,7 @@ export class ClaudeCompactionEnforcer {
       // Idle comes from a live pane read: the newest hook can predate the rest of the preparation turn.
       const idleWait = this.compactSendIdleWaitMs + CAPTURE_READABLE_BUDGET_MS;
       return this.sessionTransport.send(input.sessionName, composed.command,
-        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
+        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, ...(attempt.preserveInput ? { preserveInput: true as const } : {}), ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
     };
     let result: Pick<SendResult, "ok" | "reason" | "outcome" | "sent" | "inputPhase" | "activity" | "heldInputBox" | "inputReadFailure">;
     let guardRefused = false;

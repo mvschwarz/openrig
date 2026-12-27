@@ -685,3 +685,26 @@ it('a continuation never pasted still gives way to a preparation past its cooldo
   expect(continuations(f)).toHaveLength(0);
   expect(preparations(f)).toHaveLength(2);
 });
+
+// --- 6. Review round at 5a7a806f0 --------------------------------------------------------------------------------------
+
+// A manual compaction retires a pasted continuation the same way: what it sends never submits or joins that notice.
+for (const skipMap of [false, true]) {
+  it(`a manual rig compact${skipMap ? ' --skip-map' : ''} over a pasted continuation preserves input and drops the notice's paste record`, async () => {
+    const f = fixture(); const first = await continuationPastedEnterLost(f);
+    const forgotten: string[] = [];
+    const transport = f.transport as unknown as {forgetOwnLeftover?: (session: string) => void};
+    const own = transport.forgetOwnLeftover?.bind(f.transport);
+    transport.forgetOwnLeftover = (session) => { forgotten.push(session); own?.(session); };
+    const send = vi.spyOn(f.transport, 'send');
+    f.advance(POLL);
+    const started = await first.e.triggerManualCompact({sessionName: seat, runtime: 'claude-code', usedPercentage: 30, sessionId: 'native-one', transcriptPath: f.transcript.path}, {skipMap, operatorInitiated: true});
+    expect(started).not.toMatchObject({reason: 'already_in_progress'});
+    await new Promise((r) => setTimeout(r, 0));
+    expect(forgotten).toEqual([seat]);
+    const firstSend = send.mock.calls.find(([, text]) => skipMap ? String(text).startsWith('/compact') : String(text).startsWith('OpenRig manual compaction was requested'));
+    expect(firstSend, JSON.stringify(send.mock.calls.map(([, t]) => String(t).slice(0, 50)))).toBeDefined();
+    expect(firstSend?.[2]).toMatchObject({preserveInput: true});
+    expect(first.e.getOwedRestore(seat)?.stage).not.toBe('unconfirmed_continuation');
+  });
+}
