@@ -5066,6 +5066,17 @@ export class QueueRepository {
     finally { store.closed = true; }
   }
 
+  /** Whether an address is a person's, as isPersonAddress, or null when that can't be told now: the address could be a
+   *  registered person's alias and the registry can't be read. A caller that acts on "not a person" waits instead. */
+  personAddressState(destination: string): boolean | null {
+    if (!destination.includes("@")) return false;
+    if (isHumanSeatSessionRef(destination)) return true;
+    let registry: LoadResult;
+    try { registry = this.readHumanRegistry(); } catch { return null; }
+    if (!registry.ok) return null;
+    return resolveRegisteredHumanAddress(destination, registry.entities) !== null;
+  }
+
   /** A person by address or by the registry: a registered person may be addressed as their seat or an alias. */
   isPersonAddress(destination: string): boolean {
     if (!destination.includes("@")) return false;

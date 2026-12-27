@@ -75,6 +75,8 @@ class FakeHub {
   /** Each person-wait call, in order: ["hold" | "resume", id, note]. */
   waitCalls: Array<[string, string, string]> = [];
   refuseHold = false;
+  /** Hub items whose next hold lands and then loses its answer. */
+  loseHoldAnswer = new Set<string>();
   /** Runs while a connection is being set up, before it's ready. */
   duringConnect: (() => void) | null = null;
   /** Someone else closes these items just as ours arrives: the hub keeps theirs and answers ours as done. */
@@ -199,6 +201,7 @@ class FakeHub {
         const item = get(id);
         Object.assign(item, { state: "blocked", blockedOn: "person" });
         item.notes.push(note);
+        if (this.loseHoldAnswer.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
       },
       resume: async (id, note) => {
         this.waitCalls.push(["resume", id, note]);
@@ -341,7 +344,10 @@ describe("network connector", () => {
   /** Each seat's current occupant generation, as the session registry gives it to the queue. */
   let occupants: Map<string, string>;
   let humanEntities: HumanFragment[];
+  /** The person registry can't be read while this is set. */
+  let registryDown: boolean;
   beforeEach(() => {
+    registryDown = false;
     db = cloneAllMigrationsTestDb();
     const rigs = new RigRepository(db);
     const node = rigs.addNode(rigs.createRig("lab").id, "impl", { runtime: "claude-code" });
@@ -350,7 +356,7 @@ describe("network connector", () => {
     occupants = new Map([["dev-impl@lab", "gen-1"]]);
     humanEntities = [];
     bus = new EventBus(db);
-    repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: humanEntities }),
+    repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => (registryDown ? { ok: false, error: "the registry couldn't be read" } as never : { ok: true, entities: humanEntities }),
       resolveOccupantGeneration: (session) => occupants.get(session) ?? null });
     bindings = new NetworkBindingStore(db, home);
     hub = new FakeHub();
@@ -2162,6 +2168,48 @@ describe("network connector", () => {
       await pass(b.id);
       expect(hub.waitCalls).toEqual([]);
       expect(hub.items.get("hub-other")).toMatchObject({ state: "in-progress" });
+    });
+
+    it("a hold the hub took whose answer was lost, or one sent before a stop, is ended once the wait ends: never held for good", async () => {
+      const { b, local } = await heldWork("hub-lost-hold");
+      const ask = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: OWNER, body: "OK?", nudge: false });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: ask.qitemId });
+      hub.loseHoldAnswer.add("hub-lost-hold");
+      await pass(b.id);
+      expect(hub.items.get("hub-lost-hold")).toMatchObject({ state: "blocked", blockedOn: "person" });
+      // The owner answers while that answer was lost; the seat takes the work back up.
+      await repo.update({ qitemId: ask.qitemId, actorSession: OWNER, state: "done", closureReason: "no-follow-on", resolution: "Yes." });
+      if (repo.getById(local.qitemId)!.state === "blocked") await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.waitCalls.map(([kind]) => kind)).toEqual(["hold", "resume"]);
+      expect(hub.items.get("hub-lost-hold")).toMatchObject({ state: "in-progress", blockedOn: null });
+      // A daemon that stopped after sending a hold, before saving that it was told: the same.
+      const ask2 = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: OWNER, body: "And this?", nudge: false });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: ask2.qitemId });
+      await pass(b.id);
+      db.prepare("UPDATE network_receipts SET wait_sent = 'pending' WHERE hub_qitem_id = ?").run("hub-lost-hold");
+      await repo.update({ qitemId: ask2.qitemId, actorSession: OWNER, state: "done", closureReason: "no-follow-on", resolution: "Yes." });
+      if (repo.getById(local.qitemId)!.state === "blocked") await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.waitCalls.map(([kind]) => kind)).toEqual(["hold", "resume", "hold", "resume"]);
+      expect(hub.items.get("hub-lost-hold")).toMatchObject({ state: "in-progress" });
+    });
+
+    it("a registry that can't be read is never taken as the wait ending: nothing is told until it can be read", async () => {
+      humanEntities.push({ entityId: "robin", class: "human", displayName: "Robin", address: "robin@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
+      const { b, local } = await heldWork("hub-registry");
+      const ask = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: "robin@host", body: "OK?", nudge: false });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: ask.qitemId });
+      await pass(b.id);
+      expect(hub.waitCalls).toEqual([["hold", "hub-registry", PERSON_WAIT_NOTE]]);
+      registryDown = true;
+      await pass(b.id);
+      await pass(b.id);
+      expect(hub.waitCalls).toHaveLength(1);
+      expect(hub.items.get("hub-registry")).toMatchObject({ state: "blocked", blockedOn: "person" });
+      registryDown = false;
+      await pass(b.id);
+      expect(hub.waitCalls).toHaveLength(1);
     });
 
     it("a hub that refuses the hold isn't asked again for that wait; the work still closes", async () => {

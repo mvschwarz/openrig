@@ -192,10 +192,12 @@ interface Receipt {
  *  own, never the seat's text, a local id or a name. */
 export const PERSON_WAIT_NOTE = "Waiting for its person's decision.";
 export const PERSON_WAIT_OVER_NOTE = "No longer waiting for its person's decision.";
-/** Whether a local item waits on a question to a person here (the owner's decision a seat asked for, still open). */
-function waitsOnPerson(queueRepo: NetworkConnectorDeps["queueRepo"], blockedOn: string): boolean {
+/** Whether a local item waits on a question to a person here (the owner's decision a seat asked for, still open), or null
+ *  when that can't be told now (the question's address may be a registered person's and the registry can't be read). */
+function personWaitOf(queueRepo: NetworkConnectorDeps["queueRepo"], blockedOn: string): boolean | null {
   const blocker = queueRepo.getById(blockedOn);
-  return !!blocker && !FINAL.has(blocker.state) && blocker.state !== "handed-off" && queueRepo.isPersonAddress(blocker.destinationSession);
+  if (!blocker || FINAL.has(blocker.state) || blocker.state === "handed-off") return false;
+  return queueRepo.personAddressState(blocker.destinationSession);
 }
 
 /** The states a local item ends in. A handed-off local item ends at its successor, which is followed. */
@@ -855,26 +857,33 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         }
       }
       // A wait on the seat's own person (a decision it asked its owner for) is told to the hub as "held for its person", so the
-      // person who asked sees it in their conversation, never only in a terminal. Only
-      // that fact goes, in the connector's words; other local waits stay private. Told on change only (wait_sent). Its end is
-      // told only while the hub item still reads held for its person, so a requester question's wait set since then stays.
+      // person who asked sees it in their conversation, never only in a terminal. Only that fact goes, in the connector's words;
+      // other local waits stay private. wait_sent records what the hub was told: null (nothing), "person", or "pending" (a hold
+      // sent whose answer wasn't seen: the hub may have it). It's written before the hold is sent, so a hold the hub took whose
+      // answer was lost, or a stop before the answer was saved, is reconciled on a later pass, never left held for good. A wait's
+      // end is told only while the hub item still reads held for its person, so a requester question's wait set since then stays.
+      // When the wait can't be told (the registry can't be read), nothing changes: an unknown is never read as the wait ending.
       if (!FINAL.has(end.state)) {
-        const personWait = end.state === "blocked" && !!end.blockedOn && waitsOnPerson(deps.queueRepo, end.blockedOn);
-        if (personWait !== (receipt.wait_sent === "person")) {
-          try {
-            if (personWait) await hub.holdForPerson(receipt.hub_qitem_id, PERSON_WAIT_NOTE);
-            else {
-              const shown = await hub.show(receipt.hub_qitem_id);
-              if (shown.state === "blocked" && shown.blockedOn === "person") await hub.resume(receipt.hub_qitem_id, PERSON_WAIT_OVER_NOTE);
-            }
-          } catch (error) {
-            if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
-            // A hub that refuses it won't take it on the next pass either: recorded as told, so it isn't asked again; the wait
-            // stays local. An unreachable hub is asked again on the next pass.
-            if (error.kind === "refused") deps.db.prepare("UPDATE network_receipts SET wait_sent = ? WHERE local_qitem_id = ?").run(personWait ? "person" : null, receipt.local_qitem_id);
-            throw new HubError("refused", `The person wait remains local: ${error.message}`, error.code);
+        const wait = end.state === "blocked" && end.blockedOn ? personWaitOf(deps.queueRepo, end.blockedOn) : false;
+        const told = receipt.wait_sent ?? null;
+        const setTold = (value: string | null) => deps.db.prepare("UPDATE network_receipts SET wait_sent = ? WHERE local_qitem_id = ?").run(value, receipt.local_qitem_id);
+        if (wait === null || (wait && told === "person") || (!wait && told === null)) continue;
+        try {
+          if (wait) {
+            setTold("pending");
+            await hub.holdForPerson(receipt.hub_qitem_id, PERSON_WAIT_NOTE);
+            setTold("person");
+          } else {
+            const shown = await hub.show(receipt.hub_qitem_id);
+            if (shown.state === "blocked" && shown.blockedOn === "person") await hub.resume(receipt.hub_qitem_id, PERSON_WAIT_OVER_NOTE);
+            setTold(null);
           }
-          deps.db.prepare("UPDATE network_receipts SET wait_sent = ? WHERE local_qitem_id = ?").run(personWait ? "person" : null, receipt.local_qitem_id);
+        } catch (error) {
+          if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+          // A hub that refuses it won't take it on the next pass either: recorded as told, so it isn't asked again, and the
+          // wait's end is checked against the hub item. An unreachable hub is asked again on the next pass.
+          if (error.kind === "refused") setTold(wait ? "person" : null);
+          throw new HubError("refused", `The person wait remains local: ${error.message}`, error.code);
         }
         continue;
       }
