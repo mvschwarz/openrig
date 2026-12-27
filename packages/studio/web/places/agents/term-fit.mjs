@@ -51,7 +51,16 @@ export function fitTerminal({ width, cols, ratio = 0.6, height = 0, rows = 0, ro
 export function scrollToKeep({ cursor, lastText = -1, rowH, boxH, maxScroll }) {
   if (!(rowH > 0) || !(cursor >= 0)) return 0;
   const bottom = Math.max(cursor + 3, lastText + 1) * rowH;
-  return Math.max(0, Math.min(maxScroll, cursor * rowH, bottom - boxH));
+  const t = Math.max(0, Math.min(maxScroll, cursor * rowH, bottom - boxH));
+  // On a whole row where it can be, so the top row isn't cut by the box's edge (a 900x700 window showed a sliced top row): the next row
+  // down when the box scrolls that far (the cursor's row and everything below stay in view), else the row above when the cursor's row and
+  // the text below it still fit whole.
+  const rows = t / rowH;
+  if (t <= 0 || Math.abs(rows - Math.round(rows)) < 0.01) return t;
+  const up = Math.ceil(rows) * rowH, down = Math.floor(rows) * rowH;
+  if (up <= maxScroll && up <= cursor * rowH) return up;
+  if (down + boxH >= Math.max(cursor + 1, lastText + 1) * rowH) return down;
+  return t;
 }
 
 /** The font's cell width per pixel of font size, measured once in the browser (0.6 when it can't be measured). */

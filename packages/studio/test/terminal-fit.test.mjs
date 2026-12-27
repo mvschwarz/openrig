@@ -45,6 +45,16 @@ test("a screen taller than its box keeps the cursor's row in view, and the text 
   assert.equal(scrollToKeep({ cursor: 5, lastText: 9, rowH: 0, boxH: 100, maxScroll: 100 }), 0);
 });
 
+test("the box scrolls to a whole row where it can, so the top row isn't cut by its edge (a 900x700 window showed a sliced top row)", () => {
+  // The cursor's row and two more want 91 px of scroll; the next whole row (102) keeps them all in view and the top row whole.
+  assert.equal(scrollToKeep({ cursor: 20, lastText: -1, rowH: 17, boxH: 300, maxScroll: 500 }), 102);
+  // The box can't scroll that far: the row above (85), since the cursor's row still fits whole.
+  assert.equal(scrollToKeep({ cursor: 20, lastText: -1, rowH: 17, boxH: 300, maxScroll: 95 }), 85);
+  // Text below the cursor that a whole row would cut off: as before (the phone's "Esc to cancel" rule wins over a whole top row).
+  const t = scrollToKeep({ cursor: 19, lastText: 23, rowH: 11, boxH: 198, maxScroll: 24 * 11 - 198 });
+  assert.equal(t, 24 * 11 - 198); assert.ok(t + 198 >= 24 * 11);
+});
+
 test("a reported pane size is used only when it's a plausible terminal; otherwise Core's canonical 90x27", () => {
   assert.deepEqual(geometryOf({ cols: 132, rows: 40 }), { cols: 132, rows: 40 });
   for (const g of [null, {}, { cols: 9, rows: 24 }, { cols: 80, rows: 2 }, { cols: 1001, rows: 24 }, { cols: "80", rows: 24 }, { cols: 80.5, rows: 24 }]) assert.equal(geometryOf(g), null, JSON.stringify(g));
