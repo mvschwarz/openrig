@@ -63,7 +63,9 @@ function kindFor(key: string): Kind {
 export const ALLOWLIST_MASK = "•••";
 // An entry's scheme and the rest of the entry, up to its ",". Its user part ends at that text's LAST "@", so a password holding an "@", a
 // space, "/", "?" or "#" (a malformed entry an environment value can carry unchecked) is masked whole. A later "@" masks more, never less.
-const AUTHORITY = /([a-z][a-z0-9+.-]*:\/\/)([^,]*)/gi;
+// Found by a scan linear in the text's length: each "://", then its scheme back to the first letter of the run of scheme characters before
+// it. (An unanchored scheme pattern retried at every letter of a long value with no "://", and a rejected save quotes the caller's whole value.)
+const SCHEME_CHAR = /[a-z0-9+.-]/i, LETTER = /[a-z]/i;
 const userAndHost = (auth: string) => {
   const at = auth.lastIndexOf("@");
   if (at < 0) return null;
@@ -72,15 +74,25 @@ const userAndHost = (auth: string) => {
 };
 /** An allowlist's text with each entry's password masked (display only; everything else as configured). @param text the configured list */
 export function maskAllowlist(text: string): string {
-  return text.replace(AUTHORITY, (all, scheme: string, auth: string) => {
-    const u = userAndHost(auth);
-    return u ? `${scheme}${u.name}:${ALLOWLIST_MASK}@${u.host}` : all;
-  });
+  let out = "", from = 0;
+  for (let i = text.indexOf("://"); i >= 0; i = text.indexOf("://", i + 1)) {
+    if (i < from) continue;
+    let run = i; while (run > from && SCHEME_CHAR.test(text[run - 1]!)) run--;   // a run of scheme characters ends at the "://"
+    let start = run; while (start < i && !LETTER.test(text[start]!)) start++;     // a scheme starts with a letter
+    if (start === i) continue;
+    const comma = text.indexOf(",", i + 3), end = comma < 0 ? text.length : comma;
+    const scheme = text.slice(start, i + 3), u = userAndHost(text.slice(i + 3, end));
+    out += text.slice(from, start) + (u ? `${scheme}${u.name}:${ALLOWLIST_MASK}@${u.host}` : text.slice(start, end));
+    from = end; i = end - 1;
+  }
+  return out + text.slice(from);
 }
 /** An allowlist as the settings view shows it: a configured credential's value redacted, then each entry's password masked. The view and a
  *  save's restore both use this, so an entry left as shown is recognised exactly. @param text the configured list @param redact the
  *  configured credentials' redactor (readConnectionConfiguration's text) */
-export const allowlistShown = (text: string, redact: (v: unknown) => string | null) => maskAllowlist(redact(text) ?? text);
+// A C1 control character (U+0080-U+009F) shows as a space, as the redactor already shows C0 ones; the view, a save's restore and a
+// rejection all use this one transformation, so they stay in step.
+export const allowlistShown = (text: string, redact: (v: unknown) => string | null) => maskAllowlist(redact(text) ?? text).replace(/[\u0080-\u009f]/g, " ");
 /** The redactor the settings view uses on this machine. @param home OpenRig's home */
 export const allowlistRedactor = (home = getOpenRigHome()) => readConnectionConfiguration(home).text;
 /** A list saved from the settings view: an entry whose whole text is exactly what the view showed for a stored entry (its password masked,

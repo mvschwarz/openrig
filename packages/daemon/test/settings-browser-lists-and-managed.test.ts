@@ -201,6 +201,35 @@ describe("allowlist secrets in malformed entries and environment values", () => 
   });
 });
 
+// CodeRabbit on #5651 (449481ba4d): the mask's scan is linear in the text's length (an unanchored scheme pattern retried at every letter of
+// a long value with no "://", and a rejected save runs it on the caller's whole value), and a C1 control character shows as a space.
+describe("allowlist display: linear scan, and C1 control characters", () => {
+  it("masks a long value with no scheme in linear time, and still masks a password after it", async () => {
+    const { maskAllowlist } = await import("../src/domain/user-settings/settings-browser.js");
+    const long = "a".repeat(50_000);
+    const t0 = performance.now();
+    expect(maskAllowlist(long)).toBe(long);
+    expect(performance.now() - t0, "no quadratic retry").toBeLessThan(500);
+    expect(maskAllowlist(`${"a".repeat(10_000)}, 9custom://fixture-user:p w/d@studio.example`)).toBe(`${"a".repeat(10_000)}, 9custom://fixture-user:•••@studio.example`);
+    expect(maskAllowlist("x-1://u:p@h, ://u:p@h, +://u:p@h")).toBe("x-1://u:•••@h, ://u:p@h, +://u:p@h");
+  });
+  it("a long rejected value answers quickly through the route", async () => {
+    const { save } = route();
+    const t0 = performance.now();
+    const r = await save("a".repeat(50_000) + " b");
+    expect(r.status).toBe(400);
+    expect(performance.now() - t0).toBeLessThan(1000);
+  });
+  it("shows a C1 control character as a space, on the page and in a rejection", async () => {
+    const entry = (key: string) => read().entries.find((x) => x.key === key);
+    vi.stubEnv("OPENRIG_ALLOWED_HOSTS", "studio.example\u0085tail,other\u009b.example");
+    expect(entry("daemon.allowed_hosts")?.value).toBe("studio.example tail,other .example");
+    vi.stubEnv("OPENRIG_ALLOWED_HOSTS", "");
+    const { allowlistShown } = await import("../src/domain/user-settings/settings-browser.js");
+    expect(allowlistShown("a\u0080b\u009fc", () => null)).toBe("a b c");
+  });
+});
+
 describe("settings a profile manages", () => {
   const managed = (body: unknown) => writeFileSync(join(home, "profile-managed.json"), typeof body === "string" ? body : JSON.stringify(body));
 
