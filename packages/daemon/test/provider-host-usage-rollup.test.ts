@@ -185,11 +185,22 @@ describe("S-A host-level usage rollup (pure)", () => {
       expect(claude(claudeRow("a@r", 250), claudeRow("b@r", 85)).state).toBe("nearing");
     });
 
-    it("a reset time that can't be read is unknown, not a window without a reset", () => {
-      const r = claude(claudeRow("a@r", 100, { resetsAt: "soon" }));
-      expect(r.state).toBe("explicit_unknown");
-      expect(r.unknownReason).toBe(`unreadable_reading: a@r's five_hour window reported a reset time that can't be read: "soon"`);
+    it("a reset time that can't be read is unknown below 100%; at 100% the row is limited with no lift time", () => {
+      for (const used of [40, 99]) {
+        const r = claude(claudeRow("a@r", used, { resetsAt: "soon" }));
+        expect(r.state).toBe("explicit_unknown");
+        expect(r.unknownReason).toBe(`unreadable_reading: a@r's five_hour window reported a reset time that can't be read: "soon"`);
+      }
+      const limited = claude(claudeRow("a@r", 100, { resetsAt: "soon" }));
+      expect(limited.state).toBe("limited");
+      expect(limited).not.toHaveProperty("resetsAt");
       expect(claude(claudeRow("a@r", 10, { resetsAt: undefined })).state).toBe("ok");
+    });
+
+    it("a 100% whose reset can't be read decides only while it is current: an old one is unknown", () => {
+      const r = claude(claudeRow("a@r", 100, { resetsAt: "soon", asOf: YESTERDAY }));
+      expect(r.state).toBe("explicit_unknown");
+      expect(r.unknownReason).toBe(`stale_reading: a@r's five_hour window was last read at ${YESTERDAY}`);
     });
 
     it("an old 10% is unknown, not ok, and stays visible with its time", () => {
@@ -235,6 +246,7 @@ describe("S-A host-level usage rollup (pure)", () => {
       const five = claudeRow("a@r", 100);
       for (const other of [
         weekly(100, { resetsAt: "unknown" }),
+        weekly(100, { resetsAt: "unknown", asOf: YESTERDAY }),
         weekly(100, { resetsAt: undefined, asOf: YESTERDAY }),
         weekly(250),
       ]) {
@@ -250,24 +262,38 @@ describe("S-A host-level usage rollup (pure)", () => {
         [weekly(30, { resetsAt: "unknown" })],
         [weekly(100, { resetsAt: PASSED })],
         [weekly(250, { resetsAt: PASSED })],
-        [weekly(100, { resetsAt: "unknown" }), { ...weekly(20), seatSession: "b@r" }],
+        [weekly(250), { ...weekly(20), seatSession: "b@r" }],
       ]) {
         expect(claude(five, ...others)).toMatchObject({ state: "limited", resetsAt: RESETS });
       }
     });
 
-    it("a 100% that can't decide makes the row unknown beside a lower window, not ok or nearing", () => {
-      for (const used of [20, 85]) {
-        const unreadable = claude(claudeRow("a@r", used), weekly(100, { resetsAt: "unknown" }));
-        expect(unreadable.state).toBe("explicit_unknown");
-        expect(unreadable.unknownReason).toBe(`unreadable_reading: a@r's weekly window reported a reset time that can't be read: "unknown"`);
-        const old = claude(claudeRow("a@r", used), weekly(100, { resetsAt: undefined, asOf: YESTERDAY }));
-        expect(old.state).toBe("explicit_unknown");
-        expect(old.unknownReason).toBe(`stale_reading: a@r's weekly window was last read at ${YESTERDAY}`);
+    it("a weekly 100% whose reset can't be read limits the row beside a lower window", () => {
+      const r = claude(claudeRow("a@r", 20), weekly(100, { resetsAt: "unknown" }));
+      expect(r.state).toBe("limited");
+      expect(r).not.toHaveProperty("resetsAt");
+    });
+
+    it("the row isn't ok while a window it was given has no usable reading; nearing and limited still hold", () => {
+      const cases: Array<[ProviderSignal, string]> = [
+        [weekly(250), "unreadable_reading: a@r's weekly window reported 250, not a percentage from 0 to 100"],
+        [weekly(30, { resetsAt: "unknown" }), `unreadable_reading: a@r's weekly window reported a reset time that can't be read: "unknown"`],
+        [weekly(30, { asOf: YESTERDAY }), `stale_reading: a@r's weekly window was last read at ${YESTERDAY}`],
+        [weekly(30, { resetsAt: PASSED }), `stale_reading: a@r's weekly window reset at ${PASSED} and was last read at ${NOW}`],
+        [weekly(100, { resetsAt: undefined, asOf: YESTERDAY }), `stale_reading: a@r's weekly window was last read at ${YESTERDAY}`],
+      ];
+      for (const [other, unknownReason] of cases) {
+        expect(claude(claudeRow("a@r", 20), other)).toMatchObject({ state: "explicit_unknown", unknownReason });
+        expect(claude(claudeRow("a@r", 85), other).state).toBe("nearing");
+        expect(claude(claudeRow("a@r", 20), other, atLimit).state).toBe("limited");
+        // Another seat's current reading of that window decides it.
+        expect(claude(claudeRow("a@r", 20), other, { ...weekly(20), seatSession: "b@r" }).state).toBe("ok");
       }
-      expect(claude(claudeRow("a@r", 20), weekly(100, { resetsAt: "unknown" }), atLimit).state).toBe("limited");
-      expect(claude(claudeRow("a@r", 20), weekly(100, { resetsAt: PASSED })).state).toBe("ok");
-      expect(claude(claudeRow("a@r", 20), weekly(250)).state).toBe("ok");
+    });
+
+    it("of two windows without a usable reading, the unreadable one is named before the old one", () => {
+      const old = claudeRow("a@r", 30, { window: "monthly", asOf: YESTERDAY });
+      expect(claude(claudeRow("a@r", 20), old, weekly(250)).unknownReason).toBe("unreadable_reading: a@r's weekly window reported 250, not a percentage from 0 to 100");
     });
 
     it("missing, stale, unreadable and conflicting each give their own reason", () => {

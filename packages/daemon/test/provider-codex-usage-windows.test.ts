@@ -103,6 +103,16 @@ describe("level and freshness are separate questions", () => {
     expect(usageLevel(w(10, null), null, T0)).toEqual({ level: "ok" });
   });
 
+  it("#5537: 100% is exhausted even when its reset can't be read, and the reason says so", () => {
+    expect(usageLevel(w(100, "soon"), null, T0)).toEqual({ level: "exhausted", levelReason: `at the limit; reported a reset time that can't be read: "soon"` });
+    const marked = { ...w(100, null), resetUnreadable: true as const };
+    const atTheLimit = { level: "exhausted", levelReason: "at the limit; reported a reset time that can't be read" };
+    expect(usageLevel(marked, null, T0)).toEqual(atTheLimit);
+    expect(usageLevel(marked, "rate_limit_reached", T0)).toEqual(atTheLimit);
+    expect(usageLevel({ ...marked, usedPercent: 99 }, null, T0).level).toBe("unknown");
+    expect(usageLevel({ ...marked, usedPercent: null, percentUnreadable: true }, null, T0).level).toBe("unknown");
+  });
+
   it("freshness ages from the observation: fresh to 15 min, stale after; future beyond 60 s is unavailable", () => {
     expect(usageFreshness(T0, at(15), null)).toEqual({ freshness: "fresh" });
     expect(usageFreshness(T0, at(16), null)).toEqual({ freshness: "stale", freshnessReason: "observed 16 min ago (fresh for 15 min)" });

@@ -176,10 +176,11 @@ describe("selected Claude credential usage", () => {
     }
   });
 
-  it("#5537: a reported reset that can't be read makes its window unknown, now and after a restart, and its text isn't kept; the provider's rejection still counts", async () => {
+  it("#5537: a reported reset that can't be read makes its window unknown, now and after a restart, and its text isn't kept; 100% and the provider's rejection still count", async () => {
     const parsed = parseClaudeTokenUsage(JSON.stringify({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: {
       five_hour: { utilization: 0.1, resetsAt: "odd-reset-text" }, seven_day: { utilization: 0.1 },
       seven_day_sonnet: { utilization: 0.1, resetsAt: -1, status: "rejected" },
+      seven_day_opus: { utilization: 1, resetsAt: "odd-reset-text" },
     } } }))!;
     const store = new ProviderAccountReadingsStore<ClaudeTokenIdentity>(db(), "claude");
     const cache = new ClaudeTokenUsage({ read: async () => ({ ok: true, observedAt: NOW, ...parsed }), store, now: () => NOW });
@@ -190,6 +191,7 @@ describe("selected Claude credential usage", () => {
         expect.objectContaining({ window: "five_hour", usedPercent: 10, resetsAt: null, level: "unknown", levelReason: "reported a reset time that can't be read" }),
         expect.objectContaining({ window: "seven_day", usedPercent: 10, resetsAt: null, level: "ok" }),
         expect.objectContaining({ window: "seven_day_sonnet", level: "exhausted" }),
+        expect.objectContaining({ window: "seven_day_opus", usedPercent: 100, resetsAt: null, level: "exhausted", levelReason: "at the limit; reported a reset time that can't be read" }),
       ]));
       expect(JSON.stringify(row)).not.toContain("odd-reset-text");
     }

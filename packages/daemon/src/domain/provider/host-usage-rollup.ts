@@ -160,7 +160,8 @@ function readingProblem(s: ProviderSignal, now: string): ReadingProblem | null {
     resetAhead: resetMs !== null && resetMs > nowMs, resetPassed: resetMs !== null && resetMs <= nowMs,
   });
   if (!isReadablePercent(s.usedPercent)) return problem("unreadable", unreadablePercentReason(s.usedPercent));
-  if (resetMs !== null && !Number.isFinite(resetMs)) return problem("unreadable", unreadableResetReason(s.resetsAt));
+  // A readable 100% is at the limit even when its reset can't be read: then only the lift time is unknown.
+  if (resetMs !== null && !Number.isFinite(resetMs) && s.usedPercent < 100) return problem("unreadable", unreadableResetReason(s.resetsAt));
   if (!Number.isFinite(asOfMs) || asOfMs - nowMs > USAGE_CLOCK_TOLERANCE_MS) return problem("unreadable", `has a reading time that can't be used: ${s.asOf}`);
   if (resetMs !== null && resetMs <= nowMs) return problem("stale", `reset at ${s.resetsAt} and was last read at ${s.asOf}`);
   const current = Number.isFinite(staleAfterMs) ? nowMs < staleAfterMs : nowMs - asOfMs <= USAGE_FRESH_FOR_MS;
@@ -211,11 +212,18 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
   const heldAtLimit = judged.filter(({ signal, problem }) => problem?.kind === "stale" && problem.resetAhead && signal.usedPercent === 100
     && !usable.some((u) => u.window === signal.window)).map((r) => r.signal);
   const deciding = [...usable, ...heldAtLimit];
-  // A window that no reading decides may still be exhausted when its reading says 100%, or a percentage that can't be
-  // read, and its reset isn't known to have passed. Then nobody knows when the limit lifts.
-  const maybeExhausted = judged.filter(({ signal, problem }) => problem !== null && !problem.resetPassed
-    && (signal.usedPercent === 100 || !isReadablePercent(signal.usedPercent))
-    && !deciding.some((d) => d.window === signal.window));
+  // The readings of windows that no reading decides: how full those windows are is unknown.
+  const undecided = judged.filter(({ signal, problem }) => problem !== null && !deciding.some((d) => d.window === signal.window));
+  // Such a window may be exhausted when its reading says 100%, or a percentage that can't be read, and its reset isn't
+  // known to have passed. Then nobody knows when the limit lifts.
+  const maybeExhausted = undecided.filter(({ signal, problem }) => !problem!.resetPassed
+    && (signal.usedPercent === 100 || !isReadablePercent(signal.usedPercent)));
+  const unknownFromUndecided = (): HostUsageRow => {
+    // An unreadable value is named before an old one: it's the one somebody may have to look into.
+    const problems = undecided.map((r) => r.problem!);
+    const shown = problems.find((p) => p.kind === "unreadable") ?? problems[0]!;
+    return { ...base, state: "explicit_unknown", unknownReason: `${shown.kind}_reading: ${shown.reason}` };
+  };
 
   const anomalies = conflictingSeatWindows(usable, input.now);
   if (anomalies.length > 0) {
@@ -230,10 +238,7 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
 
   if (deciding.length === 0) {
     if (freshAtLimit.length > 0) return { ...base, state: "limited" };
-    // An unreadable value is named before an old one: it's the one somebody may have to look into.
-    const problems = judged.map((r) => r.problem!);
-    const shown = problems.find((p) => p.kind === "unreadable") ?? problems[0]!;
-    return { ...base, state: "explicit_unknown", unknownReason: `${shown.kind}_reading: ${shown.reason}` };
+    return unknownFromUndecided();
   }
 
   const maxUsed = Math.max(...deciding.map((s) => s.usedPercent!));
@@ -254,10 +259,9 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
   // A failure proves interruption even when an earlier meter was below 100%; it does not
   // identify a window or its reset. Preserve conflicting-window handling above this branch.
   if (freshAtLimit.length > 0) return { ...base, state: "limited" };
-  // A 100% that can't decide still contradicts the lower readings of the other windows.
-  const atLimit = maybeExhausted.find(({ signal }) => signal.usedPercent === 100)?.problem;
-  if (atLimit) return { ...base, state: "explicit_unknown", unknownReason: `${atLimit.kind}_reading: ${atLimit.reason}` };
   if (maxUsed >= NEARING_THRESHOLD_PERCENT) return { ...base, state: "nearing" };
+  // Only ok claims room, and nobody can claim it for a window whose usage is unknown.
+  if (undecided.length > 0) return unknownFromUndecided();
   return { ...base, state: "ok" };
 }
 

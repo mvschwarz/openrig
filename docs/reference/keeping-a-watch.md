@@ -276,12 +276,12 @@ windows. A reading from before a restart, superseded by a later read, older than
 These facts say nothing about whether a request used credits or whether a seat can run, and nothing acts on them. The
 plain view prints them on one `credits:` line under the row. An older daemon's rows don't carry the field.
 
-A Claude row read by the token probe carries `items[].observations[].row.claudeCredits` in the same way, with
-`creditAvailability` and `availabilityReason` taken only from the overage status a fresh probe reported: `allowed` or
-`allowed_warning` is `available`, `rejected` is `unavailable`, anything else is `unknown`. It says what the provider
-reported, not that credits remain. `--all-hosts` shows it only for the machine you run the check on: another machine
-that serves a token-probe row is refused whole, so none of its rows show, and its `hosts[].usageReason` says the shape
-isn't recognized.
+A Claude row read by the token probe carries `items[].observations[].row.claudeCredits`, printed on its own `credits:`
+line. Its `creditAvailability` and `availabilityReason` come only from the overage status a fresh probe reported:
+`allowed` or `allowed_warning` is `available`, `rejected` is `unavailable`, anything else is `unknown`. It says what the
+provider reported, not that credits remain or that any were used. `--all-hosts` shows it only for the machine you run
+the check on. It doesn't accept token-probe rows from other machines yet: a machine that serves one reads as
+`unavailable` there with none of its rows, and its `hosts[].usageReason` says the shape isn't recognized.
 
 **Never put `--refresh` in the timer's check.** `rig provider status --all-hosts --refresh` starts a native read of the
 accounts on every machine. Run it only when the person asks for a fresh reading now.

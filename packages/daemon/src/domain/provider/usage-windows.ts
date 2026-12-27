@@ -125,8 +125,9 @@ export function usageLevel(window: UsageReadWindow, limitEvidence: string | null
     : percent === null ? unreadablePercentReason(window.usedPercent)
       : window.resetUnreadable ? "reported a reset time that can't be read"
         : window.resetsAt !== null && !Number.isFinite(resetMs) ? unreadableResetReason(window.resetsAt) : null;
+  // A readable 100% is at the limit even when its reset can't be read: then only the reset is unknown.
+  if (percent !== null && percent >= 100) return { level: "exhausted", levelReason: unreadable === null ? "at the limit" : `at the limit; ${unreadable}` };
   if (unreadable !== null && limitEvidence === null) return { level: "unknown", levelReason: unreadable };
-  if (unreadable === null && percent !== null && percent >= 100) return { level: "exhausted", levelReason: "at the limit" };
   if (limitEvidence !== null) return { level: "exhausted", levelReason: `provider limit evidence: ${limitEvidence}` };
   if (percent !== null && percent >= NEARING_THRESHOLD_PERCENT) return { level: "nearing", levelReason: `${NEARING_THRESHOLD_PERCENT}% or more used` };
   return { level: "ok" };

@@ -729,12 +729,13 @@ Detail reads remain separate; clients need not fetch every body just to label co
   same `window` exists, and so does fresh limit evidence from the provider (a seat's usage-limit failure). A `limited`
   Claude row has `resetsAt` only when the reset of every window that is, or may be, at its limit is known. Current
   readings whose reset times disagree are reported as `anomalies`, and the row's `state` can then be
-  `explicit_unknown`. It is also `explicit_unknown` when no reading can decide, or when no
-  window is at its limit but one that no reading decides was last read at 100%, unless its reset is known to have
-  passed. `unknownReason` says why; it starts with `stale_reading:` for an old reading or a passed reset, and with
-  `unreadable_reading:` for a value that can't be read, which it names. Readings that don't decide stay in
-  `windows`. The row says nothing about paid credits. Show the row's `state`, `anomalies` and each reading's seat and
-  `asOf` as reported, rather than merging readings that happen to match.
+  `explicit_unknown`. A current 100% whose reset time can't be read still makes the row `limited`, with no `resetsAt`.
+  When no reading can decide, fresh limit evidence from the provider keeps the row `limited`; without it, the row is
+  `explicit_unknown`. The row is also `explicit_unknown`, never `ok`, when one of its windows has no usable reading and
+  nothing else makes it `nearing` or `limited`. `unknownReason` says why; it starts with `stale_reading:` for an old
+  reading or a passed reset, and with `unreadable_reading:` for a value that can't be read, which it names. Readings
+  that don't decide stay in `windows`. The row says nothing about paid credits. Show the row's `state`, `anomalies` and
+  each reading's seat and `asOf` as reported, rather than merging readings that happen to match.
 - **Slack channels and people:** `GET /api/gateway/slack/channels` and `GET /api/gateway/slack/users` each return
   one page from Slack, read with the daemon's configured bot token, which never leaves the daemon. Channels are
   public and unarchived, as `{ id, name, isMember }`; people are `{ id, name, realName, displayName, isBot,
