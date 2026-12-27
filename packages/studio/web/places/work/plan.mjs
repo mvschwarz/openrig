@@ -601,6 +601,8 @@ export const PROVEN_WORDS = Object.freeze({
     // unknown. That's Studio's own reading (planproof's derive, spread onto the slice): counts.applicabilityUnknown, and the stage's code
     // { key: "unknown", reason: "changed" }, never its sentence. Core's scope.stage is a string (the SPEC's own stage) and never says changed.
     if (proofChanged(s)) return PROVEN_WORDS.changed;
+    // No proof contract in Core (0 of 0, an older slice) and Studio's own reading has every promise proven: Proven, as its Where says.
+    if (s?.scope && !s.scope.total && s?.stage?.key === "done") return PROVEN_WORDS.proven;
     const c = s?.scope, total = c ? c.total : s?.total, done = c ? c.paired : s?.proven;
     if (Number.isFinite(total) && total > 0 && done === total) return PROVEN_WORDS.proven;
     return PROVEN_WORDS.notYet;

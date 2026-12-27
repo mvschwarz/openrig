@@ -911,11 +911,13 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       let streamsNone = false;   // no workstream yet, read as such (an unread list says nothing): Home's one teaching line
       let machines = /** @type {any} */ (null);   // the other machines' lines: drawn when their read answers, never holding Today up
       Promise.resolve(ctx.api("/api/places/fleetwork/today")).catch(() => null).then((m) => { if (signal.aborted || !m) return; machines = m; drawToday(); });
+      // The workstreams list is a hint (the one teaching line), read on its own like the other machines: the lead's readiness and the Ask box
+      // never wait for it (a paired machine's Press may refresh first). The line appears when it answers.
+      Promise.resolve(ctx.api("/api/places/needs/workstreams")).catch(() => null).then((ws) => { if (signal.aborted) return; streamsNone = Array.isArray(ws?.streams) && ws?.known !== false && ws.streams.length === 0; if (streamsNone) drawToday(); });
       const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed, streamsNone}), root); };
       drawToday();
-      const [ar, wr, nb, si, ro, ws] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
-        Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null), Promise.resolve(ctx.api("/api/places/needs/workstreams")).catch(() => null)]);
-      streamsNone = Array.isArray(ws?.streams) && ws?.known !== false && ws.streams.length === 0;
+      const [ar, wr, nb, si, ro] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
+        Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null)]);
       if (signal.aborted) return;
       apps = ar && ar.ok !== false ? madeApps(ar) : null; done = doneOf(wr); needsN = nb ? needsCount(nb) : null;
       signinOk = !!si && si.ok !== false;

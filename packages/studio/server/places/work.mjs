@@ -1153,6 +1153,8 @@ async function projectMissions(c, daemon, roots, project) {
       // Its stuck count couldn't be checked in full (the shared read failed): said with the counts, wherever they're shown.
       ...(plan.stuckWhy ? { stuckWhy: plan.stuckWhy } : {}),
       slices: (plan.slices ?? []).map((x) => ({ key: x.key, id: x.id ?? null, aliases: x.aliases ?? [], title: x.title ?? x.key, stage: x.stage ?? null, ...(x.unlabelled ? { unlabelled: x.unlabelled } : {}),
+        // The changed-proof mark, so the overview and the board read Changed as the mission page does, even where the slice's work read failed.
+        ...(proofChanged(x) ? { changedProof: true } : {}),
         ...(x.scope ? { scope: x.scope } : {}), ...(x.run ? { run: { owner: x.run.owner, open: x.run.open, needsYou: x.run.needsYou, stuck: x.run.stuck, noOne: x.run.noOne, ...(x.run.awaitingProof ? { awaitingProof: true } : {}), last: x.run.last?.at ?? null, ...(x.run.since ? { since: x.run.since } : {}), ...runNext(x.run) } } : {}),
         ...(x.runUnknown ? { runUnknown: true } : {}),
         // The step board's two gate facts (plan.mjs sliceStep: In review, In QA), so a read of every mission places each slice (Live's structure).
