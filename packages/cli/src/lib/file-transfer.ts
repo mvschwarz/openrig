@@ -405,11 +405,11 @@ export function buildRsyncArgv(plan: CopyPlan): string[] {
   }
   if (remote) {
     const sshParts = ["ssh", "-o", "ConnectTimeout=10"];
+    if (remote.host!.user) sshParts.push("-l", remote.host!.user);
     // A slow copy is a long one: ssh's keepalive fails a dead link (no answer for about a minute) without a wall-clock
     // limit, and a healthy link answers it however slowly the data goes.
-    if (kib !== null) sshParts.push("-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4");
-    if (remote.host!.user) sshParts.push("-l", remote.host!.user);
-    argv.push("-e", sshParts.join(" "));
+    const keepalive = kib !== null ? ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"] : [];
+    argv.push("-e", [...sshParts, ...keepalive].join(" "));
   }
   argv.push("--", sideOperand(plan.src), sideOperand(plan.dst));
   return argv;

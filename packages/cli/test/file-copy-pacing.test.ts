@@ -75,7 +75,14 @@ describe("the rsync argv", () => {
     expect(options).not.toContain("--append");
     expect(options).not.toContain("--inplace");
     expect(options).toContain("--progress");
-    expect(argv[argv.indexOf("-e") + 1]).toBe("ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4");
+    // The keepalive is added to whatever else the ssh command carries (its connect timeout, host-key options, user).
+    const e = argv[argv.indexOf("-e") + 1]!;
+    expect(e.startsWith("ssh -o ConnectTimeout=10")).toBe(true);
+    expect(e.endsWith(" -o ServerAliveInterval=15 -o ServerAliveCountMax=4")).toBe(true);
+    const planned = planFileCopy("/tmp/a", "slow-box:/srv/a", { registryLoader: () => ({ ok: true as const, registry: { hosts: [{ ...PACED, user: "openrig" }] } }) });
+    if (!planned.ok) throw new Error(planned.error);
+    const withUser = buildRsyncArgv(planned.plan);
+    expect(withUser[withUser.indexOf("-e") + 1]).toBe("ssh -o ConnectTimeout=10 -l openrig -o ServerAliveInterval=15 -o ServerAliveCountMax=4");
     expect(sep).toBe(argv.length - 3);
   });
 
