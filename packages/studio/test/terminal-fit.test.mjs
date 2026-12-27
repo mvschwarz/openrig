@@ -51,8 +51,9 @@ test("the box scrolls to a whole row where it can, so the top row isn't cut by i
   // The box can't scroll that far: the row above (85), since the cursor's row still fits whole.
   assert.equal(scrollToKeep({ cursor: 20, lastText: -1, rowH: 17, boxH: 300, maxScroll: 95 }), 85);
   // Text below the cursor that a whole row would cut off: as before (the phone's "Esc to cancel" rule wins over a whole top row).
-  const t = scrollToKeep({ cursor: 19, lastText: 23, rowH: 11, boxH: 198, maxScroll: 24 * 11 - 198 });
-  assert.equal(t, 24 * 11 - 198); assert.ok(t + 198 >= 24 * 11);
+  const t = scrollToKeep({ cursor: 19, lastText: 23, rowH: 11.3, boxH: 198, maxScroll: 24 * 11.3 - 198 });
+  assert.ok(Math.abs(t / 11.3 - Math.round(t / 11.3)) > 0.01, "a fractional scroll (not a whole row) is what reaches the snap");
+  assert.ok(Math.abs(t - (24 * 11.3 - 198)) < 1e-9 && t + 198 >= 24 * 11.3 - 1e-9, "and the last text row stays in view");
 });
 
 test("a reported pane size is used only when it's a plausible terminal; otherwise Core's canonical 90x27", () => {

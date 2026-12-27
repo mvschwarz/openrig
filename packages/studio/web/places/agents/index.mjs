@@ -1584,6 +1584,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       if (offset) render(html`<span>${SCROLL_WORDS.back}</span><button class="or-btn small" type="button" data-term-live @click=${() => back.live()}>${SCROLL_WORDS.live}</button>`, tback);
     } });
     scrollGestures(tv, back, () => (screenH() / term.rows) || 16, () => term.rows, signal);
+    let stoppedChecked = false;   // once per terminal mount: has the agent stopped since the page drew?
     /** @type {any} */ let conn = null;
     conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
@@ -1616,6 +1617,15 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
           if (relay.stopped && !OFFLINE_STATES.has(a.state)) { a.state = "exited"; live(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true })); }
           render(html`<span>${relay.words}</span>${relay.retry ? html`<button class="or-btn small" type="button" data-relay-retry @click=${retryPaired}>${TERM_DOWN.reconnect}</button>` : nothing}`, tdown);
           tdown.style.display = "flex"; return;
+        }
+        // This machine's terminal down: if the agent has stopped since the page drew (its session left), the page is drawn again, as a fresh
+        // load shows it ("Not running", Restart, no Terminal tab), rather than a connection error with a Reconnect that can't help.
+        if (!paired && !stoppedChecked) {
+          stoppedChecked = true;
+          Promise.resolve(ctx.api("/api/studio/agents", { fresh: true })).then((r) => {
+            const now = r?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id);
+            if (!signal.aborted && now && OFFLINE_STATES.has(now.state)) ctx.go(ctx.href({ agent: a.id }), { replace: true });
+          }).catch(() => {});
         }
         const said = info?.everOpened ? TERM_DOWN.down(a.name) : TERM_DOWN.never(a.name);
         const reload = !info?.everOpened;

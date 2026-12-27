@@ -21,7 +21,7 @@ const makeCtx = () => {
     api: async (path, o = {}) => {
       if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); return H.openAll; }
       if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr };   // the button's data source, its own endpoint
-      if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: [{ id: ID, name: "builder", rig: "team", app: "claude-code", state: "running", pod: "dev",
+      if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: [{ id: ID, name: "builder", rig: "team", app: "claude-code", state: H.agentState ?? "running", pod: "dev",
         capabilities: { conversation: true, terminal: true, work: true } }] };
       if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal`) return { watch: true, type: true, ws: "/fake-terminal-ws", session: ID, text: "", geometry: H.geometry };
       if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal-size`) return { geometry: H.size ?? H.geometry };
@@ -49,6 +49,7 @@ async function until(fn, ms = 5000) { const t0 = performance.now(); while (perfo
 
 let ctrl = null;
 /** Draws the Terminal tab for one scenario: the reported pane size (null = unknown), the box size, the bytes, Herdr's offer. */
+/** @type {any} */ let lastCtx = null;   // the ctx of the latest opening: where its page asked to go
 async function open({ geometry = { cols: 132, rows: 40 }, width = 1100, height = 760, stream = [], herdr = null, team = null } = {}) {
   ctrl?.abort(); main().replaceChildren();
   Object.assign(H, { geometry, size: null, herdr, team, stream, sent: [] });
@@ -56,7 +57,8 @@ async function open({ geometry = { cols: 132, rows: 40 }, width = 1100, height =
   // A phone's width is the shell's narrow state (its breakpoint, 760 px), as in Studio: the header keeps only the phone's parts.
   document.querySelector("openrig-shell")?.toggleAttribute("narrow", width < 760);
   ctrl = new AbortController();
-  await place.main(main(), { agent: ID, tab: "term" }, makeCtx(), ctrl.signal);
+  lastCtx = makeCtx();
+  await place.main(main(), { agent: ID, tab: "term" }, lastCtx, ctrl.signal);
   await until(() => rows().length > 0 && (stream.length === 0 || rows().some((r) => r.textContent.trim())));
   // xterm paints on its next frame, and the font fit settles after the ResizeObserver's first call. A fixed 120 ms wait was too short on a
   // busy machine (the whole-suite gate runs harnesses side by side): wait until the font and the last row's place hold for three samples.
@@ -308,6 +310,13 @@ window.harness.run = async () => {
   check("after a reconnect: live again, the bar gone", !!backBar()?.hidden, backBar()?.outerHTML);
   wheel(2); await sleep(200);
   check("after a reconnect: a wheel down asks nothing (it's already live)", scrollsSent().length === sentBefore, JSON.stringify(scrollsSent().slice(sentBefore)));
+  check("a dropped socket while the agent still runs: the tab stays, with Reconnect (the page isn't drawn again)", lastCtx.went.length === 0, JSON.stringify(lastCtx.went));
+  // The agent stops while its tab is open (its session left): the page is drawn again as a fresh load shows it, not "Couldn't connect".
+  { const before = lastCtx.went.length; H.agentState = "exited";
+    await open({ geometry: { cols: 80, rows: 24 }, stream: ["$ codex\r\n"] });
+    FakeSocket.last?.onclose?.({ code: 1006, reason: "" }); await until(() => lastCtx.went.length > 0, 1000);
+    check("the agent stopped while its tab was open: the page is drawn again (Not running, Restart), not a connection error", lastCtx.went.at(-1) === `/agents/${encodeURIComponent(ID)}`, JSON.stringify(lastCtx.went));
+    H.agentState = undefined; }
   store.set("termMode", "watch");
   store.set("termRenderer", "dom");
   ctrl?.abort(); main().replaceChildren();
