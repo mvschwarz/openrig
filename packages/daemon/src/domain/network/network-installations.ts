@@ -287,6 +287,15 @@ export interface MessageSide {
 /** One direct message between two of the network's agents, as the account answers it. */
 export interface AgentMessage { id: string; at: string; from: MessageSide; to: MessageSide; text: { text: string; truncated: boolean }; thread?: string }
 /** A read of one agent's direct messages: the enrollment it went through, and the messages, or why there are none to show. */
+/** An invitation made from this computer (`rig network invite`): the link to give the person, or what happened to an earlier
+ *  invitation with the same id (state other than invited, no link, and the account's words). */
+export interface NetworkInvitation {
+  enrollment: string; network: EnrolledNetwork | null; state: "invited" | "joined" | "removed" | "changed" | "expired";
+  link: string | null; member: string | null; expiresAt: string | null; agent: string; already: boolean; message: string | null;
+}
+/** The agent kinds an invitation may name, as the account takes them. */
+export const INVITE_AGENTS: readonly string[] = Object.freeze(["claude", "chatgpt", "gemini", "grok", "mistral", "claude-code", "codex"]);
+const INVITE_OP_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 export interface NetworkMessages {
   enrollment: string; network: EnrolledNetwork | null;
   /** Whether the account read them; false when it doesn't offer the read, can't be reached, or refused the key. */
@@ -911,6 +920,49 @@ export class NetworkInstallationStore {
     if (answer.status === 401) return none("not_enrolled");
     if (answer.status === 403) return none(code === "ended" ? "ended" : "refused");
     return none("unavailable");
+  }
+
+  /** An invitation to the enrollment's network for the person who enrolled this computer (POST /api/connector/invite), with
+   *  this installation's key: a link only, which OpenRig never mails. The invited person opens it, signs in and chooses Join
+   *  themselves; the link accepts nothing on its own. `name` is the person's name as the network will show it; `opId` the caller's
+   *  own id for this invitation, which returns the same one when it's sent again; `agent` optionally the kind of agent they'll
+   *  bring (their join then lands on connecting it). `ref` names the enrollment as unenroll's does; with one enrollment it may be
+   *  left out. The account's refusal comes back in its own words. */
+  async invite(ref: unknown, input: { name?: unknown; opId?: unknown; agent?: unknown }): Promise<NetworkInvitation> {
+    const name = typeof input.name === "string" ? input.name.replace(/[\u0000-\u001f\u007f]/g, "").trim() : "";
+    if (!name || name.length > 80) throw new NetworkBindingError("invalid_name", "Give the person's name, up to 80 characters.");
+    const opId = typeof input.opId === "string" ? input.opId : "";
+    if (!INVITE_OP_ID.test(opId)) throw new NetworkBindingError("invalid_op_id", "The invitation's id is 1-128 letters, digits or . _ : -.");
+    const agent = input.agent === undefined || input.agent === null || input.agent === "" ? "" : String(input.agent);
+    if (agent && !INVITE_AGENTS.includes(agent)) throw new NetworkBindingError("invalid_agent", `Name their agent as one of: ${INVITE_AGENTS.join(", ")}.`);
+    const all = this.list();
+    if (all.length === 0) throw new NetworkBindingError("not_enrolled", "This OpenRig isn't enrolled in a network yet: run rig network enroll first.", 404);
+    const how = "--network <network>";
+    const installation = typeof ref === "string" && ref.trim() ? this.select(ref, all, how)
+      : all.length === 1 ? all[0]! : this.selectionNeeded(all, how, `This OpenRig is enrolled in ${all.length} networks.`);
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    const answer = await this.call(installation.site, "POST", "/api/connector/invite", key,
+      { instance: this.instance(), name, op_id: opId, ...(agent ? { agent } : {}) }, this.deadline());
+    const body = (answer.body ?? {}) as Record<string, unknown>;
+    const said = typeof body.message === "string" && body.message.trim() ? body.message.trim().slice(0, 300) : "";
+    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && /^https?:\/\/[^\s]+\/join#t=\S+$/.test(body.link)) {
+      return { enrollment: installation.id, network: installation.network, state: "invited", link: body.link,
+        member: typeof body.member === "string" ? body.member : null, expiresAt: typeof body.expiresAt === "string" ? body.expiresAt : null,
+        agent: typeof body.agent === "string" ? body.agent : agent, already: body.already === true, message: null };
+    }
+    // The same op_id was used before, and that invitation has moved on: said, with no link.
+    if (answer.status === 200 && typeof body.state === "string" && ["joined", "removed", "changed", "expired"].includes(body.state)) {
+      return { enrollment: installation.id, network: installation.network, state: body.state as NetworkInvitation["state"], link: null,
+        member: typeof body.member === "string" ? body.member : null, expiresAt: null, agent, already: true,
+        message: said || "That invitation id was used before. Use a new one to invite again." };
+    }
+    const code = errorCode(answer.body);
+    if (answer.status === 404 && !code) throw new NetworkBindingError("not_offered", "This network's account doesn't offer invitations from a computer yet. Invite from the network's People page instead.", 404);
+    if (answer.status === 401 || answer.status === 403) throw new NetworkBindingError(code ?? "refused", said || "The account refused this computer's key. Enroll again with a new code.", 409);
+    if (answer.status === 409) throw new NetworkBindingError(code ?? "refused", said || "The account refused the invitation.", 409);
+    if (answer.status === 400) throw new NetworkBindingError(code ?? "invalid", said || "The account couldn't read that invitation.", 400);
+    throw new NetworkBindingError("unavailable", said || "The account can't answer right now. Try again in a minute.", 503);
   }
 
   /** The person's choice about sharing this machine's fleet inventory with one network: "on", "off", or "auto" for no

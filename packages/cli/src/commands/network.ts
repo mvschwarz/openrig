@@ -406,7 +406,9 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (!daemon) return;
       const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", body, { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.data, opts.json, (b) => {
-        const bound = b as unknown as Binding;
+        const bound = b as unknown as Binding & { firstContact?: { reached: boolean; why: string } };
+        // A hub URL that couldn't be reached just now: bound, but not called connected.
+        if (bound.firstContact?.reached === false) return `Saved ${line(bound)}\nThe hub couldn't be reached just now (${bound.firstContact.why}), so whether it's an OpenRig network hub isn't known yet. The connector keeps trying; rig network status shows whether it connects.`;
         const waiting = !bound.connectionId || !bound.networkId
           ? `\nIt takes no work until the hub gives its ids (its connection and network), which the connector asks for on its first pass; rig network status shows where it stands.`
           : `\nWork for ${bound.hubSeat} reaches ${seat} once the connector runs; rig network status shows its last contact.`;
@@ -622,5 +624,49 @@ With --requester-of, the optional positional argument names the binding only.`)
       if (res.status < 400 && (res.data as { state?: unknown } | null)?.state === "refused") process.exitCode = 1;
     });
 
+  cmd.command("invite")
+    .description("Invite a person to this computer's network: a link to give them, which joins them as a member, then connects their agent")
+    .argument("<name>", "Their name, as the network will show it")
+    .option("--agent <kind>", `The agent they'll bring: ${INVITE_AGENT_KINDS.join(", ")}. After joining, they go straight to connecting it`)
+    .option("--network <network>", "The network: its handle, id or label, or the enrollment id rig network status shows. Left out with one enrollment")
+    .option("--id <invitation-id>", "Your own id for this invitation (letters, digits, . _ : -). The same id gives the same link again. Left out, a new one")
+    .option("--json", "Print JSON")
+    .addHelpText("after", `
+The invitation is for the person who enrolled this computer, and comes from them.
+OpenRig never mails it: give them the link yourself. Opening it accepts nothing.
+They sign in, see what joining means, and choose Join; with --agent, they then
+land on connecting that agent. The link works once and lasts 7 days; cancel or
+resend it on the network's People page.`)
+    .action(async (name: string, opts: { agent?: string; network?: string; id?: string; json?: boolean }) => {
+      if (opts.agent !== undefined && !INVITE_AGENT_KINDS.includes(opts.agent)) {
+        console.error(`'${opts.agent}' isn't an agent an invitation can name: use one of ${INVITE_AGENT_KINDS.join(", ")}.`);
+        process.exitCode = 1;
+        return;
+      }
+      const opId = opts.id ?? `invite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const daemon = await client();
+      if (!daemon) return;
+      const res = await daemon.post<Record<string, unknown>>("/api/network/invite",
+        { name, opId, ...(opts.agent ? { agent: opts.agent } : {}), ...(opts.network ? { network: opts.network } : {}) },
+        { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+      finish(res.status, res.data ? { ...res.data, id: opId } : res.data, opts.json, (d) => inviteWords(d as unknown as InviteAnswer, name, opId));
+      if (res.status < 400 && (res.data as { state?: unknown } | null)?.state !== "invited") process.exitCode = 1;
+    });
+
   return cmd;
+}
+
+/** The agent kinds an invitation may name (the account's list), and how a person reads each. */
+export const INVITE_AGENT_KINDS: readonly string[] = ["claude", "chatgpt", "gemini", "grok", "mistral", "claude-code", "codex"];
+const AGENT_WORD: Record<string, string> = { claude: "Claude", chatgpt: "ChatGPT", gemini: "Gemini", grok: "Grok", mistral: "Mistral", "claude-code": "Claude Code", codex: "Codex" };
+interface InviteAnswer { network: Network | null; state: string; link: string | null; expiresAt: string | null; agent: string; already: boolean; message: string | null }
+
+/** What `rig network invite` prints: the link on its own line, then what the person does with it. */
+export function inviteWords(d: InviteAnswer, name: string, opId: string): string {
+  if (d.state !== "invited" || !d.link) return `${d.message ?? "That invitation id was used before."} (${opId})`;
+  const where = d.network ? networkName(d.network) : "the network";
+  const agent = d.agent ? AGENT_WORD[d.agent] ?? d.agent : "";
+  return [`${d.already ? "The same invitation" : "An invitation"} for ${name} to ${where}:`, d.link, "",
+    `Give ${name} this link yourself. They open it, sign in and choose Join${agent ? `, then connect their ${agent}` : ""}.`,
+    `It works once${d.expiresAt ? `, until ${d.expiresAt}` : ""}. The same link again: rig network invite ${JSON.stringify(name)} --id ${opId}${d.agent ? ` --agent ${d.agent}` : ""}`].join("\n");
 }

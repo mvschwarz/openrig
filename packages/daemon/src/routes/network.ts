@@ -6,7 +6,7 @@ import { carryHeldBinding, networkClosedElsewhere } from "../domain/network/netw
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
-import type { HubConnect } from "../domain/network/hub-client.js";
+import { connectMcpHub, hubFirstContact, type HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
@@ -20,7 +20,7 @@ import type { SettingsStore } from "../domain/user-settings/settings-store.js";
  *  and the account enrollments; tokens and keys are accepted and never returned. Writes are gated like the hosts routes:
  *  enforced when an operator bearer is configured, passed through on a loopback or tailnet-trusted daemon. */
 export function networkRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null; accountTimeoutMs?: number;
-  hubConnect?: HubConnect; hostname?: () => string; osDisplayName?: () => Promise<string | null> }): Hono {
+  hubConnect?: HubConnect; hubProbeTimeoutMs?: number; hostname?: () => string; osDisplayName?: () => Promise<string | null> }): Hono {
   const router = new Hono();
   const requireAuth = authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null });
   router.use("/bindings", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
@@ -31,6 +31,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   router.use("/installations", requireAuth);
   router.use("/installations/:id/unenroll", requireAuth);
   router.use("/installations/:id/sharing", requireAuth);
+  router.use("/invite", requireAuth);
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
@@ -111,7 +112,14 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const bindings = store(c);
       const problem = directAddressProblem(db(c), bindings.freeSeat(body.session).nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
       if (problem) throw new NetworkBindingError("address_not_this_seat", problem, 400);
-      return c.json(bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
+      // One first contact before binding: an endpoint that isn't an OpenRig network hub, or refuses this token,
+      // is said at once and nothing is saved; one that can't be reached now is bound, and the answer says it wasn't reached yet.
+      const contact = typeof body.hubUrl === "string" && typeof body.token === "string" && body.token
+        ? await hubFirstContact(opts?.hubConnect ?? connectMcpHub, body.hubUrl, body.token, opts?.hubProbeTimeoutMs) : null;
+      if (contact?.result === "not_hub") throw new NetworkBindingError("not_a_hub", `${body.hubUrl} isn't an OpenRig network hub (${contact.why}), so nothing was connected. Check the hub's MCP URL with whoever runs the network.`, 400);
+      if (contact?.result === "refused") throw new NetworkBindingError("token_refused", `The hub at ${body.hubUrl} refused this token, so nothing was connected. Ask whoever runs the network for a new one.`, 400);
+      const made = bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
+      return c.json({ ...made, ...(contact?.result === "unreachable" ? { firstContact: { reached: false, why: contact.why } } : {}) }, 201);
     } catch (error) { return refused(c, error); }
   });
 
@@ -155,6 +163,15 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       (c.get("fleetInventory" as never) as { kick(installation: string, opts?: { fresh?: boolean }): void } | undefined)?.kick(result.id, { fresh: true });
       return c.json(result);
     } catch (error) { return refused(c, error); }
+  });
+
+  // An invitation to an enrollment's network for this computer's person (`rig network invite`): the link to give them, never mailed.
+  // Body { network?, name, opId, agent? }; network names the enrollment as the others do, and may be left out with one enrollment.
+  router.post("/invite", async (c) => {
+    const body = await json(c);
+    if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
+    try { return c.json(await installations(c).invite(body.network, { name: body.name, opId: body.opId, agent: body.agent })); }
+    catch (error) { return refused(c, error); }
   });
 
   // One enrollment ends: its bindings here first, then its installation at the account. The other enrollments are untouched.

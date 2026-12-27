@@ -131,6 +131,28 @@ export function readHubPolicy(value: unknown): HubPolicy {
   return { text: answer.text, writtenBy: text(answer.writtenBy), updatedAt: text(answer.updatedAt), note: text(answer.note) };
 }
 
+/**
+ * One bounded first contact with a hub URL before a seat is bound to it (`rig network connect --hub`, so an endpoint
+ * that isn't a hub never reads as connected and then waits forever). "hub": it answered MCP and offers rig_team; "not_hub": it answered,
+ * but isn't an OpenRig network hub (no MCP there, an MCP error, or no rig_team); "refused": it refused this token; "unreachable": no
+ * answer in time, which says nothing about what it is, so the caller still binds and says so.
+ */
+export async function hubFirstContact(connect: HubConnect, hubUrl: string, token: string, timeoutMs = 8_000): Promise<{ result: "hub" | "not_hub" | "refused" | "unreachable"; why: string }> {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  let hub: HubSession;
+  try { hub = await connect(hubUrl, token, deadline); }
+  catch (error) {
+    if (error instanceof StreamableHTTPError && error.code === 401) return { result: "refused", why: "it refused this token" };
+    if (error instanceof StreamableHTTPError && typeof error.code === "number" && error.code >= 400 && error.code < 500) return { result: "not_hub", why: `it answered ${error.code}, not as a hub` };
+    if (error instanceof McpError && error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout) return { result: "not_hub", why: "it answered with an error, not as a hub" };
+    if (error instanceof HubError && error.kind === "revoked") return { result: "refused", why: "it refused this token" };
+    return { result: "unreachable", why: (error instanceof Error ? error.message : String(error)).slice(0, 200) };
+  }
+  try { return (await hub.offers("rig_team")) ? { result: "hub", why: "" } : { result: "not_hub", why: "it doesn't offer rig_team" }; }
+  catch (error) { return { result: "unreachable", why: (error instanceof Error ? error.message : String(error)).slice(0, 200) }; }
+  finally { await hub.end().catch(() => {}); }
+}
+
 /** `signal` closes the connection when it aborts, which ends any call still waiting on the hub. */
 export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal) => Promise<HubSession>;
 

@@ -48,13 +48,21 @@ const accountFetch = async (url: string, init: { method: string; body: string })
   const body = JSON.parse(init.body) as { code?: string; host?: string; participants?: SentParticipant[] };
   const reply = (status: number, json: unknown) => ({ status, json: async () => json });
   if (path === "/api/connector/enroll") return body.code === "ec1.page" ? reply(200, { installation: { id: "inst-1", name: "lab" }, key: "oik1_c_inst-1_key" }) : reply(400, { error: "code_not_current" });
+  // rig network invite: the account's copied link for this computer's person (POST /api/connector/invite).
+  if (path === "/api/connector/invite") {
+    const b = body as { name?: string; op_id?: string; agent?: string };
+    return b.op_id === "used-1" ? reply(200, { state: "joined", member: "mem1", message: "They already joined." })
+      : reply(200, { state: "invited", link: `https://account.example/join#t=mi2.${b.op_id}.sig`, member: "mem1", expiresAt: "2027-01-03T18:00:00.000Z", agent: b.agent ?? "", already: false });
+  }
   if (path === "/api/connector/identities") identityPuts.push(body);
   return reply(200, { participants: identitiesAnswer(body), mcp: "https://account.example/mcp", network: LAB_NETWORK });
 };
 const routesWith = (bearerToken: string | null, fetchFromAccount: typeof accountFetch = accountFetch, hubConnect?: HubConnect) => {
   const next = new Hono();
   next.use("*", async (c, n) => { c.set("rigRepo" as never, rigs as never); await n(); });
-  next.route("/api/network", networkRoutes({ home, bearerToken, accountFetch: fetchFromAccount as never, selfHostId: () => HOST, ...(hubConnect ? { hubConnect } : {}) }));
+  // A hub URL's first contact (connect --hub): an OpenRig hub that offers rig_team, unless a test brings its own hub.
+  const aHub: HubConnect = async () => ({ offers: async (tool: string) => tool === "rig_team", end: async () => {} }) as never;
+  next.route("/api/network", networkRoutes({ home, bearerToken, accountFetch: fetchFromAccount as never, selfHostId: () => HOST, hubConnect: hubConnect ?? aHub }));
   return next;
 };
 /** A seat of rig lab in its pod dev, as a rig spec makes one: its network name comes from its pod and member. */
@@ -1062,4 +1070,55 @@ it("shows a participant that's already connected here in its own words, without 
     if (json) expect(JSON.parse(output)).toEqual({ error: "participant_already_connected", message: expect.stringMatching(words) });
     else expect(output).toMatch(words);
   }
+});
+
+it("rig network invite prints the link to give the person and what they do with it; an id gives the same link; a used id says so", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--agent", "chatgpt"]);
+  expect(process.exitCode).toBe(1);   // not enrolled yet: the daemon's words
+  expect(printed(out, err)).toContain("isn't enrolled in a network yet");
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--agent", "chatgpt", "--id", "dana-1"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(posts.at(-1)?.url).toBe("/api/network/invite");
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text).toContain("\nhttps://account.example/join#t=mi2.dana-1.sig\n");
+  expect(text).toContain("Give Dana this link yourself. They open it, sign in and choose Join, then connect their ChatGPT.");
+  expect(text).toContain('rig network invite "Dana" --id dana-1 --agent chatgpt');
+  // Without --id: a fresh id of its own, printed so the same link can be had again.
+  await cli().parseAsync(["node", "rig", "network", "invite", "Eli", "--json"]);
+  const j = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
+  expect(j).toMatchObject({ state: "invited", agent: "" });
+  expect(j.id).toMatch(/^invite-[a-z0-9]+-[a-z0-9]+$/);
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "used-1"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe("They already joined. (used-1)");
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--agent", "slack"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("'slack' isn't an agent an invitation can name");
+});
+
+it("connect --hub to an endpoint that isn't an OpenRig hub says so and saves nothing; one that can't be reached is saved, never called connected", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const tokens = { "/t": "participant-token" };
+  const args = ["node", "rig", "network", "connect", SEAT, "--hub", "https://not-a-hub.example/mcp", "--token-file", "/t", "--as", OWN];
+  app = routesWith(null, accountFetch, async () => ({ offers: async () => false, end: async () => {} }) as never);
+  await cli(tokens).parseAsync(args);
+  expect(process.exitCode).toBe(1);
+  expect(printed(out, err)).toContain("https://not-a-hub.example/mcp isn't an OpenRig network hub (it doesn't offer rig_team), so nothing was connected.");
+  expect(printed(out, err)).not.toContain("participant-token");
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).bindings ?? []).toHaveLength(0);
+  app = routesWith(null, accountFetch, async () => { throw new Error("connect ECONNREFUSED"); });
+  await cli(tokens).parseAsync(args);
+  expect(process.exitCode).toBeUndefined();
+  const said = String(out.mock.calls.at(-1)?.[0]);
+  expect(said).toMatch(/^Saved /);
+  expect(said).toContain("The hub couldn't be reached just now (connect ECONNREFUSED), so whether it's an OpenRig network hub isn't known yet.");
+  expect(said).not.toMatch(/^Connected/);
 });
