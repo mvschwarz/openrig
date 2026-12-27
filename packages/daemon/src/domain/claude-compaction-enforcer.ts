@@ -337,7 +337,9 @@ function buildPreCompactPrepPrompt(input: {
     const whose = replaced.sessionId == null
       ? `an earlier managed compaction of this seat whose conversation wasn't recorded, so it may not be this conversation's (attempt ${replaced.attemptId})`
       : `an earlier managed compaction of this conversation (attempt ${replaced.attemptId})`;
-    pieces.push(`This replaces ${whose}: ${what}, and its ${step} was never delivered, because this seat didn't read idle long enough. That attempt's steps won't be sent. Its restore map, ${replaced.mapPath}, was written before that and everything since: carry anything from it you still need into this attempt's map.`);
+    pieces.push(replaced.mapSkipped
+      ? `This replaces ${whose}: ${what}, and its ${step} was never delivered, because this seat didn't read idle long enough. That attempt's steps won't be sent. It skipped its restore map (--skip-map) and none was completed, so there is no earlier map to carry from: write this attempt's map from what you have now.`
+      : `This replaces ${whose}: ${what}, and its ${step} was never delivered, because this seat didn't read idle long enough. That attempt's steps won't be sent. Its restore map, ${replaced.mapPath}, was written before that and everything since: carry anything from it you still need into this attempt's map.`);
   }
   const instruction = input.preCompactInstruction?.trim();
   if (instruction) {
@@ -780,7 +782,9 @@ export interface StrandedCompaction { attemptId: string; mapPath: string; phase:
   compaction?: "confirmed" | "submitted" | "possibly_written";
   /** #5231, with `cause`: the occupant and conversation it was owed to; a replacement for another one never carries it. */
   occupantGeneration?: string | null;
-  sessionId?: string | null }
+  sessionId?: string | null;
+  /** #5231, with `cause`: the earlier attempt was a --skip-map compaction that completed no map, so there's none to carry. */
+  mapSkipped?: boolean }
 /** #5053: the seat's last /compact with no confirmed compaction, for `rig compact --state`. */
 export interface UnconfirmedCompaction {
   attemptId: string;
@@ -2176,7 +2180,8 @@ export class ClaudeCompactionEnforcer {
       const packetClaim = claimRestorePacket({
         openrigHome: this.openrigHome,
         sessionName: input.sessionName,
-        attemptId: attempt?.attemptId ?? this.records.get(input.sessionName)?.record.attemptId ?? null,
+        // The owed record's attempt: a preparation stopped beside it (one that couldn't begin) isn't the one owing this step.
+        attemptId: this.records.get(input.sessionName)?.record.attemptId ?? attempt?.attemptId ?? null,
         occupantGeneration: stageGen ?? this.resolveOccupantGeneration?.(input.sessionName) ?? null,
       });
       const restore = await this.sendRestoreStage(
@@ -2410,7 +2415,12 @@ export class ClaudeCompactionEnforcer {
     const since = this.owedStageSince(session);
     const compaction = record.compactSignalSeenAt !== undefined ? "confirmed" as const
       : record.uncertainCompact || this.afterUncertainCompact.has(session) ? "possibly_written" as const : "submitted" as const;
-    return { ...strandedSummary({ ...record, phase: stage }), cause: "undelivered", compaction,
+    // The map the earlier attempt's restore would have named (restoreMapOf): a --skip-map attempt's completed map, which
+    // may be its .tmp, or none.
+    const effectiveMap = restoreMapOf(record);
+    const mapSkipped = record.restoreCarry?.skipMap !== undefined && !effectiveMap;
+    return { ...strandedSummary({ ...record, phase: stage }), ...(effectiveMap ? { mapPath: effectiveMap } : {}),
+      ...(mapSkipped ? { mapSkipped: true } : {}), cause: "undelivered", compaction,
       ...(since !== null ? { owedSince: new Date(since).toISOString() } : {}),
       occupantGeneration: record.occupantGeneration, sessionId: record.sessionId ?? null };
   }
@@ -2533,6 +2543,8 @@ export class ClaudeCompactionEnforcer {
         const box = await this.inputBoxStatus(input.sessionName);
         this.lastInputBox.set(input.sessionName, box.status);
         if (!box.clear) return drained;
+        // The conversation may have changed while the box was read: a stale observation begins nothing.
+        if (input.isObservationCurrent && !input.isObservationCurrent()) return drained;
       }
       // beginPreparation then preserves input and drops the notice's paste record (retiresUnsentInput).
       const next = await this.autoCompactAfterDrain(input, policy);
@@ -2594,8 +2606,12 @@ export class ClaudeCompactionEnforcer {
     // A stopped attempt, automatic or manual, gives way to a fresh automatic one once the retry cooldown has passed. The
     // cooldown keeps a seat that can't finish a map from getting a preparation prompt on every poll. Never retried: an
     // explicit cancel, and an attempt whose /compact may have been submitted (its receipt was lost), which is never replayed.
+    // #5231: a stopped attempt that had taken an owed step's place but whose request never reached the seat passes that
+    // step's reference on to the attempt after it, so the earlier map is still named to the seat.
+    let carried: StrandedCompaction | undefined;
     if (attempt?.status === "stopped" && attempt.stoppedAt !== undefined && !attempt.cancelled && attempt.compact === "not_sent"
       && this.now() - attempt.stoppedAt >= this.autoRetryAfterStopMs) {
+      if (attempt.delivery !== "delivered" && attempt.supersedes?.cause === "undelivered") carried = attempt.supersedes;
       this.pendingPreCompactPrep.delete(input.sessionName);
       attempt = undefined;
     }
@@ -2610,10 +2626,12 @@ export class ClaudeCompactionEnforcer {
       // replacement begins. An occupant that became unknown keeps the step owed (beginPreparation would fall back to the
       // delivery guard's recorded generation, which can be the predecessor's).
       if (yielding && this.liveConversationOccupant(input.sessionName) === null) return { triggered: false, reason: "occupant_generation_unavailable" };
+      // Likewise the observation: the conversation may have changed while the box was read. A stale one retires nothing.
+      if (yielding && input.isObservationCurrent && !input.isObservationCurrent()) return { triggered: false, reason: "stale_observation" };
       const owedHolder = yielding ? this.records.get(input.sessionName) : undefined;
       const inputOutstanding = yielding && this.owedInputOutstanding(input.sessionName);
       const replaces = yielding ? this.owedStageSummary(input.sessionName) ?? undefined : undefined;
-      attempt = this.beginPreparation(input, "automatic", false, { source: "openrig" }, this.now(), replaces);
+      attempt = this.beginPreparation(input, "automatic", false, { source: "openrig" }, this.now(), replaces, carried);
       const replacement = this.records.get(input.sessionName);
       if (owedHolder && attempt.status !== "stopped" && replacement && replacement !== owedHolder) {
         this.retireYieldedStage(input.sessionName, owedHolder, replacement, inputOutstanding);
@@ -2909,7 +2927,7 @@ export class ClaudeCompactionEnforcer {
   }
 
   private beginPreparation(input: EnforcerInput, mode: "automatic" | "manual", skipMap = false, policyActor: TerminalActor = { source: "openrig" },
-    startedAt = this.now(), replaces?: StrandedCompaction): PreparationAttempt {
+    startedAt = this.now(), replaces?: StrandedCompaction, carried?: StrandedCompaction): PreparationAttempt {
     // #5231: a continuation this attempt retires whose notice may be in the box, unsubmitted: every send of the attempt
     // preserves input (it never submits or joins that notice), and once the attempt has begun, OpenRig's record of the
     // paste is dropped, so no other send submits it either. For every caller: the automatic follow-on and rig compact.
@@ -2960,8 +2978,11 @@ export class ClaudeCompactionEnforcer {
     const stranded = this.stranded.get(input.sessionName);
     // #5231: an owed step this attempt takes the place of, only for the occupant and conversation it was owed to.
     // An earlier conversation that wasn't recorded is no mismatch: the map is kept, and the request says it may not be this one.
-    if (replaces && replaces.occupantGeneration === occupantGeneration
-      && (replaces.sessionId == null || replaces.sessionId === (input.sessionId ?? null))) attempt.supersedes = replaces;
+    const sameOwner = (s: StrandedCompaction) => s.occupantGeneration === occupantGeneration
+      && (s.sessionId == null || s.sessionId === (input.sessionId ?? null));
+    if (replaces && sameOwner(replaces)) attempt.supersedes = replaces;
+    // A stopped predecessor's reference (above) is only passed on; it owes no step of its own here.
+    else if (carried && sameOwner(carried)) attempt.supersedes = carried;
     else if (stranded) attempt.supersedes = strandedSummary(stranded);
     if (input.sessionId) attempt.sessionId = input.sessionId;
     if (retiresUnsentInput) attempt.preserveInput = true;
@@ -3387,6 +3408,9 @@ export class ClaudeCompactionEnforcer {
       this.records.set(session, this.lateCompactSignal.get(session)?.record ?? holder);
       this.pendingPostCompactRestore.set(session, "unconfirmed_continuation");
       this.pendingStageGeneration.set(session, record.occupantGeneration);
+      // An operator's own request keeps its authority for the notice it still owes, with or without a late watch, as it
+      // had before the restart: automatic compaction being off doesn't hold it.
+      if (record.mode === "manual" && !this.lateCompactSignal.has(session)) this.setManualStage(session, "skipped-or-failed", "no_compact_boundary", record.operatorInitiated);
     }
     const until = record.compactSignalFellBackAt + this.postCompactRestoreCooldownMs;
     if (this.now() < until) this.postCompactRestoreCooldownUntil.set(session, until);

@@ -261,13 +261,42 @@ export class SeatDeliveryGuard {
   /** A paste this guard kept from being submitted, per node: it couldn't read the input (#2429), or the input didn't
    *  hold only that paste when its Enter was due; and one whose later Enter from OpenRig wasn't seen to be taken. */
   private readonly leftovers = new Map<string, Leftover>();
+  /** Paste-record drops waiting for their seat to resolve, by seat name: the paste time they drop up to. */
+  private readonly pendingLeftoverDrops = new Map<string, number>();
   /** Told when a recorded paste stops standing, with the deliveries it belonged to, so their receipts can say so. */
   private leftoverSettled?: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void;
   /** Told when OpenRig's Enter on a recorded paste has an outcome no read showed (it went in unseen, or its key reported a
    *  failure): the paste still stands, and its deliveries' receipts keep when, in that outcome's field (UnknownEnter). */
   private leftoverPressed?: (outboxIds: readonly string[], attemptId: string, at: string, field: UnknownEnter) => void;
 
-  forgetLeftover(nodeId: string): void { this.leftovers.delete(nodeId); }
+  /** Drop the record of a paste left unsubmitted at this node; with `pastedBefore`, only one pasted at or before then (or
+   *  with no paste time), so a newer delivery's paste keeps its claim. */
+  forgetLeftover(nodeId: string, pastedBefore?: number): void {
+    const left = this.leftovers.get(nodeId);
+    if (!left) return;
+    if (pastedBefore !== undefined && left.pastedAt !== undefined && left.pastedAt > pastedBefore) return;
+    this.leftovers.delete(nodeId);
+  }
+
+  /** #5231: a caller couldn't resolve the seat to drop its paste record now: the drop happens the next time this guard
+   *  resolves the seat, before anything there can use the record, and only for pastes from before `pastedBefore`. */
+  forgetLeftoverWhenResolved(name: string, pastedBefore: number): void {
+    if (!this.pendingLeftoverDrops.has(name)) this.pendingLeftoverDrops.set(name, pastedBefore);
+  }
+
+  /** Every lookup of a seat by name: applies a pending drop (forgetLeftoverWhenResolved) once the seat resolves. */
+  private resolveTarget(name: string): GuardTarget | null {
+    const target = this.resolve(name);
+    if (target && this.pendingLeftoverDrops.size > 0) {
+      for (const key of new Set([name, target.session])) {
+        const before = this.pendingLeftoverDrops.get(key);
+        if (before === undefined) continue;
+        this.pendingLeftoverDrops.delete(key);
+        this.forgetLeftover(target.nodeId, before);
+      }
+    }
+    return target;
+  }
 
   attachLeftoverSettlement(settled: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void,
     pressed?: (outboxIds: readonly string[], attemptId: string, at: string, field: UnknownEnter) => void): void {
@@ -410,14 +439,14 @@ export class SeatDeliveryGuard {
     return { desired: storedGuard(row?.desired_config, row?.desired ?? 0), effective: storedGuard(row?.effective_config, row?.effective ?? 0) };
   }
 
-  maybeTarget(name: string): GuardTarget | null { return this.resolve(name); }
+  maybeTarget(name: string): GuardTarget | null { return this.resolveTarget(name); }
 
   /** When the seat's recent-client-activity hold ends (epoch ms): the same quiet window the paste checks
    *  (quietBeforePaste), for a caller timing its next try past it. Null when no writable client is attached, the seat
    *  isn't known, or no activity reader is attached; undefined when tmux can't report it, which a caller treats as no
    *  wait (the guard still decides at the paste). */
   async inputQuietUntil(name: string): Promise<number | null | undefined> {
-    const target = this.resolve(name);
+    const target = this.resolveTarget(name);
     if (!target || !this.inputActivity) return null;
     const at = await this.inputActivity(target).catch(() => undefined);
     if (at === undefined) return undefined;
@@ -425,7 +454,7 @@ export class SeatDeliveryGuard {
   }
 
   target(name: string): GuardTarget {
-    const target = this.resolve(name);
+    const target = this.resolveTarget(name);
     if (!target) throw new DeliveryGuardError("guard_target_unknown", `Cannot establish managed input target ${name}; no input written.`);
     return target;
   }

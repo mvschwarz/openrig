@@ -12,10 +12,17 @@ import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync, appendFileS
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, OWED_STAGE_YIELD_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
+import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, OWED_STAGE_YIELD_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 import {TerminalPolicyRefusal} from '../src/domain/terminal-policy.js';
+
+// Which attempt each restore packet claim names (the real claim still runs).
+const packetClaims = vi.hoisted(() => [] as Array<string | null>);
+vi.mock('../src/domain/compaction-packet-retention.js', async (original) => {
+  const actual = await original<typeof import('../src/domain/compaction-packet-retention.js')>();
+  return {...actual, claimRestorePacket: (input: Parameters<typeof actual.claimRestorePacket>[0]) => { packetClaims.push(input.attemptId); return actual.claimRestorePacket(input); }};
+});
 
 const seat = 'writer@demo';
 const POLL = 30_000;
@@ -861,4 +868,93 @@ it('forgetOwnLeftover falls back to the delivery guard\'s node when the seat rec
   transport.tmuxAdapter.deliveryGuard.maybeTarget = () => null;
   expect(f.transport.forgetOwnLeftover(seat)).toBe(false);
   expect(transport.ownLeftovers.has('node-one')).toBe(true);
+});
+
+// --- 9. Review round at 3783f6f5c --------------------------------------------------------------------------------------
+
+it('an observation that goes stale while the yield reads the box: the step stays owed and nothing replaces it', async () => {
+  const f = fixture(); const first = await pastedStepPastBound(f);
+  let stale = false, reads = 0;
+  // The drain reads the box first (its boundary step then finds the seat busy); during the yield's own read the
+  // conversation changes, so this poll's observation is no longer current.
+  (f.transport as unknown as {capture: unknown}).capture = async () => { if (++reads >= 2) stale = true; return {ok: true, sessionName: seat, content: '', inputBox: {status: 'empty', confidence: 'high'}}; };
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 95, isObservationCurrent: () => !stale}))).toMatchObject({triggered: false});
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(preparations(f)).toHaveLength(1);
+  expect(readRecord(first.record).reason).not.toBe('restore_superseded');
+});
+
+it('an observation that goes stale while the box of a pasted continuation is read: no follow-on preparation, the notice stays owed', async () => {
+  const f = fixture(); const first = await continuationPastedEnterLost(f);
+  f.busy(true);
+  f.advance(60 * 60_000);
+  let stale = false;
+  (f.transport as unknown as {capture: unknown}).capture = async () => { stale = true; return {ok: true, sessionName: seat, content: '', inputBox: {status: 'empty', confidence: 'high'}}; };
+  await first.e.maybeAutoCompact(conv(f, {usedPercentage: 90, isObservationCurrent: () => !stale}));
+  expect(stale).toBe(true);
+  expect(preparations(f)).toHaveLength(1);
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'unconfirmed_continuation'});
+});
+
+it('a replacement whose folder could not be made leaves the earlier step owed, and its restore packet is claimed under the earlier attempt', async () => {
+  const f = fixture(); const first = await owedPastBound(f);
+  const root = join(f.home, 'denied-root'); mkdirSync(root); lock(root);
+  f.policy.preparationRoot = join(root, 'maps');
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false, reason: 'preparation_directory_unavailable'});
+  f.busy(false);
+  packetClaims.length = 0;
+  for (let i = 0; i < 3; i++) await tick(first.e);
+  expect(restores(f)).toHaveLength(1);
+  expect(packetClaims).toContain(first.attemptId);
+  expect(packetClaims.every((id) => id === first.attemptId)).toBe(true);
+});
+
+it('an operator\'s unconfirmed /compact whose notice is recovered after a restart keeps its authority: it goes with automatic compaction off', async () => {
+  const f = fixture();
+  const e = f.daemon({lateCompactSignalWatchMs: 1});
+  const outcome = await e.triggerManualCompact({sessionName: seat, runtime: 'claude-code', usedPercentage: 30, sessionId: 'native-one', transcriptPath: f.transcript.path}, {skipMap: true, operatorInitiated: true});
+  expect(outcome).toMatchObject({triggered: true});
+  f.busy(true);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT + 60_000);
+  for (let i = 0; i < 2; i++) await tick(e);
+  expect(continuations(f)).toHaveLength(0);
+  expect(e.getOwedRestore(seat)).toMatchObject({stage: 'unconfirmed_continuation'});
+  // Restart with automatic compaction turned off: the operator's own request still owes its notice.
+  f.policy.enabled = false;
+  f.busy(false);
+  const restarted = f.daemon({lateCompactSignalWatchMs: 1});
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  expect(continuations(f)).toHaveLength(1);
+});
+
+it('a yield over a --skip-map compaction that completed no map says the earlier attempt skipped its map, and asks nothing to be carried from one', async () => {
+  const f = fixture();
+  const e = f.daemon();
+  expect(await e.triggerManualCompact({sessionName: seat, runtime: 'claude-code', usedPercentage: 30, sessionId: 'native-one', transcriptPath: f.transcript.path}, {skipMap: true, operatorInitiated: true})).toMatchObject({triggered: true});
+  const earlier = e.getOwedRestore(seat)!;
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  f.busy(true);
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  expect(await e.maybeAutoCompact(conv(f, {usedPercentage: 95}))).toEqual({triggered: true});
+  const request = preparations(f).at(-1)!;
+  expect(request).toContain('skipped its restore map');
+  expect(request).not.toContain('carry anything from it');
+  expect(request).not.toContain(String(earlier.mapPath));
+});
+
+it('a replacement whose request never reached the seat: the next attempt still names the earlier map', async () => {
+  const f = fixture(); const first = await owedPastBound(f);
+  // A permission prompt comes up as the replacement is admitted: its request is refused before any write, every time.
+  f.prompt(true);
+  for (let i = 0; i < 4; i++) { await first.e.maybeAutoCompact(conv(f)); f.advance(POLL); }
+  expect(preparations(f)).toHaveLength(1);
+  expect(first.e.getPreparationState(seat)).toMatchObject({status: 'stopped'});
+  // The prompt is answered; past the retry spacing, a fresh attempt asks for a map and names the earlier one.
+  f.prompt(false);
+  f.advance(AUTO_RETRY_AFTER_STOP_MS_DEFAULT);
+  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(preparations(f)).toHaveLength(2);
+  expect(preparations(f).at(-1)).toContain(`attempt ${first.attemptId}`);
+  expect(preparations(f).at(-1)).toContain(first.mapPath);
 });

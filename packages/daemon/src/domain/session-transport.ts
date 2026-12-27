@@ -2738,6 +2738,8 @@ export class SessionTransport {
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
    *  draft. Process memory only: after a daemon restart, such text is unattributed. */
   private readonly ownLeftovers = new Map<string, { occupant: string | null; text: string; pastedAt: number }>();
+  /** Own-paste drops waiting for their seat to resolve, by seat name: the paste time they drop up to. */
+  private readonly pendingOwnDrops = new Map<string, number>();
   // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
@@ -2828,6 +2830,7 @@ export class SessionTransport {
     rotation: ClaudeResumeRotation | null;
     communityHarness: string | null;
   } {
+    const requested = sessionName;
     sessionName = physicalSessionName(this.db, sessionName);
     // One existing statement; P2 reads the binding columns it already joins plus the
     // same current-occupant subselect the delivery guard uses. No extra query.
@@ -2853,6 +2856,12 @@ export class SessionTransport {
       LIMIT 1
     `).get(sessionName) as SessionMetaRow | undefined;
 
+    // #5231: a drop of OpenRig's own paste record that couldn't resolve this seat earlier applies now that it does,
+    // before the caller (a send among them) can use the record.
+    if (this.pendingOwnDrops.size > 0 && row?.node_id) {
+      this.dropPendingOwnLeftover(requested, row.node_id);
+      this.dropPendingOwnLeftover(sessionName, row.node_id);
+    }
     return {
       runtime: row?.runtime ?? null,
       communityHarness: communityHarnessOf(row?.community_harness, row?.runtime),
@@ -5316,12 +5325,30 @@ export class SessionTransport {
    *  False when the seat's node couldn't be read, from the seat's record or the delivery guard: nothing was dropped, and
    *  the caller keeps the cleanup to retry. */
   forgetOwnLeftover(sessionName: string): boolean {
+    // The drop is pending from the first call, bounded by its time: it applies whenever the seat next resolves, here or in
+    // any later operation (getSessionMeta; the guard's own lookups), before a send can use the record, and a paste made
+    // after this call keeps its claim. A later retry keeps the first call's bound.
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (!this.pendingOwnDrops.has(sessionName)) {
+      this.pendingOwnDrops.set(sessionName, this.now().getTime());
+      guard?.forgetLeftoverWhenResolved?.(sessionName, Date.now());
+    }
     let nodeId: string | null | undefined;
     try { nodeId = this.getSessionMeta(sessionName).nodeId; } catch { nodeId = undefined; }
-    if (!nodeId) { try { nodeId = this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName)?.nodeId; } catch { nodeId = undefined; } }
+    // The guard's lookup applies its own pending drop; one the guard can't resolve now applies at its next lookup.
+    try { const target = guard?.maybeTarget(sessionName); nodeId ??= target?.nodeId; } catch { /* stays pending */ }
     if (!nodeId) return false;
-    this.invalidateStaleOwnLeftover(nodeId);
+    this.dropPendingOwnLeftover(sessionName, nodeId);
     return true;
+  }
+
+  /** Applies a pending drop of OpenRig's own paste record for this seat name (forgetOwnLeftover), up to its bound. */
+  private dropPendingOwnLeftover(name: string, nodeId: string): void {
+    const before = this.pendingOwnDrops.get(name);
+    if (before === undefined) return;
+    this.pendingOwnDrops.delete(name);
+    const left = this.ownLeftovers.get(nodeId);
+    if (left && left.pastedAt <= before) this.ownLeftovers.delete(nodeId);
   }
 
   private invalidateStaleOwnLeftover(nodeId: string | null | undefined): void {
