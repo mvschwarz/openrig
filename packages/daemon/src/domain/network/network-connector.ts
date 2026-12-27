@@ -185,7 +185,17 @@ function currentSession(db: Database.Database, nodeId: string): string | null {
  *  item had already passed when its turn came is marked with no note. */
 interface Receipt {
   local_qitem_id: string; binding_id: string; hub_qitem_id: string; queued_sent_at: string | null; pickup_sent_at: string | null;
-  settled_at: string | null; outcome: string | null;
+  settled_at: string | null; outcome: string | null; wait_sent?: string | null;
+}
+
+/** The hub's words for an incoming item that waits on its seat's own person, and for the end of that wait: the connector's
+ *  own, never the seat's text, a local id or a name. */
+export const PERSON_WAIT_NOTE = "Waiting for its person's decision.";
+export const PERSON_WAIT_OVER_NOTE = "No longer waiting for its person's decision.";
+/** Whether a local item waits on a question to a person here (the owner's decision a seat asked for, still open). */
+function waitsOnPerson(queueRepo: NetworkConnectorDeps["queueRepo"], blockedOn: string): boolean {
+  const blocker = queueRepo.getById(blockedOn);
+  return !!blocker && !FINAL.has(blocker.state) && blocker.state !== "handed-off" && queueRepo.isPersonAddress(blocker.destinationSession);
 }
 
 /** The states a local item ends in. A handed-off local item ends at its successor, which is followed. */
@@ -502,8 +512,8 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords),
         // and on a hub that takes files, the one file the close itself names (answerFile).
         takesFiles
-          ? "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one (if it can't go, the requester reads its name and why). The connector does not copy other notes, unrelated items or other files to the hub."
-          : "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
+          ? "The requester gets back only this item's progress (queued, picked up, closed, a wait on a requester question or on a decision you asked your own person for, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one (if it can't go, the requester reads its name and why). The connector does not copy other notes, unrelated items or other files to the hub."
+          : "The requester gets back only this item's progress (queued, picked up, closed, a wait on a requester question or on a decision you asked your own person for, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
         // The seat's standing instructions for this network, which OpenRig gave it (network-instructions.ts), by their id.
         instructions ? `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`
           : "Put in your answer only what this seat's sharing instructions allow.",
@@ -844,7 +854,30 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
         }
       }
-      if (!FINAL.has(end.state)) continue;
+      // A wait on the seat's own person (a decision it asked its owner for) is told to the hub as "held for its person", so the
+      // person who asked sees it in their conversation, never only in a terminal. Only
+      // that fact goes, in the connector's words; other local waits stay private. Told on change only (wait_sent). Its end is
+      // told only while the hub item still reads held for its person, so a requester question's wait set since then stays.
+      if (!FINAL.has(end.state)) {
+        const personWait = end.state === "blocked" && !!end.blockedOn && waitsOnPerson(deps.queueRepo, end.blockedOn);
+        if (personWait !== (receipt.wait_sent === "person")) {
+          try {
+            if (personWait) await hub.holdForPerson(receipt.hub_qitem_id, PERSON_WAIT_NOTE);
+            else {
+              const shown = await hub.show(receipt.hub_qitem_id);
+              if (shown.state === "blocked" && shown.blockedOn === "person") await hub.resume(receipt.hub_qitem_id, PERSON_WAIT_OVER_NOTE);
+            }
+          } catch (error) {
+            if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+            // A hub that refuses it won't take it on the next pass either: recorded as told, so it isn't asked again; the wait
+            // stays local. An unreachable hub is asked again on the next pass.
+            if (error.kind === "refused") deps.db.prepare("UPDATE network_receipts SET wait_sent = ? WHERE local_qitem_id = ?").run(personWait ? "person" : null, receipt.local_qitem_id);
+            throw new HubError("refused", `The person wait remains local: ${error.message}`, error.code);
+          }
+          deps.db.prepare("UPDATE network_receipts SET wait_sent = ? WHERE local_qitem_id = ?").run(personWait ? "person" : null, receipt.local_qitem_id);
+        }
+        continue;
+      }
       // The hub item closes the way the queue closes one: done with the local closure reason, or failed. A refusal, a
       // cancel or a failure never reads as success.
       const reason = end.state === "canceled" || end.closureReason === "canceled" ? "canceled"

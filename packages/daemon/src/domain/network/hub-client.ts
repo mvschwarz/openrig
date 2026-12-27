@@ -108,6 +108,11 @@ export interface HubSession {
     ({ destination: string; requesterOf?: never } | { requesterOf: string; destination?: never })): Promise<HubItem & { createWarning?: string }>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
+  /** The item waits on this participant's own person (the hub's blockedOn "person"), with a note in the connector's own
+   *  words. Its requester reads it as claimed and waiting on that person. */
+  holdForPerson(qitemId: string, note: string): Promise<void>;
+  /** The item is no longer waiting: back in progress, with a note. */
+  resume(qitemId: string, note: string): Promise<void>;
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
    *  object/action pairs name; one it doesn't name isn't served at all. */
   offers(tool: string, inputProperty?: string): Promise<boolean>;
@@ -265,6 +270,8 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
+    holdForPerson: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn: "person", note }); },
+    resume: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "in-progress", note }); },
     close: async (qitemId, input) => {
       const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
         ...(input.note ? { note: input.note } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown> | null;

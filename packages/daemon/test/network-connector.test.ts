@@ -27,7 +27,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, PERSON_WAIT_NOTE, PERSON_WAIT_OVER_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
@@ -72,6 +72,9 @@ class FakeHub {
   afterCreate: ((id: string) => void) | null = null;
   /** A create the hub refuses before writing anything (a requester question while one is open, say). */
   refuseCreate: ((input: { qitemId: string; requesterOf?: string }) => HubError | null) | null = null;
+  /** Each person-wait call, in order: ["hold" | "resume", id, note]. */
+  waitCalls: Array<[string, string, string]> = [];
+  refuseHold = false;
   /** Runs while a connection is being set up, before it's ready. */
   duringConnect: (() => void) | null = null;
   /** Someone else closes these items just as ours arrives: the hub keeps theirs and answers ours as done. */
@@ -189,6 +192,19 @@ class FakeHub {
         const item = get(id);
         if (item.state !== "blocked") this.beforeBlocks.set(id, item.state);
         Object.assign(item, { state: "blocked", blockedOn });
+      },
+      holdForPerson: async (id, note) => {
+        this.waitCalls.push(["hold", id, note]);
+        if (this.refuseHold) throw new HubError("refused", "blockedOn must be a queue item", "invalid_blocker");
+        const item = get(id);
+        Object.assign(item, { state: "blocked", blockedOn: "person" });
+        item.notes.push(note);
+      },
+      resume: async (id, note) => {
+        this.waitCalls.push(["resume", id, note]);
+        const item = get(id);
+        Object.assign(item, { state: "in-progress", blockedOn: null });
+        item.notes.push(note);
       },
       close: async (id, input) => {
         this.closes++;
@@ -378,7 +394,7 @@ describe("network connector", () => {
     const after = local!.body!.split("\n---\n")[1]!.split("\n");
     const instructions = currentNetworkInstructions(db, b)!.id;
     expect(after).toEqual([
-      "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
+      "The requester gets back only this item's progress (queued, picked up, closed, a wait on a requester question or on a decision you asked your own person for, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
       `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`,
       `Answer by closing this item with your result: rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
       "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within those standing instructions.",
@@ -445,7 +461,7 @@ describe("network connector", () => {
       await pass(b.id);
       const [local] = runs("hub-f1");
       const after = local!.body!.split("\n---\n")[1]!.split("\n");
-      expect(after[0]).toBe("The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one (if it can't go, the requester reads its name and why). The connector does not copy other notes, unrelated items or other files to the hub.");
+      expect(after[0]).toBe("The requester gets back only this item's progress (queued, picked up, closed, a wait on a requester question or on a decision you asked your own person for, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one (if it can't go, the requester reads its name and why). The connector does not copy other notes, unrelated items or other files to the hub.");
       expect(after[3]).toBe("To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.");
       // Another image beside it, which the close doesn't name, never goes.
       png(root, "other.png");
@@ -2089,6 +2105,76 @@ describe("network connector", () => {
     expect(hub.items.get("hub-picked")!.notes).toEqual([expect.stringMatching(/^Picked up by the local seat at /)]);
     await pass(b.id);
     expect(hub.items.get("hub-picked")!.notes).toHaveLength(1);
+  });
+
+  describe("a wait on the seat's own person: the person who asked sees it", () => {
+    const OWNER = "human-owner@external";
+    async function heldWork(id: string) {
+      const b = bind();
+      hub.add(id);
+      await pass(b.id);
+      const local = runs(id)[0]!;
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      await pass(b.id);
+      return { b, local };
+    }
+
+    it("is told to the hub as held for its person, once, in the connector's words; its end puts the hub item back in progress", async () => {
+      expect(repo.isPersonAddress(OWNER)).toBe(true);
+      const { b, local } = await heldWork("hub-held");
+      const ask = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: OWNER, body: "May I book the Lisbon hotel? (ref 4411)", nudge: false });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: ask.qitemId });
+      await pass(b.id);
+      expect(hub.waitCalls).toEqual([["hold", "hub-held", PERSON_WAIT_NOTE]]);
+      expect(hub.items.get("hub-held")).toMatchObject({ state: "blocked", blockedOn: "person" });
+      expect(JSON.stringify(hub.items.get("hub-held")!.notes)).not.toMatch(/Lisbon|4411|human-owner|qitem-/);
+      await pass(b.id);
+      expect(hub.waitCalls).toHaveLength(1);
+      // The owner answers; the seat takes its work back up.
+      await repo.update({ qitemId: ask.qitemId, actorSession: OWNER, state: "done", closureReason: "no-follow-on", resolution: "Yes." });
+      if (repo.getById(local.qitemId)!.state === "blocked") await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.waitCalls.at(-1)).toEqual(["resume", "hub-held", PERSON_WAIT_OVER_NOTE]);
+      expect(hub.items.get("hub-held")).toMatchObject({ state: "in-progress", blockedOn: null });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Booked." });
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-held")).toMatchObject({ state: "done", resolution: "Booked." });
+      expect(hub.waitCalls).toHaveLength(2);
+    });
+
+    it("closed while held: the answer goes as usual, with no resume first", async () => {
+      const { b, local } = await heldWork("hub-held-close");
+      const ask = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: OWNER, body: "OK to send?", nudge: false });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: ask.qitemId });
+      await pass(b.id);
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "denied", resolution: "Not sent: the owner said no." });
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.waitCalls.map(([kind]) => kind)).toEqual(["hold"]);
+      expect(hub.items.get("hub-held-close")).toMatchObject({ state: "done", closureReason: "denied" });
+    });
+
+    it("a wait on another seat's work or an outside event stays private: nothing is told", async () => {
+      const { b, local } = await heldWork("hub-other");
+      const other = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: "dev-qa@lab", body: "check this", nudge: false });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: other.qitemId });
+      await pass(b.id);
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:vendor-reply" });
+      await pass(b.id);
+      expect(hub.waitCalls).toEqual([]);
+      expect(hub.items.get("hub-other")).toMatchObject({ state: "in-progress" });
+    });
+
+    it("a hub that refuses the hold isn't asked again for that wait; the work still closes", async () => {
+      hub.refuseHold = true;
+      const { b, local } = await heldWork("hub-refuses");
+      const ask = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: OWNER, body: "OK?", nudge: false });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: ask.qitemId });
+      await pass(b.id);
+      await pass(b.id);
+      expect(hub.waitCalls).toEqual([["hold", "hub-refuses", PERSON_WAIT_NOTE]]);
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done anyway." });
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+    });
   });
 
   it("a long intake leaves reporting its window: what finished here reaches the hub in the same pass", async () => {
@@ -6892,7 +6978,7 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(body).not.toMatch(/nothing wakes you/i);
     // What goes back, as each request says it: progress and the answer, which is the closing note when there's no
     // resolution. Red before: it said the seat's notes stay on this computer.
-    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
+    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, a wait on a requester question or on a decision you asked your own person for, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
     // The request names them by their id, so the seat can read them again after its conversation moved on.
     const [work] = repo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes("network-hub-item:hub-1"));
     expect(work!.body).toContain(`Put in your answer only what this network's standing instructions allow: rig queue show ${id} reads them.`);
