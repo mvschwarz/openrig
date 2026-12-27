@@ -25,7 +25,7 @@ import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE, scrollToKeep } from "./term-fit.mjs";
 import { wireLinks, isMacLike } from "./term-links.mjs";
-import { FIND_WORDS, isFindKey, finder, matchCell } from "./term-find.mjs";
+import { FIND_WORDS, FIND_WAIT_MS, isFindKey, finder, matchCell } from "./term-find.mjs";
 import { SIZE_WORDS, SIZE_KEY, textStep, nextStep, stepFont, fitFontFor } from "./term-size.mjs";
 import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
 import { wireFullDone, FULL_WORDS } from "./term-full.mjs";   // Done: out of the full-screen terminal on a phone on its side
@@ -1735,12 +1735,15 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const tfind = /** @type {HTMLElement | null} */ (el.querySelector("#tfind")), fbox = /** @type {HTMLInputElement | null} */ (el.querySelector("[data-tfind-box]"));
     const fcount = el.querySelector("[data-tfind-count]");
     if (tfind && fbox && fcount) {
-      const find = finder({ send: (f) => conn?.send(f) });
+      // No answer in FIND_WAIT_MS: the machine's OpenRig is older than Find, and the bar says so rather than wait in silence.
+      let waitTimer = /** @type {any} */ (null);
+      signal.addEventListener("abort", () => clearTimeout(waitTimer), { once: true });
+      const find = finder({ send: (f) => { conn?.send(f); clearTimeout(waitTimer); waitTimer = setTimeout(() => { if (findOpen) say(FIND_WORDS.old(paired?.machine || ctx.workspace || "this computer")); }, FIND_WAIT_MS); } });
       const say = (/** @type {string} */ w) => { fcount.textContent = w; };
       const showFind = () => { findOpen = true; tfind.hidden = false; if (tback) tback.hidden = true; fbox.focus(); fbox.select(); };
       const closeFind = () => {
         if (!findOpen) return;
-        findOpen = false; tfind.hidden = true; say(""); find.reset(); term.clearSelection(); back.live(); term.focus();
+        findOpen = false; tfind.hidden = true; clearTimeout(waitTimer); say(""); find.reset(); term.clearSelection(); back.live(); term.focus();
       };
       const go = (/** @type {"search" | "prev"} */ how) => {
         if (!open) { say(FIND_WORDS.down); return; }
@@ -1758,6 +1761,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // Cmd-F (Ctrl-Shift-F off a Mac) opens it here rather than the browser's find, which can't see the history; plain Ctrl-F stays the agent's.
       document.addEventListener("keydown", (e) => { if (isFindKey(e, mac)) { e.preventDefault(); e.stopPropagation(); showFind(); } }, { signal, capture: true });
       foundHeard = (f) => {
+        clearTimeout(waitTimer);
         find.heard(f);
         if (!findOpen) return;
         if (!f.total) { say(FIND_WORDS.none(f.searched)); term.clearSelection(); return; }

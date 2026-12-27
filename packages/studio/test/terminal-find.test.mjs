@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { FIND_WORDS, isFindKey, foundFrame, finder, matchCell } from "../web/places/agents/term-find.mjs";
+import { FIND_WORDS, FIND_WAIT_MS, isFindKey, foundFrame, finder, matchCell } from "../web/places/agents/term-find.mjs";
 
 const bin = (o) => new TextEncoder().encode(JSON.stringify(o)).buffer;
 
@@ -16,6 +16,8 @@ test("the words", () => {
   assert.equal(FIND_WORDS.none(10000), "No matches in the last 10,000 lines");
   assert.equal(FIND_WORDS.none(0), "No matches");
   assert.equal(FIND_WORDS.down, "Can't search while the terminal is disconnected.");
+  assert.equal(FIND_WORDS.old("Mac mini"), "Find needs a newer OpenRig on Mac mini. It works once that machine is updated.");
+  assert.equal(FIND_WORDS.old("Box 2", true), "Find needs a newer OpenRig on Box 2. It works after its next update.");
 });
 
 test("Cmd-F opens it on a Mac, Ctrl-Shift-F elsewhere; plain Ctrl-F stays the agent's", () => {
@@ -64,6 +66,8 @@ test("the Terminal tab wires Find: the button, the bar, the key, and Core's foun
   assert.match(page, /data-tfind-open/);
   assert.match(page, /isFindKey\(e, mac\)/);
   assert.match(page, /onFound:/);
+  assert.match(page, /say\(FIND_WORDS\.old\(/);
+  assert.ok(FIND_WAIT_MS >= 2000 && FIND_WAIT_MS <= 8000);
   const sock = readFileSync(new URL("../web/places/agents/term-socket.mjs", import.meta.url), "utf8");
   assert.match(sock, /foundFrame\(m\.data\)/);
 });

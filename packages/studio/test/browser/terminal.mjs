@@ -341,6 +341,10 @@ window.harness.run = async () => {
     check("Esc closes it and goes back to live", fbar?.hidden === true && frames().slice(before).some((f) => f.type === "scroll" && f.offset === 0), JSON.stringify(frames().slice(before)));
     document.querySelector(".xterm-helper-textarea")?.dispatchEvent(new KeyboardEvent("keydown", isMacLike() ? { key: "f", metaKey: true, bubbles: true, cancelable: true } : { key: "F", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
     check(`${isMacLike() ? "Cmd-F" : "Ctrl-Shift-F"} opens it again`, fbar?.hidden === false, "");
+    // An older Core never answers: after the wait the bar says the machine can't search (a short wait here: the page's is FIND_WAIT_MS).
+    if (fbox) fbox.value = "older";
+    enter(); await until(() => /^Find needs a newer OpenRig on .+\. It works once that machine is updated\.$/.test(count()), 6000);
+    check("no answer from an older Core: the bar names the machine and says Find works once it's updated", /^Find needs a newer OpenRig on .+\. It works once that machine is updated\.$/.test(count()), count());
     sock?.onclose?.({ code: 1006, reason: "" }); await sleep(100);
     if (fbox) fbox.value = "warn";
     enter(); await sleep(100);

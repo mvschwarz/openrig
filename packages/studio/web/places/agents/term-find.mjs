@@ -14,7 +14,11 @@ export const FIND_WORDS = Object.freeze({
   /** searched: how many lines Core read (0: it couldn't say). */
   none: (/** @type {number} */ searched) => (searched > 0 ? `No matches in the last ${searched.toLocaleString("en-US")} lines` : "No matches"),
   down: "Can't search while the terminal is disconnected.",
+  /** No answer at all: the machine's OpenRig is older than Find (a paired machine, say). managed: that machine is updated for its person. */
+  old: (/** @type {string} */ machine, managed = false) => `Find needs a newer OpenRig on ${machine}. ${managed ? "It works after its next update." : "It works once that machine is updated."}`,
 });
+/** How long Find waits for Core's answer before saying the machine can't search. */
+export const FIND_WAIT_MS = 4000;
 
 /** The key that opens Find: Cmd-F on a Mac, Ctrl-Shift-F elsewhere. @param {{ key?: string, metaKey?: boolean, ctrlKey?: boolean, shiftKey?: boolean, altKey?: boolean }} e @param {boolean} mac */
 export const isFindKey = (e, mac) => (e.key ?? "").toLowerCase() === "f" && !e.altKey
