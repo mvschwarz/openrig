@@ -61,9 +61,9 @@ function kindFor(key: string): Kind {
 
 /** What the settings view shows in place of a password in an allowlist entry's user part. */
 export const ALLOWLIST_MASK = "•••";
-// An entry's scheme and authority (everything up to the first "/", "?", "#", "," or space after "://"). Its user part ends at the authority's
-// LAST "@", so a password holding an "@" is a password, whole.
-const AUTHORITY = /([a-z][a-z0-9+.-]*:\/\/)([^/?#,\s]*)/gi;
+// An entry's scheme and the rest of the entry, up to its ",". Its user part ends at that text's LAST "@", so a password holding an "@", a
+// space, "/", "?" or "#" (a malformed entry an environment value can carry unchecked) is masked whole. A later "@" masks more, never less.
+const AUTHORITY = /([a-z][a-z0-9+.-]*:\/\/)([^,]*)/gi;
 const userAndHost = (auth: string) => {
   const at = auth.lastIndexOf("@");
   if (at < 0) return null;

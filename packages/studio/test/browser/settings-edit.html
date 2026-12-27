@@ -210,8 +210,9 @@ window.harness = {
     keep().querySelector("[data-setting-reset]").click();
     await until(() => !!keep().querySelector("[data-setting-said]"));
     await new Promise((r) => setTimeout(r, 150));
-    check("an unconfirmed reset with the override still in the file keeps the editor and its Reset", !!keep().querySelector("[data-setting-reset]")
-      && keep().querySelector("[data-setting-said]")?.textContent !== SWORDS.unconfirmed, keep().textContent);
+    const kept = await until(() => keep().querySelector("[data-setting-said]")?.textContent === SWORDS.keptUnconfirmed && !keep().querySelector("[data-setting-reset]")?.disabled);
+    check("an unconfirmed reset with the override still in the file keeps the editor and its Reset", kept && !!keep().querySelector("[data-setting-input]")
+      && keep().querySelector("[data-setting-reset]")?.disabled === false && JSON.stringify(posts.at(-1)) === JSON.stringify(["reset", { key: "ui.keep" }]), keep().textContent);
     net.viewFails = false;
     return out;
   },

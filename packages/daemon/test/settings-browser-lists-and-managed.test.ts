@@ -174,6 +174,33 @@ describe("who can reach this computer", () => {
   });
 });
 
+// CodeRabbit on #5651 (0d3885d50): a password in a malformed user part is masked whole (a space, "/", "?" or "#" before its "@" once ended
+// the authority early and left it shown), and a masked entry is restored only from the file, never from an environment value.
+describe("allowlist secrets in malformed entries and environment values", () => {
+  const entry = (key: string) => read().entries.find((x) => x.key === key);
+  it("masks the whole password when the user part holds a space, /, ? or #", async () => {
+    for (const pass of ["fixture pass", "fixture/pass", "fixture?pass", "fixture#pass"]) {
+      vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", `custom://fixture-user:${pass}@studio.example`);
+      const e = entry("daemon.allowed_origins");
+      expect(e?.value, pass).toBe("custom://fixture-user:•••@studio.example");
+      expect(JSON.stringify(read()), pass).not.toContain(pass);
+    }
+    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "");
+    const { save } = route();
+    const r = await save("custom://fixture-user:fixture pass@studio.example");
+    expect(r.status).toBe(400);
+    expect(await r.text()).not.toContain("fixture pass");
+  });
+  it("restores a masked entry only from the file, never copying an environment value into it", async () => {
+    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "custom://fixture-user:env-secret@studio.example");
+    expect(entry("daemon.allowed_origins")).toMatchObject({ source: "env", value: "custom://fixture-user:•••@studio.example" });
+    const { save, fileValue } = route();
+    expect((await save("custom://fixture-user:•••@studio.example")).status).toBe(200);
+    expect(fileValue()).not.toContain("env-secret");
+    expect(fileValue()).toBe("custom://fixture-user:•••@studio.example");
+  });
+});
+
 describe("settings a profile manages", () => {
   const managed = (body: unknown) => writeFileSync(join(home, "profile-managed.json"), typeof body === "string" ? body : JSON.stringify(body));
 

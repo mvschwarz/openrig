@@ -133,8 +133,10 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
     }
     const allowlist = key === "daemon.allowed_origins" || key === "daemon.allowed_hosts";
     try {
-      // The settings view masks an allowlist entry's password: a list saved from it with that part unchanged keeps the stored password.
-      const value = allowlist ? restoreMaskedAllowlist(body.value, String(store.resolveOne(key as never).value ?? ""), allowlistRedactor(opts.home)) : body.value;
+      // The settings view masks an allowlist entry's password: a list saved from it with that part unchanged keeps the stored password. Only
+      // a value from the settings file is restored: an environment value is never copied into the file this way.
+      const current = allowlist ? store.resolveOne(key as never) : null;
+      const value = allowlist ? restoreMaskedAllowlist(body.value, current?.source === "file" ? String(current.value ?? "") : "", allowlistRedactor(opts.home)) : body.value;
       store.set(key, value);
       // After the save, never inside its outcome: publishing reads the database to allocate a sequence
       // number, and a failure there must not turn a write that happened into a 400 the client retries.
