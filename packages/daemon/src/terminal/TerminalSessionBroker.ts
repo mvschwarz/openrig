@@ -734,12 +734,13 @@ export class TerminalSessionBroker {
   /** Repaint the current visible screen to ONE subscriber (scroll-back to live). */
   /** Resolves true only when the live screen was painted to the viewer. */
   private async repaintScreen(sub: TerminalSubscriber, current: () => boolean): Promise<boolean> {
+    const screenRead = readScreenState(this.tmux, this.sessionName);   // beside the capture and the cursor, as the seed reads it
     let snapshot: string | null = null;
     let cursor: TmuxCursorPosition | null = null;
     try { snapshot = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true }); } catch { snapshot = null; }
     const read = ++this.geometryReads;
     try { cursor = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { cursor = null; }
-    const screen = snapshot !== null ? await readScreenState(this.tmux, this.sessionName) : null;
+    const screen = await screenRead;
     // A viewer that left during these reads gets nothing: telling it the size would record it again after detach.
     if (!this.subscribers.has(sub)) return false;
     this.sendGeometry(sub, cursor, read);
@@ -885,6 +886,9 @@ export class TerminalSessionBroker {
     }
     // Best-effort: a failed capture (or an adapter without the seed methods)
     // must never break the attach - the tail still streams live output.
+    // The pane's state is read beside the capture and the cursor (never after them), so a program switching screens in between can't
+    // mix one screen's capture with the other's state. readScreenState never rejects.
+    const screenRead = readScreenState(this.tmux, this.sessionName);
     let snapshot: string | null = null;
     let cursor: TmuxCursorPosition | null = null;
     try {
@@ -899,7 +903,7 @@ export class TerminalSessionBroker {
       cursor = null;
     }
     this.sendGeometry(sub, cursor, read);
-    const screen = snapshot != null ? await readScreenState(this.tmux, this.sessionName) : null;
+    const screen = await screenRead;
     if (snapshot != null) {
       try {
         sub.send(screenSnapshotEscape(snapshot, cursor, "", screen));
