@@ -534,7 +534,8 @@ function buildSliceCreateCommand(): Command {
             mission.absPath, `slices/${pad2(nn)}-${slug}/slice.yaml`,
           );
           if (tryClaimSliceNN(mission.absPath, nn, `slices/${sliceFolder}/slice.yaml`)) break;
-          nn++;
+          // Lost the claim: number again, so an ID recorded since the first look counts too.
+          nn = nextSliceNN(mission.absPath);
           id = sliceIdFromMission(missionId, nn);
         }
         const createdDate = todayDateISO();

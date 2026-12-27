@@ -496,6 +496,36 @@ describe("public slice creation ordinal claims", () => {
     expect(result.stdout + result.stderr).toContain("No safe slice number is left");
   });
 
+  it("never numbers a slice past the safe integers, with no recorded ID in the way", async () => {
+    sibling("slices/9007199254740991-long", "OPR.0.3.2.9007199254740991");
+    const result = await create("next");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout + result.stderr).toContain("No safe slice number is left");
+  });
+
+  it("a create that loses its claim reads recorded IDs again", async () => {
+    // Just before this creator claims 02, another one takes 02 and records an ID that ends in 3.
+    const winner = path.join(mission, "slices", "02-winner");
+    const injected = path.join(root, "lose-first-claim.mjs");
+    fs.writeFileSync(injected, `
+      import fs from "node:fs";
+      const original = fs.openSync.bind(fs);
+      let lost = false;
+      fs.openSync = (file, flags, mode) => {
+        if (!lost && flags === "wx" && String(file).endsWith(".nn-02")) {
+          lost = true;
+          fs.closeSync(original(file, "wx"));
+          fs.mkdirSync(${JSON.stringify(winner)});
+          fs.writeFileSync(${JSON.stringify(path.join(winner, "README.md"))}, "---\\nid: OPR.0.3.2.3\\n---\\n# winner\\n");
+        }
+        return original(file, flags, mode);
+      };
+    `);
+    const slice = successful([await create("loser", [], injected)])[0]!;
+    expect(slice).toMatchObject({ name: "04-loser", id: "OPR.0.3.2.4" });
+    expect(fs.existsSync(winner)).toBe(true);
+  });
+
   function cli(args: string[]) {
     return JSON.parse(execFileSync(process.execPath, [
       fileURLToPath(new URL("../dist/index.js", import.meta.url)),
