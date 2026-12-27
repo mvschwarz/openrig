@@ -298,7 +298,7 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
     options.signal?.throwIfAborted();
     const studioJson = path.join(options.studioDir, "studio.json");
     const config = JSON.parse(await fs.readFile(studioJson, "utf8")) as {
-      appsRoot: string; roots?: Record<string, string>; serverHooks?: unknown;
+      appsRoot: string; roots?: Record<string, string>; mirrors?: unknown; serverHooks?: unknown;
     };
     // A server hooks module named in studio.json is a sign-in door this release doesn't include: never start this Studio without it.
     const hooksRefusal = serverHooksRefusal(studioJson, config.serverHooks);
@@ -312,7 +312,9 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
     const composition = localStudioComposition({ ...options, uiEntry: options.payload.uiEntry, uiConfigFile,
       ...("listener" in team ? { team: team.listener } : {}),
       uiPort: ports.ui, sdkPort: ports.sdk, sdkRoot, appsRoot: config.appsRoot,
-      roots: config.roots ?? seedRoots, versioned: await studioVersionedRoots(config.roots ?? seedRoots, options.writingRoot), served });
+      roots: config.roots ?? seedRoots, versioned: await studioVersionedRoots(config.roots ?? seedRoots, options.writingRoot), served,
+      // studio.json's mirrors of paired machines' folders, for Files (the UI checks each entry).
+      mirrors: config.mirrors });
     await writeStudioUiConfig(uiConfigFile, composition.uiConfig);
     const apps = await launchedApps(config.appsRoot, options.studioDir);
     const runtime = await startStudioRuntime({ ...composition.runtime, signal: options.signal });

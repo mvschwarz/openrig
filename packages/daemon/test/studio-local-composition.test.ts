@@ -27,6 +27,13 @@ describe("local Studio composition", () => {
       origins: ["http://127.0.0.1:9440", "http://localhost:9440"], publicOrigins: [] });
   });
 
+  // The UI's mirrors of paired machines' folders come from studio.json (startManagedStudio), as its roots do. Studio checks each entry (mirrorsOf).
+  it("passes the UI studio.json's mirrors when they're an object with entries, and nothing otherwise", () => {
+    const mirrors = { "m:laptop:writing": "/srv/media/writing" };
+    expect(localStudioComposition({ ...options(), mirrors }).uiConfig).toMatchObject({ mirrors });
+    for (const m of [undefined, null, {}, ["x"], "x"]) expect(localStudioComposition({ ...options(), mirrors: m }).uiConfig).not.toHaveProperty("mirrors");
+  });
+
   it("names versioned roots for the UI only when Core gives some", () => {
     expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("versioned");
     expect(localStudioComposition({ ...options(), versioned: [] }).uiConfig).not.toHaveProperty("versioned");
