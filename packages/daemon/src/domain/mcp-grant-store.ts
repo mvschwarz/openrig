@@ -169,4 +169,3 @@ function grantSeatPinCheck(grants: StoredMcpGrant[] | null, identities: Readonly
   }) ?? null;
   return sha256(JSON.stringify(facts));
 }
-
