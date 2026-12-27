@@ -24,7 +24,7 @@ function fixture(){
  const writes:string[]=[];
  // onWrite sees each text as it is written; busy holds the seat non-idle; failCompact loses a /compact's result; box is
  // what the seat's input box reads.
- const hooks:{onWrite?:(text:string)=>void;busy?:boolean;failCompact?:boolean;box?:string}={};
+ const hooks:{onWrite?:(text:string)=>void;busy?:boolean;failCompact?:boolean;box?:string;confidence?:string}={};
  const policy={preparationRoot:'',enabled:true,thresholdPercent:80,preCompactInstruction:'Write a restore map.',compactInstruction:'',messageInline:'',messageFilePath:'',postRestoreAuditInstruction:''};
  const tmux={probeSession:vi.fn(async()=>({state:'present'})),sendKeys:vi.fn(async(_:string,keys:string[])=>{if(keys.includes('Enter'))body='';return{ok:true};}),sendText:vi.fn(async(_:string,text:string)=>{
   writes.push(text);body+=text;hooks.onWrite?.(text);
@@ -37,7 +37,7 @@ function fixture(){
  (transport as any).claudeDeliveryObservation=async()=>({state:'unknown',detail:'injected process observation'});
  (transport as any).classifySendReadiness=async()=>({state:hooks.busy?'running':'idle',reason:'fixture',evidenceSource:'fixture'});
  (transport as any).diagnoseProducerLink=async()=>'fixture';
- (transport as any).capture=async()=>({ok:true,sessionName:seat,content:body,inputBox:{status:hooks.box??(body?'typed':'empty')}});
+ (transport as any).capture=async()=>({ok:true,sessionName:seat,content:body,inputBox:{status:hooks.box??(body?'typed':'empty'),confidence:hooks.confidence??'high'}});
  const settings={resolveClaudeCompactionPolicy:()=>policy};
  // A daemon process: a new one shares the instance home, the seat and the clock, and nothing held in memory.
  const daemon=(instance=randomUUID(),options:NonNullable<ConstructorParameters<typeof ClaudeCompactionEnforcer>[2]>={})=>new ClaudeCompactionEnforcer(settings as any,transport,{openrigHome:home,daemonInstance:instance,now:()=>clock,sleep:async(ms)=>{clock+=ms;},resolveOccupantGeneration:()=>generation,...options});
@@ -209,8 +209,11 @@ it('after a restart, the restore steps after an in-flight /compact wait while th
  for(let i=0;i<2;i++)await staleTick(restarted);
  expect(boundaries(f)).toHaveLength(0);expect(f.body()).toBe('/compact retained issued command');
  expect((await stateOf(restarted)).owedRestore).toMatchObject({stage:'turn_boundary',held:true,inputBox:'unrecognized',detail:expect.stringContaining('check the pane')});
- // A harness suggestion in the box isn't input.
- f.clearInput();f.hooks.box='likely-suggestion';await staleTick(restarted);
+ // A harness suggestion read with high confidence isn't input. One read with medium confidence may be the /compact or a
+ // draft, as the transport's preserveInput check reads it: the step still waits.
+ f.clearInput();f.hooks.box='likely-suggestion';f.hooks.confidence='medium';await staleTick(restarted);
+ expect(boundaries(f)).toHaveLength(0);
+ f.hooks.confidence='high';await staleTick(restarted);
  expect(boundaries(f)).toHaveLength(1);
 });
 

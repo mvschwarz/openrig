@@ -427,39 +427,49 @@ it('an occupant that can\'t be read at the yield poll: the step stays owed and i
   expect(preparations(f)).toHaveLength(1);
 });
 
-it('a replacement whose record can\'t be saved leaves the earlier step owed on disk, so a restart still owes it', async () => {
-  const f = fixture(); const first = await owedPastBound(f);
+it('a replacement whose record can\'t be saved isn\'t sent: the earlier step stays owed, its notices stay open, and a restart still owes it', async () => {
+  const f = fixture();
+  const ended = vi.fn();
+  const first = await owedPastBound(f, {onCompactionDebtEnded: ended});
+  ended.mockClear();
   const seatFolder = dirname(dirname(first.mapPath));
   lock(seatFolder); // the new attempt's folder and record can't be written
-  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false});
+  expect(preparations(f)).toHaveLength(1);
+  expect(ended).not.toHaveBeenCalledWith(expect.objectContaining({reason: 'attempt_superseded'}));
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary', mapPath: first.mapPath});
   expect(readRecord(first.record)).toMatchObject({phase: 'turn_boundary'});
-  expect(first.e.hasUnsavedRecord(seat)).toBe(true);
+  expect(first.e.hasUnsavedRecord(seat)).toBe(false);
   const restarted = f.daemon();
   expect(restarted.hasPendingPostCompactStage(seat, {cwd: null, runtime: 'claude-code'})).toBe(true);
   expect(restarted.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary', mapPath: first.mapPath});
 });
 
-it('a replacement whose record can\'t be saved, then loses its place, is still saved later, and the earlier record ends after it', async () => {
+it('once the replacement\'s record can be saved, the next poll\'s yield goes ahead and the earlier record ends after it', async () => {
   const f = fixture(); const first = await owedPastBound(f);
   const seatFolder = dirname(dirname(first.mapPath));
   lock(seatFolder);
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false});
+  unlock(seatFolder);
+  f.advance(POLL);
   expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
   const replacement = first.e.getPreparationState(seat)!;
-  expect(first.e.hasUnsavedRecord(seat)).toBe(true);
-  // While that record is unsaved, a person cancels it and asks for a compaction: a new attempt takes its place.
-  first.e.cancelPreparation(seat);
-  f.busy(false);
-  const manual = first.e.startManualCompact({sessionName: seat, runtime: 'claude-code', usedPercentage: 95, sessionId: 'native-one', transcriptPath: f.transcript.path}, {operatorInitiated: true});
-  expect(manual).toHaveProperty('attemptId');
-  expect(first.e.getPreparationState(seat)?.attemptId).not.toBe(replacement.attemptId);
-  expect(readRecord(first.record).phase).not.toBe('ended');
-  unlock(seatFolder);
-  first.e.reconcilePreparations();
-  first.e.reconcilePreparations();
   expect(readRecord(join(dirname(replacement.mapPath), 'COMPACTION-STATE.json'))).toMatchObject({attemptId: replacement.attemptId,
     supersedes: {attemptId: first.attemptId}});
   expect(readRecord(first.record)).toMatchObject({phase: 'ended', reason: 'restore_superseded'});
   expect(first.e.hasUnsavedRecord(seat)).toBe(false);
+});
+
+it('a replacement that can\'t begin (its preparation folder can\'t be made) settles none of the earlier step\'s notices', async () => {
+  const f = fixture();
+  const ended = vi.fn();
+  const first = await owedPastBound(f, {onCompactionDebtEnded: ended});
+  ended.mockClear();
+  const root = join(f.home, 'denied-root'); mkdirSync(root); lock(root);
+  f.policy.preparationRoot = join(root, 'maps');
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false, reason: 'preparation_directory_unavailable'});
+  expect(ended).not.toHaveBeenCalledWith(expect.objectContaining({reason: 'attempt_superseded'}));
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
 });
 
 it('an earlier record whose ended state can\'t be written is retried on later polls until it is', async () => {
@@ -733,4 +743,122 @@ it('a step pending over the threshold is reported within the bound, and past it 
   const replacement = first.e.getPreparationState(seat)!.attemptId;
   expect(ended).toHaveBeenCalledWith(expect.objectContaining({reason: 'attempt_superseded', attemptId: replacement}));
   expect(reported).toHaveLength(1);
+});
+
+// --- 8. Review round at 29586ecd7 --------------------------------------------------------------------------------------
+
+const suggestionBox = (f: F, confidence: 'high' | 'medium') => {
+  (f.transport as unknown as {capture: unknown}).capture = async () => ({ok: true, sessionName: seat, content: 'suggested text', inputBox: {status: 'likely-suggestion', confidence}});
+};
+
+async function pastedStepPastBound(f: F, options = {}) {
+  const first = await compact(f, options);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  const tmux = (f.transport as unknown as {tmuxAdapter: {sendKeys: ReturnType<typeof vi.fn>}}).tmuxAdapter;
+  tmux.sendKeys.mockImplementationOnce(async () => { throw new Error('tmux went away mid-Enter'); });
+  await tick(first.e);
+  expect(first.e.getOwedRestore(seat)?.lastDelivery).toMatchObject({stage: 'turn_boundary', sent: true});
+  f.busy(true);
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT + 60_000);
+  return first;
+}
+
+for (const confidence of ['medium', 'high'] as const) {
+  it(`the yield reads a ${confidence}-confidence suggestion as ${confidence === 'high' ? 'a clear box' : 'a box that may hold the step'}`, async () => {
+    const f = fixture(); const first = await pastedStepPastBound(f);
+    suggestionBox(f, confidence);
+    const outcome = await first.e.maybeAutoCompact(conv(f, {usedPercentage: 95}));
+    if (confidence === 'medium') {
+      expect(outcome).toMatchObject({triggered: false});
+      expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+      expect(preparations(f)).toHaveLength(1);
+    } else {
+      expect(outcome).toEqual({triggered: true});
+      expect(preparations(f)).toHaveLength(2);
+    }
+  });
+
+  it(`a pasted continuation's follow-on preparation reads a ${confidence}-confidence suggestion as ${confidence === 'high' ? 'clear' : 'not clear'}`, async () => {
+    const f = fixture(); const first = await continuationPastedEnterLost(f);
+    f.busy(true);
+    f.advance(60 * 60_000);
+    suggestionBox(f, confidence);
+    await first.e.maybeAutoCompact(conv(f, {usedPercentage: 90}));
+    expect(preparations(f)).toHaveLength(confidence === 'high' ? 2 : 1);
+    if (confidence === 'medium') expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'unconfirmed_continuation'});
+  });
+}
+
+it('a late-confirmed boundary step after a pasted continuation holds on a medium-confidence suggestion', async () => {
+  const f = fixture(); const first = await continuationPastedEnterLost(f);
+  f.transcript.command(f.now() - 5_000); f.transcript.boundary(f.now());
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  suggestionBox(f, 'medium');
+  for (let i = 0; i < 3; i++) { await tick(first.e); f.advance(POLL); }
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(boundaries(f)).toHaveLength(0);
+});
+
+it('an occupant that becomes unknown while the yield reads the box: the step stays owed and nothing replaces it', async () => {
+  let unreadable = false;
+  const f = fixture();
+  const ended = vi.fn();
+  const first = await pastedStepPastBound(f, {resolveOccupantGeneration: () => unreadable ? null : 'generation-one', onCompactionDebtEnded: ended});
+  ended.mockClear();
+  // The box reads empty. The drain reads it first (its boundary step then finds the seat busy); during the yield's own read
+  // the live occupant stops reading (the guard still names generation-one).
+  let reads = 0;
+  (f.transport as unknown as {capture: unknown}).capture = async () => { if (++reads >= 2) unreadable = true; return {ok: true, sessionName: seat, content: '', inputBox: {status: 'empty', confidence: 'high'}}; };
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 95}))).toMatchObject({triggered: false});
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(preparations(f)).toHaveLength(1);
+  expect(ended).not.toHaveBeenCalledWith(expect.objectContaining({reason: 'attempt_superseded'}));
+});
+
+it('a continuation that keeps failing opens no restore-delivery notice: it owes no restore', async () => {
+  const f = fixture();
+  const reported = vi.fn(async () => {});
+  const first = await compact(f, {onRestoreDeliveryFailure: reported}); ranWithoutBoundary(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  expect(await tick(first.e)).toMatchObject({triggered: false, reason: 'no_compact_boundary'});
+  f.prompt(true); // a permission prompt on screen: each try is refused
+  for (let i = 0; i < 4; i++) { await tick(first.e); f.advance(POLL); }
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  expect(first.e.getOwedRestore(seat)?.lastDelivery).toMatchObject({stage: 'unconfirmed_continuation'});
+  expect(first.e.getOwedRestore(seat)!.lastDelivery!.failures).toBeGreaterThanOrEqual(2);
+  expect(reported).not.toHaveBeenCalled();
+});
+
+it('a paste-record cleanup that can\'t resolve the seat is retried on the next poll until it succeeds', async () => {
+  const f = fixture(); const first = await pastedStepPastBound(f);
+  f.draft('');
+  const calls: string[] = [];
+  let fail = true;
+  const transport = f.transport as unknown as {forgetOwnLeftover?: (session: string) => boolean};
+  const own = transport.forgetOwnLeftover?.bind(f.transport);
+  transport.forgetOwnLeftover = (session) => { calls.push(session); if (fail) return false; return own?.(session) ?? true; };
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  expect(await first.e.maybeAutoCompact(conv(f, {usedPercentage: 95}))).toEqual({triggered: true});
+  expect(calls).toEqual([seat]);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("couldn't drop the record of OpenRig's paste"), expect.anything());
+  fail = false;
+  f.advance(POLL);
+  await first.e.maybeAutoCompact(conv(f, {usedPercentage: 95}));
+  expect(calls).toEqual([seat, seat]);
+  f.advance(POLL);
+  await first.e.maybeAutoCompact(conv(f, {usedPercentage: 95}));
+  expect(calls).toEqual([seat, seat]);
+});
+
+it('forgetOwnLeftover falls back to the delivery guard\'s node when the seat record can\'t be read, and says false when neither resolves', () => {
+  const f = fixture();
+  const transport = f.transport as unknown as {getSessionMeta: () => unknown; ownLeftovers: Map<string, unknown>; tmuxAdapter: {deliveryGuard: {maybeTarget: (n: string) => unknown}}};
+  transport.getSessionMeta = () => { throw new Error('database is locked'); };
+  transport.ownLeftovers.set('node-one', {occupant: 'generation-one', text: 'pasted', pastedAt: f.now()});
+  expect(f.transport.forgetOwnLeftover(seat)).toBe(true);
+  expect(transport.ownLeftovers.has('node-one')).toBe(false);
+  transport.ownLeftovers.set('node-one', {occupant: 'generation-one', text: 'pasted', pastedAt: f.now()});
+  transport.tmuxAdapter.deliveryGuard.maybeTarget = () => null;
+  expect(f.transport.forgetOwnLeftover(seat)).toBe(false);
+  expect(transport.ownLeftovers.has('node-one')).toBe(true);
 });

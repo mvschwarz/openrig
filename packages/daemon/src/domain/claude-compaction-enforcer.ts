@@ -1369,6 +1369,8 @@ export class ClaudeCompactionEnforcer {
   private readonly yieldedRecords = new Map<string, { session: string; holder: { file: string; record: CompactionRecord; dirty?: boolean };
     replacement: { file: string; record: CompactionRecord; dirty?: boolean } }>();
   private readonly lastInputBox = new Map<string, string>();
+  /** Seats whose paste record a retirement couldn't drop (forgetLeftover): retried on each poll until dropped. */
+  private readonly unforgottenLeftovers = new Set<string>();
   /** #4839: when a new automatic preparation first became due for the seat's occupant, while the live-conversation delay
    *  is on, and what the delay last decided. Set once per episode (a message never moves it) and kept in
    *  the seat's due file across restarts; a sample below the threshold, the policy off, a /compact sent or a new
@@ -1497,6 +1499,7 @@ export class ClaudeCompactionEnforcer {
    * with a skip reason and never touch SessionTransport.
    */
   async maybeAutoCompact(input: EnforcerInput): Promise<EnforcerOutcome> {
+    if (this.unforgottenLeftovers.has(input.sessionName)) this.forgetLeftover(input.sessionName);
     if (input.runtime === "claude-code") this.noteTranscriptPath(input);
     this.reconcilePreparations();
     this.checkRestoreUptake(input.sessionName);
@@ -1891,9 +1894,13 @@ export class ClaudeCompactionEnforcer {
       // two consecutive unknown polls of this stage, and the busy, prompt, draft, typing and beforeWrite guards still apply.
       // Only a refusal once it was tried, or any other repeated failure, says the stage couldn't be delivered.
       const awaitingFallback = lastDelivery?.reason === "target_activity_unknown" && !lastDelivery.unknownAllowed;
-      const failureEscalation = !!lastDelivery && lastDelivery !== previous
+      // #5231: the continuation is a notice, not a restore step: OpenRig owes no restore for it, and a late confirmation still
+      // owes the attempt's steps. Its failures show in rig compact --state, never as a restore-delivery notice whose
+      // recovery steps (cancel, restore from the map) are meant for an owed restore.
+      const restoreStage = stage !== "unconfirmed_continuation";
+      const failureEscalation = restoreStage && !!lastDelivery && lastDelivery !== previous
         && ((lastDelivery.failures >= 2 && !awaitingFallback) || deliveredUnreadable);
-      const pendingOverThreshold = this.pendingThresholdNotice(input, stage, record, outcome);
+      const pendingOverThreshold = restoreStage ? this.pendingThresholdNotice(input, stage, record, outcome) : undefined;
       if (record && lastDelivery && (failureEscalation || pendingOverThreshold) && this.onRestoreDeliveryFailure) {
         const attemptId = record.record.attemptId;
         void Promise.resolve().then(async () => {
@@ -2127,10 +2134,10 @@ export class ClaudeCompactionEnforcer {
       // not submit it.
       const box = await this.inputBoxStatus(input.sessionName);
       if (!isWriteCurrent()) return { triggered: false, reason: "preparation_stopped" };
-      this.lastInputBox.set(input.sessionName, box);
-      if (box !== "empty" && box !== "likely-suggestion") {
+      this.lastInputBox.set(input.sessionName, box.status);
+      if (!box.clear) {
         this.recordRestoreFailure(input.sessionName, pendingStage, this.records.get(input.sessionName),
-          { ok: false, reason: "input_box_not_empty", heldInputBox: box });
+          { ok: false, reason: "input_box_not_empty", heldInputBox: box.status });
         return { triggered: false, reason: "input_box_not_empty" };
       }
     }
@@ -2377,8 +2384,8 @@ export class ClaudeCompactionEnforcer {
     if (occupant === null || this.terminalPolicyReason(input, { source: "openrig" }) || this.paneUnknownProtected(session)) return false;
     if (!this.owedInputOutstanding(session)) return true;
     const box = await this.inputBoxStatus(session);
-    this.lastInputBox.set(session, box);
-    return box === "empty" || box === "likely-suggestion";
+    this.lastInputBox.set(session, box.status);
+    return box.clear;
   }
 
   /** May the owed attempt have input in the seat's box that was never submitted: a step pasted whose Enter didn't go
@@ -2405,6 +2412,16 @@ export class ClaudeCompactionEnforcer {
       occupantGeneration: record.occupantGeneration, sessionId: record.sessionId ?? null };
   }
 
+  /** Drop the transport's record of OpenRig's own paste to this seat. A cleanup that couldn't resolve the seat is no
+   *  cleanup: it is reported and retried on the seat's next poll (maybeAutoCompact) until it succeeds. */
+  private forgetLeftover(session: string): void {
+    let forgotten = false;
+    try { forgotten = this.sessionTransport.forgetOwnLeftover?.(session) !== false; } catch { forgotten = false; }
+    if (forgotten) { this.unforgottenLeftovers.delete(session); return; }
+    if (!this.unforgottenLeftovers.has(session)) console.warn("[compaction] couldn't drop the record of OpenRig's paste to this seat; retrying on its next poll", { sessionName: session });
+    this.unforgottenLeftovers.add(session);
+  }
+
   /** #5231: once the new preparation holds its own record, the owed step it took the place of ends in memory: its steps are
    *  never sent. Its own record says so (`restore_superseded`) only once the replacement's record is saved (see
    *  settleYieldedRecords): until then a restart still finds that step owed, from its record, and nothing is lost. */
@@ -2412,7 +2429,7 @@ export class ClaudeCompactionEnforcer {
     replacement: { file: string; record: CompactionRecord; dirty?: boolean }, inputOutstanding: boolean): void {
     // The box read empty at the yield (owedStageYields): a recorded paste of this step's is gone, and no later send may
     // treat it as OpenRig's own text to submit.
-    if (inputOutstanding) this.sessionTransport.forgetOwnLeftover?.(session);
+    if (inputOutstanding) this.forgetLeftover(session);
     this.pendingPostCompactRestore.delete(session);
     this.pendingStageGeneration.delete(session);
     this.restoreCarry.delete(session);
@@ -2511,8 +2528,8 @@ export class ClaudeCompactionEnforcer {
       const reconcile = !drained.triggered && this.owedInputOutstanding(input.sessionName);
       if (reconcile) {
         const box = await this.inputBoxStatus(input.sessionName);
-        this.lastInputBox.set(input.sessionName, box);
-        if (box !== "empty" && box !== "likely-suggestion") return drained;
+        this.lastInputBox.set(input.sessionName, box.status);
+        if (!box.clear) return drained;
       }
       // beginPreparation then preserves input and drops the notice's paste record (retiresUnsentInput).
       const next = await this.autoCompactAfterDrain(input, policy);
@@ -2586,6 +2603,10 @@ export class ClaudeCompactionEnforcer {
       if (delayed) return delayed;
       // #5231: the owed step ends only once the new attempt holds its own record (startRecord), and that record names it;
       // until then (a live-conversation delay above, a preparation that can't begin) it stays owed as it was.
+      // The yield read the occupant before it awaited the input box: read it again now, with nothing awaited before the
+      // replacement begins. An occupant that became unknown keeps the step owed (beginPreparation would fall back to the
+      // delivery guard's recorded generation, which can be the predecessor's).
+      if (yielding && this.liveConversationOccupant(input.sessionName) === null) return { triggered: false, reason: "occupant_generation_unavailable" };
       const owedHolder = yielding ? this.records.get(input.sessionName) : undefined;
       const inputOutstanding = yielding && this.owedInputOutstanding(input.sessionName);
       const replaces = yielding ? this.owedStageSummary(input.sessionName) ?? undefined : undefined;
@@ -2891,14 +2912,32 @@ export class ClaudeCompactionEnforcer {
     // paste is dropped, so no other send submits it either. For every caller: the automatic follow-on and rig compact.
     const retiresUnsentInput = this.pendingPostCompactRestore.get(input.sessionName) === "unconfirmed_continuation"
       && this.owedInputOutstanding(input.sessionName);
+    // #5231: an attempt that takes the place of an owed step (the yield) holds it only once its own record is saved. Until
+    // then a restart would recover the owed step, so nothing is sent for the replacement, the owed step stays as it was, and
+    // its notices stay open: the supersede is announced only once the replacement holds the debt.
+    const owed = replaces ? { holder: this.records.get(input.sessionName), stranded: this.stranded.get(input.sessionName),
+      unconfirmed: this.unconfirmed.get(input.sessionName), uptake: this.restoreUptake.get(input.sessionName) } : undefined;
     const begun = (attempt: PreparationAttempt): PreparationAttempt => {
-      if (retiresUnsentInput && attempt.status !== "stopped") this.sessionTransport.forgetOwnLeftover?.(input.sessionName);
+      if (owed && attempt.status !== "stopped" && this.records.get(input.sessionName)?.dirty) {
+        // Put back what beginning the attempt changed. Its folder may stay, empty; its record was never written.
+        this.pendingPreCompactPrep.delete(input.sessionName);
+        if (owed.holder) this.records.set(input.sessionName, owed.holder); else this.records.delete(input.sessionName);
+        if (owed.stranded) this.stranded.set(input.sessionName, owed.stranded);
+        if (owed.unconfirmed) this.unconfirmed.set(input.sessionName, owed.unconfirmed);
+        if (owed.uptake) this.restoreUptake.set(input.sessionName, owed.uptake);
+        attempt.status = "stopped";
+        attempt.reason = "preparation_directory_unavailable";
+        attempt.stoppedAt = this.now();
+        return attempt;
+      }
+      if (owed && attempt.status !== "stopped") this.noticeDebtEnded({ sessionName: input.sessionName, reason: "attempt_superseded", attemptId });
+      if (retiresUnsentInput && attempt.status !== "stopped") this.forgetLeftover(input.sessionName);
       return attempt;
     };
     this.dropOwedContinuation(input.sessionName);
     const attemptId = randomUUID();
     this.restoreUptake.delete(input.sessionName); // a new attempt replaces the last one's uptake check
-    this.noticeDebtEnded({ sessionName: input.sessionName, reason: "attempt_superseded", attemptId });
+    if (!owed) this.noticeDebtEnded({ sessionName: input.sessionName, reason: "attempt_superseded", attemptId });
     const policy = this.settingsStore.resolveClaudeCompactionPolicy();
     const preparationRoot = policy.preparationRoot || null;
     const fallbackMapPath = path.join(this.openrigHome, "compaction", "preparation", sanitizeSessionKey(input.sessionName), attemptId, "RESTORE-MAP.md");
@@ -3596,12 +3635,16 @@ export class ClaudeCompactionEnforcer {
     if (current) this.persist(session, current.record.attemptId, patch);
   }
 
-  /** Reconcile this attempt's possible write using the existing capture path. Unknown is not a resolved write. */
-  private async inputBoxStatus(sessionName: string): Promise<NonNullable<SendResult["heldInputBox"]>> {
+  /** Reconcile this attempt's possible write using the existing capture path. Unknown is not a resolved write. The box is
+   *  clear only when it reads empty or holds only a suggestion read with high confidence, as the transport's preserveInput
+   *  check reads it: a medium-confidence suggestion may be a draft or this attempt's own text. */
+  private async inputBoxStatus(sessionName: string): Promise<{ status: NonNullable<SendResult["heldInputBox"]>; clear: boolean }> {
     try {
       const capture = await this.sessionTransport.capture(sessionName, { inputBox: true, readable: { width: 120, height: 40 } });
-      return capture.inputBox?.status ?? "unknown";
-    } catch { return "unknown"; }
+      const box = capture.inputBox;
+      const status = box?.status ?? "unknown";
+      return { status, clear: status === "empty" || (status === "likely-suggestion" && box?.confidence === "high") };
+    } catch { return { status: "unknown", clear: false }; }
   }
 
   /** /compact was submitted, or may have been: its restore steps are owed next, and no new automatic compaction starts

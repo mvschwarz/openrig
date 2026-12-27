@@ -5312,9 +5312,16 @@ export class SessionTransport {
     }
   }
 
-  /** A caller that knows its earlier paste to this seat is gone, or must never be submitted, drops OpenRig's record of it. */
-  forgetOwnLeftover(sessionName: string): void {
-    try { this.invalidateStaleOwnLeftover(this.getSessionMeta(sessionName).nodeId); } catch { /* no seat: nothing recorded */ }
+  /** A caller that knows its earlier paste to this seat is gone, or must never be submitted, drops OpenRig's record of it.
+   *  False when the seat's node couldn't be read, from the seat's record or the delivery guard: nothing was dropped, and
+   *  the caller keeps the cleanup to retry. */
+  forgetOwnLeftover(sessionName: string): boolean {
+    let nodeId: string | null | undefined;
+    try { nodeId = this.getSessionMeta(sessionName).nodeId; } catch { nodeId = undefined; }
+    if (!nodeId) { try { nodeId = this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName)?.nodeId; } catch { nodeId = undefined; } }
+    if (!nodeId) return false;
+    this.invalidateStaleOwnLeftover(nodeId);
+    return true;
   }
 
   private invalidateStaleOwnLeftover(nodeId: string | null | undefined): void {
