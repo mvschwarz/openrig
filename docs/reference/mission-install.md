@@ -103,7 +103,8 @@ the mission file first; the slice may narrow or override mission defaults.
 The reusable component catalog is repo
 `docs/reference/product-journey-sdlc.md` and installed
 `$OPENRIG_HOME/reference/product-journey-sdlc.md`. A catalog with
-`root: repository` resolves from `git rev-parse --show-toplevel`; use the
+`root: repository` resolves from the Git root of the repository that holds the
+YAML declaring the catalog, which may not be the code checkout; use the
 `loading-addressable-markdown` skill for addressed H2/H3 sections.
 
 Before the installee claims work, require one readiness statement naming:
@@ -176,7 +177,9 @@ The layers compose from surfaces that already exist; no new mechanism is require
 
 - Pieces and contract: one `--mission` grant spans the mission and its slices —
   `rig context profile <pack-ref> --situation <fresh|handover|post-compaction> --mission <mission>`
-  composes addressed sections with per-piece provenance and content hashes. The
+  composes addressed sections with per-piece provenance and content hashes. A pack
+  that declares no `project:` or `mission:` atoms refuses `--mission` alone
+  (`slice_required`). The
   `--situation` flag is required and is a SEPARATE input from the depth profile:
   situation says which composition menu applies (fresh boot, occupant handover,
   post-compaction restore); FULL vs HIGH-ALTITUDE says how much of each layer the
@@ -190,11 +193,17 @@ The layers compose from surfaces that already exist; no new mechanism is require
   project/mission/role/task → coverage map; `guided` keeps the fuller authored
   walk separately selectable. Both select from the same source graph.
 - Position: the `--rig`/`--seat` grant serves the seat's lessons and recap.
-- Runtime: `context profile` and `context work-install` both accept
-  `--runtime claude-code` (alias `claude`) or `--runtime codex`. Profile
-  composition retains the `claude` manifest/output key; skill projection
-  retains `claude-code`. Profile defaults from `OPENRIG_RUNTIME`, otherwise
-  Claude; work-install requires the flag to inspect or apply skills.
+- Runtime: `context profile` accepts built-in runtimes or the exact name of a
+  community harness registered with the daemon. The flag overrides `OPENRIG_RUNTIME`;
+  an absent or empty environment value defaults to Claude. Unknown or unusable registrations fail with the runtime's name,
+  without composing Claude's content. Composition retains the `claude`
+  manifest/output key for `claude-code` (alias `claude`) and every other runtime's own name otherwise.
+  Atoms marked `any` or the selected runtime apply. Named profiles declare that
+  same name in `runtimes`. Manifests validate the preset name grammar without
+  requiring that preset on the authoring host; the profile request checks its
+  registration before composing. `context work-install` skill inspection and
+  projection still take `claude-code` (alias `claude`) or `codex`, with the flag
+  required to inspect or apply skills.
 - Delivery: `rig walk <seat> --through-profile world-public --profile <profile>
   --situation <situation> ...` applies the already-inspected profile (walk's
   seat grant is `--seat-grant`, and its `--runtime` takes `claude` or `codex`,

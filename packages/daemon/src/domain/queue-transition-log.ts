@@ -5,6 +5,10 @@ import { archiveWhereClause } from "./rig-repository.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
 
+/** Keep byte-identical to the WHERE of migration 239's partial indexes, which let a read that includes it skip every
+ *  other transition. */
+const SLACK_OWNER_NOTICE_NOTE = "transition_note LIKE 'slack-owner-notification-%'";
+
 /** The note a cross-host handoff's delivery record starts with (#4345): a note-only transition by the daemon that keeps what a handoff
  *  delivered while its source kept a canceled, failed or denied state. It is a note, never a state change or a close. */
 export const KEPT_HANDOFF_NOTE_PREFIX = "cross-host-handoff-kept ";
@@ -564,16 +568,37 @@ export class QueueTransitionLog {
   }
 
   listForQitem(qitemId: string): QueueTransition[] {
+    if (!this.hasTransferOrigins) {
+      const rows = this.db.prepare(
+        `SELECT * FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id ASC`,
+      ).all(qitemId) as QueueTransitionRow[];
+      return rows.map((row) => this.rowToTransition(row));
+    }
+
+    // Imported and local transitions can coexist in either history table.
+    // The origin's primary key attaches provenance in the same indexed read.
     const rows = this.db
       .prepare(
-        `SELECT * FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id ASC`
+        `SELECT history.*, origin.origin_host_id, origin.origin_minted_at, origin.origin_transition_id
+         FROM ${this.historySource} AS history
+         LEFT JOIN queue_transfer_transition_origins AS origin ON origin.transition_id = history.transition_id
+         WHERE history.qitem_id = ?
+         ORDER BY history.transition_id ASC`,
       )
-      .all(qitemId) as QueueTransitionRow[];
-    const origins = this.hasTransferOrigins ? this.db.prepare<[number], NonNullable<QueueTransition["importedFrom"]>>(`SELECT origin_host_id AS hostId, origin_minted_at AS mintedAt,
-      origin_transition_id AS transitionId FROM queue_transfer_transition_origins WHERE transition_id = ?`) : null;
-    return rows.map((r) => {
-      const importedFrom = origins?.get(r.transition_id);
-      return { ...this.rowToTransition(r), ...(importedFrom ? { importedFrom } : {}) };
+      .all(qitemId) as Array<QueueTransitionRow & (
+        | { origin_host_id: null; origin_minted_at: null; origin_transition_id: null }
+        | { origin_host_id: string; origin_minted_at: string; origin_transition_id: number }
+      )>;
+    return rows.map((row) => {
+      const transition = this.rowToTransition(row);
+      if (row.origin_host_id !== null) {
+        transition.importedFrom = {
+          hostId: row.origin_host_id,
+          mintedAt: row.origin_minted_at,
+          transitionId: row.origin_transition_id,
+        };
+      }
+      return transition;
     });
   }
 
@@ -790,8 +815,10 @@ export class QueueTransitionLog {
   /** Startup catch-up includes retained terminal rows, unlike active-episode selection. */
   postedHumanAskIds(): string[] {
     if (!this.hasOwnerNotificationColumns) return [];
+    // The first term matches the partial indexes of migration 239, so this reads only Slack owner notices.
     return (this.db.prepare(`SELECT DISTINCT qitem_id FROM ${this.localHistorySource}
-      WHERE (transition_note LIKE 'slack-owner-notification-posted %' OR transition_note LIKE 'slack-owner-notification-marked %')
+      WHERE ${SLACK_OWNER_NOTICE_NOTE}
+        AND (transition_note LIKE 'slack-owner-notification-posted %' OR transition_note LIKE 'slack-owner-notification-marked %')
         AND qitem_id IN (SELECT qitem_id FROM queue_items)
         AND instr(' ' || transition_note || ' ', ' kind=human-required ') > 0`).all() as Array<{ qitem_id: string }>).map((r) => r.qitem_id);
   }

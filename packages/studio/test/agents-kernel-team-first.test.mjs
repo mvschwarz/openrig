@@ -57,19 +57,18 @@ test("Pinned shows what the person pinned, kernel or not; a kernel agent that ne
   assert.match(h, /data-kernel-team="2"/, "the rest of the kernel keeps its group");
 });
 
-test("the first action: this machine's lead, or the most recently active team's lead; with no lead, add a team", () => {
+test("the first action: this machine's lead; with no lead, add a team", () => {
   const m = buildModel({ hereName: "VPS (Preview)", agents: ROSTER });
   assert.deepEqual(firstAction(m, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "starter", rig: true });
   assert.deepEqual(firstAction(m, null), { kind: "add" });
   assert.deepEqual(firstAction(m, "advisor-lead@kernel").kind, "talk", "the lead Core names, whatever its rig");
-  // A Hosted machine's lead (its hub seat is ws-<id>-lead) beside this machine's: the one with the newer activity wins.
+  // A network agent is never the first action, even a more recently active one: its address (pod-seat@rig@location) doesn't say whether
+  // it's a team's lead. (A Hosted machine's lead was known by its old network seat, ws-<id>-lead, which the network no longer has.)
   const model = { locations: [
     { key: "here", name: "VPS (Preview)", rows: [{ id: "dev-build@starter", name: "dev-build", rig: "starter", last: ago(120) }] },
     { key: "h:w1", name: "General team", rows: [{ id: "net:a1", name: "workshop-lead", net: true, hostedLead: true, last: ago(5) }] }] };
-  assert.deepEqual(firstAction(model, "dev-build@starter"), { kind: "talk", id: "net:a1", name: "workshop-lead", team: "General team", rig: false });
-  model.locations[0].rows[0].last = ago(1);
-  assert.equal(firstAction(model, "dev-build@starter").id, "dev-build@starter");
-  // A network agent that isn't a Hosted lead is never named, even with this machine's lead id.
+  assert.deepEqual(firstAction(model, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "starter", rig: true });
+  // A network agent is never named, even with this machine's lead id.
   assert.deepEqual(firstAction({ locations: [{ key: "internet", name: "Other agents", rows: [{ id: "net:x", name: "ana-chatgpt", net: true, last: ago(1) }] }] }, "net:x"), { kind: "add" });
 });
 

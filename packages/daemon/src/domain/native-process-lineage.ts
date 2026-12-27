@@ -768,11 +768,13 @@ export async function listNativeProcesses(options: { claudeLaunchPaths?: boolean
 }
 
 /** The same listing, but a failed enumeration rejects instead of reading as an empty table. A caller that shares or
- *  reuses one listing needs this: an empty array is a legitimate success, so it cannot also mean "failed". */
-export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string } = {}): Promise<NativeProcessRow[]> {
+ *  reuses one listing needs this: an empty array is a legitimate success, so it cannot also mean "failed".
+ *  `fresh` begins a new OS read instead of joining a table sample that started before this call. */
+export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string; fresh?: boolean } = {}): Promise<NativeProcessRow[]> {
   if (process.platform === "win32") return readWindowsProcessesStrict();
   // Copies: the table is shared with concurrent readers, and executable paths are added below.
-  const rows: NativeProcessRow[] = (await runAsyncSite("codex.runtime.list_processes", readProcessTable)).map((row) => ({ ...row }));
+  const rows: NativeProcessRow[] = (await runAsyncSite("codex.runtime.list_processes",
+    options.fresh ? () => readProcessTableCensusNow().then(census => census.rows) : readProcessTable)).map(row => ({ ...row }));
   // `claudeLaunchPaths`: the caller is proving a launch through a `#!` script, which needs the OS path of the
   // foreground path-named Claude too. `frozenExecutable`: the caller is proving a launch that froze that file (the
   // installer's symlink resolved to its versioned file), which needs the path only of a path-named Claude whose
@@ -1341,10 +1343,26 @@ export async function verifyClaudePaneRuntime(input: Parameters<typeof observeCl
   return second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second : null;
 }
 
+/** The pane's two observations each found one Claude process, but not the same one: it was replaced while it was read.
+ *  Unlike an unreadable start time, this is evidence that a status line written before the read can't be the current
+ *  process's. */
+export class ClaudeProcessReplacedError extends Error {
+  constructor() {
+    super("the pane's Claude process was replaced between its two observations");
+    this.name = "ClaudeProcessReplacedError";
+  }
+}
+
 /** The `ps` start time (lstart, local time) of the one stable Claude foreground
- * process. This makes no claim about its conversation token. */
+ * process. This makes no claim about its conversation token. Null when it can't be read; rejects with
+ * ClaudeProcessReplacedError when the two observations found two different Claude processes. */
 export async function observeClaudePaneStartedAt(input: Parameters<typeof observeClaudePaneRuntime>[0]): Promise<string | null> {
-  return (await verifyClaudePaneRuntime(input))?.process.startedAt ?? null;
+  const first = await observeClaudePaneRuntime(input);
+  if (!first) return null;
+  const second = await observeClaudePaneRuntime(input);
+  if (!second) return null;
+  if (nativeProcessEvidence(first).fingerprint !== nativeProcessEvidence(second).fingerprint) throw new ClaudeProcessReplacedError();
+  return mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second.process.startedAt ?? null : null;
 }
 
 /** A launcher shim that spawns (rather than execs) Claude or Codex leaves several

@@ -193,6 +193,13 @@ function managedBlockPattern(blockId: string): RegExp {
   return new RegExp(`${escapeRegex(MANAGED_BLOCK_START(blockId))}([\\s\\S]*?)${escapeRegex(MANAGED_BLOCK_END(blockId))}`, "g");
 }
 
+/** Each `blockId` block in either marker form (OpenRig's, or the legacy RIGGED form a person may have put back): teardown's own
+ *  match, so a person's edit is kept in either form (#5439). The writer's merge keeps managedBlockPattern. */
+function anyFormBlockPattern(blockId: string): RegExp {
+  const id = escapeRegex(blockId);
+  return new RegExp(`<!-- BEGIN (OpenRig|RIGGED) MANAGED BLOCK: ${id} -->([\\s\\S]*?)<!-- END \\1 MANAGED BLOCK: ${id} -->`, "g");
+}
+
 /** A block body without the writer's own framing: CRLF line endings become LF, and newlines at either end go. */
 export function frameManagedBlockBody(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
@@ -274,12 +281,14 @@ export interface ManagedBlockRemoval { changed: boolean; keptEdited: string[] }
 /**
  * Remove OpenRig's managed blocks from a guidance file. A block named in `writtenBodies` is removed only while its body is
  * still what OpenRig writes there; an edited one is kept, in place, and named in `keptEdited`. Blocks with no known body
- * are removed as before.
+ * are removed as before, unless `isEdited` says a person edited one since OpenRig wrote it (its write record): that one is
+ * kept and named too, as a start keeps it (decideManagedBlock).
  */
 export function removeManagedBlocksFromFile(
   fs: ManagedBlockCleanupFsOps,
   targetPath: string,
   writtenBodies: Readonly<Record<string, string>> = {},
+  isEdited?: (blockId: string, body: string) => boolean,
 ): ManagedBlockRemoval {
   if (!fs.exists(targetPath)) {
     return { changed: false, keptEdited: [] };
@@ -290,12 +299,23 @@ export function removeManagedBlocksFromFile(
   const kept: string[] = [];
   let working = original;
   for (const [id, body] of Object.entries(writtenBodies)) {
-    working = working.replace(managedBlockPattern(id), (whole: string, inner: string) => {
+    working = working.replace(anyFormBlockPattern(id), (whole: string, _form: string, inner: string) => {
       if (managedBlockBodyMatches(inner, body)) return whole;
       if (!keptEdited.includes(id)) keptEdited.push(id);
       kept.push(whole);
       return `\u0000openrig-kept-${kept.length - 1}\u0000`;
     });
+  }
+  if (isEdited) {
+    const ids = [...new Set([...working.matchAll(/<!-- BEGIN (?:OpenRig|RIGGED) MANAGED BLOCK: (.+?) -->/g)].map((m) => m[1]!))].filter((id) => !(id in writtenBodies));
+    for (const id of ids) {
+      working = working.replace(anyFormBlockPattern(id), (whole: string, _form: string, inner: string) => {
+        if (!isEdited(id, inner)) return whole;
+        if (!keptEdited.includes(id)) keptEdited.push(id);
+        kept.push(whole);
+        return `\u0000openrig-kept-${kept.length - 1}\u0000`;
+      });
+    }
   }
   // OpenRig's blocks and the newlines its writer adds come out exactly, so an unchanged file gets its bytes back; a file in
   // any other shape is cleaned and its blank lines normalized, as before.

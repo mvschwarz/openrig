@@ -74,7 +74,7 @@ describe("rig capture says when a pane is too small to show the prompt the seat 
   });
 });
 
-// `rig capture --readable`: read at a readable size, put its size back, then unset the temporary local window-size
+// `rig capture --readable`: read at a readable size, put its size back, then its own window-size (unset if it had none)
 // override so native clients size it under the inherited policy.
 describe("rig capture --readable reads a small seat, then gives its window back", () => {
   const dbs: Array<ReturnType<typeof createDb>> = [];
@@ -100,7 +100,7 @@ describe("rig capture --readable reads a small seat, then gives its window back"
   /** One fake window `@2`, the seat's current window: its own window-size and the pin record. Holder tokens read as H. */
   function fakeTmux(opts: { panes?: Array<{ width: number; height: number }>; own?: string | null | undefined; recorded?: string;
     read?: () => Promise<string | null>; screen?: () => string; recordWrite?: "fails" | "throws"; beforePanes?: () => Promise<void>;
-    onRecord?: () => void; sizeBackFails?: boolean } = {}) {
+    onRecord?: () => void; sizeBackFails?: boolean; giveBackFails?: boolean } = {}) {
     const calls: string[] = [];
     const window = { own: "own" in opts ? opts.own : null as string | null | undefined, recorded: opts.recorded ?? "" };
     const norm = (value: string) => value.replace(/\b\d+\.\d+\b/g, "H");
@@ -125,6 +125,7 @@ describe("rig capture --readable reads a small seat, then gives its window back"
         calls.push(`resize ${target} ${w}x${h}`); window.own = "manual"; return { ok: true };
       }),
       restoreWindowOption: vi.fn(async (target: string, option: string, value: string | null) => {
+        if (option === "window-size" && opts.giveBackFails) return { ok: false, code: "unavailable", message: "busy" };
         calls.push(`restore ${target} ${option}=${value}`);
         if (option === "window-size") window.own = value; else window.recorded = value ?? "";
         return { ok: true };
@@ -144,18 +145,29 @@ describe("rig capture --readable reads a small seat, then gives its window back"
   }
 
   it.each([
-    ["inherited sizing is unset again", null],
+    ["inherited sizing is inherited again", null],
     ["the window's own sizing is set again", "largest"],
-  ])("reads at 120x40, then puts back its size and resumes inherited sizing: %s", async (_, own) => {
+  ])("reads at 120x40, then puts back its size and its own window-size: %s", async (_, own) => {
     const { tmux, calls, window } = fakeTmux({ own });
     const result = await (await transportOver(tmux)).capture("review@rig", { readable: { width: 120, height: 40 } });
     expect(result).toMatchObject({ ok: true, content: "the whole prompt\n", readable: { resized: true, width: 120, height: 40, release: "given-back" } });
     expect(calls).toEqual([
       `set @2 @openrig-window-size-prior=${own ?? "inherit"} H`,
       "resize @2 120x40", "capture", "resize @2 18x12",
-      "restore @2 window-size=null", "restore @2 @openrig-window-size-prior=null",
+      `restore @2 window-size=${own}`, "restore @2 @openrig-window-size-prior=null",
     ]);
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(window).toEqual({ own, recorded: "" });
+  });
+
+  it("a give-back that fails after the read keeps the record, and the next readable capture gives the value back", async () => {
+    const first = fakeTmux({ own: "largest", giveBackFails: true });
+    const read = await (await transportOver(first.tmux)).capture("review@rig", { readable: { width: 120, height: 40 } });
+    expect(read).toMatchObject({ ok: true, readable: { resized: true, release: "failed" } });
+    expect(first.window.own).toBe("manual");
+    expect(norm(first.window.recorded)).toBe("largest H");
+    const next = fakeTmux({ own: "manual", recorded: first.window.recorded, panes: [{ width: 120, height: 40 }] });
+    await (await transportOver(next.tmux)).capture("review@rig", { readable: { width: 120, height: 40 } });
+    expect(next.window).toEqual({ own: "largest", recorded: "" });
   });
 
   it("a web terminal that opens during the read keeps its pin: the read leaves the size to it and drops only itself", async () => {
@@ -244,7 +256,7 @@ describe("rig capture --readable reads a small seat, then gives its window back"
   ])("a pin whose holders are gone (a crash) is taken over and given back: %s", async (_, panes) => {
     const { tmux, window } = fakeTmux({ own: "manual", recorded: `largest ${deadPid}.1`, panes });
     const result = await (await transportOver(tmux)).capture("review@rig", { readable: { width: 120, height: 40 } });
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(window).toEqual({ own: "largest", recorded: "" });
     expect(result.readable).toEqual(panes[0]!.width < 120
       ? { resized: true, width: 120, height: 40, release: "given-back" }
       : { resized: false, reason: "the pane is already 130x45; a pin left on its window was given back" });
@@ -342,7 +354,7 @@ describe("rig capture --readable reads a small seat, then gives its window back"
 
       await tmux(["set-option", "-w", "-t", "=review@rig:", "window-size", "largest"]);
       expect((await transport.capture("review@rig", { readable: { width: 120, height: 40 } })).readable).toMatchObject({ resized: true });
-      expect(await own("=review@rig:")).toBe("");
+      expect(await own("=review@rig:")).toBe("largest");
 
       await tmux(["set-option", "-w", "-t", "=review@rig:", "window-size", "manual"]);
       expect((await transport.capture("review@rig", { readable: { width: 120, height: 40 } })).readable).toMatchObject({ resized: false });
@@ -381,7 +393,7 @@ describe("rig capture --readable reads a small seat, then gives its window back"
       expect(await own("=review@rig:")).toBe("manual");
       expect((await transport.capture("review@rig", { readable: { width: 120, height: 40 } })).readable)
         .toEqual({ resized: false, reason: "the pane is already 120x40; a pin left on its window was given back" });
-      expect(await own("=review@rig:")).toBe("");
+      expect(await own("=review@rig:")).toBe("largest");
       expect(await tmux(["show-options", "-q", "-w", "-v", "-t", "=review@rig:", "@openrig-window-size-prior"])).toBe("");
     } finally {
       await tmux(["kill-server"]).catch(() => {});

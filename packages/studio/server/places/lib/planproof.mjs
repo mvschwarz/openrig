@@ -694,7 +694,8 @@ export function derive(spec, proof, items, ctx = {}, joined = null) {
   else if (ctx.orderConflict) stage = { key: "unknown", why: ctx.orderConflict };
   else if (unknownRows.length) stage = { key: "unknown", why: unknownRows.map((r) => r.why).join(" ") };
   else if (ctx.identityWhy) stage = { key: "unknown", why: ctx.identityWhy };   // any identity doubt, never Done
-  else if (unapplied.length) stage = { key: "unknown", why: `Can't count yet: ${unapplied.join(", ")} changed, and ${unapplied.length === 1 ? "its proof isn't" : "their proof isn't"} tied to the new wording.` };
+  // reason: a code for what Studio's pages tell apart (Work's Proven column reads "Changed" from it), so rewording the why changes nothing.
+  else if (unapplied.length) stage = { key: "unknown", reason: "changed", why: `Can't count yet: ${unapplied.join(", ")} changed, and ${unapplied.length === 1 ? "its proof isn't" : "their proof isn't"} tied to the new wording.` };
   // A labelling gap in the work join doesn't override a known proof count: when every requirement's proof is known and applicable, the
   // headline is the count, even if a bound work row lacks its project tag; the gap is stated separately and smaller. Done stays
   // unestablished, but the STAGE doesn't read Not known for this alone. So a slice whose recorded proof would make it Done, with unlabelled rows tagged to it, rests at its last step

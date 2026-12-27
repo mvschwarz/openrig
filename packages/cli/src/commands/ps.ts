@@ -75,6 +75,8 @@ export interface NodeEntry {
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
   standbyStopped?: true;
+  keepAlive?: boolean;
+  keepAliveIncident?: { attempts: number; exhausted: boolean; lastError: string | null; lastAttemptAt: string | null };
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
   restoreOutcome: string;
   /** The conversation outcome restore or handover recorded for the current occupant: `resumed` when a restore's resume
@@ -126,6 +128,8 @@ export interface NodeEntry {
   heldReason?: string | null;
   /** #2456: the required startup files this occupant's handover started it without. */
   startedWithoutRequired?: string[];
+  /** OpenRig's own paste standing unsubmitted in the seat's input ("input holds OpenRig's unsubmitted message <id> since <T>"). */
+  inputHolds?: string;
   agentActivity?: {
     state: "running" | "needs_input" | "idle" | "unknown";
     reason: string;
@@ -137,6 +141,9 @@ export interface NodeEntry {
     stale?: boolean;
     fallback?: boolean;
   };
+  /** A Claude seat's newest finished turn that no later sign-in failure followed (#5275); kept while the seat idles. Missing on
+   *  an older daemon and for other runtimes. */
+  finishedTurnAt?: string | null;
   statusLineDecision?: { decision: "kept_custom"; layer?: "user" | "project" | "local" | "--settings"; collectorAdded: false }
     | { decision: "collector_added"; collectorAdded: true }
     | { decision: "unknown"; reason: string; collectorAdded: false };
@@ -259,6 +266,8 @@ const ALLOWED_NODE_FIELDS = new Set([
   "sessionStatus",
   "intentionallyStopped",
   "standbyStopped",
+  "keepAlive",
+  "keepAliveIncident",
   "startupStatus",
   "restoreOutcome",
   "oriented",
@@ -282,6 +291,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "statusLineDecision",
   "heldReason",
   "startedWithoutRequired",
+  "inputHolds",
   "storedSessionStatus",
   "identityVerdict",
   "agentSummary",
@@ -870,6 +880,12 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
+    if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
+    if (n.keepAliveIncident) {
+      const { attempts, exhausted, lastAttemptAt } = n.keepAliveIncident;
+      // Full/selected JSON retains the daemon error; compact output avoids adding diagnostic text.
+      compact.keepAliveIncident = { attempts, exhausted, lastAttemptAt };
+    }
     // #3513: only a served observation; its time says when it was last seen.
     if (n.remoteControl) compact.remoteControl = { sessionId: n.remoteControl.sessionId, observedAt: n.remoteControl.observedAt };
     // The served identity evidence (verdict, reason, observation time) and the registry's recorded
@@ -886,6 +902,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
+    if (n.inputHolds) compact.inputHolds = n.inputHolds;
     if (keepDiagnostics && n.latestError) {
       compact.latestError = n.latestError;
     }
@@ -1108,7 +1125,7 @@ intentionallyStopped, standbyStopped, startupStatus, restoreOutcome, lifecycleSt
 resumeCommand, resumeCommandLabel, latestError, terminalActive, hasAssignedWork,
 assignedWorkCount, pendingWorkCount, inProgressWorkCount, blockedWorkCount,
 agentActivity, activityState, needsAttention, arbitratedNeedsInput, needsInputEvidence,
-contextUsage, heldReason, startedWithoutRequired, storedSessionStatus, identityVerdict.
+contextUsage, heldReason, startedWithoutRequired, inputHolds, storedSessionStatus, identityVerdict.
 
 --host runs on a remote host declared in ~/.openrig/hosts.yaml (no current-rig
 default applied; the remote host's rigs are shown).
@@ -1486,6 +1503,8 @@ async function handleNodes(
   requestOptions?: Parameters<DaemonClient["get"]>[1],
   scopedToSessionRig?: boolean,
   backgroundWork?: DaemonStatus["backgroundWork"],
+  /** The registered host these nodes come from, when it isn't this machine's daemon. */
+  remoteHost?: string,
 ): Promise<void> {
   const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestOptions);
   if (classifyHttpFailedStep(rigRes.status) !== "none") {
@@ -1504,7 +1523,13 @@ async function handleNodes(
   // per-node tmux capture) — `rig ps --nodes` gets snapshot-based activity. Pass
   // ?full=true only when the operator asks for --full, which opts into the
   // per-node pane-heuristic (freshest needs_input) at the fan-out's cost.
-  const nodesQuery = opts.full ? "?full=true" : "";
+  // --json --fields without modelObservation never reads the model observation, so the daemon is told to skip it
+  // (the largest part of a nodes read). Every other call asks for it, as before.
+  const nodesParams = [
+    ...(opts.full ? ["full=true"] : []),
+    ...(opts.json && fields && !fields.includes("modelObservation") ? ["model=false"] : []),
+  ];
+  const nodesQuery = nodesParams.length > 0 ? `?${nodesParams.join("&")}` : "";
   const allNodes: NodeEntry[] = [];
   // A rig whose seats couldn't be read is a partial result, not an empty rig: it exits 3 (as a failed host does
   // for --all-hosts) and --json names it, so a script doesn't read the rest as the whole fleet.
@@ -1535,7 +1560,11 @@ async function handleNodes(
   }
   if (skippedRigs.length > 0) process.exitCode = 3;
 
-  let narrowed = allNodes;
+  // #5275: a kernel Claude seat whose sign-in failed while the kernel's sign-in is unconfirmed shows that failure and its fresh
+  // launch, not a recorded startup error that says to continue it, in every view below (--json included).
+  const { withKernelSignInRecovery } = await import("../seat-attention.js");
+  const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions, remoteHost);
+  let narrowed = signIn.nodes;
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
   if (opts.session) narrowed = narrowed.filter((n) => n.canonicalSessionName === opts.session);
 
@@ -1686,6 +1715,7 @@ async function handleNodes(
         n.restoreOutcome,
         missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
+          : n.inputHolds ? truncate(n.inputHolds, 30)
           : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
@@ -1729,7 +1759,8 @@ async function handleNodes(
   }
   // Keep an actionable startup continuation outside the table's clipped cells.
   for (const n of humanList as NodeEntry[]) {
-    if (n.startupStatus === "attention_required" && n.latestError?.includes("rig seat continue ")) {
+    if (n.startupStatus === "attention_required"
+      && (n.latestError?.includes("rig seat continue ") || signIn.signedOut.has(n.canonicalSessionName ?? ""))) {
       console.log(`Startup details (${n.canonicalSessionName ?? n.logicalId}): ${n.latestError}`);
     }
   }
@@ -1958,7 +1989,7 @@ async function runHttpPs(
       return;
     }
     if (opts.nodes) {
-      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect });
+      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect }, undefined, undefined, host.id);
       return;
     }
 
@@ -2136,7 +2167,10 @@ async function runFanOutPs(
             rigName: n.rigName ?? parentRigName,
           })));
         }
-        return { host: id, ok: true, failedStep: "none", data: nodes };
+        // #5275: a host's kernel seat whose sign-in failed reads as rig ps shows it on that host, from that host's kernel status, and
+        // its recovery says to run it on that host.
+        const { withKernelSignInRecovery } = await import("../seat-attention.js");
+        return { host: id, ok: true, failedStep: "none", data: (await withKernelSignInRecovery(client, nodes, { headers, redirect }, id)).nodes };
       } catch (err) {
         return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
       }

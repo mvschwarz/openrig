@@ -20,6 +20,7 @@ import { makeSeatPoolPolicy, planSeatPool, SEAT_POOL_OWNED_EVALUATIONS, seatPool
 import { reconcileSeatPoolNode, resolveSeatPoolModel, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
 import { makeSeatPoolExecutor, readSeatPoolState, seatPoolQueueEffects, type SeatPoolExecutorDeps } from "../src/domain/seat-pool-executor.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
+import { readSendOutcome } from "../src/domain/connection-contract.js";
 import type { SeatPoolDispatchGuardInput, SeatPoolDispatchGuardVerdict } from "../src/domain/seat-pool-dispatch-guard.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import * as poolExecutor from "../src/domain/seat-pool-executor.js";
@@ -901,20 +902,20 @@ describe("seat-pool dispatch: a handover's release restarts the waiting clock (#
 describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () => {
   type World = ReturnType<typeof poolWorld>;
 
+  type Past = { sent?: WatchdogHistoryEntry; told?: string[][]; generation?: string; history?: WatchdogHistoryLog };
   /** The parked-owner consumer as the daemon composes it, the model seat parked holding its open rows, with the pool's
-   *  dispatch window read from this world. `past.sent` is the last reminder typed and sent to `gen-1`, and `past.told`
-   *  collects the rows each escalation names. */
-  const remind = async (w: World, m: Model, seat = m.session,
-    past: { sent?: WatchdogHistoryEntry; told?: string[][]; generation?: string } = {}) => {
+   *  dispatch window read from this world. `past.sent` is the last reminder typed and sent to `gen-1` (`past.history`: the
+   *  log to read it from instead), and `past.told` collects the rows each escalation names. */
+  const reminderPolicy = (w: World, m: Model, seat = m.session, past: Past = {}) => {
     const open = () => w.queue.listOpenObligations(seat, 100);
-    const policy = makeParkedOwnerConsumerPolicy({
+    return makeParkedOwnerConsumerPolicy({
       diagnoseRig: () => ({ seats: [{
         sessionName: seat,
         parked: true,
         activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null } },
         obligations: { items: open().map((r) => ({ qitemId: r.qitemId, state: r.state, summary: null })), held: [] },
       }] }),
-      history: {
+      history: past.history ?? {
         listForJob: () => (past.sent ? [past.sent] : []), countForJob: () => 0,
         latestAcceptedSendTo: (_job, target, generation) => past.sent?.deliveryTargetSession === target
           && past.sent.evaluationNotes?.["occupantGeneration"] === generation ? past.sent : null,
@@ -938,12 +939,14 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
       now: () => w.clock.now.getTime(),
       escalateUnclaimed: async ({ qitemIds }) => { past.told?.push([...qitemIds].sort()); return ["lead@pool-rig"]; },
     } as Parameters<typeof makeParkedOwnerConsumerPolicy>[0]);
+  };
+  const remind = async (w: World, m: Model, seat = m.session, past: Past = {}) => {
     const job = {
       jobId: "job-parked-owner", policy: PARKED_OWNER_POLICY_NAME, target: { session: makeRigAnchor(m.rigName) }, intervalSeconds: 120,
       activeWakeIntervalSeconds: null, scanIntervalSeconds: null, context: {}, lastEvaluationAt: null, lastFireAt: null,
       registeredBySession: "daemon@kernel", registeredAt: "2026-11-18T09:00:00.000Z",
     } as PolicyJob;
-    const result = await policy.evaluate(job);
+    const result = await reminderPolicy(w, m, seat, past).evaluate(job);
     return {
       action: result.action,
       named: result.action === "send" ? (result.notes as { obligations?: string[] }).obligations : undefined,
@@ -1544,6 +1547,42 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
       w.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND actor_session = ?").run(w.clock.now.toISOString(), q, FALLBACK_ACTOR);
       w.clock.now = new Date(w.clock.now.getTime() + 30_000);
       expect(await remind(w, m, m.session, { sent })).toEqual(LEFT_OUT(m));
+    } finally {
+      w.db.close();
+    }
+  });
+
+  // The engine keeps an attempt whose recipient couldn't be resolved before any input (#5449) in the reminder's history.
+  it("An attempt that never reached the model seat isn't its last reminder: the row it named is the pool's again when the free agent goes to work, until a reminder is sent.", async () => {
+    const w = poolWorld();
+    try {
+      const { m, s1, q, windowEnd } = await givenBack(w);
+      let reaches = false;
+      const engine = new WatchdogPolicyEngine({
+        jobsRepo: w.jobsRepo, historyLog: w.history, eventBus: w.bus, now: () => w.clock.now, resolveTargetGeneration: () => "gen-1",
+        additionalPolicies: [reminderPolicy(w, m, m.session, { history: w.history })],
+        deliver: async () => reaches ? { status: "ok", fact: readSendOutcome({ ok: true }, "submitted") }
+          : { status: "failed", inputPhase: "not_reached", recipientUnresolved: true, error: "recipient unresolved" },
+      });
+      const job = w.jobsRepo.register({ policy: PARKED_OWNER_POLICY_NAME, targetSession: makeRigAnchor(m.rigName),
+        intervalSeconds: 120, registeredBySession: "daemon@kernel", specYaml: "interval_seconds: 120\n" });
+      const scan = async (minutes: number) => {
+        at(w, q, windowEnd + minutes * 60);
+        return engine.evaluate(w.jobsRepo.getByIdOrThrow(job.jobId));
+      };
+      const leftOut = { action: "skip", notes: { skippedSeats: [{ seat: m.session, why: "pool-dispatch-window" }] } };
+
+      expect((await scan(0)).history).toMatchObject({ outcome: "failed", evaluationNotes: {
+        obligations: [q], occupantGeneration: "gen-1", deliveryInputPhase: "not_reached", deliveryRecipientUnresolved: true } });
+      w.working(s1);
+      expect((await scan(2)).outcome).toMatchObject(leftOut);
+
+      // the agent is free again, and this time the reminder is typed and sent: the row stays the model's
+      w.idle(s1);
+      reaches = true;
+      expect((await scan(4)).history).toMatchObject({ outcome: "sent", evaluationNotes: { obligations: [q] } });
+      w.working(s1);
+      expect((await scan(6)).outcome).toMatchObject({ action: "skip", notes: { skippedSeats: [{ why: "unchanged-since-last-wake" }] } });
     } finally {
       w.db.close();
     }

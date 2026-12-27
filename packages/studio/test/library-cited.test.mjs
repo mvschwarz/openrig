@@ -130,7 +130,7 @@ test("the chats offer stands only while Core lists no network binding; any bindi
     const lib = (b) => read(q, b).then((x) => x.library ?? x.mission.library);
     assert.equal((await lib({ status: 200, body: { bindings: [], installations: [] } })).offerChats, true, `${q}: no binding`);
     assert.equal((await lib({ status: 200, body: [] })).offerChats, true, `${q}: an empty list`);
-    assert.equal("offerChats" in (await lib({ status: 200, body: { bindings: [{ id: "b1", state: "revoked", hubSeat: "x@n-net" }] } })), false, `${q}: a binding, in any state`);
+    assert.equal("offerChats" in (await lib({ status: 200, body: { bindings: [{ id: "b1", state: "revoked", hubSeat: "x-lead@team@host-1a2b3c4d", networkId: "net7f3a9c" }] } })), false, `${q}: a binding, in any state`);
     assert.equal("offerChats" in (await lib({ status: 503, body: null })), false, `${q}: a failed read`);
     assert.equal("offerChats" in (await lib({ status: 200, body: { error: "odd" } })), false, `${q}: an answer that isn't a list`);
   }

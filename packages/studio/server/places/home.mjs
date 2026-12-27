@@ -135,7 +135,7 @@ async function piece(req, res, { json, cfg, daemon, viewer, args }, date, kind, 
   const olderOne = kind === "front-page" ? older?.front : kind === "journal" ? older?.journals.get(slug) : older?.posts.get(slug);
   if (wantOlder || (slot && slot.source === "older")) {
     if (!olderOne) return json(res, 404, { ok: false, why: NOT_HERE });
-    const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName });
+    const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netAddress: args?.netAddress });
     const w = await servedWaiting(c, daemon, cfg);
     const e = olderOne.edition ?? null, dg = olderOne.digest ?? null;
     await resolveMentions(e?.sections ? e : null, c, daemon, w, cfg, dg ? dg.lines.map((l) => l.links) : []);

@@ -45,11 +45,11 @@ function makeApp(db: Database.Database, registry: HostRegistry, bindings: Record
   return app;
 }
 
-function create(app: Hono, hostId: string) {
+function create(app: Hono, hostId: string, extra: Record<string, unknown> = {}) {
   return app.request("/api/queue/create", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@build" },
-    body: JSON.stringify({ sourceSession: "lead@build", destinationSession: "lead@delivery", body: "work", hostId, nudge: false }),
+    body: JSON.stringify({ sourceSession: "lead@build", destinationSession: "lead@delivery", body: "work", hostId, nudge: false, ...extra }),
   });
 }
 
@@ -80,10 +80,21 @@ describe("#1642: queue forwards accept an eligible learned self-id from the daem
     expect(rows(db)).toBe(0);
   });
 
-  it("a registry id outranks a binding for the same token", async () => {
+  it("a registry id outranks a binding for the same --host token", async () => {
     const registry: HostRegistry = { hosts: [{ id: TOKEN, transport: "http", url: "http://vm-a:7433" }, { id: "vm-b", transport: "http", url: URL_B }] };
+    await create(makeApp(db, registry, { "vm-b": bound() }, forwarded), TOKEN, { hostExplicit: true });
+    // An older CLI's --host sends no hostExplicit at all, and is --host too. Red before: read as a location, it went to vm-b.
     await create(makeApp(db, registry, { "vm-b": bound() }, forwarded), TOKEN);
-    expect(forwarded).toEqual(["http://vm-a:7433/api/queue/create"]);
+    expect(forwarded).toEqual(["http://vm-a:7433/api/queue/create", "http://vm-a:7433/api/queue/create"]);
+  });
+
+  // A destination's location is a machine id (0.8.2), which this version's CLI says with hostExplicit false: the machine
+  // whose known id it is goes before another entry's alias that spells the same word. --host above still resolves its token
+  // alias-first.
+  it("a destination's location reaches the machine whose learned id it is, before a registry id that spells it", async () => {
+    const registry: HostRegistry = { hosts: [{ id: TOKEN, transport: "http", url: "http://vm-a:7433" }, { id: "vm-b", transport: "http", url: URL_B }] };
+    await create(makeApp(db, registry, { "vm-b": bound() }, forwarded), TOKEN, { hostExplicit: false });
+    expect(forwarded).toEqual([`${URL_B}/api/queue/create`]);
   });
 
   it("a declared hostId outranks a binding for the same token", async () => {

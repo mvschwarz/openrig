@@ -16,7 +16,9 @@ test("a proven seat off the roster reads by its name; a claim, no provenance, or
   for (const p of ["transport:v1", "relay:v1", "principal:v1"]) assert.equal(actorWords(hermes, p), "hermes", p);
   assert.equal(actorWords(hermes, "claimed:v1"), "someone", "a name claimed in the request body isn't proof");
   assert.equal(actorWords(hermes, null), "someone", "no provenance");
-  assert.equal(actorWords(classify("cus-example0000001-northwind-research@n-cus-example0000001"), "transport:v1"), "someone", "a hub address never becomes a name");
+  assert.equal(actorWords(classify("cus-example0000001-northwind-research@northwind"), "transport:v1"), "someone", "an account id never becomes a name");
+  assert.equal(actorWords(classify("research-lead@northwind@host-1a2b3c4d"), "transport:v1"), "someone", "nor does a whole network address here");
+  assert.equal(actorWords(classify("helper@n-team"), "transport:v1"), "helper", "the old flat hub seat is gone: a rig named n-… is an ordinary rig");
   assert.equal(actorWords(classify("odd address"), "transport:v1"), "someone");
   // Rostered agents and people are unchanged.
   assert.equal(actorWords(classify("workshop-review@nwx", { agents: new Set(["workshop-review@nwx"]) }), "transport:v1"), "workshop-review");

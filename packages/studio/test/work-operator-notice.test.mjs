@@ -19,6 +19,16 @@ test("Core's notices: tagged (any wording), and the older untagged ones by the o
   assert.equal(workBookkeeping(row({ summary: MOVED })), "operator-notice", "untagged: the Studio line to the operator");
 });
 
+test("a connected seat's standing instructions for its network, from OpenRig, are its own to read, not work: every marker agreeing", () => {
+  const notice = (/** @type {any} */ over) => ({ qitemId: "qitem-network-instructions-0123456789abcdef-89abcdef", state: "pending", sourceSession: "daemon@kernel",
+    destinationSession: "dev-lead@team", tags: ["openrig-notice:network-instructions", "network-binding:netb-00000000000000000001"],
+    summary: "OpenRig: your standing instructions for the network Acme (acme)", ...over });
+  assert.equal(workBookkeeping(notice({})), "network-instructions");
+  assert.equal(workBookkeeping(notice({ sourceSession: "dev-build@team" })), null, "not from daemon@kernel");
+  assert.equal(workBookkeeping(notice({ tags: [] })), null, "untagged");
+  assert.equal(workBookkeeping(notice({ qitemId: "qitem-network-instructions-0123" })), null, "an id of another shape");
+});
+
 test("what stays work: another line, another sender, another destination, another tag", () => {
   assert.equal(workBookkeeping(row({ summary: "Please restart the network module." })), null, "a real request from daemon@kernel to the operator");
   for (const from of ["maya@external", "dev-build@team"]) assert.equal(workBookkeeping(row({ sourceSession: from })), null, `the same line from ${from}`);

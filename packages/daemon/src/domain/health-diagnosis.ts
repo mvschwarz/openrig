@@ -248,16 +248,18 @@ export class HealthDiagnosisService {
   async notify(qitemId: string, actor: string, identityProvenance: string | null = null) {
     return this.notifyOccurrence(qitemId, actor, identityProvenance, false);
   }
+  private humanAdmits(diagnosis: ReturnType<HealthDiagnosisService["show"]>, human: { conditions: readonly string[] }): boolean {
+    return (human.conditions.includes("critical") && diagnosis.finding.severity === "critical" && diagnosis.finding.status === "active")
+      || (human.conditions.includes("established pathology") && diagnosis.disposition?.verdict === "established pathology")
+      || (human.conditions.includes("confirmed ceremony") && diagnosis.finding.status === "active" && diagnosis.finding.ceremony?.stage === "confirmed");
+  }
   private async notifyOccurrence(qitemId: string, actor: string, identityProvenance: string | null, automatic: boolean) {
     const diagnosis = automatic ? this.show(qitemId) : this.requireOwner(qitemId, actor);
     if (diagnosis.finding.category === "process" && diagnosis.finding.operatingPosture?.posture !== "delegated") throw new Error("health_process_posture_does_not_admit");
     if (automatic && diagnosis.row.destinationSession !== this.deps.policy.read().policy.diagnosis.owner) throw new Error("health_diagnosis_owner_required");
     if (diagnosis.finding.ceremony && (diagnosis.finding.status !== "active" || diagnosis.finding.ceremony.stage !== "confirmed")) throw new Error("health_human_requires_confirmed_active_episode");
     const { human } = this.deps.policy.read().policy;
-    const allowed = (human.conditions.includes("critical") && diagnosis.finding.severity === "critical" && diagnosis.finding.status === "active")
-      || (human.conditions.includes("established pathology") && diagnosis.disposition?.verdict === "established pathology")
-      || (human.conditions.includes("confirmed ceremony") && diagnosis.finding.status === "active" && diagnosis.finding.ceremony?.stage === "confirmed");
-    if (!human.address || !allowed) throw new Error("health_human_policy_does_not_admit");
+    if (!human.address || !this.humanAdmits(diagnosis, human)) throw new Error("health_human_policy_does_not_admit");
     const id = `qitem-health-human-${diagnosis.packet.finding.id}`;
     const existing = this.deps.queue.getById(id);
     if (existing) return { qitemId: existing.qitemId, deliveryOutcome: existing.deliveryOutcome ?? "pending", nextInspection: `rig queue transitions ${id}` };
@@ -270,11 +272,12 @@ export class HealthDiagnosisService {
     if (automatic && current.row.destinationSession !== this.deps.policy.read().policy.diagnosis.owner) throw new Error("health_diagnosis_owner_required");
     if (current.finding.ceremony && (current.finding.status !== "active" || current.finding.ceremony.stage !== "confirmed")) throw new Error("health_human_requires_confirmed_active_episode");
     if (healthHash(this.deps.policy.read().policy.human) !== healthHash(human)) throw new Error("health_human_policy_changed");
+    if (!this.humanAdmits(current, human)) throw new Error("health_human_policy_does_not_admit");
     const row = this.deps.queue.getById(id) ?? await this.deps.queue.create({ qitemId: id, sourceSession: actor, destinationSession: human.address, identityProvenance, wakeTrigger: "openrig",
       // Already selected by the health policy as something the person must hear about: an alert.
       humanAlert: true,
-      body: JSON.stringify({ diagnosis: qitemId, finding: diagnosis.finding, disposition: diagnosis.disposition }, null, 2),
-      summary: `System Health: ${diagnosis.finding.summary}`, evidenceRef: qitemId, tags: ["health-human", diagnosis.finding.id] });
+      body: JSON.stringify({ diagnosis: qitemId, finding: current.finding, disposition: current.disposition }, null, 2),
+      summary: `System Health: ${current.finding.summary}`, evidenceRef: qitemId, tags: ["health-human", diagnosis.finding.id] });
     return { qitemId: row.qitemId, deliveryOutcome: row.deliveryOutcome ?? "pending", nextInspection: `rig queue transitions ${row.qitemId}` };
   }
 }
