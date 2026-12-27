@@ -188,8 +188,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const saved = !now ? SWORDS.savedUnread : r.restart ? SWORDS.savedRestart : SWORDS.saved;
         if (newer) keep(`${saved} ${SWORDS.newerUnsent}`);
         else { st.said = { key, text: saved }; st.open = null; st.draft = null; }
-      } else if (sent && now && (what === "reset" || asText(now.value) === value)) {
-        // Not confirmed, but OpenRig reads the sent value now (or reads it at all, after a reset): closed on that, unless newer text waits.
+      } else if (sent && now && (what === "reset" ? now.source !== "file" : asText(now.value) === value)) {
+        // Not confirmed, but OpenRig reads the sent value now (after a reset: the override is gone from the file): closed on that, unless
+        // newer text waits. A reset whose override is still in the file keeps the editor and its Reset (CodeRabbit on #5651).
         if (newer) keep(`${SWORDS.unconfirmed} ${SWORDS.newerUnsent}`);
         else { st.said = { key, text: SWORDS.unconfirmed, bad: true }; st.open = null; st.draft = null; }
       } else {
