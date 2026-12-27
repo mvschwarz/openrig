@@ -2,7 +2,10 @@
 // Links in an agent's terminal open in a new tab (xterm's web-links addon, vendored beside xterm). With a mouse, Cmd-click on a Mac and
 // Ctrl-click elsewhere, as in a desktop terminal, so a plain click still selects text or focuses the terminal; hovering a link says so. On a
 // touch screen a tap opens it, with no hint. Only http and https open, never with this page as the opener.
-import { TOUCH_MEDIA } from "./term-keys.mjs";
+
+/** A touch screen as the primary pointer (a phone, a tablet): only there does a plain tap open a link. Not "no hover": a computer with no
+ *  pointing device reported (a headless or remote browser) matches that too, and there a plain click must still only select. */
+export const LINK_TOUCH_MEDIA = "(pointer: coarse)";
 
 export const LINK_WORDS = Object.freeze({ mac: "Cmd-click to open", other: "Ctrl-click to open" });
 
@@ -22,7 +25,7 @@ export const safeLink = (uri) => {
 /** Loads the links addon into `term`. -> the addon (disposed with the terminal).
  *  @param {any} term @param {any} Addon the addon's class
  *  @param {{ mac?: boolean, touch?: boolean, open?: (url: string) => void }} [opts] */
-export function wireLinks(term, Addon, { mac = isMacLike(), touch = !!globalThis.matchMedia?.(TOUCH_MEDIA)?.matches, open = (url) => { globalThis.open?.(url, "_blank", "noopener,noreferrer"); } } = {}) {
+export function wireLinks(term, Addon, { mac = isMacLike(), touch = !!globalThis.matchMedia?.(LINK_TOUCH_MEDIA)?.matches, open = (url) => { globalThis.open?.(url, "_blank", "noopener,noreferrer"); } } = {}) {
   const hint = touch ? "" : mac ? LINK_WORDS.mac : LINK_WORDS.other;
   const addon = new Addon(
     (/** @type {MouseEvent} */ e, /** @type {string} */ uri) => {

@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { LINK_WORDS, isMacLike, linkOpens, safeLink, wireLinks } from "../web/places/agents/term-links.mjs";
+import { LINK_WORDS, LINK_TOUCH_MEDIA, isMacLike, linkOpens, safeLink, wireLinks } from "../web/places/agents/term-links.mjs";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 
@@ -73,6 +73,7 @@ test("wired elsewhere the hint says Ctrl-click; on a touch screen there's no hin
 test("the words, and the Terminal tab loads the vendored addon and wires it", () => {
   assert.equal(LINK_WORDS.mac, "Cmd-click to open");
   assert.equal(LINK_WORDS.other, "Ctrl-click to open");
+  assert.equal(LINK_TOUCH_MEDIA, "(pointer: coarse)", "a coarse primary pointer, never just 'no hover' (a headless or remote computer)");
   const page = read("web/places/agents/index.mjs");
   assert.match(page, /\/shell\/vendor\/xterm\/addon-web-links\.js/);
   assert.match(page, /wireLinks\(term, /);
