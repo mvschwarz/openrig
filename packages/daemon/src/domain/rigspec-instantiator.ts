@@ -199,6 +199,7 @@ export class RigInstantiator {
     const allFailed = nodeResults.every((n) => n.status === "failed");
     if (allFailed && nodeResults.length > 0) {
       const cleanup = async () => {
+        this.rigRepo.prepareNodeRemoval(Object.values(nodeIdMap));
         if (this.tmuxAdapter) {
           for (const sessionName of launchedSessionNames) {
             const stopped = await this.tmuxAdapter.killSession(sessionName);
@@ -2074,6 +2075,7 @@ export class PodRigInstantiator {
     if (allTerminal) {
       let serviceCleanupError: string | undefined;
       const cleanup = async () => {
+        this.deps.rigRepo.prepareNodeRemoval(Object.values(nodeIdMap));
         if (this.deps.tmuxAdapter) {
           for (const sessionName of launchedSessionNames) {
             if (this.deps.tmuxAdapter.probeSession) {

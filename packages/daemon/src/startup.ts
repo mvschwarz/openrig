@@ -1002,6 +1002,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     createFolder: (dir: string) => { fs.mkdirSync(dir, { recursive: true }); },
   });
 
+  rigRepo.recoverSeatRename = nodeId => nodeLauncher.finishPendingSeatRename(nodeId);
   const snapshotRepo = new SnapshotRepository(db);
   const checkpointStore = new CheckpointStore(db);
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });

@@ -12,6 +12,9 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { clearAllTranscriptRotationsForTest } from "../src/domain/transcript-rotation.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { RigLifecycleService } from "../src/domain/rig-lifecycle-service.js";
+import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
+import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
@@ -63,6 +66,7 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     tmux.deliveryGuard = guard;
     vi.spyOn(tmux, "probeSession").mockResolvedValue({ state: "absent" });
     vi.spyOn(tmux, "hasSession").mockResolvedValue(false);
+    vi.spyOn(tmux, "killSession").mockResolvedValue({ ok: true });
     vi.spyOn(tmux, "createSession").mockResolvedValue({ ok: true });
     vi.spyOn(tmux, "listSessions").mockResolvedValue([]);
     vi.spyOn(tmux, "getPanePid").mockResolvedValue(1234);
@@ -107,11 +111,113 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
     const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, transcriptStore,
       ...(nativeFiles ? { onSeatRenameBeforeMove: beforeMove } : {}), listProcesses: async () => [] });
+    rigRepo.recoverSeatRename = nodeId => nodeLauncher.finishPendingSeatRename(nodeId);
+    const lifecycle = new RigLifecycleService({ db, rigRepo, sessionRegistry, eventBus, queueRepo: queue,
+      discoveryRepo: new DiscoveryRepository(db), tmuxAdapter: tmux });
+    const teardown = new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, snapshotCapture });
     const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
       checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume, codexResume, transcriptStore, listProcesses: async () => [] });
     return { rig, node, session, resumeType, snapshot, snapshotRepo, sessionRegistry, rigRepo, restore, resume, tmux, adapter, tree, snapshotCapture,
-      nodeLauncher, preparation, oldName, newName, transcriptRoot, guard };
+      nodeLauncher, preparation, oldName, newName, transcriptRoot, guard, lifecycle, teardown, queue };
   }
+
+  it("pod recovery checks every member before killing, deleting or rerouting the first member", async () => {
+    const f = await setup("codex", true, true);
+    mkdirSync(f.tree("build-worker"));
+    writeFileSync(join(f.tree("build-worker"), "RECAP.md"), "conflict\n");
+    const pod = new PodRepository(db).getPodByNamespace(f.rig.id, "build")!;
+    const first = f.rigRepo.addNode(f.rig.id, "build.alpha", { podId: pod.id, runtime: "codex" });
+    const firstSession = f.sessionRegistry.registerSession(first.id, "build-alpha@rename-test");
+    f.sessionRegistry.updateStatus(firstSession.id, "running");
+    const rescue = f.rigRepo.addNode(f.rig.id, "dev.rescue", { runtime: "codex" });
+    const rescueSession = f.sessionRegistry.registerSession(rescue.id, "dev-rescue@rename-test");
+    f.sessionRegistry.updateStatus(rescueSession.id, "running");
+    vi.mocked(f.tmux.hasSession).mockResolvedValue(true);
+    const work = await f.queue.create({ sourceSession: rescueSession.sessionName, destinationSession: firstSession.sessionName, body: "preserve the original owner", nudge: false });
+    const result = await f.lifecycle.shrinkPod(f.rig.id, "build", { fallbackDestination: rescueSession.sessionName });
+    expect(result).toMatchObject({ ok: false, code: "seat_path_move_pending", error: expect.stringContaining("--rename-id") });
+    expect(f.tmux.killSession).not.toHaveBeenCalled();
+    expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id)).toEqual(expect.arrayContaining([first.id, f.node.id]));
+    expect(f.queue.getById(work.qitemId)?.destinationSession).toBe(firstSession.sessionName);
+  });
+
+  it.each([true, false])("whole-rig restore never gives a deleted renamed seat's conversation to its replacement (renamed=%s)", async renamed => {
+    const f = await setup("codex");
+    if (!renamed) db.prepare("DELETE FROM seat_renames WHERE node_id=?").run(f.node.id);
+    f.rigRepo.deleteNode(f.node.id);
+    const pod = new PodRepository(db).getPodByNamespace(f.rig.id, "dev")!;
+    f.rigRepo.addNode(f.rig.id, "dev.worker", { podId: pod.id, runtime: "codex", cwd: "/synthetic/project" });
+    const result = await f.restore.restore(f.snapshot.id, { adapters: { codex: f.adapter } });
+    if (renamed) {
+      expect.soft(f.resume.mock.calls.map(call => ({ name: call[0].tmuxSession, token: call[1].resumeToken }))).toEqual([]);
+      expect(result).toMatchObject({ ok: false, code: "restore_error", message: expect.stringContaining("deleted renamed seat") });
+      expect(f.resume).not.toHaveBeenCalled();
+      expect(f.tmux.createSession).not.toHaveBeenCalled();
+    } else {
+      expect(f.resume).toHaveBeenCalledTimes(1);
+      expect(f.resume.mock.calls[0]?.[1].resumeToken).toBe("snapshot-conversation");
+    }
+  });
+
+  it.each(["node", "pod", "down", "delete", "release"] as const)("%s preserves pending-rename recovery when its files conflict", async operation => {
+    const f = await setup("codex", true, true);
+    mkdirSync(f.tree("build-worker"));
+    writeFileSync(join(f.tree("build-worker"), "RECAP.md"), "conflicting tree\n");
+    if (operation === "release") db.prepare("UPDATE sessions SET origin='claimed' WHERE node_id=?").run(f.node.id);
+    const result = operation === "node" ? await f.lifecycle.removeNode(f.rig.id, "build.worker")
+      : operation === "pod" ? await f.lifecycle.shrinkPod(f.rig.id, "build")
+      : operation === "release" ? await f.lifecycle.releaseRig(f.rig.id, { delete: true })
+      : await f.teardown.teardown(f.rig.id, { delete: operation === "delete", snapshot: false, force: true });
+    expect(JSON.stringify(result)).toContain("Seat path move is unfinished");
+    expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id)).toContain(f.node.id);
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 1 });
+    expect(readFileSync(join(f.tree("dev-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
+  });
+
+  it.each(["node", "pod", "down", "delete", "release"] as const)("%s finishes pending moves under the lifecycle lease before removal", async operation => {
+    const f = await setup("codex", true, true);
+    if (operation === "release") db.prepare("UPDATE sessions SET origin='claimed' WHERE node_id=?").run(f.node.id);
+    const result = operation === "node" ? await f.lifecycle.removeNode(f.rig.id, "build.worker")
+      : operation === "pod" ? await f.lifecycle.shrinkPod(f.rig.id, "build")
+      : operation === "release" ? await f.lifecycle.releaseRig(f.rig.id, { delete: true })
+      : await f.teardown.teardown(f.rig.id, { delete: operation === "delete", snapshot: false, force: true });
+    expect(JSON.stringify(result)).not.toContain("Seat path move is unfinished");
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 0 });
+    expect(existsSync(f.tree("dev-worker"))).toBe(false);
+    expect(readFileSync(join(f.tree("build-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
+    if (operation !== "down") expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id) ?? []).not.toContain(f.node.id);
+    if (operation === "delete" || operation === "release") {
+      const replacementRig = f.rigRepo.createRig(f.rig.name);
+      expect(() => f.rigRepo.addNode(replacementRig.id, "dev.worker", { runtime: "codex" })).not.toThrow();
+    }
+  });
+
+  it("repository deletion refuses pending recovery without its native lifecycle owner", async () => {
+    const f = await setup("codex", true, true);
+    // Even a direct repository caller cannot orphan the reservation or move files outside the lease.
+    expect(() => f.rigRepo.deleteNode(f.node.id)).toThrow(/lifecycle lease/);
+    f.rigRepo.recoverSeatRename = undefined;
+    expect(() => f.rigRepo.deleteRig(f.rig.id)).toThrow(/Native rename recovery is unavailable/);
+    expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id)).toContain(f.node.id);
+  });
+
+  it.each([false, true])("protected release-delete keeps custody unless rename moves are pending (pending=%s)", async pending => {
+    const f = await setup("codex", true, pending);
+    db.prepare("UPDATE sessions SET origin='claimed' WHERE node_id=?").run(f.node.id);
+    await f.guard.set(f.node.id, true, "operator", "protected fixture");
+    const recover = vi.spyOn(f.nodeLauncher, "finishPendingSeatRename");
+    const release = f.lifecycle.releaseRig(f.rig.id, { delete: true });
+    if (pending) {
+      await expect(release).rejects.toMatchObject({ code: "typing_guard_enabled" });
+      expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id)).toContain(f.node.id);
+      expect(readFileSync(join(f.tree("dev-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
+    } else {
+      await expect(release).resolves.toMatchObject({ ok: true, deleted: true });
+      expect(f.rigRepo.getRig(f.rig.id)).toBeNull();
+    }
+    expect(recover).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: pending ? 1 : 0 });
+  });
 
   for (const runtime of ["claude-code", "codex"] as const) {
     it.each(["automatic", "explicit"] as const)(`${runtime}: %s old snapshot resumes the selected conversation under the new name`, async mode => {

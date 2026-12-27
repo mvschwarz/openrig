@@ -139,6 +139,12 @@ export class RigTeardownOrchestrator {
       rigId, sessionsKilled: 0, snapshotId: null,
       deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [],
     };
+    try { this.deps.rigRepo.prepareNodeRemoval(ids); }
+    catch (error) {
+      result.deleteBlocked = opts?.delete === true;
+      result.errors.push(error instanceof Error ? error.message : String(error));
+      return result;
+    }
     const archived = this.db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rigId) as { archived_at: string | null };
     // OPR.0.7.0.13: read the seats' storage keys now; a delete removes the node rows. Only a seat whose consumer is
     // confirmed gone has its skills cleaned (settledSkillSeats); the rest keep theirs.

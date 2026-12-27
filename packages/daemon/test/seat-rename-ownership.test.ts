@@ -239,16 +239,26 @@ describe("rename preserves the owner of returns and publishes committed work", (
       queue = new QueueRepository(db, bus, { validateRig: destination => !destination.endsWith("@gone"), resolveSessionAddresses: address => sessions.sessionAddresses(address) });
       queue.attachOutbox(new OutboxHandler(db));
     }
+    const retainedKind = ({ "blocker loop": "blocker-loop", "parked failure": "parked-owner-no-input", "unconsumed wait": "unconsumed-wait" } as Record<string, string>)[path];
+    const existing = retainedKind && epoch === "released" ? await queue.create({ sourceSession: "stuck-sweep@system", destinationSession: rescue,
+      body: `STUCK SWEEP FINDING (${retainedKind}) on ${row.qitemId}`, nudge: false,
+      tags: [STUCK_SWEEP_FINDING_TAG, findingDedupTag(retainedKind, row.qitemId)] }) : null;
     const other = path === "mixed backlog" ? await work(rescue) : null;
     const result = await sweep();
     const notices = queue.list({ limit: 100 }).filter(item => item.state === "pending" && item.tags?.includes(STUCK_SWEEP_FINDING_TAG));
     const notice = notices.find(item => item.body.includes(row.qitemId) || item.handedOffFrom === row.qitemId);
-    if (["blocker loop", "parked failure", "unconsumed wait", "orphan finding", "missing owner"].includes(path) && epoch !== "unrenamed") {
+    if (["orphan finding", "missing owner"].includes(path) && epoch !== "unrenamed") {
       expect(notices.filter(item => item.qitemId !== row.qitemId).some(item => item.body.includes(row.qitemId))).toBe(false);
       return;
     }
     expect(notice, JSON.stringify({ result, notices })).toBeDefined();
-    expect(notice!.destinationSession).toBe(path === "mixed backlog" || epoch !== "unrenamed" ? rescue : PEER);
+    const ownDestination = retainedKind && epoch === "later holder" && path !== "parked failure";
+    expect(notice!.destinationSession).toBe(ownDestination ? destination : existing || path === "mixed backlog" || epoch !== "unrenamed" ? rescue : PEER);
+    if (existing) {
+      expect(queue.getById(existing.qitemId)?.state).toBe("pending");
+      await sweep();
+      expect(queue.getById(existing.qitemId)?.state).toBe("pending");
+    }
     if (other) {
       expect(notice!.body).toContain(other.qitemId);
       expect(notice!.tags?.some(tag => tag.startsWith("stuck-sweep-backlog-to-creator:"))).toBe(false);

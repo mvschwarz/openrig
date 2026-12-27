@@ -1411,8 +1411,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (isQueueOnlyDeliveryCode(notice.deliveryStatus)) return null;
       const ownerActivity = deps.queueRepo.ownerActivity(row.destinationSession);
       if (ownerActivity?.activity === "working" && !ownerActivity.needsInput.count && notice.deliveryStatus === "ok") return null;
-      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row.sourceSession);
-      if (route === null) return null;
+      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row.sourceSession) ?? row.destinationSession;
       return { kind: "unconsumed-wait", row, route,
         ageMinutes: minutesSince(notice.at, now), evidenceAt: notice.at, jobId,
         why: `wait notice delivery=${notice.deliveryStatus}; no later owner response; activity=${ownerActivity?.activity ?? "unknown"}; inspect exact blocker ${row.blockedOn}` };
@@ -1437,8 +1436,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // the parked policy's owner-or-state-change rule, leaving other sweep kinds alone.
       if (transitions.some((t, i) => t.transitionId > (failure.transitionId ?? Number.POSITIVE_INFINITY)
         && (t.actorSession === row.destinationSession || t.state !== transitions[i - 1]?.state))) return null;
-      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row.sourceSession);
-      if (route === null) return null;
+      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row.sourceSession) ?? row.destinationSession;
       return { kind: "parked-owner-no-input", row, route,
         ageMinutes: minutesSince(failure.ts, now), evidenceAt: failure.ts,
         why: `Automated parked-owner reminder refused before input (${failure.code}); repeated input stopped. Inspect the retained quota/guard or route terminal work to an agent. Original blocker remains ${row.blockedOn}` };
@@ -1463,8 +1461,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // An active repeating reminder of its own that last reached the owner still wakes it, as parked diagnosis counts
       // it; a spent one-shot timer doesn't, so that row stays reportable.
       if (deps.queueRepo.parkWakeServedByOwnReminder(qitemId)) return null;
-      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row.sourceSession);
-      if (route === null) return null;
+      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row.sourceSession) ?? row.destinationSession;
       if (!loop) {
         const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated);
         return { kind: "blocker-loop", row, route,
@@ -2297,10 +2294,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // seat (nothing there can claim it, as for the no-wake rule), the operator agent can. A declared
     // route that failed keeps its fallback, and a finding the two re-routes above moved keeps its recipient. A wake that
     // found no route never reached the seat, so a seat launched since keeps its own finding, whose wake is the one it missed.
+    // A parked reminder refused before input uses this same route around the destination that could not hear it.
     // A wake OpenRig pasted with its Enter withheld, standing in the seat's input past the bounded follow-up, is a wake that
     // couldn't wake too: the seat is holding it and what comes after it, so its finding goes around it the same way.
     const routeAroundFailedWake = (c: Candidate): void => {
-      if (c.kind !== "undelivered-wake" || !(startsWithCI(c.row.lastNudgeResult, "failed:") || c.withheldPaste) || c.noWake
+      if (!["undelivered-wake", "parked-owner-no-input"].includes(c.kind) || !(startsWithCI(c.row.lastNudgeResult, "failed:") || c.withheldPaste) || c.noWake
         || c.route !== c.row.destinationSession
         || routeNotes.has(c.row.qitemId) || agentSeatNode(c.route) === null) return;
       const choices = [creatorAddress(deps.db, c.row.sourceSession), (deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)()];

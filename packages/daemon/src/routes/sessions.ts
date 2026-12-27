@@ -671,6 +671,7 @@ nodesRoutes.delete("/:logicalId", async (c) => {
       : result.code === "fallback_not_running" ? 409
       : result.code === "fallback_in_target" ? 409
       : result.code === "kill_failed" ? 409
+      : result.code === "seat_path_move_pending" ? 409
       : 500;
     return c.json(result, status);
   }
