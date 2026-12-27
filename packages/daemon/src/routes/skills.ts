@@ -35,6 +35,7 @@ import type { SessionRegistry } from "../domain/session-registry.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { applySeatSkills, bootstrapLineChoice, inspectSeatSkills, resolveSeat } from "../domain/seat-skill-apply.js";
+import type { SeatSkillSelection } from "../domain/seat-skill-storage.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
 
@@ -157,8 +158,9 @@ export function skillsRoutes(): Hono {
   });
 
   // OPR.0.7.0.13 (B): one seat's own skills. GET reads what it has on disk and what its current occupant was last sent;
-  // POST /seat/apply reconciles its stored selection and, for a Codex seat whose occupant hasn't been sent this list,
-  // sends it once through the transport and reports exactly what the transport saw.
+  // POST /seat/apply reconciles its selection (as its spec declares it today, or its stored one when the spec can't be
+  // read) and, for a Codex seat whose occupant hasn't been sent this list, sends it once through the transport and
+  // reports exactly what the transport saw.
   const seatContext = (c: Context, session: string | undefined) => {
     if (!session) return { error: "a seat session is required (the CLI sends this seat's own with --seat self)" } as const;
     const db = c.get("db" as never) as Database.Database | undefined;
@@ -194,13 +196,20 @@ export function skillsRoutes(): Hono {
     const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
     const actor = transportSenderSession(c) ?? null;
     const db = c.get("db" as never) as Database.Database;
+    // Discussion #5420: the skills the seat's spec declares today, resolved as a launch resolves them. When that can't be read,
+    // the stored selection is applied as before, and the result says why.
+    const pod = c.get("podInstantiator" as never) as { seatSkillSelection?: (rigId: string, nodeId: string) => Promise<{ ok: true; selection: SeatSkillSelection } | { ok: false; reason: string }> } | undefined;
+    const today = pod?.seatSkillSelection
+      ? await pod.seatSkillSelection(ctx.seat.rigId, ctx.seat.nodeId).catch((error: unknown) => ({ ok: false as const, reason: (error as Error).message }))
+      : undefined;
     const result = await applySeatSkills({
       db, seat: ctx.seat, occupant: ctx.occupant, catalogRoot, resend: body.resend === true, ...(actor ? { actorSession: actor } : {}),
       bootstrapLine: store ? bootstrapLineChoice(store) : null,
+      ...(today?.ok ? { today: today.selection } : {}),
       ...(typeof body.waitForIdleMs === "number" && body.waitForIdleMs > 0 ? { waitForIdleMs: body.waitForIdleMs } : {}),
       ...(transport ? { sender: { send: (session, text, opts) => transport.send(session, text, { ...opts, reason: "seat skill list", actorSession: actor ?? undefined }) } } : {}),
     });
-    return c.json(result, result.disk.ok ? 200 : 409);
+    return c.json({ ...result, ...(today && !today.ok ? { todayUnavailable: today.reason } : {}) }, result.disk.ok ? 200 : 409);
   });
 
   router.get("/audit", async (c) => {

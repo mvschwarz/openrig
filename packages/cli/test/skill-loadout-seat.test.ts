@@ -197,6 +197,27 @@ describe("rig skill loadout --seat", () => {
     }
   });
 
+  it("#5420: --apply names the declared skills added, refreshed or kept, and says when the seat's spec couldn't be read today", async () => {
+    process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+    const kept = "Apply: kept /s/skills/notes: /s/skills/notes/SKILL.md was edited; it is declared today, but an edit is never overwritten";
+    const delivery = { state: "not-sent", reason: "the seat has no running occupant to send to" };
+    const today = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection, delivery,
+      disk: { ok: true, selection: "reconciled", receipts: [], removed: [], errors: [], declared: { added: ["aws"], refreshed: ["tdd"], kept: [kept] } } } });
+    await skillCommand(today.deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
+    expect(logs).toContain("added       aws (declared in the seat's spec today)");
+    expect(logs).toContain("refreshed   tdd (brought up to its source; it was as OpenRig wrote it)");
+    expect(logs).toContain(kept);
+    expect(logs).toContain("on disk     reconciled");
+    expect(logs.some((l) => l.startsWith("spec "))).toBe(false);
+    logs.length = 0;
+    const stored = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection, delivery, todayUnavailable: "dev.impl has no launch recipe",
+      disk: { ok: true, selection: "none", receipts: [], removed: [], errors: [] } } });
+    await skillCommand(stored.deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
+    expect(logs).toContain("spec        couldn't be read today (dev.impl has no launch recipe); the stored selection was applied");
+    expect(logs).toContain("on disk     no stored selection");
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it.each([60000, 600000])("waits past five seconds through the real client, in one %ims request", async (waitMs) => {
     vi.useFakeTimers();
     try {

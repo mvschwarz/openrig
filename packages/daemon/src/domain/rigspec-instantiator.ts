@@ -2625,12 +2625,20 @@ export class PodRigInstantiator {
     if (!resolved.ok) return resolved;
     const skills = resolved.config.selectedResources.skills;
     const selected = new Set(skills.map((skill) => skill.effectiveId));
+    const loadoutIds = new Set((resolved.config.skillLoadout?.entries ?? []).map((entry) => entry.id));
     return { ok: true, selection: {
       selected,
       following: skills.filter((skill) => (skill.resource as SkillResource).onRestore === "follow_source").map((skill) => ({
         id: skill.effectiveId,
         source: nodePath.resolve(skill.sourcePath, (skill.resource as SkillResource).path),
       })),
+      // `rig skill loadout --seat <seat> --apply` (discussion #5420): every skill the spec declares today, the agent spec's own
+      // resources and the managed loadout, read as a launch reads them.
+      declared: skills.filter((skill) => !loadoutIds.has(skill.effectiveId)).map((skill) => ({
+        id: skill.effectiveId,
+        source: nodePath.resolve(skill.sourcePath, (skill.resource as SkillResource).path),
+      })),
+      ...(resolved.config.skillLoadout ? { loadout: resolved.config.skillLoadout } : {}),
       // OpenRig's own packaged plugin skills follow the packaged source by default, so an upgrade's copy comes back.
       packaged: packagedSeatSkills(resolved.config.skillLoadout?.entries ?? [], selected),
       warnings: resolved.config.skillWarnings ?? [],
@@ -2677,8 +2685,11 @@ export class PodRigInstantiator {
     if (runtimeSource === "current" && node.runtime !== null) member.runtime = node.runtime;
     const resolved = resolveAgentRef(member.agentRef, recipe.rigRoot, this.deps.fsOps);
     if (!resolved.ok) return { ok: false as const, reason: resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error };
+    // The rig's startup layers (its culture file and rig startup), as the launch resolves the seat (withRigStartupLayers),
+    // so this resolution is the launch's own.
     const config = await resolveNodeConfigAsync({ baseSpec: resolved.resolved, importedSpecs: resolved.imports, collisions: resolved.collisions,
-      profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod, rig: recipe.rigSpec,
+      profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod,
+      rig: this.withRigStartupLayers(recipe.rigSpec, this.rigStartupLayers(recipe.rigSpec, recipe.rigRoot, rigId)),
       skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext() }).catch(failedLaunchResolution);
     if (!config.ok) return { ok: false as const, reason: config.errors.join("; ") };
     return { ok: true as const, config: config.config, collisions: resolved.collisions };

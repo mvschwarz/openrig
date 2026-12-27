@@ -708,6 +708,11 @@ export interface SeatSkillSelection {
   packaged?: ReadonlyArray<PackagedSeatSkill>;
   /** What resolving today's selection said about its skills (a packaged skill it had to leave out, for one). */
   warnings?: ReadonlyArray<string>;
+  /** Every agent-spec skill the seat's profile selects today with its source, whatever its restore policy, for
+   *  `rig skill loadout --seat <seat> --apply` (discussion #5420). A restore doesn't read it. */
+  declared?: ReadonlyArray<{ id: string; source: string }>;
+  /** Today's managed skill loadout for the seat (catalog and plugin skills), as a launch resolves it, for the same apply. */
+  loadout?: SkillLoadout;
 }
 
 /** One of OpenRig's own packaged skills in a seat's loadout today. */
@@ -956,8 +961,14 @@ function adoptFollowingLoadoutFiles(paths: SeatSkillPaths, ids: string[], record
  * is still what OpenRig wrote (or was removed by `rig down` for being so): an edited, unrecorded or linked copy is kept
  * and named. A source that can't be read leaves the saved copy to the usual rehydration. A skill still selected but no
  * longer following just stops following; its copy stays. Skills that keep their saved copy are not touched here.
+ *
+ * `declaredOnly` (`rig skill loadout --seat <seat> --apply`, discussion #5420): `today.following` is every skill the spec
+ * declares today; each is brought up to its source by the same rule, but none is recorded as following its source (its
+ * restore policy stays as its resource says), and nothing no longer listed is removed.
  */
-export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelection): SeatSkillFollow {
+export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelection, opts: { declaredOnly?: boolean } = {}): SeatSkillFollow {
+  const step = opts.declaredOnly ? "Apply" : "Restore";
+  const follows = opts.declaredOnly ? "it is declared today" : "it follows its source (on_restore: follow_source)";
   const out: SeatSkillFollow = { refreshed: [], added: [], removed: [], warnings: [] };
   out.warnings.push(...(today.warnings ?? []).map((warning) => `Restore: ${warning}`));
   try { out.warnings.push(...followPackagedSeatSkills(paths, today.packaged ?? [])); }
@@ -971,7 +982,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
   /** Why the copy cannot be replaced, or undefined when every present file is unchanged and owned. */
   const notOurs = (dir: string): string | undefined => seatSkillCopyNotOurs(paths, dir, files);
   const kept = (dir: string, why: string) =>
-    out.warnings.push(`Restore: kept ${dir}: ${why}; it follows its source (on_restore: follow_source), but an edit is never overwritten`);
+    out.warnings.push(`${step}: kept ${dir}: ${why}; ${follows}, but an edit is never overwritten`);
   /** Remove the already-verified files below `dir` and their ownership records. */
   const clear = (dir: string) => {
     for (const file of recordedBelow(dir)) {
@@ -988,8 +999,8 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
       if (!dir) {
         // The target can't be resolved (a regular file in its place, or two spellings of its name): keep the copy and
         // the following record, and leave the other skills to follow.
-        out.warnings.push(`Restore: kept ${id}: its skill folder can't be resolved in ${paths.skillsRoot}; it follows its source (on_restore: follow_source), but nothing was written`);
-        following[id] = { source: sourceDir };
+        out.warnings.push(`${step}: kept ${id}: its skill folder can't be resolved in ${paths.skillsRoot}; ${follows}, but nothing was written`);
+        if (!opts.declaredOnly) following[id] = { source: sourceDir };
         continue;
       }
       let tree: Array<{ rel: string; bytes: Buffer; mode: number }>;
@@ -1001,14 +1012,14 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
           return { rel, bytes: fs.readFileSync(file), mode: fs.statSync(file).mode & 0o777 };
         });
       } catch {
-        out.warnings.push(`Restore: ${id} follows its source, but ${sourceDir} can't be read as a skill; its saved copy is kept`);
-        following[id] = { source: sourceDir };
+        out.warnings.push(`${step}: ${id} ${opts.declaredOnly ? "is declared today" : "follows its source"}, but ${sourceDir} can't be read as a skill; its saved copy is kept`);
+        if (!opts.declaredOnly) following[id] = { source: sourceDir };
         continue;
       }
       const why = notOurs(dir);
       if (why) { kept(dir, why); continue; }
       const before = recordedBelow(dir);
-      following[id] = { source: sourceDir };
+      if (!opts.declaredOnly) following[id] = { source: sourceDir };
       const same = before.length === tree.length
         && tree.every(({ rel, bytes, mode }) => {
           const file = nodePath.join(dir, rel);
@@ -1028,7 +1039,8 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
     }
 
     const followingToday = new Set(today.following.map((skill) => skill.id));
-    for (const id of Object.keys(following).sort()) {
+    // An apply of the declared skills removes nothing: a skill no longer declared keeps its copy, as a fresh launch keeps it.
+    for (const id of opts.declaredOnly ? [] : Object.keys(following).sort()) {
       if (followingToday.has(id)) continue;
       if (today.selected.has(id)) { delete following[id]; continue; } // selected, now keeping its saved copy
       const dir = folderOf(paths.skillsRoot, id);
