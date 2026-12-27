@@ -849,10 +849,11 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
     const name = (db.prepare("SELECT name FROM rigs WHERE id = ?").get(scope.rig) as { name: string } | undefined)?.name ?? null;
     if (name !== null) {
       const outside = scope.members.filter((member) => member.split("@")[1] !== name);
+      tables ??= tableNames(db);
       const rigSessions = (db.prepare(`SELECT DISTINCT s.session_name AS name FROM sessions s JOIN nodes n ON n.id = s.node_id
-          WHERE n.rig_id = ?
-          UNION SELECT h.address AS name FROM seat_address_releases h JOIN nodes n ON n.id = h.node_id
-          WHERE n.rig_id = ?`).all(scope.rig, scope.rig) as Array<{ name: string }>).map((row) => row.name);
+          WHERE n.rig_id = @rig
+          ${tables.has("seat_address_releases") ? `UNION SELECT h.address AS name FROM seat_address_releases h JOIN nodes n ON n.id = h.node_id
+          WHERE n.rig_id = @rig` : ""}`).all({ rig: scope.rig }) as Array<{ name: string }>).map((row) => row.name);
       const unlisted = rigSessions.filter((session) => !scope.members.includes(session));
       if (outside.length > 0 || unlisted.length > 0) {
         throw new EraseRefusal("erase_rig_mismatch", [
@@ -1438,7 +1439,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         stage = "rig";
         report.rig = { id: rig.id, found: rig.found, verified: rig.verified, erased: {}, left: {}, unknown: [] };
         const guard = proofMark !== undefined && tables !== undefined ? neverMemberGuard(db, tables, rig, proofMark, classifyHost) : undefined;
-        await eraseRigRecords(db, st, { ...rig, members, digest: membersDigest(scope.members) }, opts.apply, opts.nowIso, report.rig, guard);
+        await eraseRigRecords(db, st, { ...rig, members, digest: membersDigest(scope.members), erasedRows: report.qitems.map(row => row.qitemId) }, opts.apply, opts.nowIso, report.rig, guard);
       }
       // Staged pull items (#3269) the account's seats sent, still waiting for their receiver: they hold content here and
       // aren't queue rows, so the passes above don't reach them. Each is removed, its id kept as erased, and reported in
@@ -1541,9 +1542,21 @@ function eraseUnlinked(db: Database.Database, st: Statements,
 }
 
 // The account rig's own records that outlive the rig (no cascading key to it), in delete order: dependents first.
-// byRigId: keyed by the rig's id alone, so erased only for a verified id. NODES: the rig's nodes, while it has them.
+// byRigId: requires a verified rig id. NODES: the rig's nodes, while it has them.
 const NODES = "(SELECT id FROM nodes WHERE rig_id = @rig)";
-const RIG_RECORDS: Array<{ table: string; where: string; byRigId: boolean }> = [
+const renameNodes = (tables: ReadonlySet<string>) => tables.has("seat_storage_owners")
+  ? `(SELECT id FROM nodes WHERE rig_id = @rig UNION SELECT node_id FROM seat_storage_owners WHERE rig_id = @rig)` : NODES;
+const RIG_RECORDS: Array<{ table: string; where: string | ((tables: ReadonlySet<string>) => string); byRigId: boolean }> = [
+  { table: "seat_identity_carries", where: tables => `rename_id IN (${[
+    ...(tables.has("seat_renames") ? [`SELECT rename_id FROM seat_renames WHERE node_id IN ${renameNodes(tables)}`] : []),
+    ...(tables.has("seat_address_releases") ? [`SELECT rename_id FROM seat_address_releases WHERE node_id IN ${renameNodes(tables)}`] : []),
+  ].join(" UNION ") || "SELECT NULL"})`, byRigId: true },
+  { table: "seat_address_releases", where: tables => `node_id IN ${renameNodes(tables)}`, byRigId: true },
+  { table: "seat_renames", where: tables => `node_id IN ${renameNodes(tables)}`, byRigId: true },
+  { table: "slack_seat_owners", where: tables => `node_id IN ${renameNodes(tables)}
+    OR (kind='source' AND reference IN (SELECT value FROM json_each(@erasedRows)))
+    OR (kind='root' AND reference IN (SELECT json_array(channel,thread_ts) FROM thread_seat_map WHERE seat IN ${MEMBERS}))
+    OR (kind='part' AND reference IN (SELECT json_array(channel,message_ts) FROM thread_part_map WHERE seat IN ${MEMBERS}))`, byRigId: true },
   { table: "events", where: "rig_id = @rig", byRigId: true },
   { table: "events", where: `node_id IN ${NODES}`, byRigId: false },
   { table: "snapshots", where: "rig_id = @rig", byRigId: true },
@@ -1564,6 +1577,7 @@ const RIG_RECORDS: Array<{ table: string; where: string; byRigId: boolean }> = [
   { table: "stream_subscriptions", where: `reader_session IN ${MEMBERS}`, byRigId: false },
   { table: "thread_seat_map", where: `seat IN ${MEMBERS}`, byRigId: false },
   { table: "thread_part_map", where: `seat IN ${MEMBERS}`, byRigId: false },
+  { table: "seat_storage_owners", where: "rig_id = @rig", byRigId: true },
 ];
 // Records that name the account but also belong to someone or something else: counted and left. byName: matched by
 // the rig's name, which an unverified removed rig doesn't have, so those are unknown rather than zero.
@@ -1580,15 +1594,16 @@ const RIG_RECORDS_CHUNK = 1_000;
 /** The account rig's records, counted into `out` as each chunk commits, so a pass that stops partway still reports
  *  what it erased. */
 async function eraseRigRecords(db: Database.Database, st: Statements,
-  rig: { id: string; name: string | null; found: boolean; verified: boolean; completedAt: string | null; members: string; digest: string },
+  rig: { id: string; name: string | null; found: boolean; verified: boolean; completedAt: string | null; members: string; digest: string; erasedRows: string[] },
   apply: boolean, nowIso: string, out: NonNullable<EraseReport["rig"]>, guard?: (full?: boolean) => void): Promise<void> {
   const tables = tableNames(db);
-  const params = { rig: rig.id, rigName: rig.name ?? "", members: rig.members };
+  const params = { rig: rig.id, rigName: rig.name ?? "", members: rig.members, erasedRows: JSON.stringify(rig.erasedRows) };
   const add = (into: Record<string, number>, table: string, n: number) => {
     into[table] = (into[table] ?? 0) + n;
   };
-  for (const { table, where, byRigId } of RIG_RECORDS) {
+  for (const { table, where: predicate, byRigId } of RIG_RECORDS) {
     if (!tables.has(table)) continue;
+    const where = typeof predicate === "string" ? predicate : predicate(tables);
     if (byRigId && !rig.verified) {
       // An unverified id: its records are counted and left, never erased on a guess.
       add(out.left, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, params));

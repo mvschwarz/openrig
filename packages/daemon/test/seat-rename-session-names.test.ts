@@ -29,7 +29,13 @@ import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { routingDependencies } from "../src/domain/routing-dependencies.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { InboxHandler } from "../src/domain/inbox-handler.js";
 import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.js";
+import { ThreadSeatMap } from "../src/domain/gateway/slack/thread-seat-map.js";
+import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
+import { createDb } from "../src/db/connection.js";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 
 describe("current readers after renaming a seat with several saved sessions", () => {
   let db: Database.Database, rigs: RigRepository, sessions: SessionRegistry, queue: QueueRepository;
@@ -46,13 +52,14 @@ describe("current readers after renaming a seat with several saved sessions", ()
       { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
   }
   function add(member: string) {
+    const rigName = rigs.getRig(rigId)!.rig.name;
     const pod = new PodRepository(db).getPodByNamespace(rigId, "dev")
       ?? new PodRepository(db).createPod(rigId, "dev", "Development");
-    const rigSpec: RigSpec = { version: "1", name: "demo", pods: [{ id: "dev", label: "Development", members: [
+    const rigSpec: RigSpec = { version: "1", name: rigName, pods: [{ id: "dev", label: "Development", members: [
       { id: member, runtime: "codex", agentRef: "worker", profile: "default", cwd: home }], edges: [] }], edges: [] };
     const node = rigs.addNode(rigId, `dev.${member}`, { runtime: "codex", podId: pod.id, cwd: home,
       env: { CODEX_HOME: join(home, member) }, launchRecipe: { version: 1, rigRoot: home, rigSpec } });
-    const name = `dev-${member}@demo`;
+    const name = `dev-${member}@${rigName}`;
     const first = sessions.registerSession(node.id, name);
     sessions.updateStatus(first.id, "running");
     const latest = sessions.registerSession(node.id, name);
@@ -84,6 +91,107 @@ describe("current readers after renaming a seat with several saved sessions", ()
   afterEach(() => {
     daemon?.eventLoopMonitor.stop(); db.close(); daemon = undefined;
     vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true });
+  });
+
+  function person() {
+    vi.stubEnv("OPENRIG_HOME", home);
+    expect(addHumanFragment({ entityId: "eddy", class: "human", displayName: "Eddy", address: "eddy@external",
+      connectorBindings: [{ kind: "slack", connectorRef: "primary", secretsRef: "fixture://eddy", role: "primary", handle: "UEDDY" }],
+      prefs: { deliveryClass: "B" } }, home)).toMatchObject({ ok: true });
+  }
+
+  it.each(["preview", "apply"] as const)("refuses %s with a pending inbox drop before freeing its address", async phase => {
+    const alpha = add("alpha"), bus = new EventBus(db);
+    const inbox = new InboxHandler(db, bus, new QueueRepository(db, bus, { validateRig: () => true }));
+    const plan = phase === "apply" ? await rename.preview(alpha.nodeId, "dev.beta") : undefined;
+    const entry = inbox.drop({ destinationSession: "dev-alpha@demo", senderSession: "operator@demo", body: "Still owed." });
+    if (plan) await expect(rename.apply({ renameId: "pending-inbox", plan, actor: "operator@demo", reason: "new role" })).rejects.toThrow(/absorb or deny/i);
+    else await expect(rename.preview(alpha.nodeId, "dev.beta")).rejects.toThrow(/absorb or deny/i);
+    expect(inbox.getById(entry.inboxId)?.state).toBe("pending");
+    await inbox.absorb(entry.inboxId, "dev-alpha@demo");
+    await move(alpha.nodeId, "beta"); add("alpha");
+    const absorbed = inbox.getById(entry.inboxId)?.absorbedQitemId;
+    expect(queue.getById(absorbed!)?.destinationSession).toBe("dev-beta@demo");
+  });
+
+  it.each(["carried", "closed", "after", "slack"] as const)("keeps a person's %s answer with the original asker after rename and reuse", async when => {
+    person(); const alpha = add("alpha");
+    const ask = await queue.create({ sourceSession: "dev-alpha@demo", destinationSession: "eddy@external", body: "Ship?", humanIntent: "decision", nudge: false });
+    const answerInput = { sourceSession: "eddy@external", destinationSession: "dev-alpha@demo", body: "Ship it.",
+      inboundReplyTo: ask.qitemId, tags: ["human-answer"], nudge: false };
+    let answer: Awaited<ReturnType<QueueRepository["createHumanAnswer"]>>;
+    if (when === "carried" || when === "closed") {
+      answer = await queue.createHumanAnswer(answerInput);
+      if (when === "closed") await queue.update({ qitemId: answer.qitemId, actorSession: "dev-alpha@demo", state: "done", closureReason: "no-follow-on" });
+      await queue.update({ qitemId: ask.qitemId, actorSession: "eddy@external", state: "done", closureReason: "no-follow-on" });
+      await move(alpha.nodeId, "beta"); add("alpha");
+    } else {
+      await move(alpha.nodeId, "beta"); add("alpha");
+      answer = when === "after" ? await queue.createHumanAnswer(answerInput)
+        : await queue.create({ ...answerInput, destinationSession: "dev-beta@demo" });
+      expect(answer.destinationSession).toBe("dev-beta@demo");
+    }
+    const unrelated = await queue.create({ ...answerInput, destinationSession: "dev-alpha@demo", body: "For the later holder." });
+    expect(queue.getHumanAnswer(ask.qitemId, "eddy@external")?.qitemId).toBe(answer.qitemId);
+    expect(queue.answersForAsk(ask.qitemId)).toContainEqual(expect.objectContaining({ qitemId: answer.qitemId, text: "Ship it." }));
+    expect(queue.listHumanAnswers(ask.qitemId, "eddy@external")).toContainEqual(expect.objectContaining({ qitemId: answer.qitemId }));
+    expect(queue.answersForAsk(ask.qitemId)).not.toContainEqual(expect.objectContaining({ qitemId: unrelated.qitemId }));
+    expect(queue.listHumanAnswers(ask.qitemId, "eddy@external")).not.toContainEqual(expect.objectContaining({ qitemId: unrelated.qitemId }));
+  });
+
+  it.each(["relay", "unplaced", "removed"] as const)("routes a %s return by the original asker's pin", async kind => {
+    person(); const alpha = add("alpha");
+    const ask = await queue.create({ sourceSession: "dev-alpha@demo", destinationSession: "eddy@external", body: "Ship?", humanIntent: "decision", nudge: false });
+    await move(alpha.nodeId, "beta"); add("alpha");
+    if (kind === "removed") {
+      db.prepare("DELETE FROM nodes WHERE id=?").run(alpha.nodeId);
+      expect((await queue.createHumanAnswer({ sourceSession: "eddy@external", destinationSession: "dev-alpha@demo", body: "Keep these words.", inboundReplyTo: ask.qitemId, nudge: false })).qitemId).toBe(ask.qitemId);
+      expect(queue.keptAnswer(ask.qitemId)?.words).toBe("Keep these words.");
+      expect(queue.list({ destinationSession: "dev-alpha@demo" })).toEqual([]);
+    } else {
+      const returned = kind === "unplaced"
+        ? queue.returnUnplacedReply({ qitemId: ask.qitemId, actorSession: "eddy@external", questionId: null, text: "Other words.", why: "No option selected.", nudge: false }).qitemId
+        : queue.writeRelayedAnswer({ qitemId: ask.qitemId, actorSession: "dev-alpha@demo", relay: { attributedTo: "eddy@external", channel: "voice", text: "Ship it." }, nudge: false }).replyQitemId;
+      expect(queue.getById(returned!)?.destinationSession).toBe("dev-beta@demo");
+    }
+  });
+
+  it("erases all five rename records in the documented two-pass account deletion", async () => {
+    const tables = ["seat_identity_carries", "seat_renames", "seat_address_releases", "seat_storage_owners", "slack_seat_owners"];
+    const ownRig = rigId;
+    rigId = rigs.createRig("other").id;
+    const foreign = add("other");
+    new ThreadSeatMap(db).open({ threadTs: "2.2", channel: "C2", human: "other@external", seat: "dev-other@other", conversationId: "foreign" });
+    await move(foreign.nodeId, "renamed");
+    const kept = new Map(tables.map(table => [table, db.prepare(`SELECT * FROM ${table}`).all()]));
+    rigId = ownRig;
+    const alpha = add("alpha"), marker = "ACCOUNT-ERASE-REASON-998877";
+    new ThreadSeatMap(db).open({ threadTs: "1.1", channel: "C1", human: "eddy@external", seat: "dev-alpha@demo", conversationId: "history" });
+    await rename.apply({ renameId: "private-reason", plan: await rename.preview(alpha.nodeId, "dev.beta"), actor: "operator@demo", reason: marker });
+    for (const table of tables) expect((db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n, table).toBeGreaterThan(0);
+    const scope = { kind: "members" as const, rig: rigId, members: ["dev-alpha@demo", "dev-beta@demo"] };
+    const nowIso = new Date().toISOString();
+    const first = await eraseQueue(db, { scope, apply: true, nowIso });
+    expect(first.error, JSON.stringify(first)).toBeUndefined();
+    expect(first.rig?.verified, JSON.stringify(first)).toBe(true);
+    rigs.deleteRig(rigId);
+    const report = await eraseQueue(db, { scope, apply: true, nowIso });
+    expect(report, JSON.stringify(report)).toMatchObject({ clean: true, complete: true });
+    for (const table of tables) expect(db.prepare(`SELECT * FROM ${table}`).all(), table).toEqual(kept.get(table));
+    expect(JSON.stringify(db.prepare("SELECT request_json, result_json FROM seat_renames").all())).not.toContain(marker);
+  });
+
+  it("keeps pre-241 erasure and recorded-network-answer reads working without the release table", async () => {
+    db.close(); const old = createDb(); migrate(old, ALL_MIGRATIONS.filter(m => Number.parseInt(m.name, 10) < 241)); wire(old);
+    person(); const alpha = add("alpha"), agent = add("agent");
+    const ask = await queue.create({ sourceSession: "dev-alpha@demo", destinationSession: "eddy@external", body: "Ship?", humanIntent: "decision", nudge: false });
+    const answer = await queue.create({ sourceSession: "dev-agent@demo", destinationSession: "dev-alpha@demo", body: "Recorded network answer.",
+      tags: ["human-answer"], inboundReplyTo: ask.qitemId, nudge: false });
+    db.prepare(`INSERT INTO network_bindings(id,node_id,local_session,hub_url,hub_seat,state,created_at,updated_at)
+      VALUES ('old-binding',?,'dev-agent@demo','https://hub.example/mcp','dev-agent@demo@host','revoked','2026-01-01','2026-01-01')`).run(agent.nodeId);
+    expect.soft(queue.answersForAsk(ask.qitemId)).toContainEqual(expect.objectContaining({ qitemId: answer.qitemId }));
+    await expect(eraseQueue(db, { scope: { kind: "members", rig: rigId, members: ["dev-alpha@demo", "dev-agent@demo"] }, apply: false, nowIso: new Date().toISOString() })).resolves.toBeDefined();
+    expect(alpha.nodeId).not.toBe(agent.nodeId);
   });
 
   it("all eleven readers follow the older stopped seat in a swap, a second rename and rename-back", async () => {
@@ -197,10 +305,11 @@ describe("current readers after renaming a seat with several saved sessions", ()
 
   it("rig-wide queue erasure requires every released name, without making those names current aliases", async () => {
     const alpha = add("alpha"); await move(alpha.nodeId, "beta"); await move(alpha.nodeId, "gamma");
-    await expect(eraseQueue(db, { scope: { kind: "members", rig: rigId, members: ["dev-gamma@demo"] }, apply: false }))
+    await expect(eraseQueue(db, { scope: { kind: "members", rig: rigId, members: ["dev-gamma@demo"] }, apply: false, nowIso: new Date().toISOString() }))
       .rejects.toMatchObject({ code: "erase_rig_mismatch" });
-    await expect(eraseQueue(db, { scope: { kind: "members", rig: rigId,
-      members: ["dev-alpha@demo", "dev-beta@demo", "dev-gamma@demo"] }, apply: false })).resolves.toBeDefined();
+    const report = await eraseQueue(db, { scope: { kind: "members", rig: rigId,
+      members: ["dev-alpha@demo", "dev-beta@demo", "dev-gamma@demo"] }, apply: false, nowIso: new Date().toISOString() });
+    expect(report.error).toBeUndefined();
     expect(resolveSessionNodeId(db, "dev-alpha@demo")).toBeNull();
   });
 

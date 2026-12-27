@@ -12,6 +12,7 @@ import { cooperativeReadFile, readRowsCooperatively } from "./execution-candidat
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { addressOfSeatNode, pinQueueSeatOwners } from "./seat-address-identity.js";
+import { slackSeatAddress, slackSeatNode } from "./gateway/slack/seat-identity.js";
 import { constants } from "node:os";
 import type { EventBus, NotifyRegister } from "./event-bus.js";
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, slackSubscriptionFor, withHumanAlertTag, type HumanFragment, type LoadResult } from "./gateway/human-registry.js";
@@ -3938,17 +3939,31 @@ export class QueueRepository {
     }
   }
 
+  /** Historical spelling is insufficient once the asker explicitly released it. Closed answers keep their text;
+   * their recorded owner, or the legacy Slack conversation pin, identifies whom they answered. */
+  private answerReturnsTo(ask: QueueItem, answerId: string): boolean {
+    const nodeId = slackSeatNode(this.db, "source", ask.qitemId);
+    if (!nodeId || !detectTable(this.db, "seat_address_releases")
+      || !this.db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(nodeId)) {
+      return this.getById(answerId)?.destinationSession === ask.sourceSession;
+    }
+    const owner = (this.db.prepare("SELECT destination_node_id FROM queue_seat_owners WHERE qitem_id=?").get(answerId) as
+      { destination_node_id: string | null } | undefined)?.destination_node_id ?? slackSeatNode(this.db, "source", answerId);
+    return owner === nodeId;
+  }
+
   /** First committed return of a direct ask, including pre-shared-ID Slack replies. `primaryUser`: the actor is the
    *  primary user, who may answer anyone's ask. A shared channel's rows are correspondence, never an answer. */
   getHumanAnswer(qitemId: string, actorSession: string, opts: { primaryUser?: boolean } = {}): QueueItem | null {
     const ask = this.getById(qitemId);
     if (!this.hasReplyToColumn || !ask || this.isSharedChannel(actorSession) || (!this.answersAsk(ask, actorSession) && !opts.primaryUser)
       || ask.humanIntent === "update" || !this.isPersonAddress(ask.destinationSession)) return null;
-    const row = this.db.prepare(`SELECT qitem_id FROM queue_items
-      WHERE reply_to = ? AND source_session = ? AND destination_session = ?
+    const row = (this.db.prepare(`SELECT qitem_id FROM queue_items
+      WHERE reply_to = ? AND source_session = ?
         AND (EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer')
           OR (qitem_id LIKE 'qitem-slack-inbound-%' AND COALESCE(summary, '') NOT LIKE '[Recovered after gap] %'))
-      ORDER BY ts_created, rowid LIMIT 1`).get(qitemId, actorSession, ask.sourceSession) as { qitem_id: string } | undefined;
+      ORDER BY ts_created, rowid`).all(qitemId, actorSession) as Array<{ qitem_id: string }>)
+      .find(row => this.answerReturnsTo(ask, row.qitem_id));
     return row ? this.getById(row.qitem_id) : null;
   }
 
@@ -3974,6 +3989,11 @@ export class QueueRepository {
     const answered = this.getById(qitemId);
     if (answered) return answered;
     try {
+      if (ask) {
+        const destination = slackSeatAddress(this.db, "source", ask.qitemId, ask.sourceSession);
+        if (destination === null) throw new QueueRepositoryError("unknown_destination_rig", "The asker's recorded seat is no longer available.");
+        create.destinationSession = destination;
+      }
       // A person's answer wakes the seat that asked at once, never in its wake window (#4490).
       return await this.create({ ...create, wakeWindow: false, qitemId, tags: [...new Set([...(input.tags ?? []), "human-answer"])] }, verifyBeforeCreate);
     } catch (error) {
@@ -4020,9 +4040,10 @@ export class QueueRepository {
     const ask = this.getById(qitemId);
     if (!this.hasReplyToColumn || !ask || ask.destinationSession !== actorSession) return [];
     return (this.db.prepare(`SELECT qitem_id, body FROM queue_items
-      WHERE reply_to = ? AND source_session = ? AND destination_session = ?
+      WHERE reply_to = ? AND source_session = ?
         AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer')
-      ORDER BY ts_created, rowid`).all(qitemId, actorSession, ask.sourceSession) as Array<{ qitem_id: string; body: string | null }>)
+      ORDER BY ts_created, rowid`).all(qitemId, actorSession) as Array<{ qitem_id: string; body: string | null }>)
+      .filter(row => this.answerReturnsTo(ask, row.qitem_id))
       .map((row) => ({ qitemId: row.qitem_id, body: row.body ?? "" }));
   }
 
@@ -4046,11 +4067,11 @@ export class QueueRepository {
     const candidates = (this.db.prepare(`SELECT qitem_id, source_session, ts_created,
         EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer') AS tagged
       FROM queue_items
-      WHERE reply_to = ? AND destination_session = ?
+      WHERE reply_to = ?
         AND (EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer')
           ${this.hasSummaryColumn ? "OR (qitem_id LIKE 'qitem-slack-inbound-%' AND COALESCE(summary, '') NOT LIKE '[Recovered after gap] %')" : ""})
-      ORDER BY ts_created, rowid`).all(askId, ask.sourceSession) as Array<{ qitem_id: string; source_session: string; ts_created: string; tagged: number }>)
-      .filter((row) => !this.isSharedChannel(row.source_session)
+      ORDER BY ts_created, rowid`).all(askId) as Array<{ qitem_id: string; source_session: string; ts_created: string; tagged: number }>)
+      .filter((row) => this.answerReturnsTo(ask, row.qitem_id) && !this.isSharedChannel(row.source_session)
         && (this.answersAsk(ask, row.source_session) || (row.tagged === 1 && row.source_session === UNATTRIBUTED_ACTOR)
           // A member's agent's recorded answer stays in the history after its binding ends: admission is for a new answer.
           || (row.tagged === 1 && this.heldNetworkBinding(row.source_session))));
@@ -4139,7 +4160,9 @@ export class QueueRepository {
       const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal, writerRuntime: input.writerRuntime };
       const deliver = (qitemId: string, summary: string, body: string, tag: string) => {
         if (fenced) return;
-        const create = { qitemId, sourceSession: input.actorSession, destinationSession: ask.sourceSession, summary, body,
+        const destinationSession = slackSeatAddress(this.db, "source", ask.qitemId, ask.sourceSession);
+        if (destinationSession === null) return refuse("The asker's recorded seat is no longer available; no reply was sent.");
+        const create = { qitemId, sourceSession: input.actorSession, destinationSession, summary, body,
           tags: [tag, ...(ask.tags ?? []).filter(t => /^(project|mission|slice):/.test(t))], inboundReplyTo: ask.qitemId,
           nudge: input.nudge, ...identity };
         events.push(this.createWithinTransaction(create).persistedEvent);
@@ -4352,6 +4375,9 @@ export class QueueRepository {
         inboundReplyTo: ask.qitemId, nudge: input.nudge, ...identity };
       let created: ReturnType<QueueRepository["createWithinTransaction"]>;
       try {
+        const destination = slackSeatAddress(this.db, "source", ask.qitemId, ask.sourceSession);
+        if (destination === null) throw new QueueRepositoryError("unknown_destination_rig", "The asker's recorded seat is no longer available.");
+        create.destinationSession = destination;
         // It refuses an unknown destination before writing anything, so nothing needs undoing here.
         created = this.createWithinTransaction(create);
       } catch (error) {
@@ -5154,9 +5180,9 @@ export class QueueRepository {
   private heldNetworkBinding(session: string): boolean {
     try {
       return this.db.prepare(`SELECT 1 FROM network_bindings b WHERE
-        EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = b.node_id AND s.session_name = ?)
-        OR EXISTS (SELECT 1 FROM seat_address_releases h WHERE h.node_id = b.node_id AND h.address = ?)
-        LIMIT 1`).get(session, session) !== undefined;
+        EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = b.node_id AND s.session_name = @session)
+        ${detectTable(this.db, "seat_address_releases") ? "OR EXISTS (SELECT 1 FROM seat_address_releases h WHERE h.node_id = b.node_id AND h.address = @session)" : ""}
+        LIMIT 1`).get({ session }) !== undefined;
     } catch {
       return false;
     }
@@ -5745,7 +5771,9 @@ export class QueueRepository {
             auditPointer: source.qitemId,
             qitemId: source.qitemId,
             fromSession: input.fromSession,
-            toSession: source.destinationSession,
+            toSession: detectTable(this.db, "seat_address_releases") ? this.retainedSeatAddress(source.qitemId, fresh.destinationSession,
+              this.db.prepare("SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(source.qitemId) as
+                { nodeId: string | null } | undefined, "destination") : fresh.destinationSession,
             identityProvenance: sideEffectProvenance(input.identityProvenance),
             bareBody: noticeBody,
             tags: [WAKE_TRIGGER_OPENRIG_TAG],
@@ -5920,7 +5948,9 @@ export class QueueRepository {
             auditPointer: input.qitemId,
             qitemId: input.qitemId,
             fromSession: input.fromSession,
-            toSession: source.destinationSession,
+            toSession: detectTable(this.db, "seat_address_releases") ? this.retainedSeatAddress(source.qitemId, source.destinationSession,
+              this.db.prepare("SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(source.qitemId) as
+                { nodeId: string | null } | undefined, "destination") : source.destinationSession,
             identityProvenance: sideEffectProvenance(input.identityProvenance),
             bareBody: `${input.qitemId} was handed off to ${input.toSession}${successor} while you claimed it, so your claim is superseded and that seat has the work. Stop work on ${input.qitemId}; to carry on with it, coordinate with ${input.toSession}.`,
             tags: [WAKE_TRIGGER_OPENRIG_TAG],

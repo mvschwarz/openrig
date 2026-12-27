@@ -69,6 +69,7 @@ export class SeatRenameLifecycle {
     if (!session || session.origin !== "launched") throw new Error("rename requires a managed session, not an adopted process");
     const ownAddress = renameAddress(node.logical_id, rig.name).session;
     if (session.session_name !== ownAddress) throw new Error(`Seat rename is unsupported in this version: saved session '${session.session_name}' differs from this seat's address '${ownAddress}'.`);
+    this.assertInboxClear(ownAddress);
     assertSeatRenameConfigClear(session.session_name, this.folders.configConflicts(session.session_name));
     if (this.folders.native) {
       assertNoPendingSeatCompaction({ home: this.folders.native.home, session: session.session_name, conversationId: this.savedClaudeConversation(session.id) });
@@ -158,6 +159,7 @@ export class SeatRenameLifecycle {
         }
         if (json(previewSeatRenamePaths(plan.moves)) !== json(plan.moves)) throw new Error("Seat files changed since preview; nothing renamed");
         this.db.transaction(() => {
+          this.assertInboxClear(plan.from);
           assertSeatRenameConfigClear(plan.from, this.folders.configConflicts(plan.from));
           if (this.definitionCheck(plan.nodeId) !== plan.definitionCheck) throw new Error("seat definition changed during preflight");
           this.identity.carry(plan.work, plan.nextSession, input.renameId,
@@ -194,6 +196,12 @@ export class SeatRenameLifecycle {
     if (![request.plan.nodeId, request.plan.from, request.plan.logicalId].includes(input.source)
       || request.plan.to !== input.to || request.reason !== input.reason || request.actor !== input.actor) throw new Error("rename id reused for a different request");
     return this.apply(request);
+  }
+
+  private assertInboxClear(session: string): void {
+    if (this.db.prepare("SELECT 1 FROM inbox_entries WHERE destination_session=? AND state='pending' LIMIT 1").get(session)) {
+      throw new Error(`Absorb or deny pending inbox drops for ${session} before renaming this seat; their destination is not identity-bound.`);
+    }
   }
 
   private savedClaudeConversation(sessionId: string): string | null {

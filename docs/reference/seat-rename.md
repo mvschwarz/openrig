@@ -48,6 +48,8 @@ on its next normal connector pass; rename does not rewrite another host's config
 
 ## Refusals and return
 
+Absorb or deny pending inbox drops before renaming: those drops have an address, not a pinned seat identity.
+
 A managed seat must be intentionally stopped, with no bound or observed process. Pi and OMP are refused because
 their provider-owned sessions contain absolute paths. A delivered restore marker is history. An undelivered marker
 is also history when its recorded conversation ID and the seat's saved resume ID are both known and differ,
