@@ -25,7 +25,7 @@ import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import { resolvePersistedRestorePosture } from "./permission-policy/persisted-restore-posture.js";
 import { claudeResumeRotation, SessionAddressConflict, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import { carriesDownSeatResumeSources, isRestoreUsableSnapshotData, type SnapshotRepository } from "./snapshot-repository.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import { NO_TERMINAL_LAUNCH_CODES, NOTHING_STOPPED_LAUNCH_CODES, type NodeLauncher } from "./node-launcher.js";
@@ -521,14 +521,6 @@ export class RestoreOrchestrator {
     let rig = this.rigRepo.getRig(rigId);
     if (!rig) {
       return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
-    }
-    // Ordinary replacement by name remains supported; a released name cannot inherit its deleted owner's history.
-    if (isRestoreUsableSnapshotData(snapshot.data) && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) {
-      const currentNodeIds = new Set(rig.nodes.map(node => node.id));
-      const deleted = snapshot.data.nodes.find(saved => !currentNodeIds.has(saved.id)
-        && this.db.prepare("SELECT 1 FROM seat_renames WHERE node_id=? LIMIT 1").get(saved.id));
-      if (deleted) return { ok: false, code: "restore_error",
-        message: `Snapshot contains deleted renamed seat ${deleted.logicalId} (${deleted.id}); use a snapshot of the current seats or start them individually.` };
     }
     const guard = this.tmuxAdapter.deliveryGuard;
     // #4095's late comeback stops its own session. Wait for that existing call before taking any lifecycle lease:

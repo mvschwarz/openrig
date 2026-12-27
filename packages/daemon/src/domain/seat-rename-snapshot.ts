@@ -11,13 +11,19 @@ export function snapshotWithCurrentSeatNames(db: Database.Database, data: Snapsh
   // Leave damaged history to the restore selector's existing snapshot_unusable refusal.
   if (!isRestoreUsableSnapshotData(data)) return data;
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return data;
-  if (!db.prepare("SELECT 1 FROM seat_renames r JOIN nodes n ON n.id=r.node_id WHERE n.rig_id=? LIMIT 1").get(data.rig.id)) return data;
   const live = new RigRepository(db).getRig(data.rig.id);
   if (!live) return data;
+  const renamedSeat = db.prepare("SELECT 1 FROM seat_renames WHERE node_id=? LIMIT 1");
+  const omitted = new Set<string>();
   const renamed = new Map<string, { logicalId: string; podId: string | null; session: string; storageKey?: string }>();
   for (const saved of data.nodes) {
     const current = live.nodes.find(n => n.id === saved.id);
-    if (!current || current.logicalId === saved.logicalId) continue;
+    if (!current) {
+      const holder = live.nodes.find(n => n.logicalId === saved.logicalId);
+      if (renamedSeat.get(saved.id) || (holder && renamedSeat.get(holder.id))) omitted.add(saved.id);
+      continue;
+    }
+    if (current.logicalId === saved.logicalId) continue;
     const history = db.prepare("SELECT from_logical_id,to_logical_id FROM seat_renames WHERE node_id=? ORDER BY seq").all(saved.id) as
       Array<{ from_logical_id: string; to_logical_id: string }>;
     const explained = history.some((entry, start) => {
@@ -32,8 +38,10 @@ export function snapshotWithCurrentSeatNames(db: Database.Database, data: Snapsh
     if (explained) renamed.set(saved.id, { logicalId: current.logicalId, podId: current.podId,
       session: renameAddress(current.logicalId, live.rig.name).session, storageKey: current.seatStorageKey });
   }
-  if (!renamed.size) return data;
+  if (!renamed.size && !omitted.size) return data;
   const view = structuredClone(data);
+  if (omitted.size) view.topologyRoster = { version: 1, source: data.topologyRoster?.source ?? "legacy_current_nodes",
+    intendedNodeIds: (data.topologyRoster?.intendedNodeIds ?? data.nodes.map(node => node.id)).filter(id => !omitted.has(id)) };
   for (const node of view.nodes) {
     const current = renamed.get(node.id);
     if (!current) continue;

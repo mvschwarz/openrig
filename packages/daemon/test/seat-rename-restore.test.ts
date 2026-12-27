@@ -27,6 +27,7 @@ import { SeatAddressIdentity } from "../src/domain/seat-address-identity.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SeatRenameLifecycle } from "../src/domain/seat-rename-lifecycle.js";
 import { snapshotWithCurrentSeatNames } from "../src/domain/seat-rename-snapshot.js";
+import { chooseRestoreSnapshot, restoreExistingRigUnattended } from "../src/domain/existing-rig-restore.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { listSharedHistories } from "../src/domain/shared-history-selection.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows, type RestorePermissionSeat } from "../src/domain/restore-plan-preview.js";
@@ -39,7 +40,8 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
   beforeEach(() => { db = cloneAllMigrationsTestDb(); home = mkdtempSync(join(tmpdir(), "rename-restore-")); });
   afterEach(() => { clearAllTranscriptRotationsForTest(); db.close(); rmSync(home, { recursive: true, force: true }); });
 
-  async function setup(runtime: "claude-code" | "codex", recorded = true, interruptedFolder = false, nativeFiles = false) {
+  async function setup(runtime: "claude-code" | "codex", recorded = true, interruptedFolder = false, nativeFiles = false,
+    options: { companions?: boolean; unchanged?: boolean } = {}) {
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
     const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
     const rig = rigRepo.createRig("rename-test");
@@ -52,6 +54,15 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     const resumeType = runtime === "codex" ? "codex_id" : "claude_id";
     sessionRegistry.updateStatus(session.id, "running");
     sessionRegistry.updateResumeToken(session.id, resumeType, "snapshot-conversation");
+    const companions = options.companions ? ["peer", "stable"].map(member => {
+      const ownRecipe = { ...recipe, pods: [{ ...recipe.pods[0]!, members: [{ ...recipe.pods[0]!.members[0]!, id: member }] }] };
+      const current = rigRepo.addNode(rig.id, `dev.${member}`, { runtime, podId: pod.id, cwd: "/synthetic/project",
+        launchRecipe: { version: 1, rigRoot: "/synthetic/specs", rigSpec: ownRecipe } });
+      const occupant = sessionRegistry.registerSession(current.id, `dev-${member}@rename-test`);
+      sessionRegistry.updateStatus(occupant.id, "running");
+      sessionRegistry.updateResumeToken(occupant.id, resumeType, `${member}-conversation`);
+      return { node: current, session: occupant };
+    }) : [];
     const saved = rigRepo.getRig(rig.id)!;
     const snapshot = snapshotRepo.createSnapshot(rig.id, "manual", { rig: saved.rig, nodes: saved.nodes, edges: saved.edges,
       sessions: sessionRegistry.getSessionsForRig(rig.id), checkpoints: {}, nodeStartupContext: {
@@ -61,6 +72,7 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
         ] },
       } });
     sessionRegistry.markIntentionallyStopped(session.id);
+    for (const companion of companions) sessionRegistry.markIntentionallyStopped(companion.session.id);
     const tmux = new TmuxAdapter(async () => { throw new Error("No real tmux execution in this test"); });
     const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
     tmux.deliveryGuard = guard;
@@ -101,7 +113,7 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
       if (interruptedFolder) await expect(apply).rejects.toThrow(/interrupted after database commit/);
       else await apply;
     }
-    else db.prepare("UPDATE nodes SET logical_id='build.worker' WHERE id=?").run(node.id);
+    else if (!options.unchanged) db.prepare("UPDATE nodes SET logical_id='build.worker' WHERE id=?").run(node.id);
     const claudeResume = new ClaudeResumeAdapter(tmux), codexResume = new CodexResumeAdapter(tmux);
     const resume = vi.fn<RuntimeAdapter["launchHarness"]>(async () => ({ ok: false, recovery: "attention_required",
       error: "Simulated native boundary: inspect the requested conversation" }));
@@ -118,8 +130,67 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
       checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume, codexResume, transcriptStore, listProcesses: async () => [] });
     return { rig, node, session, resumeType, snapshot, snapshotRepo, sessionRegistry, rigRepo, restore, resume, tmux, adapter, tree, snapshotCapture,
-      nodeLauncher, preparation, oldName, newName, transcriptRoot, guard, lifecycle, teardown, queue };
+      nodeLauncher, preparation, oldName, newName, transcriptRoot, guard, lifecycle, teardown, queue, companions, rename };
   }
+
+  const restoreCases = [
+    { present: true, renamed: false, holder: "self" },
+    ...[true, false].flatMap(present => [true, false].flatMap(renamed => present && !renamed ? []
+      : ["free", "unrenamed", "renamed"].map(holder => ({ present, renamed, holder })))),
+  ].flatMap(scenario => ["in", "out", "legacy"].map(roster => ({ ...scenario, roster })));
+
+  it.each(restoreCases)("restore roster: saved present=$present renamed=$renamed old-name=$holder roster=$roster", async scenario => {
+    const f = await setup("codex", scenario.renamed, false, false, { companions: true, unchanged: !scenario.renamed });
+    const peer = f.companions[0]!, stable = f.companions[1]!;
+    if (!scenario.present) f.rigRepo.deleteNode(f.node.id);
+    if (scenario.holder === "unrenamed") {
+      const pod = new PodRepository(db).getPodByNamespace(f.rig.id, "dev")!;
+      f.rigRepo.addNode(f.rig.id, "dev.worker", { podId: pod.id, runtime: "codex", cwd: "/synthetic/project" });
+    } else if (scenario.holder === "renamed") {
+      await f.rename.apply({ renameId: "peer-takes-old-name", plan: await f.rename.preview(peer.node.id, "dev.worker"), actor: "operator", reason: "fixture role" });
+    }
+    const saved = structuredClone(f.snapshot.data);
+    if (scenario.roster !== "legacy") saved.topologyRoster = { version: 1, source: "operator_explicit",
+      intendedNodeIds: saved.nodes.filter(node => scenario.roster === "in" || node.id !== f.node.id).map(node => node.id) };
+    db.prepare("UPDATE snapshots SET data=? WHERE id=?").run(JSON.stringify(saved), f.snapshot.id);
+    const before = db.prepare("SELECT data FROM snapshots WHERE id=?").get(f.snapshot.id);
+    let pane = 0;
+    vi.mocked(f.tmux.listPanes).mockImplementation(async () => [{ id: `%${++pane}`, index: 0, cwd: "/synthetic/project", width: 80, height: 24, active: true }]);
+    const result = await f.restore.restore(f.snapshot.id, { adapters: { codex: f.adapter } });
+    const ordinaryMissing = !scenario.present && !scenario.renamed && scenario.holder === "free" && scenario.roster !== "out";
+    if (ordinaryMissing) {
+      // Without a same-name replacement this existing main-path refusal is outside rename normalization.
+      expect(result).toMatchObject({ ok: false, code: "restore_error" });
+      expect(f.resume.mock.calls.map(call => call[1].resumeToken)).toEqual(expect.arrayContaining(["peer-conversation", "stable-conversation"]));
+      expect(db.prepare("SELECT data FROM snapshots WHERE id=?").get(f.snapshot.id)).toEqual(before);
+      return;
+    }
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) throw new Error(result.message);
+    const calls = f.resume.mock.calls.map(call => ({ name: call[0].tmuxSession, token: call[1].resumeToken }));
+    const omitted = !scenario.present && (scenario.renamed || scenario.holder === "renamed");
+    const transfersSaved = scenario.roster !== "out" && !omitted && (scenario.present || scenario.holder === "unrenamed");
+    expect(calls.filter(call => call.token === "snapshot-conversation")).toEqual(transfersSaved
+      ? [{ name: scenario.present && scenario.renamed ? "build-worker@rename-test" : "dev-worker@rename-test", token: "snapshot-conversation" }] : []);
+    expect(calls).toContainEqual({ name: scenario.holder === "renamed" ? "dev-worker@rename-test" : "dev-peer@rename-test", token: "peer-conversation" });
+    expect(calls).toContainEqual({ name: "dev-stable@rename-test", token: "stable-conversation" });
+    expect(result.result.nodes.some(node => node.nodeId === stable.node.id)).toBe(true);
+    if (omitted || scenario.roster === "out") expect(result.result.excludedNodes).toContainEqual({ nodeId: f.node.id,
+      logicalId: scenario.present && scenario.renamed ? "build.worker" : "dev.worker", reason: "historical_not_in_intended_roster" });
+    expect(db.prepare("SELECT data FROM snapshots WHERE id=?").get(f.snapshot.id)).toEqual(before);
+  });
+
+  it("unattended restart can select an older snapshot with a deleted renamed seat and still attempts the surviving team", async () => {
+    const f = await setup("codex", true, false, false, { companions: true });
+    f.rigRepo.deleteNode(f.node.id);
+    db.prepare("UPDATE sessions SET status='running',intentionally_stopped=0 WHERE node_id IN (?,?)").run(...f.companions.map(c => c.node.id));
+    const deps = { rigRepo: f.rigRepo, snapshotRepo: f.snapshotRepo, snapshotCapture: f.snapshotCapture,
+      restoreOrchestrator: f.restore, runtimeAdapters: { codex: f.adapter }, tmuxAdapter: f.tmux };
+    const choice = chooseRestoreSnapshot(deps, f.rig.id);
+    expect(choice).toMatchObject({ ok: true, snapshot: { id: f.snapshot.id } });
+    await restoreExistingRigUnattended(deps, f.rig.id, () => true);
+    expect(f.resume.mock.calls.map(call => call[1].resumeToken)).toEqual(expect.arrayContaining(["peer-conversation", "stable-conversation"]));
+  });
 
   it("pod recovery checks every member before killing, deleting or rerouting the first member", async () => {
     const f = await setup("codex", true, true);
@@ -150,7 +221,8 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     const result = await f.restore.restore(f.snapshot.id, { adapters: { codex: f.adapter } });
     if (renamed) {
       expect.soft(f.resume.mock.calls.map(call => ({ name: call[0].tmuxSession, token: call[1].resumeToken }))).toEqual([]);
-      expect(result).toMatchObject({ ok: false, code: "restore_error", message: expect.stringContaining("deleted renamed seat") });
+      expect(result).toMatchObject({ result: { excludedNodes: expect.arrayContaining([{ nodeId: f.node.id,
+        logicalId: "dev.worker", reason: "historical_not_in_intended_roster" }]) } });
       expect(f.resume).not.toHaveBeenCalled();
       expect(f.tmux.createSession).not.toHaveBeenCalled();
     } else {
@@ -217,6 +289,17 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     }
     expect(recover).not.toHaveBeenCalled();
     expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: pending ? 1 : 0 });
+  });
+
+  it("release-delete recovers one seat while an unrelated protected seat keeps custody", async () => {
+    const f = await setup("codex", true, true, false, { companions: true });
+    db.prepare("UPDATE sessions SET origin='claimed' WHERE node_id IN (?,?,?)").run(f.node.id, ...f.companions.map(c => c.node.id));
+    await f.guard.set(f.companions[0]!.node.id, true, "operator", "protect unrelated seat");
+    await expect(f.lifecycle.releaseRig(f.rig.id, { delete: true })).resolves.toMatchObject({ ok: true, deleted: true });
+    expect(f.rigRepo.getRig(f.rig.id)).toBeNull();
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 0 });
+    expect(existsSync(f.tree("dev-worker"))).toBe(false);
+    expect(readFileSync(join(f.tree("build-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
   });
 
   for (const runtime of ["claude-code", "codex"] as const) {

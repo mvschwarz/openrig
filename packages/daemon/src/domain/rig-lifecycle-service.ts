@@ -476,8 +476,9 @@ export class RigLifecycleService {
       };
     };
     const guard = this.tmuxAdapter?.deliveryGuard;
-    if (guard && opts?.delete && leaseTargets.some(row => hasPendingSeatRenamePaths(this.db, row.node_id)))
-      return guard.lifecycle(leaseTargets.map(row => row.node_id), release);
+    const pending = leaseTargets.filter(row => opts?.delete && hasPendingSeatRenamePaths(this.db, row.node_id));
+    if (guard && pending.length) return guard.lifecycle(pending.map(row => row.node_id), release,
+      leaseTargets.filter(row => !pending.includes(row)).map(row => row.node_id));
     return guard ? guard.custody(leaseTargets.map(row => row.node_id), release,
       opts?.delete ? undefined : (nodeId, error) => { changed.set(nodeId, error.message); }) : release();
   }
