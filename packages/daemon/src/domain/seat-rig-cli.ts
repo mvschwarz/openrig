@@ -5,9 +5,11 @@
 // daemon that launched it (rigBin, through SeatLaunchEnvironment.command(), or seatRigBin for a managed Claude launch, one
 // with a permission mode). A managed launch by an earlier OpenRig, or one whose link couldn't be made, has the daemon's
 // own PATH, so its `rig` is whatever that PATH finds first. Either way the launched agent keeps that PATH while it runs.
-// When OpenRig is upgraded to an install in another folder, seats launched afterwards get the new CLI, but a seat that
-// keeps running keeps the old one: it runs the old CLI against the new daemon, and once the old install folder is removed
-// its seat link points nowhere. This module reports that state. It refuses nothing and never repoints a link.
+// When OpenRig is upgraded to an install in another folder, the new daemon points the seat links OpenRig made at its own CLI
+// when it starts (seat-rig-links), so a seat it keeps running follows it. A seat whose `rig` comes from elsewhere (its own
+// PATH, a launcher, or a seat link something else changed) keeps the old one: it runs the old CLI against the new daemon,
+// and once the old install folder is removed its `rig` leads nowhere. This module reports that state, reading each link as
+// it is now. It refuses nothing and changes nothing.
 import fs from "node:fs";
 import path from "node:path";
 import { getOpenRigHome } from "../openrig-compat.js";
@@ -195,13 +197,15 @@ export function seatRigCliState(input: SeatRigCliInput, ops: SeatRigCliOps = rea
       return { state: "unknown", cause: "launcher", why: `its rig is a launcher OpenRig can't follow (${rig === seatCli ? rig : `${rig}, which leads to ${seatCli}`})` };
     }
   } else {
-    seatCli = launchRig.rigCli;
+    // The link its launch made, in the folder named for the CLI the launch recorded, read as it is now: the home's daemon
+    // points the links OpenRig made at its own CLI when it starts, so where it leads can differ from that record.
+    const link = seatRigLinkPath(input.openrigHome, launchRig.rigCli);
+    if (!present(link, (file) => ops.lstat(file))) {
+      return { state: "broken", seatCli: launchRig.rigCli, why: `its rig link ${link} no longer exists`, ...daemon };
+    }
+    try { seatCli = path.resolve(path.dirname(link), ops.readlink(link)); } catch { seatCli = launchRig.rigCli; }
     if (!present(seatCli, (file) => ops.stat(file))) {
       return { state: "broken", seatCli, why: `its rig link points to ${seatCli}, which no longer exists`, ...daemon };
-    }
-    const link = seatRigLinkPath(input.openrigHome, seatCli);
-    if (!present(link, (file) => ops.lstat(file))) {
-      return { state: "broken", seatCli, why: `its rig link ${link} no longer exists`, ...daemon };
     }
     // A launch makes the link only to an executable file; one that no longer is can't run through it.
     if (!ops.executable(seatCli)) {

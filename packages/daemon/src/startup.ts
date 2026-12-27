@@ -1551,6 +1551,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
   }
 
+  // The seat rig links OpenRig made in this home lead to this daemon's CLI from here on, so a seat kept running across an
+  // upgrade to an install in another folder runs it at its next rig call. A link someone changed is left as it is and named.
+  try {
+    const { pairedRigCliPath } = await import("./domain/seat-launch-environment.js");
+    const cli = pairedRigCliPath();
+    if (cli) {
+      const { pointSeatRigLinks, seatRigLinkLines } = await import("./domain/seat-rig-links.js");
+      for (const line of seatRigLinkLines(pointSeatRigLinks(nodePath.resolve(OPENRIG_HOME), cli))) console.log(`[openrig] seat rig links: ${line}`);
+    }
+  } catch (err) {
+    console.error(`[openrig] seat rig links warning: ${(err as Error).message}`);
+  }
+
   recordStartupPhase(slowOpRecorder, endManagedPlugins());
 
   // PL-014: one daemon-scoped ContextPackLibraryService backs the

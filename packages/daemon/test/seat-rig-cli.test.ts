@@ -96,6 +96,20 @@ describe.skipIf(process.platform === "win32")("a seat's rig command against the 
       .toEqual({ state: "current", cli: NEW, version: "0.8.4" });
   });
 
+  it("reads the link as it is now: one made for an earlier install that the daemon's start pointed at its CLI is current", () => {
+    const { home, OLD, NEW, link } = fixture();
+    const at = link(OLD);
+    fs.rmSync(at); fs.symlinkSync(NEW, at);
+    expect(seatRigCliState({ seat, launchRig: { rigCli: OLD, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home }))
+      .toEqual({ state: "current", cli: NEW, version: "0.8.4" });
+    // A link made for the later install, pointed at the earlier one (a rollback), reads stale against the later daemon,
+    // naming where it leads now.
+    const later = link(NEW);
+    fs.rmSync(later); fs.symlinkSync(OLD, later);
+    expect(seatRigCliState({ seat, launchRig: { rigCli: NEW, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home }))
+      .toMatchObject({ state: "stale", seatCli: OLD, seatVersion: "0.7.27" });
+  });
+
   it("is unknown, never current, when nothing names the seat's CLI or the daemon's own can't be found", () => {
     const { home, NEW, link } = fixture();
     link(NEW);

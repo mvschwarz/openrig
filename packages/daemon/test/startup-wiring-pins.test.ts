@@ -17,6 +17,9 @@ import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { createDaemon } from "../src/startup.js";
+import { createHash } from "node:crypto";
+import { OPENRIG_HOME as STARTUP_OPENRIG_HOME } from "../src/openrig-compat.js";
+import { pairedRigCliPath } from "../src/domain/seat-launch-environment.js";
 import { seatRuntimeDir } from "../src/domain/seat-runtime-dir.js";
 import type { AppDeps } from "../src/server.js";
 import type { CmuxTransportFactory } from "../src/terminal/cmux-transport.js";
@@ -93,6 +96,7 @@ let db: Database.Database;
 let deps: AppDeps;
 let contextMonitor: ContextMonitor;
 let scratch: string;
+let seededSeatRigFolder: string;
 const savedEnv: Record<string, string | undefined> = {};
 
 beforeAll(async () => {
@@ -111,6 +115,11 @@ beforeAll(async () => {
     throw Object.assign(new Error("no socket"), { code: "ENOENT" });
   };
   const tmuxExec: ExecFn = async () => "";
+  // For the seat rig links pin: a link a launch made for another install's CLI, in the home startup reads (the eager const).
+  const olderCli = path.join(scratch, "older-install", "dist", "bin.js");
+  seededSeatRigFolder = path.join(STARTUP_OPENRIG_HOME, "run", "seat-bin", createHash("sha256").update(olderCli).digest("hex"));
+  fs.mkdirSync(seededSeatRigFolder, { recursive: true });
+  fs.symlinkSync(olderCli, path.join(seededSeatRigFolder, "rig"));
   // A file DB composes the slow-op recorder that :memory: deliberately skips.
   // A relative selection must still reach seats whose cwd differs from the daemon.
   const result = await createDaemon({ cmuxFactory, tmuxExec, dbPath: path.relative(process.cwd(), path.join(scratch, "selected.sqlite")) });
@@ -202,6 +211,11 @@ describe("P16 — domain-internal safety injections (the recurred class, pinned 
   it("the managed Claude launch is given the seat rig link, as every other seat launch has it (SeatLaunchEnvironment.seatRigBin)", () => {
     const claude = priv<object>(contextMonitor, "claudeContextProvisioner");
     expect(typeof priv<{ seatRigBin?: unknown }>(claude, "claudeManagedLaunch").seatRigBin).toBe("function");
+  });
+
+  it("startup points the seat rig links OpenRig made in its home at its own CLI (seat-rig-links)", () => {
+    expect(pairedRigCliPath()).toBeTruthy();
+    expect(fs.readlinkSync(path.join(seededSeatRigFolder, "rig"))).toBe(pairedRigCliPath());
   });
 
   it.todo("51-08 (graduates at the slice fold): ContextMonitor carries usageSamples + providerWindowSampler — pin flips live when hv/51-08-telemetry lands; asserting now would pin a wiring main does not yet carry");
