@@ -540,7 +540,8 @@ details.orig pre{white-space:pre-wrap;font-size:12px}
 #studio.dev{height:100dvh;overflow:hidden;border-radius:0;box-shadow:none;width:100%}
 #studio > openrig-shell{display:flex;flex-direction:column;height:100%;--ors-side:var(--or-sidebar);--ors-wrap:100%;--ors-gutter:16px;--ors-head:var(--or-topbar)}
 #studio > openrig-shell::part(header){flex:none;padding-inline:16px}
-#studio > openrig-shell::part(frame){flex:1;min-height:0;align-items:stretch;padding-top:0;padding-bottom:0;gap:0;padding-inline:0}
+#studio > openrig-shell::part(frame){flex:1;min-height:0;align-items:stretch;padding-top:0;gap:0;padding-inline:0}
+#studio > openrig-shell:not([keyboard])::part(frame){padding-bottom:0}   /* with the keyboard up, the kit's own gap (openrig-shell.mjs) stands: a page rule on ::part beats the kit's */
 #studio > openrig-shell:not([narrow])::part(tools){padding:8px 4px;box-shadow:inset -1px 0 0 var(--edge)}
 #studio > openrig-shell::part(side){min-height:0;overflow:auto;padding:0;gap:0;background:var(--panel)}
 #studio > openrig-shell::part(main){min-height:0;display:flex;flex-direction:column;overflow:hidden}
