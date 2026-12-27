@@ -16,6 +16,7 @@ export const LATEST_READ = 12;
 /** What a link to one of OpenRig's own checks says. */
 export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's work, so it isn't shown as an item.";
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
+import { proofChanged } from "../../web/places/work/proof-changed.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
@@ -1057,7 +1058,8 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     // so nothing says "No one on this" or names an owner from an empty list (a cold load painted
     // every slice Paused while its work was unread). The page says the work couldn't be read instead (itemsWhy).
     x.run = items === null ? null : runOf(items.filter((i) => (i.slices ?? []).some((k) => keys.has(k))),
-      { proven: sc ? sc.total > 0 && sc.paired === sc.total : x.total > 0 && x.proven === x.total, started: sc ? (sc.dropped ?? sc.paired) > 0 : (x.proven ?? 0) > 0, anySeat: !!onMachine });
+      // Never proven while a changed promise's proof may not apply (Studio's own reading), whatever Core pairs.
+      { proven: !proofChanged(x) && (sc ? sc.total > 0 && sc.paired === sc.total : x.total > 0 && x.proven === x.total), started: sc ? (sc.dropped ?? sc.paired) > 0 : (x.proven ?? 0) > 0, anySeat: !!onMachine });
     if (items === null) x.runUnknown = true;
   }
   // How the work runs: Core's execution view for this mission (the TUI's projection), on the mission's own page only.

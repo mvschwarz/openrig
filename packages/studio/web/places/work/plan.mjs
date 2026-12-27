@@ -9,6 +9,8 @@ import { glyph, whoWords, when, TOUR_WORDS, titleHtml, namedWords, namesFor, par
 import { pairedNow } from "../../shell/paired.mjs";   // other machines paired: an empty view here isn't the fleet's, so no empty-success line
 import { peekDoc } from "./services.mjs";
 import { waitParts, blockerOf } from "./blocker.mjs";   // what a row waits on, in plain words (never a raw id)   // a document card's plain click reads it in the one drawer
+import { proofChanged } from "./proof-changed.mjs";   // a changed promise whose proof may not apply: never Proven on its row
+export { proofChanged };
 
 // Template twins of view.mjs's string helpers, with the same markup and words (view.mjs converts on its own; these keep this file working
 // whichever form it lands in): the slice/mission glyph, who in words with the seat in a tooltip, a title whose item ids read 'item', the Tour line.
@@ -542,10 +544,11 @@ export function spacePage(d, ctx, { table, items = [], kind = "space" } = {}) {
 export function whereWords(s) {
   if (s.past) return /** @type {Record<string, string>} */ ({ planned: "Planned", building: "Building", review: "In review", qa: "In QA", proven: "Proven" })[s.past] ?? "Planned";   // Live's replay (live-work.mjs missionAt)
   const sc = s.scope, r = s.run;
-  if (sc && sc.total && sc.paired === sc.total) return "Proven";
+  // A changed promise whose proof may not apply is Changed, even when Core's pairing is complete.
+  if (sc && sc.total && sc.paired === sc.total) return proofChanged(s) ? "Changed" : "Proven";
   // Core has no proof contract for it (0 of 0, a legacy slice) and Studio's own plan-and-proof read has every requirement proven: Proven, not
   // "Awaiting proof". A contract Core does count still decides.
-  if (sc && !sc.total && s.stage?.key === "done") return "Proven";
+  if (sc && !sc.total && s.stage?.key === "done") return proofChanged(s) ? "Changed" : "Proven";
   if (r?.stuck) return "Stuck";
   if (!sc && s.stage?.key && s.stage.key !== "unknown") return stageWords(s);
   // Its work wasn't read (the host's runUnknown): where it is isn't known. Never "Planned" or "Paused" from an empty list.
@@ -564,7 +567,8 @@ export function sliceStep(sl, { owners = null } = {}) {
   if (sl.past) return sl.past;
   const w = whereWords(sl);
   // A review that's stuck is still a review: it stays In review, marked stuck there.
-  return w === "Proven" ? "proven" : sl.qaLinked || w === "Awaiting proof" ? "qa" : w === "In review" || (w === "Stuck" && sl.run?.open && sl.reviewLinked) || sl.stage?.key === "review" ? "review"
+  // Changed: its work is done and its proof needs another look, so it waits at QA beside Awaiting proof.
+  return w === "Proven" ? "proven" : sl.qaLinked || w === "Awaiting proof" || w === "Changed" ? "qa" : w === "In review" || (w === "Stuck" && sl.run?.open && sl.reviewLinked) || sl.stage?.key === "review" ? "review"
     : w === "Building" || w === "Stuck" || w === "Paused" || sl.run?.open || owners?.length ? "building" : "planned";
 }
 /** Since when a slice has been in its step (Live's board), from the records that set it (server lib/scope-read.mjs runOf's since): In review
@@ -596,8 +600,7 @@ export const PROVEN_WORDS = Object.freeze({
     // Changed first: after a what-change, the recorded verdicts can all still say Proven while their applicability to the new wording is
     // unknown. That's Studio's own reading (planproof's derive, spread onto the slice): counts.applicabilityUnknown, and the stage's code
     // { key: "unknown", reason: "changed" }, never its sentence. Core's scope.stage is a string (the SPEC's own stage) and never says changed.
-    const st = s?.stage && typeof s.stage === "object" ? s.stage : null;
-    if (s?.counts?.applicabilityUnknown === true || (st?.key === "unknown" && st.reason === "changed")) return PROVEN_WORDS.changed;
+    if (proofChanged(s)) return PROVEN_WORDS.changed;
     const c = s?.scope, total = c ? c.total : s?.total, done = c ? c.paired : s?.proven;
     if (Number.isFinite(total) && total > 0 && done === total) return PROVEN_WORDS.proven;
     return PROVEN_WORDS.notYet;
@@ -613,7 +616,7 @@ export function sliceTable(d, ctx, named = missionNames(d)) {
   const next = (/** @type {any} */ s) => { const n = s.run?.next; if (!n) return "";
     const who = n.blockedOn ? html`waits on ${waitsHtml(n.blockedOn, ctx, named)}` : n.who ? html`waits on ${n.who.kind === "you" ? "you" : whoHtml(n.who, named)}` : "";
     return html`<span class="wk-snext" title=${String(n.title ?? "")}><span class="lab">Next</span> <a class="wk-snextl" href="${ctx.href({ item: n.id })}">${titleHtml(n.title)}</a>${who ? html` <span class="sub" style="display:inline">· ${who}</span>` : ""}</span>`; };
-  const tone = (/** @type {string} */ w) => (w === "Stuck" ? "bad" : w === "Proven" ? "ok" : w === "Paused" || w === "Awaiting proof" ? "wait" : w === "Not known" ? "muted" : "");
+  const tone = (/** @type {string} */ w) => (w === "Stuck" ? "bad" : w === "Proven" ? "ok" : w === "Paused" || w === "Awaiting proof" || w === "Changed" ? "wait" : w === "Not known" ? "muted" : "");
   return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof" title=${PROVEN_WORDS.teach}>${PROVEN_WORDS.head}</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
     repeat(slices, (s) => s.key, (s) => { const w = whereWords(s);
       return html`<tr data-slice=${s.key}><td><a class="lnk wk-sname" href="${missionHref(ctx, m, { slice: s.key })}">${sliceName(s.title)}</a>${
