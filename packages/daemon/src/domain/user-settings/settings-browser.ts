@@ -63,9 +63,11 @@ function kindFor(key: string): Kind {
 export const ALLOWLIST_MASK = "•••";
 // An entry's scheme and the rest of the entry, up to its ",". Its user part ends at that text's LAST "@", so a password holding an "@", a
 // space, "/", "?" or "#" (a malformed entry an environment value can carry unchecked) is masked whole. A later "@" masks more, never less.
-// Found by a scan linear in the text's length: each "://", then its scheme back to the first letter of the run of scheme characters before
-// it. (An unanchored scheme pattern retried at every letter of a long value with no "://", and a rejected save quotes the caller's whole value.)
-const SCHEME_CHAR = /[a-z0-9+.-]/i, LETTER = /[a-z]/i;
+// Found by a scan linear in the text's length: each "://", then its scheme back over the run of scheme characters before it. (An unanchored
+// scheme pattern retried at every letter of a long value with no "://", and a rejected save quotes the caller's whole value.) Any "://"
+// masks its user part, whatever its scheme: Core's origin check accepts an entry by its "://", so one whose scheme doesn't start with a
+// letter, or has none, still hides its password.
+const SCHEME_CHAR = /[a-z0-9+.-]/i;
 const userAndHost = (auth: string) => {
   const at = auth.lastIndexOf("@");
   if (at < 0) return null;
@@ -77,9 +79,7 @@ export function maskAllowlist(text: string): string {
   let out = "", from = 0;
   for (let i = text.indexOf("://"); i >= 0; i = text.indexOf("://", i + 1)) {
     if (i < from) continue;
-    let run = i; while (run > from && SCHEME_CHAR.test(text[run - 1]!)) run--;   // a run of scheme characters ends at the "://"
-    let start = run; while (start < i && !LETTER.test(text[start]!)) start++;     // a scheme starts with a letter
-    if (start === i) continue;
+    let start = i; while (start > from && SCHEME_CHAR.test(text[start - 1]!)) start--;   // the run of scheme characters before the "://"
     const comma = text.indexOf(",", i + 3), end = comma < 0 ? text.length : comma;
     const scheme = text.slice(start, i + 3), u = userAndHost(text.slice(i + 3, end));
     out += text.slice(from, start) + (u ? `${scheme}${u.name}:${ALLOWLIST_MASK}@${u.host}` : text.slice(start, end));
@@ -103,7 +103,8 @@ export const allowlistRedactor = (home = getOpenRigHome()) => readConnectionConf
 export function restoreMaskedAllowlist(next: string, stored: string, redact: (v: unknown) => string | null = () => null): string {
   const shown = new Map<string, string[]>();
   for (const item of stored.split(",")) {
-    const entry = item.trim(), display = allowlistShown(entry, redact);
+    // Trimmed like the saved entries below: a C1 character at an entry's end shows as a space, which a saved entry never keeps.
+    const entry = item.trim(), display = allowlistShown(entry, redact).trim();
     if (entry && display !== entry) shown.set(display, [...(shown.get(display) ?? []), entry]);
   }
   if (!shown.size) return next;

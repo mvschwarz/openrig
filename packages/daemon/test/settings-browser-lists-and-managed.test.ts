@@ -211,7 +211,9 @@ describe("allowlist display: linear scan, and C1 control characters", () => {
     expect(maskAllowlist(long)).toBe(long);
     expect(performance.now() - t0, "no quadratic retry").toBeLessThan(500);
     expect(maskAllowlist(`${"a".repeat(10_000)}, 9custom://fixture-user:p w/d@studio.example`)).toBe(`${"a".repeat(10_000)}, 9custom://fixture-user:•••@studio.example`);
-    expect(maskAllowlist("x-1://u:p@h, ://u:p@h, +://u:p@h")).toBe("x-1://u:•••@h, ://u:p@h, +://u:p@h");
+    // Any "://" masks its user part, whatever stands before it: Core's origin check accepts an entry by its "://", so a scheme that doesn't
+    // start with a letter (or none at all) still hides its password (CodeRabbit on #5651, 61eb0fd617).
+    expect(maskAllowlist("x-1://u:p@h, ://u:p@h, +://u:p@h, 1a://u:p@h")).toBe("x-1://u:•••@h, ://u:•••@h, +://u:•••@h, 1a://u:•••@h");
   });
   it("a long rejected value answers quickly through the route", async () => {
     const { save } = route();
@@ -227,6 +229,22 @@ describe("allowlist display: linear scan, and C1 control characters", () => {
     vi.stubEnv("OPENRIG_ALLOWED_HOSTS", "");
     const { allowlistShown } = await import("../src/domain/user-settings/settings-browser.js");
     expect(allowlistShown("a\u0080b\u009fc", () => null)).toBe("a b c");
+    // Through the route: a rejected save quotes the entry with the C1 character as a space.
+    const { save } = route();
+    const r = await save("custom://studio.example/bad path\u0085x");   // refused for its space; the C1 character rides in the quote
+    expect(r.status).toBe(400);
+    const error = (await r.json() as { error: string }).error;
+    expect(error).toContain("custom://studio.example/bad path x"); expect(error).not.toMatch(/[\u0080-\u009f]/);
+  });
+  it("an entry ending in a C1 character keeps its stored password when saved as shown", async () => {
+    // The display turns the C1 character into a space at the entry's end; the saved entries are trimmed, so the restore key is too.
+    const stored = "https://studio.example, custom://fixture-user:fixture-pass@studio.example\u0085";
+    writeFileSync(join(home, "config.json"), JSON.stringify({ daemon: { allowedOrigins: stored } }));
+    const shown = read().entries.find((x) => x.key === "daemon.allowed_origins")!.value as string;
+    expect(shown).toBe("https://studio.example, custom://fixture-user:•••@studio.example ");
+    const { save, fileValue } = route();
+    expect((await save(`${shown.trim()}, https://other.example`)).status).toBe(200);
+    expect(fileValue()).toBe(`${stored}, https://other.example`);
   });
 });
 
