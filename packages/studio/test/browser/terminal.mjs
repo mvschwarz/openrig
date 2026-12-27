@@ -221,6 +221,12 @@ window.harness.run = async () => {
     }
     check(`one key, one fit (a ${width} px box): Core's answer and the grid's new size send no second fit`, fitsSent().length === 1, JSON.stringify(fitsSent()));
   }
+  // A fit Core never answers (the socket dropped mid-fit): the line drawn ahead of its answer goes back, and Fit to this screen is offered again.
+  await open({ width: 900, height: 600 }); await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
+  typeIn("a"); await until(() => fitsSent().length, 1000);
+  check("a fit drawn ahead of Core's answer says it's fitted at once", /Fitted to this screen/.test(main().querySelector("#tfit")?.textContent ?? ""), main().querySelector("#tfit")?.textContent ?? "");
+  await sleep(4400);
+  check("no answer from Core: the fitted line goes back and Fit to this screen is offered again", !/Fitted to this screen/.test(main().querySelector("#tfit")?.textContent ?? "") && !!main().querySelector("[data-fit-start]"), main().querySelector("#tfit")?.textContent ?? "");
   await open({ width: 900, height: 600 }); await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
   typeIn("a"); await until(() => fitsSent().length, 1000);
   typeIn("b"); await sleep(150);

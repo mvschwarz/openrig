@@ -57,6 +57,8 @@ export const ago2 = (iso, now = Date.now()) => {
 export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 /** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
+/** How long the page waits for Core's answer to a fit it drew ahead of that answer before putting the line back. */
+const FIT_ANSWER_MS = 4000;
 const withGeometry = (p) => `${p}${p.includes("?") ? "&" : "?"}geometry=1`;
 export const chatLabel = (m, name, mine = "You") => m.from === "me" ? (m.by === "you" ? "You" : m.byName ? m.byName : mine) : m.from === "other" ? `${m.handoff ? "Handoff from" : "From"} ${m.sender}` : name;
 export const when = (iso, now = new Date()) => {
@@ -1694,7 +1696,17 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // The footer is drawn as it will be once fitted before the size is measured: the fitted line (it can take a second line), and no "scroll
     // sideways" hint (a grid fitted to this screen isn't wider than it). Measured before, the size had a row or two too many, corrected
     // by a second fit once Core's answer drew them. If Core refuses, its answer redraws the line and the next refit the hint.
-    const drawnFitted = () => { if (!fitState.you) drawFit({ holder: device, you: true }); if (tw2) tw2.hidden = true; };
+    // Drawn ahead of Core's answer, so it says so (ahead): an answer that never comes (the socket dropped mid-fit) puts the line back as it was.
+    let aheadTimer = null;
+    const drawnFitted = () => {
+      if (!fitState.you) {
+        const before = fitState;
+        drawFit({ holder: device, you: true, ahead: true });
+        clearTimeout(aheadTimer);
+        aheadTimer = setTimeout(() => { if (!signal.aborted && fitState.ahead) drawFit(before); }, FIT_ANSWER_MS);
+      }
+      if (tw2) tw2.hidden = true;
+    };
     let lastTake = 0, sent = "", heldTimer = null;
     function takeSize() {
       if (!typingTakes({ typing, paired: !!paired, holding: lease.holding, refused: fitState.why ?? "", lastTake })) return;
