@@ -30,7 +30,8 @@ test("the words: how many are shown and how many the read left out, and an agent
   assert.equal(MWORDS.notInPart("Big box"), "This agent isn't in the part of Big box's agents Studio read: the list was cut short.");
   const page = src("machines.mjs");
   assert.match(page, /r\.truncated \? html`<p class="sub" style="padding:0 8px 8px" data-machine-cut>\$\{MWORDS\.cut\(agents\.length, r\.truncated\)\}/, "the group says the cut");
-  assert.match(page, /r\?\.truncated \? MWORDS\.notInPart\(name\) : MWORDS\.notHere\(name\)/, "a missing agent in a cut list: not in the part read");
+  assert.match(page, /r\?\.truncated\?\.agents \|\| r\?\.truncated\?\.rigs \? MWORDS\.notInPart\(name\) : MWORDS\.notHere\(name\)/,
+    "a missing agent in a list cut short of agents or rigs: not in the part read; a services-only cut is a whole agent list, so it's gone");
 });
 
 test("a paired agent whose conversation couldn't be read still says why it can't be typed into", async () => {
@@ -78,4 +79,13 @@ test("an agent cut beside a rig that couldn't be read says how many were left ou
   assert.match(h, /data-location-cut>Showing 1 agent; 6 more were left out of this read\.</);
   assert.doesNotMatch(h, /Showing \d+ of /, "no total that isn't known");
   assert.match(h, /lab/, "the rig that couldn't be read is still named");
+});
+
+test("a paired agent whose typing check fails still says why its box is locked, even when its conversation was read", async () => {
+  const who = { machine: "peer", seat: "work-builder@peerwork", agent: "work-builder", machineName: "Build VM" };
+  const ctx = { api: async (u) => (/\/current$/.test(u) ? { ok: true, messages: [] } : /only=typing$/.test(u) ? { ok: false, status: 503 } : null) };
+  const r = await pairedConversationApi(ctx, who).read({});
+  assert.equal(r.canSend, false); assert.equal(r.typing, "unknown"); assert.equal(r.machine, "Build VM");
+  const off = await pairedConversationApi({ api: async (u) => (/\/current$/.test(u) ? { ok: true, messages: [] } : { ok: true, typing: "off" }) }, who).read({});
+  assert.equal(off.typing, "off", "an explicit off stays off");
 });

@@ -225,7 +225,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   const name = pairedName(r?.machine ?? { id: machine }, list ?? undefined);
   const a = list ? list.find((x) => x.seat === seat) : null;
   if (!a) {
-    render(html`<div class="pad"><h2 class="t">${seat}</h2><p class="muted">${r?.ok === false ? r.why || MWORDS.noMachine : r?.why || (r?.truncated ? MWORDS.notInPart(name) : MWORDS.notHere(name))}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
+    render(html`<div class="pad"><h2 class="t">${seat}</h2><p class="muted">${r?.ok === false ? r.why || MWORDS.noMachine : r?.why || (r?.truncated?.agents || r?.truncated?.rigs ? MWORDS.notInPart(name) : MWORDS.notHere(name))}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
     return;
   }
   const known = (v) => v || ui.missing("Not known");

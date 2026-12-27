@@ -215,7 +215,8 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       if (session !== null && session !== now) onSession?.();
       session = now;
       const messages = Array.isArray(c.messages) ? c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)) : [];
-      return { canSend: canSend === true, ...(canSend !== true && (typing === "off" || typing === "unknown") ? { typing, machine: who.machineName ?? who.machine } : {}), messages };
+      // A typing check that failed (no answer, or not ok) is unknown too, so the locked box keeps its reason.
+      return { canSend: canSend === true, ...(canSend !== true ? { typing: typing === "off" ? "off" : "unknown", machine: who.machineName ?? who.machine } : {}), messages };
     },
     send: async (/** @type {{ text: string }} */ { text }) => {
       const r = await Promise.resolve(ctx.api(talk, { method: "POST", body: { text } })).catch(() => null);

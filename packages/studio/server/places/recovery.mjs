@@ -98,8 +98,11 @@ export function machineRead(m, r) {
   const stale = ok && typeof r.body.readAt === "string";
   const unreachable = ok && !stale && typeof r.body.why === "string" && r.body.why !== "";
   if (!ok || unreachable) return { machine: null, unknown: [`recovery:signin:${m.id}:`, `recovery:prompt:${m.id}:`] };
+  // A read cut short of agents or rigs (truncated, or rigs it couldn't read) hasn't seen every agent: an absence there proves nothing,
+  // so the machine's prompt and sign-in cards keep their state. A services-only cut is a whole agent list.
+  const t = r.body.truncated, cut = !!(t?.agents || t?.rigs) || (Array.isArray(r.body.unreadRigs) && r.body.unreadRigs.length > 0);
   return { machine: { id: m.id, name: r.body.machine?.name ?? m.name, page: r.body.machine?.page ?? m.page ?? null, agents: r.body.agents, stale },
-    unknown: stale ? [`recovery:prompt:${m.id}:`] : [] };
+    unknown: cut ? [`recovery:prompt:${m.id}:`, `recovery:signin:${m.id}:`] : stale ? [`recovery:prompt:${m.id}:`] : [] };
 }
 
 /** A prompt card whose agent already has an open ask in Needs you that came up at or after it stopped (Agents' rule, locations.mjs: that

@@ -481,18 +481,20 @@ test("a restart: a slow machine's last good agents show as last seen, never none
   assert.equal(after.body.slow, true);
   assert.deepEqual(after.body.agents.map((a) => a.seat ?? a.session ?? a.name), first.body.agents.map((a) => a.seat ?? a.session ?? a.name), "its last good agents, never none");
   assert.ok(after.body.readAt, "said as of when");
-  // Kept privately, and written only when the agents change.
+  // Kept privately. The same agents read again keep their agents as they were, with the latest good read's time (written at most every
+  // SAVE_AT_MS, so not on every read).
   assert.equal(statSync(file).mode & 0o777, 0o600);
-  const saved = readFileSync(file, "utf8"); slow = false;
+  const valueOf = () => JSON.parse(readFileSync(file, "utf8")).machines.laptop;
+  const saved = valueOf(); slow = false;
   t += 60 * 60_000; await m.agents(daemon, "laptop");
-  assert.equal(readFileSync(file, "utf8"), saved, "the same agents read again: nothing written");
-  // After a restart too: the same agents read again write nothing (only a change of agents is written).
-  const kept = readFileSync(file, "utf8"); slow = false; t += 60 * 60_000;
+  assert.deepEqual(valueOf().value, saved.value, "the same agents read again: the same agents saved"); assert.equal(valueOf().at, t, "dated from the latest read");
+  // After a restart too.
+  const kept = valueOf(); slow = false; t += 60 * 60_000;
   const reads = nodesRead; await restarted.agents(daemon, "laptop");
   for (let i = 0; i < 50 && nodesRead === reads; i++) await new Promise((r) => setTimeout(r, 10));   // the fresh read runs in the background
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(nodesRead > reads, "a fresh read ran");
-  assert.equal(readFileSync(file, "utf8"), kept, "an unchanged list after a restart: nothing written");
+  assert.deepEqual(valueOf().value, kept.value, "an unchanged list after a restart: the same agents saved");
   // Forget drops them from the file too.
   restarted.drop("laptop");
   assert.ok(!existsSync(file) || !JSON.parse(readFileSync(file, "utf8")).machines.laptop, "Forget drops them");
@@ -707,4 +709,114 @@ test("an older read that ends slow after the machine turned unreachable never pu
   assert.match(r.body.why ?? "", /couldn't be reached/); assert.equal(r.body.agents.length, 3);
   const after = await get("/api/places/machines/laptop/agents");
   assert.equal(after.body.slow, undefined, "the slow spell isn't put back");
+});
+
+// A daemon for one machine, answering as each test sets it: per-rig reads only (no batch), so a held read is one place.
+function oneMachine() {
+  const s = { hosts: [{ id: "laptop", transport: "http", url: "http://laptop:7433", name: "laptop", status: "reachable" }], ps: "ok", nodes: "ok",
+    seats: ["lead@team"], hold: null, reads: 0 };
+  const timeout = { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable", detail: "remote read timed out after 5000ms" } };
+  s.daemon = async (p) => {
+    if (p === "/api/hosts") return { status: 200, body: { hosts: s.hosts } };
+    if (p.startsWith("/api/rigs/nodes")) return s.batch === "slow" ? timeout : { status: 404, body: null };
+    if (p.startsWith("/api/ps/resources")) return { status: 404, body: null };
+    if (p.startsWith("/api/ps?")) {
+      if (s.ps === "refused") return { status: 503, body: null };   // a refused connection: no body, not this Studio's timeout
+      if (s.ps === "slow") return timeout;
+      return { status: 200, body: s.seats.length ? [{ rigId: "r1", name: "team", rigName: "team" }] : [] };
+    }
+    if (p.includes("/nodes")) {
+      s.reads++;
+      if (s.hold) { const h = s.hold; s.hold = null; await h; }
+      if (s.nodes === "slow") return timeout;
+      if (s.nodes === "fails") return { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "remote-error" } };
+      return { status: 200, body: s.seats.map((x) => ({ nodeId: `n-${x}`, canonicalSessionName: x, nodeKind: "agent", runtime: "claude-code", sessionStatus: "running", logicalId: `x.${x}` })) };
+    }
+    return { status: 404, body: null };
+  };
+  return s;
+}
+const tmpDir = async () => { const { mkdtempSync } = await import("node:fs"); const { tmpdir } = await import("node:os"); const { join } = await import("node:path"); return mkdtempSync(join(tmpdir(), "agents-")); };
+const savedOf = async (dir) => { const { readFileSync, existsSync } = await import("node:fs"); const f = `${dir}/machine-agents.json`; return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")).machines : {}; };
+
+test("after a restart, the saved agents are never served as a fresh read: the machine is read, and if it can't be, they're dated", async () => {
+  const dir = await tmpDir(), s = oneMachine(); let t = 1_000_000;
+  const m = createMachines({ now: () => t }); m.useDataDir(dir);
+  assert.equal((await m.agents(s.daemon, "laptop")).body.agents.length, 1);
+  t += 5_000;   // restarted inside AGENTS_MS of the saved read
+  const r = createMachines({ now: () => t }); r.useDataDir(dir);
+  const reads = s.reads; s.hosts[0].status = "unreachable"; s.ps = "refused";
+  const after = await r.agents(s.daemon, "laptop");
+  assert.ok(s.reads > reads || after.body.readAt, `read again, or dated as last seen: ${JSON.stringify(after.body)}`);
+  assert.equal(typeof after.body.readAt, "string", "never as if just read");
+});
+
+test("the same agents read again keep their saved time current, so a restart dates them from the latest read", async () => {
+  const dir = await tmpDir(), s = oneMachine(); let t = 1_000_000;
+  const m = createMachines({ now: () => t }); m.useDataDir(dir);
+  await m.agents(s.daemon, "laptop");
+  t += 20 * 60_000; await m.agents(s.daemon, "laptop");
+  assert.equal((await savedOf(dir)).laptop.at, t, "the latest good read's time");
+  t += 60_000; await m.agents(s.daemon, "laptop");
+  assert.equal((await savedOf(dir)).laptop.at, t - 60_000, "not rewritten on every read: a minute later, the file is left as it was");
+});
+
+test("a slow batch then a refused machine list is couldn't be reached, not slow: only the fallback's own timeouts make it slow", async () => {
+  const s = oneMachine(); s.batch = "slow"; s.ps = "refused"; let t = 1_000_000;
+  const m = createMachines({ now: () => t });
+  const r = await m.agents(s.daemon, "laptop");
+  assert.equal(r.body.slow, undefined, JSON.stringify(r.body)); assert.match(r.body.why, /couldn't be reached/);
+  // Every rig's own read failing, none of them a timeout, after a slow batch: those rigs couldn't be read, not a slow machine.
+  const k = oneMachine(); k.batch = "slow"; k.nodes = "fails";
+  const rigsRead = await createMachines({ now: () => t }).agents(k.daemon, "laptop");
+  assert.equal(rigsRead.body.slow, undefined, JSON.stringify(rigsRead.body)); assert.deepEqual(rigsRead.body.unreadRigs, ["team"]);
+  // CONTROL: the fallback timing out too is slow.
+  const c = oneMachine(); c.batch = "slow"; c.ps = "slow";
+  assert.equal((await createMachines({ now: () => t }).agents(c.daemon, "laptop")).body.slow, true);
+});
+
+test("a list-only read that finds the machine unreachable decides a read already in flight: it isn't put back as slow", async () => {
+  const s = oneMachine(); let t = 1_000_000;
+  const m = createMachines({ now: () => t });
+  await m.agents(s.daemon, "laptop");
+  t += AGENTS_MS + 1; s.nodes = "slow";
+  let go; s.hold = new Promise((ok) => { go = ok; });
+  const first = m.agents(s.daemon, "laptop");
+  await new Promise((ok) => setTimeout(ok, 20));
+  s.hosts[0].status = "unreachable"; t += 16_000; await m.machines(s.daemon);   // only the list is read again
+  go(); const r = await first;
+  assert.equal(r.body.slow, undefined, `the list's fresh reach decides: ${JSON.stringify(r.body)}`);
+});
+
+test("Forget while a read is in flight: that read never writes the forgotten machine back, in memory or on disk", async () => {
+  const dir = await tmpDir(), s = oneMachine(); let t = 1_000_000;
+  const m = createMachines({ now: () => t }); m.useDataDir(dir);
+  let go; s.hold = new Promise((ok) => { go = ok; });
+  const pending = m.agents(s.daemon, "laptop");
+  await new Promise((ok) => setTimeout(ok, 20));
+  m.drop("laptop"); go(); await pending;
+  assert.equal((await savedOf(dir)).laptop, undefined, "not written back to the file");
+  const again = oneMachine(); again.seats = ["other@lab"]; const reads = again.reads;
+  const r = await m.agents(again.daemon, "laptop");
+  assert.ok(again.reads > reads, "read again, never served from the forgotten read"); assert.deepEqual(r.body.agents.map((a) => a.seat), ["other@lab"]);
+});
+
+test("a slow machine whose kept list is empty waits for its due read, never answering the empty list at once", async () => {
+  const s = oneMachine(); s.seats = []; let t = 1_000_000;
+  const m = createMachines({ now: () => t });
+  assert.deepEqual((await m.agents(s.daemon, "laptop")).body.agents, []);
+  t += AGENTS_MS + 1; s.ps = "slow"; s.seats = ["lead@team"];
+  assert.equal((await m.agents(s.daemon, "laptop")).body.slow, true);
+  t += SLOW_FIRST_MS + 1; s.ps = "ok";
+  const r = await m.agents(s.daemon, "laptop");
+  assert.equal(r.body.slow, undefined, JSON.stringify(r.body)); assert.deepEqual(r.body.agents.map((a) => a.seat), ["lead@team"]);
+});
+
+test("Forget clears a machine's slow spell, its load and its reach, so a machine linked again under the same id is read at once", async () => {
+  const s = oneMachine(); let t = 1_000_000;
+  const m = createMachines({ now: () => t });
+  s.ps = "slow"; assert.equal((await m.agents(s.daemon, "laptop")).body.slow, true);
+  m.drop("laptop"); s.ps = "ok"; t += 1_000;
+  const r = await m.agents(s.daemon, "laptop");
+  assert.equal(r.body.slow, undefined, JSON.stringify(r.body)); assert.equal(r.body.agents.length, 1);
 });

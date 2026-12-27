@@ -4,7 +4,7 @@ import test from 'node:test'; import assert from 'node:assert/strict'; import fs
 import { startupOf, agentOf } from '../server/places/machines.mjs';
 import { aboutOf } from '../server/host.mjs';
 import { recoveryOf, signinLine } from '../web/places/agents/recovery.mjs';
-import { conditionsOf, createConditionHistory, HISTORY_MS, signinsOn } from '../server/places/recovery.mjs';
+import { conditionsOf, createConditionHistory, HISTORY_MS, signinsOn, machineRead } from '../server/places/recovery.mjs';
 import { handle as needs } from '../server/places/needs.mjs';
 import needsPlace from '../web/places/needs/index.mjs';
 import { _closeStores, _resetAgents } from '../server/places/lib/context.mjs';
@@ -373,4 +373,15 @@ test("an agent's unknown entry keeps that agent's card only: lead@team never cov
   t += 60_000;
   h.note([card("recovery:prompt:m1:a@x")]); t += 60_000;
   assert.deepEqual(h.note([], ["recovery:prompt:m1:"]).current.map((c) => c.id), ["recovery:prompt:m1:a@x"], "a machine's prefix keeps its cards");
+});
+
+test("a machine read cut short of agents or rigs keeps its prompt and sign-in cards as they were, never Cleared on an absence", () => {
+  const m = { id: "big", name: "Big box" }, agents = [{ id: "m:big:a@r", seat: "a@r" }];
+  for (const cut of [{ truncated: { rigs: 0, agents: 6, services: 0 } }, { truncated: { rigs: 2, agents: 0, services: 0 } }, { unreadRigs: ["lab"] }]) {
+    const got = machineRead(m, { status: 200, body: { agents, ...cut } });
+    assert.ok(got.machine, "its agents still count where they're read");
+    assert.deepEqual(got.unknown.sort(), ["recovery:prompt:big:", "recovery:signin:big:"], JSON.stringify(cut));
+  }
+  // A services-only cut is a whole agent list: nothing held.
+  assert.deepEqual(machineRead(m, { status: 200, body: { agents, truncated: { rigs: 0, agents: 0, services: 3 } } }).unknown, []);
 });

@@ -54,7 +54,8 @@ export const AGENTS_MS = 15_000;        // a machine's agents are reused this lo
 export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
 // A slow machine is read again at most this often, doubling while it stays slow (no reads piling onto a struggling machine).
 export const SLOW_FIRST_MS = 30_000, SLOW_MAX_MS = 5 * 60_000;
-export const KEEP_MS = 10 * 60_000;     // a machine that can't be read shows its last good agents this long, marked with when
+export const KEEP_MS = 10 * 60_000;
+export const SAVE_AT_MS = 5 * 60_000;    // the same agents read again: their saved time is written at most this often     // a machine that can't be read shows its last good agents this long, marked with when
 const MAX_MACHINES = 20, MAX_RIGS = 50, MAX_AGENTS = 300, AT_ONCE = 4;
 export const WORDS = {
   list: "Your other machines couldn't be listed just now. Check again in a moment.",
@@ -218,8 +219,11 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
   // slowness: a machine whose last agents read was only slow, and when it may be read again ({ wait, until }); gone once it answers or can't be reached.
   const slowness = new Map();
-  // The reach each machine's latest agents request saw (Core's /api/hosts check), so a read that started before it changed still answers to it.
+  // The reach Core's latest /api/hosts check gave each machine (a list read or an agents request), so a read that started before it
+  // changed still answers to it.
   const reachNow = new Map();
+  // Each machine's link generation: Forget or a new link (drop) moves it on, so a read that began before never writes back what it found.
+  const linkGen = new Map();
   // busy: a slow machine's load as Core reports it (GET /api/ps/resources, read once per slow spell, in the background), so the page can say
   // why it's slow: { load: the last minute's load per CPU, cpu: percent busy } when either is high; gone once it answers.
   const busyOf = new Map();
@@ -254,7 +258,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   };
   // Each machine's last good agents, kept in <dataDir>/machine-agents.json across restarts (written only when they change), so after a
   // restart a machine that's slow or out of reach shows its agents as last seen, with when, never none while it can't be read.
-  let agentsPath = /** @type {string | null} */ (null), agentsLoaded = false, agentsSaved = "";
+  // The same agents read again are written at most every SAVE_AT_MS, so the saved time stays near the latest good read (a restart dates
+  // them from it, and KEEP_MS counts from it) without a write on every read.
+  let agentsPath = /** @type {string | null} */ (null), agentsLoaded = false, agentsSaved = "", agentsSavedAt = 0;
   const loadAgents = () => {
     if (agentsLoaded || !agentsPath) return;
     agentsLoaded = true;
@@ -262,22 +268,24 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const j = JSON.parse(readFileSync(agentsPath, "utf8"));
       for (const [id, v] of Object.entries(j?.machines ?? {})) {
         const e = /** @type {any} */ (v);
-        if (HOST_ID.test(id) && !byMachine.has(id) && Number.isFinite(e?.at) && Array.isArray(e?.value?.agents)) byMachine.set(id, { at: e.at, value: e.value });
+        // restored: shown as last seen, never taken as this run's fresh read (a seat admitted to a terminal, or Needs you's cards).
+        if (HOST_ID.test(id) && !byMachine.has(id) && Number.isFinite(e?.at) && Array.isArray(e?.value?.agents)) byMachine.set(id, { at: e.at, value: e.value, restored: true });
       }
       // What saveAgents compares (each machine's agents, not when they were read): an unchanged list after a restart writes nothing.
       agentsSaved = JSON.stringify(Object.fromEntries([...byMachine].map(([id, v]) => [id, v.value])));
+      agentsSavedAt = Math.max(0, ...[...byMachine.values()].map((v) => v.at));
     } catch { /* none kept yet */ }
   };
   const saveAgents = () => {
     if (!agentsPath) return;
     const machinesNow = Object.fromEntries([...byMachine].map(([id, v]) => [id, { at: v.at, value: v.value }]));
     const values = JSON.stringify(Object.fromEntries([...byMachine].map(([id, v]) => [id, v.value])));
-    if (values === agentsSaved) return;   // the same agents read again: nothing written
+    if (values === agentsSaved && now() - agentsSavedAt < SAVE_AT_MS) return;   // the same agents read again lately: nothing written
     try {
       mkdirSync(path.dirname(agentsPath), { recursive: true });
       const tmp = `${agentsPath}.tmp`;
       writeFileSync(tmp, `${JSON.stringify({ machines: machinesNow })}\n`, { mode: 0o600 });
-      renameSync(tmp, agentsPath); agentsSaved = values;
+      renameSync(tmp, agentsPath); agentsSaved = values; agentsSavedAt = now();
     } catch { /* kept for this run only */ }
   };
   /** This Studio's data directory: the kept names and each machine's last good agents live there. Set at the host's start, and on each
@@ -342,6 +350,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
           // link), so the network's entry for the same computer joins this one and it's listed once (web locations.mjs).
           ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}) });
+        reachNow.set(h.id, out[out.length - 1].reach);   // the fresh reach, for a read already in flight (agents() below)
         if (out.length >= MAX_MACHINES) break;
       }
       // Two machines that would read alike (two Cores on one box, both named by its hostname) are told apart by their entry ids.
@@ -392,9 +401,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const lists = Object.values(byRig);
       return agentsFrom(lists.slice(0, MAX_RIGS).map((n) => (Array.isArray(n) ? n : [])), [], m, Math.max(0, lists.length - MAX_RIGS));
     }
-    const batchSlow = slowAnswer(all, m);
     const ps = await daemon(`/api/ps?${q}`).catch(() => ({ status: 0, body: null }));
-    if (ps.status !== 200 || !Array.isArray(ps.body)) return batchSlow || slowAnswer(ps, m) ? { slow: true } : null;
+    // Classified by the fallback's own answer: a refused list after a slow batch is couldn't be reached, never slow.
+    if (ps.status !== 200 || !Array.isArray(ps.body)) return slowAnswer(ps, m) ? { slow: true } : null;
     const listed = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId), rigs = listed.slice(0, MAX_RIGS);
     const groups = new Array(rigs.length); let next = 0, slowRigs = 0;
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, rigs.length) }, async () => {
@@ -407,8 +416,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     }));
     // Any rig's own read only slow (a timeout, by each read's own answer): the machine reads slow, and its last good agents stay whole and
     // dated, with its back-off. A part read on time never stands in for the whole, nor is a timed-out read taken as the machine recovered.
-    // After a slow batch, no rig read either: the same. Only rigs that failed for another reason are named as unread.
-    if (slowRigs || (batchSlow && rigs.length && groups.every((g) => g === null))) return { slow: true };
+    // Only rigs that failed for another reason are named as unread, after a slow batch too (a refused rig read isn't a slow machine).
+    if (slowRigs) return { slow: true };
     const unreadRigs = rigs.filter((_, i) => groups[i] === null).map((e) => str(e.rigName) ?? str(e.name) ?? e.rigId.slice(0, 80));
     return agentsFrom(groups, unreadRigs, m, listed.length - rigs.length);
   }
@@ -444,13 +453,16 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // its outage line and its terminal's words name it as the tree does, never "Unnamed machine" or "That machine".
     // Its shell connection too (ssh, from the entry's notes): the agent page's exact step reads this machine object, never the list's.
     const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: nameFor(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
-    if (kept && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
+    if (kept && !kept.restored && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
     // One read in flight per machine. What it found is kept as it lands: good agents (and the machine isn't slow), slow (read again only
     // after a wait that doubles while it stays slow), or can't be reached.
     const start = () => {
       let f = flights.get(id);
       if (!f) {
+        const gen = linkGen.get(id) ?? 0;
         f = readAgents(daemon, m).catch(() => null).then((/** @type {any} */ r) => {
+          // Forgotten (or linked again) while it was read: what it found belongs to the link it read, so nothing is kept or saved.
+          if ((linkGen.get(id) ?? 0) !== gen) return null;
           // A read that began while the machine was reachable and ended slow after Core's check turned it unreachable: the fresh reach
           // decides, so slow isn't put back (it reads as couldn't be reached).
           if (r?.slow && reachNow.get(id) === "unreachable") r = null;
@@ -463,7 +475,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
           } else slowness.delete(id);
           if (!r?.slow) busyOf.delete(id);
           return r;
-        }).finally(() => flights.delete(id));
+        }).finally(() => { if (flights.get(id) === f) flights.delete(id); });
         flights.set(id, f);
       }
       return f;
@@ -478,7 +490,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // A slow machine: its last good agents at once, however old, never waiting on it; a read again only once its wait is over, in the
     // background. With none kept, it says it's slow, and isn't read again until its wait is over either.
     const was = slowness.get(id);
-    if (was && kept) { if (now() >= was.until) void start(); return lastSeen(WORDS.slowLastSeen, true); }
+    // With none kept (or an empty list), a due read is waited for below.
+    if (was && kept?.value?.agents?.length) { if (now() >= was.until) void start(); return lastSeen(WORDS.slowLastSeen, true); }
     if (was && now() < was.until) return { status: 200, body: { machine: machineOf([]), agents: [], why: WORDS.slow(machineOf([]).name), slow: true, ...busy() } };
     const got = await start();
     if (got && !got.slow) return { status: 200, body: { machine: machineOf(got.agents, true), ...got } };
@@ -554,7 +567,13 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
   handle.drop = (/** @type {string | undefined} */ id) => {
     list = null; listFlight = null;
-    if (id) { const had = byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); if (keptNames().delete(id)) saveKept(); if (had) saveAgents(); }
+    if (id) {
+      const had = byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id);
+      // Its slow spell, load and reach go too, and a read still in flight is the old link's (linkGen): a machine linked again under the
+      // same id starts fresh.
+      slowness.delete(id); busyOf.delete(id); reachNow.delete(id); linkGen.set(id, (linkGen.get(id) ?? 0) + 1);
+      if (keptNames().delete(id)) saveKept(); if (had) saveAgents();
+    }
   };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
