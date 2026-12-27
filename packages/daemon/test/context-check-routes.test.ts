@@ -147,4 +147,80 @@ describe("/api/context", () => {
     expect((await app.request("/api/context/repairs/0123456789abcdef")).status).toBe(404);
     expect((await app.request("/api/context/repairs/..%2F..%2Fx/apply", { method: "POST" })).status).toBe(404);
   });
+
+  it("resolves rig names and unqualified sessions to the newest live rig, ignoring archived generations while still allowing explicit archived rig ids", async () => {
+    const repo = new RigRepository(db);
+    const oldRigId = rigId;
+    const oldNode = db.prepare("SELECT id FROM nodes WHERE rig_id = ? AND logical_id = 'dev1.impl'").get(oldRigId) as { id: string };
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-old-canon', ?, 'dev1-impl@acme', 'exited')").run(oldNode.id);
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-old-adopted', ?, 'my-existing-claude', 'exited')").run(oldNode.id);
+    repo.archiveRig(oldRigId);
+
+    const liveRigId = repo.createRig("acme").id;
+    const liveCwd = path.join(root, "work", "live-seat");
+    const liveDev1 = repo.addNode(liveRigId, "dev1.impl", { runtime: "claude-code", cwd: liveCwd });
+    write(path.join(liveCwd, "CLAUDE.md"), `# dev1-impl\nRead ${root}/docs/team/playbook.md first.\n`);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(liveDev1.id, "[]", "[]", "[]", "claude-code");
+    const qaCwd = path.join(root, "work", "live-qa");
+    const liveQa = repo.addNode(liveRigId, "dev2.qa", { runtime: "claude-code", cwd: qaCwd });
+    write(path.join(qaCwd, "CLAUDE.md"), "# dev2-qa\n");
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(liveQa.id, "[]", "[]", "[]", "claude-code");
+
+    const app = checkApp();
+
+    // Name lookup resolves the live generation (0 gaps, includes new seat dev2.qa), not the archived one (1 gap).
+    const liveCheck = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme" }), headers: { "content-type": "application/json" } });
+    expect(liveCheck.status).toBe(200);
+    const liveCheckBody = await liveCheck.json() as { rig: { id: string; name: string }; counts: { gaps: number }; seats: Array<{ seat: { logicalId: string } }> };
+    expect(liveCheckBody.rig).toEqual({ id: liveRigId, name: "acme" });
+    expect(liveCheckBody.counts.gaps).toBe(0);
+    expect(liveCheckBody.seats.map((s) => s.seat.logicalId).sort()).toEqual(["dev1.impl", "dev2.qa"]);
+
+    // New seat in the live generation is found by rig name.
+    const qaRes = await app.request("/api/context/seat?seat=dev2.qa&rig=acme");
+    expect(qaRes.status).toBe(200);
+    expect(((await qaRes.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId: liveRigId, logicalId: "dev2.qa" });
+
+    // Unqualified session name skips the archived generation's stored session and resolves to the live rig even before the live seat has a session row.
+    const bySession = await app.request("/api/context/seat?seat=dev1-impl@acme");
+    expect(bySession.status).toBe(200);
+    expect(((await bySession.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId: liveRigId, logicalId: "dev1.impl" });
+
+    const checkBySession = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ seat: "dev1-impl@acme" }), headers: { "content-type": "application/json" } });
+    expect(checkBySession.status).toBe(200);
+    expect(await checkBySession.json()).toMatchObject({ rig: { id: liveRigId, name: "acme" }, counts: { gaps: 0 } });
+
+    // An adopted session belonging only to an archived rig does not match unqualified lookups, but explicit archived rig id still resolves it.
+    expect((await app.request("/api/context/seat?seat=my-existing-claude")).status).toBe(404);
+    const explicitAdopted = await app.request(`/api/context/seat?seat=my-existing-claude&rig=${encodeURIComponent(oldRigId)}`);
+    expect(explicitAdopted.status).toBe(200);
+    expect(((await explicitAdopted.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId: oldRigId, logicalId: "dev1.impl" });
+
+    const explicitOldCheck = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: oldRigId }), headers: { "content-type": "application/json" } });
+    expect(explicitOldCheck.status).toBe(200);
+    expect(await explicitOldCheck.json()).toMatchObject({ rig: { id: oldRigId, name: "acme" }, counts: { gaps: 1 } });
+
+    // When two unarchived rigs share the same name (e.g., after unarchiving an older generation) even with equal created_at,
+    // both name and unqualified session lookups resolve the newest generation rather than an older rig's stored session row.
+    repo.unarchiveRig(oldRigId);
+    db.prepare("UPDATE rigs SET created_at = '2026-12-27 12:00:00' WHERE id IN (?, ?)").run(oldRigId, liveRigId);
+    const twoUnarchivedCheck = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme" }), headers: { "content-type": "application/json" } });
+    expect(twoUnarchivedCheck.status).toBe(200);
+    expect(await twoUnarchivedCheck.json()).toMatchObject({ rig: { id: liveRigId, name: "acme" }, counts: { gaps: 0 } });
+    const twoUnarchivedSeat = await app.request("/api/context/seat?seat=dev1-impl@acme");
+    expect(twoUnarchivedSeat.status).toBe(200);
+    expect(((await twoUnarchivedSeat.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId: liveRigId, logicalId: "dev1.impl" });
+
+    // An archived-only rig is 404 by name or unqualified session, but reachable by explicit id.
+    const retiredId = repo.createRig("retired").id;
+    const retiredNode = repo.addNode(retiredId, "lead.pm", { runtime: "claude-code", cwd: path.join(root, "work", "retired") });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-retired', ?, 'lead-pm@retired', 'exited')").run(retiredNode.id);
+    repo.archiveRig(retiredId);
+
+    expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "retired" }), headers: { "content-type": "application/json" } })).status).toBe(404);
+    expect((await app.request("/api/context/seat?seat=lead-pm@retired")).status).toBe(404);
+    expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: retiredId }), headers: { "content-type": "application/json" } })).status).toBe(200);
+  });
 });

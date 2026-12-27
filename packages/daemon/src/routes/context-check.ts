@@ -23,34 +23,49 @@ function depsOf(c: { get(key: never): unknown }): CheckDeps {
   return daemonCheckDeps(rigRepo.db as Database.Database, (c.get("contextPackLibrary" as never) as ContextPackLibraryService | undefined) ?? null);
 }
 
+// A name means the live team: `rig up` on a stopped team archives the old rig row and makes a new one with the same name, so an
+// archived row is reachable only by its id, and of the unarchived ones the newest wins.
 function rigIdOf(db: Database.Database, rig: string): string | null {
-  const row = db.prepare("SELECT id FROM rigs WHERE id = ? OR name = ? ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1").get(rig, rig, rig) as { id: string } | undefined;
+  const row = db.prepare(
+    "SELECT id FROM rigs WHERE id = ? OR (name = ? AND archived_at IS NULL) ORDER BY (id = ?) DESC, created_at DESC, rowid DESC LIMIT 1",
+  ).get(rig, rig, rig) as { id: string } | undefined;
   return row?.id ?? null;
 }
 
 /** A seat named by its session name (dev1-impl@acme), or by its logical id within a named rig. */
 export function resolveSeatRef(db: Database.Database, seat: string, rig?: string | null): { rigId: string; logicalId: string } | null {
-  // A session's stored name first: an adopted seat keeps the name it came with (my-existing-claude), which no rule derives (#5439).
   // A rig named but not on this daemon finds nothing (IyK-i): never read as "any rig", so a same-named seat elsewhere isn't taken for it.
-  if (rig && !rigIdOf(db, rig)) return null;
-  try {
-    const rigId = rig ? rigIdOf(db, rig) : null;
-    const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId FROM sessions s JOIN nodes n ON n.id = s.node_id
-      WHERE s.session_name = ? AND (? IS NULL OR n.rig_id = ?) ORDER BY s.rowid DESC LIMIT 1`).get(seat, rigId, rigId) as { rigId: string; logicalId: string } | undefined;
-    if (stored) return stored;
-  } catch { /* a database without sessions: the names below */ }
   if (rig) {
     const rigId = rigIdOf(db, rig);
     if (!rigId) return null;
+    try {
+      const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
+        FROM sessions s JOIN nodes n ON n.id = s.node_id
+        WHERE s.session_name = ? AND n.rig_id = ?
+        ORDER BY s.rowid DESC LIMIT 1`).get(seat, rigId) as { rigId: string; logicalId: string } | undefined;
+      if (stored) return stored;
+    } catch { /* a database without sessions: the names below */ }
     const nodes = db.prepare("SELECT logical_id FROM nodes WHERE rig_id = ?").all(rigId) as Array<{ logical_id: string }>;
     const name = (db.prepare("SELECT name FROM rigs WHERE id = ?").get(rigId) as { name: string }).name;
     const hit = nodes.find((n) => n.logical_id === seat) ?? nodes.find((n) => canonical(n.logical_id, name) === seat || canonical(n.logical_id, name) === `${seat}@${name}`);
     return hit ? { rigId, logicalId: hit.logical_id } : null;
   }
+  // When a session name carries `@<rig>`, resolve against that rig's newest live generation first so an older unarchived rig's
+  // stored session row cannot shadow a newly created seat with no session row yet. Nothing after `@` (`missing@`) names no rig (I1LoC).
   const at = seat.lastIndexOf("@");
-  // Nothing after the "@" (`missing@`) names no rig: not found, never the same lookup again (I1LoC).
-  if (at <= 0 || at === seat.length - 1) return null;
-  return resolveSeatRef(db, seat, seat.slice(at + 1));
+  if (at > 0 && at < seat.length - 1) {
+    const scoped = resolveSeatRef(db, seat, seat.slice(at + 1));
+    if (scoped) return scoped;
+  }
+  // Otherwise look up the stored session name across live rigs (adopted seats keep their original name, #5439), newest rig first.
+  try {
+    const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
+      FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
+      WHERE s.session_name = ? AND r.archived_at IS NULL
+      ORDER BY r.created_at DESC, r.rowid DESC, s.rowid DESC LIMIT 1`).get(seat) as { rigId: string; logicalId: string } | undefined;
+    if (stored) return stored;
+  } catch { /* a database without sessions */ }
+  return null;
 }
 function canonical(logicalId: string, rigName: string): string {
   const dot = logicalId.indexOf(".");
