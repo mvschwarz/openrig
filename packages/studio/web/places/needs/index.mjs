@@ -1714,8 +1714,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
             ...(outcome === "ended" ? { answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, agent: agentName(i.asker ?? i.from, pageNamed),
               ...(typeof res.terminalOf === "string" && res.terminalOf && !i.machine ? { terminalOf: res.terminalOf } : {}) } : {}),
             ...(outcome === "unknown" ? { answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream } : {}) }; })());
-      // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id), for Check to send it again.
-      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick } }); }
+      // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id, and the decision it sent), for Check to send it again.
+      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick, decided: dec0 } }); }
       // Words a part's answer went without stay apart from its status (the next answer replaces that), until the card closes; then
       // they go on its receipt. Words that land later (sent again) leave the list.
       // They're kept in this browser too (writeKept), so a reload keeps them, until the person dismisses them.
@@ -1725,6 +1725,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       { const k = keyOf(i), n = notes.get(k);
         const off = [...(notes.get(`off:${k}`) ?? [])].filter((w) => !(wordsLanded && w.text === sentWithPick));
         if (n?.outcome === "partial" && sentWithPick && !wordsLanded && !off.some((w) => w.text === sentWithPick)) off.push({ text: sentWithPick, sure: !!dropped });
+        // Words typed while an answer that closed the card was on its way weren't sent: the draft goes below, so they go on the receipt, with Copy.
+        const late = closed ? String(notes.get(`own:${k}`) ?? "").trim() : "";
+        if (late && late !== String(body.text ?? "").trim() && !off.some((w) => w.text === late)) off.push({ text: late, sure: true, edited: true });
         const receipt = closed || n?.answerNotSent === true || n?.outcome === "elsewhere";
         if (receipt && off.length && n) notes.set(k, { ...n, wordsOff: off });
         keepOff(off); }
@@ -1757,7 +1760,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Unconfirmed: check once, on its own, while this answer is still the card's latest word; then redraw whichever view is showing.
       if (!again && notes.get(keyOf(i))?.outcome === "unknown") {
         const mine = notes.get(keyOf(i)), here = location.href;
-        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return; await answer(i, body, { quick, again: true }); fresh();
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return; await answer(i, body, { quick, again: true, decided: dec0 }); fresh();
           if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
         if (typeof tm === "object") tm.unref?.();   // in Node (the tests), a pending check never holds the process open
       }
@@ -2030,7 +2033,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // with this answer, shown Decided and kept in Decided; a plain re-read only sees the card gone.
         const n = notes.get(ds.check);
         if (n?.answerUnconfirmed === true && n.replay) {
-          const here = location.href; await answer(n.replay.i, n.replay.body, { quick: n.replay.quick, again: true }); fresh();
+          const here = location.href; await answer(n.replay.i, n.replay.body, { quick: n.replay.quick, again: true, decided: n.replay.decided }); fresh();
           // As the automatic check does: a list read that redrew the view meanwhile has replaced this draw, so go to it again.
           if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true });
           return;

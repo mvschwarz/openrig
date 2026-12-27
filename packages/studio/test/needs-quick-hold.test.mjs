@@ -320,3 +320,27 @@ test("a held press sends the Standing setting its hold line showed: names that a
   assert.equal(s.posts.length, 1);
   assert.ok(!(s.posts[0].decision?.kind === "standing" && s.posts[0].decision?.reach), `sent as the hold line said, never Standing with a reach: ${JSON.stringify(s.posts[0].decision)}`);
 });
+
+test("an unconfirmed held press is sent again with the decision it first sent: names that arrive after it don't turn the automatic check or Check Standing", async (t) => {
+  fake(t);
+  const standing = (id) => ({ ...decision(id), project: "importer", ask: { ...decision(id).ask, proposal: { title: "Ship on weekdays", kind: "standing" } } });
+  let arrive = (/** @type {any} */ _v) => {};
+  const late = new Promise((r) => { arrive = r; });
+  // Every write comes back without the item: unconfirmed, then not confirmed by the automatic check either, so Check is offered.
+  const id = "qitem-standing-unconfirmed", s = studio("v-standing-unconfirmed", [standing(id)], { read: { names: late }, post: async () => ({ ok: true }) });
+  const e = await s.open({ open: id });
+  await click(e, { moreFold: id }); await settle();
+  await click(e, { press: id, q: "q1", o: "yes" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1, "the held press sent once");
+  const first = s.posts[0].decision;
+  assert.ok(!(first?.kind === "standing" && first?.reach), `the first write isn't Standing with a reach: ${JSON.stringify(first)}`);
+  // The names land after the first write, before it's confirmed.
+  arrive({ ok: true, names: { project: "importer", mission: "m1" }, reaches: ["mission", "project"], reach: "mission" }); await settle();
+  t.mock.timers.tick(answerTiming.recheckMs); await settle();
+  assert.equal(s.posts.length, 2, "the automatic check sent it again");
+  assert.deepEqual(s.posts[1].decision, first, "the automatic check sends the decision the first write sent");
+  await click(e, { check: id }); await settle();
+  assert.equal(s.posts.length, 3, "Check sent it again");
+  assert.deepEqual(s.posts[2].decision, first, "Check sends the decision the first write sent");
+});

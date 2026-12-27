@@ -481,8 +481,12 @@ async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAns
   let reloaded = "", dismissed = "", keptAfter = null;
   if (reloadAs) { const r2 = el(), now = reply(it).item, c2 = { ...ctxOf(reloadAs, [now], null), api: async () => ({ ...body(reloadAs, [now]), wordsWithPicks: true }) };
     await needs.main(r2, { ...route }, c2, signal); reloaded = r2.innerHTML;
-    // Dismiss: the person is done with them; they go from the card and from this browser.
-    await r2.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { keptDismiss: it.id, keptText: WORDS2 } }) } });
+    // Dismiss: the person is done with them; they go from the card and from this browser. The click carries the rendered button's own
+    // attribute values (decoded as the browser's dataset would), never values the test makes up.
+    const btn = /<button[^>]*data-kept-dismiss="([^"]*)" data-kept-text="([^"]*)"/.exec(reloaded);
+    assert.ok(btn, "the reloaded card has its Dismiss button");
+    const raw = (/** @type {string} */ v) => v.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    await r2.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { keptDismiss: raw(btn[1]), keptText: raw(btn[2]) } }) } });
     await needs.main(r2, { ...route }, c2, signal); dismissed = r2.innerHTML; keptAfter = typeof needsPage.readKept === "function" ? needsPage.readKept(it) : null; }
   // Then the next question's answer, which may close the ask (thenAnswer: Core's reply to it).
   if (thenAnswer) {
@@ -553,6 +557,20 @@ test("words an older server didn't keep are still on the card, with Copy, after 
   assert.equal(r.box, "", "and never back in the box");
   assert.ok(!r.dismissed.includes(ANSWER_WORDS.wordsDropped) && !/data-copy="Only after the review\.">/.test(r.dismissed), "Dismiss takes them off the card");
   assert.deepEqual(r.keptAfter, [], "and out of this browser");
+});
+
+test("words typed while an answer that closes the ask is on its way go on its receipt, with Copy, never lost with the draft", async () => {
+  const closes = (it) => ({ ok: true, outcome: "recorded", item: { ...it, open: false, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` }, q2: "now" } } } });
+  const r = await partialWithWords("ask-closing-typed", closes, { typedMeanwhile: "Also tell ops before the release." });
+  assert.equal(r.posts.length, 1);
+  assert.match(r.html, /data-answered-line/, "answered");
+  assert.ok(r.html.includes(ANSWER_WORDS.wordsEdited), "the receipt says they changed on the way and weren't sent");
+  assert.match(r.html, /<blockquote class="nd-unsent">Also tell ops before the release\.<\/blockquote>/, "the words, on the receipt");
+  assert.match(r.html, /data-copy="Also tell ops before the release\.">/, "with Copy");
+  assert.equal(r.box, "", "the draft is retired with the answer");
+  // Words that went with the answer aren't repeated as unsent.
+  const same = await partialWithWords("ask-closing-same", closes);
+  assert.ok(!same.html.includes(ANSWER_WORDS.wordsEdited), "nothing typed meanwhile: no note");
 });
 
 const droppedQ1 = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
