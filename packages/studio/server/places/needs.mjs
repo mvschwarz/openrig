@@ -744,7 +744,8 @@ export async function handle(req, res, args) {
     if (conditionsRefreshing) rec = await Promise.resolve(args.recovery(c, { keptOnly: true })).catch(() => null);
     const recNow = (Array.isArray(rec?.current) ? rec.current : []).filter((x) => !askedAlready(x, w.items)), recCleared = Array.isArray(rec?.cleared) ? rec.cleared : [];
     // Conditions the badge can't vouch for make its count partial (n+), so neither it nor Home says a sure "nothing" without them: none
-    // read (failed, or still being read with nothing kept), this machine's roster unread (rec.unread), or a read with no conditions list.
+    // read (failed, or still being read with nothing kept), this machine's roster or a stopped agent's open work unread (rec.unread), or a
+    // read with no conditions list.
     // A kept read answers while its read runs, whatever it holds: a count above 0 as it was, and a kept read with nothing in it a sure 0
     // (a slow, quiet machine read "?" for ever, while Needs you said nothing was waiting). A clearing or a new one shows at the next read.
     const conditionsUnknown = hasRecovery && (rec == null || rec.unread === true || !Array.isArray(rec.current));

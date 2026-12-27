@@ -13,15 +13,17 @@ const T0 = Date.parse("2026-12-08T15:00:00.000Z");
 
 /** A Studio host over a stand-in Core whose lead is or isn't at a prompt, with a controlled clock. */
 async function studio(t, { coreDelayMs = 0 } = {}) {
-  const s = { clock: T0, prompt: false, psFails: false, psReads: 0 };
+  const s = { clock: T0, prompt: false, psFails: false, psReads: 0, stopped: false, workFails: false };
   const node = () => ({ logicalId: "x.lead", canonicalSessionName: "lead@team", runtime: "codex", startupStatus: "ready",
     activityState: s.prompt ? { display: "needs-input", needsInput: { reason: "selection_prompt" } } : { display: "idle" } });
   const cfg = { ...CFG, agentRigs: "all", lead: "lead@team" };
   const lead = { key: "k-lead", seat: "lead@team", runtime: "codex", logicalId: "x.lead", available: true, conversation: "c", state: "running", activity: { state: "idle", at: "2026-12-08T15:00:10.000Z" } };
   // s.rigUnread: box-chat lists the lead's rig as one it couldn't read this time (all rigs: { rig, why } and no agents).
-  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [s.rigUnread ? { rig: "team", why: "That rig couldn't be read just now.", agents: [] } : { rig: "team", agents: [lead] }] }] : [404, {}] };
+  // s.stopped: the lead has stopped; s.workFails: Core's queue read of its open work fails (the stopped-agent card can't be built).
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [s.rigUnread ? { rig: "team", why: "That rig couldn't be read just now.", agents: [] } : { rig: "team", agents: [{ ...lead, state: s.stopped ? "stopped" : lead.state }] }] }] : [404, {}] };
   const fetchImpl = async (url) => {
-    const p = new URL(String(url)).pathname;
+    const u = new URL(String(url)), p = u.pathname;
+    if (p === "/api/queue/list" && u.searchParams.get("destinationSession") === "lead@team") return s.workFails ? new Response("{}", { status: 503 }) : new Response("[]", { status: 200 });
     if (p === "/api/ps") {
       s.psReads++;
       if (coreDelayMs) await new Promise((r) => setTimeout(r, coreDelayMs));
@@ -87,6 +89,16 @@ test("a slow read: the badge waits only a moment, then a kept 0 answers a sure 0
   assert.deepEqual(await s.badge(), { count: 1 }, "a kept count stays while its read runs; the clearing shows at the next read");
   await new Promise((r) => setTimeout(r, 1500));
   assert.deepEqual(await s.badge(), { count: 0 });
+});
+
+test("a stopped agent whose open work couldn't be read: kept, then a slow refresh, the badge stays partial; read fine and empty, a sure 0", async (t) => {
+  for (const [workFails, partial] of [[true, true], [false, false]]) {
+    const s = await studio(t, { coreDelayMs: 900 }); s.stopped = true; s.workFails = workFails;
+    await s.warm(); await new Promise((r) => setTimeout(r, 1200));   // the first recovery read lands and is kept
+    s.clock = T0 + 20_000;   // past its 15 s window, inside the 10 min it's kept: the refresh runs past the grace, the kept read answers
+    const b = await s.badge();
+    assert.deepEqual([b.count, b.partial === true], [0, partial], `${workFails ? "its open work unread: n+, never a sure 0" : "nothing open: a sure 0"}: ${JSON.stringify(b)}`);
+  }
 });
 
 test("pacing: many badge reads in one window make one roster read, never stacked refreshes", async (t) => {
