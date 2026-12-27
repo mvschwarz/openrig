@@ -64,3 +64,59 @@ test("Files' words for the music: Next, Previous, Play all and where a song sits
   assert.equal(P.MUSIC_WORDS.playAll, "Play all");
   assert.equal(P.MUSIC_WORDS.place(2, 3, "album"), "2 of 3 in album");
 });
+
+// Leaving and redrawing (attachPlayer, left and shown): a song's view is aborted on every redraw. If the address still shows its song, the
+// element waits in the document and plays on; if it doesn't, the music stops and the lock screen's buttons are cleared.
+const parked = (a) => [...document.body.children].some((d) => d.dataset?.filesMusicPark === "" && d.children.includes(a));
+const opened = (track, url = `/raw/${track.path}`) => {
+  const slot = el(), ctrl = new AbortController();
+  const a = P.attachPlayer(slot, { track, url, urlOf: (t) => `/raw/${t.path}`, go: () => {}, signal: ctrl.signal });
+  return { slot, ctrl, a };
+};
+
+test("leaving the song stops it: paused, the lock screen's song and skip buttons cleared, its play state none", () => {
+  P._resetPlayer();
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a";
+  const { ctrl, a } = opened(songs[1]);
+  P.setQueue(songs, "album");
+  a.play(); a.fire("play");
+  assert.equal(typeof handlers.nexttrack, "function"); assert.equal(typeof handlers.previoustrack, "function");
+  globalThis.location.href = "http://studio.invalid/agents";
+  ctrl.abort();
+  assert.equal(a.playing, false);
+  assert.equal(handlers.nexttrack, null); assert.equal(handlers.previoustrack, null);
+  assert.equal(navigator.mediaSession.metadata, null); assert.equal(navigator.mediaSession.playbackState, "none");
+  assert.equal(parked(a), false);
+});
+
+test("a redraw while the address still shows the song parks it in the document and it plays on: its page, or the quick look beside its folder", () => {
+  const far = { root: "m:laptop:music", path: "album/2-noon.m4a", name: "2-noon.m4a" };
+  for (const [track, href] of [
+    [songs[1], "http://studio.invalid/files/music/album/2-noon.m4a"],
+    [songs[1], "http://studio.invalid/files/music/album?peek=file:music:album/2-noon.m4a"],
+    [far, "http://studio.invalid/files/m%3Alaptop%3Amusic/album/2-noon.m4a"],
+    [far, "http://studio.invalid/files/m%3Alaptop%3Amusic/album?peek=file:m:laptop:music:album/2-noon.m4a"],
+  ]) {
+    P._resetPlayer();
+    globalThis.location.href = href;
+    const { ctrl, a } = opened(track);
+    a.play(); a.fire("play");
+    ctrl.abort();
+    assert.equal(parked(a), true, href);
+    assert.equal(a.playing, true, href);
+    assert.equal(navigator.mediaSession.playbackState, "playing", href);
+  }
+});
+
+test("the same song attached again keeps its source: the redrawn page takes over the playing element, nothing reloads", () => {
+  P._resetPlayer();
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a";
+  const first = opened(songs[1], "/raw/first");
+  first.a.play(); first.a.fire("play");
+  first.ctrl.abort();
+  const again = opened(songs[1], "/raw/again");
+  assert.equal(again.a, first.a, "one element");
+  assert.equal(again.a.src, "/raw/first");
+  assert.equal(again.a.playing, true);
+  assert.deepEqual(again.slot.children, [first.a]);
+});
