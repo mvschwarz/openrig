@@ -313,7 +313,8 @@ and seat observations used during the forward path.
 When the previous runtime is 0.8.5 or earlier, it doesn't point the seats' rig
 links at its own CLI when it starts. With the daemon stopped and before starting
 it, run `rig daemon rig-links --point-to <its CLI package folder>` with the
-current `rig`. Without that step, its seat launches find their link pointing
-elsewhere and fall back to the previous launch command, and a seat with a launch
-wrapper or its own account starts no agent. The command changes only links
-OpenRig made, names any it leaves, and removes nothing.
+current `rig`, so before you remove the current release. Without that step, its
+seat launches find their link pointing elsewhere and fall back to the previous
+launch command, and a seat with a launch wrapper or its own account starts no
+agent. The command changes only links OpenRig made, names any it leaves, and
+removes nothing.
