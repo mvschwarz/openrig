@@ -257,7 +257,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     : tab === "conv" ? html`<div data-conv-slot></div>`
     : tab === "work" ? html`<div class="pad" data-seat-work-slot></div>`
     : tab === "knows" ? html`<div data-knows-slot></div>`
-    : html`<div class="pad"><div class="card tblw"><table class="tbl"><tbody>${rows.map(([k, v]) => html`<tr><td class="muted" style="width:176px;white-space:nowrap">${k}</td><td>${v}</td></tr>`)}</tbody></table></div>${
+    : html`<div class="pad"><div class="card tblw"><table class="tbl about-tbl"><tbody>${rows.map(([k, v]) => html`<tr><td class="muted about-k">${k}</td><td>${v}</td></tr>`)}</tbody></table></div>${
       // The Ask card below replaces "ask your lead" here, so one Ask, not three.
       canTerm ? nothing : html`<p class="sub" style="margin-top:12px">${MWORDS.reach(name)}</p>`}${
       html`<p class="row">${

@@ -134,6 +134,12 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 .tg.nm>span:first-child,.tbl tr.grp[data-group^="machine:"] td b{text-transform:none;letter-spacing:0;font-family:var(--sans);font-weight:600}
 .tbl tr.grp[data-group^="machine:"] td b{font-size:14px;color:var(--ink)}
 .tbl tr.sel td{background:var(--raised)}
+/* About's facts: a fixed label column beside each value; narrow (a phone), each label sits above its value, so a long value such as an
+   address and its Copy button get the row's whole width. */
+.about-tbl .about-k{width:176px;white-space:nowrap}
+openrig-shell[narrow] .about-tbl tr,openrig-shell[narrow] .about-tbl td{display:block}
+openrig-shell[narrow] .about-tbl .about-k{width:auto;white-space:normal;padding-bottom:0;box-shadow:none}
+openrig-shell[narrow] .about-tbl .about-k + td{padding-top:4px}
 .who{display:flex;align-items:center;gap:12px;min-width:0}
 .who b{font-weight:600}
 .ra{display:inline-flex;gap:4px;opacity:.0}

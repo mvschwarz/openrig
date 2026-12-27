@@ -276,6 +276,9 @@ export const byOpenId = (open) => (/** @type {any[]} */ items) => items.find((i)
 /** The agent that sent a card when it's on this machine, so its terminal opens here: the asker, else the sender. A person, a
  *  conversation address or another machine's agent is null. The open card's link and the Answered receipt's both read it. */
 export const localAgentSender = (/** @type {any} */ i) => { const f = i?.asker ?? i?.from; return !i?.machine && f?.kind === "agent" && typeof f.address === "string" && f.address ? f : null; };
+/** A Studio with no machine of its own (its info says machine: false, such as a network-only Studio) has no terminals: no link offers one.
+ *  @param {any} ctx */
+const noTerminals = (ctx) => typeof ctx?.lacks === "function" && ctx.lacks("machine") === true;
 // Never lose the words: an answer being written
 // (the own-words text and the options chosen) is kept in this browser as it's written, so a reload, a sign-in round trip or a refused send
 // gives it back. One localStorage entry per card, keyed by this Studio's origin and the card's key on this page (keyOf: another machine's
@@ -468,7 +471,7 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
 const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
-  n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
+  n.sender?.address && ctx?.href && !noTerminals(ctx) ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
 // After an answer the card leaves the list at once, so this one line says what was decided and who it went to, with the way to
 // History, where the answered card is in full.
 const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-answered-line>${decidedCard(n, n.title, ctx)}${
@@ -834,7 +837,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   // action once, never a decision agents keep following.
   const promptPick = answerable && isPromptPick(i);
   // The agent that sent the card, on this machine: its terminal, one step down from the card (open or answered).
-  const sender = localAgentSender(i), senderHref = sender ? ctx.href({ agent: sender.address, tab: "term" }) : "";
+  const sender = localAgentSender(i), senderHref = sender && !noTerminals(ctx) ? ctx.href({ agent: sender.address, tab: "term" }) : "";
   const promptTerminal = promptPick && !i.machine && typeof (i.asker ?? i.from)?.address === "string" && (i.asker ?? i.from).address
     ? ctx.href({ agent: (i.asker ?? i.from).address, tab: "term" }) : "";
   const verb = kindOf(i) === "Decide" ? "Decide" : "Send";
@@ -849,6 +852,9 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const askee = askeeOf(i, ctx.lead);
   const owner = noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
   const clipped = long && !full;
+  // The card's note box: an answerable card keeps it folded until it's opened (Add a note, Ask's fallback, or a kept draft).
+  const noteBox = !link && !decided && i.open !== false && !i.inTerminal && !promptPick && data.canAnswer === true && data.canWrite !== false;
+  const noteHidden = answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim();
   const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
       long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
       sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
@@ -861,8 +867,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     note}${
     // UX10:17: a decision's answer and question are separate. Ask reveals its note editor; a kept draft stays visible after kind changes.
     // Core takes notes only on OPEN rows; closed cards have neither the editor nor a no-network Ask button.
-    !link && !decided && i.open !== false && !i.inTerminal && !promptPick && data.canAnswer === true && data.canWrite !== false
-      ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
+    noteBox
+      ? html`<div data-note-box=${keyOf(i)} ?hidden=${noteHidden}>${
         replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
     answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
@@ -876,6 +882,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // A context repair card: OpenRig asked it, so Ask would go to the lead, not the agent the repair is about.
     link || i.contextRepair ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
+    // With network context Ask opens a conversation, never the folded note box: Add a note beside it opens the box directly.
+    !!ctx.has && ctx.has("network") && noteBox && noteHidden ? html`<button class="btn ghost" type="button" data-focusreply=${keyOf(i)}>Add a note</button>` : nothing}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     // A context repair card answers Accept or Not now only: no Decline.
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick && !i.contextRepair ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${

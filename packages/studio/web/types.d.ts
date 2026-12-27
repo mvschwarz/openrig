@@ -30,6 +30,8 @@ export interface PlaceCtx {
   readonly workspace: string;
   /** What this Studio has set up (network): a place skips a read the Studio can't answer. */
   has?(capability: string): boolean;
+  /** What this Studio says it doesn't have (its info's `<key>: false`): `machine` is false for a Studio with no machine of its own. */
+  lacks?(capability: string): boolean;
   store: PlaceStore;
   badge?(n: number | string | null): void;
   /** openrig.ai's pages for this Studio (frame.mjs siteLinks): account, help, networks, plan, invite, addHosted, and its origin (site) and

@@ -106,6 +106,8 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     get workspace() { return workspaceName(); },
     // What this Studio has set up, from the host's info (network): a place skips a read the Studio can't answer, so nothing 404s.
     has: (k) => S.info?.[k] === true,
+    // What this Studio says it doesn't have (info's <key>: false, as home: false hides Home): machine: false is a Studio with no machine of its own.
+    lacks: (k) => S.info?.[k] === false,
     store: {
       get: (k, d = null) => { try { const v = sessionStorage.getItem(ns + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
       set: (k, v) => { try { sessionStorage.setItem(ns + k, JSON.stringify(v)); } catch { /* private mode: view state only */ } },

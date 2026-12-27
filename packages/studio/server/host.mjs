@@ -792,6 +792,9 @@ export function projectNetworkAgents(list) {
     ...(typeof a.unavailable === "string" && a.unavailable ? { unavailable: a.unavailable.slice(0, 300) } : {}),
     ...(iso(a.disconnectedAt) ? { disconnectedAt: iso(a.disconnectedAt) } : {}),
     ...(iso(a.connectedAt) ? { connectedAt: iso(a.connectedAt) } : {}),
+    // What it's doing now, when the network reports it ("working"), and since when: the page words it as a local agent's state.
+    ...(typeof a.activity === "string" && /^[a-z_-]{1,40}$/.test(a.activity) ? { activity: a.activity } : {}),
+    ...(iso(a.lastActivity) ? { lastActivity: iso(a.lastActivity) } : {}),
   }));
 }
 
