@@ -1,5 +1,10 @@
 # OpenRig UI kit: changelog
 
+## 1.36.6 (2026-12-27)
+
+- **A copy button can say its own words (`copy.mjs`):** a `data-copy-said` attribute on the button replaces the default "Copied" line it
+  announces, for a page whose copy needs its own confirmation. Without the attribute, nothing changes.
+
 ## 1.36.5 (2026-12-25)
 
 - **1.32.1 carried forward:** an agent's full address makes a link (`crossing.mjs` `networkAgentHref`, up to 257 characters), and the
