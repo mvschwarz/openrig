@@ -778,6 +778,10 @@ openrig-shell[narrow] .v2-table .v2-state{white-space:normal}
 .v2a-termbar{gap:12px;margin-bottom:12px}
 .v2a-live{display:inline-flex;align-items:center;gap:8px;min-width:0;color:var(--or-muted);font-family:var(--or-sans);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}   /* sentence case */
 .v2a-seg{flex:none}
+.v2a-livewrap{flex:1 1 auto;min-width:0;gap:8px}
+.v2a-tsize-pop{position:absolute;top:calc(100% + 4px);left:0;z-index:20;display:flex;flex-wrap:wrap;gap:6px;width:max-content;max-width:min(320px,80vw);padding:8px;border:1px solid var(--or-line);border-radius:var(--or-radius,8px);background:var(--or-raised)}
+.v2a-tsize-pop[hidden]{display:none}
+.v2a-tsize-pop p{flex-basis:100%;margin:0;white-space:normal}
 /* The working folder keeps its case (mono, the text colour) and gives way first; "started …" in the sans line. */
 .v2a-livedir{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--or-text);font-family:var(--or-mono)}
 .v2a-livestart{flex:none;font-family:var(--or-sans);letter-spacing:0;text-transform:none}

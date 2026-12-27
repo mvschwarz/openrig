@@ -25,6 +25,7 @@ import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE, scrollToKeep } from "./term-fit.mjs";
 import { wireLinks } from "./term-links.mjs";
+import { SIZE_WORDS, SIZE_KEY, textStep, nextStep, stepFont, fitFontFor } from "./term-size.mjs";
 import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
 import { wireFullDone, FULL_WORDS } from "./term-full.mjs";   // Done: out of the full-screen terminal on a phone on its side
 import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } from "./term-keys.mjs";
@@ -1452,7 +1453,10 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
   const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
-  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span><div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
+  // Text size: "Aa" beside the LIVE line (not with Watch | Type, which is tight on a phone), opening Smaller and Larger (./term-size.mjs).
+  let step = textStep(ctx.store);
+  const sizeTpl = html`<span class="v2a-tsize" style="position:relative;flex:none"><button type="button" class="or-btn small" data-tsize aria-label=${SIZE_WORDS.label} title=${SIZE_WORDS.label} aria-haspopup="true" aria-expanded="false">${SIZE_WORDS.button}</button><div class="v2a-tsize-pop" role="group" aria-label=${SIZE_WORDS.label} hidden><button type="button" class="or-btn small" data-tsize-by="-1" aria-label=${SIZE_WORDS.smaller} title=${SIZE_WORDS.smaller}>A−</button><button type="button" class="or-btn small" data-tsize-by="1" aria-label=${SIZE_WORDS.larger} title=${SIZE_WORDS.larger}>A+</button>${mode === "type" && !paired ? html`<p class="lab lab2" data-tsize-note>${SIZE_WORDS.note(a.name)}</p>` : nothing}</div></span>`;
+  const bar = html`<div class="row sb v2a-termbar"><span class="row v2a-livewrap"><span class="v2a-live" id="tlive"></span>${sizeTpl}</span><div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
   // The view takes the agent's real pane size (the host reads it from tmux); unknown, Core's canonical 90 columns, said plainly.
   const known = geometryOf(r.geometry), size = known ?? FALLBACK_GEOMETRY;
   const sizeNote = known ? nothing : html`<span class="lab lab2" id="tsz" style="margin-left:auto">${a.name}'s terminal size isn't known, so it's shown ${size.cols} columns wide.</span>`;
@@ -1516,6 +1520,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // fresh) its prompt sits near the top of a tall pane, and the last rows are empty (Claude Code at 174x49 after
     // Herdr attached, cursor on row 7; a phone and a 1280x480 window showed NO text at all with the view kept at the bottom).
     let anchored = false;
+    // This page holds the agent's size (its Type fit): the grid already has the step in it, so the font fills the box as it is.
+    let sizeHeld = false;
     const keepCursor = () => {
       if (!anchored) return;
       // The person just scrolled the box themselves (./term-scroll.mjs): the cursor-follow waits a moment rather than snap it back.
@@ -1528,9 +1534,10 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       tv.scrollTop = scrollToKeep({ cursor: y, lastText, rowH: h, boxH: tv.clientHeight, maxScroll: tv.scrollHeight - tv.clientHeight });
     };
     const refit = () => {
-      const f = fitOf(term.cols, term.rows);
-      if (f.font !== term.options.fontSize) term.options.fontSize = f.font;
-      if (!f.bottom) for (let n = 0; n < 40 && tall() && term.options.fontSize - 0.25 >= FONT_READABLE; n++) term.options.fontSize -= 0.25;
+      const f = fitOf(term.cols, term.rows), font = sizeHeld ? f.font : stepFont(f.font, step);
+      if (font !== term.options.fontSize) term.options.fontSize = font;
+      // Larger text than the fit is the person's choice: it scrolls (the cursor-follow and the sideways hint below), never shrinks back.
+      if (!f.bottom && (sizeHeld || step <= 0)) for (let n = 0; n < 40 && tall() && term.options.fontSize - 0.25 >= FONT_READABLE; n++) term.options.fontSize -= 0.25;
       anchored = f.bottom || tall(); keepCursor();
       if (tw2) tw2.hidden = !wide();
     };
@@ -1668,7 +1675,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // so the agent redraws for this screen; watching never does (typingTakes). The lease, its renewals and the give-back are Fit to my
     // phone's. sent: the size last asked for, so a resize that changes nothing sends nothing.
     const device = deviceLabel(navigator.userAgent, navigator.maxTouchPoints ?? 0);
-    const sizeHere = () => fitSize({ width: tv.clientWidth, height: tv.clientHeight, ratio, rowRatio, font: fitFont() });
+    const sizeHere = () => fitSize({ width: tv.clientWidth, height: tv.clientHeight, ratio, rowRatio, font: fitFontFor(fitFont(), step) });
     let lastTake = 0, sent = "", heldTimer = null;
     function takeSize() {
       if (!typingTakes({ typing, paired: !!paired, holding: lease.holding, refused: fitState.why ?? "", lastTake })) return;
@@ -1685,6 +1692,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     }
     function drawFit(f) {
       fitState = f;
+      if (sizeHeld !== !!f.you) { sizeHeld = !!f.you; refit(); }
       // Not ours (someone else holds it, nobody does, or Core refused ours): this page stops renewing, and its leave sends nothing.
       if (!f.you) lease.lost();
       if (!tfit) return;
@@ -1701,6 +1709,22 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
           }}>${FIT_WORDS.fitFor(device)}</button>` : nothing, tfit);
     }
     drawFit(fitState);
+    // Text size (./term-size.mjs): Aa opens Smaller and Larger; a press redraws at once, and while this page holds the agent's size it
+    // asks for the size at the new font straight away (larger text, fewer columns). Esc or a press outside closes it.
+    const tsBtn = /** @type {HTMLButtonElement | null} */ (el.querySelector("[data-tsize]")), tsPop = /** @type {HTMLElement | null} */ (el.querySelector(".v2a-tsize-pop"));
+    if (tsBtn && tsPop) {
+      const byButtons = () => /** @type {HTMLButtonElement[]} */ ([...tsPop.querySelectorAll("[data-tsize-by]")]);
+      const drawSteps = () => byButtons().forEach((b) => { b.disabled = nextStep(step, Number(b.dataset.tsizeBy)) === step; });
+      const showSize = (/** @type {boolean} */ show) => { tsPop.hidden = !show; tsBtn.setAttribute("aria-expanded", String(show)); if (show) drawSteps(); };
+      tsBtn.onclick = () => showSize(tsPop.hidden);
+      byButtons().forEach((b) => { b.onclick = () => {
+        const next = nextStep(step, Number(b.dataset.tsizeBy)); if (next === step) return;
+        step = next; ctx.store?.set?.(SIZE_KEY, next); drawSteps(); refit();
+        if (lease.holding) { const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lease.start(g.cols, g.rows, device); }
+      }; });
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !tsPop.hidden) { showSize(false); tsBtn.focus(); } }, { signal });
+      document.addEventListener("pointerdown", (e) => { if (!tsPop.hidden && !/** @type {Element} */ (e.target)?.closest?.(".v2a-tsize")) showSize(false); }, { signal });
+    }
     // The composer (./term-composer.mjs): words to the prompt through this socket, and a picture through Core's image route.
     const form = el.querySelector("#tcompose"), box = el.querySelector("#tcbox"), said = el.querySelector("#tcsaid");
     const sayC = (w) => { if (said) said.textContent = w; };

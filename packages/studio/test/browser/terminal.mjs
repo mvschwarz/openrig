@@ -270,6 +270,38 @@ window.harness.run = async () => {
       check(`${isMacLike() ? "Cmd" : "Ctrl"}-click opens the link, once`, opened.length === 1 && opened[0] === "https://example.com/docs/terminal", JSON.stringify(opened));
     } finally { window.open = realOpen; }
   }
+  // 12c. Text size: Aa in the terminal's bar (not inside Watch | Type) opens Smaller text and Larger text. Larger draws bigger in Watch and
+  // this browser keeps it; Esc closes it. In Type, while this page holds the agent's size, Larger asks for fewer columns at once, and says so.
+  store.delete("termTextSize"); store.set("termRenderer", "dom"); store.set("termMode", "watch");
+  await open({ geometry: { cols: 80, rows: 24 }, width: 900, height: 700, stream: ["sized\r\n"] });
+  await until(() => main().querySelector(".xterm-rows"), 2000); await sleep(100);
+  {
+    const fontNow = () => parseFloat(getComputedStyle(/** @type {Element} */ (main().querySelector(".xterm-rows"))).fontSize);
+    const aa = /** @type {HTMLButtonElement | null} */ (main().querySelector("[data-tsize]")), pop = /** @type {HTMLElement | null} */ (main().querySelector(".v2a-tsize-pop"));
+    check("Aa is in the terminal's bar, named Text size, and starts closed", !!aa && aa.getAttribute("aria-label") === "Text size" && aa.textContent === "Aa"
+      && !!aa.closest(".v2a-termbar") && !aa.closest(".v2a-seg") && pop?.hidden === true, aa?.outerHTML);
+    aa?.click();
+    check("Aa opens Smaller text and Larger text", pop?.hidden === false && aa?.getAttribute("aria-expanded") === "true"
+      && !!pop?.querySelector('[aria-label="Smaller text"]') && !!pop?.querySelector('[aria-label="Larger text"]') && !pop?.querySelector("[data-tsize-note]"), pop?.outerHTML);
+    const before = fontNow();
+    /** @type {HTMLButtonElement | null | undefined} */ (pop?.querySelector('[aria-label="Larger text"]'))?.click(); await sleep(150);
+    check("Larger text draws bigger in Watch, and this browser keeps it", fontNow() > before && store.get("termTextSize") === 1, JSON.stringify({ before, after: fontNow(), kept: store.get("termTextSize") }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    check("Esc closes it", pop?.hidden === true && aa?.getAttribute("aria-expanded") === "false", "");
+  }
+  store.delete("termTextSize"); store.set("termMode", "type");
+  await open({ width: 900, height: 600 }); await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
+  typeIn("a"); await until(() => fitsSent().length, 1000);
+  {
+    const first = fitsSent()[0], pop = main().querySelector(".v2a-tsize-pop");
+    /** @type {HTMLButtonElement | null} */ (main().querySelector("[data-tsize]"))?.click();
+    check("typing, Aa says larger text gives the agent fewer columns", /fewer columns, so its lines wrap sooner/.test(pop?.querySelector("[data-tsize-note]")?.textContent ?? ""), pop?.outerHTML);
+    /** @type {HTMLButtonElement | null | undefined} */ (pop?.querySelector('[aria-label="Larger text"]'))?.click();
+    await until(() => fitsSent().length === 2, 1000);
+    const second = fitsSent()[1];
+    check("holding the size, Larger text asks for fewer columns at once", !!first && !!second && second.cols < first.cols, JSON.stringify(fitsSent()));
+  }
+  store.delete("termTextSize");
   // 13. Scrolling back through history: the wheel asks Core for this viewer's place in the pane's history (a scroll frame, the latest
   // ask only), a bar says it's looking back with Back to live, Core's answer at the top of the history stops the count, and Back to live
   // or a key goes back to the bottom. xterm keeps no history of its own (no scrollbar beside the screen).
