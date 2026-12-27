@@ -221,6 +221,18 @@ window.harness.run = async () => {
     }
     check(`one key, one fit (a ${width} px box): Core's answer and the grid's new size send no second fit`, fitsSent().length === 1, JSON.stringify(fitsSent()));
   }
+  // A pane wider than a narrow box shows "scroll sideways"; once a key takes the size, the hint stays gone (the grid is this screen's own),
+  // never back for a moment while the old grid is still drawn: the box it took away read as a smaller screen and sent a second fit.
+  await open({ geometry: { cols: 132, rows: 40 }, width: 420, height: 600 }); await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
+  const hint = () => main().querySelector("#twide");
+  check("a pane wider than a narrow box says to scroll sideways", hint()?.hidden === false, String(hint()?.hidden));
+  typeIn("a"); await until(() => fitsSent().length, 1000); await sleep(120);
+  check("after a key takes the size, the hint is gone, before Core answers", hint()?.hidden === true, String(hint()?.hidden));
+  { const f = fitsSent()[0];
+    if (f) { FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "fit", holder: "a Mac", you: true })).buffer });
+      FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "geometry", cols: f.cols, rows: f.rows })).buffer }); }
+    await sleep(1200);
+    check("and after Core's answer: still gone, with one fit sent", hint()?.hidden === true && fitsSent().length === 1, `${hint()?.hidden} ${JSON.stringify(fitsSent())}`); }
   // A fit Core never answers (the socket dropped mid-fit): the line drawn ahead of its answer goes back, and Fit to this screen is offered again.
   await open({ width: 900, height: 600 }); await until(() => main().querySelector(".xterm-helper-textarea"), 1000);
   typeIn("a"); await until(() => fitsSent().length, 1000);

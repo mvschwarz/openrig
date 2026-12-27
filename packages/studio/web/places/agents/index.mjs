@@ -1543,7 +1543,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // Larger text than the fit is the person's choice: it scrolls (the cursor-follow and the sideways hint below), never shrinks back.
       if (!f.bottom && (sizeHeld || step <= 0)) for (let n = 0; n < 40 && tall() && term.options.fontSize - 0.25 >= FONT_READABLE; n++) term.options.fontSize -= 0.25;
       anchored = f.bottom || tall(); keepCursor();
-      if (tw2) tw2.hidden = !wide();
+      // While this page holds the size (or is taking it), the grid is this screen's own: never "scroll sideways". Shown then, it came back
+      // for a moment while the old, wider grid was still drawn, and the box it took away read as a smaller screen (a second fit).
+      if (tw2) tw2.hidden = sizeHeld || !wide();
     };
     term.onCursorMove(keepCursor);
     // xterm's real row height for this font, measured once it has drawn, then the fit again with it.
