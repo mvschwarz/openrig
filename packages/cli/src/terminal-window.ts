@@ -31,7 +31,7 @@ export function resolveMacosTerminalApp(raw: unknown): MacosTerminalApp {
 
 function readConfiguredMacosApp(): MacosTerminalApp {
   try {
-    // windowLauncher validates through resolveMacosTerminalApp so a hand-edited value fails with the same message.
+    // resolve() warns about an invalid file or env value and falls back to "" (automatic detection).
     return new ConfigStore().resolve().terminal.macosApp as MacosTerminalApp;
   } catch {
     return "";
@@ -193,13 +193,12 @@ async function windowLauncher(deps: WindowDeps, notes: string[]): Promise<((comm
         return major! > 1 || (major === 1 && minor! >= 3);
       } catch { /* No other app is a substitute for the hosting terminal. */ return false; }
     };
-    type MacosTerminalId = "ghostty" | "terminal" | "iterm2";
     interface MacosTerminalSpec {
-      id: MacosTerminalId;
       label: string;
       hosts: readonly string[];
+      /** Empty means always present (Terminal); otherwise `missingError` explains an absent bundle. */
       bundles: readonly string[];
-      missingError: string | null;
+      missingError?: string;
       /** Ghostty only: refuse when the found bundle is not scriptable (1.3+). */
       requireScriptable: boolean;
       script: (newApp: boolean) => string;
@@ -210,9 +209,8 @@ async function windowLauncher(deps: WindowDeps, notes: string[]): Promise<((comm
     // it runs the attach command in the new session and returns a surface, the same Automation class
     // as Ghostty and Terminal. The dictionary is marked deprecated in favour of the Python API, but
     // that API needs a separate runtime and is not a fit for this one-shot launcher.
-    const macosTerminals: Record<MacosTerminalId, MacosTerminalSpec> = {
+    const macosTerminals: Record<Exclude<MacosTerminalApp, "">, MacosTerminalSpec> = {
       ghostty: {
-        id: "ghostty",
         label: "Ghostty",
         hosts: ["ghostty", "com.mitchellh.ghostty"],
         bundles: ["Ghostty.app"],
@@ -220,6 +218,7 @@ async function windowLauncher(deps: WindowDeps, notes: string[]): Promise<((comm
         requireScriptable: true,
         hostedNote: "Ghostty keeps the person's window size; layout uses the hosting terminal's measured width when available.",
         surface: reported => reported,
+        // A tab group shares bounds: copying its current bounds also leaves the original unchanged.
         script: newApp => `on run argv
 tell application "Ghostty"
   set cfg to new surface configuration
@@ -239,11 +238,9 @@ end tell
 end run`,
       },
       terminal: {
-        id: "terminal",
         label: "Terminal",
         hosts: ["Apple_Terminal", "com.apple.Terminal"],
         bundles: [],
-        missingError: null,
         requireScriptable: false,
         hostedNote: "The new Terminal view copies the person's front-window bounds when available; existing window settings were kept.",
         surface: () => "window",
@@ -261,7 +258,6 @@ end tell
 end run`,
       },
       iterm2: {
-        id: "iterm2",
         label: "iTerm2",
         hosts: ["iTerm.app", "com.googlecode.iterm2"],
         bundles: ["iTerm.app"],
@@ -290,51 +286,34 @@ end run`,
       },
     };
     const GHOSTTY_UNSCRIPTABLE = "The installed Ghostty does not provide a supported scripting interface (1.3 or newer required).";
-    const ensureAvailable = async (spec: MacosTerminalSpec): Promise<string | null> => {
+    const unavailable = async (spec: MacosTerminalSpec): Promise<"missing" | "unscriptable" | null> => {
       if (!spec.bundles.length) return null;
       const appPath = findApp(...spec.bundles);
-      if (!appPath) return spec.missingError;
-      if (spec.requireScriptable && !(await ghosttyScriptable(appPath))) return GHOSTTY_UNSCRIPTABLE;
-      return null;
+      if (!appPath) return "missing";
+      return spec.requireScriptable && !(await ghosttyScriptable(appPath)) ? "unscriptable" : null;
     };
 
-    // Resolve which app to drive. An explicit choice wins over detection, including an installed Ghostty.
-    // Explicit → one hard-failing candidate. Unset → Terminal when called from Terminal, otherwise
-    // Ghostty if installed and scriptable, then Terminal (soft-skip Ghostty with today's note).
-    let spec: MacosTerminalSpec;
-    if (choice === "ghostty" || choice === "terminal" || choice === "iterm2") {
-      spec = macosTerminals[choice];
-      const refusal = await ensureAvailable(spec);
-      if (refusal) return refusal;
-    } else {
-      const inTerminal = macosTerminals.terminal.hosts.includes(host ?? "");
-      const inGhostty = macosTerminals.ghostty.hosts.includes(host ?? "");
-      const candidates: MacosTerminalSpec[] = inTerminal
-        ? [macosTerminals.terminal]
-        : [macosTerminals.ghostty, macosTerminals.terminal];
-      let chosen: MacosTerminalSpec | undefined;
-      for (const candidate of candidates) {
-        if (candidate.id === "ghostty") {
-          const ghosttyPath = findApp(...candidate.bundles);
-          let ghostty = false;
-          if (ghosttyPath) {
-            ghostty = await ghosttyScriptable(ghosttyPath);
-            if (!ghostty) notes.push("The installed Ghostty could not be confirmed to support scripting (1.3 or newer required); using Terminal for this desktop caller.");
-          }
-          if (inGhostty && !ghostty) return GHOSTTY_UNSCRIPTABLE;
-          if (!ghostty) continue;
-        }
-        chosen = candidate;
-        break;
-      }
-      spec = chosen ?? macosTerminals.terminal;
-    }
-
-    const newApp = !spec.hosts.includes(host ?? "");
+    // An explicit choice is the only candidate and wins over detection, including an installed Ghostty.
+    // Unset: Terminal when called from Terminal, otherwise Ghostty if scriptable, then Terminal.
+    const inTerminal = macosTerminals.terminal.hosts.includes(host ?? "");
+    const candidates = choice ? [macosTerminals[choice]]
+      : inTerminal ? [macosTerminals.terminal]
+      : [macosTerminals.ghostty, macosTerminals.terminal];
+    const newApp = !candidates.some(candidate => candidate.hosts.includes(host ?? ""));
     // Desktop shell tools need no stdin TTY, but a background job must not summon an app.
     if (newApp && (await deps.exec("/bin/launchctl", ["managername"]).catch(() => "")).trim() !== "Aqua") {
       return "No local macOS desktop session could be confirmed.";
     }
+    let chosen: MacosTerminalSpec | undefined;
+    for (const candidate of candidates) {
+      const reason = await unavailable(candidate);
+      if (!reason) { chosen = candidate; break; }
+      if (choice) return reason === "missing" ? candidate.missingError! : GHOSTTY_UNSCRIPTABLE;
+      if (candidate.hosts.includes(host ?? "")) return GHOSTTY_UNSCRIPTABLE;
+      if (reason === "unscriptable") notes.push("The installed Ghostty could not be confirmed to support scripting (1.3 or newer required); using Terminal for this desktop caller.");
+    }
+    // An unavailable explicit choice returned above; unset candidates end with Terminal, which is always present.
+    const spec = chosen!;
     const permissionNotice = `It is fine to click Allow if macOS asks to control ${spec.label}; this lets OpenRig open the view they asked for.`;
     if (newApp) notes.push(`Tell the person: ${permissionNotice} The app uses its own new-window size because this caller has no scriptable terminal window to copy.`);
     const script = spec.script(newApp);
