@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as scopeReader from "../src/domain/terminal/scope-task-terminal-view.js";
@@ -447,6 +447,16 @@ describe("a catalogued project whose own read fails (#3553)", () => {
       expect((result as { error: string }).error).toContain(f.broken);
       expect((result as { error: string }).error).toContain(f.badSource);
     }
+  });
+
+  it("reads a scope in a project whose project.yaml links to nothing as unavailable, never gone", () => {
+    const f = projectsFixture();
+    writeFileSync(path.join(f.badSource, "SPEC.md"), "# proj-c\n");
+    rmSync(path.join(f.broken, "project.yaml"));
+    symlinkSync(path.join(f.broken, "gone.yaml"), path.join(f.broken, "project.yaml"));
+    const result = f.read("slice:OPR.B2");
+    expect(result).toMatchObject({ code: "scope_unavailable" });
+    expect((result as { error: string }).error).toContain(f.broken);
   });
 
   it("keeps scope_not_found once nothing is unreadable: a missing project root or an escaping missions root holds no scopes", () => {

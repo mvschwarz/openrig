@@ -55,10 +55,16 @@ function declaredMissionsRoot(root: string, value: Record<string, any>): string 
   if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
   return path.resolve(root, missions);
 }
-/** Whether anything is at `file`, a link to nothing included: only ENOENT means absent; any other failure is thrown. */
+/** Whether anything is at `file`: only ENOENT from lstat means absent. A link to nothing is a project.yaml that can't be
+ *  read, never a missing project, so catalog readers name the project unavailable. Any other failure is thrown. */
 function present(file: string): boolean {
-  try { fs.lstatSync(file); return true; }
+  try { fs.lstatSync(file); }
   catch (err) { if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false; throw err; }
+  try { fs.statSync(file); return true; }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") throw new ProjectReadError("manifest_unreadable", `project.yaml links to a file that isn't there (ENOENT): ${file}`);
+    throw err;
+  }
 }
 function projectEntry(id: string, root: string, aliases: string[] = [], aliasWarnings: string[] = [], onError?: (err: unknown) => void): ProjectRead {
   let p: ProjectRead = { id, root, name: id, sourcePath: null, missionsRoot: path.join(root, "missions"), aliases, ...(aliasWarnings.length ? { aliasWarnings } : {}) };

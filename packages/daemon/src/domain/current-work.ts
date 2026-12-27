@@ -244,7 +244,7 @@ export function workNodeIdCacheSizeForTests(root?: string): { roots: number; ent
  * match, vs `ok: false` with the OS error code when `readdirSync` fails), and records
  * whether any child directory check or `SPEC.md` read failed for a reason other than
  * ordinary absence/non-directory (`incomplete: true` when `statSync` or `readFileSync`
- * throws anything other than `ENOENT`/`ENOTDIR`). `resolveWorkNodeDirs` keeps the
+ * throws anything other than `ENOENT`/`ENOTDIR`, or `SPEC.md` isn't a regular file). `resolveWorkNodeDirs` keeps the
  * historical permissive contract for existing `current-work` consumers.
  */
 export function inspectWorkNodeDirs(
