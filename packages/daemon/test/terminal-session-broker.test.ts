@@ -1993,6 +1993,46 @@ describe("pane size for a viewer that asked (geometry)", () => {
     } finally { writing = false; await writer; }
   }, 10000);
 
+  it("a repaint forced by the deadline while the agent still writes gets one more once it goes quiet, and no chain after that", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    const seeds = () => sized.received.filter((d) => d.includes("SCREEN 117x28")).length;
+    // Writing past the 3 s deadline, then quiet: the forced repaint, then its follow-up after the quiet.
+    let writing = true, lastWrite = 0;
+    const writer = (async () => { while (writing) { fs.appendFileSync(broker.pipeOutputPath!, "tick\n"); lastWrite = Date.now(); await new Promise((r) => setTimeout(r, 40)); } })();
+    try {
+      await vi.waitFor(() => expect(seeds()).toBe(1), { timeout: 5000, interval: 20 });
+      await new Promise((r) => setTimeout(r, 400));
+    } finally { writing = false; await writer; }
+    await vi.waitFor(() => expect(seeds()).toBe(2), { timeout: 2000, interval: 20 });
+    expect(Date.now() - lastWrite).toBeGreaterThanOrEqual(100);
+    await new Promise((r) => setTimeout(r, 800));
+    expect(seeds()).toBe(2);
+  }, 12000);
+
+  it("an agent that never goes quiet gets the forced repaint and one follow-up, never a repaint every few seconds", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    let writing = true;
+    const writer = (async () => { while (writing) { fs.appendFileSync(broker.pipeOutputPath!, "tick\n"); await new Promise((r) => setTimeout(r, 40)); } })();
+    try {
+      await new Promise((r) => setTimeout(r, 8000));
+      expect(sized.received.filter((d) => d.includes("SCREEN 117x28")).length).toBe(2);
+    } finally { writing = false; await writer; }
+  }, 15000);
+
   it("a viewer scrolled back is told the new size but keeps its window: no screen until it returns to live", async () => {
     let size = { x: 0, y: 0, width: 80, height: 24 };
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({

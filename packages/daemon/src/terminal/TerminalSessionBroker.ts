@@ -322,6 +322,8 @@ export class TerminalSessionBroker {
   private reseedTimer: ReturnType<typeof setTimeout> | null = null;
   private reseedDue = 0;
   private reseedDeadline = 0;
+  // The repaint now pending is the one follow-up a repaint forced by the deadline gets (no chain of them for an agent that never goes quiet).
+  private reseedFollowUp = false;
   private lastOutputAt = 0;
   // Broker-owned recent-output ring (AC-5): raw fanned-out bytes, bounded,
   // replayed to late subscribers so their scrollback matches the earlier ones.
@@ -1044,7 +1046,7 @@ export class TerminalSessionBroker {
    *  returns. */
   private reseedLive(): void {
     const now = Date.now();
-    if (!this.reseedTimer) this.reseedDeadline = now + RESEED_MAX_WAIT_MS;
+    if (!this.reseedTimer) { this.reseedDeadline = now + RESEED_MAX_WAIT_MS; this.reseedFollowUp = false; }
     this.reseedDue = now + RESEED_AFTER_RESIZE_MS;
     this.armReseed(RESEED_AFTER_RESIZE_MS);
   }
@@ -1058,9 +1060,16 @@ export class TerminalSessionBroker {
       const quietAt = this.lastOutputAt + RESEED_QUIET_MS;
       const wait = Math.min(Math.max(this.reseedDue, quietAt), this.reseedDeadline) - now;
       if (wait > 0) { this.armReseed(wait); return; }
+      // Forced by the deadline while the agent was still writing (a size change just before it, say): this repaint may land mid-redraw, so
+      // it gets one more once the output goes quiet, within another RESEED_MAX_WAIT_MS. That follow-up gets none of its own.
+      const forced = (now < quietAt || now < this.reseedDue) && !this.reseedFollowUp;
       for (const sub of this.subscribers) {
         if (!sub.geometry || this.scrollOffsets.has(sub)) continue;
         void this.reseed(sub);
+      }
+      if (forced) {
+        this.reseedFollowUp = true; this.reseedDue = now + RESEED_AFTER_RESIZE_MS; this.reseedDeadline = now + RESEED_MAX_WAIT_MS;
+        this.armReseed(RESEED_AFTER_RESIZE_MS);
       }
     }, Math.max(0, ms));
     this.reseedTimer.unref?.();
