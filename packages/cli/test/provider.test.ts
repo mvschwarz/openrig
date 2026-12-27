@@ -400,7 +400,7 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     { failure: 404 as const, exit: 1, says: "rig alpha is gone" },
     { failure: 500 as const, exit: 2, says: "rig alpha is gone" },
     { failure: "unscoped" as const, exit: 1, says: "didn't confirm it applied --rig, so no rig view is printed" },
-    { failure: "dropped" as const, exit: 1, says: "" },
+    { failure: "dropped" as const, exit: 1, says: "Cannot connect to the OpenRig daemon at" },
   ])("status --rig --all-hosts --refresh still prints usage across hosts when the second rig read fails ($failure)", async ({ failure, exit, says }) => {
     rigRereadFailure = failure;
     try {
