@@ -22,6 +22,12 @@ import { SeatRenameLifecycle } from "../src/domain/seat-rename-lifecycle.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
+import { resolveSeatRef } from "../src/routes/context-check.js";
+import { getSelfHostId, setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { ThreadSeatMap } from "../src/domain/gateway/slack/thread-seat-map.js";
+import { whoamiRoutes } from "../src/routes/whoami.js";
+import { WhoamiService } from "../src/domain/whoami-service.js";
+import { TranscriptStore } from "../src/domain/transcript-store.js";
 
 describe("the native rename API", () => {
   let db: Database.Database, home: string, rigId: string, nodeId: string;
@@ -59,7 +65,93 @@ describe("the native rename API", () => {
     }); app.route("/api/seat", seatRoutes);
     writeFileSync(mcpTokenFilePath(home), JSON.stringify(fakeGrants()));
   });
-  afterEach(() => { db.close(); vi.unstubAllEnvs(); vi.restoreAllMocks(); rmSync(home, { recursive: true, force: true }); });
+  afterEach(() => { setSelfHostId(null); db.close(); vi.unstubAllEnvs(); vi.restoreAllMocks(); rmSync(home, { recursive: true, force: true }); });
+
+  it("allows an actor-free read-only preview while apply still needs an actor", async () => {
+    const preview = await request({ source, to: "build.maker", dryRun: true });
+    expect(preview.status).toBe(200);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_renames").get()).toEqual({ n: 0 });
+    expect((await request({ source, to: "build.maker", renameId: "missing-actor", reason: "role" })).status).toBe(400);
+  });
+
+  it("normalizes a self-host full address on preview, apply and exact retry", async () => {
+    setSelfHostId("self-host-1");
+    const host = getSelfHostId(); expect(host).toBeTruthy();
+    const full = `${source}@${host}`;
+    expect((await request({ source: full, to: "build.maker", dryRun: true, operator: "owner@demo" })).status).toBe(200);
+    const body = { source: full, to: "build.maker", renameId: "full-address", reason: "role", operator: "owner@demo" };
+    expect(await (await request(body)).json()).toMatchObject({ ok: true, nodeId });
+    add("dev.maker", source);
+    expect(await (await request(body)).json()).toMatchObject({ ok: true, nodeId });
+  });
+
+  it("looks up the renamed identity equally through local and self-host whoami addresses", async () => {
+    setSelfHostId("self-host-1");
+    await request({ source, to: "build.maker", renameId: "whoami-address", reason: "role", operator: "owner@demo" });
+    const lookup = new Hono();
+    lookup.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigs);
+      c.set("whoamiService" as never, new WhoamiService({ db, rigRepo: rigs, sessionRegistry: sessions,
+        transcriptStore: new TranscriptStore({ transcriptsDir: join(home, "transcripts") }) }));
+      await next();
+    });
+    lookup.route("/api/whoami", whoamiRoutes());
+    for (const address of [destination, `${destination}@self-host-1`]) {
+      const result = await lookup.request(`/api/whoami?compact=1&sessionName=${encodeURIComponent(address)}`);
+      expect(result.status).toBe(200);
+      expect((await result.json()).identity).toMatchObject({ nodeId, logicalId: "build.maker" });
+    }
+  });
+
+  it("context lookup never revives a released historical name or overshadows an unlaunched holder", async () => {
+    sessions.registerSession(nodeId, source);
+    const latest = sessions.findResumeContextByName(source)!;
+    sessions.updateStatus(latest.sessionId, "running"); sessions.markIntentionallyStopped(latest.sessionId);
+    await request({ source, to: "build.maker", renameId: "context-name", reason: "role", operator: "owner@demo" });
+    expect(resolveSeatRef(db, source)).toBeNull();
+    expect(resolveSeatRef(db, destination)).toEqual({ rigId, logicalId: "build.maker" });
+    rigs.addNode(rigId, "dev.maker", { runtime: "claude-code", podId: new PodRepository(db).getPodByNamespace(rigId, "dev")!.id });
+    expect(resolveSeatRef(db, source)).toEqual({ rigId, logicalId: "dev.maker" });
+  });
+
+  it("includes pinned grants on the second rename without assigning them to a later holder", async () => {
+    await request({ source, to: "build.maker", renameId: "grant-one", reason: "role", operator: "owner@demo" });
+    const second = await (await request({ source: destination, to: "ops.maker", dryRun: true, operator: "owner@demo" })).json();
+    expect(second.bindings.grants).toEqual([{ name: "local-reader", references: [{ address: source, nodeId }] }]);
+    const later = add("dev.maker", source);
+    const other = await (await request({ source, to: "qa.maker", dryRun: true, operator: "owner@demo" })).json();
+    expect(other.nodeId).toBe(later.id); expect(other.bindings.grants).toEqual([]);
+  });
+
+  it("previews the Slack roots and parts actually following the node on every rename", async () => {
+    const map = new ThreadSeatMap(db);
+    map.open({ threadTs: "1.0", channel: "C1", human: "U1", seat: source, conversationId: "conversation" });
+    map.recordPart({ threadTs: "1.0", messageTs: "1.1", channel: "C1", human: "U1", seat: source, conversationId: "conversation" });
+    await request({ source, to: "build.maker", renameId: "slack-one", reason: "role", operator: "owner@demo" });
+    const second = await (await request({ source: destination, to: "ops.maker", dryRun: true, operator: "owner@demo" })).json();
+    expect(second.bindings.slack).toEqual({ roots: 1, parts: 1 });
+    add("dev.maker", source);
+    const later = await (await request({ source, to: "qa.maker", dryRun: true, operator: "owner@demo" })).json();
+    expect(later.bindings.slack).toEqual({ roots: 0, parts: 0 });
+    await request({ source: destination, to: "ops.maker", renameId: "slack-two", reason: "role", operator: "owner@demo" });
+    expect(map.resolveByThread("1.0", "C1")?.seat).toBe("ops-maker@demo");
+    expect(map.partOf("1.1", "C1")?.seat).toBe("ops-maker@demo");
+  });
+
+  it("native start finishes interrupted moves and invalidates the old occupant before launch", async () => {
+    const tree = join(home, "topology", "rigs", "demo", "seats", "dev-maker"); mkdirSync(tree, { recursive: true });
+    const service = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)), tmux.deliveryGuard!, tmux,
+      { topologyRoot: () => join(home, "topology"), configConflicts: () => [], move: () => { throw new Error("interrupted"); },
+        native: { home, transcriptsRoot: join(home, "transcripts"), invalidate } });
+    await expect(service.apply({ renameId: "start-recovery", plan: await service.preview(nodeId, "build.maker"), actor: "owner", reason: "role" })).rejects.toThrow("interrupted");
+    expect(invalidate).not.toHaveBeenCalled();
+    vi.spyOn(tmux, "createSession").mockResolvedValue({ ok: false, error: "fixture stops after recovery" });
+    const launcher = new NodeLauncher({ db, rigRepo: rigs, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: tmux,
+      onSeatRenameComplete: invalidate });
+    await launcher.launchNode(rigId, "build.maker", { sessionName: destination });
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith(source, destination);
+    expect(db.prepare("SELECT path_moves_pending AS n FROM seat_renames WHERE node_id=?").get(nodeId)).toEqual({ n: 0 });
+  });
 
   it("previews without writing, pins grants before release, moves files and retries by identity after reuse", async () => {
     const row = await queue.create({ sourceSession: "human@people", destinationSession: source, returnRoute: source, body: "kept", nudge: false });
@@ -101,7 +193,7 @@ describe("the native rename API", () => {
     expect(db.prepare("SELECT logical_id FROM nodes WHERE id=?").get(nodeId)).toEqual({ logical_id: "dev.maker" });
   });
 
-  it.each(["same", "different", "unknown-saved", "unknown-marker", "hook-rotation"] as const)("checks the shipped marker against the saved conversation: %s", async kind => {
+  it.each(["same", "different", "unknown-saved", "unknown-marker", "hook-rotation", "sentinel-only", "sentinel-delivered"] as const)("checks the shipped marker against the saved conversation: %s", async kind => {
     const original = "conversation-before", current = "conversation-after", cwd = join(home, "project");
     const transcript = join(home, `${original}.jsonl`), newer = join(home, `${current}.jsonl`);
     for (const [file, sessionId] of [[transcript, original], [newer, current]])
@@ -120,6 +212,7 @@ describe("the native rename API", () => {
     });
     const marker = join(home, "compaction", "restore-pending", `${source}.json`);
     const bytes = readFileSync(marker, "utf8");
+    const sentinel = join(home, "compaction", "restore-pending", `${source}.expected.json`), expected = readFileSync(sentinel, "utf8");
     expect(JSON.parse(bytes)).toMatchObject({ sessionId: kind === "unknown-marker" ? null : original, deliveredAt: null });
     for (let i = 0; i < 2; i++) expect(hook("hooks/scripts/compaction-restore-bridge.cjs", {
       hook_event_name: "UserPromptSubmit", transcript_path: newer, session_id: current,
@@ -134,17 +227,24 @@ describe("the native rename API", () => {
       expect(sessions.recordHookSessionIdentity(session.id, "claude_id", current,
         { source: "resume", currentGeneration: true, resumeLaunch: original, launchedProcess: process })).toBe(true);
       expect(db.prepare("SELECT resume_rotated_from FROM sessions WHERE id=?").get(session.id)).toEqual({ resume_rotated_from: original });
-    } else if (kind !== "unknown-saved") sessions.updateResumeToken(session.id, "claude_id", kind === "same" ? original : current, "hook");
+    } else if (kind !== "unknown-saved") sessions.updateResumeToken(session.id, "claude_id", kind === "same" || kind.startsWith("sentinel-") ? original : current, "hook");
+    if (kind.startsWith("sentinel-")) {
+      if (kind === "sentinel-delivered") {
+        hook("hooks/scripts/compaction-restore-bridge.cjs", { hook_event_name: "UserPromptSubmit", transcript_path: transcript, session_id: original });
+        writeFileSync(sentinel, expected);
+      } else rmSync(marker);
+    }
     const result = await request({ source, to: "build.maker", renameId: `marker-${kind}`, reason: "role", operator: "owner@demo" });
     if (kind === "different" || kind === "hook-rotation") {
       expect(await result.json()).toMatchObject({ ok: true, state: "complete", nodeId });
       expect(readFileSync(join(home, "compaction", "restore-pending", `${destination}.json`), "utf8")).toBe(bytes);
       expect(existsSync(marker)).toBe(false);
+      expect(readFileSync(join(home, "compaction", "restore-pending", `${destination}.expected.json`), "utf8")).toBe(expected);
     } else {
       expect(result.status).toBe(409);
       expect((await result.json()).message).toContain("start it once");
       expect(db.prepare("SELECT logical_id FROM nodes WHERE id=?").get(nodeId)).toEqual({ logical_id: "dev.maker" });
-      expect(hook("hooks/scripts/compaction-restore-bridge.cjs", {
+      if (kind !== "sentinel-delivered") expect(hook("hooks/scripts/compaction-restore-bridge.cjs", {
         hook_event_name: "UserPromptSubmit", transcript_path: transcript, session_id: original,
       })).toContain("additionalContext");
     }

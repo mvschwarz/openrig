@@ -87,7 +87,7 @@ export function renameSeatDefinition(db: Database.Database, nodeId: string, logi
   if (changed.changes !== 1) throw new Error("rename session changed");
   db.prepare("UPDATE bindings SET tmux_session=? WHERE node_id=? AND tmux_session IS NOT NULL").run(next.session, nodeId);
   // Node-ID edges already follow the seat. Full same-daemon escalation references retain their endpoint.
-  db.prepare("UPDATE edges SET target_ref=? WHERE target_ref=?").run(next.session, previous);
+  db.prepare("UPDATE edges SET target_ref=? WHERE target_ref=? AND rig_id IN (SELECT id FROM rigs WHERE archived_at IS NULL)").run(next.session, previous);
   // The hub connection, credentials and hub-issued participant identity stay with the same node.
   db.prepare("UPDATE network_bindings SET local_session=? WHERE node_id=?").run(next.session, nodeId);
   renameDeclaredWatchdogTargets(raw.rig_id, raw.logical_id, logicalId, { rigRepo: repo, jobsRepo: new WatchdogJobsRepository(db) });

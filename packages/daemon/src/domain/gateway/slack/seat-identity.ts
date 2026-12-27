@@ -74,18 +74,32 @@ export function pinRenamedSlackSeat(db: Database.Database, nodeId: string, from:
     const owner = renamedOwner ? row.destination_node_id : seatNodeAtAddress(db, row.destination_session);
     if (owner === nodeId || (!owner && !row.destination_node_id && row.source_session === from)) claim("source", row.qitem_id);
   }
-  for (const row of db.prepare("SELECT channel,thread_ts FROM thread_seat_map WHERE seat=?").all(from) as Array<{ channel: string; thread_ts: string }>)
+  const messages = renamedSlackMessages(db, nodeId, from);
+  for (const row of messages.roots)
     claim("root", slackMessageReference(row.channel, row.thread_ts));
-  for (const row of db.prepare("SELECT channel,message_ts FROM thread_part_map WHERE seat=?").all(from) as Array<{ channel: string; message_ts: string }>)
+  for (const row of messages.parts)
     claim("part", slackMessageReference(row.channel, row.message_ts));
 }
 
+/** Exactly the bindings the rename writer may claim: own pins, or inherited names not explicitly released by their owner. */
+function renamedSlackMessages(db: Database.Database, nodeId: string, from: string) {
+  return {
+    roots: db.prepare(`SELECT t.* FROM thread_seat_map t LEFT JOIN slack_seat_owners o
+      ON o.kind='root' AND o.reference=json_array(t.channel,t.thread_ts)
+      WHERE o.node_id=? OR (t.seat=? AND NOT EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id))
+      ORDER BY t.channel,t.thread_ts`).all(nodeId, from) as Array<{ channel: string; thread_ts: string }>,
+    parts: db.prepare(`SELECT t.* FROM thread_part_map t LEFT JOIN slack_seat_owners o
+      ON o.kind='part' AND o.reference=json_array(t.channel,t.message_ts)
+      WHERE o.node_id=? OR (t.seat=? AND NOT EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id))
+      ORDER BY t.channel,t.message_ts`).all(nodeId, from) as Array<{ channel: string; message_ts: string }>,
+  };
+}
+
 /** Rename's read-only drift input. No token files or credentials are read. */
-export function slackSeatBindingFacts(db: Database.Database, nodeId: string, from: string): unknown {
+export function slackSeatBindingFacts(db: Database.Database, nodeId: string, from: string) {
   if (!enabled(db)) return null;
   return {
-    roots: db.prepare("SELECT * FROM thread_seat_map WHERE seat=? ORDER BY channel,thread_ts").all(from),
-    parts: db.prepare("SELECT * FROM thread_part_map WHERE seat=? ORDER BY channel,message_ts").all(from),
+    ...renamedSlackMessages(db, nodeId, from),
     sources: db.prepare("SELECT qitem_id FROM queue_items WHERE source_session=? OR destination_session=? ORDER BY qitem_id").all(from, from),
     owners: db.prepare("SELECT * FROM slack_seat_owners WHERE node_id=? ORDER BY kind,reference").all(nodeId),
   };

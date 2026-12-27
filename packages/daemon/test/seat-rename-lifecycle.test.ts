@@ -18,7 +18,7 @@ import type { SessionProbe } from "../src/adapters/tmux.js";
 import type { RigSpec } from "../src/domain/types.js";
 import { currentSessionIdentityAction } from "../src/domain/session-identity-action.js";
 import { resolveSeat } from "../src/domain/seat-skill-apply.js";
-import { finishPendingSeatRenamePaths } from "../src/domain/seat-rename-paths.js";
+import { finishPendingSeatRenamePaths, assertNoPendingSeatPathReuse } from "../src/domain/seat-rename-paths.js";
 import { DeclaredWatchdogs } from "../src/domain/declared-watchdogs.js";
 import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { parse as parseYaml } from "yaml";
@@ -419,6 +419,24 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     writeFileSync(join(tree(seat), "RECAP.md"), content);
   }
   const folderPending = () => db.prepare("SELECT path_moves_pending AS pending FROM seat_renames ORDER BY seq DESC LIMIT 1").get() as { pending: number };
+
+  it("reserves the flattened session path across alternate pod/member splits while a move is pending", () => {
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('flattened',?,'dev.a-b','ops.maker','dev-a-b@demo','ops-maker@demo','{}','{}',1)`).run(nodeId);
+    expect(() => assertNoPendingSeatPathReuse(db, rigId, "dev.a-b")).toThrow(/unfinished rename/);
+    expect(() => assertNoPendingSeatPathReuse(db, rigId, "dev-a.b")).toThrow(/unfinished rename/);
+    expect(() => assertNoPendingSeatPathReuse(db, rigId, "dev.other")).not.toThrow();
+  });
+
+  it("changes active external edges while leaving archived rig history untouched", async () => {
+    const archived = rigs.createRig("archived").id, historicalNode = rigs.addNode(archived, "dev.old");
+    const oldEdge = rigs.addEdge(archived, historicalNode.id, original, "escalates_to");
+    const liveEdge = rigs.addEdge(rigId, nodeId, original, "escalates_to");
+    db.prepare("UPDATE rigs SET archived_at=CURRENT_TIMESTAMP WHERE id=?").run(archived);
+    await apply();
+    expect(db.prepare("SELECT target_ref AS target FROM edges WHERE id=?").get(oldEdge.id)).toEqual({ target: original });
+    expect(db.prepare("SELECT target_ref AS target FROM edges WHERE id=?").get(liveEdge.id)).toEqual({ target: renamed });
+  });
 
   it("moves the entire topology folder, keeps a later holder empty, then moves both earned trees back by identity", async () => {
     recap();

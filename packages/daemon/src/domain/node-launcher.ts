@@ -84,6 +84,7 @@ interface LaunchOpts {
 }
 
 interface NodeLauncherDeps {
+  onSeatRenameComplete?: (from: string, to: string) => void;
   db: Database.Database;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
@@ -152,6 +153,7 @@ export class NodeLauncher {
   private createFolder: ((path: string) => void) | null;
   private paneExit: PaneCutoverTiming;
   private listProcesses?: NativeProcessLister;
+  private onSeatRenameComplete?: (from: string, to: string) => void;
 
   constructor(deps: NodeLauncherDeps) {
     // Hard runtime invariant: all domain services must share the same db handle.
@@ -172,6 +174,7 @@ export class NodeLauncher {
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter;
     this.listProcesses = deps.listProcesses;
+    this.onSeatRenameComplete = deps.onSeatRenameComplete;
     this.transcriptStore = deps.transcriptStore ?? null;
     this.sessionEnv = compactEnv(deps.sessionEnv ?? {});
     this.runtimeSessionEnv = deps.runtimeSessionEnv ?? {};
@@ -209,7 +212,7 @@ export class NodeLauncher {
     if (guard && !guard.ownsLifecycle(node.id)) {
       return guard.lifecycle([node.id], () => this.launchNode(rigId, logicalId, opts));
     }
-    try { finishPendingSeatRenamePaths(this.db, node.id); }
+    try { finishPendingSeatRenamePaths(this.db, node.id, undefined, this.onSeatRenameComplete); }
     catch (error) { return { ok: false, code: "seat_path_move_pending", message: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     if (!selectedRegistrationAllowed()) {
       return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch." };

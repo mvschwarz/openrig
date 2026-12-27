@@ -14,18 +14,20 @@ function present(file: string): boolean {
 /** Old attempts and markers for another known conversation are history, not delivery owed to this stopped seat. */
 export function assertNoPendingSeatCompaction(input: { home: string; session: string; conversationId?: string | null }): void {
   const key = compactionSeatKey(input.session);
-  const pending = join(input.home, "compaction", "restore-pending", `${key}.json`);
   const refuse = (file: string): never => { throw new Error(`Pending or unreadable compaction at ${file}; start it once and let it finish, then stop and rename.`); };
-  if (!present(pending)) return;
-  if (!lstatSync(pending).isFile() || lstatSync(pending).isSymbolicLink()) refuse(pending);
-  let raw: unknown;
-  try { raw = JSON.parse(readFileSync(pending, "utf8")); } catch { refuse(pending); }
-  if (raw && typeof raw === "object") {
-    if ("deliveredAt" in raw && typeof raw.deliveredAt === "string" && Number.isFinite(Date.parse(raw.deliveredAt))) return;
-    const recorded = "sessionId" in raw && typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
-    if (recorded && input.conversationId && recorded !== input.conversationId) return;
+  for (const suffix of [".expected.json", ".json"]) {
+    const pending = join(input.home, "compaction", "restore-pending", `${key}${suffix}`);
+    if (!present(pending)) continue;
+    if (!lstatSync(pending).isFile() || lstatSync(pending).isSymbolicLink()) refuse(pending);
+    let raw: unknown;
+    try { raw = JSON.parse(readFileSync(pending, "utf8")); } catch { refuse(pending); }
+    if (raw && typeof raw === "object") {
+      if ("deliveredAt" in raw && typeof raw.deliveredAt === "string" && Number.isFinite(Date.parse(raw.deliveredAt))) continue;
+      const recorded = "sessionId" in raw && typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+      if (recorded && input.conversationId && recorded !== input.conversationId) continue;
+    }
+    refuse(pending);
   }
-  refuse(pending);
 }
 
 /** OpenRig-owned name-keyed files only. Native provider files and authored external paths are never rewritten. */
@@ -41,6 +43,7 @@ export function previewSeatOwnedFiles(input: {
     pairs.push({ from: telemetrySidecarPath(directory, from), to: telemetrySidecarPath(directory, to), kind: "file" });
   pair(join(home, "compaction", "preparation"), compactionSeatKey(from), compactionSeatKey(to), "directory");
   pair(join(home, "compaction", "restore-pending"), `${compactionSeatKey(from)}.json`, `${compactionSeatKey(to)}.json`);
+  pair(join(home, "compaction", "restore-pending"), `${compactionSeatKey(from)}.expected.json`, `${compactionSeatKey(to)}.expected.json`);
   pair(join(home, "compaction", "post-compact-extra"), `${compactionSeatKey(from)}.md`, `${compactionSeatKey(to)}.md`);
   if (cwd) {
     pair(join(cwd, ".openrig", "compaction", "preparation"), compactionSeatKey(from), compactionSeatKey(to), "directory");

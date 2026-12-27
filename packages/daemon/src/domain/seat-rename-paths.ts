@@ -75,10 +75,10 @@ function readMoves(request: string): SeatRenamePath[] {
 /** The receipt commits first. Retry/start finishes the short list before a launch. If a move's acknowledgement was
  * lost, its destination's exact recorded identity proves completion; no artifact is moved twice or silently replaced. */
 export function finishPendingSeatRenamePaths(db: Database.Database, nodeId: string,
-  move: (from: string, to: string) => void = renameSync): void {
+  move: (from: string, to: string) => void = renameSync, completed?: (from: string, to: string) => void): void {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return;
-  const pending = db.prepare("SELECT rename_id,request_json FROM seat_renames WHERE node_id=? AND path_moves_pending=1 ORDER BY seq")
-    .all(nodeId) as Array<{ rename_id: string; request_json: string }>;
+  const pending = db.prepare("SELECT rename_id,request_json,from_session,to_session FROM seat_renames WHERE node_id=? AND path_moves_pending=1 ORDER BY seq")
+    .all(nodeId) as Array<{ rename_id: string; request_json: string; from_session: string; to_session: string }>;
   for (const row of pending) {
     for (const pair of readMoves(row.request_json)) {
       if (!pair.source) continue; // Nothing existed to carry at acceptance.
@@ -96,6 +96,7 @@ export function finishPendingSeatRenamePaths(db: Database.Database, nodeId: stri
       const descriptor = openSync(dirname(pair.to), "r");
       try { fsyncSync(descriptor); } finally { closeSync(descriptor); }
     }
+    completed?.(row.from_session, row.to_session);
     db.prepare("UPDATE seat_renames SET path_moves_pending=0 WHERE rename_id=? AND node_id=?").run(row.rename_id, nodeId);
   }
 }
@@ -104,7 +105,7 @@ export function finishPendingSeatRenamePaths(db: Database.Database, nodeId: stri
 export function assertNoPendingSeatPathReuse(db: Database.Database, rigId: string, logicalId: string): void {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return;
   if (db.prepare(`SELECT 1 FROM seat_renames r JOIN nodes n ON n.id=r.node_id
-    WHERE n.rig_id=? AND r.from_logical_id=? AND r.path_moves_pending=1`).get(rigId, logicalId)) {
+    JOIN rigs g ON g.id=n.rig_id WHERE n.rig_id=? AND r.from_session=(replace(?,'.','-') || '@' || g.name) AND r.path_moves_pending=1`).get(rigId, logicalId)) {
     throw new Error("The old seat path still belongs to an unfinished rename. Retry that rename or start its node before reusing the name.");
   }
 }

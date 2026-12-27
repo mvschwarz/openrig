@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import { WhoamiService, WhoamiAmbiguousError } from "../domain/whoami-service.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
+import { localSeatAddress } from "./require-sender-identity.js";
+import type { RigRepository } from "../domain/rig-repository.js";
 
 export function whoamiRoutes(): Hono {
   const router = new Hono();
@@ -8,7 +10,8 @@ export function whoamiRoutes(): Hono {
   router.get("/", (c) => {
     const svc = c.get("whoamiService" as never) as WhoamiService;
     const nodeId = c.req.query("nodeId");
-    const sessionName = c.req.query("sessionName");
+    const rawSessionName = c.req.query("sessionName");
+    const sessionName = rawSessionName && localSeatAddress(rawSessionName, (c.get("rigRepo" as never) as RigRepository | undefined)?.db);
     const targetRepo = c.req.query("targetRepo");
     // OPR.0.4.0.27: the CLI opts into compact (skips contextUsage/runtimeContext
     // compute). A direct /api/whoami with NO compact param stays FULL (API

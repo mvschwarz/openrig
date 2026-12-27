@@ -17,6 +17,7 @@ import { ORIGIN_UNKNOWN_HEADER, fromLocalClient, transportSenderSession } from "
 import type { RigRepository } from "../domain/rig-repository.js";
 import { readSeatContext } from "../domain/seat-context.js";
 import { deriveCanonicalSessionName } from "../domain/session-name.js";
+import { seatReleasedAddress } from "../domain/session-registry.js";
 
 function depsOf(c: { get(key: never): unknown }): CheckDeps {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
@@ -35,9 +36,10 @@ export function resolveSeatRef(db: Database.Database, seat: string, rig?: string
   if (rig && !rigIdOf(db, rig)) return null;
   try {
     const rigId = rig ? rigIdOf(db, rig) : null;
-    const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId FROM sessions s JOIN nodes n ON n.id = s.node_id
-      WHERE s.session_name = ? AND (? IS NULL OR n.rig_id = ?) ORDER BY s.rowid DESC LIMIT 1`).get(seat, rigId, rigId) as { rigId: string; logicalId: string } | undefined;
-    if (stored) return stored;
+    const stored = (db.prepare(`SELECT n.id AS nodeId,n.rig_id AS rigId, n.logical_id AS logicalId FROM sessions s JOIN nodes n ON n.id = s.node_id
+      WHERE s.session_name = ? AND (? IS NULL OR n.rig_id = ?) ORDER BY s.rowid DESC`).all(seat, rigId, rigId) as Array<{ nodeId: string; rigId: string; logicalId: string }>)
+      .find(row => !seatReleasedAddress(db, row.nodeId, seat));
+    if (stored) return { rigId: stored.rigId, logicalId: stored.logicalId };
   } catch { /* a database without sessions: the names below */ }
   if (rig) {
     const rigId = rigIdOf(db, rig);

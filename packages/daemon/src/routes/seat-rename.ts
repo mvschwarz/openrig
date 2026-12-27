@@ -12,7 +12,7 @@ import type { TranscriptStore } from "../domain/transcript-store.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { seatRenameConfigConflicts } from "../domain/seat-rename-config.js";
 import { getCompatibleOpenRigPath, getOpenRigHome } from "../openrig-compat.js";
-import { transportSenderSession } from "./require-sender-identity.js";
+import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SeatResolution } from "../domain/seat-move-work.js";
 
 /** No caller-supplied filesystem paths or plan objects. The daemon previews and applies its own native facts. */
@@ -22,12 +22,13 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
     || !("to" in body) || typeof body.to !== "string" || ("dryRun" in body && typeof body.dryRun !== "boolean"))
     return c.json({ ok: false, code: "invalid_request", message: "Name source, to and an optional boolean dryRun." }, 400);
   const actor = transportSenderSession(c) ?? ("operator" in body && typeof body.operator === "string" ? body.operator.trim() : "");
-  if (!actor || actor.startsWith("daemon:")) return c.json({ ok: false, code: "actor_required", message: "Sender identity is required; pass --operator outside a managed seat." }, 400);
   const dryRun = "dryRun" in body && body.dryRun === true;
+  if (!dryRun && (!actor || actor.startsWith("daemon:"))) return c.json({ ok: false, code: "actor_required", message: "Sender identity is required; pass --operator outside a managed seat." }, 400);
   const reason = "reason" in body && typeof body.reason === "string" ? body.reason.trim() : "";
   const renameId = "renameId" in body && typeof body.renameId === "string" ? body.renameId : "";
   if (!dryRun && (!reason || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(renameId))) return c.json({ ok: false, code: "invalid_request", message: "Apply needs a reason and a bounded renameId for retry." }, 400);
   const repo = c.get("rigRepo" as never) as RigRepository;
+  const source = localSeatAddress(body.source, repo.db);
   const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
   const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter;
   const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
@@ -44,10 +45,10 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
       invalidate: (from, to) => invalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to }) },
   });
   try {
-    const retried = !dryRun ? await service.retry({ renameId, source: body.source, to: body.to, reason, actor }) : null;
+    const retried = !dryRun ? await service.retry({ renameId, source, to: body.to, reason, actor }) : null;
     if (retried) return c.json({ ok: true, ...retried });
-    const node = repo.db.prepare("SELECT n.id FROM nodes n JOIN rigs r ON r.id=n.rig_id WHERE n.id=? AND r.archived_at IS NULL").get(body.source) as { id: string } | undefined;
-    const resolved = node ? { ok: true as const, seat: { nodeId: node.id } } : resolveSeat(body.source);
+    const node = repo.db.prepare("SELECT n.id FROM nodes n JOIN rigs r ON r.id=n.rig_id WHERE n.id=? AND r.archived_at IS NULL").get(source) as { id: string } | undefined;
+    const resolved = node ? { ok: true as const, seat: { nodeId: node.id } } : resolveSeat(source);
     if (!resolved.ok) return c.json(resolved, 404);
     const plan = await service.preview(resolved.seat.nodeId, body.to);
     const workRows = repo.db.prepare(`SELECT qitem_id AS qitemId,state,claimed_at AS claimedAt,blocked_on AS blockedOn,expires_at AS expiresAt,return_route AS returnRoute

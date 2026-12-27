@@ -129,10 +129,7 @@ export function pinGrantSeatIdentities(file: string, identities: Readonly<Record
     if (!grants) { afterPin?.(); return; }
     let changed = false;
     for (const grant of grants) {
-      const references = [grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])];
-      for (const name of references) {
-        if (!Object.hasOwn(identities, name)) continue;
-        const node = identities[name]!;
+      for (const { address: name, nodeId: node } of renameGrantReferences(grant, identities)) {
         if (!node) throw new Error("A grant's seat identity must not be empty");
         const known = grant.seatNodes?.[name];
         // A spelling can belong to a later seat; an earlier holder's token stays pinned to its own identity.
@@ -152,12 +149,19 @@ export function previewGrantSeatIdentities(file: string, identities: Readonly<Re
 } {
   const grants = readStoredGrants(file);
   return { check: grantSeatPinCheck(grants, identities), grants: (grants ?? []).flatMap(grant => {
-    const references = [...new Set([grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])])]
-      .filter(name => Object.hasOwn(identities, name)
-        && (grant.seatNodes?.[name] === undefined || grant.seatNodes[name] === identities[name]))
-      .map(address => ({ address, nodeId: identities[address]! }));
+    const references = renameGrantReferences(grant, identities);
     return references.length ? [{ name: grant.name, references }] : [];
   }) };
+}
+
+/** Pin and preview share identity selection, including a pin filed under a name freed by an earlier rename. */
+function renameGrantReferences(grant: StoredMcpGrant, identities: Readonly<Record<string, string>>): Array<{ address: string; nodeId: string }> {
+  const nodes = new Set(Object.values(identities));
+  return [...new Set([grant.seat, ...(grant.seats ?? []), ...(grant.peerSeats ?? [])])].flatMap(address => {
+    const pinned = grant.seatNodes?.[address];
+    const nodeId = pinned ?? identities[address];
+    return nodeId !== undefined && (pinned !== undefined ? nodes.has(pinned) : Object.hasOwn(identities, address)) ? [{ address, nodeId }] : [];
+  });
 }
 
 /** The requested pins are a convergent effect, so their already-written form has the same check. A crash after the

@@ -115,11 +115,11 @@ export class SeatRenameLifecycle {
     const plan: SeatRenameLifecyclePlan = { version: 1, nodeId, sessionId: session.id, from: session.session_name, logicalId: node.logical_id,
       to, nextSession: next.session, runtime: node.runtime, definitionCheck, readiness, moves, work };
     if (grants) {
+      const slack = slackSeatBindingFacts(this.db, nodeId, plan.from);
       this.grantChecks.set(plan, grants.check);
       plan.bindings = { grants: grants.grants,
         network: this.db.prepare("SELECT id,state FROM network_bindings WHERE node_id=? ORDER BY id").all(nodeId) as Array<{ id: string; state: string }>,
-        slack: { roots: (this.db.prepare("SELECT COUNT(*) AS count FROM thread_seat_map WHERE seat=?").get(plan.from) as { count: number }).count,
-          parts: (this.db.prepare("SELECT COUNT(*) AS count FROM thread_part_map WHERE seat=?").get(plan.from) as { count: number }).count },
+        slack: { roots: slack?.roots.length ?? 0, parts: slack?.parts.length ?? 0 },
         leftUnchanged: ["Closed rows and historical source/actor text", "Native provider session files, credentials and authored external paths",
           "Cross-host configuration and external grant services; reconnect them with their native owner tools",
           "Network installation publishes the current local address on its next connector pass; remote credentials are unchanged"] };
@@ -137,8 +137,7 @@ export class SeatRenameLifecycle {
         if (prior.request_json !== request) throw new Error("rename id reused for a different request");
         const pending = this.db.prepare("SELECT 1 FROM seat_renames WHERE rename_id=? AND path_moves_pending=1").get(input.renameId);
         if (pending) this.folders.native?.beforeMove?.(input.plan.from);
-        finishPendingSeatRenamePaths(this.db, input.plan.nodeId, this.folders.move);
-        if (pending) this.folders.native?.invalidate(input.plan.from, input.plan.nextSession);
+        finishPendingSeatRenamePaths(this.db, input.plan.nodeId, this.folders.move, this.folders.native?.invalidate);
         return JSON.parse(prior.result_json) as SeatRenameLifecycleResult;
       }
       const plan = input.plan;
@@ -168,8 +167,7 @@ export class SeatRenameLifecycle {
         // Native invalidation may persist its final history record. Do that while its old folder still exists;
         // otherwise it could recreate the old folder after the move. No live holder can reuse the name yet.
         this.folders.native?.beforeMove?.(plan.from);
-        finishPendingSeatRenamePaths(this.db, plan.nodeId, this.folders.move);
-        this.folders.native?.invalidate(plan.from, plan.nextSession);
+        finishPendingSeatRenamePaths(this.db, plan.nodeId, this.folders.move, this.folders.native?.invalidate);
       };
       if (this.folders.native) {
         let enteredCommit = false;
