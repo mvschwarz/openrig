@@ -9,7 +9,7 @@ const until = async (f) => { for (let n = 0; n < 300; n++) { if (f()) return; aw
 const m = (i) => ({ id: "qa-" + i, from: i % 2 ? "agent" : "me", text: `History message ${i}: — 🐢 ${"words ".repeat(30)}`, at: "2026-12-19T10:00:00.000Z" });
 const GEN = "0123456789abcdef";
 let readGen = GEN;   // the record's generation the newest read says (a new conversation: another one)
-let start = 100, end = 120, fail = false, single = false, reads = 0, olderCalls = 0, mode = "paging", ctrl, olderDelay = 0, failedReads = 0, olderLog = [], holdReads = null;
+let start = 100, end = 120, fail = false, single = false, reads = 0, olderCalls = 0, mode = "paging", ctrl, olderDelay = 0, failedReads = 0, olderLog = [], holdReads = null, holdOlder = null;
 const ctx = { workspace: "qa-history", lead: null, href: () => "#", store: { get: (_k, d) => d, set: () => {} }, api: async () => ({ ok: false }) };
 /** The window ending at before (stopped at after): ten messages, or one with `single`. */
 const window_ = (p, per) => {
@@ -23,7 +23,7 @@ const api = {
   // An earlier session of 30 messages: its newest window holds 20-29, and it pages back ten at a time.
   earlier: async (_id, _o, page) => (mode === "refusal" ? { ok: false, error: "unsupported_runtime" } : page ? window_(page, 10)
     : { ok: true, messages: Array.from({ length: 10 }, (_, i) => m(20 + i)), olderFrom: 2000, generation: GEN }),
-  older: async (p) => { olderCalls++; olderLog.push(`${p.before / 100}>${(p.after ?? 0) / 100}`); if (olderDelay) await wait(olderDelay); if (fail) { fail = false; failedReads++; return { ok: false }; } return window_(p, single ? 1 : 10); },
+  older: async (p) => { olderCalls++; olderLog.push(`${p.before / 100}>${(p.after ?? 0) / 100}`); if (olderDelay) await wait(olderDelay); if (holdOlder) await holdOlder; if (fail) { fail = false; failedReads++; return { ok: false }; } return window_(p, single ? 1 : 10); },
 };
 const rows = () => [...document.querySelectorAll("#cv .msg:not([data-working])")];
 const numbers = () => rows().map((x) => Number(/History message (\d+):/.exec(x.textContent)?.[1])).filter(Number.isFinite);
@@ -130,11 +130,12 @@ window.harness = { run: async () => {
   check("Show later messages reads on forward from the page", numbers().slice(0, 20).join() === Array.from({ length: 20 }, (_, i) => 37 + i).join(), numbers().slice(0, 20).join());
   // The search bar redrawn while that read is in flight (searching again, here) draws Back disabled; once the read lands, Back works again.
   // Under load the bar redrew mid-read by itself, and Back stayed disabled for good (this step's CI timeout).
-  olderDelay = 400;
+  // The read is held on a promise (as holdReads holds the newest read), so a slow runner can't let it land before the check.
+  let releaseOlder = () => {}; holdOlder = new Promise((r) => { releaseOlder = r; });
   document.querySelector("[data-older-show]").click(); await wait(50);
   document.querySelector(".v2a-search-form").requestSubmit(); await wait(100);
   check("while a page read is in flight, Back waits (disabled)", document.querySelector("[data-search-back]")?.disabled === true, document.querySelector("[data-search-back]")?.outerHTML);
-  await until(() => numbers()[0] < 37); olderDelay = 0;
+  holdOlder = null; releaseOlder(); await until(() => numbers()[0] < 37);
   check("once it lands, Back works again", document.querySelector("[data-search-back]")?.disabled === false, document.querySelector("[data-search-back]")?.outerHTML);
   check("Show earlier messages pages back from the hit", numbers()[0] === 27 && numbers().indexOf(37) === 10, numbers().slice(0, 12).join());
   document.querySelector("[data-search-back]").click(); await until(() => !numbers().includes(37));
