@@ -84,6 +84,9 @@ export interface OutboundMessageOpts {
   mentionUserId?: string;
   /** Stable decision/part identity. Included in the complete fallback budget. */
   reconcileMarker?: string;
+  /** false: the complete fallback lists the options without their thens (a multipart frame sized for the author's text); they stay in
+   *  the option sections either way. */
+  thensInFallback?: boolean;
   /** A retry that couldn't confirm whether an earlier attempt landed says so in one context line, left out when it
    *  doesn't fit. */
   possibleRepeat?: boolean;
@@ -656,7 +659,7 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   // when the complete fallback overflows the text cap even though the sender
   // line fits, the tail is recomputed once with the durable host ID, keeping
   // the chosen label whenever it fits.
-  const computeTail = (machineValue: string | undefined, questionText = questionParts?.text) => {
+  const computeTail = (machineValue: string | undefined, questionText = opts.thensInFallback === false ? questionParts?.textWithoutThens : questionParts?.text) => {
     let machine = machineSeg(machineValue);
     if (sender.length + machine.length > 2000 && machine && opts.machineFallback) machine = machineSeg(opts.machineFallback);
     const attrFor = bounded(`${sender}${machine}`, 2000, "sender");

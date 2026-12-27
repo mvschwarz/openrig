@@ -48,6 +48,31 @@ describe("long human asks (#897)", () => {
     return reply({ ok: true, ts: `${posts.length}.1` });
   };
 
+  it("optional thens never refuse a multipart ask: a frame just under the fallback limit still leaves its body room, every then kept", async () => {
+    // Four questions of 265 characters, four options each with a 160-character then, and a 4,000-character body: with the thens in its
+    // fallback the primary's frame is just under 3,900, leaving its body no room once the continuation note and fence are reserved.
+    const questions = (thens: boolean) => [0, 1, 2, 3].map((n) => ({ id: `q${n}`, question: `${"Q".repeat(264)}${n}`,
+      options: ["A", "B", "C", "D"].map((l) => ({ id: l.toLowerCase(), label: l, ...(thens ? { then: `${n}${l}${"w".repeat(158)}` } : {}) })) }));
+    const body = "x".repeat(4000);
+    const send = async (id: string, thens: boolean) => {
+      const posts: Post[] = [];
+      const deliver = subsystemSlackDeliver({ ...stores(id), botToken: "synthetic", channel: "C", sourceLabel: "proof", fetchImpl: recorder(posts) });
+      const result = await deliver({ kind: "outbound_decision", decisionId: id, op: "post_message", entityBindingRef: request.destinationSession,
+        payload: { ...request, qitemId: `q-${id}`, summary: "S", evidenceRef: null, body, humanQuestions: questions(thens) } });
+      return { result, posts };
+    };
+    const plain = await send("d0", false);
+    const withThens = await send("d1", true);
+    expect(plain.result).toEqual({ ok: true });
+    expect(withThens.result).toEqual({ ok: true });
+    expect(withThens.posts.length).toBeGreaterThan(1);
+    for (const p of withThens.posts) expect(p.text.length).toBeLessThanOrEqual(SLACK_TEXT_CAP);
+    // Every then, whole, in the primary's option sections; and the whole body across the parts.
+    const primaryBlocks = JSON.stringify(withThens.posts[0]!.blocks);
+    for (const n of [0, 1, 2, 3]) for (const l of ["A", "B", "C", "D"]) expect(primaryBlocks).toContain(`${n}${l}${"w".repeat(158)}`);
+    expect(withThens.posts.map((p) => JSON.stringify(p.blocks)).join("").split("x").length - 1).toBeGreaterThanOrEqual(4000);
+  });
+
   it("posts a brief over one message's limit as numbered thread replies, losing nothing", async () => {
     const posts: Post[] = [];
     const onPosted = vi.fn();
