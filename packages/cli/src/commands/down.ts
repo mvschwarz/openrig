@@ -343,7 +343,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
       // OpenRig's own copies, still as it wrote them, kept only because their source changed or can't be read: a restore
       // puts the saved copy back. Not edits, so they are listed apart.
       if (result.keptSavedSkills && result.keptSavedSkills.length > 0) {
-        console.log(`Kept ${result.keptSavedSkills.length} team skill file(s) OpenRig wrote, unedited, because their source has changed or can't be read; a restore puts these saved copies back:`);
+        console.log(`Kept ${result.keptSavedSkills.length} team skill file(s) OpenRig wrote, unedited, because their source has changed or can't be read; a restore uses these saved copies:`);
         for (const file of result.keptSavedSkills) console.log(`  ${file}`);
       }
       if (result.keptGuidance && result.keptGuidance.length > 0) {

@@ -176,7 +176,8 @@ link, or a link something else changed is left as it is and named in `daemon.log
 links, and are left alone. `rig daemon rig-links` lists where each link leads, with no daemon needed; `--point-to` points
 the links OpenRig made at another installed OpenRig CLI (its package folder or rig entry file) and exits 1 when one
 couldn't be pointed. Run it with the daemon stopped before starting a release that doesn't point the links itself
-(0.8.5 or earlier), so that release's launches find their own link.
+(0.8.5 or earlier), so that release's launches find their own link, and before removing the current release, whose
+`rig` has this command.
 
 ### status
 

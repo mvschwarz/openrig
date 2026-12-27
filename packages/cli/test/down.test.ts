@@ -343,7 +343,7 @@ describe("Down CLI", () => {
     const { logs } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "down", "rig-1"]));
     expect(logs).toContain("Kept 1 team skill file(s) in the seats' own storage (edited since OpenRig wrote them, or not recorded as OpenRig's):");
     expect(logs).toContain(`  ${file}`);
-    expect(logs).toContain("Kept 1 team skill file(s) OpenRig wrote, unedited, because their source has changed or can't be read; a restore puts these saved copies back:");
+    expect(logs).toContain("Kept 1 team skill file(s) OpenRig wrote, unedited, because their source has changed or can't be read; a restore uses these saved copies:");
     expect(logs).toContain(`  ${saved}`);
   });
 

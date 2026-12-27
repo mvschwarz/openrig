@@ -529,7 +529,8 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
     .addHelpText("after", "\nA seat launch puts a folder first on the seat's PATH holding one rig link to the CLI that launched it. When the\n"
       + "daemon starts, it points the links OpenRig made at its own CLI, so seats it keeps running follow it.\n"
       + "Rolling back to a release that doesn't do that (0.8.5 or earlier): stop the daemon, run this with --point-to that\n"
-      + "release's CLI, then start that release. Without this step, that release's seat launches find their link pointing\n"
+      + "release's CLI before you remove the current release (this command is the current one's), then start that release.\n"
+      + "Without this step, that release's seat launches find their link pointing\n"
       + "elsewhere and fall back to the previous launch command, and a seat with a launch wrapper or its own account starts no agent.\n"
       + "A link something else changed, or a folder holding anything besides rig, is left as it is and named. Nothing is removed.\n")
     .action(async (opts: { pointTo?: string; json?: boolean }) => {
