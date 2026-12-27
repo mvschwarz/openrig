@@ -1561,14 +1561,19 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { refit(); resizeHeld(); }) : null;
     ro?.observe(tv);
     let sizeTimer = null;
+    // Once Core's socket has told this terminal its size (a geometry frame), the socket is the size's one source: a poll read before a
+    // fit and answered after it would put the old size back on the grid, which nothing repaints (an older Core sends no frames, so it
+    // keeps the poll).
+    let sizeFromSocket = false;
     const followSize = async () => {
-      if (signal.aborted) return;
+      if (signal.aborted || sizeFromSocket) return;
       // A hidden tab asks nothing: it looks again when it's next due after being shown.
       if (document.hidden) { sizeTimer = setTimeout(followSize, 3000); return; }
       const s2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-size`, { signal }).catch(() => null);
       const g = geometryOf(s2?.geometry);
-      if (!signal.aborted && g && (g.cols !== term.cols || g.rows !== term.rows)) { term.resize(g.cols, g.rows); refit(); el.querySelector("#tsz")?.remove(); }
-      if (!signal.aborted) sizeTimer = setTimeout(followSize, 3000);
+      if (signal.aborted || sizeFromSocket) return;
+      if (g && (g.cols !== term.cols || g.rows !== term.rows)) { term.resize(g.cols, g.rows); refit(); el.querySelector("#tsz")?.remove(); }
+      sizeTimer = setTimeout(followSize, 3000);
     };
     if (known && !paired) sizeTimer = setTimeout(followSize, 3000);
     // Typing into a paired agent: if this Studio stops typing into it while the tab is open (its machine's list now names it, or can't be
@@ -1617,7 +1622,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
       // Every socket asks for geometry now: a local terminal follows a fit's size at once too, and hears who holds Fit to my phone.
       connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${withGeometry(r.ws)}`), term, typing,
-      onGeometry: (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); },
+      onGeometry: (cols, rows) => { if (signal.aborted) return; sizeFromSocket = true; clearTimeout(sizeTimer); if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); },
       onFit: (f) => { if (!signal.aborted) drawFit(f); },
       // Core held the composer's words back: a menu was on the screen before the agent's state said so.
       onRefused: (why) => { if (!signal.aborted) composerHeld(why); },

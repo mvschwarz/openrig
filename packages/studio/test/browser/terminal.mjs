@@ -125,6 +125,15 @@ window.harness.run = async () => {
   // 4. The agent's own resize (the host's terminal-size) is followed.
   H.size = { cols: 100, rows: 30 }; await until(() => rows().length === 30, 4500);
   check("the agent's own resize to 100x30 is followed", rows().length === 30, `rows ${rows().length}`);
+  // 4b. Once Core's socket tells the size (a geometry frame), the poll no longer sets it: a poll answered after a fit with the size from
+  // before it put that old size back on the grid, which nothing repainted. The socket's own next size still lands.
+  await open({ geometry: { cols: 132, rows: 40 }, stream: ["$ ls\r\n"] });
+  FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "geometry", cols: 132, rows: 40 })).buffer });
+  H.size = { cols: 80, rows: 24 }; await sleep(3600);
+  check("after a geometry frame, a stale poll answer (80x24) leaves the grid at the socket's 132x40", rows().length === 40, `rows ${rows().length}`);
+  FakeSocket.last?.onmessage?.({ data: new TextEncoder().encode(JSON.stringify({ type: "geometry", cols: 100, rows: 30 })).buffer });
+  await until(() => rows().length === 30, 1000);
+  check("the socket's next geometry frame (100x30) still sizes the grid", rows().length === 30, `rows ${rows().length}`);
   // 5. Phone width: the font stops at its minimum and the terminal scrolls sideways.
   r = await open({ geometry: { cols: 132, rows: 40 }, width: 390, stream: ["$ ls\r\n"] });
   check("at phone width the font stops at its minimum", r.font === FONT_MIN, `font ${r.font}`);
