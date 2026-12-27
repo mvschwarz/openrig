@@ -17,7 +17,7 @@ From 0.8.0 or 0.8.1, read [0.8.2's Before you upgrade](https://github.com/mvschw
     ```
   Going back a version doesn't restore removed text.
 - **New projects get their own folder:** when you hand the kernel new work and name no folder, its Operator makes `~/openrig-projects/<mission>` and runs `git init` there (#5485).
-- **A team's Claude agents can read your decisions without a prompt** (#5488). Agents on a team's default permissions may run the decisions skill's bundled script by its exact path: on its own, with `--json`, or with `show` or `cite` and their arguments. These rules add no wider `node` allowance. These rules come with each launch, so existing agents get them at their next start. They're left out when the skill isn't installed with OpenRig or its path has a space, `*` or a parenthesis. In new kernel and starter teams, the guidance tells agents to read the decisions you've made through OpenRig before acting or asking you.
+- **Claude agents get four preapproved decisions commands, including in Manual mode** (#5488). OpenRig adds these rules when launching or resuming Claude agents, with the exceptions below. They allow the decisions skill's bundled script: on its own, with `--json`, or with `show` or `cite` and their arguments. This includes agents in Manual mode and agents with their own permission rules. The script's path may be written in full, or from `~/` when it is inside your home folder. These rules add no wider `node` allowance; your own deny and ask rules still apply. Kernel agents, which may already run `node`, and agents launched to skip permissions get nothing added. The rules are left out when the skill isn't installed with OpenRig or its path has a space, `*` or a parenthesis. Existing agents get the rules at their next start or resume. In new kernel and starter teams, the guidance tells agents to read the decisions you've made through OpenRig before acting or asking you.
 - **If you set `daemon.host`,** a daemon started from an agent's terminal no longer also listens on Tailscale. To keep it, use `--host`, `OPENRIG_BIND_HOST` or another `daemon.host` (#5062).
 
 ## What gets better
@@ -64,7 +64,7 @@ The factory team's lead guide changed (#5332). An existing factory rig keeps its
 
 Follow [0.8.0's steps](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0) with `@openrig/cli@0.8.5`, backing up the database and its `-wal` file as `before-0.8.5`, and restarting a service-managed daemon through its service manager.
 
-Settle the sent-message choice within 14 days; `rig config set retention.enabled false` pauses removal until you set it `true`. Save messages sent from outside any agent with `rig queue outbox-list unknown --limit -1 --json > unknown-messages.json`.
+Settle the sent-message choice within 14 days. To pause removal, run `rig config set retention.enabled false` and restart the daemon; to resume removal, set it `true` and restart again. Save messages sent from outside any agent with `rig queue outbox-list unknown --limit -1 --json > unknown-messages.json`.
 
 The first start applies `232_queue_answer_conversations`, `239_outbox_text_scrubbed`, `239_queue_item_close_evidence`, `239_queue_transitions_slack_owner_notice_index` and `240_outbox_open_wake_intent_indexes`; shared numbers are expected.
 
