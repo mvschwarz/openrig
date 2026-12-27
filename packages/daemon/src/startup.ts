@@ -1524,8 +1524,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     }
     // building-studio-apps: the pinned Studio SDK's skill, which build-package copies into the packaged plugin, so a person's own
     // agent asked for an app builds a Studio app (without it, such an agent built a plain web page instead). Absent from a source
-    // checkout's plugin, or left out on this machine (skills.core_leave_out): then nothing is seeded and nothing is said.
-    if (fs.existsSync(nodePath.join(userPluginsDir, "openrig-core", "skills", "building-studio-apps", "SKILL.md"))) {
+    // checkout's plugin, or left out on this machine (skills.core_leave_out): then nothing is seeded and nothing is said. The
+    // leave-out is read here too, so a copy that couldn't be moved aside still isn't published.
+    if (!leaveOut.includes("building-studio-apps")
+      && fs.existsSync(nodePath.join(userPluginsDir, "openrig-core", "skills", "building-studio-apps", "SKILL.md"))) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", "building-studio-apps", [
           nodePath.join(os.homedir(), ".claude", "skills"),
