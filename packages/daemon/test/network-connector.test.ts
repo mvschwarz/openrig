@@ -2195,6 +2195,30 @@ describe("network connector", () => {
       expect(hub.items.get("hub-lost-hold")).toMatchObject({ state: "in-progress" });
     });
 
+    it("a pending hold never overwrites a requester's question the hub item waits on now, and the local answer resumes nothing", async () => {
+      const { b, local } = await heldWork("hub-overlap");
+      const ask = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: OWNER, body: "OK?", nudge: false });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: ask.qitemId });
+      hub.loseHoldAnswer.add("hub-overlap");
+      await pass(b.id);
+      // A pending hold already on the hub is only recorded on the next pass: no second hold, no second note.
+      await pass(b.id);
+      expect(hub.waitCalls.map(([kind]) => kind)).toEqual(["hold"]);
+      expect(hub.items.get("hub-overlap")!.notes.filter((n: string) => n === PERSON_WAIT_NOTE)).toHaveLength(1);
+      // The holder then asks its requester a question on the hub: the hub item now waits on that question.
+      Object.assign(hub.items.get("hub-overlap")!, { state: "blocked", blockedOn: "hub-requester-q" });
+      db.prepare("UPDATE network_receipts SET wait_sent = 'pending' WHERE hub_qitem_id = ?").run("hub-overlap");
+      await pass(b.id);
+      expect(hub.waitCalls.map(([kind]) => kind)).toEqual(["hold"]);
+      expect(hub.items.get("hub-overlap")).toMatchObject({ state: "blocked", blockedOn: "hub-requester-q" });
+      // The owner answers locally: the hub item keeps waiting on the question, and nothing resumes it.
+      await repo.update({ qitemId: ask.qitemId, actorSession: OWNER, state: "done", closureReason: "no-follow-on", resolution: "Yes." });
+      if (repo.getById(local.qitemId)!.state === "blocked") await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.waitCalls.map(([kind]) => kind)).toEqual(["hold"]);
+      expect(hub.items.get("hub-overlap")).toMatchObject({ state: "blocked", blockedOn: "hub-requester-q" });
+    });
+
     it("a registry that can't be read is never taken as the wait ending: nothing is told until it can be read", async () => {
       humanEntities.push({ entityId: "robin", class: "human", displayName: "Robin", address: "robin@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
       const { b, local } = await heldWork("hub-registry");

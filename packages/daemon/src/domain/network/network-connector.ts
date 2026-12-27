@@ -858,24 +858,33 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       }
       // A wait on the seat's own person (a decision it asked its owner for) is told to the hub as "held for its person", so the
       // person who asked sees it in their conversation, never only in a terminal. Only that fact goes, in the connector's words;
-      // other local waits stay private. wait_sent records what the hub was told: null (nothing), "person", or "pending" (a hold
-      // sent whose answer wasn't seen: the hub may have it). It's written before the hold is sent, so a hold the hub took whose
-      // answer was lost, or a stop before the answer was saved, is reconciled on a later pass, never left held for good. A wait's
-      // end is told only while the hub item still reads held for its person, so a requester question's wait set since then stays.
-      // When the wait can't be told (the registry can't be read), nothing changes: an unknown is never read as the wait ending.
+      // other local waits stay private. wait_sent records what the hub was told: null (nothing), "person", "pending" (a hold
+      // sent whose answer wasn't seen: the hub may have it) or "yielded" (the hub item waits on something else, such as the
+      // requester's question, so it's left as it is). "pending" is written before the hold is sent, so a hold the hub took whose
+      // answer was lost, or a stop before the answer was saved, is reconciled on a later pass, never left held for good.
+      // Before any hold the hub item is read: one that already reads held for its person is only recorded (no second note), and
+      // one waiting on anything else, or closed, is never overwritten (the hub's update replaces a blocker). A wait's end is told
+      // only while the hub item still reads held for its person. When the wait can't be told (the registry can't be read),
+      // nothing changes: an unknown is never read as the wait ending.
       if (!FINAL.has(end.state)) {
         const wait = end.state === "blocked" && end.blockedOn ? personWaitOf(deps.queueRepo, end.blockedOn) : false;
         const told = receipt.wait_sent ?? null;
         const setTold = (value: string | null) => deps.db.prepare("UPDATE network_receipts SET wait_sent = ? WHERE local_qitem_id = ?").run(value, receipt.local_qitem_id);
-        if (wait === null || (wait && told === "person") || (!wait && told === null)) continue;
+        if (wait === null || (wait && (told === "person" || told === "yielded")) || (!wait && told === null)) continue;
+        if (!wait && told === "yielded") { setTold(null); continue; }
         try {
+          const shown = await hub.show(receipt.hub_qitem_id);
+          const heldForPerson = shown.state === "blocked" && shown.blockedOn === "person";
           if (wait) {
-            setTold("pending");
-            await hub.holdForPerson(receipt.hub_qitem_id, PERSON_WAIT_NOTE);
-            setTold("person");
+            if (heldForPerson) setTold("person");
+            else if (HUB_CLOSED.has(shown.state) || (shown.state === "blocked" && !!shown.blockedOn)) setTold("yielded");
+            else {
+              setTold("pending");
+              await hub.holdForPerson(receipt.hub_qitem_id, PERSON_WAIT_NOTE);
+              setTold("person");
+            }
           } else {
-            const shown = await hub.show(receipt.hub_qitem_id);
-            if (shown.state === "blocked" && shown.blockedOn === "person") await hub.resume(receipt.hub_qitem_id, PERSON_WAIT_OVER_NOTE);
+            if (heldForPerson) await hub.resume(receipt.hub_qitem_id, PERSON_WAIT_OVER_NOTE);
             setTold(null);
           }
         } catch (error) {
