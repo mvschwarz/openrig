@@ -330,7 +330,10 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     // tooSlow: that machine's link answered too slow. A page that can't reach its own Studio (status 0, or a gateway's unreached) is tried
     // the same way, but in its own words: the stopped words below are only for a slow link, never blaming that machine for this Studio.
     const tooSlow = typeof probe?.error === "string" && /_too_slow$/.test(probe.error);
-    const slow = !probe || (probe.ok === false && (tooSlow || probe.status === 0 || probe.unreached === true));
+    // A machine that can serve the conversation but whose read failed (supported: true, e.g. its Core refused the read) says its own reason
+    // with Try again too, never "doesn't show in this Studio yet".
+    const failed = probe?.ok === false && probe.supported === true;
+    const slow = !probe || (probe.ok === false && (tooSlow || failed || probe.status === 0 || probe.unreached === true));
     const key = `${machine}|${seat}`;
     if (slow && slot) {
       const again = () => { if (!signal.aborted) ctx.go(ctx.href({ agent: route.agent, ...(route.tab ? { tab: route.tab } : {}) }), { replace: true }); };

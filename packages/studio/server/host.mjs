@@ -1840,7 +1840,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // "Couldn't read" only when box-chat says Core has the read and it failed (supported: true); any other failure (an older Apps' 405, an
   // older Core read back as unreadable) shows nothing new, never a false error on every Conversation.
   const sessionsAnswer = (code, c) => {
-    if (code !== 200) return c?.supported === true ? { ok: false, why: c?.reason ?? "This agent's earlier sessions couldn't be read." } : { ok: true, supported: false };
+    if (code !== 200) return c?.supported === true ? { ok: false, supported: true, why: c?.reason ?? "This agent's earlier sessions couldn't be read." } : { ok: true, supported: false };
     if (c?.supported !== true || !Array.isArray(c.sessions)) return { ok: true, supported: false };
     const current = c.sessions.find((x) => x?.current) ?? null;
     // The current session's id too: a paired seat's conversation is that session's record, read as an earlier one is (/current below).

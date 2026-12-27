@@ -29,7 +29,7 @@ test("sessions: supported and listed; an older Apps (405) or an unknown failure 
     assert.deepEqual(await (await serve(t, answer))(), { ok: true, supported: false }, name);
   }
   const failed = await (await serve(t, [503, { supported: true, result: "unavailable", reason: "This agent's earlier sessions couldn't be read." }]))();
-  assert.equal(failed.ok, false, "a real failure of a read Core has is said");
+  assert.deepEqual(failed, { ok: false, supported: true, why: "This agent's earlier sessions couldn't be read." }, "a real failure of a read Core has is said, as one that machine can serve");
 });
 
 // Another machine's agent: the host checks the machine (home's registry now) and the seat (that machine's list), then asks box-chat's read

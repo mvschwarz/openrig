@@ -50,7 +50,8 @@ const ctx = {
     if (path === "/api/signin/tailscale") return clone(H.ts);
     // An older OpenRig over there: its sessions aren't served, so the Conversation tab draws the gap line and the command (machines.mjs).
     if (/^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/sessions$/.test(path)) return H.sessionsSlow ? { ok: false, why: "That machine is too slow to answer just now. Trying again…", error: "read_too_slow" }
-      : H.sessionsOut ? { ok: false, status: 0, why: "This machine isn't answering." } : { ok: true, supported: false };
+      : H.sessionsOut ? { ok: false, status: 0, why: "This machine isn't answering." }
+      : H.sessionsFailed ? { ok: false, supported: true, why: "This agent's earlier sessions couldn't be read." } : { ok: true, supported: false };
     const m = /^\/api\/places\/machines\/([^/]+)\/agents$/.exec(path);
     if (m) {
       const id = decodeURIComponent(m[1]);
@@ -310,6 +311,12 @@ window.harness.run = async () => {
   for (let k = 0; k < 5; k++) { await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]")); }
   check("Conversation: this Studio out of reach is tried in its own words, and past the tries keeps them (never blames that machine)", $("#main [data-conv-slow] p")?.textContent === "This machine isn't answering." && !$("#main [data-conv-gap]"), $("#main [data-conv-slow] p")?.textContent);
   $("#main [data-conv-again]")?.click(); H.sessionsOut = false;
+  // A machine that can serve the conversation but whose read failed (supported: true): its own reason with Try again, never the gap line.
+  H.sessionsFailed = true;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: a read that failed on a machine that can serve it says its reason, with Try again, not 'doesn't show here'",
+    $("#main [data-conv-slow] p")?.textContent === "This agent's earlier sessions couldn't be read." && !!$("#main [data-conv-again]") && !$("#main [data-conv-gap]"), $("#main [data-conv-slot]")?.textContent);
+  $("#main [data-conv-again]")?.click(); H.sessionsFailed = false;
   H.sessionsSlow = false;
   await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
   await until(() => !!$("#main [data-conv-gap]"));
