@@ -864,6 +864,16 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
   .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]) > .v2a-full-done{display:inline-flex;position:absolute;top:6px;right:8px;z-index:2;transition:opacity .3s}
   .agentview.v2a .v2a-full-done[data-faded]{opacity:0;pointer-events:none}
 }
+/* A phone upright, in Type with the keyboard down: the terminal takes the screen too (it had 49 px under the header, the bars, the
+   composer and the bottom navigation at 393x659). Done and Watch give the page back. Watch upright keeps the page, with the terminal at
+   least ~60% of the screen tall (it had 123 px), and the page (.vmain) scrolls so the header and tabs scroll away above it. */
+@media (pointer: coarse) and (max-width: 520px) and (min-height: 521px){
+  :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not(:has(.v2a-typing)){min-height:max(320px,60dvh)!important}
+  :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]):has(.v2a-typing){position:fixed;inset:0;z-index:40;margin:0;padding:6px 8px;min-height:0;border-radius:0;box-shadow:none}
+  .agentview.v2a .v2a-term:not([data-unfull]):has(.v2a-typing) :is(.v2a-live,.herdr){display:none}
+  .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]):has(.v2a-typing) > .v2a-full-done{display:inline-flex;position:absolute;top:6px;right:8px;z-index:2;transition:opacity .3s}
+  .agentview.v2a .v2a-full-done[data-faded]{opacity:0;pointer-events:none}
+}
 /* The account menu: who, the links, Viewing as, Your mode, Sign out. */
 .st-acct .or-menu-panel{width:300px;max-width:calc(100vw - 24px);background:var(--or-popover);box-shadow:0 0 0 1px var(--or-selected-ring),0 14px 40px var(--or-scrim)}
 .st-mhead{display:flex;align-items:center;gap:8px;padding:8px 8px 12px}

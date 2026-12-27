@@ -397,10 +397,10 @@ test("Done on the full-screen terminal: back to the tabs as turning upright does
   const el = () => { const attrs = new Set(), on = {}; return { attrs, on, hasAttribute: (n) => attrs.has(n), setAttribute: (n) => attrs.add(n), removeAttribute: (n) => attrs.delete(n),
     addEventListener: (t, f) => { on[t] = f; }, getBoundingClientRect: () => ({ top: 0 }) }; };
   const term = el(), btn = el(), kv = new Map(), store = { get: (k, d) => (kv.has(k) ? kv.get(k) : d), set: (k, v) => kv.set(k, v) };
-  const mq = { matches: true, on: null, addEventListener(_t, f) { this.on = f; } };
+  const mq = { matches: true, on: null, addEventListener(_t, f) { this.on = f; } }, portrait = { matches: false, on: null, addEventListener(_t, f) { this.on = f; } };
   let timers = []; const later = (fn, ms) => { const t = { fn, ms, off: false }; timers.push(t); return () => { t.off = true; }; };
   const fire = () => { for (const t of timers.splice(0)) if (!t.off) t.fn(); };
-  wireFullDone(term, btn, { store, mq, later });
+  wireFullDone(term, btn, { store, mqs: [mq, portrait], later });
   assert.equal(timers.at(-1)?.ms, FULL_FIRST_MS, "the first time it's seen, it stays longer");
   assert.ok(!btn.attrs.has("data-faded")); fire(); assert.ok(btn.attrs.has("data-faded"), "then it fades");
   term.on.pointerdown({ clientY: FULL_TOP_PX + 40 }); assert.ok(btn.attrs.has("data-faded"), "a tap lower down leaves it faded (the tap is the terminal's)");
@@ -409,9 +409,33 @@ test("Done on the full-screen terminal: back to the tabs as turning upright does
   btn.on.click(); assert.ok(term.attrs.has("data-unfull"), "Done: out of full screen, back to the tabs");
   mq.matches = false; mq.on(); assert.ok(!term.attrs.has("data-unfull"), "turning upright resets it");
   mq.matches = true; timers = []; mq.on(); assert.equal(timers.at(-1)?.ms, FULL_FADE_MS, "onto its side again: full screen, Done for a few seconds (seen before)");
+  // A turn heard only by the orientation list (the short list doesn't change): Done's choice is let go all the same.
+  btn.on.click(); assert.ok(term.attrs.has("data-unfull")); portrait.matches = true; portrait.on();
+  assert.ok(!term.attrs.has("data-unfull"), "a turn heard by the orientation list resets it too");
 });
 
 test("the terminal's screen keeps xterm's layers inside it, so Back to live and the other bars over it take clicks (WebGL's link layer sat over them)", () => {
   const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
   assert.match(css, /^\.bigterm \.tv\{[^}]*isolation:isolate[^}]*\}$/m);
+});
+
+test("a phone upright, in Type with the keyboard down: the terminal takes the screen too, with Done; Watch upright keeps the page (Type had 49 px at 393x659)", async () => {
+  const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  const at = css.indexOf("@media (pointer: coarse) and (max-width: 520px) and (min-height: 521px){");
+  assert.ok(at > 0, "a block for a phone held upright (narrow and coarse, not short)");
+  const block = css.slice(at, css.indexOf("\n}\n", at));
+  assert.match(block, /\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(\[data-unfull\]\):has\(\.v2a-typing\)\{position:fixed;inset:0/, "in Type, fixed to the whole screen until Done");
+  assert.doesNotMatch(block, /v2a-watching|\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(\[data-unfull\]\)\{position:fixed/, "never in Watch upright");
+  assert.match(block, /:has\(\.v2a-typing\) > \.v2a-full-done\{display:inline-flex/, "Done shows there");
+  assert.match(block, /\.bigterm\.v2a-term:not\(\[data-kbfit\]\):not\(:has\(\.v2a-typing\)\)\{min-height:max\(320px,60dvh\)!important\}/, "Watch upright: a terminal at least ~60% of the screen tall, the page scrolling");
+  assert.match(css, /#studio > openrig-shell > \.vmain\{[^}]*overflow:auto/, "the page that scrolls");
+  const { FULL_MEDIA, wireFullDone } = await import("../web/places/agents/term-full.mjs");
+  assert.deepEqual(FULL_MEDIA, ["(pointer: coarse) and (max-height: 520px)", "(orientation: portrait)"], "two lists, each flipping on a turn (one OR'd query matches upright and sideways alike, so it never changes)");
+  // Full screen is what the page made it: upright Watch isn't fixed, so Done doesn't show there.
+  const el = (pos) => { const attrs = new Set(); return { attrs, hasAttribute: (n) => attrs.has(n), setAttribute: (n) => attrs.add(n), removeAttribute: (n) => attrs.delete(n), addEventListener() {},
+    getBoundingClientRect: () => ({ top: 0 }), ownerDocument: { defaultView: { getComputedStyle: () => ({ position: pos }) } } }; };
+  const timers = []; const later = (fn, ms) => { timers.push(ms); return () => {}; };
+  const store = { get: () => true, set() {} }, mq = { matches: true, addEventListener() {} };
+  wireFullDone(el("static"), el(""), { store, mqs: [mq], later }); assert.equal(timers.length, 0, "upright Watch: not full screen, no Done");
+  wireFullDone(el("fixed"), el(""), { store, mqs: [mq], later }); assert.equal(timers.length, 1, "upright Type: full screen, Done for a few seconds");
 });
