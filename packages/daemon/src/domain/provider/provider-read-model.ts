@@ -113,11 +113,13 @@ export function scopeReadModelToRig(model: FourBlockReadModel, rigIds: string[],
   const sessions = new Set(attributable.map((b) => b.seatSession));
   const accountIds = new Set(attributable.flatMap((b) => (b.accountId === null ? [] : [b.accountId])));
   const foreign = [...outside].filter((s) => !mine.some((b) => b.seatSession === s));
+  // A "." continues a name only when more of the name follows it; otherwise it ends a sentence.
   const namesForeignSeat = (text: string) =>
-    foreign.some((s) => new RegExp(`(?<![\\w@-])${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w@-])`).test(text));
+    foreign.some((s) => new RegExp(`(?<![\\w@-]\\.?)${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!\\.?[\\w@-])`).test(text));
   // Stored switch and restart results say "in rig <id>" or "in rig <name> (<id>)", also for seats since removed.
+  // A name may hold "." or "@"; both wordings follow it with " (" or ",".
   const namesForeignRig = (text: string) =>
-    [...text.matchAll(/\bin rig ([\w-]+)(?: \(([\w-]+)\))?/g)].some(([, named, id]) =>
+    [...text.matchAll(/\bin rig ([\w.@-]+)(?: \(([\w-]+)\))?/g)].some(([, named, id]) =>
       (named !== rig.id && named !== rig.name) || (id !== undefined && id !== "archived" && id !== rig.id));
   const scopeAssignment = (a: SeatAssignment): SeatAssignment => {
     const intended = a.intended?.requestedBy && !mine.some((b) => b.seatSession === a.intended!.requestedBy)

@@ -157,6 +157,27 @@ describe("provider signals and status for one rig (?rig=)", () => {
     expect(JSON.stringify(view)).not.toMatch(/beta|rig-b|rig-old|2 seats/);
   });
 
+  it("reads a rig or session name with a dot or @ whole in a stored result", () => {
+    const viewOf = (name: string, detail: string) => {
+      const row = (seatSession: string, rigName: string) => ({
+        accountId: null, seatSession, rigName, boundAt: null, bindingSource: null, anomalies: [],
+        assignment: { provider: "codex" as const, state: "not_applied" as const, intended: null,
+          applied: { kind: "unknown", label: "max", detail, at: ASOF } },
+      });
+      const model: FourBlockReadModel = { accounts: [], signals: [], asOf: ASOF, bindings: [row(`a@${name}`, name), row("a@alpha", "other")] };
+      return scopeReadModelToRig(model, ["rig-a", "rig-x"], { id: "rig-a", name }).bindings[0]!.assignment!.applied!.detail;
+    };
+    const restart = (rig: string) => `now names the seat in rig ${rig}, not the one this restart was for; nothing was restarted.`;
+    for (const name of ["alpha.v2", "alpha@eu"]) {
+      expect(viewOf(name, restart(`${name} (rig-a)`))).toBe(restart(`${name} (rig-a)`));
+      expect(viewOf(name, `switched by a@${name}.`)).toBe(`switched by a@${name}.`);
+      expect(viewOf("beta", restart(`${name} (rig-x)`))).toMatch(/withheld/);
+      // The selected rig's name is only the first part of the other rig's.
+      expect(viewOf("alpha", restart(`${name} (rig-x)`))).toMatch(/withheld/);
+    }
+    expect(viewOf("beta", "switched by a@alpha.")).toMatch(/withheld/);
+  });
+
   it("drops other seats' names from a seat's observation and stored assignment result", () => {
     const unknown = { state: "unknown" as const, reason: "r" };
     const row = (seatSession: string, detail: string) => ({
