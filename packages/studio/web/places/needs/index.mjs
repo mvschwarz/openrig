@@ -1538,7 +1538,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A refused send is drawn again here, from this page's read, never by entering the view again: a fresh read could be refused
     // too (the write emptied the shared cache), and the card and its words would go with it.
     // A fresh root, so a button the click changed ("Sending…", disabled) comes back as drawn.
-    const keepHere = () => { if (signal.aborted) return; root = mount(el); draw(); };
+    // What the person is looking at is read before the fresh root empties the list (the view would scroll to the top), so the draw holds it.
+    const keepHere = () => { if (signal.aborted) return; const was = placeOf(); if (was) stillAt = { was, at: Date.now() }; root = mount(el); draw(); };
     // After an answer, the card changes in place (no blank list and no wait on a fresh read from Core before it shows): a fresh
     // root, so the pressed button comes back as drawn, the card drawn from what the answer recorded, then a quiet re-read behind it (reread
     // draws in place and never over a newer write).

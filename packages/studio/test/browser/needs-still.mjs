@@ -94,6 +94,20 @@ window.harness.run = async () => {
   host().querySelector(`[data-layer="later"][data-id="qitem-still-later-a"]`)?.click(); await wait(1500);
   check("Later by click: the next card doesn't open", !went.slice(goes).some((u) => decodeURIComponent(u).includes('"open":"qitem-still-later-b"')) && current.open !== "qitem-still-later-b", went.slice(goes).map(decodeURIComponent).join(" | "));
   check("Later by click: the page doesn't scroll", Math.abs(vm().scrollTop - before) <= 1, `${before} -> ${vm().scrollTop}`);
+  // A closed card's own option (held "Answering in 5 s · Undo", then sent): when the answer lands, its line is where the card was and the
+  // page doesn't scroll. The landing draws on a fresh root, which empties the list for a moment, so what was in view is read before it.
+  data.items.push(...["a", "b", "c", "d", "e", "f"].map((x, n) => ({ ...clone(proto), id: `qitem-still-quick-${x}`, title: `Quick ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
+    createdAt: new Date(Date.UTC(2026, 10, 21, 0, 0, 40 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green" }, { id: "b", label: "Blue" }] }] } })));
+  await within("reopening the page for a closed card's option", () => open({ layer: "current", stream: "all", open: "" })); await wait(NEEDS_POLL_MS + 1500);
+  host().querySelector("[data-showheld]")?.click(); await wait(400);   // they arrived while the page was open: "6 new · Show"
+  host().querySelector("[data-more-cards]")?.click(); await wait(400);   // past the first ten: "Show N more waiting"
+  vm().scrollTop += top(head("qitem-still-quick-d")) - 120; await wait(1000);
+  const q0 = top(head("qitem-still-quick-d")), c0 = top(head("qitem-still-quick-c")), s0 = vm().scrollTop, quickGoes = went.length;
+  host().querySelector(`[data-pick="qitem-still-quick-d"][data-o="b"]`)?.click(); await wait(1500);
+  check("a closed card's own option: the page starts scrolled down, with the option there to press", s0 > 0 && went.length >= quickGoes, `scrollTop ${s0}`);
+  check("a closed card's own option, once its held answer lands: the card above it doesn't move (the view isn't thrown to the top)", Math.abs(top(head("qitem-still-quick-c")) - c0) <= 1, `${c0} -> ${top(head("qitem-still-quick-c"))} (scrollTop ${s0} -> ${vm().scrollTop})`);
+  check("a closed card's own option, once its held answer lands: its line is where the card was", Math.abs(top(cardOf("qitem-still-quick-d")) - q0) <= 1 && !!host().querySelector('[data-line-for="qitem-still-quick-d"]'), `${q0} -> ${top(cardOf("qitem-still-quick-d"))}`);
+  check("a closed card's own option: no other card opens", current.open === "" && !went.slice(quickGoes).some((u) => decodeURIComponent(u).includes('"open":"qitem-still-quick-e"')), went.slice(quickGoes).map(decodeURIComponent).join(" | "));
   // Reading partway down a tall open card (its head above the view), the card grows below what's being read (an option arrives on the
   // next read): the words being read stay where they are.
   data.items.push({ ...clone(proto), id: "qitem-still-tall", title: "Tall card", revision: "rev-1", parked: false, inTerminal: false, readOnly: false, createdAt: "2026-11-30T00:00:00Z",
