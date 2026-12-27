@@ -256,11 +256,12 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       renameSync(tmp, keepPath);
     } catch { /* kept for this run only */ }
   };
-  // Each machine's last good agents, kept in <dataDir>/machine-agents.json across restarts (written only when they change), so after a
-  // restart a machine that's slow or out of reach shows its agents as last seen, with when, never none while it can't be read.
-  // The same agents read again are written at most every SAVE_AT_MS, so the saved time stays near the latest good read (a restart dates
-  // them from it, and KEEP_MS counts from it) without a write on every read.
-  let agentsPath = /** @type {string | null} */ (null), agentsLoaded = false, agentsSaved = "", agentsSavedAt = 0;
+  // Each machine's last good agents, kept in <dataDir>/machine-agents.json across restarts, so after a restart a machine that's slow or out
+  // of reach shows its agents as last seen, with when, never none while it can't be read. The file is written when any machine's agents
+  // change, and when a machine's latest good read is SAVE_AT_MS or more past the time saved for it (each machine its own clock: savedAt),
+  // so a restart dates each machine from a recent good read, and KEEP_MS counts from it, without a write on every read.
+  let agentsPath = /** @type {string | null} */ (null), agentsLoaded = false, agentsSaved = "";
+  const savedAt = new Map();   // each machine's read time as the file has it
   const loadAgents = () => {
     if (agentsLoaded || !agentsPath) return;
     agentsLoaded = true;
@@ -273,19 +274,21 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       }
       // What saveAgents compares (each machine's agents, not when they were read): an unchanged list after a restart writes nothing.
       agentsSaved = JSON.stringify(Object.fromEntries([...byMachine].map(([id, v]) => [id, v.value])));
-      agentsSavedAt = Math.max(0, ...[...byMachine.values()].map((v) => v.at));
+      for (const [id, v] of byMachine) savedAt.set(id, v.at);
     } catch { /* none kept yet */ }
   };
   const saveAgents = () => {
     if (!agentsPath) return;
     const machinesNow = Object.fromEntries([...byMachine].map(([id, v]) => [id, { at: v.at, value: v.value }]));
     const values = JSON.stringify(Object.fromEntries([...byMachine].map(([id, v]) => [id, v.value])));
-    if (values === agentsSaved && now() - agentsSavedAt < SAVE_AT_MS) return;   // the same agents read again lately: nothing written
+    // The same agents, and every machine's saved time recent enough: nothing written.
+    if (values === agentsSaved && [...byMachine].every(([id, v]) => v.at - (savedAt.get(id) ?? -Infinity) < SAVE_AT_MS)) return;
     try {
       mkdirSync(path.dirname(agentsPath), { recursive: true });
       const tmp = `${agentsPath}.tmp`;
       writeFileSync(tmp, `${JSON.stringify({ machines: machinesNow })}\n`, { mode: 0o600 });
-      renameSync(tmp, agentsPath); agentsSaved = values; agentsSavedAt = now();
+      renameSync(tmp, agentsPath); agentsSaved = values;
+      savedAt.clear(); for (const [id, v] of byMachine) savedAt.set(id, v.at);
     } catch { /* kept for this run only */ }
   };
   /** This Studio's data directory: the kept names and each machine's last good agents live there. Set at the host's start, and on each
@@ -418,6 +421,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // dated, with its back-off. A part read on time never stands in for the whole, nor is a timed-out read taken as the machine recovered.
     // Only rigs that failed for another reason are named as unread, after a slow batch too (a refused rig read isn't a slow machine).
     if (slowRigs) return { slow: true };
+    // None of its listed rigs reached (each failed, none timed out): couldn't be reached, never a good read with no agents, so the dated
+    // last agents stay under KEEP_MS and aren't overwritten. A machine that lists no rigs at all is a good empty read.
+    if (rigs.length && groups.every((g) => g === null)) return null;
     const unreadRigs = rigs.filter((_, i) => groups[i] === null).map((e) => str(e.rigName) ?? str(e.name) ?? e.rigId.slice(0, 80));
     return agentsFrom(groups, unreadRigs, m, listed.length - rigs.length);
   }

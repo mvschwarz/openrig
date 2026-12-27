@@ -766,10 +766,11 @@ test("a slow batch then a refused machine list is couldn't be reached, not slow:
   const m = createMachines({ now: () => t });
   const r = await m.agents(s.daemon, "laptop");
   assert.equal(r.body.slow, undefined, JSON.stringify(r.body)); assert.match(r.body.why, /couldn't be reached/);
-  // Every rig's own read failing, none of them a timeout, after a slow batch: those rigs couldn't be read, not a slow machine.
+  // Every rig's own read failing, none of them a timeout, after a slow batch: no rig was reached, so couldn't be reached (not slow, and
+  // never a good read with no agents).
   const k = oneMachine(); k.batch = "slow"; k.nodes = "fails";
   const rigsRead = await createMachines({ now: () => t }).agents(k.daemon, "laptop");
-  assert.equal(rigsRead.body.slow, undefined, JSON.stringify(rigsRead.body)); assert.deepEqual(rigsRead.body.unreadRigs, ["team"]);
+  assert.equal(rigsRead.body.slow, undefined, JSON.stringify(rigsRead.body)); assert.match(rigsRead.body.why, /couldn't be reached/);
   // CONTROL: the fallback timing out too is slow.
   const c = oneMachine(); c.batch = "slow"; c.ps = "slow";
   assert.equal((await createMachines({ now: () => t }).agents(c.daemon, "laptop")).body.slow, true);
@@ -819,4 +820,56 @@ test("Forget clears a machine's slow spell, its load and its reach, so a machine
   m.drop("laptop"); s.ps = "ok"; t += 1_000;
   const r = await m.agents(s.daemon, "laptop");
   assert.equal(r.body.slow, undefined, JSON.stringify(r.body)); assert.equal(r.body.agents.length, 1);
+});
+
+test("a read that reaches no rig at all keeps the last agents, dated, and never overwrites them with none", async () => {
+  const dir = await tmpDir(), s = oneMachine(); let t = 1_000_000;
+  const m = createMachines({ now: () => t }); m.useDataDir(dir);
+  assert.equal((await m.agents(s.daemon, "laptop")).body.agents.length, 1);
+  t += AGENTS_MS + 1; s.batch = "slow"; s.nodes = "fails";   // a slow batch, then every rig's own read refused (not a timeout)
+  const r = await m.agents(s.daemon, "laptop");
+  assert.equal(r.body.agents.length, 1, `the last agents, kept: ${JSON.stringify(r.body)}`); assert.equal(typeof r.body.readAt, "string", "dated");
+  assert.equal(r.body.slow, undefined, "not slow: nothing timed out");
+  assert.equal((await savedOf(dir)).laptop.value.agents.length, 1, "never overwritten on disk with no agents");
+  // CONTROL: one rig reached and one not is a good read that names the other as unread.
+  const two = oneMachine(); two.seats = ["lead@team"]; let n = 0;
+  const d = async (p) => (/^\/api\/rigs\/(r1|rlab)\/nodes\?/.test(p) && n++ > 0 ? { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "remote-error" } }
+    : p.startsWith("/api/ps?") ? { status: 200, body: [{ rigId: "r1", name: "team", rigName: "team" }, { rigId: "rlab", name: "lab", rigName: "lab" }] } : two.daemon(p));
+  const g = await createMachines({ now: () => t }).agents(d, "laptop");
+  assert.equal(g.body.agents.length, 1); assert.deepEqual(g.body.unreadRigs, ["lab"]);
+});
+
+test("each machine's saved time keeps its own clock: one machine's save never holds another's newer read back", async () => {
+  const dir = await tmpDir(); let t = 1_000_000;
+  const hosts = [{ id: "laptop", transport: "http", url: "http://laptop:7433", name: "laptop", status: "reachable" },
+    { id: "office", transport: "http", url: "http://office:7433", name: "office", status: "reachable" }];
+  const daemon = async (p) => {
+    if (p === "/api/hosts") return { status: 200, body: { hosts } };
+    if (p.startsWith("/api/rigs/nodes")) return { status: 404, body: null };
+    if (p.startsWith("/api/ps?")) return { status: 200, body: [{ rigId: "r1", name: "team", rigName: "team" }] };
+    if (p.includes("/nodes")) { const who = p.includes("host=office") ? "office" : "laptop"; return { status: 200, body: [{ nodeId: `n-${who}`, canonicalSessionName: `lead@${who}`, nodeKind: "agent", runtime: "claude-code", sessionStatus: "running", logicalId: "x.lead" }] }; }
+    return { status: 404, body: null };
+  };
+  const m = createMachines({ now: () => t }); m.useDataDir(dir);
+  await m.agents(daemon, "laptop"); await m.agents(daemon, "office");
+  t += 60 * 60_000; await m.agents(daemon, "office");             // office: read again an hour later, written (its own clock)
+  t += 60_000; await m.agents(daemon, "laptop");                // laptop: its first read in an hour, a minute after office's write
+  const saved = await savedOf(dir);
+  assert.equal(saved.laptop.at, t, "the laptop's newer read is written, whatever another machine's clock says");
+  assert.equal(saved.office.at, t - 60_000);
+  // A restart in that window: the laptop, now unreachable, still shows its agents, dated from its own latest read (not an hour earlier).
+  hosts[0].status = "unreachable"; t += 60_000;
+  const r = createMachines({ now: () => t }); r.useDataDir(dir);
+  const after = await r.agents(async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable" } }), "laptop");
+  assert.equal(after.body.agents.length, 1, JSON.stringify(after.body)); assert.equal(after.body.readAt, new Date(t - 60_000).toISOString());
+});
+
+test("CONTROL: a machine whose listing is truly empty is a good empty read, saved as such", async () => {
+  const dir = await tmpDir(), s = oneMachine(); let t = 1_000_000;
+  const m = createMachines({ now: () => t }); m.useDataDir(dir);
+  assert.equal((await m.agents(s.daemon, "laptop")).body.agents.length, 1);
+  t += AGENTS_MS + 1; s.seats = [];   // the machine answers with no rigs at all
+  const r = await m.agents(s.daemon, "laptop");
+  assert.deepEqual(r.body.agents, []); assert.equal(r.body.why, undefined, JSON.stringify(r.body));
+  assert.deepEqual((await savedOf(dir)).laptop.value.agents, []);
 });
