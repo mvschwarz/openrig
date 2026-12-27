@@ -1,0 +1,100 @@
+// Needs you stays still: "the feed jumps up and down … when you press a button it jumps somewhere else".
+//   1. Left open while the list changes above what the person is reading (a card above goes, one grows, a team line appears), the card
+//      they're looking at stays where it is on the screen.
+//   2. Five answers in a row by clicking: each answered card stays where it was, as its answered line, and no other card opens or scrolls.
+//   3. An open from a link still brings its card into view.
+import needs, { answerTiming, NEEDS_POLL_MS } from "/web/places/needs/index.mjs";
+
+const fx = await (await fetch("./needs-fixtures.json")).json();
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const data = clone(fx.seatListed);
+data.canAnswer = true;
+const proto = data.items[0];
+data.items = Array.from({ length: 9 }, (_, n) => ({ ...clone(proto), id: `qitem-still-${n + 1}`, title: `Pick colour ${n + 1}`, revision: "rev-1", parked: false,
+  inTerminal: false, readOnly: false, createdAt: new Date(Date.UTC(2026, 10, 22, 0, 0, 59 - n)).toISOString(),
+  ask: { intent: "decision", questions: [{ id: "q1", question: `Which colour for ${n + 1}?`, options: [{ id: "g", label: "Green" }, { id: "b", label: "Blue" }] }] } }));
+data.counts = { ...(data.counts ?? {}), current: data.items.length };
+const byId = (id) => data.items.find((x) => x.id === id);
+const store = new Map(), went = [];
+let current = { layer: "current", stream: "all", open: "" };
+const ctx = {
+  workspace: "harness", lead: null,
+  href: (r) => `#${encodeURIComponent(JSON.stringify(r.needs ?? r))}`,
+  // The router re-enters the route with the URL's place, as the app does.
+  go: (url) => { went.push(url); try { current = { ...current, ...JSON.parse(decodeURIComponent(String(url).replace(/^#/, ""))) }; } catch {} setTimeout(() => open(current), 0); },
+  badge: () => {}, refreshSidebar: async () => {},
+  store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
+  api: async (path, opts = {}) => {
+    if (path.startsWith("/api/places/needs/items")) return clone(data);
+    if (path === "/api/places/needs/layer") { data.items = data.items.filter((i) => i.id !== opts.body.id); return { ok: true, id: opts.body.id, record: { layer: opts.body.layer } }; }
+    if (path.startsWith("/api/places/needs/answer")) {
+      const it = byId(opts.body?.id); if (!it) return { ok: false, why: "gone" };
+      const done = { ...clone(it), open: false, ask: { ...clone(it.ask), recorded: { by: { kind: "you", address: "owner@external" }, at: new Date().toISOString(), choices: opts.body?.choices ?? null } } };
+      data.items = data.items.filter((x) => x.id !== it.id); data.counts = { ...data.counts, current: data.items.length };
+      return { ok: true, outcome: "recorded", item: done, sentTo: "builder1@team" };
+    }
+    return { ok: true, items: [] };
+  },
+};
+let ctrl = null;
+const host = () => document.getElementById("host"), vm = () => document.getElementById("vm");
+async function open(r) { current = r; ctrl?.abort(); ctrl = new AbortController(); await needs.main(host(), r, ctx, ctrl.signal); }
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const head = (id) => host().querySelector(`.hd[data-open="${CSS.escape(id)}"]`);
+const cardOf = (id) => head(id)?.closest(".ask-card") ?? host().querySelector(`[data-line-for="${CSS.escape(id)}"]`);
+const byTitle = new Map(data.items.map((i) => [i.id, i.title]));
+const top = (node) => (node ? Math.round(node.getBoundingClientRect().top - vm().getBoundingClientRect().top) : NaN);
+
+window.harness = { open };
+window.harness.run = async () => {
+  // window.__progress: the checks so far, for a runner that reports progress.
+  const out = window.__progress = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail) });
+  // Each step has its own limit, so a step that never finishes fails by name instead of holding the whole run.
+  const within = async (name, fn, ms = 25_000) => { let t; const late = new Promise((r) => { t = setTimeout(() => r("late"), ms); });
+    const res = await Promise.race([Promise.resolve().then(fn).then(() => "ok", (e) => `threw: ${e?.message ?? e}`), late]); clearTimeout(t); check(`${name} finishes`, res === "ok", res); };
+  answerTiming.undoMs = 200;
+  await open({ layer: "current", stream: "all", open: "" }); await wait(300);
+  check("nine cards are drawn", host().querySelectorAll(".ask-card").length === 9, host().querySelectorAll(".ask-card").length);
+  // The person scrolls so card 5 sits near the top of the view.
+  vm().scrollTop += top(head("qitem-still-5")) - 60; await wait(100);
+  const p0 = top(head("qitem-still-5"));
+  // 1. Above it, a card goes, another grows to three lines, and the team line appears; the next read lands.
+  data.items = data.items.filter((x) => x.id !== "qitem-still-1");
+  byId("qitem-still-2").title = "Pick colour 2, which now has a much longer title that wraps onto a second line and then a third line on a narrow screen like a phone";
+  data.conditionsRefreshing = true;
+  await wait(NEEDS_POLL_MS + 1500);
+  check("a read that changes cards above doesn't move the card being read", Math.abs(top(head("qitem-still-5")) - p0) <= 1, `${p0} -> ${top(head("qitem-still-5"))}`);
+  data.conditionsRefreshing = false;
+  await wait(NEEDS_POLL_MS + 1500);
+  check("the team line going doesn't move it either", Math.abs(top(head("qitem-still-5")) - p0) <= 1, `${p0} -> ${top(head("qitem-still-5"))}`);
+  // 2. Five answers by clicking, each on the card the person opened themselves.
+  for (const n of [5, 6, 7, 8, 9]) {
+    const id = `qitem-still-${n}`;
+    head(id)?.click(); await wait(400);
+    const at = top(cardOf(id)), goes = went.length;
+    host().querySelector(`[data-press="${CSS.escape(id)}"][data-o="g"]`)?.click();
+    await wait(1500);
+    const next = `qitem-still-${n + 1}`;
+    check(`answer ${n} by click: no other card opens`, !went.slice(goes).some((u) => decodeURIComponent(u).includes(`"open":"${next}"`)) && current.open !== next, went.slice(goes).map(decodeURIComponent).join(" | "));
+    check(`answer ${n} by click: the answered card stays where it was`, Math.abs(top(cardOf(id)) - at) <= 1, `${at} -> ${top(cardOf(id))}`);
+  }
+  // Later by click on an open card: it leaves, and nothing else opens or scrolls.
+  data.items.push(...["a", "b"].map((x, n) => ({ ...clone(proto), id: `qitem-still-later-${x}`, title: `Later ${x}`, revision: "rev-1", parked: false, inTerminal: false, readOnly: false,
+    createdAt: new Date(Date.UTC(2026, 10, 21, 0, 0, 59 - n)).toISOString(), ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green" }, { id: "b", label: "Blue" }] }] } })));
+  await within("reopening the page", () => open({ layer: "current", stream: "all", open: "" })); await wait(400);
+  head("qitem-still-later-a")?.click(); await wait(400);
+  const before = vm().scrollTop, goes = went.length;
+  host().querySelector(`[data-layer="later"][data-id="qitem-still-later-a"]`)?.click(); await wait(1500);
+  check("Later by click: the next card doesn't open", !went.slice(goes).some((u) => decodeURIComponent(u).includes('"open":"qitem-still-later-b"')) && current.open !== "qitem-still-later-b", went.slice(goes).map(decodeURIComponent).join(" | "));
+  check("Later by click: the page doesn't scroll", Math.abs(vm().scrollTop - before) <= 1, `${before} -> ${vm().scrollTop}`);
+  // 3. An open from a link still brings its card into view.
+  vm().scrollTop = 0; await wait(50);
+  data.items.push({ ...clone(proto), id: "qitem-still-link", title: "Linked card", revision: "rev-1", parked: false, inTerminal: false, readOnly: false, createdAt: "2026-11-01T00:00:00Z",
+    ask: { intent: "decision", questions: [{ id: "q1", question: "Which?", options: [{ id: "g", label: "Green" }] }] } });
+  byTitle.set("qitem-still-link", "Linked card");
+  await within("opening from a link", () => open({ layer: "current", stream: "all", open: "qitem-still-link" })); await wait(500);
+  const t = top(head("qitem-still-link"));
+  check("an open from a link brings its card into view", t >= 0 && t < vm().clientHeight, t);
+  return out;
+};
+window.harnessReady = true;

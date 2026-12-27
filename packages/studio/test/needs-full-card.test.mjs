@@ -81,7 +81,7 @@ test("a secondary button is never styled as a section; an opened card is scrolle
   const home = fs.readFileSync(new URL("../web/places/home/home.css", import.meta.url), "utf8");
   assert.match(home, /\.ask-card \.qa \.btn \.rec\{/, "the closed card's Recommended is the open card's tag");
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(r\.open\) el\.querySelector\(`\[data-open="\$\{CSS\.escape\(r\.open\)\}"\]`\)\?\.closest\("\.ask-card"\)\?\.scrollIntoView\(\{ block: "nearest" \}\);/);
+  assert.match(src, /if \(r\.open && openSeen\.get\(d\.viewKey\) !== r\.open\) el\.querySelector\(`\[data-open="\$\{CSS\.escape\(r\.open\)\}"\]`\)\?\.closest\("\.ask-card"\)\?\.scrollIntoView\(\{ block: "nearest" \}\);/);
 });
 
 // With every option on the closed card (and Later), the options bar never shrank

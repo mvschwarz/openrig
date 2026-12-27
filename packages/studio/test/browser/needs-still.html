@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Needs you stays still</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css"></head>
+<body><main class="vmain" id="vm" style="height:640px;overflow:auto;overflow-anchor:none"><div id="host"></div></main>
+<!-- overflow-anchor:none: as iOS Safari, which has no scroll anchoring of its own. Needs you holds still under the person: list reads that change cards above, and answers by click, never move what they're looking at.
+     needs-still.mjs drives Needs you from recorded reads with a fake ctx; nothing here talks to a daemon. -->
+<script type="module" src="./needs-still.mjs"></script>
+</body></html>

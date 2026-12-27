@@ -168,6 +168,11 @@ let memo = new WeakMap();
 // card opens, or the list is read again): drawn above the waiting mark while that read runs, so the line never blanks between the click
 // and the newly read page. Taken by the next entry, for its own view only.
 let carried = /** @type {{ layer: string, line: any } | null} */ (null);
+// Needs you stays still: what the person is looking at keeps its place on the screen through every draw the page makes on its own (a
+// read that lands, a card that leaves, a line that comes or goes). stillAt is what a self re-entry carries over; openSeen is the card
+// each view last brought into view, so only a newly opened card scrolls.
+let stillAt = /** @type {any} */ (null);
+const openSeen = new Map();
 // The card header a person just opened or closed, so a redraw gives it focus back (Enter on a dimmed card left focus
 // on the page body at ~0.5 s, and the next Tab started again from the top).
 let refocus = /** @type {string | null} */ (null);
@@ -1211,7 +1216,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const lineOf = (/** @type {any[]} */ items) => {
       const { notes } = viewState(d.viewKey);
       const justDecided = [...notes.entries()].filter(([id, n]) => (n.outcome === "recorded" || n.outcome === "already") && n.layer === r.layer && !items.some((i) => keyOf(i) === id));
-      const lastDone = justDecided.filter(([, n]) => typeof n.at === "number").sort((a, b) => b[1].at - a[1].at)[0]?.[1] ?? null;
+      const lastDoneAt = justDecided.filter(([, n]) => typeof n.at === "number").sort((a, b) => b[1].at - a[1].at)[0] ?? null;
+      const lastDone = lastDoneAt?.[1] ?? null;
       const mine = (/** @type {string} */ k) => (notes.get(k)?.layer === r.layer ? notes.get(k) : null);
       const lastSaved = mine("saved:last"), lastDeclined = mine("declined:last"), lastUpdate = mine("update:last");
       const newest = [lastDone ? ["done", lastDone.at] : null, lastSaved ? ["saved", lastSaved.at] : null, lastDeclined ? ["declined", lastDeclined.at] : null, lastUpdate ? ["update", lastUpdate.at] : null]
@@ -1221,12 +1227,45 @@ export default /** @satisfies {import("../../types").Place} */ ({
         : newest === "declined" && lastDeclined ? html`<p class="nd-done" role="status" data-declined-line><span class="chip">${NWORDS.declined}</span> <b>${lastDeclined.title || "(no summary)"}</b>. ${lastDeclined.words}</p>`
         : newest === "update" && lastUpdate ? html`<p class="nd-done" role="status" data-update-line>${(lastUpdate.hidden ? NWORDS.hidden : NWORDS.acknowledged)(lastUpdate.title || "(no summary)")}</p>`
         : newest === "done" && lastDone ? answeredLine(lastDone, ctx) : nothing;
-      return { justDecided, line };
+      // The card the line is for: it takes that card's place in the list (paint).
+      const key = newest === "done" ? lastDoneAt?.[0] ?? null : /** @type {any} */ ({ saved: lastSaved, declined: lastDeclined, update: lastUpdate })[newest]?.key ?? null;
+      return { justDecided, line, key };
     };
     // This page enters itself again (the next card opens, or the list is read again after a move): the line goes with it (carried).
-    const reenter = (/** @type {string} */ url) => { carried = { layer: r.layer, line: lineOf(lists().items).line }; ctx.go(url, { replace: true }); };
+    const reenter = (/** @type {string} */ url) => { carried = { layer: r.layer, line: lineOf(lists().items).line }; stillAt = { was: placeOf(), at: Date.now() }; ctx.go(url, { replace: true }); };
     const PAGE = 10;   // the first cards; "Show N more waiting" shows the rest
-    const draw = () => {
+    // What the person is looking at: the card (or the line in a card's place) that has focus, when it's on screen, else the first one at
+    // the top of the view, with the ones after it in case it leaves. After the draw, the view scrolls by however far it moved. Browsers
+    // that anchor scrolling themselves (not Safari on an iPhone) then have nothing left to do.
+    const STILL = ".ask-card .hd[data-open], [data-line-for]";
+    const stillKey = (/** @type {any} */ n) => n?.dataset?.open ?? n?.dataset?.lineFor ?? null;
+    const stillNode = (/** @type {string} */ k) => el.querySelector?.(`.ask-card .hd[data-open="${CSS.escape(k)}"], [data-line-for="${CSS.escape(k)}"]`) ?? null;
+    const placeOf = () => {
+      const s = /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
+      if (!s?.getBoundingClientRect || !globalThis.CSS?.escape) return null;
+      const box = s.getBoundingClientRect(), all = [...el.querySelectorAll(STILL)];
+      const seen = (/** @type {Element} */ n) => { const b = n.getBoundingClientRect(); return b.bottom > box.top && b.top < box.bottom; };
+      const card = (/** @type {any} */ n) => n?.closest?.(".ask-card");
+      const f = globalThis.document?.activeElement, fc = f && el.contains(f) ? card(f) : null;
+      const mine = fc ? all.find((n) => card(n) === fc) : null;
+      const at = mine && seen(mine) ? all.indexOf(mine) : all.findIndex((n) => n.getBoundingClientRect().bottom > box.top);
+      if (at < 0) return null;
+      return all.slice(at, at + 4).map((n) => ({ k: stillKey(n), top: n.getBoundingClientRect().top - box.top })).filter((x) => x.k);
+    };
+    const holdPlace = (/** @type {any} */ was) => {
+      const s = /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
+      if (!was?.length || !s) return;
+      for (const w of was) {
+        const n = stillNode(w.k); if (!n) continue;
+        const moved = n.getBoundingClientRect().top - s.getBoundingClientRect().top - w.top;
+        if (Math.abs(moved) >= 1) s.scrollTop += moved;
+        return;
+      }
+    };
+    // Carried from the page this one replaced (a card opened, a move read again) for a moment; until the list itself is drawn, it waits.
+    const draw = () => { const was = stillAt && Date.now() - stillAt.at < 3000 ? stillAt.was : placeOf(); stillAt = d.known ? null : was ? { was, at: Date.now() } : null;
+      paint(); holdPlace(was); };
+    const paint = () => {
       if (d.ok === false || !d.known) { render(html`<div class="pad"><h2 class="t">Needs you</h2><p class="muted">${whyOf(d)}</p></div>`, root); return; }
       const { notes } = viewState(d.viewKey), state = viewState(d.viewKey);
       restoreDrafts(state, d.items);
@@ -1241,7 +1280,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         r.layer === "decided" && d.answeredForBounded && "Some older answers you gave for others aren’t shown here.",
         r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
       // An item just answered here has left the list (lists()); the newest one's line is drawn above it.
-      const { justDecided, line: doneLine } = lineOf(items);
+      const { justDecided, line: doneLine, key: lineKey } = lineOf(items);
       const q = String(r.q ?? "").trim();
       if (q && !lists().shown.length && otherView.q !== q) void lookElsewhere(q);
       // Its card has left the list, so only Check is there: its line says to press Check (NOT_SAVED_GONE), not Decide.
@@ -1267,13 +1306,24 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const openAt = r.open ? shown.findIndex((i) => keyOf(i) === r.open) : -1;
       const all = state.expanded === true || shown.length <= PAGE + 2 || openAt >= PAGE;
       const page = all ? shown : shown.slice(0, PAGE);
+      // A card that leaves by the person's own step (an answer, Later, Decline, Acknowledge) leaves its line where it was, not above the
+      // list, so nothing under the person's eyes moves. Where it was is read from the last draw that had it; the card after it holds the
+      // place (or the end of the list). Away from the list (another view's step, a fresh visit) the line is above the list, as before.
+      const keysNow = page.map((i) => keyOf(i));
+      state.slots ??= new Map();
+      if (lineKey && !keysNow.includes(lineKey) && !state.slots.has(lineKey) && Array.isArray(state.order) && state.order.includes(lineKey))
+        state.slots.set(lineKey, state.order.slice(state.order.indexOf(lineKey) + 1));
+      const after = lineKey && !keysNow.includes(lineKey) ? state.slots.get(lineKey) : undefined;
+      const slotAt = Array.isArray(after) ? after.find((k) => keysNow.includes(k)) ?? null : undefined;
+      state.order = keysNow;
+      const inPlace = slotAt === undefined ? nothing : html`<article class="ask-card nd-doneat" data-line-for=${lineKey}>${doneLine}</article>`;
       // The page's parties (each card's asker, assignee, answerer and closer), named by Live's one rule: two with one short name read apart.
       const named = needsNames(page); pageNamed = named;
       const phoneViews = html`<div class="or-tabs segmented nd-views v2-phone-only" role="group" aria-label=${NWORDS.views}>${
         [["current", NWORDS.current], ["later", NWORDS.laterShort], ["withdrawn", NWORDS.withdrawn]].map(([l, w]) => html`<a href=${needsHref(ctx, { layer: l })} aria-current=${r.layer === l ? "page" : nothing}>${w}</a>`)}</div>`;
       render(html`<div class="v2-page nd-page"><header class="v2-head nd-head"><div class="v2-headtext"><h1 class="v2-title">${title}</h1><span class="v2-sub nd-sub" data-needs-summary tabindex="-1">${sub}</span>${toldLine ? html`<p class="v2-sub" role="status" data-not-told>${toldLine}</p>` : nothing}</div>${
           few || d.everyone ? nothing : phoneViews}${base.length && !few ? html`<p class="nd-keys">${NWORDS.keys}</p>` : nothing}</header>${everyoneTpl(d)}${
-        few ? nothing : html`<div class="nd-tools">${rowsTpl(base)}${base.length || on.length ? searchTpl(base) : nothing}</div>${base.length || on.length ? activeTpl(shown.length, base.length) : nothing}`}${doneLine}${
+        few ? nothing : html`<div class="nd-tools">${rowsTpl(base)}${base.length || on.length ? searchTpl(base) : nothing}</div>${base.length || on.length ? activeTpl(shown.length, base.length) : nothing}`}${slotAt === undefined ? doneLine : nothing}${
         statusTpl(d, r.layer)}${notices.map((t) => html`<p class="v2-sub nd-note" role="note">${t}</p>`)}${r.layer === "current" && teamsElsewhere(d, paired) && missedIds(d, paired).length
           ? html`<button class="btn ghost sm" type="button" data-feed-on>${NWORDS.feedOn}</button>${feedWhy ? html`<p class="warn" role="status">${feedWhy}</p>` : nothing}` : nothing}${d.recordedUnread ? html`<button class="btn ghost sm" type="button" data-retry-read>Check again</button>` : nothing}${lost}${
         held.size ? html`<div class="nd-heldbar"><button class="nd-held" type="button" data-showheld>${trusted(icon("move-up", { size: 13 }))}${NWORDS.held(held.size)}</button></div>` : nothing}<div class="feed${opened && shown.includes(opened) ? " focus" : ""}">${
@@ -1282,22 +1332,23 @@ export default /** @satisfies {import("../../types").Place} */ ({
         keyed(notSent, ([id]) => id, ([, n]) => html`<article class="ask-card" data-not-sent><div class="hd"><div><b>${n.title ?? "(no summary)"}</b>${n.outcome === "ended" ? endedLine(n, ctx) : html`<p class="warn" role="status">${n.why}</p>`}${n.typed ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}</div></div></article>`)}${
         trusted(windowLine(d.window))}${   // the shared words; a [data-window] click keeps the window in the URL
         page.length ? (r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]]).map(([head, xs]) => html`${head ? html`<h3 class="nd-grouph" data-needs-group>${head} · ${xs.length}</h3>` : nothing}${
-          keyed(xs, (i) => keyOf(i), (i) => itemCard(i, r, ctx, d, { ...state, named }, i === opened ? rendered : null, i === opened ? evidenceHtml : ""))}`)
+          keyed(xs, (i) => keyOf(i), (i) => html`${slotAt === keyOf(i) ? inPlace : nothing}${itemCard(i, r, ctx, d, { ...state, named }, i === opened ? rendered : null, i === opened ? evidenceHtml : "")}`)}`)
           : on.length && base.length ? html`<p class="muted">${NWORDS.noMatch}${otherView.q === q && otherView.n ? html` <a class="lnk" data-elsewhere href=${needsHref(ctx, { layer: otherView.layer, q })}>${NWORDS.elsewhere(otherView.n, VIEW_NAMES[/** @type {keyof typeof VIEW_NAMES} */ (otherView.layer)])}</a>` : nothing} <button class="or-act main" type="button" data-clear>${NWORDS.clear}</button></p>` : sessionDone(items) ?? html`<p class="muted">${empty}</p>`}${
+        slotAt === null ? inPlace : nothing}${
         page.length < shown.length ? html`<button class="nd-more" type="button" data-more-cards>${NWORDS.more(shown.length - page.length, (r.sort ?? "newest") === "newest")}</button>` : nothing}</div>${
         r.layer !== "current" ? nothing : html`<p class="nd-phonemore v2-phone-only"><a href=${needsHref(ctx, { layer: "fyi" })}>${NWORDS.fyi}</a> · <a href=${needsHref(ctx, { layer: "replies" })}>${NWORDS.replies}</a></p>`}</div>`, root);
       // Keyboard triage: the card after the one just set aside or answered takes focus (or the last, or the summary when none are left).
       if (triageFocus.has(d.viewKey)) {
         const at = triageFocus.get(d.viewKey); triageFocus.delete(d.viewKey);
         const heads = [...(el.querySelectorAll?.(".ask-card .hd[data-open]") ?? [])];
-        (heads[Math.min(at, heads.length - 1)] ?? el.querySelector?.("[data-needs-summary]"))?.focus?.();
+        (heads[Math.min(at, heads.length - 1)] ?? el.querySelector?.("[data-needs-summary]"))?.focus?.({ preventScroll: true });
       }
       keepFocus();
       // After an answer, Later or Decline on the open card: the next card's first choice takes focus, never the page.
       if (focusChoiceFor && r.open === focusChoiceFor) {
         const head = el.querySelector?.(`.hd[data-open="${globalThis.CSS?.escape ? CSS.escape(focusChoiceFor) : focusChoiceFor}"]`);
         const first = /** @type {HTMLElement | null} */ (head?.closest?.(".ask-card")?.querySelector?.(".opts button, [data-done], textarea") ?? null);
-        if (first) { focusChoiceFor = ""; first.focus?.(); }
+        if (first) { focusChoiceFor = ""; first.focus?.({ preventScroll: true }); }
       }
       // An open Standing Decide card reads its names once, then draws its 'Applies to' line.
       const oi = r.open ? d.items.find((x) => keyOf(x) === r.open) : null;
@@ -1332,6 +1383,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // left, and given back when Back or Forward returns to that address.
     let here = needsHref(ctx, r);
     const scroller = () => /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
+    signal.addEventListener("abort", () => { if (!stillAt) { const was = placeOf(); if (was) stillAt = { was, at: Date.now() }; } }, { once: true });
     signal.addEventListener("abort", () => { const s = scroller(); if (s && here) { scrolledAt.set(here, s.scrollTop); if (scrolledAt.size > 50) scrolledAt.delete(scrolledAt.keys().next().value); } }, { once: true });
     // Give the card header a person just opened or closed its focus back, whenever a draw left focus on nothing here.
     function keepFocus() {
@@ -1521,11 +1573,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (res.ok === true && res.id === (find(id)?.id ?? id) && ["current", "later", "withdrawn", "acknowledged", "hidden"].includes(res.record?.layer)
         && card && d.items.filter(inStream).some((i) => keyOf(i) !== id && lists().shown.some((x) => keyOf(x) === keyOf(i)))) {
         d.items = d.items.filter((i) => keyOf(i) !== id); summary = null;
+        const byKeys = triageFocus.has(d.viewKey);
         if (r.open !== id && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, Math.max(0, at0));   // the next card takes its place; a triage key keeps its own
         // The list without it first; then, when it was the open card, the next one opens (or, with none left, it just closes).
         const wasOpen = r.open === id;
-        if (wasOpen && !after0) filterTo({ open: "" }); else draw();
-        if (wasOpen && after0) { focusChoiceFor = keyOf(after0); ctx.refreshSidebar?.()?.catch?.(() => {}); reenter(ctx.href({ needs: { ...r, open: keyOf(after0) } })); return; }
+        // Triage keys open the next card; a click closes this one and opens nothing (the page stays still).
+        if (wasOpen && (!after0 || !byKeys)) filterTo({ open: "" }); else draw();
+        if (wasOpen && after0 && byKeys) { focusChoiceFor = keyOf(after0); ctx.refreshSidebar?.()?.catch?.(() => {}); reenter(ctx.href({ needs: { ...r, open: keyOf(after0) } })); return; }
         try {
           await ctx.refreshSidebar?.();
           const newer = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
@@ -1602,7 +1656,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
         historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
-        if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
+        // Triage keys move on to the next card; a click closes this one where it is and opens nothing (the page stays still).
+        if (r.open === keyOf(i)) { nextOpen = after0 && triageFocus.has(d.viewKey) ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
       // A closed item can't take this draft any more: its words move to the receipt above (shown, with Copy), not a hidden store.
@@ -1888,7 +1943,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     });
     // The whole opened card, not just its head: opened by a link, an option or A near the bottom, its text and Decide were below the fold
     // (only the title showed). "nearest" shows all of a card that fits, and its top when it's taller than the screen.
-    if (r.open) el.querySelector(`[data-open="${CSS.escape(r.open)}"]`)?.closest(".ask-card")?.scrollIntoView({ block: "nearest" });
+    // Only a card newly opened (a link, a triage key, a click on its head): this page entering itself again with the same card never scrolls.
+    if (r.open && openSeen.get(d.viewKey) !== r.open) el.querySelector(`[data-open="${CSS.escape(r.open)}"]`)?.closest(".ask-card")?.scrollIntoView({ block: "nearest" });
+    openSeen.set(d.viewKey, r.open ?? "");
     keepFocus();
     // The header keeps its focus across later draws (a read that lands after opening replaced it at ~0.5 s) until the person moves on.
     el.addEventListener("focusin", (e) => { if (refocus && !(/** @type {Element} */ (e.target)).matches?.(`[data-open="${CSS.escape(refocus)}"]`)) refocus = null; });

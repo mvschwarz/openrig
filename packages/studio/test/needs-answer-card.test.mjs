@@ -296,9 +296,10 @@ test("an answer: Sending… on Decide, then Answered · just now in place, with 
   assert.equal(gone, 0, "the view isn't entered again");
 });
 
-// An answer takes its card out of Current at once: one line says what was decided and who it went to, and the next
-// card opens. Later does the same, with Undo; an answer has none (it has already gone to the agent).
-test("click through: an answer leaves Current at once, its line says what and to whom, and the next card opens", async () => {
+// An answer takes its card out of Current at once: one line says what was decided and who it went to. A click leaves that line where the
+// card was and opens nothing, so the page doesn't jump; the triage keys still move on. Later does the same, with Undo; an answer has none
+// (it has already gone to the agent).
+test("an answer by click leaves Current at once, its line where the card was says what and to whom, and no other card opens", async () => {
   const a = itemOf("qitem-ct-a", { ask: { intent: "decision", questions: [q1] } }), b = itemOf("qitem-ct-b", { ask: { intent: "decision", questions: [q1] } });
   const closed = { ...a, open: false, ask: { ...a.ask, recorded: { text: "Yes", by: { kind: "you" } } } };
   const went = [];
@@ -308,13 +309,10 @@ test("click through: an answer leaves Current at once, its line says what and to
   await needs.main(e, { layer: "current", stream: "all", open: a.id }, ctx, signal);
   await decideYes(e, a.id);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(went.length, 1, "one move: to the next card");
-  assert.match(went[0], /open=qitem-ct-b/);
-  const next = el();
-  await needs.main(next, { layer: "current", stream: "all", open: b.id }, ctx, signal);
-  assert.doesNotMatch(next.innerHTML, /data-open="qitem-ct-a"/, "the answered card isn't in the list");
-  assert.match(next.innerHTML, /data-answered-line[\s\S]*Plan qitem-ct-a[\s\S]*Yes\.[\s\S]*Sent to harbor-lead\.[\s\S]*In History ›/, "what was decided, and who it went to");
-  assert.match(next.innerHTML, /data-open="qitem-ct-b"[^>]*aria-expanded="true"/, "the next card is open");
+  assert.equal(went.length, 0, "no move: the page stays where it is");
+  assert.doesNotMatch(e.innerHTML, /data-open="qitem-ct-a"/, "the answered card isn't in the list");
+  assert.match(e.innerHTML, /<article class="ask-card nd-doneat" data-line-for="qitem-ct-a">[\s\S]*data-answered-line[\s\S]*Plan qitem-ct-a[\s\S]*Yes\.[\s\S]*Sent to harbor-lead\.[\s\S]*In History ›[\s\S]*data-open="qitem-ct-b"/, "what was decided, and who it went to, where the card was");
+  assert.doesNotMatch(e.innerHTML, /aria-expanded="true"/, "no card is open");
 });
 
 test("Later takes the card out with one line and Undo; Undo puts it back in Current", async () => {
@@ -346,9 +344,9 @@ test("Decline takes the card out with its own line: Declined, the title, and who
   assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dc-a<\/b>\. [^<]+ is told you won't answer it\./);
 });
 
-// The Decline line stays on screen from the click to its last words: while the asker is told, and while the page reads its list again
-// for the next card (it used to blank there, between the answer from the server and the newly read page).
-test("Decline's line never blanks: 'Telling the asker…' at once, then its last words through the next card's read", async () => {
+// The Decline line stays on screen from the click to its last words, while the asker is told (it used to blank between the answer from
+// the server and the next read).
+test("Decline's line never blanks: 'Telling the asker…' at once, then its last words where the card was", async () => {
   const a = itemOf("qitem-dk-a"), b = itemOf("qitem-dk-b");
   const defer = () => { let go; const p = new Promise((r) => { go = r; }); return { p, go }; };
   const post = defer(), went = [];
@@ -361,16 +359,10 @@ test("Decline's line never blanks: 'Telling the asker…' at once, then its last
   assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. Telling the asker…/, "at once, while the asker is told");
   post.go({ ok: true, id: a.id, record: { layer: "withdrawn" }, tell: { told: true } });
   await click; await new Promise((r) => setTimeout(r, 5));
-  assert.equal(went.length, 1); assert.match(went[0], /open=qitem-dk-b/, "the next card opens");
-  // The page enters itself again for the next card; its list is read again (slowly here). The line is there the whole time.
-  const read = defer(), next = el();
-  const entry = needs.main(next, { layer: "current", stream: "all", open: b.id }, { ...ctx, api: async (_u, o) => (o?.method === "POST" ? null : read.p) }, signal);
-  await new Promise((r) => setTimeout(r, 5));
-  assert.match(next.innerHTML, /or-wait-what">Reading what&#39;s waiting on you…/, "still reading");
-  assert.match(next.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "the line stays while the list is read");
-  read.go(body("maya-dk", [b])); await entry;
-  assert.match(next.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "and once it's read");
-  assert.match(next.innerHTML, /data-open="qitem-dk-b"[^>]*aria-expanded="true"/);
+  // By click: no other card opens and the page doesn't enter itself again, so the line stays where the card was, with its last words.
+  assert.equal(went.length, 0, "no move");
+  assert.match(e.innerHTML, /data-line-for="qitem-dk-a"><p class="nd-done" role="status" data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "its last words, in its place");
+  assert.doesNotMatch(e.innerHTML, /aria-expanded="true"/, "no card is open");
 });
 
 // An update's Acknowledge and Hide say what they did in one plain line, as Later does (no Undo); the newest line shows.
