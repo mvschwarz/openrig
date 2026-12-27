@@ -228,8 +228,9 @@ async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, 
     try {
       deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, expectState: end.state, state: "done", closureReason: "canceled", resolution: words, transitionNote: words });
     } catch (error) {
-      if (!(error instanceof QueueRepositoryError)) throw error;
-      deps.log?.(`network ${binding.id}: ${end.qitemId} changed while hub item ${row.hub_qitem_id} was read; left for the next pass (${error.code})`);
+      // Only the seat's own change is expected here (expectState is checked first); anything else surfaces, as elsewhere.
+      if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_state_changed") throw error;
+      deps.log?.(`network ${binding.id}: ${end.qitemId} changed while hub item ${row.hub_qitem_id} was read (${error.message}); left for the next pass`);
       continue;
     }
     deps.db.prepare("UPDATE network_receipts SET settled_at = ?, outcome = 'closed_on_hub', last_error = ? WHERE local_qitem_id = ?")
