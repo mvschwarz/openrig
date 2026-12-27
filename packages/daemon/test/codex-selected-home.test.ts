@@ -66,16 +66,20 @@ it("the composed context poll shares fresh process tables with readiness, and ev
   const captures: Array<{ pid: number; afterListing: number }> = [];
   const homes = vi.spyOn(codexRuntime, "readRunningCodexHomes").mockImplementation(async pids => {
     for (const pid of pids) captures.push({ pid, afterListing: listing });
+    // Each seat's read takes a different time (20/40/60 ms, inside the 250 ms gather), so another seat's table can
+    // begin while this one is still reading.
+    await new Promise(resolve => setTimeout(resolve, 20 * (1 + seats.findIndex(([, shell]) => pids.includes(shell + 1)))));
     return new Map(pids.map(pid => [pid, f.selected]));
   });
-  // Every pane observation the home resolver makes: its seat's Codex pid and the listing its table came from.
-  const observations: Array<{ target: string; pid: number | null; listing: number | undefined }> = [];
+  // Every pane observation the home resolver makes: its seat's Codex pid, the listing its table came from, and how many
+  // listings had begun when it asked for that table (after the home read and the second pane lookup).
+  const observations: Array<{ target: string; pid: number | null; listing: number | undefined; askedAfter: number }> = [];
   const observe = nativeProcesses.observeCodexPaneProcess;
   vi.spyOn(nativeProcesses, "observeCodexPaneProcess").mockImplementation(async input => {
-    let used: number | undefined;
-    const listProcesses = input.listProcesses && (async () => { const table = await input.listProcesses!(); used = listingOf.get(table); return table; });
+    let used: number | undefined, askedAfter = listing;
+    const listProcesses = input.listProcesses && (async () => { askedAfter = listing; const table = await input.listProcesses!(); used = listingOf.get(table); return table; });
     const observed = await observe({ ...input, listProcesses });
-    observations.push({ target: input.target, pid: observed?.process.pid ?? null, listing: used });
+    observations.push({ target: input.target, pid: observed?.process.pid ?? null, listing: used, askedAfter });
     return observed;
   });
   const { createDaemon } = await import("../src/startup.js");
@@ -105,9 +109,10 @@ it("the composed context poll shares fresh process tables with readiness, and ev
       expect(mine.map(o => o.pid)).toEqual([shell + 1, shell + 1]);
       return mine[1]!;
     });
-    // At most the old serial poll's 7 listings for 3 seats (unshared: 4 per seat, 12); every one a fresh OS read.
+    // At most the 5 listings the shared poll makes for 3 seats (serial: 7; unshared: 4 per seat, 12); every one a fresh
+    // OS read.
     const sharedListings = (calls: number) => {
-      expect(calls).toBeLessThanOrEqual(7);
+      expect(calls).toBeLessThanOrEqual(5);
       expect(list.mock.calls.every(([options]) => options?.fresh === true)).toBe(true);
     };
     list.mockClear(); listing = 0;
@@ -119,6 +124,7 @@ it("the composed context poll shares fresh process tables with readiness, and ev
     for (const [k, [, shell]] of seats.entries()) {
       const capture = captures.find(c => c.pid === shell + 1)!;
       expect(cold[k]!.listing).toBeGreaterThan(capture.afterListing);
+      expect(cold[k]!.listing).toBeGreaterThan(cold[k]!.askedAfter);
     }
     sharedListings(list.mock.calls.length);
     // The warm poll reuses each verified home (no capture), and still checks every seat's identity again.
@@ -126,7 +132,7 @@ it("the composed context poll shares fresh process tables with readiness, and ev
     await daemon.contextMonitor.pollOnce();
     expect(homes).toHaveBeenCalledTimes(3);
     expect(captures).toHaveLength(3);
-    checksOf(observations.splice(0));
+    for (const check of checksOf(observations.splice(0))) expect(check.listing).toBeGreaterThan(check.askedAfter);
     sharedListings(list.mock.calls.length);
   } finally { await closeComposedDaemon(daemon); }
 }, 60000);
