@@ -249,6 +249,7 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
   });
 
   let codexLegStatus = 200;
+  let rigRereadFailure: 404 | 500 | "unscoped" | "dropped" | undefined;
 
   beforeAll(async () => {
     server = http.createServer(async (req, res) => {
@@ -270,6 +271,12 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
       // #2771: rig=alpha (or its id, rig-a) is applied, rig=nope is refused, and any other value stands for a daemon that
       // ignores it.
       if ((req.url ?? "").includes("rig=nope")) return send(404, { error: "unknown_rig", message: "no rig nope" });
+      // Only the read after a refresh asks by id; a test sets how that one fails.
+      if (rigRereadFailure && (req.url ?? "").includes("rig=rig-a")) {
+        if (rigRereadFailure === "dropped") return void req.socket.destroy();
+        if (rigRereadFailure === "unscoped") return send(200, FOUR_BLOCK);
+        return send(rigRereadFailure, { error: "unknown_rig", message: "rig alpha is gone" });
+      }
       // A Claude leg answers 200 and fails; a Codex leg reads, unless a test sets it to an HTTP error.
       if (path === "/api/provider/usage/refresh" && codexLegStatus !== 200 && JSON.parse(body).provider === "codex") return send(codexLegStatus, { error: "boom" });
       if (path === "/api/provider/usage/refresh") return send(200, { refresh: JSON.parse(body).provider === "claude"
@@ -387,6 +394,32 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     if (refreshed) expect(json.logs).toContainEqual(note);
     // Stdout is the one JSON document: every note goes to stderr.
     expect(JSON.parse(json.stdout.join("\n"))).toMatchObject({ hosts: [{ hostId: "b" }], rigView: { scope: { rigId: "rig-a" } } });
+  });
+
+  it.each([
+    { failure: 404 as const, exit: 1, says: "rig alpha is gone" },
+    { failure: 500 as const, exit: 2, says: "rig alpha is gone" },
+    { failure: "unscoped" as const, exit: 1, says: "didn't confirm it applied --rig, so no rig view is printed" },
+    { failure: "dropped" as const, exit: 1, says: "" },
+  ])("status --rig --all-hosts --refresh still prints usage across hosts when the second rig read fails ($failure)", async ({ failure, exit, says }) => {
+    rigRereadFailure = failure;
+    try {
+      const text = await run(["status", "--rig", "alpha", "--all-hosts", "--refresh"], runningDeps(port));
+      expect(text.exitCode).toBe(exit);
+      expect(text.logs).toContainEqual(expect.stringContaining(says));
+      expect(text.logs).toContainEqual(expect.stringContaining("the rig view couldn't be read again"));
+      expect(text.stdout).toContainEqual(expect.stringContaining("USAGE ACROSS HOSTS"));
+      expect(text.stdout).toContainEqual(expect.stringContaining("HOST-WIDE: usage across hosts"));
+      expect(text.stdout.filter((line) => line.startsWith("RIG "))).toEqual([]);
+      const json = await run(["status", "--rig", "alpha", "--all-hosts", "--refresh", "--json"], runningDeps(port));
+      expect(json.exitCode).toBe(exit);
+      expect(json.logs).toContainEqual(expect.stringContaining("host-wide"));
+      const out = JSON.parse(json.stdout.join("\n"));
+      expect(out).toMatchObject({ hosts: [{ hostId: "b" }] });
+      expect(out).not.toHaveProperty("rigView");
+    } finally {
+      rigRereadFailure = undefined;
+    }
   });
 
   it.each([["--refresh"], ["--all-hosts"]])("status --rig with %s starts nothing for a rig the daemon refuses", async (flag) => {

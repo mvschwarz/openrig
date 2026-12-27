@@ -475,31 +475,36 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
     let rigView = rig?.view;
     if (rig && opts.refresh) {
       // The view read before the refresh only settled the rig: read it again so it shows what the refresh left.
-      const res = await client.get<Record<string, unknown>>(rig.path);
-      if (handleHttpError(res, "read provider status") || ignoredRig(res.data)) return;
-      rigView = res.data;
-      console.error(RIG_REFRESH_NOTE);
+      // A failed read drops that view alone: the usage across hosts is already here and doesn't depend on the rig.
+      rigView = undefined;
+      try {
+        const res = await client.get<Record<string, unknown>>(rig.path);
+        if (!handleHttpError(res, "read provider status") && !ignoredRig(res.data, "no rig view is printed")) rigView = res.data;
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+      console.error(rigView ? RIG_REFRESH_NOTE : "the rig view couldn't be read again after the refresh, so only usage across hosts is printed");
     }
-    // A host not heard from in time is listed like any host that couldn't be read; only a failed refresh leg sets the exit.
-    if (refreshExit > 0) process.exitCode = refreshExit;
+    // A host not heard from in time is listed like any host that couldn't be read; of the hosts' answers, only a failed
+    // refresh leg sets the exit. A failed reread of the rig view keeps its own, higher, exit.
+    if (refreshExit > 0) process.exitCode = Math.max(refreshExit, Number(process.exitCode ?? 0));
     // #2771: usage across hosts spans rigs, so --rig can't narrow it: this host's rig view prints first, then it, host-wide.
     const hostWide = "usage across hosts is host-wide, with every rig's seats; --rig doesn't narrow it";
     if (opts.json) {
-      if (rigView) console.error(`note: ${hostWide} (the rig view is under rigView)`);
+      if (rig) console.error(`note: ${hostWide}${rigView ? " (the rig view is under rigView)" : ""}`);
       console.log(JSON.stringify(rigView ? { ...view, rigView } : view));
       return;
     }
-    if (rigView) {
-      renderStatusHuman(rigView);
-      console.log(`HOST-WIDE: ${hostWide}`);
-    }
+    if (rigView) renderStatusHuman(rigView);
+    if (rig) console.log(`HOST-WIDE: ${hostWide}`);
     renderAcrossHosts(view);
   }
 
   // #2771: a daemon that applied ?rig= names the scope. Without it the reply may cover every rig: print none of it.
-  function ignoredRig(data: Record<string, unknown>): boolean {
+  function ignoredRig(data: Record<string, unknown>, withheld = "nothing is printed"): boolean {
     if (data["scope"]) return false;
-    console.error("This daemon didn't confirm it applied --rig, so nothing is printed (one without --rig answers for every rig). Restart it on this version, or run without --rig.");
+    console.error(`This daemon didn't confirm it applied --rig, so ${withheld} (one without --rig answers for every rig). Restart it on this version, or run without --rig.`);
     process.exitCode = 1;
     return true;
   }
