@@ -279,6 +279,9 @@ export const localAgentSender = (/** @type {any} */ i) => { const f = i?.asker ?
 /** A Studio with no machine of its own (its info says machine: false, such as a network-only Studio) has no terminals: no link offers one.
  *  @param {any} ctx */
 const noTerminals = (ctx) => typeof ctx?.lacks === "function" && ctx.lacks("machine") === true;
+/** An agent's Terminal tab on this machine, or "" where there's none to open (no address, or noTerminals): every terminal link on a card
+ *  reads it, so none is offered in a Studio with no machine of its own; the words around each link stay. @param {any} ctx @param {any} address */
+const termHref = (ctx, address) => (typeof address === "string" && address && !noTerminals(ctx) ? ctx.href({ agent: address, tab: "term" }) : "");
 // Never lose the words: an answer being written
 // (the own-words text and the options chosen) is kept in this browser as it's written, so a reload, a sign-in round trip or a refused send
 // gives it back. One localStorage entry per card, keyed by this Studio's origin and the card's key on this page (keyOf: another machine's
@@ -408,7 +411,7 @@ function threadHtml(i, th, o, ctx, draft, activity = null) {
     // The question was delivered, then the agent stopped at a permission prompt,
     // before answering or after an interim line ("The files are under seats/ai-helper…"); the thread said "Waiting…" for ten minutes, or
     // showed the interim line as the answer. The roster Needs you already reads each poll says so (activity needs-input / working).
-    !th.status && (waitingOn || answered) && activity === "needs-input" ? html`<p class="warn" role="status">${o.name} is waiting on a choice in its terminal and can't carry on until you answer it there. Your question is still with it. <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a></p>`
+    !th.status && (waitingOn || answered) && activity === "needs-input" ? html`<p class="warn" role="status">${o.name} is waiting on a choice in its terminal and can't carry on until you answer it there. Your question is still with it.${termHref(ctx, o.address) ? html` <a class="lnk" href=${termHref(ctx, o.address)}>Open its terminal →</a>` : nothing}</p>`
     : !th.status && answered && activity === "working" ? html`<p class="muted" role="status">${o.name} is still working on it…</p>`
     : waitingOn && !th.status ? (th.idle ? html`<p class="muted" role="status">Still waiting. <button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button></p>`
       : html`<p class="muted" role="status">Waiting for ${o.name} to answer…</p>`) : nothing}${
@@ -417,7 +420,7 @@ function threadHtml(i, th, o, ctx, draft, activity = null) {
       : th.canSend !== false && answered ? html`<button class="or-link" type="button" data-tfollow=${keyOf(i)}>Ask a follow-up</button>` : nothing}${
       // Not while the agent is still working or at a terminal choice: the line above says so, and the thread keeps reading.
       answered && !box && !["working", "needs-input"].includes(activity ?? "") ? html`<button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button>` : nothing}<a class="lnk" href=${ctx.href({ agent: o.address, tab: "conv" })}>Open the conversation →</a></div>${
-    th.status ? html`<p class=${th.warn ? "warn" : "muted"} role="status">${th.status}${th.term ? html` <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a>` : nothing}</p>` : nothing}</div>`;
+    th.status ? html`<p class=${th.warn ? "warn" : "muted"} role="status">${th.status}${th.term && termHref(ctx, o.address) ? html` <a class="lnk" href=${termHref(ctx, o.address)}>Open its terminal →</a>` : nothing}</p>` : nothing}</div>`;
 }
 // The path on the card (the server's walk of the queue's own record; no line when it isn't known).
 const pathName = (w, named = pageNamed) => nameIn(w, named, w?.kind === "unknown" && w.address ? w.address.split("@")[0] : whoWords(w));
@@ -471,7 +474,7 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
 const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
-  n.sender?.address && ctx?.href && !noTerminals(ctx) ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
+  ctx?.href && termHref(ctx, n.sender?.address) ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${termHref(ctx, n.sender.address)}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
 // After an answer the card leaves the list at once, so this one line says what was decided and who it went to, with the way to
 // History, where the answered card is in full.
 const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-answered-line>${decidedCard(n, n.title, ctx)}${
@@ -741,12 +744,14 @@ function recoveryCard(i) {
 export const isPromptPick = (i) => !!i?.permission && i.askedIn === "conversation";
 /** A team's question in the person's own conversation. Its Terminal tab, for one with no answer here (a seat's permission
  *  prompt sent there: answered in the conversation or at the prompt), or null. @param {any} i @param {any} ctx */
-const terminalHref = (i, ctx) => (i?.inTerminal && !i.machine && typeof (i.asker ?? i.from)?.address === "string" && (i.asker ?? i.from).address ? ctx.href({ agent: (i.asker ?? i.from).address, tab: "term" }) : "");
+const terminalHref = (i, ctx) => (i?.inTerminal && !i.machine ? termHref(ctx, (i.asker ?? i.from)?.address) : "");
 /** Such a prompt's question and options as words (no form: it isn't answered here), then Answer in its terminal →. A permission prompt's
  *  title already asks it ("<agent> asks to run: <command>"), so only its options follow. */
 // A permission prompt Studio can't answer shows no option text: "Allow once · Deny" as words read like buttons that aren't there; its terminal has them.
+// In a Studio with no machine of its own the card says where it's answered, in words, with no link.
 const inTerminalHtml = (i, ctx) => html`${i.permission ? nothing : (i.ask?.questions ?? []).map((q) => html`<span class="lab">${q.question}</span><p class="sub">${q.options.map((o) => o.label).join(" · ")}</p>`)}${
-  terminalHref(i, ctx) ? html`<p><a class="lnk" data-answer-there href=${terminalHref(i, ctx)}>${NWORDS.answerThere}</a></p>` : nothing}`;
+  terminalHref(i, ctx) ? html`<p><a class="lnk" data-answer-there href=${terminalHref(i, ctx)}>${NWORDS.answerThere}</a></p>`
+  : noTerminals(ctx) && !i.machine ? html`<p class="muted" data-answer-there-words>${NWORDS.answerThere.replace(/ →$/, ".")}</p>` : nothing}`;
 /** Where and when it was answered, once it's history: "You answered in your conversation with <asker> · <when>" with the words, or "You
  *  answered: <words> · <when>". */
 const conversationAnswerHtml = (i, named = pageNamed) => { const a = i.answeredIn;
@@ -762,8 +767,8 @@ export const RECOVERY_WORDS = Object.freeze({ signin: "Sign-in", stopped: "Stopp
   // its cause changes.
   dismiss: "Dismiss", dismissed: "Dismissed" });
 /** A pick that reached a seat's permission prompt after it ended: said, with its terminal as the way that may still work. @param {any} n @param {any} ctx */
-const endedLine = (n, ctx) => html`<p class="warn" role="status" data-prompt-ended>${NWORDS.ended(n.agent ?? "the agent")} ${n.terminalOf
-  ? html`<a class="lnk" href=${ctx.href({ agent: n.terminalOf, tab: "term" })} data-answer-there>${NWORDS.endedLink}</a>` : NWORDS.endedLink.replace(/ →$/, ".")}</p>`;
+const endedLine = (n, ctx) => html`<p class="warn" role="status" data-prompt-ended>${NWORDS.ended(n.agent ?? "the agent")} ${termHref(ctx, n.terminalOf)
+  ? html`<a class="lnk" href=${termHref(ctx, n.terminalOf)} data-answer-there>${NWORDS.endedLink}</a>` : NWORDS.endedLink.replace(/ →$/, ".")}</p>`;
 /** Nobody chosen: the team's list, with the people to pick from to put one person's own first (the shell's own [data-person] choice, as
  *  the account menu's Viewing as). @param {any} d */
 export const everyoneTpl = (d) => (!d?.everyone ? nothing : html`<div class="nd-everyone" data-needs-everyone><span>${NWORDS.everyoneLine}</span>
@@ -792,7 +797,9 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const quick = open || (!canAct && !canAnswer && !linkHref && !there) ? nothing : html`<span class="qa">${linkHref ? html`<a class="btn sec sm" href=${linkHref} data-link-request>Open the link request</a>` : nothing}${
     there ? html`<a class="btn sec sm" href=${there} data-answer-there>${NWORDS.answerThere}</a>` : nothing}${picks.map((p) => html`<button class="btn sec sm" type="button" data-pick=${keyOf(i)} data-q=${p.q} data-o=${p.o} >${p.label}${p.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`)}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
-    !picks.length && canAnswer && i.ask && !i.update && !i.permission && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}${
+    // A question asked in a terminal is never answered here (answerableHere): with no terminal link (another machine's, or a Studio with no
+    // machine of its own) it offers no Answer that opens a card with nothing to answer.
+    !picks.length && canAnswer && i.ask && !i.update && !i.permission && !i.inTerminal && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}${
     !canAct ? nothing : i.update ? updateButtons(i, "sm") : r.layer === "later" || r.layer === "withdrawn" ? html`<button class="or-btn small" type="button" data-layer="current" data-id=${keyOf(i)}>Bring back</button>` : html`<button class="or-btn small" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>`}</span>`;
   const from = i.asker ?? i.from;
   // A network item's card says where the ask came from ("from <agent> via the network", else "from the network"), in
@@ -837,9 +844,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   // action once, never a decision agents keep following.
   const promptPick = answerable && isPromptPick(i);
   // The agent that sent the card, on this machine: its terminal, one step down from the card (open or answered).
-  const sender = localAgentSender(i), senderHref = sender && !noTerminals(ctx) ? ctx.href({ agent: sender.address, tab: "term" }) : "";
-  const promptTerminal = promptPick && !i.machine && typeof (i.asker ?? i.from)?.address === "string" && (i.asker ?? i.from).address
-    ? ctx.href({ agent: (i.asker ?? i.from).address, tab: "term" }) : "";
+  const sender = localAgentSender(i), senderHref = sender ? termHref(ctx, sender.address) : "";
+  const promptTerminal = promptPick && !i.machine ? termHref(ctx, (i.asker ?? i.from)?.address) : "";
   const verb = kindOf(i) === "Decide" ? "Decide" : "Send";
   // A pick that reached the prompt after it ended: said, with its terminal as the way that may still work (never a silent no-op).
   const note = n?.outcome === "ended" ? endedLine(n, ctx)

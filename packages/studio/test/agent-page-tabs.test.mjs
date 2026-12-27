@@ -97,7 +97,9 @@ test("Conversation: a day line where the day changes; each open ask sits where i
 
 test("a network agent keeps its own tabs (Conversation, Work, About) in the same v2 frame, its state in the network side's words", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8"), net = src.slice(src.indexOf("async function networkAgent("));
-  assert.match(net, /stateOf\(\{ kind: "", last: a\.lastCallAt \|\| null, checkedIn: a\.checkedInAt \|\| null, net: true, connection: a\.connection \?\? null, app: a\.app \?\? null \}\)/, "Active · t, Checked in, Idle since, Disconnected, Last seen: the cards' words");
+  // The list's own input (locations.mjs netStateInput), as it opens and in its update: test/network-only-studio.test.mjs draws both.
+  assert.match(net, /: stateOf\(netStateInput\(a\)\);/, "Working · t, Active · t, Checked in, Idle since, Disconnected, Last seen: the cards' words");
+  assert.match(net, /: stateOf\(netStateInput\(now\)\);/, "its update reads the same input");
   assert.match(net, /<nav class="or-tabs v2a-tabs" aria-label=\$\{PWORDS\.tabs\}>\$\{netTabs\}<\/nav>/);
   assert.match(net, /NET_TABS\.map\(/); assert.doesNotMatch(net, /Checked in \$\{|class="subtabs"|class="st2"/, "no old header chips or tabs");
 });

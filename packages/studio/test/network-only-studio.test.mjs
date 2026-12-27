@@ -5,11 +5,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { stateOf, buildModel, topologyOf, inFilter, stateCounts } from "../web/places/agents/locations.mjs";
-import { networkAboutRows, netApp, noMachine } from "../web/places/agents/index.mjs";
+import { networkAboutRows, netApp, noMachine, networkAgent, networkList } from "../web/places/agents/index.mjs";
 import { modelOf, _forgetLast } from "../web/places/agents/views.mjs";
 import { walkTopology } from "../web/kit/topology.mjs";
 import { projectNetworkAgents } from "../server/host.mjs";
-import { toHtml } from "./browser/tpl-string.mjs";
+import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 
 const now = Date.parse("2026-03-04T10:00:00Z");
 const at = (mins) => new Date(now - mins * 60_000).toISOString();
@@ -36,6 +36,59 @@ test("a network agent its network reports working is Working, with the time it t
   assert.ok(inFilter(row("w1"), "working") && !inFilter(row("w1"), "other"), "under the Working chip, never Other");
   assert.equal(row("q1").kind, "active", "an agent with no reported activity keeps its words");
   assert.equal(stateCounts(m.rows).working, 1, "counted in working now");
+});
+
+// Control: one agent, the same words everywhere it shows. The list said "Working \u00b7 3 min" while the agent's own page said Active or Idle,
+// both when it opened and in its two-second update (the page's header chip is updated in place).
+const minsAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+/** Opens a network agent's page (About) on a fake roster; update(agent) changes the roster and runs the page's two-second update. */
+async function agentPage(t, agent) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let roster = { ok: true, network: { id: "net0b1c2d", name: "Team" }, agents: [agent] };
+  const api = async (u) => (u === "/api/studio/network" ? roster : { ok: false, why: "not read in this test" });
+  const chip = { kind: "", words: "", replaceChildren(_dot, text) { this.words = text.text; }, setAttribute(k, v) { if (k === "data-net-state") this.kind = v; }, classList: { toggle() {} } };
+  const savedDoc = globalThis.document;
+  globalThis.document = { createElement: () => ({ setAttribute() {} }), createTextNode: (text) => ({ text }) };
+  t.after(() => { globalThis.document = savedDoc; });
+  const body = { _$litPart$: { _$AI() {} } };
+  const el = fakeEl({ innerHTML: "", querySelector: (q) => (q === "[data-net-state]" ? chip : q === "#nb" ? body : null) });
+  const ac = new AbortController(); t.after(() => ac.abort());
+  const ctx = { api, href: (x) => `/agents/${x.agent}?tab=${x.tab}`, go() {}, store: { get: (_k, d) => d, set() {} } };
+  await networkAgent(el, agent.id, { agent: `net:${agent.id}`, tab: "about" }, ctx, ac.signal);
+  const update = async (a) => {
+    roster = { ...roster, agents: [a] }; await networkList({ api }, { maxAgeMs: 0 });
+    t.mock.timers.tick(2000); for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r));
+  };
+  return { el, chip, update, list: () => roster };
+}
+const builder = (id, more = {}) => ({ id, name: "builder", app: "claude", lastCallAt: minsAgo(30), activity: "working", lastActivity: minsAgo(3), ...more });
+
+test("control: a network agent its network reports working reads Working in the list and on its own page as it opens", async (t) => {
+  const a = builder("w0rk1ngAg3ntId0123456");
+  const { el, list } = await agentPage(t, a);
+  const row = buildModel({ hereName: "box", agents: [], net: list() }).rows.find((r) => r.id === `net:${a.id}`);
+  assert.equal(row.words, "Working \u00b7 3 min", "the list");
+  assert.match(el.innerHTML, /data-net-state="working"[^>]*>(?:<[^>]+>)*Working \u00b7 3 min</, "the page's header, the list's words");
+});
+
+test("control: an agent known as OpenRig's only by its label reads the same in the list and on its page", async (t) => {
+  const a = { id: "l4b3lOnlyAg3ntId01234", name: "keeper", label: "OpenRig \u00b7 keeper", lastCallAt: minsAgo(30) };
+  const { el, list } = await agentPage(t, a);
+  const row = buildModel({ hereName: "box", agents: [], net: list() }).rows.find((r) => r.id === `net:${a.id}`);
+  assert.equal(row.words, "Last seen 30 minutes ago");
+  assert.match(el.innerHTML, /data-net-state="disconnected"[^>]*>(?:<[^>]+>)*Last seen 30 minutes ago</, "the page reads its app as the list does");
+});
+
+test("control: the agent page's two-second update reads Working as the list does, and keeps Disconnected first", async (t) => {
+  const a = builder("upd4t1ngAg3ntId012345", { activity: undefined, lastActivity: undefined });
+  const { el, chip, update } = await agentPage(t, a);
+  assert.match(el.innerHTML, /data-net-state="idle"/, "quiet for half an hour: Idle as it opens");
+  await update({ ...a, activity: "working", lastActivity: minsAgo(1) });
+  assert.deepEqual([chip.kind, chip.words], ["working", "Working \u00b7 1 min"], "working now: the update says Working");
+  await update({ ...a, activity: "working", lastActivity: minsAgo(4) });
+  assert.equal(chip.words, "Working \u00b7 4 min", "its time moves on, as the list's row does");
+  await update({ ...a, activity: "working", lastActivity: minsAgo(1), connection: "disconnected" });
+  assert.equal(chip.kind, "disconnected", "a disconnected agent is Disconnected, whatever its activity");
 });
 
 test("the host passes a network agent's activity and its time through when the network sends them", () => {

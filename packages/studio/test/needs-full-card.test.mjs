@@ -171,7 +171,7 @@ test("a find notice suppresses the 'isn't waiting' line", () => {
 // it (the same data-open the card's head uses), and only where it can be answered here and no other way in is on the card.
 test("a closed question with no option buttons offers Answer, which opens it; never only Later", async () => {
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.ok(src.includes('!picks.length && canAnswer && i.ask && !i.update && !i.permission && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}'));
+  assert.ok(src.includes('!picks.length && canAnswer && i.ask && !i.update && !i.permission && !i.inTerminal && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}'));
   assert.ok(src.includes('const t = /** @type {HTMLButtonElement} */ (/** @type {Element} */ (e.target).closest("button,[data-open]"));'), "the button is the click's target");
   assert.ok(src.includes('if (ds.answerOpen) { refocus = ds.answerOpen; ctx.go(ctx.href({ needs: { ...r, open: ds.answerOpen } }), { replace: true }); return; }'), "and opens its card, never toggles it shut");
   assert.ok(!/data-open=\$\{keyOf\(i\)\} data-answer-open/.test(src), "data-open stays the card head's alone");

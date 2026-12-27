@@ -130,6 +130,12 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
   const m = Math.max(0, Math.round((now - t) / 60000));
   return m < 1 ? "now" : m < 60 ? `${m} min` : m < 1440 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`;
 }
+/** A network agent's app id as the list reads it: the structured field, else its name's or label's '<App> · ' prefix, else "". */
+export const netAppId = (/** @type {any} */ a) => (a?.app && String(a.app)) || splitRosterName(a?.name ?? "").app?.id || splitRosterName(a?.label ?? "").app?.id || "";
+/** A connected network agent's stateOf input, from the network's list entry: ONE source for its row in the list and its own page's head
+ *  (as it opens and in its update), so the two never disagree (the list said Working while the page said Idle). @param {any} a */
+export const netStateInput = (a) => ({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app: netAppId(a),
+  activity: a.activity ?? null, lastActivity: a.lastActivity ?? null });
 /**
  * THE state words for an agent on the Agents pages (one set): "Working · <time>", "Needs you · <time>" or "Waiting at a
  * prompt · <time>", "Idle since <time>" (or "Idle"), "Offline", "Disconnected", "Running" (no activity reported). Every view (cards, table, tree dots, graph)
@@ -394,11 +400,10 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   const nameCount = new Map(); for (const a of netAgents) { const k = splitRosterName(a?.name ?? "").name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
   for (const a of netAgents) {
     const split = splitRosterName(a?.name ?? "");
-    const app = (a.app && String(a.app)) || split.app?.id || splitRosterName(a?.label ?? "").app?.id || "";
+    const app = netAppId(a);
     const where = networkLocationOf(app), last = a.lastCallAt || a.checkedInAt || null;
     // The last good read's agents (the hub couldn't be read since): greyed, "Last seen <that read>", never live words.
-    const st = stale ? stateOf({ kind: "", seen: true, seenAt: stale }) : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app,
-      activity: a.activity ?? null, lastActivity: a.lastActivity ?? null });
+    const st = stale ? stateOf({ kind: "", seen: true, seenAt: stale }) : stateOf(netStateInput(a));
     const labelWhose = (split.whose ?? "").replace(/'s$/, "");
     const whose = a.owner?.role === "shared" ? "shared" : a.owner?.role === "yours" ? "yours" : a.owner?.label ? String(a.owner.label) : labelWhose;
     const base = split.name || String(a.name ?? "");
