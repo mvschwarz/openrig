@@ -6,7 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stringify } from "yaml";
@@ -77,8 +77,35 @@ describe("who can reach this computer", () => {
     const e = entry("daemon.allowed_origins");
     expect(e).toMatchObject({ visibility: "shown", value: "https://studio.example, custom://fixture-user:•••@studio.example" });
     expect(JSON.stringify(read())).not.toContain("fixture-pass");
+    // A password holding an "@": the user part ends at the authority's last "@", so all of it is masked.
+    set({ allowedOrigins: "custom://fixture-user:prefix@fixture-pass@studio.example" });
+    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "custom://fixture-user:•••@studio.example" });
+    expect(JSON.stringify(read())).not.toMatch(/fixture-pass|prefix@/);
     vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "https://studio.example");
     expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "https://studio.example", source: "env" });
+  });
+
+  // The mask is for display only: a change saved through the config route with a masked part unchanged keeps the stored password there
+  // (the same scheme, user and host); one the person typed replaces it; a new entry is written as given.
+  it("a save that leaves a masked password as shown keeps the stored one", async () => {
+    const stored = "https://studio.example, custom://fixture-user:pre@fixture-pass@studio.example";
+    set({ allowedOrigins: stored });
+    const http = new Hono();
+    http.use("*", async (c, next) => { c.set("settingsStore" as never, store as never); await next(); });
+    http.route("/api/config", configRoutes({ home }));
+    const save = (value: string) => http.request("/api/config/daemon.allowed_origins", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value }) });
+    const fileValue = () => (JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as { daemon: { allowedOrigins: string } }).daemon.allowedOrigins;
+    const shown = entry("daemon.allowed_origins")!.value as string;
+    expect((await save(shown)).status).toBe(200);
+    expect(fileValue(), "saved unchanged").toBe(stored);
+    expect((await save(`${shown}, https://other.example`)).status).toBe(200);
+    expect(fileValue(), "another entry added").toBe(`${stored}, https://other.example`);
+    expect((await save(shown.replace("https://studio.example", "https://changed.example"))).status).toBe(200);
+    expect(fileValue(), "a different entry edited").toBe(stored.replace("https://studio.example", "https://changed.example"));
+    expect((await save("custom://fixture-user:typed-new@studio.example")).status).toBe(200);
+    expect(fileValue(), "a password the person typed").toBe("custom://fixture-user:typed-new@studio.example");
+    expect((await save("custom://someone:•••@elsewhere.example")).status).toBe(200);
+    expect(fileValue(), "no stored entry to restore from: written as given").toBe("custom://someone:•••@elsewhere.example");
   });
 });
 

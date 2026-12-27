@@ -13,7 +13,7 @@
 // agents stay on CLI-shell-out per the shipped openrig-user-settings skill.
 
 import { Hono } from "hono";
-import { settingsBrowser } from "../domain/user-settings/settings-browser.js";
+import { settingsBrowser, restoreMaskedAllowlist } from "../domain/user-settings/settings-browser.js";
 import { resolveDefaultReceiver, type DefaultReceiver } from "../domain/default-receiver.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import {
@@ -132,7 +132,10 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
       return c.json({ error: "value_required", hint: "POST body must be { \"value\": <string> }" }, 400);
     }
     try {
-      store.set(key, body.value);
+      // The settings view masks an allowlist entry's password: a list saved from it with that part unchanged keeps the stored password.
+      const value = key === "daemon.allowed_origins" || key === "daemon.allowed_hosts"
+        ? restoreMaskedAllowlist(body.value, String(store.resolveOne(key as never).value ?? "")) : body.value;
+      store.set(key, value);
       // After the save, never inside its outcome: publishing reads the database to allocate a sequence
       // number, and a failure there must not turn a write that happened into a 400 the client retries.
       if (isBoundarySettingKey(key)) recordSettingsChange(c, key, "set");

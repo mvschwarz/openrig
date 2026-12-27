@@ -59,6 +59,41 @@ function kindFor(key: string): Kind {
   return "scalar";
 }
 
+/** What the settings view shows in place of a password in an allowlist entry's user part. */
+export const ALLOWLIST_MASK = "•••";
+// An entry's scheme and authority (everything up to the first "/", "?", "#", "," or space after "://"). Its user part ends at the authority's
+// LAST "@", so a password holding an "@" is a password, whole.
+const AUTHORITY = /([a-z][a-z0-9+.-]*:\/\/)([^/?#,\s]*)/gi;
+const userAndHost = (auth: string) => {
+  const at = auth.lastIndexOf("@");
+  if (at < 0) return null;
+  const user = auth.slice(0, at), colon = user.indexOf(":");
+  return colon < 0 ? null : { name: user.slice(0, colon), password: user.slice(colon + 1), host: auth.slice(at + 1) };
+};
+/** An allowlist's text with each entry's password masked (display only; everything else as configured). @param text the configured list */
+export function maskAllowlist(text: string): string {
+  return text.replace(AUTHORITY, (all, scheme: string, auth: string) => {
+    const u = userAndHost(auth);
+    return u ? `${scheme}${u.name}:${ALLOWLIST_MASK}@${u.host}` : all;
+  });
+}
+/** A list saved from the settings view: each entry whose password still reads as the mask gets the stored password back, from the stored
+ *  entry with the same scheme, user and host. The mask is never written over a stored password; one the person typed is kept; an entry
+ *  with no stored match is written as given. @param next the list as saved @param stored the list as configured now */
+export function restoreMaskedAllowlist(next: string, stored: string): string {
+  if (!next.includes(ALLOWLIST_MASK)) return next;
+  const passwords = new Map<string, string>();
+  for (const m of stored.matchAll(AUTHORITY)) {
+    const u = userAndHost(m[2]!);
+    if (u) passwords.set(`${m[1]!.toLowerCase()}${u.name}@${u.host.toLowerCase()}`, u.password);
+  }
+  return next.replace(AUTHORITY, (all, scheme: string, auth: string) => {
+    const u = userAndHost(auth);
+    const kept = u && u.password === ALLOWLIST_MASK ? passwords.get(`${scheme.toLowerCase()}${u.name}@${u.host.toLowerCase()}`) : undefined;
+    return kept !== undefined && u ? `${scheme}${u.name}:${kept}@${u.host}` : all;
+  });
+}
+
 /** Value/type policy first; credential and terminal-control checks are defense in depth.
  * Unknown objects and unreviewed strings are never serialized, even under an innocent key. */
 function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | null): { value: Value; reason: string | null } {
@@ -82,7 +117,7 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
   // The daemon's two allowlists: the person's own configured text, shown as it is (the page escapes it) and never withheld, so they can
   // see and change what they set. Only a secret is masked: a configured credential's value (redact), and a password in an entry's user part.
   if (kind === "hosts" || kind === "origins") {
-    return { value: (redact(value) ?? value).replace(/(:\/\/[^/@:,\s]*:)[^@,\s]*@/g, "$1•••@"), reason: null };
+    return { value: maskAllowlist(redact(value) ?? value), reason: null };
   }
   if (!value) return { value: "", reason: null };
   if (kind === "scalar") return hidden("Unreviewed string value withheld.");
