@@ -4,10 +4,12 @@
 // running-home read. Runs against old and new source alike; FIXTURE_OUT collects the measured numbers.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import BetterSqlite3 from "better-sqlite3";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ContextMonitor } from "../src/domain/context-monitor.js";
@@ -37,24 +39,30 @@ type Os = {
   shellPid: Map<number, number>;
   failListing?: (n: number) => boolean;
   emptyListing?: (n: number) => boolean;
+  /** Seat -> runtime (default codex); non-Codex seats have no thread and are read the way the monitor reads them. */
+  runtime?: (seat: number) => "codex" | "claude-code" | "pi";
+  /** When set, a resolved home is this directory's `<pid>` (a real Codex home the test wrote), not a label. */
+  homesRoot?: string;
 };
 
 function world(n: number, os: Partial<Os> = {}) {
   const repo = new RigRepository(db), registry = new SessionRegistry(db);
   const rig = repo.createRig("fixture");
   const seats = Array.from({ length: n }, (_, k) => {
-    const i = k + 1, node = repo.addNode(rig.id, `reader${i}`, { runtime: "codex" });
+    const i = k + 1, runtime = os.runtime?.(i) ?? "codex", node = repo.addNode(rig.id, `reader${i}`, { runtime });
     const name = `reader${i}@fixture`, session = registry.registerSession(node.id, name);
     registry.updateStatus(session.id, "running");
     registry.updateBinding(node.id, { tmuxSession: name, tmuxPane: `%${i}` });
-    db.prepare("UPDATE sessions SET resume_token = ? WHERE id = ?").run(`thread-${i}`, session.id);
-    return { i, nodeId: node.id, name, pane: `%${i}` };
+    if (runtime === "codex") db.prepare("UPDATE sessions SET resume_token = ? WHERE id = ?").run(`thread-${i}`, session.id);
+    return { i, nodeId: node.id, name, pane: `%${i}`, runtime };
   });
   const sim: Os = { listMs: 1600, paneMs: () => 15, homeMs: () => 50, codexPid: new Map(seats.map(s => [s.i, 5000 + s.i])),
     shellPid: new Map(seats.map(s => [s.i, 1000 + s.i])), ...os };
   const counts = { physical: 0, physicalFailed: 0, maxConcurrent: 0, paneLookups: 0, homeReads: 0 };
   // When things happened (fake clock), so a control can show which window it hit.
-  const trace: Array<{ t: number; ev: "list-begin" | "post-ask" | "home-start" | "home-end"; who: string }> = [];
+  const trace: Array<{ t: number; ev: "list-begin" | "post-ask" | "post-got" | "home-start" | "home-end"; who: string; began?: number }> = [];
+  // Which listing a table came from: the pass hands back the very array the read returned.
+  const beganOf = new WeakMap<NativeProcessRow[], number>();
   const hooks: { onPostAsk?: (session: string) => void; onHomeEnd?: (seat: number) => void } = {};
   let concurrent = 0;
   const table = (): NativeProcessRow[] => seats.flatMap(s => {
@@ -70,8 +78,10 @@ function world(n: number, os: Partial<Os> = {}) {
     trace.push({ t: Date.now(), ev: "list-begin", who: String(n) });
     concurrent++; counts.maxConcurrent = Math.max(counts.maxConcurrent, concurrent);
     try {
+      const began = Date.now();
       await sleep(sim.listMs);
       if (sim.failListing?.(n)) { counts.physicalFailed++; throw new Error("fixture: listing failed"); }
+      beganOf.set(rows, began);
       return rows;
     } finally { concurrent--; }
   };
@@ -95,8 +105,9 @@ function world(n: number, os: Partial<Os> = {}) {
           listProcesses: () => {
             // The post-read check's lister call, made after this seat's second pane lookup.
             if (fresh) { trace.push({ t: Date.now(), ev: "post-ask", who: sessionName }); hooks.onPostAsk?.(sessionName); }
-            return listProcesses ? (listProcesses as (o?: { begunAfterCall?: boolean }) => Promise<NativeProcessRow[]>)({ begunAfterCall: fresh === true })
+            const rows = listProcesses ? (listProcesses as (o?: { begunAfterCall?: boolean }) => Promise<NativeProcessRow[]>)({ begunAfterCall: fresh === true })
               : fresh ? modelCensus.listFresh() : modelCensus.list();
+            return fresh ? rows.then(r => { trace.push({ t: Date.now(), ev: "post-got", who: sessionName, began: beganOf.get(r) }); return r; }) : rows;
           } });
         return observed ? { pid: observed.process.pid, fingerprint: observed.fingerprint } : null;
       },
@@ -107,7 +118,7 @@ function world(n: number, os: Partial<Os> = {}) {
         await sleep(sim.homeMs(seat, pid));
         trace.push({ t: Date.now(), ev: "home-end", who: String(seat) });
         hooks.onHomeEnd?.(seat);
-        return `/homes/${pid}`;
+        return sim.homesRoot ? join(sim.homesRoot, String(pid)) : `/homes/${pid}`;
       } });
     resolved.push({ session: sessionName, at: Date.now(), result: result.kind === "home" ? result.home : result.kind });
     return result;
@@ -195,7 +206,7 @@ describe("proof ordering and failure controls", () => {
   const settle = async <T>(p: Promise<T>) => { await vi.advanceTimersByTimeAsync(600_000); return p; };
   const homeOf = (w: ReturnType<typeof world>, name: string) => w.resolved.filter(r => r.session === name).at(-1)?.result;
 
-  // Discriminator 1 (the pre-existing pass gap): another seat's listing begins while A reads its home; A's process is
+  // Discriminator 1 (the gap batching would open): another seat's listing begins while A reads its home; A's process is
   // replaced after that listing began. A's post-read check must not take that listing.
   it("a post-read check never takes a listing begun during its own home read", async () => {
     const w = world(2, { homeMs: seat => seat === 1 ? 1000 : 50 });
@@ -307,11 +318,42 @@ describe("proof ordering and failure controls", () => {
     expect(w.seats.map(s => homeOf(w, s.name))).toEqual(["unknown", "unknown", "unknown", "unknown"]);
   });
 
-  it("a failed shared post-read listing: each seat falls back to its own read begun after its call", async () => {
+  it("a failed shared post-read listing: its seats share ONE fallback, begun after the failure and after each call", async () => {
     const w = world(4, { failListing: n => n === 2 });
     await w.poll();
     expect(w.seats.map(s => homeOf(w, s.name))).toEqual(w.seats.map(s => `/homes/${5000 + s.i}`));
-    record("failed shared post listing", { physical: w.counts.physical, failed: w.counts.physicalFailed });
+    record("failed shared post listing", { physical: w.counts.physical, failed: w.counts.physicalFailed, maxConcurrentListings: w.counts.maxConcurrent, trace: w.trace });
+    const begins = w.trace.filter(e => e.ev === "list-begin");
+    // First tables, the failed shared post table, then exactly one fallback, begun after the failure.
+    expect(begins.length).toBe(3);
+    expect(begins[2]!.t).toBeGreaterThanOrEqual(begins[1]!.t + w.sim.listMs);
+    for (const s of w.seats) {
+      const ask = w.trace.find(e => e.ev === "post-ask" && e.who === s.name)!.t;
+      expect(w.trace.find(e => e.ev === "post-got" && e.who === s.name)!.began).toBe(begins[2]!.t);
+      expect(ask).toBeLessThanOrEqual(begins[2]!.t);
+    }
+    expect(w.counts.maxConcurrent).toBe(1);
+  });
+
+  it("a failed shared post-read listing whose fallback fails too: unknown for every seat, still one fallback", async () => {
+    const w = world(4, { failListing: n => n >= 2 });
+    await w.poll();
+    expect(w.seats.map(s => homeOf(w, s.name))).toEqual(["unknown", "unknown", "unknown", "unknown"]);
+    expect(w.counts.physical).toBe(3);
+  });
+
+  // Seats reach the gate about 300 ms apart (wider than the 250 ms gather limit). Each post check's listing begins
+  // after its own call, and the poll runs at most one gathered listing at a time.
+  it("spread arrivals: peak concurrent listings, and every post check's listing begun after its own call", async () => {
+    const w = world(4, { homeMs: seat => 50 + 300 * (seat - 1) });
+    const cold = await w.poll();
+    expect(w.seats.map(s => homeOf(w, s.name))).toEqual(w.seats.map(s => `/homes/${5000 + s.i}`));
+    const posts = w.seats.map(s => ({ seat: s.i,
+      ask: w.trace.find(e => e.ev === "post-ask" && e.who === s.name)!.t,
+      began: w.trace.find(e => e.ev === "post-got" && e.who === s.name)!.began! }));
+    for (const p of posts) expect(p.ask).toBeLessThanOrEqual(p.began);
+    record("spread arrivals 300ms", { cold, maxConcurrentListings: w.counts.maxConcurrent, listingBegins: w.trace.filter(e => e.ev === "list-begin").map(e => e.t), posts });
+    expect(w.counts.maxConcurrent).toBe(1);
   });
 
   it("a failed listing and failed fallbacks read unknown, never a cached success", async () => {
@@ -336,5 +378,56 @@ describe("proof ordering and failure controls", () => {
     const usage = w.usage();
     expect(usage[1]).toBe("2:unknown:parse_error");
     expect([usage[0], usage[2], usage[3]].every(u => u.endsWith(":no_data"))).toBe(true);
+  });
+
+  // Known readings, mixed runtimes: real Codex homes (state DB + rollout per running process), a Claude sidecar and Pi
+  // usage entries, with Claude and Pi seats between the Codex seats. Every seat must store its own reading.
+  it("known readings with Claude and Pi seats between Codex seats: each seat stores its own sample", async () => {
+    db.close();
+    db = createAllMigrationsTestDb();
+    const kinds = ["codex", "claude-code", "codex", "pi", "codex", "claude-code", "codex", "codex"] as const;
+    const homesRoot = join(stateDir, "homes");
+    const w = world(kinds.length, { runtime: seat => kinds[seat - 1]!, homesRoot });
+    const now = new Date().toISOString();
+    for (const s of w.seats) {
+      const tokens = 1000 * s.i;
+      if (s.runtime === "codex") {
+        const home = join(homesRoot, String(5000 + s.i)), rollout = join(home, "sessions", `thread-${s.i}.jsonl`);
+        mkdirSync(join(home, "sessions"), { recursive: true });
+        writeFileSync(rollout, JSON.stringify({ timestamp: now, type: "event_msg", payload: { type: "token_count",
+          info: { last_token_usage: { input_tokens: tokens, output_tokens: s.i, total_tokens: tokens + s.i }, model_context_window: 100_000 } } }) + "\n");
+        const state = new BetterSqlite3(join(home, "state_5.sqlite"));
+        state.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)");
+        state.prepare("INSERT INTO threads VALUES (?, ?)").run(`thread-${s.i}`, rollout);
+        state.close();
+      } else if (s.runtime === "claude-code") {
+        mkdirSync(join(stateDir, "state", "context-usage"), { recursive: true });
+        writeFileSync(w.store.getSidecarPath(s.name), JSON.stringify({
+          occupant_generation: w.registry.currentOccupantTenure(s.nodeId)?.generationUuid,
+          context_window: { context_window_size: 200_000, used_percentage: s.i, remaining_percentage: 100 - s.i,
+            total_input_tokens: tokens, total_output_tokens: s.i, current_usage: `${s.i}% used` },
+          session_id: `claude-${s.i}`, session_name: s.name, transcript_path: `/t/${s.i}`, sampled_at: now }));
+      } else {
+        const created = (db.prepare("SELECT created_at FROM sessions WHERE session_name = ?").get(s.name) as { created_at: string }).created_at;
+        db.prepare(`INSERT INTO pi_usage_entries (pi_session_id, entry_id, parent_entry_id, entry_timestamp, kind, usage_category,
+          provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_total, stop_reason, origin,
+          seat_session, node_id, occupant_generation, recorded_at)
+          VALUES ('pi-${s.i}', 'e${s.i}', NULL, ?, 'assistant', NULL, 'p', 'm', ?, ?, 0, 0, NULL, 'stop', 'own', ?, ?, NULL, ?)`)
+          .run(new Date(Date.parse(created.replace(" ", "T") + (created.endsWith("Z") ? "" : "Z")) + 60_000).toISOString(), tokens, s.i, s.name, s.nodeId, now);
+      }
+    }
+    await w.poll();
+    const stored = w.seats.map(s => {
+      const u = w.store.getForNode(s.nodeId, s.name) as { availability?: string; totalInputTokens?: number | null; transcriptPath?: string | null; source?: string };
+      return { seat: s.i, runtime: s.runtime, availability: u.availability, input: u.totalInputTokens, source: u.source,
+        transcript: u.transcriptPath?.replace(stateDir, "<state>") ?? null };
+    });
+    record("known readings mixed runtimes", { stored, physical: w.counts.physical, maxConcurrentListings: w.counts.maxConcurrent });
+    for (const u of stored) {
+      expect(u.availability).toBe("known");
+      expect(u.input).toBe(1000 * u.seat);
+      expect(u.source).toBe({ codex: "codex_token_count_jsonl", "claude-code": "claude_statusline_json", pi: "pi_usage_entries" }[u.runtime]);
+      if (u.runtime === "codex") expect(u.transcript).toBe(`<state>/homes/${5000 + u.seat}/sessions/thread-${u.seat}.jsonl`);
+    }
   });
 });

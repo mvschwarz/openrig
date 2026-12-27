@@ -82,16 +82,69 @@ describe("gather", () => {
     expect(began).toEqual([260, 1000]);
   });
 
-  it("a failed gathered listing: each waiter falls back to its own read, and that read's failure stands", async () => {
-    let n = 0;
-    const base = vi.fn(async () => { const k = ++n; await sleep(100); if (k === 1 || k === 3) throw new Error("listing failed"); return [k]; });
+  it("a failed gathered listing: its waiters share ONE fallback read, begun after the failure", async () => {
+    const began: number[] = [];
+    let concurrent = 0, peak = 0;
+    const base = vi.fn(async () => {
+      const k = began.push(Date.now());
+      concurrent++; peak = Math.max(peak, concurrent);
+      try { await sleep(100); if (k === 1) throw new Error("listing failed"); return [k]; } finally { concurrent--; }
+    });
     const pass = new ObservationPass({ gatherMaxWaitMs: 10_000 });
-    // Both participants are running before either asks (a lone participant has no one to gather with).
-    const seat = () => pass.participate(async () => { await sleep(1); return pass.lister(base)({ begunAfterCall: true }).then(r => r, () => "failed"); });
-    const rows = Promise.all([seat(), seat()]);
+    const calls: number[] = [];
+    // Four participants, all running before any asks (a lone participant has no one to gather with).
+    const seat = (d: number) => pass.participate(async () => { await sleep(d); calls.push(Date.now()); return pass.lister(base)({ begunAfterCall: true }); });
+    const rows = Promise.all([seat(1), seat(2), seat(3), seat(4)]);
     await vi.advanceTimersByTimeAsync(5000);
-    expect((await rows).sort()).toEqual([[2], "failed"].sort());
-    expect(base).toHaveBeenCalledTimes(3);
+    expect(await rows).toEqual([[2], [2], [2], [2]]);
+    // One gathered listing at 4 ms (after the last call), failed at 104 ms; one fallback begun then, not four.
+    expect(began).toEqual([4, 104]);
+    expect(Math.max(...calls)).toBeLessThanOrEqual(began[0]!);
+    expect(peak).toBe(1);
+  });
+
+  it("a failed gathered listing whose shared fallback also fails: the failure stands for every waiter", async () => {
+    const base = vi.fn(async (): Promise<number[]> => { await sleep(100); throw new Error("listing failed"); });
+    const pass = new ObservationPass({ gatherMaxWaitMs: 10_000 });
+    const seat = () => pass.participate(async () => { await sleep(1); return pass.lister(base)({ begunAfterCall: true }).then(r => r, () => "failed"); });
+    const rows = Promise.all([seat(), seat(), seat(), seat()]);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await rows).toEqual(["failed", "failed", "failed", "failed"]);
+    expect(base).toHaveBeenCalledTimes(2);
+  });
+
+  it("spread arrivals: one gathered listing at a time; a gather due while one runs stays open, later seats join it", async () => {
+    const began: number[] = [];
+    let concurrent = 0, peak = 0;
+    const base = vi.fn(async () => {
+      const at = Date.now(); began.push(at);
+      concurrent++; peak = Math.max(peak, concurrent);
+      try { await sleep(1600); return [at]; } finally { concurrent--; }
+    });
+    const pass = new ObservationPass({ gatherMaxWaitMs: 250 });
+    const asked: number[] = [];
+    // Seats ask 10, 400, 800 and 1200 ms in: every gap is wider than the 250 ms gather limit.
+    const seat = (d: number) => pass.participate(async () => { await sleep(d); asked.push(Date.now()); return pass.lister(base)({ begunAfterCall: true }); });
+    const rows = Promise.all([seat(10), seat(400), seat(800), seat(1200)]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    // The first gather releases at 260 ms; the second is due at 650 ms but waits for the first listing to end
+    // (1860 ms), gathering the seats asking at 800 and 1200 ms on the way.
+    expect(await rows).toEqual([[260], [1860], [1860], [1860]]);
+    expect(began).toEqual([260, 1860]);
+    expect(peak).toBe(1);
+    (await rows).forEach((r, i) => expect(asked[i]!).toBeLessThanOrEqual(r[0]!));
+  });
+
+  it("a non-participant is never held behind a gathered listing", async () => {
+    const { base, began } = counted(1000);
+    const pass = new ObservationPass({ gatherMaxWaitMs: 10_000 });
+    const seats = [1, 2].map(() => pass.participate(async () => { await sleep(1); return pass.lister(base)({ begunAfterCall: true }); }));
+    await vi.advanceTimersByTimeAsync(100);
+    const outside = pass.lister(base)({ begunAfterCall: true });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await Promise.all(seats)).toEqual([[1], [1]]);
+    expect(await outside).toEqual([100]);
+    expect(began).toEqual([1, 100]);
   });
 
   it("a first (non begun-after-call) listing is not gated", async () => {

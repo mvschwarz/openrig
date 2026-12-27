@@ -13,8 +13,9 @@
 //     limit can still be the next agent's first table; one still running can be joined only within the limit of its
 //     start. Only first tables reuse this way: ORDER still makes every agent's second listing start after its own
 //     first check began.
-//   - HONEST FAILURE: a failed listing is never reused and never counts as success. Each agent that was
-//     waiting on it falls back to its own read, and that read's failure is the agent's failure. "Failed" means
+//   - HONEST FAILURE: a failed listing is never reused and never counts as success. The agents that were waiting
+//     on it share ONE fallback read, begun after the failure (so after each of their calls), and that read's failure
+//     is each agent's failure. Agents with different fallbacks each run their own. "Failed" means
 //     the shared lister REJECTED: an empty array is a legitimate success and is never read as a failure, so the
 //     shared lister must reject on a failed enumeration (the lenient listers that return [] cannot be shared).
 //   - SCOPE: a pass belongs to one poll. The next poll builds a new pass, so it starts with a fresh listing.
@@ -25,6 +26,9 @@
 //     and one listing begins once every running participant is waiting there, has finished, or `gatherMaxWaitMs`
 //     has passed. Every waiter asked before that listing began, so it satisfies each one. Outside `participate`,
 //     the request begins its own listing at once.
+//   - ONE GATHERED LISTING AT A TIME per lister: a gather that is due while that lister's gathered listing (or the
+//     shared fallback after one failed) is still running stays open, so later arrivals join it, and its listing
+//     begins when the running one ends. Waiting behind a running listing is the accepted cost.
 // Listings are kept per underlying lister, because different listers return different rows.
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -63,6 +67,9 @@ interface Gather<Row> {
   listing: Promise<Listing<Row>>;
 }
 
+/** Ignores the outcome: used only to learn when a running read has ended. */
+const settled = (p: Promise<unknown>) => p.then(() => undefined, () => undefined);
+
 export class ObservationPass {
   private readonly freshnessMs: number;
   private readonly now: () => number;
@@ -70,6 +77,10 @@ export class ObservationPass {
   private readonly gatherMaxWaitMs: number;
   private readonly listings = new Map<Lister<never>, Listing<never>[]>();
   private readonly gathers = new Map<Lister<never>, Gather<never>>();
+  /** Per lister: the gathered listing, or the shared fallback after a failed one, still running. */
+  private readonly gatheredRunning = new Map<Lister<never>, Promise<void>>();
+  /** Per failed listing and fallback: the one fallback read its waiters share. */
+  private readonly sharedFallbacks = new WeakMap<Listing<never>, Map<Lister<never>, Promise<unknown[]>>>();
   private participants = 0;
 
   constructor(opts: ObservationPassOpts = {}) {
@@ -106,9 +117,9 @@ export class ObservationPass {
         lastDoneSeq = Math.max(lastDoneSeq, listing.doneSeq ?? ++this.seq);
         return rows;
       } catch {
-        // The shared listing failed: this agent reads for itself, and that read's own failure stands.
+        // The shared listing failed: its waiters share one read begun after the failure, and its failure stands.
         try {
-          return await fallback();
+          return await this.sharedFallback(base, listing, fallback);
         } finally {
           lastDoneSeq = ++this.seq;
         }
@@ -126,12 +137,19 @@ export class ObservationPass {
       const created: Gather<Row> = { waiting: 0, timer: null, release: () => {}, listing: undefined as unknown as Promise<Listing<Row>> };
       created.release = () => {
         if (this.gathers.get(base as Lister<never>) !== (created as Gather<never>)) return;
+        const running = this.gatheredRunning.get(base as Lister<never>);
+        // Due, but this lister's gathered read is still running: stay open (later arrivals join) and begin after it.
+        if (running) { void running.then(() => created.release()); return; }
         this.gathers.delete(base as Lister<never>);
         if (created.timer) clearTimeout(created.timer);
         release();
       };
       // Begun when released, so after every waiter's call: no earlier listing can satisfy this one.
-      created.listing = started.then(() => this.listingFor(base, this.seq));
+      created.listing = started.then(() => {
+        const listing = this.listingFor(base, this.seq);
+        this.occupy(base, listing.rows);
+        return listing;
+      });
       created.timer = setTimeout(created.release, this.gatherMaxWaitMs);
       this.gathers.set(base as Lister<never>, created as Gather<never>);
       gather = created;
@@ -139,6 +157,26 @@ export class ObservationPass {
     gather.waiting++;
     this.maybeRelease(gather as Gather<never>);
     return gather.listing;
+  }
+
+  /** Marks `read` as this lister's running gathered read until it ends. */
+  private occupy(base: Lister<never> | Lister<unknown>, read: Promise<unknown>): void {
+    const key = base as Lister<never>;
+    const done = settled(read).then(() => { if (this.gatheredRunning.get(key) === done) this.gatheredRunning.delete(key); });
+    this.gatheredRunning.set(key, done);
+  }
+
+  /** One fallback read per failed listing and fallback, begun after the failure, shared by that listing's waiters. */
+  private sharedFallback<Row>(base: Lister<Row>, failed: Listing<Row>, fallback: Lister<Row>): Promise<Row[]> {
+    let byFallback = this.sharedFallbacks.get(failed as Listing<never>);
+    if (!byFallback) this.sharedFallbacks.set(failed as Listing<never>, byFallback = new Map());
+    let read = byFallback.get(fallback as Lister<never>) as Promise<Row[]> | undefined;
+    if (!read) {
+      read = new Promise<Row[]>((resolve) => resolve(fallback()));
+      byFallback.set(fallback as Lister<never>, read as Promise<unknown[]>);
+      this.occupy(base, read);
+    }
+    return read;
   }
 
   private maybeRelease(gather: Gather<never>): void {
