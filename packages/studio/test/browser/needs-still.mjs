@@ -67,6 +67,13 @@ window.harness.run = async () => {
   data.conditionsRefreshing = false;
   await wait(NEEDS_POLL_MS + 1500);
   check("the team line going doesn't move it either", Math.abs(top(head("qitem-still-5")) - p0) <= 1, `${p0} -> ${top(head("qitem-still-5"))}`);
+  // The server checks the team again in the background (every 20-odd seconds on a busy team): once a read has finished checking, the
+  // "Still checking" line doesn't come back and go again on each one.
+  const lineNow = () => [...host().querySelectorAll(".nd-note")].some((n) => /Still checking/.test(n.textContent));
+  data.conditionsRefreshing = true;
+  await wait(NEEDS_POLL_MS + 1500);
+  check("a later background check doesn't bring the 'Still checking' line back", !lineNow(), lineNow() ? "shown again" : "");
+  data.conditionsRefreshing = false;
   // 2. Five answers by clicking, each on the card the person opened themselves.
   for (const n of [5, 6, 7, 8, 9]) {
     const id = `qitem-still-${n}`;

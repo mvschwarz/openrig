@@ -173,6 +173,9 @@ let carried = /** @type {{ layer: string, line: any } | null} */ (null);
 // each view last brought into view, so only a newly opened card scrolls.
 let stillAt = /** @type {any} */ (null);
 const openSeen = new Map();
+// The views whose team check a read has finished (viewKey -> when): after that, the server's own checks again in the background don't
+// bring "Still checking…" back on each read (it came and went every 20-odd seconds on a busy team).
+const teamChecked = new Map();
 // The card header a person just opened or closed, so a redraw gives it focus back (Enter on a dimmed card left focus
 // on the page body at ~0.5 s, and the next Tab started again from the top).
 let refocus = /** @type {string | null} */ (null);
@@ -1273,7 +1276,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Too little to filter: the cards alone (fewToFilter).
       const few = fewToFilter(d, r, F());
       sideDim(!!opened && shown.includes(opened));
-      const notices = [refMiss, r.layer === "current" && d.conditionsRefreshing === true && NWORDS.checkingTeam, d.canAnswer === false && d.answerWhy && items.length && ["current", "later"].includes(r.layer) && d.answerWhy, !["decided", "withdrawn"].includes(r.layer) && !statusHurt(d) && needsServedLine(d), d.unreadable && `${d.unreadable} waiting item${d.unreadable === 1 ? "" : "s"} couldn't be read.`, d.listBounded && "Showing the newest 1,000.", d.bounded && !d.window && "Showing your most recent answers.",
+      if (d.conditionsRefreshing !== true) teamChecked.set(d.viewKey, Date.now());
+      const checking = d.conditionsRefreshing === true && !(Date.now() - (teamChecked.get(d.viewKey) ?? -Infinity) < 30 * 60_000);
+      const notices = [refMiss, r.layer === "current" && checking && NWORDS.checkingTeam, d.canAnswer === false && d.answerWhy && items.length && ["current", "later"].includes(r.layer) && d.answerWhy, !["decided", "withdrawn"].includes(r.layer) && !statusHurt(d) && needsServedLine(d), d.unreadable && `${d.unreadable} waiting item${d.unreadable === 1 ? "" : "s"} couldn't be read.`, d.listBounded && "Showing the newest 1,000.", d.bounded && !d.window && "Showing your most recent answers.",
         r.layer === "fyi" && d.updatesWhy, r.layer === "fyi" && d.updatesPoolBounded && "Some older updates from this week may not be shown.", r.layer === "fyi" && d.updatesBounded && "Showing your newest 50 updates.", d.recordedUnread && `${d.recordedUnread} recorded answer${d.recordedUnread === 1 ? "" : "s"} couldn’t be read.`,
         // Decided's asks you answered for someone else: a failed or cut-short read is said, never silent.
         r.layer === "decided" && d.answeredForUnread && "Answers you gave for others couldn’t be read just now, so some may be missing.",
