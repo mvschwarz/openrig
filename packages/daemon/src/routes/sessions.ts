@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { NATIVE_SESSIONS_PAGE, nativeSessionsForNode, nativeSessionRecord } from "../domain/native-session-history.js";
+import { readSeatContext } from "../domain/seat-context.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { NodeLauncher } from "../domain/node-launcher.js";
@@ -282,6 +283,19 @@ nodesRoutes.get("/:logicalId/native-sessions", (c) => {
   return c.json({ nodeId: node.id, ...page });
 });
 
+// GET /api/rigs/:rigId/nodes/:logicalId/context
+// What this seat was told, in the order it meets it, each piece with where it came from (seat-context.ts). Read-only:
+// the launch record, the seat's guidance file as it is now, its skills and the pointers it is told to run.
+nodesRoutes.get("/:logicalId/context", (c) => {
+  const rigId = c.req.param("rigId")!;
+  const logicalId = c.req.param("logicalId")!;
+  const deps = getDeps(c);
+  if (!deps.rigRepo.getRig(rigId)) return c.json({ error: `Rig "${rigId}" not found. List rigs with: rig ps` }, 404);
+  const context = readSeatContext(deps.rigRepo.db, rigId, logicalId);
+  if (!context) return c.json({ error: `Node "${logicalId}" not found in rig "${rigId}". Check node IDs with: rig ps --nodes` }, 404);
+  return c.json(context);
+});
+
 nodesRoutes.get("/:logicalId", async (c) => {
   const rigId = c.req.param("rigId")!;
   const logicalId = c.req.param("logicalId")!;
@@ -495,7 +509,7 @@ nodesRoutes.post("/launch-subset", async (c) => {
   }
   const result = body.plan === true
     ? restoreOrchestrator.planNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, nonTargetMode: body.nonTargetMode })
-    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, namedSeats: true, ...(await resumeLaunchOpts(c)) });
   if (!result.ok) {
     return c.json({ ...result, ...ambiguity }, narrowLaunchErrorStatus(result.code));
   }

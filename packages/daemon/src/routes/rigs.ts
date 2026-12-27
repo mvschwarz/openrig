@@ -49,6 +49,7 @@ import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
 import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
 import { projectRigNodesPayload } from "./sessions.js";
+import { restoreRefusalNext } from "../domain/existing-rig-restore.js";
 
 export const rigsRoutes = new Hono();
 
@@ -675,7 +676,7 @@ rigsRoutes.post("/:id/up", async (c) => {
     const eligibility = assessCurrentStateRehydrateEligibility(repo.db, rig);
     if (!eligibility.ok) {
       return c.json({
-        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. Start fresh with: rig up <spec-path>`,
+        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${restoreRefusalNext(rig.rig.name, { noSnapshot: !staleSnapshot })}`,
         code: "no_snapshot",
         blockers: eligibility.blockers,
       }, 404);

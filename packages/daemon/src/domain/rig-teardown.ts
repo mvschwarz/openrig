@@ -10,6 +10,7 @@ import fs from "node:fs";
 import nodePath from "node:path";
 import { randomUUID } from "node:crypto";
 import { removeManagedBlocksFromFile } from "./managed-blocks.js";
+import { managedBlockBodyHash, managedBlockRecords } from "./managed-block-records.js";
 import { recordedGuidanceFile, seatGuidanceFile } from "./restore-guidance.js";
 import { cleanupOwnedClaudeCwd } from "./claude-owned-settings.js";
 import { stopTranscriptRotation } from "./transcript-rotation.js";
@@ -807,13 +808,22 @@ export class RigTeardownOrchestrator {
 
   private cleanupManagedGuidanceFile(targetPath: string, liveGuidanceTargets: ReadonlySet<string>, result: TeardownResult): void {
     if (liveGuidanceTargets.has(this.guidancePathKey(targetPath))) return;
-    // The seat-skills line's block is removed only while it still holds the line; a person's edit is kept and reported.
+    // The seat-skills line's block is removed only while it still holds the line; a person's edit is kept and reported. So is any
+    // other block a person edited since OpenRig wrote it (its write record differs), as starts keep it: down never takes a
+    // person's text away (a walk on a Linux test machine, 12-24: a hand-edited CULTURE.md block was gone after down and up). A record that
+    // can't be read is unknown, so that block is kept too; a block with no record is OpenRig's as before, and goes.
+    const records = managedBlockRecords(this.db);
+    const isEdited = (blockId: string, body: string): boolean => {
+      let recorded: string | undefined;
+      try { recorded = records.get(targetPath, blockId); } catch { return true; }
+      return recorded !== undefined && managedBlockBodyHash(body) !== recorded;
+    };
     const { keptEdited } = removeManagedBlocksFromFile({
       exists: (path) => fs.existsSync(path),
       readFile: (path) => fs.readFileSync(path, "utf-8"),
       writeFile: (path, content) => fs.writeFileSync(path, content, "utf-8"),
       deleteFile: (path) => fs.unlinkSync(path),
-    }, targetPath, { [SEAT_SKILLS_BOOTSTRAP_BLOCK_ID]: SEAT_SKILLS_BOOTSTRAP_LINE });
+    }, targetPath, { [SEAT_SKILLS_BOOTSTRAP_BLOCK_ID]: SEAT_SKILLS_BOOTSTRAP_LINE }, isEdited);
     for (const id of keptEdited) {
       const entry = `${targetPath}: ${id}`;
       if (!result.keptGuidance?.includes(entry)) (result.keptGuidance ??= []).push(entry);

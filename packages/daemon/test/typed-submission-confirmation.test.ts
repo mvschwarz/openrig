@@ -22,6 +22,10 @@ const CODEX_0171_HINT_TYPED = "                                                 
 // A seven-line message in OpenRig's envelope, as the #14 reports sent: Claude draws it as one collapsed label.
 const ENVELOPE = ["From: dev-lead@my-rig", "To: dev-impl@my-rig", "---", "line one of the message", "line two", "line three",
   "Reply with the single word DELTA.", "---", "↩ Reply: rig send dev-lead@my-rig \"...\""].join("\n");
+// A later send takes OpenRig's own leftover only from its text drawn in full, never from a collapsed label: Claude draws a
+// one-line message in full, and Codex draws the envelope in full. The cells where the next send submits a leftover use these.
+const SHORT = "Reply with the single word GAMMA.";
+const drawnInFull = (runtime: string) => runtime === "codex" ? ENVELOPE : SHORT;
 
 type Seat = {
   runtime?: string;
@@ -154,15 +158,18 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(s.calls).toEqual(["paste:From: dev-lead@my-rig", "enter", "enter", "enter"]);
     expect(result).toMatchObject({ ok: true, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed" });
     expect(result.warning).toContain("OpenRig couldn't confirm 'dev-impl@my-rig' took this message: the message is still in its input box, unsent");
-    expect(result.warning).toContain("The next message OpenRig types to this seat submits it first");
+    // It shows only as its collapsed label, which a later send never takes for OpenRig's: no promise that one will submit it.
+    expect(result.warning).toContain("It shows only as a collapsed paste label, which a later send can't tell from a person's own paste, so OpenRig won't submit it by itself: press Enter in that pane.");
+    expect(result.warning).not.toContain("The next message OpenRig types to this seat submits it first");
   });
 
   it("under transport.draft_delivery refuse, the next send submits OpenRig's own leftover first, then delivers", async () => {
     const s = seat({ lost: 3 });
-    const first = await send(s, ENVELOPE, undefined, () => false);
+    const first = await send(s, SHORT, undefined, () => false);
     expect(first).toMatchObject({ submission: "unconfirmed" });
+    expect(first.warning).toContain("The next message OpenRig types to this seat submits it first");
     const second = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([SHORT, "Reply with the single word EPSILON."]);
     expect(s.calls.slice(4)).toEqual(["enter", "paste:Reply with the single word EPSILON.", "enter"]);
     expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true, submission: "reported" });
     expect(second.warning).toContain("OpenRig first submitted its own earlier message");
@@ -170,9 +177,9 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
 
   it("in the default deliver mode, OpenRig's own leftover is submitted first rather than joined", async () => {
     const s = seat({ lost: 3 });
-    await send(s, ENVELOPE, undefined, () => true);
+    await send(s, SHORT, undefined, () => true);
     const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([SHORT, "Reply with the single word EPSILON."]);
     expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true });
     expect(second.warning ?? "").not.toContain("transport.draft_delivery is deliver");
   });
@@ -300,41 +307,41 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
   });
   it("a lost Enter while submitting OpenRig's leftover uses the same confirmation and bounded retries", async () => {
     const s = seat({ lost: 4 });
-    expect(await send(s, ENVELOPE, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
+    expect(await send(s, SHORT, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
     const second = await send(s, "Reply with RECOVERY.", undefined, () => false);
     expect(second).toMatchObject({ ok: true, submission: "reported", ownPasteSubmitted: true });
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with RECOVERY."]);
+    expect(s.submitted).toEqual([SHORT, "Reply with RECOVERY."]);
     expect(s.state.pastes).toBe(2);
   });
 
   it("an unconfirmed recovery keeps OpenRig's leftover attributed for the following send", async () => {
     const s = seat({ lost: 6 });
-    await send(s, ENVELOPE, undefined, () => false);
+    await send(s, SHORT, undefined, () => false);
     expect(await send(s, "Not yet typed.", undefined, () => false)).toMatchObject({ ok: false, sent: false });
     expect(s.submitted).toEqual([]);
     const third = await send(s, "Reply with RECOVERED.", undefined, () => false);
     expect(third).toMatchObject({ ok: true, submission: "reported", ownPasteSubmitted: true });
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with RECOVERED."]);
+    expect(s.submitted).toEqual([SHORT, "Reply with RECOVERED."]);
     expect(s.state.pastes).toBe(2);
   });
 
   it("a send that preserves the input box never submits OpenRig's leftover: it refuses before any key, as before, and the leftover stays OpenRig's", async () => {
     const s = seat({ lost: 3 });
-    expect(await send(s, ENVELOPE)).toMatchObject({ submission: "unconfirmed" });
+    expect(await send(s, SHORT)).toMatchObject({ submission: "unconfirmed" });
     const readiness = draftAtPrompt(s);
     const held = await send(s, "Managed input.", { preserveInput: true });
     expect(s.calls.slice(4)).toEqual([]);
     expect(s.submitted).toEqual([]);
     expect(held).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
     expect(await send(s, "Reply with AFTER.")).toMatchObject({ ok: true, ownPasteSubmitted: true });
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with AFTER."]);
+    expect(s.submitted).toEqual([SHORT, "Reply with AFTER."]);
     readiness.mockRestore();
   });
 
   for (const path of ["the input-box read", "the readiness check"] as const) {
     it(`a caller that cancels while OpenRig reads its leftover (${path}) gets no Enter on it: the send ends cancelled, and the leftover stays OpenRig's`, async () => {
       const s = seat({ lost: 3 });
-      await send(s, ENVELOPE);
+      await send(s, SHORT);
       const readiness = path === "the readiness check" ? draftAtPrompt(s) : null;
       const caller = new AbortController();
       s.at.capture = (lines) => { if (lines === 200) caller.abort(); };
@@ -344,18 +351,18 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
       s.at.capture = undefined;
       readiness?.mockRestore();
       expect(await send(s, "Reply with AFTER.")).toMatchObject({ ok: true, ownPasteSubmitted: true });
-      expect(s.submitted).toEqual([ENVELOPE, "Reply with AFTER."]);
+      expect(s.submitted).toEqual([SHORT, "Reply with AFTER."]);
     });
   }
 
   it("a caller that cancels just after OpenRig's leftover went in is told so: this message isn't typed, and the result says the earlier one was submitted", async () => {
     const s = seat({ lost: 3 });
-    await send(s, ENVELOPE);
+    await send(s, SHORT);
     const caller = new AbortController();
     s.at.enter = () => caller.abort();
     const cancelled = await send(s, "Reply with LATER.", { signal: caller.signal });
     expect(s.calls.slice(4)).toEqual(["enter"]);
-    expect(s.submitted).toEqual([ENVELOPE]);
+    expect(s.submitted).toEqual([SHORT]);
     expect(cancelled).toMatchObject({ ok: false, reason: "caller_cancelled", sent: false, ownPasteSubmitted: true });
     expect(cancelled.error).toContain("OpenRig had already submitted its own earlier message");
     expect(cancelled.error).not.toContain("Nothing was typed");
@@ -363,7 +370,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
 
   it("a cancel that lands while the adapter still checks before the leftover's Enter writes nothing, and the leftover stays OpenRig's", async () => {
     const s = seat({ lost: 3 });
-    await send(s, ENVELOPE);
+    await send(s, SHORT);
     const caller = new AbortController();
     // Past the transport's own read of the cancellation, inside the adapter's awaited checks: the caller cancels there.
     s.at.adapterCheck = async () => { caller.abort(); };
@@ -373,12 +380,12 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(cancelled.error).toContain("before any input started");
     s.at.adapterCheck = undefined;
     expect(await send(s, "Reply with AFTER.")).toMatchObject({ ok: true, ownPasteSubmitted: true });
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with AFTER."]);
+    expect(s.submitted).toEqual([SHORT, "Reply with AFTER."]);
   });
 
   it("a cancel after the leftover's first Enter stops its retries, and the result says Enter was pressed without confirmation", async () => {
     const s = seat({ lost: 3 });
-    await send(s, ENVELOPE);
+    await send(s, SHORT);
     s.state.lost = 1; // the leftover's own Enter is lost too
     const caller = new AbortController();
     s.at.enter = () => caller.abort();
@@ -467,10 +474,11 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
   });
 
 
-  it("Codex: a long leftover whose Enter the typing guard refuses gets no Enter, and the next message isn't typed", async () => {
+  it("Codex: a long leftover whose Enter the typing guard refuses gets no Enter, and under refuse the next message isn't typed", async () => {
     // With the guard's input check on, a paste Codex would collapse is declined before it is pasted (draft-aware-delivery
     // test: "retains a raw-fitting 1200-code-point envelope before Codex collapses it into an unowned label"). A label left
-    // by a send made with the check off is not the guard's to press: its refusal before the key stops the Enter.
+    // by a send made with the check off is not the guard's to press: its refusal before the key stops the Enter. A later
+    // send no longer tries one at all (a label is never its Enter authority); under deliver the next message joins it.
     const s = seat({ runtime: "codex", lost: 3 });
     const text = "x".repeat(1001);
     const label = "[Pasted Content 1001 chars]";
@@ -488,7 +496,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     // The input check is turned on now: the guard refuses an Enter onto a Codex label before the key, as it does in the adapter.
     s.at.adapterCheck = async () => { throw Object.assign(new Error("The input no longer contains only this delivery's staged text. Enter was not sent."), { code: "draft_input_changed" }); };
     const enters = s.calls.filter((call) => call === "enter").length;
-    const second = await send(s, "Reply with the single word EPSILON.");
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
     expect(s.calls.filter((call) => call === "enter")).toHaveLength(enters);
     expect(s.submitted).toEqual([]);
     expect(s.state.pastes).toBe(1);
@@ -499,7 +507,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     // The confirmation's last look saw the message still staged; the one more look after it fails. That adds no evidence,
     // so the next message isn't typed onto it, and the earlier message stays OpenRig's for the send after.
     const s = seat({ runtime, lost: 6 });
-    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    expect(await send(s, drawnInFull(runtime), undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
     const t = s.transport as never as { confirmTypedSubmission: (input: unknown) => Promise<{ state: string; staged?: boolean }> };
     const confirm = t.confirmTypedSubmission.bind(s.transport);
     let failNext = false;
@@ -523,7 +531,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     spy.mockRestore();
     capture.mockImplementation(original);
     const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([drawnInFull(runtime), "Reply with the single word EPSILON."]);
     expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
   });
 
@@ -533,7 +541,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     // The confirmation's first look sees the message still staged; the check before its next Enter can't read the box, and
     // nor can the look after. Neither is evidence the text changed, so no Enter goes onto it and the next message waits.
     const s = seat({ runtime, lost: 4 });
-    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    expect(await send(s, drawnInFull(runtime), undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
     const capture = vi.mocked(s.tmux.capturePaneContent);
     const original = capture.getMockImplementation()!;
     let phase = 0;
@@ -555,7 +563,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     s.at.enter = undefined;
     capture.mockImplementation(original);
     const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([drawnInFull(runtime), "Reply with the single word EPSILON."]);
     expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
   });
 
@@ -563,7 +571,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     // The first look of this send sees the message staged; the check inside the Enter guard can't read the box. Before, that
     // counted as changed text: the attribution was dropped and, under deliver, the next message joined the earlier one.
     const s = seat({ runtime, lost: 3 });
-    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    expect(await send(s, drawnInFull(runtime), undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
     const t = s.transport as never as { ownTypedText: (...args: unknown[]) => Promise<string> };
     const own = t.ownTypedText.bind(s.transport);
     let looks = 0;
@@ -577,13 +585,13 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
     spy.mockRestore();
     const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([drawnInFull(runtime), "Reply with the single word EPSILON."]);
     expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
   });
 
   it.each(["codex", "claude-code"])("%s: after an Enter on the leftover that didn't go through, a look that can't read the box keeps the stop under deliver", async (runtime) => {
     const s = seat({ runtime, lost: 3 });
-    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    expect(await send(s, drawnInFull(runtime), undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
     const capture = vi.mocked(s.tmux.capturePaneContent);
     const original = capture.getMockImplementation()!;
     let failNext = false;
@@ -602,21 +610,100 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     s.at.adapterCheck = undefined;
     capture.mockImplementation(original);
     const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([drawnInFull(runtime), "Reply with the single word EPSILON."]);
     expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
   });
 
   it.each(["codex", "claude-code"])("%s: a still-staged owned message never absorbs the next send after retry exhaustion", async (runtime) => {
     const s = seat({ runtime, lost: 6 });
-    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    expect(await send(s, drawnInFull(runtime), undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
     const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
     expect(s.submitted, JSON.stringify({ runtime, calls: s.calls, submitted: s.submitted, actual: second })).toEqual([]);
     expect(s.state.pastes).toBe(1);
     expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
     expect(second.error).toContain("earlier message");
     const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
-    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([drawnInFull(runtime), "Reply with the single word EPSILON."]);
     expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  // A later send takes no collapsed label for OpenRig's leftover, as the draft-aware guard's later delivery takes none. The
+  // label could be a person's own paste of the same size, made at the seat's terminal, and tmux lists only the clients
+  // attached now: someone who attached, pasted and detached between two of OpenRig's sends leaves no sign, so "no writable
+  // client active since the paste" can't be told from "no client attached". Only text drawn in full is OpenRig's then.
+  it("with no terminal client attached, OpenRig's own leftover shown only as its label gets no Enter: under refuse the send is held, saying why, while it stands", async () => {
+    const s = seat({ lost: 3 });
+    expect(await send(s, ENVELOPE, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
+    expect(s.state.label).toBe("[Pasted text #1 +8 lines]");
+    const held = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
+    expect(s.calls.slice(4)).toEqual([]);
+    expect(s.submitted).toEqual([]);
+    expect(held).toMatchObject({ ok: false, reason: "target_needs_input", sent: false, inputPhase: "not_reached" });
+    // The refusal shape a queue wake keeps as its result and tries again once the prompt clears ("Refused: … interactive prompt").
+    expect(held.error).toMatch(/^Refused: 'dev-impl@my-rig' is at an interactive prompt \(prompt_draft\)/);
+    expect(held.error).toContain("The input box shows only a collapsed paste label the size of OpenRig's own earlier message, unsubmitted there since 20");
+    expect(held.error).toContain("tmux lists only the terminal clients attached now, so someone who pasted and then detached leaves no sign. So OpenRig pressed no Enter on it.");
+    expect(held.error).toContain("See it with: rig capture dev-impl@my-rig.");
+    // Kept, not dropped: the next send says the same.
+    const again = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
+    expect(again.error).toContain("collapsed paste label the size of OpenRig's own earlier message");
+    expect(s.calls.slice(4)).toEqual([]);
+    // Cleared at the seat: the record ends and the next message goes through.
+    s.state.composer = ""; s.state.label = "";
+    const after = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
+    expect(after).toMatchObject({ ok: true, submission: "reported" });
+    expect(after.ownPasteSubmitted).toBeUndefined();
+    expect(s.submitted).toEqual(["Reply with the single word EPSILON."]);
+  });
+
+  it("a person's own paste of the same size, made at the terminal by someone who then detached, gets no Enter from the next send", async () => {
+    const s = seat({ lost: 3 });
+    expect(await send(s, ENVELOPE, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
+    // Between two of OpenRig's sends a person attaches, clears OpenRig's message, pastes nine lines of their own and detaches.
+    // No send reads the box meanwhile, so by the next one tmux lists no client at all.
+    const theirs = ["Notes for the release", "one", "two", "three", "four", "five", "six", "seven", "eight"].join("\n");
+    s.state.composer = theirs; s.state.label = "[Pasted text #2 +8 lines]";
+    const next = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
+    expect(s.calls.slice(4)).toEqual([]);
+    expect(s.submitted).toEqual([]);
+    expect(s.state.composer).toBe(theirs);
+    expect(next).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(next.error).toContain("OpenRig can't show the label is that message and not a person's own paste");
+  });
+
+  it("in the default deliver mode, the next message joins such a label rather than OpenRig pressing Enter on it alone, and says why", async () => {
+    const s = seat({ lost: 3 });
+    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    const next = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.calls.slice(4)).toEqual(["paste:Reply with the single word EPSILON.", "enter"]);
+    expect(s.submitted).toEqual([`${ENVELOPE}Reply with the single word EPSILON.`]);
+    expect(next).toMatchObject({ ok: true });
+    expect(next.ownPasteSubmitted).toBeUndefined();
+    expect(next.warning).toContain("transport.draft_delivery is deliver");
+    expect(next.warning).toContain("So OpenRig didn't submit it by itself first; this message joined it.");
+  });
+
+  it("Codex: a later send takes no [Pasted Content …] label for OpenRig's leftover either: under refuse it's held, saying why", async () => {
+    const s = seat({ runtime: "codex", lost: 3 });
+    const text = "x".repeat(1001);
+    const label = "[Pasted Content 1001 chars]";
+    const capture = vi.mocked(s.tmux.capturePaneContent);
+    const original = capture.getMockImplementation()!;
+    capture.mockImplementation(async (...args) => {
+      const pane = await original(...args);
+      if (!s.state.composer) return pane;
+      const rows = s.state.composer.split("\n").map((row, i) => (i ? "  " : "› ") + row).join("\n");
+      return pane.replace(rows, "› " + label);
+    });
+    s.tmux.getPaneCursorPosition = async () => ({ x: 2 + (s.state.composer ? label.length : 0), y: 2, width: 80, height: 24 });
+    expect(await send(s, text, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
+    const enters = s.calls.filter((call) => call === "enter").length;
+    const held = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
+    expect(s.calls.filter((call) => call === "enter")).toHaveLength(enters);
+    expect(s.submitted).toEqual([]);
+    expect(s.state.pastes).toBe(1);
+    expect(held).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(held.error).toContain("collapsed paste label the size of OpenRig's own earlier message");
   });
 
 });

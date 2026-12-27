@@ -4,3 +4,8 @@ export function withUrgentLine(text: string, by: string): string {
   const line = `Urgent (marked by ${by}):`;
   return text.includes(line) ? text : `${line}\n${text}`;
 }
+
+/** Who marked a body urgent, read from the line withUrgentLine gave it; null when it carries none. */
+export function urgentLineBy(text: string): string | null {
+  return /Urgent \(marked by ([^)\n]+)\):/.exec(text)?.[1] ?? null;
+}
