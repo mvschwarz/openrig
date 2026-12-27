@@ -149,6 +149,16 @@ describe("pointSeatRigLinks: a home's seat rig links follow the daemon's CLI", (
     expect(readlinkSync(path.join(folder, "rig"))).toBe(f.oldCli);
   });
 
+  it("leaves a record it can't read as it is, so no entry in it is lost, and names the link that needed one", () => {
+    const f = fixture();
+    const folder = f.launchFolder(f.oldCli);
+    writeFileSync(seatRigLinksRecordPath(f.home), "{ not a record");
+    expect(pointSeatRigLinks(f.home, f.newCli)).toEqual([{ folder, outcome: "failed",
+      why: expect.stringMatching(/^the record of links OpenRig points can't be read \(.+\), so it was left as it is$/) }]);
+    expect(readFileSync(seatRigLinksRecordPath(f.home), "utf8")).toBe("{ not a record");
+    expect(readlinkSync(path.join(folder, "rig"))).toBe(f.oldCli);
+  });
+
   it("reports a link it couldn't point and leaves it as it was", () => {
     const f = fixture();
     const folder = f.launchFolder(f.oldCli);

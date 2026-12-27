@@ -81,13 +81,20 @@ export function ownedSeatRigLink(folder: string, pointed: Readonly<Record<string
 
 /** The folders OpenRig pointed elsewhere, from the home's record; empty when there's none or it can't be read (those links
  *  then read as changed by something else, and are left as they are). */
-function readPointed(home: string, ops: SeatRigLinkOps): Record<string, string> {
+/** Where OpenRig pointed links, from its record. `unreadable` says why a record that exists can't be used: it's then left
+ *  as it is, so no entry in it is lost, and the links it names read as someone else's until it can be read. */
+function readPointed(home: string, ops: SeatRigLinkOps): { pointed: Record<string, string>; unreadable?: string } {
+  let text: string;
+  try { text = ops.readFile(seatRigLinksRecordPath(home)); }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { pointed: {} } : { pointed: {}, unreadable: (error as Error).message };
+  }
   try {
-    const record = JSON.parse(ops.readFile(seatRigLinksRecordPath(home))) as { version?: unknown; pointed?: unknown };
-    if (record?.version !== 1 || !record.pointed || typeof record.pointed !== "object") return {};
-    return Object.fromEntries(Object.entries(record.pointed as Record<string, unknown>)
-      .filter((entry): entry is [string, string] => FOLDER_NAME.test(entry[0]) && typeof entry[1] === "string"));
-  } catch { return {}; }
+    const record = JSON.parse(text) as { version?: unknown; pointed?: unknown };
+    if (record?.version !== 1 || !record.pointed || typeof record.pointed !== "object") return { pointed: {}, unreadable: "it isn't a record OpenRig wrote" };
+    return { pointed: Object.fromEntries(Object.entries(record.pointed as Record<string, unknown>)
+      .filter((entry): entry is [string, string] => FOLDER_NAME.test(entry[0]) && typeof entry[1] === "string")) };
+  } catch (error) { return { pointed: {}, unreadable: (error as Error).message }; }
 }
 
 /** A unique name beside `seat-bin` for a link or record being made, then renamed into place. */
@@ -112,7 +119,7 @@ export function pointSeatRigLinks(home: string, cli: string,
     const only = path.resolve(opts.only);
     names = names.filter((name) => path.join(root, name) === only);
   }
-  const pointed = readPointed(home, ops);
+  const { pointed, unreadable } = readPointed(home, ops);
   const results: SeatRigLinkResult[] = [];
   const toPoint: Array<{ folder: string; name: string; from: string }> = [];
   for (const name of names) {
@@ -132,22 +139,22 @@ export function pointSeatRigLinks(home: string, cli: string,
       if (sha256(cli) === name) delete next[name];
       else next[name] = cli;
     }
-    let recorded = true;
-    let recordError = "";
-    if (JSON.stringify(next) !== JSON.stringify(pointed)) {
+    // Why a link that needs an entry in the record isn't pointed, when the record can't take one.
+    let recordProblem: string | undefined;
+    if (unreadable) recordProblem = `the record of links OpenRig points can't be read (${unreadable}), so it was left as it is`;
+    else if (JSON.stringify(next) !== JSON.stringify(pointed)) {
       const scratch = scratchPath(home, "seat-bin-links");
       try {
         ops.writeFile(scratch, `${JSON.stringify({ version: 1, pointed: next }, null, 2)}\n`);
         ops.rename(scratch, seatRigLinksRecordPath(home));
       } catch (error) {
-        recorded = false;
-        recordError = (error as Error).message;
+        recordProblem = `the record of links OpenRig points couldn't be written (${(error as Error).message})`;
         try { ops.unlink(scratch); } catch { /* never made */ }
       }
     }
     for (const { folder, name, from } of toPoint) {
-      if (!recorded && sha256(cli) !== name) {
-        results.push({ folder, outcome: "failed", why: `the record of links OpenRig points couldn't be written (${recordError})` });
+      if (recordProblem && sha256(cli) !== name) {
+        results.push({ folder, outcome: "failed", why: recordProblem });
         continue;
       }
       const link = path.join(folder, "rig");
@@ -178,7 +185,7 @@ export function listSeatRigLinks(home: string, opts: { ops?: SeatRigLinkOps; pla
   const root = path.join(home, "run", "seat-bin");
   let names: string[];
   try { names = ops.readdir(root).sort(); } catch { return []; }
-  const pointed = readPointed(home, ops);
+  const { pointed } = readPointed(home, ops);
   return names.flatMap((name) => {
     const folder = path.join(root, name);
     try { if (!ops.lstat(folder).isDirectory()) return []; } catch { return []; }
