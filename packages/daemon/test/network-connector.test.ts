@@ -27,7 +27,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { checkNetworkInbound, closedOnHubWords, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
@@ -2078,6 +2078,60 @@ describe("network connector", () => {
     await pass(b.id);
     expect(hub.items.get("hub-late")!.notes).toEqual([closeNote]);
     expect(hub.closes).toBe(1);
+  });
+
+  describe("work whose hub item closed on the hub first (its sender canceled it, or the network closed it) ends here too", () => {
+    const HUB_CLOSE = "Closed: its sender withdrew it.";
+    const closeOnHub = (id: string) => Object.assign(hub.items.get(id)!, { state: "done", closureReason: "canceled", resolution: HUB_CLOSE });
+
+    it("pending here: closed as canceled with the hub's words, its receipt settled as closed on the hub, and nothing written to the hub", async () => {
+      const b = bind();
+      hub.add("hub-gone");
+      await pass(b.id);
+      const local = runs("hub-gone")[0]!;
+      closeOnHub("hub-gone");
+      const before = hub.closes;
+      const r = await pass(b.id);
+      expect(r).toMatchObject({ closedOnHub: 1 });
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "canceled", resolution: closedOnHubWords(HUB_CLOSE) });
+      expect(closedOnHubWords(HUB_CLOSE)).toBe(`Closed on the network before it was answered (${HUB_CLOSE}). Nothing sent for it now reaches the requester.`);
+      expect(networkClosedElsewhere(db, b.id)).toEqual([{ hubItem: "hub-gone", localItem: local.qitemId, note: closedOnHubWords(HUB_CLOSE) }]);
+      expect(hub.closes).toBe(before);
+      await pass(b.id);
+      expect(hub.closes).toBe(before);
+    });
+
+    it("claimed and being worked here: the same, so the seat's answer doesn't go into nothing", async () => {
+      const b = bind();
+      hub.add("hub-gone-claimed");
+      await pass(b.id);
+      const local = runs("hub-gone-claimed")[0]!;
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      await pass(b.id);
+      closeOnHub("hub-gone-claimed");
+      await pass(b.id);
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+    });
+
+    it("an item still held on the hub is never read for it, and a failed read changes nothing", async () => {
+      const b = bind();
+      hub.add("hub-held-still");
+      await pass(b.id);
+      const local = runs("hub-held-still")[0]!;
+      const shows: string[] = [];
+      hub.duringShow = (id: string) => { shows.push(id); };
+      await pass(b.id);
+      expect(shows).not.toContain("hub-held-still");
+      expect(repo.getById(local.qitemId)!.state).toBe("pending");
+      // The hub item is no longer listed as held, but its read fails: the local work stays as it is.
+      hub.items.get("hub-held-still")!.state = "done";
+      hub.duringShow = () => { throw new HubError("unavailable", "The hub couldn't be reached: socket hang up"); };
+      await pass(b.id);
+      expect(repo.getById(local.qitemId)!.state).toBe("pending");
+      hub.duringShow = null;
+      await pass(b.id);
+      expect(repo.getById(local.qitemId)!.state).toBe("done");
+    });
   });
 
   it("an item picked up here before its queued note went out gets the pickup note, never \"Not picked up yet\"", async () => {

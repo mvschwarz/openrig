@@ -121,6 +121,8 @@ export interface NetworkPassResult {
   unknown: number;
   /** The hub's stuck-sweep findings about items this binding holds, answered from the local item, never taken as work. */
   findingsAnswered: number;
+  /** Local work ended because its hub item closed on the hub first (canceled by its sender, or by the network). */
+  closedOnHub?: number;
   /** Why the pass stopped early, if it did. `revoked` ended the binding; `no_session` left the hub's items pending;
    *  `local` is a failure here, not the hub's. */
   error?: HubError["kind"] | "credential" | "no_session" | "http_not_allowed" | "local" | "credential_changed" | "hub_ids" | "held";
@@ -186,6 +188,48 @@ function currentSession(db: Database.Database, nodeId: string): string | null {
 interface Receipt {
   local_qitem_id: string; binding_id: string; hub_qitem_id: string; queued_sent_at: string | null; pickup_sent_at: string | null;
   settled_at: string | null; outcome: string | null;
+}
+
+/** How many items closedOnHub reads in one pass, at most. */
+const CLOSED_ON_HUB_READS = 20;
+/** The words a local item closed because its hub item closed first carries: the hub's own closing words, then what it means. */
+export const closedOnHubWords = (hubWords: string): string =>
+  `Closed on the network before it was answered${hubWords ? ` (${hubWords})` : ""}. Nothing sent for it now reaches the requester.`;
+
+/**
+ * Work taken here whose hub item closed on the hub first (its sender canceled it, or the network closed it, say when the chat
+ * workspace it came from was disconnected) ends here too, so the seat doesn't answer into nothing. Only items whose local work is still open and that no
+ * longer read as held in a list read in full are checked, each by one read of its hub item; only one that reads closed ends. The
+ * local item (the end of its hand-on chain) closes as canceled with the hub's closing words, and its receipt settles as closed on
+ * the hub, which status shows (networkClosedElsewhere). A failed read changes nothing; it's read again on the next pass.
+ */
+async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, heldNow: Set<string>, live: () => boolean): Promise<number> {
+  const rows = deps.db.prepare(`SELECT r.hub_qitem_id, r.local_qitem_id FROM network_receipts r JOIN queue_items q ON q.qitem_id = r.local_qitem_id
+      WHERE r.binding_id = ? AND r.settled_at IS NULL AND r.outcome IS NULL AND q.state IN ('pending', 'in-progress', 'blocked', 'handed-off')
+      ORDER BY COALESCE(r.checked_at, ''), r.created_at`).all(binding.id) as Array<{ hub_qitem_id: string; local_qitem_id: string }>;
+  let ended = 0, reads = 0;
+  for (const row of rows) {
+    if (heldNow.has(row.hub_qitem_id)) continue;
+    if (reads >= CLOSED_ON_HUB_READS || !live()) break;
+    const local = deps.queueRepo.getById(row.local_qitem_id);
+    const end = local ? (local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local) : null;
+    if (!end || FINAL.has(end.state)) continue;
+    reads++;
+    let shown: HubItem;
+    try { shown = await hub.show(row.hub_qitem_id); } catch (error) {
+      if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+      continue;
+    }
+    if (!HUB_CLOSED.has(shown.state)) continue;
+    const hubWords = String(shown.resolution ?? "").split("\n")[0]!.trim().slice(0, 300);
+    const words = closedOnHubWords(hubWords);
+    deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, state: "done", closureReason: "canceled", resolution: words, transitionNote: words });
+    deps.db.prepare("UPDATE network_receipts SET settled_at = ?, outcome = 'closed_on_hub', last_error = ? WHERE local_qitem_id = ?")
+      .run(new Date().toISOString(), words, row.local_qitem_id);
+    deps.log?.(`network ${binding.id}: hub item ${row.hub_qitem_id} was closed on the hub (${shown.state}) before ${end.qitemId} was answered; ${end.qitemId} is closed as canceled`);
+    ended++;
+  }
+  return ended;
 }
 
 /** The states a local item ends in. A handed-off local item ends at its successor, which is followed. */
@@ -362,15 +406,23 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     if (destination && inbound && connection) {
       // What this participant already holds (claimed before a restart, or through an earlier binding) comes first.
       const heldStates = requesterQuestions ? ["in-progress", "blocked"] as const : ["in-progress"] as const;
+      // The hub items this participant still holds, read in full (no list at its cap, none cut short): an item taken here whose
+      // local work is open but which no longer reads as held was closed on the hub meanwhile (closedOnHub, below).
+      const heldNow = new Set<string>();
+      let heldRead = true;
       for (const state of heldStates) {
-        if (!taking()) break;
-        for (const held of await hub.listOwned(state, PAGE * MAX_PAGES)) {
-          if (!taking()) break;
+        if (!taking()) { heldRead = false; break; }
+        const listed = await hub.listOwned(state, PAGE * MAX_PAGES);
+        if (listed.length >= PAGE * MAX_PAGES) heldRead = false;
+        for (const held of listed) heldNow.add(held.qitemId);
+        for (const held of listed) {
+          if (!taking()) { heldRead = false; break; }
           if (!own(held)) continue;
           if (await answerFinding(deps, binding, hub, held, live)) result.findingsAnswered++;
           else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions, takesFiles)) result.taken++;
         }
       }
+      if (heldRead && live()) result.closedOnHub = await closedOnHub(deps, binding, hub, heldNow, live);
       // New work, a page at a time: a claim moves an item out of pending, so each page is new items.
       for (let page = 0; page < MAX_PAGES && taking(); page++) {
         const pending = await hub.listOwned("pending", PAGE);
