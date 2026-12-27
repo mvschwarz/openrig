@@ -16,8 +16,10 @@ SKILL.md step 2 has the command and the fallback. This file has where the view o
   - **In Terminal or Ghostty:** a new tab or window the size of theirs, unless `terminal.macos_app` names another app.
   - **From Claude Desktop, iTerm or VS Code on a Mac:** with `terminal.macos_app` unset, a new Ghostty window when
     supported, otherwise Terminal. Set `rig config set terminal.macos_app iterm2` (or `ghostty` / `terminal`) to open
-    that app instead; an explicit choice wins over Ghostty detection. Only here, tell the person before running it that
-    **Allow is fine** if macOS asks to control that app.
+    that app instead; an explicit choice wins over Ghostty detection.
+  - **Whenever the app that opens is not the one you run in** (the cases above, or Terminal or Ghostty with
+    `terminal.macos_app` naming another app), tell the person before running it that **Allow is fine** if macOS asks to
+    control that app.
     `echo $TERM_PROGRAM $__CFBundleIdentifier $REX_BLOCK` tells you where you run. `herdr`, `rex`, `Apple_Terminal` or
     `ghostty`, or `tmux` with `com.apple.Terminal`, `com.mitchellh.ghostty` or a `REX_BLOCK` value, mean no macOS
     prompt when the chosen app is that host, so don't mention one. `tmux` with anything else (iTerm, VS Code) can prompt,
