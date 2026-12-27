@@ -2738,7 +2738,7 @@ export class SessionTransport {
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
    *  draft. Process memory only: after a daemon restart, such text is unattributed. */
   private readonly ownLeftovers = new Map<string, { occupant: string | null; text: string; pastedAt: number }>();
-  /** Own-paste drops waiting for their seat to resolve, by seat name: the paste time they drop up to. */
+  /** Own-paste drops whose caller's cleanup hasn't ended, by seat name: the paste time they drop up to. */
   private readonly pendingOwnDrops = new Map<string, number>();
   // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
@@ -5325,9 +5325,10 @@ export class SessionTransport {
    *  False when the seat's node couldn't be read, from the seat's record or the delivery guard: nothing was dropped, and
    *  the caller keeps the cleanup to retry. */
   forgetOwnLeftover(sessionName: string): boolean {
-    // The drop is pending from the first call, bounded by its time: it applies whenever the seat next resolves, here or in
-    // any later operation (getSessionMeta; the guard's own lookups), before a send can use the record, and a paste made
-    // after this call keeps its claim. A later retry keeps the first call's bound.
+    // One cleanup, from its first call to the call that returns true, with the first call's time as its bound. Until that
+    // call it stays pending: any operation that resolves the seat meanwhile (getSessionMeta; the guard's own lookups)
+    // applies it before a send can use the record, and keeps it. Only pastes made up to the bound are dropped, so a
+    // paste a later delivery records meanwhile keeps its claim, through every application and the caller's own retry.
     const guard = this.tmuxAdapter.deliveryGuard;
     if (!this.pendingOwnDrops.has(sessionName)) {
       this.pendingOwnDrops.set(sessionName, this.now().getTime());
@@ -5339,14 +5340,17 @@ export class SessionTransport {
     try { const target = guard?.maybeTarget(sessionName); nodeId ??= target?.nodeId; } catch { /* stays pending */ }
     if (!nodeId) return false;
     this.dropPendingOwnLeftover(sessionName, nodeId);
+    // The caller's cleanup ends here. The guard ends its part once it has applied it (now, or at its next lookup).
+    this.pendingOwnDrops.delete(sessionName);
+    try { guard?.settleLeftoverDrop?.(sessionName); } catch { /* applied at the guard's next lookup */ }
     return true;
   }
 
-  /** Applies a pending drop of OpenRig's own paste record for this seat name (forgetOwnLeftover), up to its bound. */
+  /** Applies a pending drop of OpenRig's own paste record for this seat name (forgetOwnLeftover), up to its bound. It
+   *  stays pending until its caller's cleanup ends: applying it again drops nothing newer than the bound. */
   private dropPendingOwnLeftover(name: string, nodeId: string): void {
     const before = this.pendingOwnDrops.get(name);
     if (before === undefined) return;
-    this.pendingOwnDrops.delete(name);
     const left = this.ownLeftovers.get(nodeId);
     if (left && left.pastedAt <= before) this.ownLeftovers.delete(nodeId);
   }

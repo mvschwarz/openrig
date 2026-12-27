@@ -7,6 +7,10 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
+import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { vi.restoreAllMocks(); for (const fn of cleanup.splice(0).reverse()) fn(); });
@@ -71,6 +75,85 @@ it("a cleanup that resolves at once drops the paste, as before", () => {
   const f = fixture();
   f.paste("retired notice");
   expect(f.transport.forgetOwnLeftover(seat)).toBe(true);
+  expect(f.t.ownLeftovers.has(f.node.id)).toBe(false);
+  expect(f.g.leftovers.has(f.node.id)).toBe(false);
+});
+
+/** The enforcer as the cleanup's caller, over this transport: its own cleanup step (the one its poll retries, at the start
+ *  of maybeAutoCompact) and its record of cleanups still owed. */
+function caller(transport: SessionTransport) {
+  const home = mkdtempSync(join(tmpdir(), "leftover-cleanup-")); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const settings = { resolveClaudeCompactionPolicy: () => ({ enabled: false, thresholdPercent: 80, preparationRoot: "", preCompactInstruction: "", compactInstruction: "", messageInline: "", messageFilePath: "", postRestoreAuditInstruction: "" }) };
+  const e = new ClaudeCompactionEnforcer(settings as never, transport, { openrigHome: home, daemonInstance: "cleanup-test" });
+  const inner = e as unknown as { forgetLeftover: (session: string) => void; unforgottenLeftovers: Set<string> };
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  return { forget: () => inner.forgetLeftover(seat), owed: () => inner.unforgottenLeftovers.has(seat) };
+}
+
+it("a cleanup applied by a recovered lookup, then a newer paste, then the caller's retry: the newer paste keeps its claim in both stores, and the caller's cleanup ends", () => {
+  const f = fixture();
+  const c = caller(f.transport);
+  f.paste("retired notice");
+  // 1. The cleanup can't resolve the seat: nothing is dropped yet, and the caller keeps it to retry.
+  f.lookups(false);
+  c.forget();
+  expect(c.owed()).toBe(true);
+  expect(f.t.ownLeftovers.get(f.node.id)?.text).toBe("retired notice");
+  expect(f.g.leftovers.get(f.node.id)?.text).toBe("retired notice");
+  // 2. The lookups recover, and another operation's lookups (a send's seat read, the guard's target) apply the drop.
+  f.lookups(true);
+  f.advance(1_000);
+  expect(f.t.getSessionMeta(seat).nodeId).toBe(f.node.id);
+  expect(f.guard.maybeTarget(seat)?.nodeId).toBe(f.node.id);
+  expect(f.t.ownLeftovers.has(f.node.id)).toBe(false);
+  expect(f.g.leftovers.has(f.node.id)).toBe(false);
+  expect(c.owed()).toBe(true);
+  // 3. A later delivery records its own paste, unsubmitted.
+  f.advance(1_000);
+  f.paste("a newer delivery's own paste");
+  // 4. The caller's retry (its next poll): the same cleanup, with its original bound. The newer paste stays OpenRig's.
+  f.advance(1_000);
+  c.forget();
+  const state = () => ({ transportStore: f.t.ownLeftovers.get(f.node.id)?.text ?? null, guardStore: f.g.leftovers.get(f.node.id)?.text ?? null,
+    callerStillOwesCleanup: c.owed() });
+  expect(state()).toEqual({ transportStore: "a newer delivery's own paste", guardStore: "a newer delivery's own paste", callerStillOwesCleanup: false });
+  // Later reads of the seat leave it alone too.
+  f.t.getSessionMeta(seat); f.guard.maybeTarget(seat);
+  expect(f.t.ownLeftovers.get(f.node.id)?.text).toBe("a newer delivery's own paste");
+  expect(f.g.leftovers.get(f.node.id)?.text).toBe("a newer delivery's own paste");
+});
+
+it("the same interleaving when only the guard's lookup applied the drop before the retry", () => {
+  const f = fixture();
+  const c = caller(f.transport);
+  f.paste("retired notice");
+  f.lookups(false);
+  c.forget();
+  f.lookups(true);
+  f.advance(1_000);
+  f.guard.maybeTarget(seat);
+  expect(f.g.leftovers.has(f.node.id)).toBe(false);
+  // The transport's store still holds the retired paste: no transport lookup ran yet.
+  expect(f.t.ownLeftovers.get(f.node.id)?.text).toBe("retired notice");
+  f.advance(1_000);
+  f.paste("a newer delivery's own paste");
+  c.forget();
+  expect(c.owed()).toBe(false);
+  expect(f.t.ownLeftovers.get(f.node.id)?.text).toBe("a newer delivery's own paste");
+  expect(f.g.leftovers.get(f.node.id)?.text).toBe("a newer delivery's own paste");
+});
+
+it("a second, separate cleanup after the first has ended uses its own bound", () => {
+  const f = fixture();
+  const c = caller(f.transport);
+  f.paste("first notice");
+  c.forget();
+  expect(c.owed()).toBe(false);
+  expect(f.t.ownLeftovers.has(f.node.id)).toBe(false);
+  f.advance(5_000);
+  f.paste("second notice");
+  f.advance(1_000);
+  c.forget();
   expect(f.t.ownLeftovers.has(f.node.id)).toBe(false);
   expect(f.g.leftovers.has(f.node.id)).toBe(false);
 });

@@ -261,8 +261,8 @@ export class SeatDeliveryGuard {
   /** A paste this guard kept from being submitted, per node: it couldn't read the input (#2429), or the input didn't
    *  hold only that paste when its Enter was due; and one whose later Enter from OpenRig wasn't seen to be taken. */
   private readonly leftovers = new Map<string, Leftover>();
-  /** Paste-record drops waiting for their seat to resolve, by seat name: the paste time they drop up to. */
-  private readonly pendingLeftoverDrops = new Map<string, number>();
+  /** Paste-record drops by seat name: the paste time they drop up to, and whether their caller's cleanup has ended. */
+  private readonly pendingLeftoverDrops = new Map<string, { pastedBefore: number; settled: boolean }>();
   /** Told when a recorded paste stops standing, with the deliveries it belonged to, so their receipts can say so. */
   private leftoverSettled?: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void;
   /** Told when OpenRig's Enter on a recorded paste has an outcome no read showed (it went in unseen, or its key reported a
@@ -278,10 +278,19 @@ export class SeatDeliveryGuard {
     this.leftovers.delete(nodeId);
   }
 
-  /** #5231: a caller couldn't resolve the seat to drop its paste record now: the drop happens the next time this guard
-   *  resolves the seat, before anything there can use the record, and only for pastes from before `pastedBefore`. */
+  /** #5231: a caller's cleanup of its paste record at this seat: every lookup of the seat applies it, before anything there
+   *  can use the record, and only for pastes from before `pastedBefore`, until the caller's cleanup ends
+   *  (settleLeftoverDrop). A newer paste keeps its claim however often it's applied. */
   forgetLeftoverWhenResolved(name: string, pastedBefore: number): void {
-    if (!this.pendingLeftoverDrops.has(name)) this.pendingLeftoverDrops.set(name, pastedBefore);
+    if (!this.pendingLeftoverDrops.has(name)) this.pendingLeftoverDrops.set(name, { pastedBefore, settled: false });
+  }
+
+  /** The caller's cleanup has ended: applied once more if the seat resolves now, then ended; otherwise at the next lookup. */
+  settleLeftoverDrop(name: string): void {
+    const pending = this.pendingLeftoverDrops.get(name);
+    if (!pending) return;
+    pending.settled = true;
+    this.resolveTarget(name);
   }
 
   /** Every lookup of a seat by name: applies a pending drop (forgetLeftoverWhenResolved) once the seat resolves. */
@@ -289,10 +298,10 @@ export class SeatDeliveryGuard {
     const target = this.resolve(name);
     if (target && this.pendingLeftoverDrops.size > 0) {
       for (const key of new Set([name, target.session])) {
-        const before = this.pendingLeftoverDrops.get(key);
-        if (before === undefined) continue;
-        this.pendingLeftoverDrops.delete(key);
-        this.forgetLeftover(target.nodeId, before);
+        const pending = this.pendingLeftoverDrops.get(key);
+        if (!pending) continue;
+        this.forgetLeftover(target.nodeId, pending.pastedBefore);
+        if (pending.settled) this.pendingLeftoverDrops.delete(key);
       }
     }
     return target;
