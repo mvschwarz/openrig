@@ -424,7 +424,8 @@ active, or already removed (then by its id).
 - `--keep` is a target, not a cap. Besides the newest N it keeps, with the reason in the result:
   `newest_restore_usable` (the newest that can be restored, when none of the newest N can), `seat_comeback` (a seat
   would come back from it, or a running pool attempt names it) and `restore_attempt` (the rig's newest
-  `restore.started` names it and no `restore.completed` follows).
+  `restore.started` names it, whether or not that restore has finished: a later request for daemon start's restore
+  gets its outcome only while that snapshot can be read).
 - If any of that can't be read, it deletes nothing and answers 409 `snapshot_dependencies_unreadable`. Any other failure
   answers 500 `snapshot_prune_failed`, also with nothing deleted.
 - A restore chooses its snapshot shortly before it records `restore.started`. An older snapshot chosen by id can be

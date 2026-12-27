@@ -14,7 +14,7 @@ const PRUNE_ROWS_SHOWN = 20;
 
 const KEEP_REASONS: Record<string, string> = {
   newest: "one of the newest",
-  restore_attempt: "an unfinished restore of this rig uses it",
+  restore_attempt: "the latest restore of this rig used it",
   newest_restore_usable: "the newest one that can be restored",
   seat_comeback: "a seat needs it to come back",
 };
@@ -145,8 +145,8 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
     .addHelpText("after", [
       "",
       "Only snapshots of kind manual are deleted; without this command they are kept for good. More than N can stay:",
-      "also kept are the newest one that can be restored, those a seat needs to come back, and the one an unfinished",
-      "restore uses. --apply checks all of that again and doesn't rely on an earlier preview. If it can't be read,",
+      "also kept are the newest one that can be restored, those a seat needs to come back, and the one the latest",
+      "restore used. --apply checks all of that again and doesn't rely on an earlier preview. If it can't be read,",
       "nothing is deleted. The freed space is reused inside the database; the file doesn't shrink by itself.",
       "For a rig that has been removed, give its id: its snapshots are still there. An id with kept snapshots comes",
       "before a rig of that name. A name that several rigs have, archived ones included, is refused with their ids.",

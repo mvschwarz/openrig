@@ -171,7 +171,7 @@ describe("manual snapshot prune (#5237)", () => {
       expect(idsOf(db, rigId)).toEqual([ids[3]]);
     });
 
-    it("keeps the snapshot an unfinished restore of the rig names, until the restore completes", async () => {
+    it("keeps the snapshot the rig's latest restore ran from, finished or not, until a later restore", async () => {
       const ids = seed(db, rigId, "manual", 4);
       event("restore.started", { type: "restore.started", rigId, snapshotId: ids[1] });
       event("restore.completed", { type: "restore.completed", rigId, snapshotId: ids[1] });
@@ -180,6 +180,9 @@ describe("manual snapshot prune (#5237)", () => {
       expect(held.body.retain).toMatchObject([{ id: ids[3], reason: "newest" }, { id: ids[0], reason: "restore_attempt" }]);
       expect(idsOf(db, rigId)).toEqual([ids[3], ids[0]]);
       event("restore.completed", { type: "restore.completed", rigId, snapshotId: ids[0] });
+      expect((await prune({ keep: 1, apply: true })).body.counts.deleted).toBe(0);
+      expect(idsOf(db, rigId)).toEqual([ids[3], ids[0]]);
+      event("restore.started", { type: "restore.started", rigId, snapshotId: ids[3] });
       expect((await prune({ keep: 1, apply: true })).body.counts.deleted).toBe(1);
       expect(idsOf(db, rigId)).toEqual([ids[3]]);
     });
@@ -247,8 +250,8 @@ describe("manual snapshot prune (#5237)", () => {
   describe("when it can't tell, or can't delete", () => {
     it.each([
       ["a pool attempt's basis", () => poolAttempt("issued", "{")],
-      ["the unfinished restore's record", () => event("restore.started", "{")],
-      ["which snapshot the unfinished restore uses", () => event("restore.started", { type: "restore.started" })],
+      ["the latest restore's record", () => event("restore.started", "{")],
+      ["which snapshot the latest restore used", () => event("restore.started", { type: "restore.started" })],
     ])("deletes nothing and says so when it can't read %s, in the preview too", async (_what, breakIt) => {
       seed(db, rigId, "manual", 4);
       breakIt();
