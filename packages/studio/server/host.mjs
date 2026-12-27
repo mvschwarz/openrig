@@ -2343,7 +2343,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         for (const a of agents) if (lostRigs.has(String(a?.rig ?? String(a?.id ?? "").split("@")[1] ?? ""))) unknown.push(`recovery:prompt:here:${a.id}`, `recovery:stopped:${a.id}`);
       }
       const list = await machinesPlace.machinesOf?.(daemon).catch(() => null);
-      if (!Array.isArray(list?.machines)) unknown.push("recovery:signin:", "recovery:prompt:");
+      // The paired machines' half isn't whole when their list failed, or a machine's agents couldn't be read now (failed or unreachable, or
+      // only as last seen), or a rig of one couldn't be read: the read is unread (the badge n+, never a sure 0) and their cards keep their
+      // state. A Core with no list (404) and a machine read whole and empty are known; so is a Studio with no paired machines.
+      const listFailed = !Array.isArray(list?.machines) || machinesPlace.listFailed?.(list) === true;
+      if (listFailed) unknown.push("recovery:signin:", "recovery:prompt:");
+      let remoteUnread = listFailed;
       const machines = [];
       // Each machine's agents, at most RECOVERY_AT_ONCE at a time (one after another is too slow on a machine with many paired), then taken in
       // the list's order, so the cards and their keys come out as before. A failed or slow machine is machineRead(m, null): its unknown keys
@@ -2358,6 +2363,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
+        const lostRigs = reads[at]?.body?.unreadRigs;
+        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) remoteUnread = true;
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
@@ -2369,7 +2376,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // read (the agents route's noLead: its agents are on paired machines). That's how it's set up, not a failed read, so it never makes
       // the badge n+; a read that failed (readFailed, answered from the kept roster) is unread on any Studio.
       const rosterUnread = !!served.body.readFailed || !!served.body.rosterFailed || (!!served.body.why && !!cfg.lead);
-      const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread || lostRigs.size || workUnread ? { unread: true } : {}) };
+      const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread || lostRigs.size || workUnread || remoteUnread ? { unread: true } : {}) };
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));

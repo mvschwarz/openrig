@@ -7,13 +7,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { createHost } from "../server/host.mjs";
+import machinesPlace from "../server/places/machines.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Northwind", lead: null, customer: null, owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [], dataDir: null };
 const T0 = Date.parse("2026-12-08T15:00:00.000Z");
 
 /** A Studio host over a stand-in Core whose lead is or isn't at a prompt, with a controlled clock. */
 async function studio(t, { coreDelayMs = 0 } = {}) {
-  const s = { clock: T0, prompt: false, psFails: false, psReads: 0, stopped: false, workFails: false };
+  // The Machines place is one per process, with its own kept list and agents: each studio starts without box2's, and leaves none behind.
+  machinesPlace.drop("box2"); t.after(() => machinesPlace.drop("box2"));
+  const s = { clock: T0, prompt: false, psFails: false, psReads: 0, stopped: false, workFails: false, paired: /** @type {string | null} */ (null) };
   const node = () => ({ logicalId: "x.lead", canonicalSessionName: "lead@team", runtime: "codex", startupStatus: "ready",
     activityState: s.prompt ? { display: "needs-input", needsInput: { reason: "selection_prompt" } } : { display: "idle" } });
   const cfg = { ...CFG, agentRigs: "all", lead: "lead@team" };
@@ -23,6 +26,16 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
   const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [s.rigUnread ? { rig: "team", why: "That rig couldn't be read just now.", agents: [] } : { rig: "team", agents: [{ ...lead, state: s.stopped ? "stopped" : lead.state }] }] }] : [404, {}] };
   const fetchImpl = async (url) => {
     const u = new URL(String(url)), p = u.pathname;
+    // s.paired: one paired machine, box2, that the queue's aggregate asked and that answered ok with nothing waiting. Its own reads:
+    // "ok" (no rigs), "fail" (its agents can't be read), "rigs" (a rig of it can't be read), "list" (home's machine list fails).
+    if (s.paired) {
+      if (p === "/api/hosts") return s.paired === "list" ? new Response("{}", { status: 503 }) : new Response(JSON.stringify({ hosts: [{ id: "box2", transport: "http", url: "http://box2.invalid", status: "reachable", name: "Box 2" }] }), { status: 200 });
+      if (p === "/api/queue/attention-aggregate") return new Response(JSON.stringify({ items: [], hosts: [{ hostId: "box2", status: "ok" }] }), { status: 200 });
+      if (u.searchParams.get("host") === "box2") {
+        if (p === "/api/ps") return s.paired === "fail" ? new Response("{}", { status: 503 }) : new Response(JSON.stringify(s.paired === "rigs" ? [{ rigId: "r1", rigName: "r1" }] : []), { status: 200 });
+        if (p === "/api/rigs/r1/nodes") return new Response("{}", { status: 503 });
+      }
+    }
     if (p === "/api/queue/list" && u.searchParams.get("destinationSession") === "lead@team") return s.workFails ? new Response("{}", { status: 503 }) : new Response("[]", { status: 200 });
     if (p === "/api/ps") {
       s.psReads++;
@@ -99,6 +112,30 @@ test("a stopped agent whose open work couldn't be read: kept, then a slow refres
     const b = await s.badge();
     assert.deepEqual([b.count, b.partial === true], [0, partial], `${workFails ? "its open work unread: n+, never a sure 0" : "nothing open: a sure 0"}: ${JSON.stringify(b)}`);
   }
+});
+
+test("a paired machine read that isn't whole: kept, then a slow refresh, the badge stays partial; read whole and empty, a sure 0", async (t) => {
+  // The queue's aggregate asked box2 and it answered ok with nothing waiting, so only the recovery read's own completeness decides.
+  for (const [paired, partial] of [["fail", true], ["rigs", true], ["list", true], ["ok", false]]) {
+    const s = await studio(t, { coreDelayMs: 900 }); s.paired = paired;
+    await s.warm(); await new Promise((r) => setTimeout(r, 1200));   // the first recovery read lands and is kept
+    s.clock = T0 + 20_000;   // past its 15 s window, inside the 10 min it's kept: the refresh runs past the grace, the kept read answers
+    const b = await s.badge();
+    assert.deepEqual([b.count, b.partial === true], [0, partial], `box2 ${paired}: ${JSON.stringify(b)}`);
+  }
+});
+
+test("a paired machine read only as last seen (its agents kept from before) makes the read unread, so the badge is partial", { timeout: 40_000 }, async (t) => {
+  const s = await studio(t); s.paired = "ok";
+  await s.warm(); await settle();
+  assert.deepEqual(await s.badge(), { count: 0 }, "read whole and empty: a sure 0");
+  // The Machines place reuses a machine's agents 15 s by the real clock, then keeps the last good ones (marked with when) 10 min.
+  s.paired = "fail"; await new Promise((r) => setTimeout(r, 15_500));
+  s.clock = T0 + 60_000;   // and the conditions' own 15 s window has passed
+  await s.badge(); await settle();   // this read finds box2's agents only as last seen
+  s.clock = T0 + 80_000;
+  const b = await s.badge();
+  assert.deepEqual([b.count, b.partial === true], [0, true], JSON.stringify(b));
 });
 
 test("pacing: many badge reads in one window make one roster read, never stacked refreshes", async (t) => {
