@@ -580,8 +580,10 @@ the windows out. With --all-hosts or --hosts, this host's rig view is followed b
         if (handleHttpError(res, "read provider status") || ignoredRig(res.data)) return;
         rigView = res.data;
       }
+      // A later read asks by the id just settled: the name may reach another rig by then (this one archived meanwhile).
+      const settledPath = rigView ? `/api/provider/status?rig=${encodeURIComponent((rigView["scope"] as { rigId: string }).rigId)}` : statusPath;
       if (across) {
-        await statusAcrossHosts(client, opts, rigView && { path: statusPath, view: rigView });
+        await statusAcrossHosts(client, opts, rigView && { path: settledPath, view: rigView });
         return;
       }
       let refreshExit = 0;
@@ -638,7 +640,7 @@ the windows out. With --all-hosts or --hosts, this host's rig view is followed b
         }
         process.exitCode = undefined;
       }
-      const res = await client.get<Record<string, unknown>>(statusPath);
+      const res = await client.get<Record<string, unknown>>(settledPath);
       if (handleHttpError(res, "read provider status")) return;
       if (opts.rig !== undefined && ignoredRig(res.data)) return;
       if (rigView) console.error(RIG_REFRESH_NOTE);

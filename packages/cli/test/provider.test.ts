@@ -39,11 +39,13 @@ function runningDeps(port: number): StatusDeps {
     clientFactory: (baseUrl) => new DaemonClient(baseUrl),
   };
 }
-async function run(args: string[], deps: StatusDeps): Promise<{ logs: string[]; exitCode: number | undefined }> {
+/** `logs` is both streams in the order printed; `stdout` is console.log alone. */
+async function run(args: string[], deps: StatusDeps): Promise<{ logs: string[]; stdout: string[]; exitCode: number | undefined }> {
   const logs: string[] = [];
+  const stdout: string[] = [];
   const origLog = console.log, origErr = console.error, origExit = process.exitCode;
   process.exitCode = undefined;
-  console.log = (...a: unknown[]) => logs.push(a.join(" "));
+  console.log = (...a: unknown[]) => { logs.push(a.join(" ")); stdout.push(a.join(" ")); };
   console.error = (...a: unknown[]) => logs.push(a.join(" "));
   try {
     await providerCommand(deps).parseAsync(["node", "rig", ...args]);
@@ -53,7 +55,7 @@ async function run(args: string[], deps: StatusDeps): Promise<{ logs: string[]; 
   }
   const exitCode = process.exitCode;
   process.exitCode = origExit;
-  return { logs, exitCode };
+  return { logs, stdout, exitCode };
 }
 
 // What the daemon's precheck says, before a running Claude seat is touched, when its pane session can't take its token step.
@@ -265,7 +267,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
           dropped: [{ setting: "Codex profile", value: "old-profile" }], costs: ["A fresh conversation carries only the handover."],
           ...(request.tokenFile ? { accountToken: { label: request.accountLabel, tokenFile: request.tokenFile } } : {}) });
       }
-      // #2771: rig=alpha is applied, rig=nope is refused, and any other value stands for a daemon that ignores it.
+      // #2771: rig=alpha (or its id, rig-a) is applied, rig=nope is refused, and any other value stands for a daemon that
+      // ignores it.
       if ((req.url ?? "").includes("rig=nope")) return send(404, { error: "unknown_rig", message: "no rig nope" });
       // A Claude leg answers 200 and fails; a Codex leg reads, unless a test sets it to an HTTP error.
       if (path === "/api/provider/usage/refresh" && codexLegStatus !== 200 && JSON.parse(body).provider === "codex") return send(codexLegStatus, { error: "boom" });
@@ -273,7 +276,7 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
         ? { outcome: "failed", reason: "timeout", detail: "no answer" } : { outcome: "ok" } });
       if (path === "/api/provider/usage/hosts/refresh") return send(200, { refresh: [], view: { hosts: [{ hostId: "b", status: "ok", usage: "served" }] } });
       if (path === "/api/provider/usage/hosts") return send(200, { hosts: [{ hostId: "b", status: "ok", usage: "served" }] });
-      const scoped = (req.url ?? "").includes("rig=alpha") ? { scope: { rigId: "rig-a", rigName: "alpha", note: "one rig's view" } } : {};
+      const scoped = /rig=(alpha|rig-a)\b/.test(req.url ?? "") ?{ scope: { rigId: "rig-a", rigName: "alpha", note: "one rig's view" } } : {};
       if (path === "/api/provider/status") return send(200, { ...FOUR_BLOCK, ...scoped });
       if (path === "/api/provider/accounts") {
         if ((req.url ?? "").includes("provider=bad")) return send(404, { error: "unknown provider: bad" });
@@ -331,7 +334,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     seen.length = 0;
     const { logs, exitCode } = await run(["status", "--rig", "alpha", "--refresh", "--provider", "codex"], runningDeps(port));
     expect(exitCode).toBeFalsy();
-    expect(seen.map((r) => r.url)).toEqual(["/api/provider/status?rig=alpha", "/api/provider/usage/refresh", "/api/provider/status?rig=alpha"]);
+    // The second read asks by the rig's id, so a name that moved to another rig meanwhile can't change the view.
+    expect(seen.map((r) => r.url)).toEqual(["/api/provider/status?rig=alpha", "/api/provider/usage/refresh", "/api/provider/status?rig=rig-a"]);
     expect(logs).toContain("RIG alpha (rig-a): one rig's view");
     expect(logs).toContainEqual(expect.stringContaining("this rig view leaves usage windows out"));
   });
@@ -370,7 +374,7 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(text.exitCode).toBeFalsy();
     // A refresh is followed by a second read of the rig view, which is the one printed.
     if (refreshed) {
-      expect(seen.map((r) => r.url)).toEqual(["/api/provider/status?rig=alpha", "/api/provider/usage/hosts/refresh", "/api/provider/status?rig=alpha"]);
+      expect(seen.map((r) => r.url)).toEqual(["/api/provider/status?rig=alpha", "/api/provider/usage/hosts/refresh", "/api/provider/status?rig=rig-a"]);
       expect(text.logs).toContainEqual(note);
     } else expect(text.logs).not.toContainEqual(note);
     const rig = text.logs.indexOf("RIG alpha (rig-a): one rig's view");
@@ -381,7 +385,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     const json = await run(["status", "--rig", "alpha", ...extra, "--json"], runningDeps(port));
     expect(json.logs).toContainEqual(expect.stringContaining("host-wide"));
     if (refreshed) expect(json.logs).toContainEqual(note);
-    expect(JSON.parse(json.logs.at(-1)!)).toMatchObject({ hosts: [{ hostId: "b" }], rigView: { scope: { rigId: "rig-a" } } });
+    // Stdout is the one JSON document: every note goes to stderr.
+    expect(JSON.parse(json.stdout.join("\n"))).toMatchObject({ hosts: [{ hostId: "b" }], rigView: { scope: { rigId: "rig-a" } } });
   });
 
   it.each([["--refresh"], ["--all-hosts"]])("status --rig with %s starts nothing for a rig the daemon refuses", async (flag) => {
