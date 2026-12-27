@@ -593,9 +593,13 @@ export const PROVEN_WORDS = Object.freeze({
   head: "Proven", teach: "Proven: every promise this slice makes has its proof. Changed: its words changed, so its proof needs another look.",
   proven: "Proven", changed: "Changed", notYet: "Not yet",
   of: (/** @type {any} */ s) => {
+    // Changed first: after a what-change, the recorded verdicts can all still say Proven while their applicability to the new wording is
+    // unknown. That's Studio's own reading (planproof's derive, spread onto the slice): counts.applicabilityUnknown, and the stage's code
+    // { key: "unknown", reason: "changed" }, never its sentence. Core's scope.stage is a string (the SPEC's own stage) and never says changed.
+    const st = s?.stage && typeof s.stage === "object" ? s.stage : null;
+    if (s?.counts?.applicabilityUnknown === true || (st?.key === "unknown" && st.reason === "changed")) return PROVEN_WORDS.changed;
     const c = s?.scope, total = c ? c.total : s?.total, done = c ? c.paired : s?.proven;
     if (Number.isFinite(total) && total > 0 && done === total) return PROVEN_WORDS.proven;
-    if (c?.stage?.key === "unknown" && c.stage.reason === "changed") return PROVEN_WORDS.changed;
     return PROVEN_WORDS.notYet;
   },
 });
