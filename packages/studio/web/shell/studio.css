@@ -546,7 +546,7 @@ details.orig pre{white-space:pre-wrap;font-size:12px}
 #studio > openrig-shell::part(main){min-height:0;display:flex;flex-direction:column;overflow:hidden}
 #studio > openrig-shell > .vside{width:auto;overflow:visible;box-shadow:none;background:none;display:block}
 #studio > openrig-shell > .vmain{flex:1;min-width:0;min-height:0;overflow:auto;display:flex;flex-direction:column}
-#studio > openrig-shell[narrow]::part(frame){padding-bottom:calc(72px + env(safe-area-inset-bottom, 0px))}   /* the shell's bar: 56px items + its padding */
+#studio > openrig-shell[narrow]:not([keyboard])::part(frame){padding-bottom:calc(72px + env(safe-area-inset-bottom, 0px))}   /* the shell's bar: 56px items + its padding; while the keyboard takes the bar's place (kit 1.36.0), the kit's own gap stands */
 #studio > openrig-shell[narrow] > .vside .sidehead{display:none}
 #studio > openrig-shell[narrow] .colopen{display:none}
 /* The account menu (the kit's <or-menu>), the chooser's dots and footer. */
