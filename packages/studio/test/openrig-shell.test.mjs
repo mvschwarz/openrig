@@ -68,6 +68,8 @@ class ShimElement extends ShimNode {
   }
   attachShadow() { this.shadowRoot = new ShimShadowRoot(this); return this.shadowRoot; }
   getBoundingClientRect() { return { width: 1280, height: 900 }; }
+  // Compare focus as a boolean (assert.equal(document.activeElement === x, true, ...)): a FAILING assert.equal of two of these stand-ins
+  // makes node build a diff of huge circular objects that can run away with memory.
   focus() { globalThis.document.activeElement = this; }
   click() { this.dispatchEvent(new ShimEvent("click", { bubbles: true, composed: true })); }
   // Slots: the host's children whose slot attribute names this slot (or none, for the default slot).
@@ -640,5 +642,20 @@ test("Studio's header with no network reads Studio's words, not the shell's defa
   const { WORDS } = await import("../web/shell/frame.mjs");
   const { s, q } = mount({ "no-network": "", "no-network-label": WORDS.noNetwork, "place-name": "" }, { places: false });
   assert.equal(q(".ors-name").textContent, "Not on a network yet");
+  s.remove();
+});
+
+// narrow-headless (1.36.0): the header isn't drawn, so its menu button can't take focus back. The consumer's own button (an open app's ☰)
+// opened the folded sidebar, so Escape folds it and gives focus back to that button; with the header drawn (narrow-menu), its menu as before.
+test("narrow-headless: Escape folds the sidebar and returns focus to the button that opened it, not the hidden header's menu", () => {
+  const { s, sw } = mount({ "narrow-headless": "" });
+  resize(s, 390);
+  const opener = el("button", { type: "button" }, "Menu"); s.append(opener);
+  opener.focus(); s.toggleRail();
+  assert.equal(s.hasAttribute("rail-open"), true);
+  sw.focus(); key("Escape");
+  assert.equal(s.hasAttribute("rail-open"), false, "Escape folds it");
+  // A boolean, never the two elements: a failing assert.equal on these DOM stand-ins builds a diff of huge circular objects.
+  assert.equal(document.activeElement === opener, true, "focus goes back to the button that opened it");
   s.remove();
 });
