@@ -57,56 +57,28 @@ describe("a host entry's list", () => {
 });
 
 describe("who can reach this computer", () => {
-  // Studio offers Change on these two lists. Once set, the view must still show them, so the person can see and change what they set: a list
-  // Core itself would accept, each entry an origin or a host name alone, is shown; one it wouldn't, or any entry carrying a user, a path, a
-  // query or a fragment under any scheme, is withheld.
-  // (Before: after one change, daemon.allowed_origins read "Unreviewed string value withheld." with no way to change it back.)
+  // Studio offers Change on these two lists. Each shows as its own configured text, never withheld, so the person can see and change what
+  // they set (the page escapes it). Only a secret is masked: a password in an entry's user part, and a configured credential's value.
   const set = (daemon: Record<string, string>) => writeFileSync(join(home, "config.json"), JSON.stringify({ daemon }));
   const entry = (key: string) => read().entries.find((x) => x.key === key);
 
-  it("shows the origins and host names a person set", () => {
-    set({ allowedOrigins: "https://studio.example, http://127.0.0.1:44989", allowedHosts: "studio.example,127.0.0.1" });
-    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "https://studio.example, http://127.0.0.1:44989", reason: null });
-    expect(entry("daemon.allowed_hosts")).toMatchObject({ visibility: "shown", value: "studio.example,127.0.0.1", reason: null });
-    expect(entry("daemon.allowed_origins")?.writeRoute).toBe(true);
+  it("shows each list as its own text, whatever its entries, with Change", () => {
+    for (const v of ["https://studio.example, http://127.0.0.1:44989", "https://bücher.example", "http://[::1]:44989, [::1], http://[fe80::1]",
+      "custom://studio.example/path/..", "chrome-extension://abcdefghijklmnop, custom://studio.example:8443"]) {
+      set({ allowedOrigins: v });
+      expect(entry("daemon.allowed_origins"), v).toMatchObject({ visibility: "shown", value: v, reason: null, writeRoute: true, source: "file" });
+    }
+    set({ allowedHosts: "studio.example,127.0.0.1" });
+    expect(entry("daemon.allowed_hosts")).toMatchObject({ visibility: "shown", value: "studio.example,127.0.0.1", reason: null, writeRoute: true });
   });
 
-  it("withholds a list Core wouldn't use, and credential-bearing text (the environment's value, which the file can't hold)", () => {
-    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "https://studio.example/some/path");
-    vi.stubEnv("OPENRIG_ALLOWED_HOSTS", "studio.example:8443");
-    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "withheld", value: null });
-    expect(entry("daemon.allowed_hosts")).toMatchObject({ visibility: "withheld", value: null });
-    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "https://user:pw@studio.example");
-    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "withheld", value: null });
+  it("masks only a secret in the text: a password in an entry's user part; the rest shows", () => {
+    set({ allowedOrigins: "https://studio.example, custom://fixture-user:fixture-pass@studio.example" });
+    const e = entry("daemon.allowed_origins");
+    expect(e).toMatchObject({ visibility: "shown", value: "https://studio.example, custom://fixture-user:•••@studio.example" });
+    expect(JSON.stringify(read())).not.toContain("fixture-pass");
     vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "https://studio.example");
     expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "https://studio.example", source: "env" });
-  });
-
-  it("withholds an entry under any other scheme that carries a user, a path, a query or a fragment; an origin alone under it shows", () => {
-    for (const v of ["custom://fixture-user:fixture-pass@studio.example", "custom://studio.example/fixture-opaque", "custom://studio.example?fixture-q=1",
-      "https://studio.example, custom://studio.example#fixture-frag"]) {
-      vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", v);
-      const result = read();
-      expect(result.entries.find((x) => x.key === "daemon.allowed_origins"), v).toMatchObject({ visibility: "withheld", value: null });
-      expect(JSON.stringify(result)).not.toMatch(/fixture-(user|pass|opaque|q|frag)/);
-    }
-    vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", "chrome-extension://abcdefghijklmnop, custom://studio.example:8443");
-    expect(entry("daemon.allowed_origins")).toMatchObject({ visibility: "shown", value: "chrome-extension://abcdefghijklmnop, custom://studio.example:8443" });
-  });
-
-  it("shows an IPv6 origin Core accepts, alone or in a list, and still withholds one carrying more", () => {
-    for (const v of ["http://[::1]:44989", "https://studio.example, http://[::1]:44989, ::1", "[::1], http://[fe80::1]"]) {
-      vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", v);
-      expect(entry("daemon.allowed_origins"), v).toMatchObject({ visibility: "shown", value: v });
-    }
-    // A path URL parsing would normalise away (dot segments) is still a path in the text shown: withheld too.
-    for (const v of ["http://fixture-user@[::1]:44989", "http://[::1]:44989/fixture-opaque", "custom://[::1]?fixture-q=1",
-      "custom://studio.example/fixture-private/..", "https://studio.example/fixture-private/../", "custom://studio.example/./"]) {
-      vi.stubEnv("OPENRIG_ALLOWED_ORIGINS", v);
-      const result = read();
-      expect(result.entries.find((x) => x.key === "daemon.allowed_origins"), v).toMatchObject({ visibility: "withheld", value: null });
-      expect(JSON.stringify(result)).not.toMatch(/fixture-(user|opaque|q|private)/);
-    }
   });
 });
 

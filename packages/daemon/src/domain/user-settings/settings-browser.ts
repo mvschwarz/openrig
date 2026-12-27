@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, isAbsolute } from "node:path";
 import { getOpenRigHome } from "../../openrig-compat.js";
-import { SETTINGS_VALID_KEYS, allowedListProblem, describeSettingKey, type SettingKeyDescription, type SettingsStore, type ResolvedSetting } from "./settings-store.js";
+import { SETTINGS_VALID_KEYS, describeSettingKey, type SettingKeyDescription, type SettingsStore, type ResolvedSetting } from "./settings-store.js";
 import { connectionsProjection, readConnectionConfiguration } from "../gateway/connections-projection.js";
 import { DEFAULT_CONFIG, INHERIT_INBOUND_DESTINATION, LEGACY_INBOUND_DESTINATION } from "../gateway/slack/config.js";
 import { projectionPath } from "../gateway/human-registry.js";
@@ -79,6 +79,11 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
     return { value: value.join(", "), reason: null };
   }
   if (typeof value !== "string") return hidden("Unexpected value type withheld.");
+  // The daemon's two allowlists: the person's own configured text, shown as it is (the page escapes it) and never withheld, so they can
+  // see and change what they set. Only a secret is masked: a configured credential's value (redact), and a password in an entry's user part.
+  if (kind === "hosts" || kind === "origins") {
+    return { value: (redact(value) ?? value).replace(/(:\/\/[^/@:,\s]*:)[^@,\s]*@/g, "$1•••@"), reason: null };
+  }
   if (!value) return { value: "", reason: null };
   if (kind === "scalar") return hidden("Unreviewed string value withheld.");
   if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(value) || redact(value) !== value || value.includes("[redacted]")
@@ -93,19 +98,6 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
       return { value: url.origin, reason: url.username || url.password || url.search || url.hash || url.pathname !== "/"
         ? "URL credentials, path, query and fragment withheld." : null };
     } catch { return hidden("Invalid target URL withheld."); }
-  }
-  // The daemon's two allowlists: shown as written when Core's own check of the list finds nothing it couldn't use (an origin
-  // with a path, query or user; a host with a port), else withheld. Credential-bearing text was withheld above.
-  if (kind === "hosts" || kind === "origins") {
-    if (allowedListProblem(kind === "hosts" ? "daemon.allowed_hosts" : "daemon.allowed_origins", value) !== null) return hidden("Entries this allowlist can't use withheld.");
-    // Core's check looks for a user, path, query or fragment only under http(s). Shown, every entry with a scheme is an origin alone under
-    // any scheme, judged on the text that's shown, never on a parsed URL (which normalises dot segments away): a scheme, "://", a host
-    // name or a bracketed IPv6 address, an optional port, an optional final "/", and nothing more. One carrying a user, a path, a query
-    // or a fragment is withheld with the list. An entry with no scheme is a host name or an address alone (Core's check above). What can
-    // be saved doesn't change.
-    const ORIGIN_ALONE = /^[a-z][a-z0-9+.-]*:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::\d{1,5})?\/?$/i;
-    const originAlone = (item: string) => !item.includes("://") || ORIGIN_ALONE.test(item.trim());
-    return value.split(",").every(originAlone) ? { value, reason: null } : hidden("Origin entries with more than an origin withheld.");
   }
   if (value.includes("://")) return hidden("URI contents withheld outside the target-address view.");
   if (kind === "path" && (!isAbsolute(value) && !value.startsWith("~/") && !/^[A-Za-z0-9_. /-]+$/.test(value))) {
