@@ -2227,8 +2227,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 `next write. Don't promise delivery in the background.`);
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
               // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
-              // this address is one, so the advice names when it applies.
-              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution-file <a file holding their words>`;
+              // this address is one, so the advice names when it applies. PowerShell reads a bare < as an operator, so on Windows
+              // both placeholders are quoted.
+              const file = "<a file holding their words>";
+              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution-file ${windows ? `'${file}'` : file}`;
               routeLines.push(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
                 `with the same OPENRIG_SESSION_NAME ${windows ? "in the PowerShell wrapper" : "in front"} ` +
                 `(a seat's permission ask there is decided with rig seat decide-permission instead): ` +
