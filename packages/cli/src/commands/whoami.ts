@@ -343,7 +343,7 @@ left out. --all-peers lists every one (today's compact output).`)
       const source = resolveIdentitySource(opts);
       if (!source) {
         console.error(process.env["TMUX_PANE"] && !tmuxNamesServer()
-          ? "Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and it isn't this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME."
+          ? "Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and couldn't confirm it's this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME."
           : "Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.");
         process.exitCode = 1;
         return;

@@ -342,6 +342,12 @@ describe("Whoami CLI", () => {
       expect(resolveIdentitySource({}, vi.fn(anotherServersPane), () => null)).toBeNull();
     });
 
+    it("a TMUX value with no socket (it starts with a comma) counts as unset, as tmux reads it", () => {
+      vi.stubEnv("TMUX", ",77,0");
+      process.env["TMUX_PANE"] = "%0";
+      expect(resolveIdentitySource({}, vi.fn(anotherServersPane), () => new Set([process.pid, 4000, 1]))).toBeNull();
+    });
+
     it("explicit and environment identities are untouched", () => {
       vi.stubEnv("TMUX", "");
       process.env["TMUX_PANE"] = "%0";
@@ -363,8 +369,7 @@ describe("Whoami CLI", () => {
       try {
         await makeCmd().parseAsync(["node", "rig", "whoami"]);
       } finally { process.exitCode = undefined; rmSync(tmuxDir, { recursive: true, force: true }); }
-      expect(errors.join("\n")).toContain("TMUX_PANE is set without TMUX");
-      expect(errors.join("\n")).toContain("--session");
+      expect(errors.join("\n")).toContain("Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and couldn't confirm it's this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME.");
     });
   });
 
