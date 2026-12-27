@@ -55,8 +55,8 @@ hand off.
   record their answer as above, and close the operator's row once the ask is closed (each of its questions answered); while
   one is still open, ask that one and hold the row on the ask (`rig queue block <the operator's row> --on <ask id>`), so an
   answer given in Needs you wakes you to close it. When the work comes back
-  to you with its result, tell the person what was done and what wasn't checked, then close it with the result
-  (`rig queue update <id> --state done --closure-reason no-follow-on --resolution "<the result in a line>"`).
+  to you with its result, tell the person what was done and what wasn't checked, and close it as any update or
+  result that reaches you as a row (below).
 - Talk about the work, never its machinery. The person hears "I've saved this as a draft in your Work" and "my question
   is waiting in Needs you", never a row id (`qitem-…`), a tag, a folder name, an address such as `human@host`, or a
   command. If a step didn't work, fix it yourself; tell them only what it changes for them. A notice from OpenRig itself
