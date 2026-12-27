@@ -33,7 +33,7 @@ const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
-import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
+import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
 import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
@@ -1330,10 +1330,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // (the older Core's way; a Core with askPerson records the network's answer itself, with its own `network` record).
   // actor: the bound seat that relays it (Core records a relay's writer; with no session header, its body claim, verified as Core does).
   const RELAY_FIELDS = new Set(["attributedTo", "channel", "text", "questionId", "optionId", "answeredAt", "actor"]);
+  // Studio's bound for a relayed answer, well past a send's 4,000: 65,536 characters, the number the network module also shortens an answer
+  // to for display (core.mjs ANSWER_MAX). Core's route sets no length of its own. A longer answer is refused here, so the relay gives up after
+  // its tries and the answer stays on the network.
+  const RELAY_TEXT_MAX = 65_536;
   const relayedAnswer = (p, b) => /^\/api\/queue\/qitem-[A-Za-z0-9-]{8,80}\/relayed-answer$/.test(p) && !!b && typeof b === "object"
     && Object.keys(b).every((k) => RELAY_FIELDS.has(k)) && b.channel === "network-request"
     && typeof b.attributedTo === "string" && /^[A-Za-z0-9][\w.-]{0,120}@external$/.test(b.attributedTo)
-    && typeof b.text === "string" && b.text.trim().length >= 1 && b.text.length <= 4000
+    && typeof b.text === "string" && b.text.trim().length >= 1 && b.text.length <= RELAY_TEXT_MAX
     && ["questionId", "optionId"].every((k) => b[k] === undefined || (typeof b[k] === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(b[k])))
     && (b.answeredAt === undefined || (typeof b.answeredAt === "string" && Number.isFinite(Date.parse(b.answeredAt))))
     && typeof b.actor === "string" && /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}$/.test(b.actor);
@@ -1349,9 +1353,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // /api/network/bindings/<id>/requests/<request id>/answered-elsewhere, with an empty body (Core takes no words or answerer from here).
   const answeredElsewhereWrite = (p, b) => /^\/api\/network\/bindings\/[A-Za-z0-9._-]{1,80}\/requests\/qitem-[0-9]{14}-[0-9a-f]{16}\/answered-elsewhere$/.test(p)
     && !!b && typeof b === "object" && !Array.isArray(b) && Object.keys(b).length === 0;
+  // Context Architect (places/agents/told.mjs): Core's check of one agent, exactly { seat }, and putting one of its repairs in front of one
+  // person, exactly { person }. The check keeps the repairs it finds; the propose files a Needs you card. Neither changes a file: the
+  // person's Accept on that card does, in Core.
+  const contextCheck = (p, b) => p === "/api/context/check" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["seat"])
+    && typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat);
+  const contextPropose = (p, b) => /^\/api\/context\/repairs\/[0-9a-f]{16}\/propose$/.test(p) && !!b && typeof b === "object"
+    && JSON.stringify(Object.keys(b)) === JSON.stringify(["person"]) && typeof b.person === "string" && /^[^\s,]{1,200}$/.test(b.person);
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body) && !askOwnPersonWrite(p, body) && !answeredElsewhereWrite(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body) && !askOwnPersonWrite(p, body) && !answeredElsewhereWrite(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -3416,7 +3427,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { watch: true, type: typingNow === "on", ...(typingNow === "on" ? {} : { typing: typingNow }),
           ws: `/api/studio/machines/${encodeURIComponent(t.machine.id)}/agents/${encodeURIComponent(t.seat)}/terminal/ws`, session: t.seat, text: "" });
       }
-      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|work|knows|sessions|earlier)$/);
+      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|work|knows|told|check|propose|sessions|earlier)$/);
       if (m) {
         const id = decodeURIComponent(m[1]), what = m[2];
         if (what === "work") {
@@ -3457,6 +3468,35 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (what === "knows") return json(res, 200, url.searchParams.get("name") ? seatFile(a, url.searchParams.get("name"))
           // The roster entry here is { seat, key, … } with no id, so the session name is a.seat.
           : await seatKnowledge(a, { daemon: cfg.daemon, roots: cfg.roots, cwd: await seatCwdOf(daemon, cfg, a.seat ?? a.id).catch(() => null) }));
+        // What it was told: Core's read of the agent's context, in the order it reached it, each piece with where it came from (the same
+        // answer as `rig context seat`). Check: Core's `rig context check` for this one agent. Propose: one repair from that check put in
+        // front of the person viewing, in Needs you; their Accept there applies it (Core does, on the answer).
+        if (what === "told") {
+          const t = await daemon(`/api/context/seat?${new URLSearchParams({ seat: a.seat })}`);
+          // Each piece's file, where one of this Studio's roots holds it, so its page can open it in Files.
+          const filesRef = (f) => (typeof f === "string" && f.startsWith("/") ? filesRefOf(f, cfg.roots) : null);
+          if (t.status === 200 && Array.isArray(t.body?.pieces)) t.body.pieces = t.body.pieces.map((x) => ({ ...x, filesRef: filesRef(x.file) }));
+          return json(res, 200, t.status === 200 && t.body?.seat ? { ok: true, ...t.body } : { ok: false, why: t.body?.message ?? (t.status === 404 ? "This version of OpenRig doesn't say what an agent was told." : "What this agent was told couldn't be read just now.") });
+        }
+        if (what === "check" && req.method === "POST") {
+          const t = await daemonPost("/api/context/check", { seat: a.seat }, 30000);
+          if (t.status === 200 && Array.isArray(t.body?.seats)) for (const seat of t.body.seats) seat.findings = (seat.findings ?? []).map((f) => ({ ...f, filesRef: f.at?.file?.startsWith?.("/") ? filesRefOf(f.at.file, cfg.roots) : null }));
+          return json(res, 200, t.status === 200 && Array.isArray(t.body?.seats) ? { ok: true, ...t.body } : { ok: false, why: t.body?.message ?? (t.status === 404 ? "This version of OpenRig can't check an agent's context." : "The check couldn't run just now.") });
+        }
+        if (what === "propose" && req.method === "POST") {
+          let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a repair this check offered." }); }
+          const repair = String(b.repair ?? "");
+          if (!/^[0-9a-f]{16}$/.test(repair)) return json(res, 400, { ok: false, why: "Not a repair this check offered." });
+          const person = await personId(req).catch(() => null);
+          if (!person) return json(res, 200, { ok: false, why: "Choose who you are in People first, so it can wait for you in Needs you." });
+          const t = await daemonPost(`/api/context/repairs/${repair}/propose`, { person });
+          if (!((t.status === 200 || t.status === 201) && t.body?.qitemId)) return json(res, 200, { ok: false, why: t.body?.message ?? "It couldn't be put in Needs you just now." });
+          // An open card may ask someone else (Core names whom): the tab then says whom it waits for, by their name in People.
+          const asks = typeof t.body.person === "string" ? t.body.person.replace(/@external$/, "") : person;
+          const other = t.body.existing === true && asks !== person ? asks : "";
+          const name = other ? ((await humans().catch(() => null))?.find((h) => h.id === other)?.name ?? other) : "";
+          return json(res, 200, { ok: true, qitemId: t.body.qitemId, existing: t.body.existing === true, ...(name ? { waitingFor: name } : {}) });
+        }
         // Watch: THIS agent's own screen, read through box-chat's curtain (its seat, never a generic box terminal). Typing comes next.
         if (what === "terminal") {
           if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });

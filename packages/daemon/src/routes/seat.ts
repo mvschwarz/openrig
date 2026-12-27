@@ -1,7 +1,7 @@
 import { RunnerChannel } from "../domain/runner-channel.js";
 import { parseSessionName } from "../domain/session-name.js";
 import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
-import { OutboxHandler, heldMessagesNotice } from "../domain/outbox-handler.js";
+import { OutboxHandler, heldMessagesNotice, standingWithheldPaste } from "../domain/outbox-handler.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
@@ -198,10 +198,12 @@ seatRoutes.get("/held-messages/:seatRef", c => {
       return c.json({ entry, ...(delivery ? { delivery } : {}), ...(coalesced.length > 0 ? { coalesced: { count: coalesced.length, outboxIds: coalesced } } : {}) });
     }
     const page = outbox.heldForNode(target.nodeId, Number(c.req.query("limit") ?? 100), Number(c.req.query("offset") ?? 0));
+    // Not a held message, but what holds them: OpenRig's own paste still in the seat's input with its Enter withheld.
+    const withheld = standingWithheldPaste(guard.db, target.nodeId, [target.session, c.req.param("seatRef")], target);
     return c.json({ ...page, items: page.items.map(entry => {
       const delivery = guarded?.lookup(entry.outboxId);
       return delivery ? { ...entry, delivery } : entry;
-    }) });
+    }), ...(withheld ? { inputHolds: withheld.notice } : {}) });
   } catch (error) { return c.json({ error: (error as Error).message }, 400); }
 });
 

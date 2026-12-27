@@ -47,7 +47,8 @@ export function wireTranscriptCaptureStops(db: Database.Database, eventBus: Pick
   const nodeExists = db.prepare("SELECT 1 FROM nodes WHERE id = ?");
   return eventBus.subscribe((event) => {
     if (event.type === "session.stopped") {
-      stopTranscriptRotation(event.sessionName);
+      // Capture is keyed by name alone, and this name's terminal is now another seat's.
+      if (!event.nameHeldElsewhere) stopTranscriptRotation(event.sessionName);
     } else if (event.type === "session.detached") {
       if (!nodeExists.get(event.nodeId)) stopTranscriptRotation(event.sessionName);
     } else if (event.type === "session.cleaned") {

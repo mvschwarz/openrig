@@ -346,13 +346,23 @@ export function committedVs(row, relay) {
  *  hub item ended (network-requests.ts: canceled/denied keep their reason; "Closed without a stated result." when it said nothing). */
 export const answerOfRow = (/** @type {any} */ row) => {
   if (row?.state !== "done" || ["canceled", "denied"].includes(row.closureReason)) return "";
+  // Only the hub's own close is an answer given on the network: Core writes "Answered: …" as its summary and closes it as its own sender
+  // (network-requests.ts). A row a seat closed here with words (the standard close, tidying a queue) is never the person's answer.
+  if (!String(row.summary ?? "").startsWith("Answered: ")) return "";
+  const by = row.closingTransition?.actorSession;
+  if (by !== undefined && by !== "daemon@kernel") return "";
   const words = typeof row.resolution === "string" ? row.resolution.trim() : "";
   return words === "Closed without a stated result." ? "" : words;
 };
 /** The mirror's recorded copies, noted for the box's Work at start whatever the notify loop does. @param {any} cfg */
 export const loadMirrored = (cfg) => { if (!cfg?.dataDir) return; try { noteMirroredFrom(storeFor(cfg)); } catch { /* no records yet */ } };
 /** Every request the mirror has recorded, so the box's Work knows its network copies (mirrored.mjs). @param {any} store */
-export const noteMirroredFrom = (store) => { const r = store?.read?.("mirror"); if (r?.ok) for (const c of Object.values(r.data.cards ?? {})) for (const req of [c?.sent?.req, ...(c?.reqs ?? [])]) noteMirrored(req); };
+export const noteMirroredFrom = (store) => {
+  const r = store?.read?.("mirror"); if (!r?.ok) return;
+  for (const c of Object.values(r.data.cards ?? {})) for (const req of [c?.sent?.req, ...(c?.reqs ?? [])]) noteMirrored(req);
+  // The ids kept beside the cards, so a copy whose card was trimmed past the cap is still bookkeeping after a restart.
+  for (const req of Array.isArray(r.data.reqs) ? r.data.reqs : []) noteMirrored(req);
+};
 /** The request a box card was copied to the network by, the "seat" way (an older Core: a plain request to the owner's person seat), from
  *  this Studio's own mirror record; null for a card copied any other way, or never. History reads that request's answer (answerOfRow) when the
  *  card closed with none recorded on it. @param {any} cfg @param {string} card */
@@ -512,6 +522,9 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         continue;
       }
     }
+    // A write outage here (a 5xx, or no answer: daemonPost turns a failed fetch into 503) isn't a refusal: the answer waits on the network and
+    // is tried again next pass, without spending a try, so a passing fault never drops it.
+    if (!w || w.status >= 500) { once(`relay-outage-${id}`, "studio-ui: an answer given on the network waits: this machine's Core couldn't take it just now (tried again next pass)"); continue; }
     const tries = (c.relayTries ?? 0) + 1;
     cards[id] = tries >= RELAY_MAX_TRIES ? { ...c, relayTries: tries, done: { at: iso, relayFailed: w?.status ?? 0 } } : { ...c, relayTries: tries };
     log.push(`studio-ui: an answer given on the network couldn't be recorded here (${w?.status ?? "no answer"}${tries >= RELAY_MAX_TRIES ? "; given up: it's in the network's Work" : "; tried again next pass"})`);
@@ -523,18 +536,21 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     if ((c.failed ?? 0) >= MIRROR_MAX_ATTEMPTS) continue;
     if (c.retryAt && t - Date.parse(c.retryAt) < MIRROR_RETRY_MS) continue;
     if (t - Date.parse(c.seen) >= MIRROR_SETTLE_MS) due.push(id); }
+  // Looked at in turn (never looked at first, then the longest since), so cards that can't be read or are parked never keep the rest from
+  // being copied: the same rotation as the copies' checks.
+  due.sort((x, y) => String(cards[x]?.lookedAt ?? "").localeCompare(String(cards[y]?.lookedAt ?? "")));
   if (due.length) {
     let noAsk = typeof net.askOwnPerson !== "function", owner = /** @type {any} */ (null), noSeat = false;
     const machine = typeof cfg?.workspace === "string" ? cfg.workspace.slice(0, 80) : "";
     for (const id of due.slice(0, 10)) {
       const card = await get(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), row = card?.status === 200 ? card.body : null;
-      if (!row) continue;
+      if (!row) { cards[id] = { ...cards[id], lookedAt: iso }; continue; }
       // Answered or closed since the list was read: nothing to file.
       if (CLOSED_STATES.has(row.state)) continue;
       // Only a card whose network answer Core can take back (relayable). One that's only parked or not open right now is looked at again
       // next pass, nothing recorded; one whose answer can never come back stays here, said once.
       const can = relayable(row, person);
-      if (can === "later") continue;
+      if (can === "later") { cards[id] = { ...cards[id], lookedAt: iso }; continue; }
       if (can === "never") {
         cards[id] = { ...cards[id], done: { at: iso, kept: "not relayable" } };
         once("not-relayable", "studio-ui: a question stays in this computer's Needs you only: its answer couldn't come back from the network (it isn't an ordinary question from an agent to this machine's person)");
@@ -544,7 +560,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
       // Recorded BEFORE Core is asked: a crash between the two leaves it "sent"; the check above finds Core's row, or past LOST_MS none.
       const record = async (/** @type {any} */ sent) => {
         cards[id] = { ...cards[id], sent, reqs: [...new Set([...(cards[id].reqs ?? []), req])] }; noteMirrored(req);
-        const w = await store.update("mirror", (d) => ({ data: { ...d, cards: trimMirror({ ...(d.cards ?? {}), [id]: cards[id] }) }, result: null }));
+        const w = await store.update("mirror", (d) => ({ data: keptMirror(d, { ...(d.cards ?? {}), [id]: cards[id] }, new Set(open.keys())), result: null }));
         return w?.ok !== false;
       };
       let r = /** @type {any} */ (null);
@@ -602,10 +618,19 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     }
   }
   for (const id of checkedIds) if (cards[id]) cards[id] = { ...cards[id], checkedAt: iso };
-  await store.update("mirror", (d) => ({ data: { ...d, cards: trimMirror({ ...(d.cards ?? {}), ...cards }, new Set(open.keys())) }, result: null }));
+  await store.update("mirror", (d) => ({ data: keptMirror(d, { ...(d.cards ?? {}), ...cards }, new Set(open.keys())), result: null }));
   for (const l of log) console.error(l);
   return { person, mirrored, relayed, network, closed };
 }
+/** The mirror's record with its cards trimmed, every request id any card ever held kept first in `reqs`, beside them. Every write that trims
+ *  goes through here, so no trim and no count of later copies ever drops a copy's id, and a restart still knows each copy as bookkeeping
+ *  in the box's Work (noteMirroredFrom). The ids are short strings, one per copy filed, the same set this process already holds in memory.
+ *  @param {any} d @param {Record<string, any>} all @param {Set<string>} open */
+const keptMirror = (d, all, open) => {
+  const ids = [...(Array.isArray(d?.reqs) ? d.reqs : []), ...Object.values(all).flatMap((c) => [c?.sent?.req, ...(c?.reqs ?? [])])]
+    .filter((x) => typeof x === "string" && x);
+  return { ...d, cards: trimMirror(all, open), reqs: [...new Set(ids)] };
+};
 // Copies still out (sent, not settled) and open cards not yet sent (their first-seen time is their settle clock) are always kept; the cap
 // bounds only the rest: settled records and cards no longer open.
 export const _trimMirror = (/** @type {Record<string, any>} */ c, /** @type {Set<string>} */ o) => trimMirror(c, o);

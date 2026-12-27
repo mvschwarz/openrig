@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { mirrorPass, mirrorIdOf, mirrorBody, relayOf, questionsOf, answerOfRow, committedVs, MIRROR_SETTLE_MS, MIRROR_RETRY_MS, RELAY_MAX_TRIES, CLOSE_GIVE_UP_MS } from "../server/places/needs-notify.mjs";
+import { mirrorPass, mirrorIdOf, mirrorBody, relayOf, questionsOf, answerOfRow, committedVs, noteMirroredFrom, MIRROR_SETTLE_MS, MIRROR_RETRY_MS, RELAY_MAX_TRIES, CLOSE_GIVE_UP_MS } from "../server/places/needs-notify.mjs";
 import { storeFor, _closeStores } from "../server/places/lib/context.mjs";
 import { workBookkeeping } from "../server/places/lib/housekeeping.mjs";
 import createCoreNetwork from "../modules/network/core.mjs";
@@ -42,7 +42,7 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
   const net = { ownerPersonSeat: async () => seat, boundSeat: async () => BOUND, askPerson: async (/** @type {any} */ x) => { state.asks.push(x); return state.ask; } };
   let now = T0;
   const pass = () => mirrorPass({ cfg, get, post, net, now: () => now, mirror: true });
-  return { cfg, state, pass, at: (/** @type {number} */ x) => { now = x; } };
+  return { cfg, state, pass, net, at: (/** @type {number} */ x) => { now = x; } };
 }
 const settled = async (w) => { await w.pass(); w.at(T0 + MIRROR_SETTLE_MS); await w.pass(); };
 
@@ -66,7 +66,7 @@ test("a plain ask sends its summary, never the row's body (paths, tokens, the co
 
 test("the person's answer on the network is recorded on the box card as theirs, relayed by the bound seat, a choice by its option", async (t) => {
   const w = world(t); await settled(w);
-  w.state.rows[w.state.asks[0].requestId] = { state: "done", closureReason: "no-follow-on", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", closureReason: "no-follow-on", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
   w.at(T0 + MIRROR_SETTLE_MS + 120_000);
   assert.deepEqual((await w.pass()).relayed, [A]);
   assert.deepEqual(w.state.posts, [{ p: `/api/queue/${A}/relayed-answer`, b: { attributedTo: "owner@external", channel: "network-request", text: "Saturday", questionId: "day", optionId: "sat", answeredAt: "2026-12-23T04:09:00.000Z", actor: BOUND } }]);
@@ -80,13 +80,13 @@ test("a canceled, refused or wordless close of the network copy is never recorde
     w.state.rows[w.state.asks[0].requestId] = row; w.at(T0 + MIRROR_SETTLE_MS + 120_000);
     assert.deepEqual((await w.pass()).relayed, [], JSON.stringify(row)); assert.deepEqual(w.state.posts, []);
   }
-  assert.equal(answerOfRow({ state: "done", resolution: "Friday" }), "Friday"); assert.equal(answerOfRow({ state: "in-progress", resolution: "x" }), "");
+  assert.equal(answerOfRow({ state: "done", summary: "Answered: Which day?", resolution: "Friday" }), "Friday"); assert.equal(answerOfRow({ state: "in-progress", resolution: "x" }), "");
 });
 
 test("a relay Core refuses is tried again next pass, at most three times, then given up and said", async (t) => {
   const lines = [], was = console.error; console.error = (...a) => { lines.push(a.join(" ")); }; t.after(() => { console.error = was; });
   const w = world(t); await settled(w);
-  w.state.rows[w.state.asks[0].requestId] = { state: "done", resolution: "Friday" }; w.state.relay = { status: 409 };
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", resolution: "Friday" }; w.state.relay = { status: 409 };
   for (let i = 1; i <= RELAY_MAX_TRIES + 1; i++) { w.at(T0 + MIRROR_SETTLE_MS + i * 120_000); await w.pass(); }
   assert.equal(w.state.posts.length, RELAY_MAX_TRIES, "three tries, then no more");
   assert.ok(lines.some((l) => /tried again next pass/.test(l))); assert.ok(lines.some((l) => /given up: it's in the network's Work/.test(l)));
@@ -98,7 +98,7 @@ test("a relay refused because the card was answered here meanwhile: the same ans
   const lines = [], was = console.error; console.error = (...a) => { lines.push(a.join(" ")); }; t.after(() => { console.error = was; });
   for (const [held, expect] of [[{ humanAnswers: { day: "sat" } }, "same"], [{ humanAnswers: { day: "fri" } }, "other"], [{ state: "done", resolution: "Saturday" }, "same"], [{ state: "done", resolution: "Sunday, please" }, "other"]]) {
     const w = world(t); await settled(w);
-    w.state.rows[w.state.asks[0].requestId] = { state: "done", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
+    w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
     w.state.relay = { status: 409 }; Object.assign(w.state.rows[A], held);
     w.at(T0 + MIRROR_SETTLE_MS + 120_000);
     // The card still reads open in this pass's list (the answer landed after it), so the relay is tried once and refused.
@@ -122,7 +122,7 @@ test("with more copies out than one pass reads, the oldest copy's answer still c
   for (let i = 1; w.state.asks.length < ids.length && i < 10; i++) { w.at(T0 + 2 * MIRROR_SETTLE_MS + i * 120_000); await w.pass(); }
   assert.equal(w.state.asks.length, ids.length, "all 22 filed");
   for (const a of w.state.asks) w.state.rows[a.requestId] = { state: "pending" };
-  w.state.rows[w.state.asks[0].requestId] = { state: "done", resolution: "Yes", tsUpdated: "2026-12-23T05:00:00.000Z" };
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", resolution: "Yes", tsUpdated: "2026-12-23T05:00:00.000Z" };
   let relayed = [];
   for (let i = 0; i < 3 && !relayed.length; i++) { w.at(T0 + 2 * MIRROR_SETTLE_MS + (20 + i) * 120_000); relayed = (await w.pass()).relayed; }
   assert.equal(relayed.length, 1, "the oldest copy's answer is read and relayed");
@@ -132,7 +132,7 @@ test("with more copies out than one pass reads, the oldest copy's answer still c
 test("a card that only dropped off the list keeps its copy followed; only a card that reads closed retires it", async (t) => {
   const w = world(t); await settled(w);
   w.state.items = []; w.at(T0 + MIRROR_SETTLE_MS + 120_000); await w.pass();
-  w.state.items = [A]; w.state.rows[w.state.asks[0].requestId] = { state: "done", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.state.items = [A]; w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
   w.at(T0 + MIRROR_SETTLE_MS + 240_000);
   assert.deepEqual((await w.pass()).relayed, [A], "relayed once it's back");
 });
@@ -146,7 +146,7 @@ test("more than one person on the network: nothing is filed; an answer after a s
   assert.equal(lines.filter((l) => /more than one person is on this network/.test(l)).length, 1, "said once");
   const seat = { seat: SEAT, persons: 1 }, v = world(t, { seat }); await settled(v);
   assert.equal(v.state.asks.length, 1);
-  seat.persons = 2; v.state.rows[v.state.asks[0].requestId] = { state: "done", resolution: "Saturday" };
+  seat.persons = 2; v.state.rows[v.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", resolution: "Saturday" };
   v.at(T0 + MIRROR_SETTLE_MS + 120_000); await v.pass(); v.at(T0 + MIRROR_SETTLE_MS + 240_000); await v.pass();
   assert.deepEqual(v.state.posts, [], "never relayed as this machine's person");
   assert.ok(lines.some((l) => /can't be credited here; the question stays open here/.test(l)));
@@ -166,7 +166,7 @@ test("several questions on one card stay on the box (one answer can't say which 
   await settled(w);
   assert.deepEqual(w.state.asks.map((x) => x.summary), ["Which opening day?"], "C has two questions, B is Later");
   w.state.items = [B, C]; Object.assign(w.state.rows[A], { state: "done", closureReason: "no-follow-on", resolution: "Saturday" });   // A answered on the box
-  w.state.rows[w.state.asks[0].requestId] = { state: "done", resolution: "Friday" };
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", resolution: "Friday" };
   w.at(T0 + MIRROR_SETTLE_MS + 120_000); await w.pass();
   assert.deepEqual(w.state.posts, [], "nothing relayed onto a card that's no longer open");
 });
@@ -344,7 +344,8 @@ function core(t, { old = false, items = [A] } = {}) {
   const relays = () => s.writes.filter((w) => w.p.endsWith("/relayed-answer"));
   /** The person answers the network copy. A new Core records the answer on the card itself (one relay per question, with its own network
    *  field), then closes the copy; placed: false is a card it couldn't record it on (the card stays open). An older Core only closes its
-   *  row with the person's words. */
+   *  row with the person's words, as it closes it from the hub (network-requests.ts): its summary says how the hub item ended, and Core's
+   *  own sender closes it. */
   const answer = (req, { by = "owner@external", name = "Rosa Owner", placed = true, resolution = "Answered on the network.", closureReason = "no-follow-on" } = {}) => {
     const id = s.mirrorOf[req], c = id ? s.rows[id] : null;
     if (!old && c && placed && closureReason === "no-follow-on") {
@@ -353,7 +354,8 @@ function core(t, { old = false, items = [A] } = {}) {
         questionId: q.id, ...(q.options[0].id ? { optionId: q.options[0].id } : {}), text: q.options[0].label, network: { hubQitemId: "qitem-netout-0123456789abcdef", answeredByName: name } })) };
       Object.assign(c, { state: "done", closureReason: "relayed-answer" }); s.items = s.items.filter((x) => x !== id);
     }
-    Object.assign(s.rows[req], { state: "done", closureReason, resolution, tsUpdated: "2026-12-23T04:09:00.000Z" });
+    const how = closureReason === "canceled" ? "Canceled" : closureReason === "denied" ? "Refused" : "Answered";
+    Object.assign(s.rows[req], { state: "done", closureReason, resolution, summary: `${how}: ${s.rows[req].summary ?? ""}`, closingTransition: { actorSession: "daemon@kernel" }, tsUpdated: "2026-12-23T04:09:00.000Z" });
   };
   const settle = async () => { await pass(); now = T0 + MIRROR_SETTLE_MS; await pass(); };
   return { cfg, s, pass, settle, asks, relays, answer, lines, at: (/** @type {number} */ x) => { now = x; }, later: (/** @type {number} */ n = 1) => { now += n * 120_000; }, now: () => now };
@@ -825,7 +827,7 @@ test("trimming the mirror's record never drops a copy still out; the cap bounds 
 test("a relay Core keeps in a moved question's history only isn't a delivered answer: said once, settled, never called relayed", async (t) => {
   const lines = [], was = console.error; console.error = (...a) => { lines.push(a.join(" ")); }; t.after(() => { console.error = was; });
   const w = world(t); await settled(w);
-  w.state.rows[w.state.asks[0].requestId] = { state: "done", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
   w.state.relay = { status: 200, body: { historyOnly: true } };
   w.at(T0 + MIRROR_SETTLE_MS + 120_000);
   assert.deepEqual((await w.pass()).relayed, [], "not relayed");
@@ -840,4 +842,85 @@ test("the mirror's recorded copies are known to the box's Work at start, whateve
   assert.equal(isMirrored(req), false);
   loadMirrored(cfg);
   assert.equal(isMirrored(req), true);
+});
+
+// Only an answer the network gave counts: Core's hub close says "Answered: …" and is Core's own write. A copy's row closed here with words
+// (a seat tidying its queue with the standard close) is never the person's answer.
+test("a copy closed here with words is never the person's answer; only the hub's close is", async (t) => {
+  const w = world(t); await settled(w);
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", closureReason: "no-follow-on", summary: "To you via network hub: Which opening day?", resolution: "Tidied my queue.", closingTransition: { actorSession: BOUND } };
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000);
+  assert.deepEqual((await w.pass()).relayed, []); assert.deepEqual(w.state.posts, [], "nothing recorded on the card");
+  assert.equal(answerOfRow({ state: "done", summary: "To you via network hub: x", resolution: "Friday" }), "", "no hub mark");
+  assert.equal(answerOfRow({ state: "done", summary: "Answered: x", resolution: "Friday", closingTransition: { actorSession: "lead@team" } }), "", "the mark, but closed by a seat");
+  assert.equal(answerOfRow({ state: "done", summary: "Answered: x", resolution: "Friday", closingTransition: { actorSession: "daemon@kernel" } }), "Friday");
+});
+
+// A write outage here (a 5xx, or no answer) isn't a refusal: the answer waits on the network and is tried again, never given up for it.
+test("a relay that meets a write outage waits and tries again without spending its tries", async (t) => {
+  const w = world(t); await settled(w);
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", resolution: "Friday" }; w.state.relay = { status: 503 };
+  for (let i = 1; i <= RELAY_MAX_TRIES + 2; i++) { w.at(T0 + MIRROR_SETTLE_MS + i * 120_000); await w.pass(); }
+  w.state.relay = null; w.at(T0 + MIRROR_SETTLE_MS + 20 * 120_000);
+  assert.deepEqual((await w.pass()).relayed, [A], "relayed once writes work again");
+});
+
+// New cards are looked at in turn: ten that can't be read (or are parked) never keep the next one from being copied.
+test("ten new cards that can't be read yet never keep a later card from being copied", async (t) => {
+  const blockers = Array.from({ length: 10 }, (_, i) => `qitem-20261223040600-${String(i).padStart(16, "0")}`);
+  const w = world(t, { items: [...blockers, A] }); await settled(w);
+  for (let i = 1; i <= 2; i++) { w.at(T0 + MIRROR_SETTLE_MS + i * 120_000); await w.pass(); }
+  assert.equal(w.state.asks.length, 1, "the card behind them is copied within a pass or two");
+});
+
+// A long answer given on the network comes back: the relay is held to Studio's 65,536-character bound, not a send's 4,000.
+test("a long answer given on the network is admitted for relay, up to Studio's 65,536-character bound", () => {
+  const b = { attributedTo: "owner@external", channel: "network-request", text: "x".repeat(5000), actor: BOUND };
+  assert.equal(admitted(`/api/queue/${A}/relayed-answer`, b), true, "5,000 characters");
+  assert.equal(admitted(`/api/queue/${A}/relayed-answer`, { ...b, text: "x".repeat(65_537) }), false, "past 65,536");
+});
+
+// The mirror's request ids outlive the 500-card trim, so after a restart an old copy's row is still bookkeeping in the box's Work.
+test("a copy's request id stays in the mirror's record after its card is trimmed, and a restart knows it", async (t) => {
+  const w = world(t);
+  const old = "qitem-20261222000000-00000000000000ff";
+  const cards = { "qitem-trimmed-0": { seen: "2026-01-01T00:00:00Z", sent: { req: old, at: "x" }, done: { at: "x", relayed: true } } };
+  for (let i = 1; i < 600; i++) cards[`qitem-trimmed-${i}`] = { seen: `2026-12-23T00:${String(i % 60).padStart(2, "0")}:00Z`, sent: { req: `qitem-20261222000000-${String(i).padStart(16, "0")}`, at: "x" }, done: { at: "x" } };
+  await storeFor(w.cfg).update("mirror", (d) => ({ data: { ...d, cards }, result: null }));
+  await w.pass();
+  const rec = storeFor(w.cfg).read("mirror").data;
+  assert.ok(Object.keys(rec.cards).length <= 500, "the cards stay capped");
+  assert.equal(rec.cards["qitem-trimmed-0"], undefined, "the oldest settled card is trimmed");
+  assert.ok((rec.reqs ?? []).includes(old), "its request id is kept");
+  const fresh = "qitem-20261222000000-0000000000000abc";
+  noteMirroredFrom({ read: () => ({ ok: true, data: { cards: {}, reqs: [fresh] } }) });
+  assert.equal(isMirrored(fresh), true, "a restart reads the kept ids");
+});
+
+// Every copy's id outlives any trim, however many copies follow it: no count of later copies makes an old one ordinary work again.
+test("a copy's request id is kept after 5,000 more copies are filed", async (t) => {
+  const w = world(t);
+  const old = "qitem-20261222000000-00000000000000ee";
+  const reqs = [old, ...Array.from({ length: 5000 }, (_, i) => `qitem-20261222000001-${String(i).padStart(16, "0")}`)];
+  await storeFor(w.cfg).update("mirror", (d) => ({ data: { ...d, cards: {}, reqs }, result: null }));
+  await w.pass();
+  assert.ok(storeFor(w.cfg).read("mirror").data.reqs.includes(old), "the oldest id is still recorded");
+});
+
+// The write that records a send trims the cards too, so it keeps their ids first: a stop right after it loses no copy's identity.
+test("recording a send keeps every trimmed card's request ids, before the pass's last write", async (t) => {
+  const ids = Array.from({ length: 501 }, (_, i) => `qitem-20261223040600-${String(i).padStart(16, "0")}`);
+  const w = world(t, { items: ids });
+  const olds = ids.map((_, i) => `qitem-20261222000002-${String(i).padStart(16, "0")}`);
+  const cards = Object.fromEntries(ids.map((id, i) => [id, { seen: "2026-12-23T00:00:00Z", failed: 1, retryAt: "2026-12-23T00:00:00Z", reqs: [olds[i]] }]));
+  for (const id of ids) w.state.rows[id] = { humanQuestions: JSON.stringify(Q) };
+  await storeFor(w.cfg).update("mirror", (d) => ({ data: { ...d, cards }, result: null }));
+  /** What the record holds when the first copy is asked for: what a restart would read if the process stopped there. */
+  let atAsk = null;
+  const ask = (/** @type {any} */ x) => { if (!atAsk) atAsk = structuredClone(storeFor(w.cfg).read("mirror").data); w.state.asks.push(x); return w.state.ask; };
+  w.net.askPerson = async (x) => ask(x);
+  w.at(T0 + MIRROR_SETTLE_MS); await w.pass();
+  assert.ok(atAsk, "a copy was asked for");
+  const kept = new Set([...(atAsk.reqs ?? []), ...Object.values(atAsk.cards).flatMap((c) => c?.reqs ?? [])]);
+  assert.deepEqual(olds.filter((r) => !kept.has(r)), [], "no earlier attempt's id is lost");
 });
