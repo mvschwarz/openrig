@@ -31,6 +31,27 @@ transport-neutral mechanics; installing it does not create an approval gate or
 choose a connector. If policy leaves a material decision ambiguous, identify the
 missing authority. Do not convert a solvable technical failure into a human gate.
 
+## Answering someone who wrote to you
+
+A message from an outside person (Slack, Telegram or another gateway route) is theirs to be answered, and you're the one
+to answer it. Replying in the same conversation needs no approval, whether or not you've been told so for this person:
+
+```bash
+rig queue create --destination <id>@external --human-intent update --reply-to <their row> --body-file <answer>
+```
+
+This covers the person who asked, in the conversation they asked in. It doesn't open sending to people who didn't write
+in, and the sharing guidance still says what may go in the answer.
+
+If something does have to wait (the request needs an authority you don't have), do both, at once:
+
+1. Tell the person, in the same conversation, what's waiting and why, with the command above.
+2. Ask the owner with a question addressed to them, so it shows in their Needs you
+   (`--destination <owner-id>@external --human-intent decision`), and block your work row on that question
+   (`rig queue block <their row> --on <question id> --wake-after <duration>`).
+
+Never wait only in your terminal: nobody is watching it.
+
 ## Discover, check, send, inspect
 
 Discover the registered participants and inspect the chosen human:
