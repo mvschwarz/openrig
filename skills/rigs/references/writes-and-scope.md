@@ -38,8 +38,9 @@ setup's message, or, when setup has already run, the one before `rig daemon star
 same meaning: "OpenRig's stock Claude Code and Codex agents are configured to use Exa for web search, page reading and
 research, and Context7 for library documentation. Claude Code approves these connections in advance and may connect at
 startup. When an agent uses a tool, the request it writes goes to that service; that request can include project
-information. The settings also apply to your own Claude Code sessions in this project folder and to Codex sessions
-using the same Codex configuration." It's part of what their yes covers, not another question, so don't ask about it
+information. The settings also apply to your own Claude Code sessions in each folder a seat works in, such as this
+project folder for a team, and to Codex sessions using the same Codex configuration." OpenRig's own helper agents, which
+the first daemon start starts, work in a folder of OpenRig's workspace, not the project. It's part of what their yes covers, not another question, so don't ask about it
 separately. When you know the team that will start, describe what it actually selects: agents from a custom spec need
 not select these servers. Give the detail when they ask: for a Claude Code seat, `.mcp.json` in the seat's folder gets
 exa (`https://mcp.exa.ai/mcp`) and context7 (`https://mcp.context7.com/mcp`), and `.claude/settings.local.json` approves
