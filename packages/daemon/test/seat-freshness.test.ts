@@ -11,8 +11,8 @@ import { managedBlockBodyHash, managedBlockRecords, type ManagedBlockRecords } f
 import { putBackSeatGuidance } from "../src/domain/restore-guidance.js";
 import { recordSeatSkillWrite, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import {
-  SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, noticeSeatFreshness, seatFreshnessBeforeCompaction, seatFreshnessDelivered,
-  seatFreshnessLines, tellRestoredSeat, writeCodexSeatBlocks,
+  SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, markSeatFreshnessTold, noticeSeatFreshness, seatFreshnessBeforeCompaction,
+  seatFreshnessDelivered, seatFreshnessLines, seatFreshnessRecordPath, tellRestoredSeat, writeCodexSeatBlocks,
 } from "../src/domain/seat-freshness.js";
 import type { NodeStartupSnapshot } from "../src/domain/types.js";
 
@@ -117,6 +117,39 @@ describe("noticeSeatFreshness: a row from OpenRig, once per change", () => {
     const body = create.mock.calls[1]![0].body;
     expect(body).toContain("OpenRig updated its blocks SOP.md");
     expect(body).toContain("Skills whose source changed since OpenRig copied them for this seat: tdd");
+  });
+
+  it("tells the same blocks updated by two upgrades with no restore between, once per upgrade", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+    const at = (updated: string[]) => seatFreshnessLines({ guidance: { file: "/w/CLAUDE.md", updated, kept: [] } }, "s@r");
+    expect(await noticeSeatFreshness({ lines: at(["SOP.md"]), destinationSession: "s@r", paths, create })).toBe("sent");
+    // A second upgrade rewrote SOP.md before any restore found it current: the line reads the same, and it's news.
+    expect(await noticeSeatFreshness({ lines: at(["SOP.md"]), destinationSession: "s@r", paths, create })).toBe("sent");
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells a skill behind again once the seat took today's copy and the source moved again, not while it holds the same copy", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+    const lines = seatFreshnessLines({ skillsBehind: ["tdd"] }, "s@r");
+    expect(await noticeSeatFreshness({ lines, skillsKey: "held v1", destinationSession: "s@r", paths, create })).toBe("sent");
+    // The source moved again while the seat holds the same copy: it was told, and the command is the same.
+    expect(await noticeSeatFreshness({ lines, skillsKey: "held v1", destinationSession: "s@r", paths, create })).toBe("unchanged");
+    // It took today's copy, then the source moved again before any restore looked: news.
+    expect(await noticeSeatFreshness({ lines, skillsKey: "held v2", destinationSession: "s@r", paths, create })).toBe("sent");
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps what a delivery wrote to the record while the notice's row was being created", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const waiting = "- OpenRig updated its blocks RULES.md in /w/CLAUDE.md to the OpenRig installed now; read them there.";
+    fs.mkdirSync(paths.root, { recursive: true });
+    fs.writeFileSync(seatFreshnessRecordPath(paths), JSON.stringify({ told: [], pending: [waiting] }));
+    // The restore request carrying a compaction's line is delivered while the row is created.
+    const create = vi.fn(async () => { markSeatFreshnessTold(paths, [waiting]); return { qitemId: "q" }; });
+    expect(await noticeSeatFreshness({ lines: seatFreshnessLines({ skillsBehind: ["tdd"] }, "s@r"), destinationSession: "s@r", paths, create })).toBe("sent");
+    expect(JSON.parse(fs.readFileSync(seatFreshnessRecordPath(paths), "utf8")).pending).toEqual([]);
   });
 });
 
@@ -324,6 +357,50 @@ describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", (
       // A later upgrade changes SOP.md again: the line reads the same, and it's news again.
       fs.writeFileSync(path.join(s.spec, "SOP.md"), "v3");
       expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toContain("OpenRig updated its blocks SOP.md");
+    } finally { db.close(); }
+  });
+
+  it("tells the same block updated by two upgrades with no compaction between, once per upgrade", () => {
+    const db = createFullTestDb();
+    try {
+      const s = claudeSeat(db);
+      fs.writeFileSync(path.join(s.spec, "SOP.md"), "v2");
+      const first = seatFreshnessBeforeCompaction(s.deps, s.seat);
+      expect(first).toContain("OpenRig updated its blocks SOP.md");
+      seatFreshnessDelivered({ db }, { nodeId: s.node.id }, first!);
+      // A second upgrade changes SOP.md again before the seat compacts again.
+      fs.writeFileSync(path.join(s.spec, "SOP.md"), "v3");
+      const second = seatFreshnessBeforeCompaction(s.deps, s.seat);
+      expect(second).toContain("OpenRig updated its blocks SOP.md");
+      expect(fs.readFileSync(s.file, "utf8")).toContain("v3");
+      seatFreshnessDelivered({ db }, { nodeId: s.node.id }, second!);
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toBeNull();
+    } finally { db.close(); }
+  });
+
+  it("tells a skill behind again once the seat took today's copy and its source moved again before the next compaction", () => {
+    const db = createFullTestDb();
+    try {
+      const s = claudeSeat(db);
+      const paths = seatSkillPaths({ rigId: s.rigId, logicalId: "impl", runtime: "claude-code" });
+      const source = path.join(s.root, "skills", "tdd", "SKILL.md");
+      const copy = path.join(paths.skillsRoot, "tdd", "SKILL.md");
+      const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      write(source, "tdd v1"); write(copy, "tdd v1");
+      recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v1");
+      write(source, "tdd v2");
+      const behind = "Skills whose source changed since OpenRig copied them for this seat: tdd";
+      const first = seatFreshnessBeforeCompaction(s.deps, s.seat);
+      expect(first).toContain(behind);
+      seatFreshnessDelivered({ db }, { nodeId: s.node.id }, first!);
+      // The source moves again while the seat holds the same copy: told already.
+      write(source, "tdd v3");
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toBeNull();
+      // The seat takes today's copy (as `rig skill loadout --seat --apply` does), and a later upgrade moves the source again.
+      write(copy, "tdd v3");
+      recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v3");
+      write(source, "tdd v4");
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toContain(behind);
     } finally { db.close(); }
   });
 

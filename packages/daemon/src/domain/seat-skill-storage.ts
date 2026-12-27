@@ -1107,6 +1107,17 @@ export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
   return [...behind].sort();
 }
 
+/** What the seat holds of `folders` (skill folders behind their source): a digest of OpenRig's recorded copies in them,
+ *  which changes when the seat takes today's copy of one. Keys the notice's skills line (seat-freshness). */
+export function seatSkillsHeldDigest(paths: SeatSkillPaths, folders: readonly string[]): string {
+  const wanted = new Set(folders);
+  const held = [...recordedSeatSkillFiles(paths)].flatMap(([file, entry]) => {
+    const relative = nodePath.relative(paths.skillsRoot, file);
+    return !relative.startsWith("..") && !nodePath.isAbsolute(relative) && wanted.has(relative.split(nodePath.sep)[0]!) ? [`${relative}\0${entry.sha256}`] : [];
+  });
+  return sha256(Buffer.from(held.sort().join("\n")));
+}
+
 /** Whether OpenRig has a record of writing this seat's skills (so a restore can rebuild its storage). */
 export function hasSeatSkillRecords(paths: SeatSkillPaths): boolean {
   return fs.existsSync(paths.manifestPath) || fs.existsSync(paths.projectionsPath);

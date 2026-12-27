@@ -10,7 +10,8 @@
 // What changed is told to the seat once, line by line: in the post-compaction restore prompt for a compaction, else as a
 // queue row from OpenRig (`noticeSeatFreshness`). Each line is recorded as told only once it reached the seat (the row
 // exists, or the restore request carrying it was delivered), so a daemon restart or a later restore with nothing new sends
-// nothing, and a line that stays true (a block kept because it was edited) isn't told again. A resumed Codex conversation
+// nothing, and a line that stays true (a block kept because it was edited) isn't told again, while each rewrite of
+// OpenRig's blocks is. A resumed Codex conversation
 // keeps the instructions it started with, whatever a resume passes it, so a Codex seat's notice points to a file in its own
 // storage holding OpenRig's current blocks for it (`writeCodexSeatBlocks`). Nothing here refuses, delays or fails a
 // restore: a failure is a note.
@@ -23,7 +24,7 @@ import type { NodeStartupSnapshot } from "./types.js";
 import { daemonRigCli, seatRigCliState } from "./seat-rig-cli.js";
 import { managedBlockRecords } from "./managed-block-records.js";
 import { managedBlockText } from "./managed-blocks.js";
-import { seatSkillPaths, seatSkillsBehindSource, type SeatSkillPaths } from "./seat-skill-storage.js";
+import { seatSkillPaths, seatSkillsBehindSource, seatSkillsHeldDigest, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 
 /** The first words of a seat freshness notice. */
@@ -61,7 +62,7 @@ export function seatFreshnessLines(change: SeatFreshnessChange, session: string)
     lines.push(`- Your rig command is now ${change.rig.version ? `rig ${change.rig.version}` : "the daemon's"} at ${change.rig.to} (it was ${change.rig.from}): the daemon pointed this home's seat rig links at its own CLI when it started.`);
   }
   if (change.skillsBehind && change.skillsBehind.length > 0) {
-    lines.push(`- Skills whose source changed since OpenRig copied them for this seat: ${change.skillsBehind.join(", ")}. Your saved copies stay as they are; \`rig skill loadout --seat ${session} --apply\` takes today's (an edited copy is kept).`);
+    lines.push(`${SKILLS_LINE}${change.skillsBehind.join(", ")}. Your saved copies stay as they are; \`rig skill loadout --seat ${session} --apply\` takes today's (an edited copy is kept).`);
   }
   return noticeOf(lines);
 }
@@ -72,6 +73,8 @@ const WHATS_NEW_LINE = "- What changed in this release: `rig context get referen
 const CODEX_FILE_LINE = "- OpenRig's current blocks for this seat are in ";
 /** How the updated-blocks line begins: the one line a later evaluation can't compute again, since the blocks are current. */
 const UPDATED_LINE = "- OpenRig updated its blocks ";
+/** How the skills line begins: its key also covers the copies the seat holds. */
+const SKILLS_LINE = "- Skills whose source changed since OpenRig copied them for this seat: ";
 /** A notice around its body lines, or nothing without any. */
 const noticeOf = (body: readonly string[]): string[] => (body.length > 0 ? [SEAT_FRESHNESS_LINE, ...body, WHATS_NEW_LINE] : []);
 /** A notice's body lines: what it tells, without its first line and What's new. */
@@ -84,10 +87,12 @@ export function seatFreshnessRecordPath(paths: Pick<SeatSkillPaths, "root">): st
 
 export type SeatFreshnessNotice = "sent" | "unchanged" | "nothing" | "failed";
 
-/** A line's key in the record: its text, and for the Codex file's line `key` (what the file holds), so a changed file is
- *  told again while the line reads the same. */
-const lineKey = (line: string, key = ""): string =>
-  createHash("sha256").update(`${line}\n\0${line.startsWith(CODEX_FILE_LINE) ? key : ""}`).digest("hex");
+/** What a line's key covers besides its text: for the Codex file's line what the file holds, and for the skills line the
+ *  copies the seat holds (`seatSkillsHeldDigest`), so a changed file, or a skill behind again after the seat took today's
+ *  copy, is told again while the line reads the same. */
+interface LineKeys { codexFile?: string; skills?: string }
+const lineKey = (line: string, keys: LineKeys = {}): string =>
+  createHash("sha256").update(`${line}\n\0${line.startsWith(CODEX_FILE_LINE) ? keys.codexFile ?? "" : line.startsWith(SKILLS_LINE) ? keys.skills ?? "" : ""}`).digest("hex");
 
 /** The seat's record: the keys of the lines it was told, and the lines a compaction carries that haven't reached it yet. */
 interface FreshnessRecord { told: string[]; pending: string[] }
@@ -113,20 +118,22 @@ function writeFreshnessRecord(paths: Pick<SeatSkillPaths, "root">, record: Fresh
 }
 
 /** What the seat wasn't told of `body` (the lines true now), and its told keys kept to those lines: a line that stopped
- *  being true is forgotten, so when it comes back true (the same blocks updated by a later upgrade, a skill behind its
- *  source again) it's news again. A line that stays true stays told. */
-function untoldOf(record: FreshnessRecord, body: readonly string[], key?: string): { untold: string[]; stillTold: string[] } {
-  const current = new Set(body.map((line) => lineKey(line, key)));
+ *  being true is forgotten, so when it comes back true it's news again. A line that stays true stays told. An
+ *  updated-blocks line is never a repeat: it's computed only when OpenRig has just rewritten those blocks (an undelivered
+ *  attempt's comes back through pending, not as fresh), so a second upgrade's rewrite is told even with no restore or
+ *  compaction between the two. */
+function untoldOf(record: FreshnessRecord, body: readonly string[], keys?: LineKeys): { untold: string[]; stillTold: string[] } {
+  const current = new Set(body.map((line) => lineKey(line, keys)));
   const stillTold = record.told.filter((told) => current.has(told));
   const told = new Set(stillTold);
-  return { untold: body.filter((line) => !told.has(lineKey(line, key))), stillTold };
+  return { untold: body.filter((line) => line.startsWith(UPDATED_LINE) || !told.has(lineKey(line, keys))), stillTold };
 }
 
 /** Record that each body line of `lines` reached the seat (a row it holds, or a restore request delivered to it). */
-export function markSeatFreshnessTold(paths: Pick<SeatSkillPaths, "root">, lines: readonly string[], key?: string): void {
+export function markSeatFreshnessTold(paths: Pick<SeatSkillPaths, "root">, lines: readonly string[], keys?: LineKeys): void {
   const record = readFreshnessRecord(paths);
   const body = bodyOf(lines);
-  writeFreshnessRecord(paths, { told: [...record.told, ...body.map((line) => lineKey(line, key))], pending: record.pending.filter((line) => !body.includes(line)) });
+  writeFreshnessRecord(paths, { told: [...record.told, ...body.map((line) => lineKey(line, keys))], pending: record.pending.filter((line) => !body.includes(line)) });
 }
 
 /**
@@ -138,14 +145,17 @@ export async function noticeSeatFreshness(deps: {
   lines: string[];
   /** What the lines point to, when it can change while they don't (the Codex file's content). */
   key?: string;
+  /** The skill copies the seat holds (`seatSkillsHeldDigest`), so a skill behind again after it took today's copy is news. */
+  skillsKey?: string;
   destinationSession: string;
   /** The seat's storage, where the record lives. */
   paths: Pick<SeatSkillPaths, "root">;
   create: (row: { sourceSession: string; destinationSession: string; summary: string; body: string; tags: string[]; wakeTrigger: "openrig" }) => Promise<{ qitemId: string }>;
 }): Promise<SeatFreshnessNotice> {
+  const keys: LineKeys = { codexFile: deps.key, skills: deps.skillsKey };
   const record = readFreshnessRecord(deps.paths);
   const lines = bodyOf(deps.lines);
-  const { untold, stillTold } = untoldOf(record, lines, deps.key);
+  const { untold, stillTold } = untoldOf(record, lines, keys);
   if (untold.length === 0) {
     if (stillTold.length !== record.told.length) writeFreshnessRecord(deps.paths, { told: stillTold, pending: record.pending });
     return lines.length === 0 ? "nothing" : "unchanged";
@@ -155,7 +165,9 @@ export async function noticeSeatFreshness(deps: {
     await deps.create({ sourceSession: OPENRIG_SENDER, destinationSession: deps.destinationSession, summary: SEAT_FRESHNESS_LINE,
       body, tags: [SEAT_FRESHNESS_TAG], wakeTrigger: "openrig" });
   } catch { return "failed"; }
-  writeFreshnessRecord(deps.paths, { told: [...stillTold, ...untold.map((line) => lineKey(line, deps.key))], pending: record.pending });
+  // Read again: a compaction or a delivery for this seat may have written the record while the row was created.
+  const now = readFreshnessRecord(deps.paths);
+  writeFreshnessRecord(deps.paths, { told: [...untoldOf(now, lines, keys).stillTold, ...untold.map((line) => lineKey(line, keys))], pending: now.pending });
   return "sent";
 }
 
@@ -242,13 +254,15 @@ export async function tellRestoredSeat(deps: {
     if (input.runtime !== "claude-code" && input.runtime !== "codex") return "skipped";
     const paths = seatSkillPaths({ rigId: input.rigId, logicalId: input.logicalId, runtime: input.runtime });
     const codex = input.runtime === "codex" ? writeCodexSeatBlocks({ startupCtx: input.startupCtx, cwd: input.cwd, paths }) : null;
+    const skillsBehind = seatSkillsBehindSource(paths);
     const lines = seatFreshnessLines({
       ...(input.guidance ? { guidance: input.guidance } : {}),
       ...(codex ? { codexBlocksFile: codex.file } : {}),
-      skillsBehind: seatSkillsBehindSource(paths),
+      skillsBehind,
       ...(input.runtime === "claude-code" ? { rig: seatRigMove(deps.claudeLaunch?.(input.nodeId)) } : {}),
     }, input.sessionName);
-    return await noticeSeatFreshness({ lines, ...(codex ? { key: codex.sha256 } : {}), destinationSession: input.sessionName, paths, create: deps.create });
+    return await noticeSeatFreshness({ lines, ...(codex ? { key: codex.sha256 } : {}), skillsKey: seatSkillsHeldDigest(paths, skillsBehind),
+      destinationSession: input.sessionName, paths, create: deps.create });
   } catch { return "failed"; }
 }
 
@@ -279,13 +293,14 @@ export function seatFreshnessBeforeCompaction(deps: {
     if (!node) return null;
     const guidance = refreshSeatGuidanceBeforeCompaction({ db: deps.db, nodeId: seat.nodeId, cwd: seat.cwd ?? node.cwd,
       claudeManagedBlockFile: deps.claudeManagedBlockFile(node.rigId), seatSkillsLineYes: deps.seatSkillsLineYes() });
-    const fresh = bodyOf(seatFreshnessLines({ ...(guidance ? { guidance } : {}), skillsBehind: seatSkillsBehindSource(node.paths),
+    const skillsBehind = seatSkillsBehindSource(node.paths);
+    const fresh = bodyOf(seatFreshnessLines({ ...(guidance ? { guidance } : {}), skillsBehind,
       rig: seatRigMove(deps.claudeLaunch(seat.nodeId)) }, seat.sessionName));
     const record = readFreshnessRecord(node.paths);
     // From an attempt whose request wasn't delivered, only what can't be computed again: the blocks it updated, which are
     // current now. Its other lines are computed afresh, so one that stopped being true isn't carried.
     const carried = record.pending.filter((line) => line.startsWith(UPDATED_LINE));
-    const { untold, stillTold } = untoldOf(record, [...new Set([...carried, ...fresh])]);
+    const { untold, stillTold } = untoldOf(record, [...new Set([...carried, ...fresh])], { skills: seatSkillsHeldDigest(node.paths, skillsBehind) });
     writeFreshnessRecord(node.paths, { told: stillTold, pending: untold });
     return untold.length > 0 ? noticeOf(untold).join("\n") : null;
   } catch { return null; }
@@ -296,7 +311,7 @@ export function seatFreshnessDelivered(deps: { db: Database.Database }, seat: { 
   try {
     if (!seat.nodeId) return;
     const node = claudeSeatPaths(deps.db, seat.nodeId);
-    if (node) markSeatFreshnessTold(node.paths, text.split("\n"));
+    if (node) markSeatFreshnessTold(node.paths, text.split("\n"), { skills: seatSkillsHeldDigest(node.paths, seatSkillsBehindSource(node.paths)) });
   } catch { /* best effort */ }
 }
 
