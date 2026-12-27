@@ -29,3 +29,33 @@ test("an empty Home says what a workstream is once, only while none exists", () 
   assert.ok(!toHtml(todayTpl(base)).includes(TWORDS.streamsTeach), "one exists, or the list wasn't read: no line");
   assert.equal(TWORDS.streamsTeach, "A workstream gathers the posts about one line of work into a daily journal. Ask your Advisor to start one.");
 });
+
+// A slice Core counts no proof contract for (0 of 0, an older slice) whose own plan has every promise proven: its Where column says Proven,
+// so its Proven column says it too, never "Not yet" beside it on the same row.
+test("no proof contract in Core, every promise proven by Studio's own reading: Proven in both columns", async () => {
+  const { whereWords } = await import("../web/places/work/plan.mjs");
+  const s = { scope: { paired: 0, total: 0, stage: "active" }, stage: { key: "done" }, total: 2, proven: 2 };
+  assert.equal(whereWords(s), "Proven");
+  assert.equal(PROVEN_WORDS.of(s), "Proven");
+  assert.equal(PROVEN_WORDS.of({ ...s, stage: { key: "build" } }), "Not yet", "not done: Not yet, as before");
+});
+
+// The mission summary (the overview and the board) carries the changed mark, so a slice whose work couldn't be read (its stage a plain
+// unknown, no counts sent) still reads Changed there, as on its mission page.
+test("the mission summary's changed mark reads Changed wherever the slice is drawn", async () => {
+  const { proofChanged } = await import("../web/places/work/proof-changed.mjs");
+  assert.equal(proofChanged({ changedProof: true, stage: { key: "unknown" } }), true);
+  assert.equal(PROVEN_WORDS.of({ changedProof: true, scope: { paired: 2, total: 2 } }), "Changed");
+  const work = fs.readFileSync(new URL("../server/places/work.mjs", import.meta.url), "utf8");
+  assert.match(work, /\.\.\.\(proofChanged\(x\) \? \{ changedProof: true \} : \{\}\)/, "the summary sends it");
+});
+
+// Home's workstreams list is a hint (the one teaching line): it's read on its own, never in the reads that gate the lead's readiness and
+// the Ask box, so a slow list (a paired machine's Press refreshing first) never holds them up.
+test("Home reads the workstreams list on its own, outside the reads that gate the lead's readiness", () => {
+  const home = fs.readFileSync(new URL("../web/places/home/index.mjs", import.meta.url), "utf8");
+  const gate = /const \[ar, wr, nb, si, ro[^\]]*\] = await Promise\.all\(\[[\s\S]*?\]\);/.exec(home)?.[0] ?? "";
+  assert.ok(gate, "the gating read is there");
+  assert.doesNotMatch(gate, /needs\/workstreams/, "not in the gating read");
+  assert.match(home, /Promise\.resolve\(ctx\.api\("\/api\/places\/needs\/workstreams"\)\)\.catch\(\(\) => null\)\.then\(/, "read on its own");
+});
