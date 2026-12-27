@@ -708,3 +708,29 @@ for (const skipMap of [false, true]) {
     expect(first.e.getOwedRestore(seat)?.stage).not.toBe('unconfirmed_continuation');
   });
 }
+
+// --- 7. With main's pending-restore threshold notice -------------------------------------------------------------------
+
+it('a step pending over the threshold is reported within the bound, and past it a new preparation takes its place and settles that notice', async () => {
+  const f = fixture();
+  const reported: Array<{pendingOverThreshold?: {stage: string}}> = [];
+  const ended = vi.fn();
+  const first = await compact(f, {onRestoreDeliveryFailure: async (failure: {pendingOverThreshold?: {stage: string}}) => { reported.push(failure); }, onCompactionDebtEnded: ended});
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  f.busy(true);
+  f.advance(10 * 60_000);
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false});
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  expect(reported).toHaveLength(1);
+  expect(reported[0]!.pendingOverThreshold).toMatchObject({stage: 'turn_boundary'});
+  expect(first.e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  expect(preparations(f)).toHaveLength(1);
+  ended.mockClear();
+  f.advance(OWED_STAGE_YIELD_MS_DEFAULT);
+  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  expect(preparations(f)).toHaveLength(2);
+  const replacement = first.e.getPreparationState(seat)!.attemptId;
+  expect(ended).toHaveBeenCalledWith(expect.objectContaining({reason: 'attempt_superseded', attemptId: replacement}));
+  expect(reported).toHaveLength(1);
+});
