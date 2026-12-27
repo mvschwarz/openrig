@@ -5,8 +5,8 @@ import { StringDecoder } from "node:string_decoder";
 import type { TmuxResult, TmuxCursorPosition, SessionProbe } from "../adapters/tmux.js";
 import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_OPTION, withWindowPin } from "./window-pin.js";
 import { SEAT_PIN_WIDTH_OPTION, SEAT_PIN_HEIGHT_OPTION } from "../domain/terminal/tile-attach.js";
-import { classifyPaneActivity } from "../domain/session-transport.js";
-import { COLLAPSED_PASTE, composerRegion, inspectStartupStagedText, QUEUED_PLACEHOLDER } from "../domain/startup-submission-evidence.js";
+import { CLAUDE_TRY_SUGGESTION, classifyPaneActivity, classifyStyledFrame, screenWithoutPromptSuggestion } from "../domain/session-transport.js";
+import { COLLAPSED_PASTE, composerRegion, QUEUED_PLACEHOLDER } from "../domain/startup-submission-evidence.js";
 
 // OPR.0.4.0.38 - real-terminal session broker.
 //
@@ -67,6 +67,33 @@ const MENU_REASONS = new Set(["selection_prompt", "permission_prompt", "hook_tru
 /** How long a composer submit waits for its words to show in the input box before judging them: up to STAGED_READS reads, STAGED_READ_MS
  *  apart. A box that stays empty that long gets its Enter (nothing joined the words); only other text holds it back. */
 const STAGED_READS = 8, STAGED_READ_MS = 40;
+/** Seconds after a client attaches before its activity counts as someone typing in it (takesSize). */
+const ATTACH_QUIET_S = 2;
+/** An input box holding only what the composer's picture put there: Claude's "[Image #N]" (one or more), or one image file's path. Matched
+ *  on composerRegion's body, which has its spaces removed. */
+const PICTURE_ONLY = /^(?:(?:\[Image#\d+\])+|\/\S+\.(?:png|jpe?g|gif|webp))$/i;
+/** Whether a native client takes the size from the current fit (option A): it gains focus, or its person types in it, after the fit began.
+ *  With tmux's focus-events on, only a client focused now: a terminal that loses focus (a screen locking, another app or tile clicked)
+ *  also bumps its activity (tmux reads the focus-out it reports), and must not take the size. A client that was focused when the fit
+ *  began takes it only on activity after that. A client that attached after the fit began takes it only on activity at least
+ *  ATTACH_QUIET_S after it attached: attaching makes activity of its own (the terminal answering tmux's queries), and a tile restarting
+ *  isn't anyone typing. With focus-events off, no client is ever focused and none reports focus-outs, so activity alone says typing. */
+export function takesSize(c: { name: string; focused: boolean; activity: number; created?: number; focusEvents?: boolean },
+  seen: { at: number; focused: Set<string>; present: Set<string> | null }): boolean {
+  const attachedSince = seen.present !== null && !seen.present.has(c.name);
+  const typed = attachedSince ? c.activity >= (c.created ?? 0) + ATTACH_QUIET_S && c.activity > seen.at : c.activity > seen.at;
+  if (c.focusEvents === false) return typed;
+  if (!c.focused) return false;
+  return attachedSince ? typed : (!seen.focused.has(c.name) || typed);
+}
+/** Whether a failed send-keys was refused before it typed anything: tmux's read-only-client refusal, or an input guard's own refusal code.
+ *  Not a timeout, a session that's gone, or an error tmux didn't explain ("unknown"), which may have typed the keys. */
+function refusedBeforeTyping(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
+  if (/client is read-only/i.test(String(message ?? ""))) return true;
+  return typeof code === "string" && code !== "unknown" && code !== "session_not_found" && !/time(?:d)?_?out/i.test(code)
+    && !/timed out/i.test(String(message ?? ""));
+}
 /** One typed character: a single code point, not a control character (Studio sends each keystroke this way; term-socket.mjs frameFor). */
 const TYPED_CHAR = /^[^\u0000-\u001f\u007f]$/u;
 
@@ -104,8 +131,10 @@ export interface BrokerTmux {
   /** Capture the last `lines` lines INCLUDING scrollback history (tmux
    *  capture-pane -S -lines). Used for the per-subscriber scroll-back window. */
   capturePaneContent(name: string, lines: number, opts?: { escapeSequences?: boolean }): Promise<string | null>;
+  /** Leave the pane's mode (copy mode), so keys reach the program again. */
+  cancelPaneMode?(name: string): Promise<TmuxResult>;
   /** The session's clients as sizing sees them (TmuxAdapter listSizingClients). Without it, a fit is never handed to a native client. */
-  listSizingClients?(session: string): Promise<Array<{ name: string; focused: boolean; activity: number; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }> | null>;
+  listSizingClients?(session: string): Promise<Array<{ name: string; focused: boolean; activity: number; created?: number; focusEvents?: boolean; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }> | null>;
 }
 
 export interface BrokerOptions {
@@ -216,7 +245,8 @@ export class TerminalSessionBroker {
   private readonly livenessMs: number;
   private readonly sizingOpt: "lease" | "latest" | (() => "lease" | "latest");
   /** When the current fit began (seconds, as tmux counts client activity) and which native clients had focus then. */
-  private fitSeen: { at: number; focused: Set<string> } | null = null;
+  /** When the current fit began (tmux's seconds), which native clients had focus then, and which were attached (null: not read). */
+  private fitSeen: { at: number; focused: Set<string>; present: Set<string> | null } | null = null;
   /** A native client the fit was handed to, named to viewers until it lets go (loses focus or leaves). */
   private external: { label: string; client: string } | null = null;
   private sizingBusy = false;
@@ -264,6 +294,8 @@ export class TerminalSessionBroker {
   private tailWatcher: fs.FSWatcher | null = null;
   /** Typed characters waiting for their turn to go together (input): the batch still open to more. */
   private keyBatch: { keys: string[]; done: Promise<void> } | null = null;
+  /** The pane was in a mode (copy mode) at the last size read: the next typed key leaves it first. */
+  private paneInMode = false;
   private tailReadQueued = false;
   private livenessInterval: ReturnType<typeof setInterval> | null = null;
   private lastSize = 0;
@@ -437,6 +469,7 @@ export class TerminalSessionBroker {
       batch.done = this.enqueueInput(async () => {
         if (this.keyBatch === batch) this.keyBatch = null;
         if (this.torndown) return;
+        await this.leaveCopyMode();
         const send = async (keys: string[]) => {
           const write = async () => {
             const result = await this.tmux.sendKeys(this.sessionName, keys);
@@ -444,9 +477,17 @@ export class TerminalSessionBroker {
           };
           if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write); else await write();
         };
-        // A refused batch goes again one key at a time: a lone character has the adapter's own fallback (a read-only client attached).
-        if (batch.keys.length === 1) await send(batch.keys);
-        else try { await send(batch.keys); } catch { for (const k of batch.keys) await send([k]); }
+        if (batch.keys.length === 1) { await send(batch.keys); return; }
+        try { await send(batch.keys); }
+        catch (error) {
+          // Refused before anything was typed (a read-only client attached, an input guard): each key goes again on its own, in order, a
+          // lone character with the adapter's own fallback, and one refused key doesn't stop the rest. A failure that may have typed them
+          // (a timeout, an error tmux didn't explain) isn't replayed: the keys would arrive twice.
+          if (!refusedBeforeTyping(error)) throw error;
+          let first: unknown = null;
+          for (const k of batch.keys) { try { await send([k]); } catch (e) { first ??= e; } }
+          if (first) throw first;
+        }
       });
       return batch.done;
     }
@@ -461,19 +502,25 @@ export class TerminalSessionBroker {
       // scrolling list with a short footer that the current-dialog reader doesn't know, while the whole read still sees its pointed
       // choice ("❯ 1."). Holding words back by mistake costs a retry; answering a menu by mistake can't be undone. A screen that
       // can't be read doesn't hold the words back. Keys always go: they're how a person answers a menu.
+      let keep = "";
       if (msg.type === "text" && msg.submit === true) {
-        const screen = await this.tmux.capturePaneScreen(this.sessionName).catch(() => null);
+        const screen = await this.readScreen();
         const seen = screen ? classifyPaneActivity(screen) : null;
         if (seen?.state === "attention" && MENU_REASONS.has(seen.reason)) {
           throw Object.assign(new Error("A menu is waiting on the screen, so the words weren't sent."), { code: "choice_waiting" });
         }
-        // Text already in the agent's input box would go with them (Claude Code puts a prompt back there when a turn is interrupted,
-        // and it can arrive a moment later): the words don't join it.
+        // Text a person (or Claude Code, putting a prompt back after an interrupt) left in the agent's input box would go with them: the
+        // words don't join it. What isn't a draft: an empty box, Claude's queued label, its "Try …" suggestion, and a picture the
+        // composer put there (its path, or "[Image #1]"), which the words are meant to go with ("Add words if you like, then Send").
         const before = screen ? composerRegion(screen).body : null;
-        if (before && before !== QUEUED_PLACEHOLDER) {
-          throw Object.assign(new Error("The agent's input box already has text in it, so the words weren't sent."), { code: "draft_waiting" });
+        if (before && before !== QUEUED_PLACEHOLDER && !CLAUDE_TRY_SUGGESTION.test(before)) {
+          if (!PICTURE_ONLY.test(before)) {
+            throw Object.assign(new Error("The agent's input box already has text in it, so the words weren't sent."), { code: "draft_waiting" });
+          }
+          keep = before;
         }
       }
+      if (msg.type === "keys") await this.leaveCopyMode();
       const write = async () => {
         const result = msg.type === "keys"
           ? await this.tmux.sendKeys(this.sessionName, msg.keys)
@@ -485,7 +532,7 @@ export class TerminalSessionBroker {
           // Enter only for the words as sent: where the input box can be read and holds something else (text that arrived while they
           // were pasted), Enter isn't pressed and the words stay there for the person to see. A box that can't be read (a shell, an
           // agent without one) has no evidence either way, as before.
-          if (!(await this.stagedAsSent(msg.text))) {
+          if (!(await this.stagedAsSent(msg.text, keep))) {
             throw Object.assign(new Error("Other text joined the words in the agent's input box, so Enter wasn't pressed."), { code: "words_changed" });
           }
           const enter = await this.tmux.sendKeys(this.sessionName, ["Enter"]);
@@ -499,22 +546,40 @@ export class TerminalSessionBroker {
 
   /** Whether the input box shows exactly `text` (or Claude's collapsed label for it), read a few times while the agent draws the paste.
    *  True as well when the box can't be read at all. False only on evidence: a readable box that settled on something else. */
-  private async stagedAsSent(text: string): Promise<boolean> {
+  private async stagedAsSent(text: string, keep = ""): Promise<boolean> {
+    const sent = keep + text.replace(/\s+/g, "");
     let last: string | null | undefined;
     for (let i = 0; i < STAGED_READS; i++) {
       if (i) await new Promise((r) => setTimeout(r, STAGED_READ_MS));
-      const screen = await this.tmux.capturePaneScreen(this.sessionName).catch(() => null);
+      const screen = await this.readScreen();
       if (!screen) return true;
-      if (inspectStartupStagedText(screen, text) === "staged") return true;
       const body = composerRegion(screen).body;
+      if (body === sent) return true;
       // Claude shows a long paste as its label ("[Pasted text #2 +3 lines]"), with a count that can differ from the text's own: the
       // label alone is the paste; other text beside it would make the body something else.
       if (body === null || COLLAPSED_PASTE.test(body)) return true;
-      // Still empty, or still growing: the agent hasn't drawn the whole paste yet.
-      if (body === "" || body !== last) { last = body; continue; }
+      // Still empty (or still only the picture, or Claude's suggestion), or still growing: the agent hasn't drawn the whole paste yet.
+      if (body === "" || body === keep || CLAUDE_TRY_SUGGESTION.test(body) || body !== last) { last = body; continue; }
       return false;
     }
-    return last === "" || last === undefined;
+    // Out of reads while the box was still empty or still changing: no evidence that anything joined the words, so as before.
+    return true;
+  }
+
+  /** Typed keys go to the program, not to a mode: a pane left in copy mode (someone scrolling back from their own terminal, which Studio's
+   *  view never shows) would take "q" as quit and letters as moves. Read on the 2 s size read; while it says a mode, the next key leaves it. */
+  private async leaveCopyMode(): Promise<void> {
+    if (!this.paneInMode || !this.tmux.cancelPaneMode) return;
+    this.paneInMode = false;
+    await this.tmux.cancelPaneMode(this.sessionName).catch(() => {});
+  }
+
+  /** The screen as the person sees it: one capture with its styles, less Claude's faint prompt suggestion (nobody typed it). Null
+   *  when it can't be read. */
+  private async readScreen(): Promise<string | null> {
+    const styled = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true }).catch(() => null);
+    if (!styled) return null;
+    return screenWithoutPromptSuggestion(classifyStyledFrame(styled).frame, styled);
   }
 
   /**
@@ -855,6 +920,7 @@ export class TerminalSessionBroker {
     const read = ++this.geometryReads;
     try { size = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { size = null; } finally { this.geometryReadInFlight = false; }
     if (this.torndown) return;
+    if (size) this.paneInMode = size.inMode === true;
     for (const sub of this.subscribers) this.sendGeometry(sub, size, read);
   }
 
@@ -997,9 +1063,13 @@ export class TerminalSessionBroker {
   /** A fit just began: when (in tmux's seconds) and which native clients had focus then, so only a client that gains focus or types
    *  after it takes the size (a desktop tile still focused from before isn't a new driver). */
   private async noteFitStart(): Promise<void> {
-    const at = Math.floor(Date.now() / 1000);
+    // The time is set at once, so a tick before the client list answers judges this fit by its own start, not the previous fit's.
+    const seen: NonNullable<typeof this.fitSeen> = { at: Math.floor(Date.now() / 1000), focused: new Set(), present: null };
+    this.fitSeen = seen;
     const clients = await this.tmux.listSizingClients?.(this.sessionName).catch(() => null);
-    this.fitSeen = { at, focused: new Set((clients ?? []).filter((c) => c.focused).map((c) => c.name)) };
+    if (this.fitSeen !== seen || !clients) return;
+    for (const c of clients) if (c.focused) seen.focused.add(c.name);
+    seen.present = new Set(clients.map((c) => c.name));
   }
 
   /** On the liveness tick, under "lease": a native client (a Herdr tile, a person's own attach) that gains focus or types after the
@@ -1015,7 +1085,7 @@ export class TerminalSessionBroker {
       if (this.fit && this.fitSeen) {
         const seen = this.fitSeen;
         for (const name of [...seen.focused]) if (!drivers.some((c) => c.name === name && c.focused)) seen.focused.delete(name);
-        const taker = drivers.find((c) => (c.focused && !seen.focused.has(c.name)) || c.activity > seen.at);
+        const taker = drivers.find((c) => takesSize(c, seen));
         if (taker) await this.handTo(taker);
       } else if (this.external && !this.fit) {
         const c = drivers.find((x) => x.name === this.external?.client);

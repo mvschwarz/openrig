@@ -6,6 +6,7 @@ import {
   TerminalBrokerRegistry,
   screenSnapshotEscape,
   cursorPositionEscape,
+  takesSize,
   type BrokerTmux,
   type TerminalSubscriber,
 } from "../src/terminal/TerminalSessionBroker.js";
@@ -267,6 +268,92 @@ describe("TerminalSessionBroker", () => {
     await Promise.all(["p", "q", "r"].map((k) => broker.input({ type: "keys", keys: [k] })));
     expect(calls).toEqual(["keys:p", "keys:q", "keys:r"]);
     slow = false;
+  });
+
+  it("review C1/C2: Claude's suggestion isn't a draft, and words go with a picture the composer put at the prompt", async () => {
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● ok", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let screens: string[] = [];
+    let shown = "";
+    const capturePaneScreen = async () => (screens.length ? screens.shift()! : shown);
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    // A styled capture: Claude draws its post-turn suggestion faint (SGR 2). Nobody typed it.
+    calls.length = 0; screens = [box("\x1b[2m/compact\x1b[22m")]; shown = box("go on");
+    await broker.input({ type: "text", text: "go on", submit: true });
+    expect(calls).toEqual(["text:go on", "keys:Enter"]);
+    // The real fresh-session frame (unstyled): "Try ..." is Claude's suggestion, after a non-breaking space.
+    const fresh = fs.readFileSync(new URL("./fixtures/input-box/claude-code-2.1.296/idle-fresh-suggestion.txt", import.meta.url), "utf8");
+    calls.length = 0; screens = [fresh]; shown = fresh.replace(/❯\u00a0Try "[^"]*"/, "❯ hello there");
+    await broker.input({ type: "text", text: "hello there", submit: true });
+    expect(calls).toEqual(["text:hello there", "keys:Enter"]);
+    // The same word typed in an unstyled frame can't be told from a draft: it's held back.
+    calls.length = 0; screens = []; shown = box("/compact");
+    await expect(broker.input({ type: "text", text: "go on", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+    // A picture the composer delivered: Claude's "[Image #1]", or the picture's path. The words go with it.
+    for (const pic of ["[Image #1] ", "/home/a/.openrig/uploads/x/pasted-1.png "]) {
+      calls.length = 0; screens = [box(pic)]; shown = box(`${pic}what is in this picture?`);
+      await broker.input({ type: "text", text: "what is in this picture?", submit: true });
+      expect(calls).toEqual(["text:what is in this picture?", "keys:Enter"]);
+    }
+    // Other text beside a picture is still a draft.
+    calls.length = 0; screens = []; shown = box("[Image #1] half a thought");
+    await expect(broker.input({ type: "text", text: "more", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
+  });
+
+  it("review S2: a batch is replayed key by key only when it was refused before typing, and a refused key doesn't stop the rest", async () => {
+    const landed: string[] = [];
+    let mode: "timeout" | "refuse" = "timeout";
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => {
+      await new Promise((r) => setTimeout(r, 15));
+      if (mode === "timeout" && keys.length > 1) { landed.push(...keys); return { ok: false as const, code: "unknown", message: "tmux timed out" }; }
+      if (mode === "refuse" && (keys.length > 1 || keys[0] === "a")) return { ok: false as const, code: "input_guard_refused", message: "refused" };
+      landed.push(...keys); return { ok: true as const };
+    });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    landed.length = 0;   // only the keys below (attaching nudges a redraw)
+    // A timeout may have typed them: no replay, so nothing arrives twice; the failure is reported.
+    const typed = ["x", "y"].map((k) => broker.input({ type: "keys", keys: [k] }));
+    expect((await Promise.allSettled(typed)).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(landed).toEqual(["x", "y"]);
+    // Refused before typing: each key again on its own, and the refused one doesn't stop the others.
+    landed.length = 0; mode = "refuse";
+    await Promise.allSettled(["a", "b", "c"].map((k) => broker.input({ type: "keys", keys: [k] })));
+    expect(landed).toEqual(["b", "c"]);
+  });
+
+  it("review S1: a pane left in copy mode is taken out of it before typed keys", async () => {
+    const calls: string[] = [];
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const cancelPaneMode = vi.fn(async () => { calls.push("leave-mode"); return { ok: true as const }; });
+    let inMode = true;
+    const getPaneCursorPosition = async () => ({ x: 0, y: 0, width: 80, height: 24, ...(inMode ? { inMode: true } : {}) });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys, cancelPaneMode, getPaneCursorPosition }), { pollMs: 10, livenessMs: 20 }));
+    await broker.attach({ send: () => {}, close: () => {}, geometry: () => {} });
+    calls.length = 0;   // only the keys below (attaching nudges a redraw)
+    await new Promise((r) => setTimeout(r, 80));   // a size read sees the mode
+    inMode = false;
+    await broker.input({ type: "keys", keys: ["q"] });
+    await broker.input({ type: "keys", keys: ["Enter"] });
+    expect(calls.slice(0, 3)).toEqual(["leave-mode", "keys:q", "keys:Enter"]);
+  });
+
+  it("review C3: a native client takes the fit only by gaining focus or typing, never by losing focus or merely attaching", () => {
+    const seen = { at: 1000, focused: new Set(["desk"]), present: new Set(["desk", "tile"]) };
+    const c = (o: Partial<Parameters<typeof takesSize>[0]>) => ({ name: "tile", focused: false, activity: 990, created: 900, focusEvents: true, ...o });
+    expect(takesSize(c({ focused: false, activity: 1005 }), seen)).toBe(false);                 // loses focus (focus-out bumps activity)
+    expect(takesSize(c({ focused: true, activity: 1001 }), seen)).toBe(true);                   // gains focus after the fit
+    expect(takesSize(c({ name: "desk", focused: true, activity: 990 }), seen)).toBe(false);     // focused since before the fit, untouched
+    expect(takesSize(c({ name: "desk", focused: true, activity: 1003 }), seen)).toBe(true);     // focused since before, and typed
+    expect(takesSize(c({ name: "new", focused: true, created: 1004, activity: 1004 }), seen)).toBe(false);   // attached after the fit
+    expect(takesSize(c({ name: "new", focused: true, created: 1004, activity: 1007 }), seen)).toBe(true);    // ... then typed
+    expect(takesSize(c({ focusEvents: false, focused: false, activity: 1002 }), seen)).toBe(true);           // focus-events off: typing
+    expect(takesSize(c({ focusEvents: false, focused: false, activity: 999 }), seen)).toBe(false);
   });
 
   it("output reaches viewers as tmux writes it, not on the next poll", async () => {

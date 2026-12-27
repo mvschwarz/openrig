@@ -179,8 +179,9 @@ lines back.)
   3-second renewal, so a lossy network can drop a few renewals without the width changing. A page whose lease lapsed doesn't ask again
   by itself; Studio asks again when its person types again. A terminal that isn't a Studio page (a desktop Herdr tile, a person's own
   `tmux attach`) takes the size when it gains focus or its person types in it after the fit began: the fit is given back, the window is
-  sized to that terminal, and other viewers hear the holder as "a terminal on this computer". Focus needs tmux's `focus-events on`;
-  typing counts either way.
+  sized to that terminal, and other viewers hear the holder as "a terminal on this computer". With tmux's `focus-events on` it must be
+  focused at the time, so a terminal that only loses focus (a screen locking, another app clicked) never takes it; with it off, typing
+  alone counts. A terminal that attaches after the fit began (a tile restarting) takes it only once someone types in it.
 - **Shown:** viewers that connected with `?geometry=1` get a binary frame `{"type":"fit","holder":"<label>"|null,"you":bool}` on every
   change and when they join, nobody holding included (a page that reconnected after its fit was given back hears it). A refused fit
   comes back to the asker as the same frame with `"why":"fit_unavailable"` or `"why":"fit_bad_size"`. Every other viewer can say who holds the size.
@@ -201,8 +202,10 @@ It's there to compare the two on one machine: `rig config set terminal.sizing la
 A `{"type":"text","text":"…","submit":true}` frame writes the words and then presses Enter in the same guarded write, never Enter
 alone when the words didn't land. Studio's terminal composer sends its words this way. While a menu waits on the screen (a question's
 choices, a permission, a hook's trust gate), neither the words nor Enter go, since Enter would pick the highlighted option: the daemon
-reads the screen itself, so this holds in the seconds before the agent's state says a menu is up. A viewer that connected with
-`?geometry=1` hears it as a binary frame `{"type":"input","sent":false,"why":"choice_waiting"}`; another hears it as a line of terminal
+reads the screen itself, so this holds in the seconds before the agent's state says a menu is up. Text already in the input box holds them
+back too (`draft_waiting`), except Claude's faint prompt suggestion and a picture the composer put there; and after the words are
+written, Enter goes only when the box shows exactly them (`words_changed` otherwise, with the words left there). A viewer that connected with
+`?geometry=1` hears it as a binary frame `{"type":"input","sent":false,"why":"choice_waiting"}` (or `draft_waiting`, `words_changed`); another hears it as a line of terminal
 text. Keys always go, since they're how a person answers the menu.
 
 Kept writable 0.7.8/0.7.9 viewers can retain an old `ignore-size` attach, kept

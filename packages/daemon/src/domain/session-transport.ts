@@ -1961,7 +1961,7 @@ function claudeTurnRunning(pane: string): boolean {
 
 // Claude's faint `Try "…"` suggestion in an empty box. The capture is unstyled, so it is read as other text and
 // never as the sent text, even when the text is the suggestion itself.
-const CLAUDE_TRY_SUGGESTION = /^Try"[^"]*"$/;
+export const CLAUDE_TRY_SUGGESTION = /^Try"[^"]*"$/;
 
 // Codex 0.160 lists messages waiting for a running turn above its input box under one of these headers, with
 // `↳ <text>` rows (tui/src/bottom_pane/pending_input_preview.rs). Like Claude's queued label, such a row is generic:

@@ -197,6 +197,8 @@ export interface TmuxCursorPosition {
   y: number;
   width: number;
   height: number;
+  /** The pane is in a mode (copy mode, a person scrolling back from their own terminal), where keys work the mode, not the program. */
+  inMode?: boolean;
 }
 
 /**
@@ -275,6 +277,7 @@ const CURSOR_FORMAT = [
   "#{cursor_y}",
   "#{pane_width}",
   "#{pane_height}",
+  "#{pane_in_mode}",
 ].join(TMUX_FIELD_SEPARATOR);
 
 export function isNoServerError(err: unknown): boolean {
@@ -3764,14 +3767,14 @@ export class TmuxAdapter {
     try {
       const argv = ["tmux", "display-message", "-p", "-t", exact, CURSOR_FORMAT], legacy = `tmux display-message -p -t ${shellQuote(exact)} "${CURSOR_FORMAT}"`;
       const output = literalSessionName ? await this.runNamedSession(argv, paneId, legacy, true) : await this.run(argv, legacy);
-      const [xRaw, yRaw, widthRaw, heightRaw] = output.trim().split(TMUX_FIELD_SEPARATOR);
+      const [xRaw, yRaw, widthRaw, heightRaw, modeRaw] = output.trim().split(TMUX_FIELD_SEPARATOR);
       const x = Number.parseInt(xRaw ?? "", 10);
       const y = Number.parseInt(yRaw ?? "", 10);
       const width = Number.parseInt(widthRaw ?? "", 10);
       const height = Number.parseInt(heightRaw ?? "", 10);
       if (![x, y, width, height].every(Number.isFinite)) return null;
       if (x < 0 || y < 0 || width < 1 || height < 1) return null;
-      return { x, y, width, height };
+      return { x, y, width, height, ...(modeRaw === "1" ? { inMode: true } : {}) };
     } catch {
       return null;
     }
@@ -3976,17 +3979,17 @@ export class TmuxAdapter {
   /** The session's clients as sizing sees them: name, whether it has focus (tmux's own flag; a client counts as focused until a
    *  focus event says otherwise), its last activity (seconds), its size, and whether it's a control-mode, read-only or ignore-size client,
    *  none of which sizes a window. Null when tmux can't be read. */
-  async listSizingClients(session: string): Promise<Array<{ name: string; focused: boolean; activity: number; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }> | null> {
+  async listSizingClients(session: string): Promise<Array<{ name: string; focused: boolean; activity: number; created: number; focusEvents: boolean; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }> | null> {
     const exact = exactTarget(session);
     const S = TMUX_FIELD_SEPARATOR;
-    const format = `#{client_name}${S}#{client_flags}${S}#{client_activity}${S}#{client_width}${S}#{client_height}${S}#{client_control_mode}${S}#{client_readonly}`;
+    const format = `#{client_name}${S}#{client_flags}${S}#{client_activity}${S}#{client_width}${S}#{client_height}${S}#{client_control_mode}${S}#{client_readonly}${S}#{client_created}${S}#{focus-events}`;
     try {
       const output = await this.run(["tmux", "list-clients", "-t", exact, "-F", format], `tmux list-clients -t ${shellQuote(exact)} -F "${format}"`);
       return output.split("\n").filter(Boolean).flatMap((line) => {
-        const [name, flags = "", activity, width, height, control, readonly] = line.split(S);
+        const [name, flags = "", activity, width, height, control, readonly, created, focusEvents] = line.split(S);
         const f = flags.split(",");
         const n = (v: string | undefined) => Number(v);
-        return name ? [{ name, focused: f.includes("focused"), activity: n(activity) || 0, width: n(width) || 0, height: n(height) || 0,
+        return name ? [{ name, focused: f.includes("focused"), activity: n(activity) || 0, created: n(created) || 0, focusEvents: focusEvents === "on" || focusEvents === "1", width: n(width) || 0, height: n(height) || 0,
           control: control === "1" || f.includes("control-mode"), readonly: readonly === "1" || f.includes("read-only"), ignoreSize: f.includes("ignore-size") }] : [];
       });
     } catch (err) {
