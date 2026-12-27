@@ -636,6 +636,108 @@ describe("transport routes", () => {
     expect((await res.json()).reason).toBe("target_needs_input");
   });
 
+  // #5108: a plain send refused at an approval prompt, with nothing typed, is kept as one queue row to the same seat.
+  describe("a refused plain send is kept as a queue row", () => {
+    const promptTmux = (sendText: TmuxAdapter["sendText"]) =>
+      ({ ...mockTmux({ sendText }), capturePaneContent: async () => "❯ 1. Authorize\n  2. Hold" } as unknown as TmuxAdapter);
+    // The approval-prompt refusal the transport gives an ordinary send: nothing typed.
+    const promptRefusal = (extra: Record<string, unknown> = {}) => ({ ok: false, sessionName: "dev-impl@my-rig", reason: "target_needs_input",
+      sent: false, inputPhase: "not_reached", activity: { state: "needs_input", reason: "permission_prompt" },
+      error: "Refused: 'dev-impl@my-rig' is at an interactive prompt (permission_prompt). No text was sent.", ...extra });
+    let seeded = false;
+    beforeEach(() => { seeded = false; });
+    function keptApp(opts: { result?: Record<string, unknown>; create?: (input: Record<string, unknown>) => Promise<unknown>; queue?: boolean } = {}) {
+      if (!seeded) { seedRig(); seeded = true; }
+      const created: Array<Record<string, unknown>> = [];
+      const typed: string[] = [];
+      const queueRepo = { create: opts.create ?? (async (input: Record<string, unknown>) => { created.push(input); return { qitemId: "qitem-kept-1" }; }) };
+      const sessionTransport = new SessionTransport({ db, rigRepo, sessionRegistry,
+        tmuxAdapter: promptTmux(async (_target, text) => { typed.push(text); return { ok: true as const }; }) });
+      if (opts.result) vi.spyOn(sessionTransport, "send").mockResolvedValue(opts.result as never);
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        c.set("sessionTransport" as never, sessionTransport);
+        if (opts.queue !== false) c.set("queueRepo" as never, queueRepo);
+        await next();
+      });
+      app.route("/api/transport", transportRoutes());
+      const send = (extra: Record<string, unknown> = {}, sender: string | null = "orch@my-rig") => app.request("/api/transport/send", {
+        method: "POST", headers: { "Content-Type": "application/json", ...(sender ? { "X-OpenRig-Session": sender } : {}) },
+        body: JSON.stringify({ session: "dev-impl@my-rig", text: "one-way notice", ...extra }) });
+      return { created, typed, send };
+    }
+    // The same request's answer where nothing can be kept: the refusal that must come back unchanged.
+    async function refusalWithoutQueue(result: Record<string, unknown> | undefined, extra: Record<string, unknown>, sender: string | null) {
+      const res = await keptApp({ result, queue: false }).send(extra, sender);
+      return { status: res.status, body: await res.json() };
+    }
+
+    it("keeps the message once, for the same seat and source, and says so; nothing is typed or answers the prompt", async () => {
+      const { created, typed, send } = keptApp();
+      const res = await send();
+      const body = await res.json();
+      expect(res.status).toBe(200);
+      expect(body).toMatchObject({ ok: true, outcome: "queued", sent: false, verified: false, qitemId: "qitem-kept-1", reason: "target_needs_input" });
+      expect(body.warning).toContain("kept as queue row qitem-kept-1");
+      expect(body.warning).toContain("nothing was typed and the prompt was not answered");
+      expect(created).toHaveLength(1);
+      expect(created[0]).toMatchObject({ sourceSession: "orch@my-rig", destinationSession: "dev-impl@my-rig", body: expect.stringContaining("one-way notice") });
+      expect(typed).toEqual([]);
+    });
+
+    const EXPECTED = { nodeId: "node-1", sessionName: "dev-impl@my-rig", runtime: "claude-code", nativeId: "conv-1" };
+    it.each<[string, Record<string, unknown> | undefined, Record<string, unknown>, string | null]>([
+      ["a send with no known sender", undefined, {}, null],
+      ["a wait for idle", undefined, { waitForIdleMs: 50 }, "orch@my-rig"],
+      ["a draft under transport.draft_delivery refuse", promptRefusal({ activity: { state: "needs_input", reason: "prompt_draft" } }), {}, "orch@my-rig"],
+      ["an expected agent", promptRefusal(), { expectedIdentity: EXPECTED }, "orch@my-rig"],
+      ["an expected activity", promptRefusal(), { expectedIdentity: EXPECTED, expectedActivity: { eventSeq: 1, occupantGeneration: "g-1" } }, "orch@my-rig"],
+      ["deliver now or not at all", promptRefusal(), { expectedIdentity: EXPECTED, deliverNowOrNotAtAll: true }, "orch@my-rig"],
+      ["deliver now or not at all, alone", promptRefusal(), { deliverNowOrNotAtAll: true }, "orch@my-rig"],
+      ["force", promptRefusal(), { force: true }, "orch@my-rig"],
+      ["--dangerously-interact", promptRefusal(), { dangerouslyInteract: true, reason: "operator drives the prompt" }, "orch@my-rig"],
+      ["--type-without-checking", promptRefusal(), { dangerouslyInteract: true, typeWithoutChecking: true, reason: "operator drives the prompt" }, "orch@my-rig"],
+      ["Enter alone", promptRefusal(), { submitOnly: true, expectedStagedText: "staged" }, "orch@my-rig"],
+      ["a delivery id", promptRefusal(), { deliveryId: "delivery-1" }, "orch@my-rig"],
+    ])("keeps the refusal, and keeps nothing, for %s", async (_name, result, extra, sender) => {
+      const { created, send } = keptApp({ result });
+      const res = await send(extra, sender);
+      const body = await res.json();
+      const original = await refusalWithoutQueue(result, extra, sender);
+      expect(res.status).toBe(original.status);
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(body.reason).toBe(original.body.reason);
+      expect(body.outcome).not.toBe("queued");
+      expect(created).toEqual([]);
+    });
+
+    // Anything that may already have been typed, or already has its own record, is never sent again another way.
+    it.each<[string, Record<string, unknown>]>([
+      ["input was attempted", promptRefusal({ inputPhase: "attempted", sent: undefined })],
+      ["input was written", promptRefusal({ inputPhase: "written", sent: true })],
+      ["the send already has outbox rows", promptRefusal({ outboxIds: ["outbox-1"] })],
+    ])("keeps nothing when %s, so it can't arrive twice", async (_name, result) => {
+      const { created, send } = keptApp({ result });
+      const res = await send();
+      expect(res.status).toBe(409);
+      expect((await res.json()).outcome).not.toBe("queued");
+      expect(created).toEqual([]);
+    });
+
+    it("returns the original refusal, never 'kept', when the queue row can't be written", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { send } = keptApp({ create: async () => { throw new Error("queue storage unavailable"); } });
+      const res = await send();
+      const body = await res.json();
+      expect(res.status).toBe(409);
+      expect(body).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+      expect(body.outcome).not.toBe("queued");
+      expect(body.qitemId).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("queue storage unavailable"));
+      warn.mockRestore();
+    });
+  });
+
   it("POST /send to a Claude seat whose recorded pane is gone returns 409 and names the repair, not a 500", async () => {
     const { node1 } = seedRig();
     sessionRegistry.updateBinding(node1.id, { tmuxSession: "dev-impl@my-rig", tmuxPane: "%1" });

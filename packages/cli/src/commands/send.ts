@@ -652,6 +652,10 @@ different hosts is an error).`)
         if (!opts.json) printContextNotices(console.log);
         return;
       }
+      if (res.data["outcome"] === "queued") {
+        console.log(opts.json ? JSON.stringify(res.data) : keptAsQueueRowLine(session, res.data));
+        return;
+      }
 
       if (printRecordedSend(res.data, session, Boolean(opts.json), Boolean(opts.verify))) return;
       if (printNativeSend(res.data, session, Boolean(opts.json), Boolean(opts.verify))) {
@@ -768,6 +772,11 @@ interface StagedIdentity {
   expectedLines: number;
   /** recognizable head of the user's payload (contained in any wrap), daemon-precheck normalization */
   payloadHead: string;
+}
+
+/** A send refused before anything was typed that the daemon kept as a queue row for the seat's next turn (#5108). */
+function keptAsQueueRowLine(session: string, data: Record<string, unknown>): string {
+  return `Kept as queue row ${String(data["qitemId"])} for ${session}; not typed. ${String(data["warning"] ?? "")}`.trimEnd();
 }
 
 function exactTextNote(session: string): string {
@@ -1139,6 +1148,10 @@ async function runHttpHostSend(
   if (printRecordedSend(data, session, false, Boolean(opts.verify))) return;
   if (data["outcome"] === "retained") {
     console.log(`Retained for ${session}; not delivered. ${data["warning"] ?? ""}`);
+    return;
+  }
+  if (data["outcome"] === "queued") {
+    console.log(keptAsQueueRowLine(session, data));
     return;
   }
   console.log(submissionReceipt(session, data["submission"]));

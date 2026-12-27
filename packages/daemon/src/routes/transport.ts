@@ -303,6 +303,25 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (result.outcome === "retained") return c.json(result);
 
     if (!result.ok) {
+      // A plain message refused at an approval or question prompt before anything was typed isn't lost: it is kept as one
+      // queue row to the same seat, whose normal wake delivers it at its next turn. Nothing answers the prompt, and a
+      // refusal the sender or operator chose (draft_delivery refuse, an expected agent or activity, a wait, an override,
+      // Enter alone) keeps its meaning. Being kept doesn't mean the message was typed or read.
+      const keptPrompt = result.reason === "target_needs_input" && result.sent === false && result.inputPhase === "not_reached"
+        && result.activity?.reason !== "prompt_draft" && !result.outboxIds?.length && !result.runnerReceipt;
+      const plain = !expectedIdentity && !activity && !body.submitOnly && !body.dangerouslyInteract && !body.typeWithoutChecking
+        && !body.force && !body.waitForIdleMs && !body.deliverNowOrNotAtAll && !body.deliveryId;
+      const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+      if (keptPrompt && plain && queueRepo && target && derivedActor) {
+        try {
+          const item = await queueRepo.create({ sourceSession: derivedActor, destinationSession: target, body: exactText ?? text, ...sendIdentity });
+          return c.json({ ok: true, sessionName: target, outcome: "queued", sent: false, verified: false, qitemId: item.qitemId,
+            reason: result.reason, activity: result.activity,
+            warning: `'${target}' is at an interactive prompt (input box busy), so nothing was typed and the prompt was not answered. The message is kept as queue row ${item.qitemId}, which the queue delivers at the seat's next turn; kept is not read.` });
+        } catch (err) {
+          console.warn(`[transport/send] keeping a refused send as a queue row failed: ${(err as Error).message}`);
+        }
+      }
       const statusMap: Record<string, number> = {
         expected_identity_mismatch: 409,
         expected_identity_unavailable: 409,
