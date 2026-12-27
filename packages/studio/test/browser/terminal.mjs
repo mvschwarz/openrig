@@ -286,7 +286,12 @@ window.harness.run = async () => {
   for (let i = 0; i < 60 && tallBox.scrollTop > 0; i++) tallWheel(-40);
   tallWheel(-200); await until(() => scrollsSent().length > framesBefore, 1000);
   check("a tall pane: past the box's top, the wheel moves through the history", tallBox.scrollTop === 0 && (scrollsSent().at(-1)?.offset ?? 0) > 0, JSON.stringify({ top: tallBox.scrollTop, sent: scrollsSent().slice(framesBefore) }));
-  backBar()?.querySelector("[data-term-live]")?.click(); await sleep(50);
+  // The agent's prompt is low in the pane (row 55 of 60); the box stays where the person scrolled it while they look back.
+  FakeSocket.last?.onmessage?.({ data: "\x1b[55;1H> ready" }); await sleep(100);
+  const whileBack = tallBox.scrollTop;
+  backBar()?.querySelector("[data-term-live]")?.click(); await sleep(200);
+  check("a tall pane: Back to live puts the prompt in view, even with nothing new written (an idle agent)",
+    whileBack === 0 && tallBox.scrollTop > 100, JSON.stringify({ whileBack, now: tallBox.scrollTop, sh: tallBox.scrollHeight, ch: tallBox.clientHeight }));
   // A new socket (an iPhone back from the background) is a new viewer, live at Core: the page's look back resets with it, so the next
   // wheel down doesn't move the person into history.
   wheel(-4); await until(() => scrollsSent().at(-1)?.offset === 4, 1000);

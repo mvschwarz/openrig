@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 import { frameFor, termConnection } from "../web/places/agents/term-socket.mjs";
-import { KEY_ROW, KWORDS, keyRowTpl, wireKeyRow, typedFallback, keyboardGap, KEYBOARD_PX, followKeyboard, keyboardFit, fitToKeyboard, TOUCH_MEDIA, KB_TINY_PX } from "../web/places/agents/term-keys.mjs";
+import { KEY_ROW, KWORDS, keyRowTpl, wireKeyRow, typedFallback, keyboardGap, keyboardBelow, KEYBOARD_PX, followKeyboard, keyboardFit, fitToKeyboard, TOUCH_MEDIA, KB_TINY_PX } from "../web/places/agents/term-keys.mjs";
 import { terminal } from "../web/places/agents/index.mjs";
 import { buildModel, LWORDS, findRows, matcher, search } from "../web/places/agents/locations.mjs";
 import { agentsMain, shownRows, mainFindTpl, VWORDS, _setMainQuery } from "../web/places/agents/views.mjs";
@@ -359,4 +359,29 @@ test("two overlapping touches on the key row: each swallows its own click, so ne
   assert.deepEqual(sent, ["\x1b[B", "\r"], "two presses, two keys, never a third");
   row.fire("click", row.ev(row.button("tab")));
   assert.deepEqual(sent, ["\x1b[B", "\r", "\t"], "a keyboard's click afterwards still sends");
+});
+
+test("a phone on its side with the keyboard down: the terminal takes the screen in Watch as in Type (Watch had a 38-62 px sliver)", () => {
+  const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  const block = css.match(/@media \(pointer: coarse\) and \(max-height: 520px\)\{\n([^}]*\{[^}]*\}\n[^}]*\{[^}]*\})\n\}/);
+  assert.ok(block, "the short-and-coarse block (a phone on its side)");
+  const full = block[1].match(/:root \.agentview\.v2a \.bigterm\.v2a-term:not\(\[data-kbfit\]\)([^{]*)\{position:fixed;inset:0/);
+  assert.ok(full, "the terminal is fixed to the whole screen there");
+  assert.doesNotMatch(full[1], /v2a-typing|v2a-watching/, "in Watch and in Type alike, not only while typing");
+  assert.match(block[1], /\.v2a-term :is\(\.v2a-live,\.herdr\)\{display:none\}/, "the path line and Open all terminals step aside in both");
+  assert.doesNotMatch(block[1], /v2a-termbar\{display:none|\.in\{display:none/, "the bar, with Watch/Type, stays");
+});
+
+test("iOS Safari pans the page for the keyboard instead of shrinking it: the keyboard still reads as up, and the fit engages", () => {
+  // An iPhone, 664 px tall, a 303 px keyboard, the page panned 303 px to keep the input in view (visualViewport.offsetTop ~303).
+  const ios = { innerHeight: 664, vv: { height: 361, offsetTop: 303, scale: 1 } };
+  assert.equal(keyboardGap(ios), 303, "the keyboard's height, whatever the pan");
+  assert.deepEqual(keyboardFit({ ...ios, typing: true, touch: true }), { top: 303, height: 361 }, "the terminal goes to the part in view");
+  assert.equal(keyboardBelow(ios), 0, "panned all the way: nothing below what's in view, so a bottom row isn't lifted twice");
+  assert.equal(keyboardBelow({ innerHeight: 844, vv: { height: 508, offsetTop: 0 } }), 336, "not panned: lifted by the keyboard");
+  const attrs = new Set(), style = new Map();
+  const row = { toggleAttribute: (n, on) => (on ? attrs.add(n) : attrs.delete(n)), style: { setProperty: (k, v) => style.set(k, v) } };
+  followKeyboard(row, undefined, { innerHeight: 664, visualViewport: { ...ios.vv, addEventListener() {} } });
+  assert.ok(attrs.has("data-kb"), "the key row knows the keyboard is up"); assert.equal(style.get("--v2a-kb"), "0px", "and sits at the bottom of what's in view");
+  assert.equal(keyboardGap({ innerHeight: 664, vv: { height: 664, offsetTop: 120, scale: 1 } }), 0, "a page scrolled with no keyboard: none");
 });

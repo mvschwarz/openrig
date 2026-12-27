@@ -1567,8 +1567,16 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     let composerHeld = (/** @type {string} */ _why) => {};   // the composer (below) sets this: Core held its words back
     // Scrolling back (./term-scroll.mjs): the wheel or a swipe moves this viewer through the pane's history; a bar says so, with Back to live.
     const tback = el.querySelector("#tback");
+    let lookingBack = false;
     const back = scrollBack({ send: (f) => conn?.send(f), onChange: (offset) => {
       if (signal.aborted || !tback) return;
+      // Back to live puts the prompt in view, as a terminal does, even on an idle agent (nothing written, so the cursor-follow never ran):
+      // the person asked for live, so the wait after their own box scroll is over. Again once Core's live paint lands.
+      if (!offset && lookingBack) {
+        delete tv.dataset.scrolledAt; keepCursor();
+        const once = term.onWriteParsed?.(() => { once?.dispose(); if (!signal.aborted) keepCursor(); });
+      }
+      lookingBack = offset !== 0;
       tback.hidden = offset === 0;
       if (offset) render(html`<span>${SCROLL_WORDS.back}</span><button class="or-btn small" type="button" data-term-live @click=${() => back.live()}>${SCROLL_WORDS.live}</button>`, tback);
     } });

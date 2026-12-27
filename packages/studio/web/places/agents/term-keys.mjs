@@ -48,18 +48,25 @@ export function wireKeyRow(row, send, signal) {
 
 /** While the phone keyboard covers this much of the screen or more, it's up. */
 export const KEYBOARD_PX = 80;
-/** How much of the layout viewport the keyboard covers, from the visual viewport (iOS Safari doesn't shrink the page for it).
+/** Whether the visual viewport is at scale 1 (a pinch-zoom shrinks it too, but only the keyboard leaves its scale at 1). @param {any} vv */
+const unzoomed = (/** @type {any} */ vv) => !!vv && !(typeof vv.scale === "number" && Math.abs(vv.scale - 1) >= 0.01);
+/** How tall the phone keyboard is: how much shorter the visual viewport is than the window (iOS Safari doesn't shrink the page for it).
+ *  Not less its offsetTop: iOS Safari PANS the page to keep the input in view (offsetTop ~300 with the keyboard up), and with the pan
+ *  counted the keyboard read as 0 and the fit never engaged (walked in iOS Safari). Where the visible part sits is keyboardBelow.
  *  @param {{ innerHeight: number, vv: { height: number, offsetTop: number, scale?: number } | null | undefined }} o */
 // A pinch-zoom shrinks the visual viewport too, but only the keyboard leaves its scale at 1: a zoomed view is no keyboard.
-export const keyboardGap = ({ innerHeight, vv }) => (vv && !(typeof vv.scale === "number" && Math.abs(vv.scale - 1) >= 0.01) ? Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop)) : 0);
+export const keyboardGap = ({ innerHeight, vv }) => (unzoomed(vv) ? Math.max(0, Math.round(innerHeight - vv.height)) : 0);
+/** How far the bottom of what's in view sits above the window's bottom (where a row pinned to the bottom must be lifted to): the keyboard,
+ *  less however far iOS panned the page. @param {{ innerHeight: number, vv: { height: number, offsetTop: number, scale?: number } | null | undefined }} o */
+export const keyboardBelow = ({ innerHeight, vv }) => (unzoomed(vv) ? Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop)) : 0);
 /** Keeps the row on top of the phone keyboard: marks it [data-kb] while the keyboard is up and gives it the keyboard's height (--v2a-kb).
  *  @param {any} row @param {AbortSignal} [signal] @param {any} [win] */
 export function followKeyboard(row, signal, win = globalThis) {
   const vv = win?.visualViewport; if (!row || !vv || typeof vv.addEventListener !== "function") return;
   const place = () => {
-    const gap = keyboardGap({ innerHeight: win.innerHeight, vv });
-    row.toggleAttribute("data-kb", gap >= KEYBOARD_PX);
-    row.style.setProperty("--v2a-kb", `${gap}px`);
+    // Up by the keyboard's height; lifted by what's below the part in view (0 when iOS panned the page all the way).
+    row.toggleAttribute("data-kb", keyboardGap({ innerHeight: win.innerHeight, vv }) >= KEYBOARD_PX);
+    row.style.setProperty("--v2a-kb", `${keyboardBelow({ innerHeight: win.innerHeight, vv })}px`);
   };
   const opts = signal ? { signal } : {};
   vv.addEventListener("resize", place, opts); vv.addEventListener("scroll", place, opts);
