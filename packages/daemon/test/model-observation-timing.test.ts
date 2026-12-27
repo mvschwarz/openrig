@@ -51,7 +51,7 @@ function fixture(cost: { firstPane: number; census: number; secondPane: number }
     codexRollout: () => path, piRunner: () => null as never, readAllPaneProcesses, census, now: () => boot + 60_000,
     native: { getPanePid: async () => 10, listProcesses: () => census.list(), readThreadIdByPid: async () => id } };
   const input = { nodeId: node.id, canonicalSessionName: "editor@studio", runtime: "claude-code", sessionStatus: "running" };
-  return { deps, input, clock: () => mono, readAllPaneProcesses };
+  return { deps, input, stamp, clock: () => mono, readAllPaneProcesses };
 }
 
 it("a slow observation offers one record with its phase times, counts and runtimes, and nothing that names the seat", async () => {
@@ -84,24 +84,29 @@ it("the timing changes nothing the observation returns or reads", async () => {
   const a = await new CurrentModelReader({ ...timed.deps, clock: timed.clock }).observeInventory([timed.input]);
   configureSyncSiteRecorder(undefined);
   const b = await new CurrentModelReader(plain.deps).observeInventory([plain.input]);
-  // Each fixture has its own occupant generation; everything else the two observations return is the same.
-  const strip = (rows: typeof a) => rows.map(({ generation: _generation, ...rest }) => rest);
+  // Each fixture has its own occupant (generation) and its own boot time, so its own record time: each is checked against
+  // its own fixture, and everything else the two observations return is the same.
+  const strip = (rows: typeof a) => rows.map(({ generation: _generation, observedAt: _observedAt, ...rest }) => rest);
   expect(strip(a)).toEqual(strip(b));
+  expect(a[0]!.observedAt).toBe(timed.stamp);
+  expect(b[0]!.observedAt).toBe(plain.stamp);
   expect(a[0]!.generation).toBeTruthy();
   expect(timed.readAllPaneProcesses).toHaveBeenCalledTimes(2);
   expect(plain.readAllPaneProcesses).toHaveBeenCalledTimes(2);
   expect(records).toHaveLength(1);
 });
 
-it("a slow argument read offers one record with its time and how many processes it read; a failed one says so and still throws", async () => {
+it("the argument-read outcome follows what came back: complete, partial or none by count, or the read's own failure", async () => {
   const records = recorder();
   let mono = 0;
   const clock = () => mono;
-  const value = new Map([[1, ["codex"]]]);
-  expect(await argumentsModule.timedArgumentRead(3, async () => { mono += 300; return value; }, clock)).toBe(value);
-  expect(records).toEqual([expect.objectContaining({ schema: "openrig.process-arguments/v1", elapsedMs: 300, processes: 3, outcome: "ok" })]);
-  await expect(argumentsModule.timedArgumentRead(2, async () => { mono += 400; throw new Error("helper timed out"); }, clock)).rejects.toThrow("helper timed out");
-  expect(records[1]).toMatchObject({ elapsedMs: 400, processes: 2, outcome: "failed" });
-  await argumentsModule.timedArgumentRead(2, async () => { mono += 100; return value; }, clock);
-  expect(records).toHaveLength(2);
+  const slow = (args: Map<number, string[]>, failure: "failed" | "timed_out" | null) => async () => { mono += 300; return { args, failure }; };
+  const two = new Map([[1, ["codex"]], [2, ["codex"]]]), one = new Map([[1, ["codex"]]]);
+  expect(await argumentsModule.timedArgumentRead(2, slow(two, null), clock)).toBe(two);
+  await argumentsModule.timedArgumentRead(2, slow(one, null), clock);
+  await argumentsModule.timedArgumentRead(2, slow(new Map(), null), clock);
+  await argumentsModule.timedArgumentRead(2, slow(new Map(), "timed_out"), clock);
+  expect(records.map(r => [r.outcome, r.requested, r.returned])).toEqual([["complete", 2, 2], ["partial", 2, 1], ["none", 2, 0], ["timed_out", 2, 0]]);
+  await argumentsModule.timedArgumentRead(2, async () => { mono += 100; return { args: two, failure: null }; }, clock);
+  expect(records).toHaveLength(4);
 });
