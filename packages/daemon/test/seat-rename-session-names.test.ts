@@ -139,6 +139,23 @@ describe("current readers after renaming a seat with several saved sessions", ()
     expect(queue.listHumanAnswers(ask.qitemId, "eddy@external")).not.toContainEqual(expect.objectContaining({ qitemId: unrelated.qitemId }));
   });
 
+  it.each(["removed", "unowned", "notice-failed"] as const)("keeps a remote handoff closed when its claimant notice cannot be placed (%s)", async reason => {
+    const alpha = add("alpha");
+    const work = await queue.create({ sourceSession: "operator@demo", destinationSession: "dev-alpha@demo", body: "Hand this off.", nudge: false });
+    queue.claim({ qitemId: work.qitemId, destinationSession: "dev-alpha@demo" });
+    await move(alpha.nodeId, "beta"); add("alpha");
+    if (reason === "removed") db.prepare("DELETE FROM nodes WHERE id=?").run(alpha.nodeId);
+    else if (reason === "unowned") {
+      db.prepare("DELETE FROM queue_seat_owners WHERE qitem_id=?").run(work.qitemId);
+      db.prepare("UPDATE queue_items SET destination_session='dev-alpha@demo' WHERE qitem_id=?").run(work.qitemId);
+    } else vi.spyOn(queue, "recordWakeIntent").mockImplementation(() => { throw new Error("Synthetic notice staging failure."); });
+    const close = { qitemId: work.qitemId, fromSession: "operator@demo", toSession: "dev-other@remote", terminalState: "done" as const,
+      closureTarget: "qitem-remote-1@other-host", successorQitemId: "qitem-remote-1", claimedAtBeforeForward: null };
+    const result = queue.closeCrossHostHandoffSource(close);
+    expect(result.item).toMatchObject({ state: "done", closureTarget: close.closureTarget, lastNudgeResult: expect.stringContaining("failed:wake not retained:") });
+    expect(queue.closeCrossHostHandoffSource(close)).toMatchObject({ absorbed: true, item: { state: "done" } });
+  });
+
   it.each(["relay", "unplaced", "removed"] as const)("routes a %s return by the original asker's pin", async kind => {
     person(); const alpha = add("alpha");
     const ask = await queue.create({ sourceSession: "dev-alpha@demo", destinationSession: "eddy@external", body: "Ship?", humanIntent: "decision", nudge: false });

@@ -5834,6 +5834,26 @@ describe("network connector", () => {
         return seatIn(rigs.createRig("lab").id, "researcher");
       };
       const activeBindings = () => bindings.list().filter((b) => b.state === "active").map((b) => b.id);
+      it.each(["live", "retired-handoff", "released"] as const)("carries unpinned upgrade work only at an unreleased address (%s)", async state => {
+        const { held, local, lab, oldNode } = await heldSeat();
+        const work = state === "retired-handoff"
+          ? (await repo.handoff({ qitemId: local, fromSession: OLD, toSession: OLD, nudge: false })).created.qitemId : local;
+        // Migration 241 deliberately leaves pre-upgrade queue rows unpinned.
+        db.prepare("DELETE FROM queue_seat_owners WHERE qitem_id IN (?,?)").run(local, work);
+        if (state === "released") db.prepare("INSERT INTO seat_address_releases VALUES (?,?,'legacy-release')").run(oldNode, OLD);
+        const target = state === "retired-handoff" ? relaunchRenamed(lab, oldNode) : seatIn(lab.id, "researcher");
+        const result = await carry(target.session, held.id);
+        expect(result.status).toBe(200);
+        if (state === "released") {
+          expect(result.body.carried.moved).toEqual([]);
+          expect(repo.getById(work)).toMatchObject({ state: "pending", destinationSession: OLD });
+        } else {
+          const moved = result.body.carried.moved.find(entry => entry.from === work);
+          expect(moved).toBeDefined();
+          expect(repo.getById(moved!.to)).toMatchObject({ state: "pending", destinationSession: NEW });
+          expect((await carry(target.session, held.id)).body.carried.moved).toEqual([]);
+        }
+      });
       /** A question to the held work's requester, recorded before the hold as a request records one (OpenRig's item for it,
        *  parked on its hub item), with the work parked on it. Its create never reached the hub. */
       const QUESTION_HUB_ID = "qitem-netout-question-before-hold";

@@ -5956,9 +5956,8 @@ export class QueueRepository {
             tags: [WAKE_TRIGGER_OPENRIG_TAG],
           }))();
         } catch (err) {
-          // As a handoff's own wake: a full held-message quota doesn't undo a close whose successor already exists.
-          if ((err as { code?: string }).code !== "retained_quota_full") throw err;
-          this.recordNudgeAttempt(input.qitemId, `${WAKE_NOT_RETAINED}${(err as Error).message}`);
+          // The remote successor already exists: no failure to place this notice can undo its local close.
+          this.recordNudgeAttempt(input.qitemId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
         }
       }
 
