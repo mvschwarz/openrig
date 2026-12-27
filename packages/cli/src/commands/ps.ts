@@ -128,6 +128,8 @@ export interface NodeEntry {
   heldReason?: string | null;
   /** #2456: the required startup files this occupant's handover started it without. */
   startedWithoutRequired?: string[];
+  /** OpenRig's own paste standing unsubmitted in the seat's input ("input holds OpenRig's unsubmitted message <id> since <T>"). */
+  inputHolds?: string;
   agentActivity?: {
     state: "running" | "needs_input" | "idle" | "unknown";
     reason: string;
@@ -289,6 +291,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "statusLineDecision",
   "heldReason",
   "startedWithoutRequired",
+  "inputHolds",
   "storedSessionStatus",
   "identityVerdict",
   "agentSummary",
@@ -899,6 +902,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
+    if (n.inputHolds) compact.inputHolds = n.inputHolds;
     if (keepDiagnostics && n.latestError) {
       compact.latestError = n.latestError;
     }
@@ -1121,7 +1125,7 @@ intentionallyStopped, standbyStopped, startupStatus, restoreOutcome, lifecycleSt
 resumeCommand, resumeCommandLabel, latestError, terminalActive, hasAssignedWork,
 assignedWorkCount, pendingWorkCount, inProgressWorkCount, blockedWorkCount,
 agentActivity, activityState, needsAttention, arbitratedNeedsInput, needsInputEvidence,
-contextUsage, heldReason, startedWithoutRequired, storedSessionStatus, identityVerdict.
+contextUsage, heldReason, startedWithoutRequired, inputHolds, storedSessionStatus, identityVerdict.
 
 --host runs on a remote host declared in ~/.openrig/hosts.yaml (no current-rig
 default applied; the remote host's rigs are shown).
@@ -1705,6 +1709,7 @@ async function handleNodes(
         n.restoreOutcome,
         missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
+          : n.inputHolds ? truncate(n.inputHolds, 30)
           : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));

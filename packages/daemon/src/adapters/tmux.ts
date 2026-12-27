@@ -1,6 +1,6 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
 import { isSessionAbsenceError, tmuxDiagnosticStart, tmuxReportedError } from "./tmux-diagnostics.js";
-import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
+import { DeliveryGuardError, type LeftoverTry, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
 import { accessSync, statSync, constants as fsConstants } from "node:fs";
 import { basename as pathBaseName, join as pathJoin, isAbsolute as pathIsAbsolute, dirname as pathDirname, resolve as pathResolve } from "node:path";
@@ -2494,6 +2494,24 @@ export class TmuxAdapter {
       } : undefined;
       return this.sendTextUnchecked(pane, text, () => { beforeWrite(); beforeInput?.(); }, options?.bracketed, policy);
     }, false, "text");
+  }
+
+  /** The draft-aware guard's bounded follow-up, with no text of its own: Enter on the paste the guard left unsubmitted in
+   *  the seat's input, only while the guard reads exactly that paste as OpenRig's, under the seat's lease, with the same
+   *  checks and key a delivery's submit-first step uses (sendText). Nothing is typed or cleared. `leftover` says what the
+   *  guard found; a refusal (the seat changed, its lease, a person's input through OpenRig) comes back as a result. */
+  async pressWithheldPaste(target: string, beforeInput?: () => void): Promise<TmuxResult & { leftover?: LeftoverTry }> {
+    let leftover: LeftoverTry | undefined;
+    const result = await this.guardedInput(target, async (pane, beforeWrite) => {
+      const guard = this.deliveryGuard;
+      if (!guard) return { ok: false, code: "guard_unavailable", message: "No delivery guard; nothing was pressed." };
+      const identity = this.freshManaged.get(target)?.nodeId ?? target;
+      const checks = async () => { beforeWrite(); beforeInput?.(); };
+      const enter = async () => { beforeWrite(); beforeInput?.(); return (await this.sendKeysUnchecked(pane, ["Enter"])).ok; };
+      leftover = await guard.submitLeftover(identity, { checks, enter });
+      return { ok: true };
+    }, false, "keys");
+    return leftover ? { ...result, leftover } : result;
   }
 
   /** Launch-only repair of a recognised terminal reply before seat work (PsmuxAdapter on Windows). */
