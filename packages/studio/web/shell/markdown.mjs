@@ -231,7 +231,8 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
     const f = links.get(String(href))?.file;
     // Marked12 already escapes image-token text for its alt attribute (including quotes); escaping it twice changes what people hear.
     const label = text || "Image";
-    if (!f || isFolder(href) || !/\.(?:png|jpe?g|gif|webp|avif)$/i.test(f.path)) return link(href, title, label);
+    // What the server found decides, as for a link: a folder (even one named like a picture) opens in Files, never a broken picture.
+    if (!f || links.get(String(href))?.kind === "folder" || isFolder(href) || !/\.(?:png|jpe?g|gif|webp|avif)$/i.test(f.path)) return link(href, title, label);
     return `<a class="lnkin" href="${esc(toFile(f))}"><img src="/api/studio/files/raw${esc(qs({ root: f.root, path: f.path }))}" alt="${label}" loading="lazy" decoding="async" style="display:block;max-width:100%;height:auto;max-height:480px;object-fit:contain"></a>`;
   };
   const table = renderer.table.bind(renderer);

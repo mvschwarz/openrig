@@ -192,3 +192,13 @@ test("a reference definition whose title holds the code line's text: the code st
   assert.match(out, /Your page is <a class="lnkin" href="\/files\/seed-swap\/index\.html">index\.html in Seed swap<\/a> now\./, out);
 });
 
+// A picture follows what the server found, as a link does: a folder named like a picture (gallery.png), embedded as an image, opens in
+// Files, never a broken picture.
+test("a folder named like a picture, mentioned bare and embedded as an image, opens in Files and is never drawn as a picture", async () => {
+  const c = { href: ctx.href, api: async (url) => { const q = new URL(url, "http://x").searchParams;
+    return q.get("target") === "/home/ana/work/gallery.png" ? { ok: true, file: { root: "work", path: "gallery.png", kind: "folder" } } : { ok: false }; } };
+  const out = await markdown("The pictures are in /home/ana/work/gallery.png now: ![Gallery](/home/ana/work/gallery.png)", { ctx: c, pathLinks: true });
+  assert.doesNotMatch(out, /<img/, out);
+  assert.match(out, /<a class="lnkin" href="\/files\/work\/gallery\.png">Gallery<\/a>/, out);
+});
+
