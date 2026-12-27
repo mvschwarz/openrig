@@ -362,8 +362,9 @@ async function mainOf(el, route, ctx, signal, show, again) {
   // now) acts only while it is still the open editor. A closed editor's late answer never draws into, or saves from, the one that replaced
   // it with that one's line endings and version.
   let editorNow = 0;
-  // Each view of the file drawn into the page (the first one, Cancel's, and a closed editor's landed save) reads under its own signal, which
-  // opening an editor aborts: a view still reading when an editor opens never draws over it. The page's signal still ends it on leaving.
+  // Each view of the file drawn into the page (the first one, Cancel's, and a closed editor's landed save) reads under its own signal, which an
+  // editor aborts when it takes the page (when it draws, whatever started before or during its own read): a view still reading then never
+  // draws over it. An editor that couldn't open aborts nothing, so the file still shows. The page's signal still ends it on leaving.
   let viewing = /** @type {AbortController | null} */ (null);
   const viewSignal = () => { viewing?.abort(); viewing = new AbortController(); return AbortSignal.any([signal, viewing.signal]); };
   const sub = () => (!mr ? nothing : html`<p class="v2-sub" data-file-where>${ed.note || (writable ? FWORDS.onMachine(there) : FWORDS.readOnly(there))}</p>`);
@@ -378,7 +379,6 @@ async function mainOf(el, route, ctx, signal, show, again) {
   // Edit: the file read fresh (its whole text and the version it's at), in a plain text box. Save sends it with that version; the
   // answers are machinefiles' own (saved; changed since, so nothing saved; may have been saved; folder doesn't take changes; gone).
   async function edit() {
-    viewing?.abort();
     const mine = ++editorNow, current = () => !signal.aborted && mine === editorNow;
     const r = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (!current()) return;
     if (!r || r.ok === false || typeof r.text !== "string" || r.truncated || !Number.isFinite(r.mtime)) { ed.note = (r?.ok === false && r.why) || FWORDS.cantEdit; redrawHead(); return; }
@@ -389,6 +389,9 @@ async function mainOf(el, route, ctx, signal, show, again) {
     if (/\r(?!\n)/.test(r.text)) { ed.note = FWORDS.loneCr(there); redrawHead(); return; }
     if (crlf && /(^|[^\r])\n/.test(r.text)) { ed.note = FWORDS.mixedEnds(there); redrawHead(); return; }
     const ends = (/** @type {string} */ t) => (crlf ? t.replace(/\r?\n/g, "\r\n") : t);
+    // The editor takes the page now: any view started while it was opening (a closed editor's save landing during its read) is dropped too,
+    // so nothing draws over it. An editor that couldn't open (above) leaves those views to finish.
+    viewing?.abort();
     ed.editing = true; ed.note = ""; redrawHead();
     let base = /** @type {number} */ (r.mtime), busy = false;
     const say = (/** @type {string} */ t) => { const s = fv()?.querySelector("[data-file-state]"); if (s) s.textContent = t; };

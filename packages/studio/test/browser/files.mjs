@@ -184,6 +184,8 @@ window.harness.run = async () => {
     if (u.startsWith("/api/places/machinefiles/lab/read")) {
       // holdNext: the next read waits until the test lets it go, then answers with what's there at that moment.
       if (A.holdNext) { A.holdNext = false; await new Promise((go) => { A.release = go; }); }
+      // holdReads: the next n reads each wait, in order, until the test lets them go (A.held[i]()).
+      else if (A.holdReads) { A.holdReads--; await new Promise((go) => { (A.held ??= []).push(go); }); }
       return wire(200, { text: A.text, truncated: !!A.cut, mtime: A.mtime });
     }
     if (u === "/api/studio/files/write" && init?.method === "POST") {
@@ -309,6 +311,22 @@ window.harness.run = async () => {
   type(pv, "my words in the new editor\n");
   A.release?.(); A.release = null; await wait(150);
   check("a refresh that lands after a new editor opened never draws over it: the editor and its words stay", pv.querySelector("textarea[data-file-text]")?.value === "my words in the new editor\n"
+    && !pv.querySelector("[data-file-edit]"), pv.textContent.slice(0, 300));
+  // The other order: the landed save's view starts while the new editor's own first read is still out. The editor takes the page when it
+  // draws, so that view never replaces it either.
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.holdWrite = true; type(pv, "saved, then the other order\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => A.releaseWrite);
+  pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+  await wait(100);   // Cancel's own view finishes
+  A.held = []; A.holdReads = 2;
+  pv.querySelector("[data-file-edit]")?.click(); await until(() => A.held.length === 1);   // the new editor's first read, held
+  A.releaseWrite?.(); A.releaseWrite = null; await until(() => A.held.length === 2);   // the landed save's view read, held
+  A.held[0](); await until(() => pv.querySelector("textarea[data-file-text]"));
+  type(pv, "words while a view was still reading\n");
+  A.held[1](); await wait(150); A.held = []; A.holdReads = 0;
+  check("a view started while a new editor was opening never replaces it: the editor and its words stay", pv.querySelector("textarea[data-file-text]")?.value === "words while a view was still reading\n"
     && !pv.querySelector("[data-file-edit]"), pv.textContent.slice(0, 300));
   A.text = "first line\n";
   // Read-only controls: the folder says writes: false, or says nothing.
