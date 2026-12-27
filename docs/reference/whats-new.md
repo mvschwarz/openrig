@@ -1,3 +1,91 @@
+# What changed in OpenRig 0.8.5
+
+OpenRig 0.8.5 makes messages to busy agents safer, brings teams back more reliably, and lets the kernel's Advisor, the agent you talk to, organize new work for you. A message OpenRig types into a busy Claude Code agent no longer answers a permission prompt that opened while it was typing. The kernel, OpenRig's built-in starter team, starts and restores in cases where it used to stop. Two defaults change: a sent message's text is now removed after 90 days, and a new project you hand the kernel gets its own folder under `~/openrig-projects/`, so read Before you upgrade first. 0.8.5 has fixes from 24 contributors.
+
+## Before you upgrade
+
+**Upgrading from 0.8.0 or 0.8.1?** Read [0.8.2's Before you upgrade](https://github.com/mvschwarz/openrig/releases/tag/v0.8.2) first. From 0.7.x, read [0.8.0's](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0).
+
+**Five database updates** run automatically the first time 0.8.5 starts.
+
+**A Studio workspace on 0.8.0 to 0.8.4** upgrades in place and keeps its settings, data, apps, team and conversation (#5426).
+
+**New projects get their own folder.** When you hand the kernel new work and name no folder, its Operator, the agent that runs the team, makes `~/openrig-projects/<mission>` and runs `git init` there. If that folder already has files, it uses `<mission>-2` or the next free number. Work on something you already have still asks which folder holds it (#5485).
+
+**Choose what happens to sent-message text** (#5389).
+- **What changes:** the daemon keeps a log of the messages agents send, which `rig queue outbox-list` shows. From 0.8.5, a finished message's text is removed 90 days after it was sent. Who sent it, to whom, when and how delivery went are kept.
+- **When:** nothing is removed in the first 14 days after a machine's daemon first starts on 0.8.5, so choose within that time.
+- **To keep every message's text:** run `rig config set retention.send_log_text_days 0` with the 0.8.5 `rig`. An older `rig` refuses this setting.
+- **To save the log first:** on each machine, run this once for each rig, and check that the count looks right and the messages have their text:
+  ```
+  rig queue outbox-list --rig <rig> --limit -1 --json > <rig>-messages.json
+  jq length <rig>-messages.json
+  ```
+  A message sent to another machine is kept only in that machine's log, so save it there.
+- **Going back to an earlier version** doesn't bring removed text back.
+
+**If you set `daemon.host` in `config.json`,** a daemon started from inside an agent's terminal now listens only on that address. Before, it also listened on this machine's Tailscale address. If anything reaches that daemon over Tailscale, keep that with `--host`, `OPENRIG_BIND_HOST` or a different `daemon.host` (#5062, @zichen0116; reported by @sh4i-yurei).
+
+## What gets better
+
+- **The kernel's Advisor organizes your work.** Tell it what you're working on, and in its first reply it saves the work as a draft in Studio's Work and puts its first question in Needs you, with its plan for the work linked. The Operator asks its own questions there too, and the team's result comes back to your conversation with the Advisor. Without Studio running, the questions stay in the conversation (#5485). Agents also read the decisions you've recorded before acting or asking, and say which one they used (#5488).
+- **Messages to busy agents.** Before pressing Enter, OpenRig looks at the screen again and holds Enter back if a prompt opened. Before, on Claude Code, that Enter could answer "Yes" to a permission prompt nobody chose (#5318). Idle agents on Claude Code 2.1.326 and Codex 0.179 read correctly again, and on Codex 0.180 approval requests stay with you instead of going to Codex's automatic review (#5343, #5283, #5441).
+- **Starting and restoring teams.** The kernel starts even when OpenRig can't confirm Claude Code's sign-in, and `rig status` says which agents failed and how to start them again (#5275, #5414). `rig start --last` and `rig up <rig> --existing` keep an agent you stopped on its own stopped and bring back the rest of its team (#5400). After a reboot, the kernel comes back even with an agent attached from an outside program (#5304), and `rig down` and `rig doctor` list the work still addressed to stopped agents (#5129). Restore advice, Pi resume tokens, a missing tmux socket after a reboot and restore notices after a compaction are fixed as well (#5499, #5443, #5416, #5082, #5515, #5361). `rig launch <rig> --seats a,b` handles each agent as a one-agent launch does when the snapshot recorded an older conversation: it resumes the agent's current one, or stops to ask if that one's id isn't recorded (#5513). A long snapshot history no longer holds up the daemon at launch (#5555).
+- **Studio.** Replying to an agent's open update from Needs you works again (#5419), and its badge catches up after a quiet stretch (#5164). The live terminal opens faster and keeps your keys in order, Agents lists each computer once, the Work page has a Timeline, and Live's "waiting on you" counts only what waits on the person looking at it. `rig ui install-app <dir>` adds an app to the running Studio, and `rig studio drive`, `focus` and `annotate` let an agent work with its apps (#5450, #5428). A change opens inside Studio with its diff and the tests its delivery recorded (#5494). Studio's See the session view no longer drops what a person typed after a tagged block of text (#5452).
+- **OpenRig networks (experimental).** An agent answering a request that came over a network can attach one image: a PNG, JPEG, GIF or WebP of up to 2 MiB in one of this machine's shared folders (`rig config get files.allowlist`), named with `--evidence-ref <absolute path>` on the `rig queue update` that closes the task. Only that file leaves your machine (#5349). A default install links home with one `rig host dial-home` (#5444, #5498), and connecting a binding to a different seat carries its waiting work (#5407).
+- **Commands.** New: `rig exec status <run> --wait`, `rig watchdog list --policy <name>`, Codex credits in `rig provider status`, and `rig seat set-env --expect` (#4941, #4990, #5294, #5087). Fixes to `rig tui`, `rig ask --wake`, `rig transcript --grep`, `rig chatroom watch`, help piped into `head`, and the macOS one-line installer.
+- **The queue.** Blocker loops are found and explained (#4714), and erasing a waiting task stops its wake timer (#5049).
+- **Speed.** `rig ps`, `rig skill loadout --seat`, the digest of notices to people, a seat's status and `rig workflow status` are faster.
+
+Every change, with its pull request and author, is in [the comparison with 0.8.4](https://github.com/mvschwarz/openrig/compare/v0.8.4...v0.8.5).
+
+The built-in factory team's lead guide changed (#5332). An existing factory rig keeps its old copy; to get the new one, copy `orch-lead/CRAFT.md` by hand.
+
+## Behaviour that changed
+
+Besides sent-message text, new-project folders and `daemon.host` above:
+- **Sends:** a send can report `target_needs_input` with its text typed and Enter held back (#5318). `rig send --verify` exits 0 with `agent-reported` (#5076).
+- **Stopping agents:** stopping an agent whose last terminal name now belongs to another agent leaves that agent running: `rig seat stop` refuses with `session_not_live` and names the agent that now has the name; for an agent that declares `keep_alive`, the stop is recorded instead (#5510).
+- **Starting teams:** an agent you stopped is listed under `keptDown` (#5400). A restore where every launched agent failed reports `failed` (#5304).
+- **Agent context:** an unknown runtime fails with `invalid_runtime` (#5249).
+- **Command output:** `rig tui` stopped by a signal exits with 128 plus the signal number (#5173). `rig stream … --json` errors go to stdout (#4696). `rig transcript --grep ""` searches (#4304). A bundle's second same-named agent goes in `agents/<name>-2` (#4697). `rig down` can print extra stderr lines, and `rig doctor` adds `routing_dependencies` (#5129). `rig usage top` leaves a rate out (`null` in `--json`) for a window whose percentage fell and recovered (#5055).
+- **The queue and project list:** a blocker loop raises a `blocker-loop` finding (#4714). An empty `workspace.yaml` entry is skipped with a warning (#4515).
+
+## Known issues
+
+- **A message whose Enter was held back stays in the agent's input box,** and can stop the next send. Look with `rig capture <agent>`, deal with the prompt, then submit or clear the box (#5318).
+- **Two waiting tasks can share one wake timer.** If the task that created the timer is erased first, the timer can keep firing after the other task closes (#5291). Find it with `rig watchdog list` and stop it with `rig watchdog stop <jobId>`.
+- **Codex 0.179's version header and update banner aren't read yet,** so a send can read unconfirmed. Check with `rig capture` before sending again (#5283).
+- **Studio's live terminal can miss output that arrives while it repaints.** `rig capture <agent>` shows the actual screen (#5207).
+- **With thousands of open items addressed to a person,** the digest of notices to that person still blocks the daemon for about 1.7 seconds at about 7,300 items, and longer with more (#5345; #5339 stays open).
+- [0.8.4's known issues](https://github.com/mvschwarz/openrig/releases/tag/v0.8.4) still apply.
+
+## For the agent doing the upgrade
+
+Use the same steps as for [0.8.0](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0): stop, back up the database and its `-wal` file, install, start, or the systemd and launchd steps. Use `@openrig/cli@0.8.5` and name the backup `before-0.8.5`.
+
+**The sent-message choice:**
+- Settle it within 14 days of the first 0.8.5 start.
+- **To settle it before the new daemon starts:** use the 0.8.5 `rig` while the old daemon still runs. Or pause all retention first with `rig config set retention.enabled false`, and turn it back on with `rig config set retention.enabled true` once you've chosen.
+- **A message sent from outside any agent** is recorded with the sender `unknown`. If its recipient isn't in a rig, save it with `rig queue outbox-list unknown --limit -1 --json > unknown-messages.json`.
+
+The first start applies `232_queue_answer_conversations`, `239_outbox_text_scrubbed`, `239_queue_item_close_evidence`, `239_queue_transitions_slack_owner_notice_index` and `240_outbox_open_wake_intent_indexes`. Updates sharing a number (232, and three at 239) are expected.
+
+## Credits
+
+**Pull requests** in 0.8.5 came from:
+- @Nikhi00718, @Kayhusk, PohpeDJH, @Vaishnavi220506, @oodadoudou and @cavalcanticampos;
+- @shravansumanthanan, @zichen0116, @dannykeane, @NieZhuZhu and @Coder8124;
+- @kevinb361, @synscott, @DeryFerd, @EZotoff and @Aummadour;
+- @lx3133584, @kianaditya, @ksuvar, @tumbledseea, @KoscheiiB, @billbenetti, @ziadeh and @sk91.
+
+**Thanks for the reports and design work behind them to:**
+- @KM199, @billbenetti, @sh4i-yurei, @XBS9 and @forteleaf;
+- @ziadeh, @datton, @sk91, @JackLi-hin and @TlME;
+- @gogabrielordonez, @vadym-abstract-factory, dajiaohuang and @happyjourney.
+
+---
+
 # What changed in OpenRig 0.8.4
 
 OpenRig 0.8.4 is a small update to Studio's Live and Work views. Your own team's agents now read as Advisor, Operator and Queue worker in Live and Work. An agent reached over an OpenRig network reads apart from a same-named agent on this machine. Live no longer counts OpenRig's own team notice as work. Live now reads the open requests it starts from in at most two reads instead of widening the read step by step, and Live and Work share one check for stuck work that has longer to finish. When Studio can't read the open requests, Work now says so instead of saying nothing is being worked on. Otherwise 0.8.4 is the same as 0.8.3. If you're upgrading from 0.8.0 or 0.8.1, read Before you upgrade first.
