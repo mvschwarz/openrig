@@ -78,14 +78,17 @@ function relayBody(row: QueueItem, route: string, relayId: string, notificationK
   const seat = escalatedSeat(row);
   const work = anchors.length ? ` (${anchors.join(", ")})` : "";
   // Every value is quoted for the shell. The person's answer goes in a file, which no shell reads, and their words in a send's
-  // reason go in single quotes, so nothing in a name or in their words is run or changed.
+  // reason go in single quotes, so nothing in a name or in their words is run or changed. A seat kept across an upgrade can still
+  // run a rig from before --resolution-file, and this task's words don't change on a retry, so the record names the
+  // single-quoted form for that rig.
   const queue = `OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue`;
   const literal = `Keep their words in single quotes, writing each ' in them as '\\'', so the shell runs and changes nothing in them.`;
   const pickup = `Claim it when you pick it up (${queue} claim ${shellQuote(relayId)}). That tells OpenRig it reached you; it isn't the ` +
     `person's answer or approval, and closing or canceling this task doesn't clear anything at the seat.`;
   const record = `Record only what they tell you: write their words to a file exactly as they gave them (not through a shell), then run ` +
     `${queue} update ${shellQuote(relayId)} --state done --closure-reason no-follow-on --resolution-file <that file>. ` +
-    `The file is read as written, so nothing in their words is run or changed.`;
+    `The file is read as written, so nothing in their words is run or changed. If that rig has no --resolution-file, use ` +
+    `--resolution with their words in single quotes instead, writing each ' in them as '\\''.`;
   const ref = `(OpenRig escalation ${row.qitemId}, notification ${notificationKey})`;
   if (row.tags?.includes("wake-prompt-refusal")) {
     return `${seat} is stopped at a prompt in the work you handed over${work}, and it can't go on until someone answers.\n\n` +

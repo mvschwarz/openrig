@@ -307,7 +307,8 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
 ```
 
 The file is read as written, so quotes, backticks or `$( )` in an answer stay text. `--resolution-file -` reads the
-answer from stdin.
+answer from stdin. A seat whose `rig` predates `--resolution-file` puts the answer in single quotes after `--resolution`
+instead, writing each `'` in it as `'\''`.
 
 ### A file with an answer
 
