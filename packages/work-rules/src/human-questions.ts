@@ -7,6 +7,8 @@ export interface HumanQuestionOption {
   id: string;
   label: string;
   recommended?: boolean;
+  /** What happens if this option is picked, in one line of plain text: shown under its label (muted), and after it in Slack. */
+  then?: string;
 }
 
 export interface HumanQuestion {
@@ -42,6 +44,7 @@ export const MIN_OPTIONS = 2;
 export const MAX_OPTIONS = 4;
 export const MAX_OPTION_LABEL = 75; // Slack button text limit
 export const MAX_QUESTION_TEXT = 500;
+export const MAX_OPTION_THEN = 160;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
 const ID_RULE = 'id must be 1–40 letters, digits, "-" or "_".';
 
@@ -78,7 +81,11 @@ export function parseHumanQuestions(value: unknown): HumanQuestionsParse {
       if (o.label.length > MAX_OPTION_LABEL) return fail(`${optionWhere}: label is over Slack's ${MAX_OPTION_LABEL}-character button limit.`);
       if (o.recommended != null && typeof o.recommended !== "boolean") return fail(`${optionWhere}: recommended must be true or false.`);
       if (o.recommended) recommended++;
-      options.push(o.recommended ? { id: o.id, label: o.label, recommended: true } : { id: o.id, label: o.label });
+      // then: optional, one line of plain text. Line breaks and runs of spaces become one space; empty is the same as none.
+      if (o.then != null && typeof o.then !== "string") return fail(`${optionWhere}: then must be text.`);
+      const then = typeof o.then === "string" ? o.then.replace(/\s+/g, " ").trim() : "";
+      if (then.length > MAX_OPTION_THEN) return fail(`${optionWhere}: then is over ${MAX_OPTION_THEN} characters; keep it to one short line.`);
+      options.push({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}), ...(then ? { then } : {}) });
     }
     if (recommended > 1) return fail(`${where}: mark at most one option as recommended.`);
     questions.push({ id: q.id, question: q.question, options });

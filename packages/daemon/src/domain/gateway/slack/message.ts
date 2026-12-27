@@ -173,9 +173,13 @@ function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true
   const lines: string[] = [];
   for (const q of questions) {
     const question = bounded(`*${inert(q.question)}*`, SLACK_SECTION_CAP, "question");
-    const options = q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}`);
+    // An option's then (what happens if it's picked) follows its label; a button has room only for the label.
+    const options = q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}${o.then ? `: ${inert(o.then)}` : ""}`);
     blocks.push({ type: "section", text: { type: "mrkdwn", text: question } });
     lines.push(question, ...options);
+    if (buttons && !resolved && q.options.some((o) => o.then)) {
+      blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded(options.join("\n"), SLACK_SECTION_CAP, "options") } });
+    }
     // A resolved decision keeps its questions as history: options as text, no live buttons, no reply hint.
     if (!buttons || resolved) {
       blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded(options.join("\n"), SLACK_SECTION_CAP, "options") } });

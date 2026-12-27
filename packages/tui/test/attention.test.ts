@@ -182,6 +182,23 @@ it("answers a question ask from its request view: an act per open option, reply 
   expect(replyAct(read, null, "words")).toMatchObject({ type: "notice" });
 });
 
+it("an option's then follows its label in the request view, as the list and as each act; an option without one is as before", () => {
+  const questions = [{ id: "q1", question: "Ship today?", options: [{ id: "y", label: "Yes", recommended: true, then: "It goes out at 6pm." }, { id: "n", label: "No" }] }];
+  const asked = { id: "queue:then-ask", kind: "action" as const, summary: "Ship?", unblocks: null, urgency: "routine", at: "2026-10-23T19:00:00Z",
+    scope: "instance · project unknown", project: null, source: "/api/queue/then-ask", recipient: "human-founder@kernel", asker: "orch-lead@r",
+    humanQuestions: questions, humanAnswers: {}, answer: { verb: "answer" as const, actorSession: "human-founder@kernel" } };
+  const read: AttentionRead = { scope: "instance", readAt: asked.at, items: [asked], sources: [{ source: "queue", state: "available", detail: "fixture" }],
+    detail: { item: asked, lines: [], files: [] }, detailError: null };
+  const snap = { ...emptySnapshot(), attentionRead: read, hosts: [] } as unknown as FleetSnapshot;
+  const view = createViewState({ instanceId: "attention-then", getSnapshot: () => snap });
+  view.dispatch({ type: "attention-open", id: asked.id });
+  const text = attentionLines(view.get(), snap, 200).map(l => l.text).join("\n");
+  expect(text).toContain("Options: Yes (recommended): It goes out at 6pm. · No");
+  expect(text).toContain('Answer "Ship today?": Yes (recommended): It goes out at 6pm.');
+  expect(text).toContain('Answer "Ship today?": No');
+  expect(text).not.toMatch(/Answer "Ship today\?": No:/);
+});
+
 it("dismisses an open informational update from its detail, as the terminal's act; a closed one offers nothing", () => {
   const update = { id: "queue-update:fyi", kind: "update" as const, summary: "Build finished", unblocks: null, urgency: "routine", at: "2026-11-20T12:00:00Z",
     scope: "instance · project unknown", project: null, source: "/api/queue/fyi", recipient: "parkingmeter@external", dismiss: { actorSession: "parkingmeter@external" } };

@@ -162,6 +162,22 @@ describe("structured human questions (#193)", () => {
       expect(await bad.json()).toMatchObject({ error: "invalid_human_questions" });
     });
 
+    it("keeps each option's then as one line of text; an empty one is the same as none, and an option without one is as before", async () => {
+      const withThen = [{ id: "db", question: "Which database?", options: [
+        { id: "pg", label: "Postgres", recommended: true, then: "  Moves the queue to Postgres;\n  a one-time copy  runs first. " },
+        { id: "sqlite", label: "SQLite", then: "   " },
+        { id: "later", label: "Decide later" },
+      ] }];
+      const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: withThen });
+      expect(repo.getById(created.qitemId)?.humanQuestions).toEqual([{ id: "db", question: "Which database?", options: [
+        { id: "pg", label: "Postgres", recommended: true, then: "Moves the queue to Postgres; a one-time copy runs first." },
+        { id: "sqlite", label: "SQLite" },
+        { id: "later", label: "Decide later" },
+      ] }]);
+      const atCap = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...withThen[0]!, options: [{ id: "a", label: "A", then: "y".repeat(160) }, { id: "b", label: "B" }] }] });
+      expect(repo.getById(atCap.qitemId)?.humanQuestions?.[0]?.options[0]?.then).toBe("y".repeat(160));
+    });
+
     it("refuses questions on an update", async () => {
       await expect(repo.create({ ...request, humanIntent: "update", humanQuestions: questions })).rejects.toMatchObject({ code: "invalid_human_questions" });
     });
@@ -186,6 +202,8 @@ describe("structured human questions (#193)", () => {
       ["an id with spaces", [{ ...questions[0]!, id: "which db" }]],
       ["an empty question", [{ ...questions[0]!, question: "  " }]],
       ["a label over Slack's 75-character button limit", [{ ...questions[0]!, options: [{ id: "a", label: "x".repeat(76) }, { id: "b", label: "B" }] }]],
+      ["a then over 160 characters", [{ ...questions[0]!, options: [{ id: "a", label: "A", then: "x".repeat(161) }, { id: "b", label: "B" }] }]],
+      ["a then that isn't text", [{ ...questions[0]!, options: [{ id: "a", label: "A", then: { say: "x" } }, { id: "b", label: "B" }] }]],
       ["not an array", { id: "db" }],
     ])("refuses %s with a named error", async (_name, bad) => {
       await expect(repo.create({ ...request, humanIntent: "decision", humanQuestions: bad as never })).rejects.toMatchObject({ code: "invalid_human_questions" });
@@ -382,6 +400,28 @@ describe("structured human questions (#193)", () => {
         expect(hasButtons).toBe(!sharedChannel);
         expect(open.text).toMatch(/reply in this thread/i);
       }
+    });
+
+    it("an option's then follows its label, after the question and before the buttons, and in the fallback; the buttons keep the label alone", () => {
+      const thens = [{ id: "db", question: "Which database?", options: [
+        { id: "pg", label: "Postgres", recommended: true, then: "Moves the queue to Postgres <!here>." },
+        { id: "sqlite", label: "SQLite" },
+      ] }];
+      const msg = buildOutboundMessage({ qitemId: "q", summary: "S", body: "B", humanQuestions: thens }, { sourceLabel: "proof" });
+      const blocks = msg.blocks as Block[];
+      const row = blocks.findIndex((b) => b.block_id === "or-q:db");
+      expect(blocks[row - 2]?.text?.text).toContain("Which database?");
+      expect(blocks[row - 1]?.text?.text).toBe("• Postgres (recommended): Moves the queue to Postgres &lt;!here&gt;.\n• SQLite");
+      expect(blocks[row]!.elements!.map((e) => e.text.text)).toEqual(["Postgres", "SQLite"]);
+      expect(msg.text).toContain("• Postgres (recommended): Moves the queue to Postgres &lt;!here&gt;.");
+      expect(JSON.stringify(blocks)).not.toContain("<!here>");
+    });
+
+    it("questions whose options carry no then render exactly as before: the question, then its buttons", () => {
+      const blocks = render().blocks as Block[];
+      const row = blocks.findIndex((b) => b.block_id === "or-q:db");
+      expect(blocks[row - 1]?.text?.text).toBe("*Which database?*");
+      expect(render().text).not.toContain("Postgres (recommended):");
     });
 
     it("renders a plain decision exactly as before", () => {

@@ -137,6 +137,18 @@ afterEach(() => {
 });
 
 describe("For You — answering an ask's structured questions (#2407 / #2612)", () => {
+  it("an option's then shows under its label; an option without one shows its label alone", () => {
+    const withThen = [{ ...TWO_QUESTIONS[0]!, options: [
+      { id: "stable", label: "Stable", recommended: true, then: "Everyone on stable gets it tonight." },
+      { id: "beta", label: "Beta" },
+    ] }];
+    const view = renderWithQuery(<FeedCard card={makeQuestionCard({}, { humanQuestions: withThen })} queueItem={makeQueueItem({ humanQuestions: withThen } as never)} />);
+    const stable = view.getByTestId("feed-card-option-channel-stable");
+    expect(stable.querySelector('[data-testid="option-then"]')?.textContent).toBe("Everyone on stable gets it tonight.");
+    expect(stable.textContent).toContain("Stable · RECOMMENDED");
+    expect(view.getByTestId("feed-card-option-channel-beta").querySelector('[data-testid="option-then"]')).toBeNull();
+  });
+
   it("shows human@host (unattributed) identity on local cards and keeps the #2415 TUI hint without answer controls on remote cards", () => {
     const localCard = makeQuestionCard({}, { destinationSession: "alex@external" });
     const localView = renderWithQuery(

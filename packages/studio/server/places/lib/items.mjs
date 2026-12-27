@@ -440,7 +440,7 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
     reference: refs(itemKey(row.qitemId, row.hostId), tags),   // another machine's interim number is its own: '<machine>/<id>' in the map
     ask: {
       intent: row.humanIntent === "decision" || row.humanIntent === "update" ? row.humanIntent : null,
-      questions: questionsOk ? (q ?? []).map((x) => ({ id: x.id, question: cut(x.question, 500), options: x.options.map((o) => ({ id: o.id, label: cut(o.label, 75), recommended: o.recommended === true })) })) : null,
+      questions: questionsOk ? (q ?? []).map((x) => ({ id: x.id, question: cut(x.question, 500), options: x.options.map((o) => ({ id: o.id, label: cut(o.label, 75), recommended: o.recommended === true, ...(typeof o.then === "string" && o.then.trim() ? { then: cut(o.then.trim(), 160) } : {}) })) })) : null,
       answers: row.humanAnswers && typeof row.humanAnswers === "object" ? row.humanAnswers : null,
       detail: typeof row.humanDetail === "string" ? permissionLines(row.humanDetail) : null,
       // What the asking agent proposed for the decision record ('Decision title:' / 'Standing:' lines); the card prefills it.

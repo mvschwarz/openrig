@@ -45,7 +45,7 @@ export interface TeamAsk {
   summary: string | null;
   body: string;
   tags: string[];
-  questions: Array<{ id: string; question: string; options: Array<{ id: string; label: string; recommended?: boolean }> }>;
+  questions: Array<{ id: string; question: string; options: Array<{ id: string; label: string; recommended?: boolean; then?: string }> }>;
   /** What's recorded so far, by question id: the chosen option's id, or the words of a typed reply. */
   answers: Record<string, string>;
 }
@@ -282,8 +282,10 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
     for (const q of ask.questions.filter((question) => !(question.id in ask.answers))) {
       if (turn.finished || turn.cancelled) return;
       const toolCallId = `${ask.qitemId}#${q.id}`;
-      emit({ sessionUpdate: "tool_call", toolCallId, kind: "other", status: "pending", title: `${ask.sourceSession} asks: ${q.question}`, content: textContent(ask.body) });
       const label = (o: (typeof q.options)[number]) => (o.recommended ? `${o.label} (recommended)` : o.label);
+      // What each option leads to, when the asker said: a choice has room only for its label, so the lines go with the question.
+      const thens = q.options.some((o) => o.then) ? q.options.map((o) => `- ${label(o)}${o.then ? `: ${o.then}` : ""}`).join("\n") : "";
+      emit({ sessionUpdate: "tool_call", toolCallId, kind: "other", status: "pending", title: `${ask.sourceSession} asks: ${q.question}`, content: textContent(thens ? `${ask.body ?? ""}\n\n${thens}`.trim() : ask.body) });
       const named = `${ask.sourceSession}'s question "${q.question}" (${ask.qitemId})`;
       let chosenId: string | undefined;
       turn.outstanding.set(toolCallId, named);
@@ -295,7 +297,7 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
           const shown = q.options.map(label);
           const values = new Set(shown).size === shown.length ? shown : q.options.map((o, i) => `${shown[i]} (${o.id})`);
           const result = (await peer.request("elicitation/create", {
-            sessionId, toolCallId, mode: "form", message: `${ask.sourceSession} asks: ${q.question}`,
+            sessionId, toolCallId, mode: "form", message: `${ask.sourceSession} asks: ${q.question}${thens ? `\n${thens}` : ""}`,
             requestedSchema: { type: "object", required: [q.id], properties: { [q.id]: { type: "string", title: q.question, enum: values } } },
           })) as { action?: string; content?: Record<string, unknown> | null } | undefined;
           const value = result?.action === "accept" ? result.content?.[q.id] : undefined;
