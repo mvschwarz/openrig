@@ -102,8 +102,8 @@ export class ObservationPass {
 
   /** A lister for ONE agent's checks in this pass. Create one per agent, never share it between agents: it
    *  remembers when its first check began and when its last listing finished. `base` is the shared listing and must reject when it fails;
-   *  `fallback` is the agent's own read after a failed shared listing (default: `base`), so an agent keeps the
-   *  failure behavior it has without a pass. */
+   *  `fallback` is the read after a failed shared listing (default: `base`), shared by that listing's waiters that pass
+   *  the same fallback, so an agent keeps the failure behavior it has without a pass. */
   lister<Row>(base: Lister<Row>, fallback: Lister<Row> = base): (opts?: ListOptions) => Promise<Row[]> {
     let lastDoneSeq = 0;
     let firstCallSeq: number | null = null;
@@ -162,7 +162,8 @@ export class ObservationPass {
   /** Marks `read` as this lister's running gathered read until it ends. */
   private occupy(base: Lister<never> | Lister<unknown>, read: Promise<unknown>): void {
     const key = base as Lister<never>;
-    const done = settled(read).then(() => { if (this.gatheredRunning.get(key) === done) this.gatheredRunning.delete(key); });
+    // Held until every read occupying this lister has ended, not only the newest.
+    const done = Promise.all([this.gatheredRunning.get(key), settled(read)]).then(() => { if (this.gatheredRunning.get(key) === done) this.gatheredRunning.delete(key); });
     this.gatheredRunning.set(key, done);
   }
 

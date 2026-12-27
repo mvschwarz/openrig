@@ -135,6 +135,22 @@ describe("gather", () => {
     (await rows).forEach((r, i) => expect(asked[i]!).toBeLessThanOrEqual(r[0]!));
   });
 
+  it("two fallbacks on one failed gathered listing: the next gather waits for both", async () => {
+    const began: Array<[string, number]> = [];
+    let n = 0;
+    const base = vi.fn(async () => { const k = ++n; began.push(["base", Date.now()]); await sleep(100); if (k === 1) throw new Error("listing failed"); return [k]; });
+    const slow = vi.fn(async () => { began.push(["slow", Date.now()]); await sleep(300); return [-1]; });
+    const quick = vi.fn(async () => { began.push(["quick", Date.now()]); await sleep(50); return [-2]; });
+    const pass = new ObservationPass({ gatherMaxWaitMs: 10 });
+    const a = pass.participate(async () => { await sleep(1); return pass.lister(base, slow)({ begunAfterCall: true }); });
+    const b = pass.participate(async () => { await sleep(2); return pass.lister(base, quick)({ begunAfterCall: true }); });
+    // Asks after the failure; its gather is due at 160 ms, while the slow fallback still runs.
+    const c = pass.participate(async () => { await sleep(150); return pass.lister(base)({ begunAfterCall: true }); });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await Promise.all([a, b, c])).toEqual([[-1], [-2], [2]]);
+    expect(began).toEqual([["base", 11], ["slow", 111], ["quick", 111], ["base", 411]]);
+  });
+
   it("a non-participant is never held behind a gathered listing", async () => {
     const { base, began } = counted(1000);
     const pass = new ObservationPass({ gatherMaxWaitMs: 10_000 });
