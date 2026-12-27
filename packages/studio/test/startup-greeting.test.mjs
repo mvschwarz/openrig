@@ -56,6 +56,16 @@ test("a reply that names a command but carries news stays on the card; only a tu
     assert.equal(isUpkeepLine(t), true, `all command talk: ${t}`);
 });
 
+// A sentence is command talk by how it's narrated (it opens with a command, "Let me …", setup with a key, a raw empty result), never because it
+// names a command or a watchdog in passing: a one-sentence reply with news stays. A bare acknowledgement beside command talk stays upkeep.
+test("a one-sentence reply that names a command among its news stays; a bare 'Done.' after command talk is still upkeep", async () => {
+  const { isUpkeepLine } = await import("../web/places/agents/locations.mjs");
+  for (const t of ["Done: `npm test` passes.", "I ran `npm test` and all 40 tests pass.", "The watchdog page now loads in Studio.", "Deployed the pottery site; `git push` went through.", "Done."])
+    assert.equal(isUpkeepLine(t), false, t);
+  for (const t of ["Let me check `rig queue list` first. Done.", "rig ps returned nothing", "Let me check `rig ps` first. `rig ps` returned []"])
+    assert.equal(isUpkeepLine(t), true, t);
+});
+
 // The Advisor's card line was its greeting, because the greeting ended with a question. A question in its
 // first turn doesn't make it a reply when nobody but OpenRig wrote before it; after the person wrote, it does. Core's start-up identity
 // check is a greeting too. A link always makes it a reply.

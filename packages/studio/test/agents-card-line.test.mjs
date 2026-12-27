@@ -101,5 +101,7 @@ test("a turn that names a command and also speaks to the person stays on the car
   const work = said("The label page is built: four cards on one Letter page.");
   const mixed = "I ran `npm test`. Your pottery site is ready; please approve the import.";
   assert.equal(saysOf([work, said(mixed)]).says, sayOf(mixed));
-  assert.equal(saysOf([work, said("I ran `npm test` and it passed.")]).says, "The label page is built: four cards on one Letter page.");
+  // Command talk alone, narrated, stays off the card; a one-sentence result that names the command is the person's news and shows.
+  assert.equal(saysOf([work, said("Let me run `npm test` first.")]).says, "The label page is built: four cards on one Letter page.");
+  assert.equal(saysOf([work, said("I ran `npm test` and it passed.")]).says, sayOf("I ran `npm test` and it passed."));
 });
