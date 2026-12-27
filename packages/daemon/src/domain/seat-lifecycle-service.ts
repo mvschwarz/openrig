@@ -40,7 +40,7 @@ import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { CLAUDE_DEFAULT_MODE, isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
-import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
+import { preferenceHoldsLifecycle, resolveGuardTarget } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -1696,7 +1696,37 @@ export class SeatLifecycleService {
       };
     }
 
-    return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true);
+    return this.stopOfPassedName(resolved, session, input.reason, input.operator)
+      ?? this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true);
+  }
+
+  /** The seat's last session name can have passed to another seat. The terminal under it is then that seat's: a kill by
+   *  name would end it, and its OpenRig marker would pass, being read for whichever seat holds the name. So nothing is
+   *  killed; a keep_alive seat still records its stop, its own session being gone. Null when the name hasn't passed.
+   *  The owner is the one the kill would resolve, whatever its session's status: a detached or exited seat keeps its
+   *  binding and can still have its terminal. */
+  private stopOfPassedName(
+    resolved: ResolvedSeat,
+    session: LatestSessionRow,
+    reason: string,
+    operator: string | null | undefined,
+    selection?: () => SeatRefusal | null,
+  ): StopSeatResult | null {
+    const owner = resolveGuardTarget(this.db, session.session_name);
+    if (!owner || owner.nodeId === resolved.nodeId) return null;
+    // A node or pane id that reads as the name counts too, the kill reaching that seat all the same. An owner matched
+    // by its derived address alone doesn't: that is the seat's own spelling, as a replacement generation shares it.
+    const holder = this.db.prepare(`SELECT replace(n.logical_id, '.', '-') || '@' || r.name AS address
+      FROM nodes n JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id
+      WHERE n.id = ? AND ? IN (n.id, n.logical_id, b.tmux_session, b.tmux_pane)`)
+      .get(owner.nodeId, session.session_name) as { address: string } | undefined;
+    if (!holder) return null;
+    const taken = `"${session.session_name}", the name this seat last ran under, is now held by ${holder.address}, so that terminal isn't this seat's.`;
+    if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
+      return this.recordKeepAliveSeatDown(resolved, session, reason, operator, selection,
+        { message: `${taken} It was left running. The seat declares keep_alive, so the stop is recorded and the seat is now held down until it is started again.` });
+    }
+    return { ok: false, code: "session_not_live", message: `${taken} There is nothing of this seat's to stop.` };
   }
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
@@ -1749,6 +1779,8 @@ export class SeatLifecycleService {
           if (input.recordBeforeFirstStart !== false && neverStarted(this.db, resolved.nodeId)) return recordIfStillWanted(seat);
           return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to stop.`, guidance: "A dead seat with stale records is returned to launchable with: rig seat clean" };
         }
+        const passed = this.stopOfPassedName(resolved, session, input.reason, input.operator, selection);
+        if (passed) return passed;
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
           { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) });
@@ -3174,6 +3206,8 @@ export class SeatLifecycleService {
     reason: string,
     operator: string | null | undefined,
     selection?: () => SeatRefusal | null,
+    /** Set when the session's name is another seat's now: the event says so, and that name's capture goes on. */
+    passed?: { message: string },
   ): StopSeatResult {
     const seat = this.describe(resolved);
     let persisted: PersistedEvent | null = null;
@@ -3190,15 +3224,15 @@ export class SeatLifecycleService {
         sessionName: session.session_name,
         reason: reason.trim(),
         operator: operator ?? null,
+        ...(passed ? { nameHeldElsewhere: true as const } : {}),
       });
       return null;
     })();
     if (changed) return changed;
     this.tmuxAdapter.deliveryGuard?.rebindLifecycle(resolved.nodeId);
     if (persisted) this.eventBus.notifySubscribers(persisted);
-    return {
-      ok: true, seat, sessionName: session.session_name, sessionId: session.id, alreadyDown: true,
-      message: `Session "${session.session_name}" was already gone (checked: tmux has-session, POSITIVE absence evidence). `
+    return { ok: true, seat, sessionName: session.session_name, sessionId: session.id, alreadyDown: true,
+      message: passed?.message ?? `Session "${session.session_name}" was already gone (checked: tmux has-session, POSITIVE absence evidence). `
         + "The seat declares keep_alive, so the stop is recorded and the seat is now held down until it is started again.",
     };
   }
