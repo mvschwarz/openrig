@@ -63,11 +63,15 @@ export const MWORDS = {
   busy: (b) => (Number.isFinite(b?.load) ? ` It's busy: load ${b.load} per CPU.` : Number.isFinite(b?.cpu) ? ` It's busy: its CPU is ${b.cpu}% busy.` : ""),
   notHere: (name) => `This agent isn't on ${name} now.`,
   // The read's bounds cut the machine's list (server/places/machines.mjs agentsFrom's truncated): how much is shown, never as if whole.
-  cut: (/** @type {number} */ shown, /** @type {{ rigs: number, agents: number, services: number }} */ t) => (t.agents
-    ? `Showing ${shown} of ${t.rigs ? "more than " : ""}${shown + t.agents} agents${t.rigs ? `; ${t.rigs} more rigs weren't read` : ""}.`
-    : t.rigs ? `Showing ${shown} agents; ${t.rigs} more rigs weren't read.`
-    // Only the number shown: whether every agent was read isn't known here (a rig that couldn't be read is said on its own line).
-    : `Showing ${shown} agents; some of this machine's services weren't read.`),
+  // Never a total either: the count left out is of the rigs read, and a rig that couldn't be read (said on its own line) has agents
+  // nobody counted.
+  cut: (/** @type {number} */ shown, /** @type {{ rigs: number, agents: number, services: number }} */ t) => {
+    const lead = `Showing ${shown} agent${shown === 1 ? "" : "s"}`;
+    return t.agents
+      ? `${lead}; ${t.agents} more ${t.agents === 1 ? "was" : "were"} left out of this read${t.rigs ? `, and ${t.rigs} more rigs weren't read` : ""}.`
+      : t.rigs ? `${lead}; ${t.rigs} more rigs weren't read.`
+      : `${lead}; some of this machine's services weren't read.`;
+  },
   notInPart: (/** @type {string} */ name) => `This agent isn't in the part of ${name}'s agents Studio read: the list was cut short.`,
   noMachine: "That machine isn't connected to your Studio.",
   // Its conversation is the Conversation tab now (live Talk through home's Core); only a terminal Core doesn't relay opens there.

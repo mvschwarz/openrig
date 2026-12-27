@@ -1,4 +1,4 @@
-// The slow-machine fold, on the page: a machine's list cut at the read's bounds says how much was shown (never as if whole), an agent left
+// A slow or cut machine read, on the page: a machine's list cut at the read's bounds says how much was shown (never as if whole), an agent left
 // out of the part read isn't said to be gone from the machine, and a paired agent's Conversation keeps why it can't be typed into even when
 // its conversation couldn't be read.
 import test from "node:test";
@@ -21,9 +21,10 @@ test("the read's cut reaches the page with the machine's agents", async () => {
   assert.deepEqual(others[0].truncated, { rigs: 0, agents: 6, services: 0 });
 });
 
-test("the words: how many of how many are shown, and an agent outside the part read", () => {
-  assert.equal(MWORDS.cut(300, { rigs: 0, agents: 6, services: 0 }), "Showing 300 of 306 agents.");
-  assert.equal(MWORDS.cut(300, { rigs: 2, agents: 6, services: 0 }), "Showing 300 of more than 306 agents; 2 more rigs weren't read.");
+test("the words: how many are shown and how many the read left out, and an agent outside the part read", () => {
+  assert.equal(MWORDS.cut(300, { rigs: 0, agents: 6, services: 0 }), "Showing 300 agents; 6 more were left out of this read.");
+  assert.equal(MWORDS.cut(300, { rigs: 0, agents: 1, services: 0 }), "Showing 300 agents; 1 more was left out of this read.");
+  assert.equal(MWORDS.cut(300, { rigs: 2, agents: 6, services: 0 }), "Showing 300 agents; 6 more were left out of this read, and 2 more rigs weren't read.");
   assert.equal(MWORDS.cut(40, { rigs: 3, agents: 0, services: 0 }), "Showing 40 agents; 3 more rigs weren't read.");
   assert.equal(MWORDS.cut(2, { rigs: 0, agents: 0, services: 1 }), "Showing 2 agents; some of this machine's services weren't read.", "services are never counted as agents");
   assert.equal(MWORDS.notInPart("Big box"), "This agent isn't in the part of Big box's agents Studio read: the list was cut short.");
@@ -55,7 +56,7 @@ test("a machine's Location page says its list was cut, as its group does", () =>
   const m = buildModel({ hereName: "General team", others }), loc = m.locations.find((l) => l.key === "m:big");
   assert.deepEqual(loc.truncated, { rigs: 0, agents: 6, services: 0 }, "the Location carries the cut");
   const ctx = { href: () => "#", lead: null, has: () => false, cloud: {}, workspace: "General team" };
-  assert.match(toHtml(locationTpl(m, loc, ctx)), /data-location-cut>Showing 1 of 7 agents\.</);
+  assert.match(toHtml(locationTpl(m, loc, ctx)), /data-location-cut>Showing 1 agent; 6 more were left out of this read\.</);
 });
 
 test("a services cut beside a rig that couldn't be read never says 'all' agents", () => {
@@ -65,4 +66,16 @@ test("a services cut beside a rig that couldn't be read never says 'all' agents"
   const h = toHtml(locationTpl(m, loc, { href: () => "#", lead: null, has: () => false, cloud: {}, workspace: "General team" }));
   assert.match(h, /data-location-cut>Showing 2 agents; some of this machine&#39;s services weren&#39;t read\.<|data-location-cut>Showing 2 agents; some of this machine's services weren't read\.</);
   assert.doesNotMatch(h, /Showing all/);
+});
+
+test("an agent cut beside a rig that couldn't be read says how many were left out, never a total", () => {
+  // One rig read 306 agents (300 kept, 6 counted past the bound); another failed for a reason that isn't a timeout, so its agents are
+  // unknown and 306 is no total for the machine.
+  const others = [{ machine: { id: "big", name: "Big box" }, agents: [{ id: "m:big:a@r", seat: "a@r", name: "a", rig: "r", app: "claude-code", state: "running" }],
+    unreadRigs: ["lab"], truncated: { rigs: 0, agents: 6, services: 0 } }];
+  const m = buildModel({ hereName: "General team", others }), loc = m.locations.find((l) => l.key === "m:big");
+  const h = toHtml(locationTpl(m, loc, { href: () => "#", lead: null, has: () => false, cloud: {}, workspace: "General team" }));
+  assert.match(h, /data-location-cut>Showing 1 agent; 6 more were left out of this read\.</);
+  assert.doesNotMatch(h, /Showing \d+ of /, "no total that isn't known");
+  assert.match(h, /lab/, "the rig that couldn't be read is still named");
 });
