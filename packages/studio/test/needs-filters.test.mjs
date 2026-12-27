@@ -146,8 +146,8 @@ test("the page: no tiles (the views are the lists), chip rows with live counts, 
   assert.match(u.innerHTML, /data-sort="newest" aria-pressed="true">Newest first</, "Newest first by default");
   assert.match(u.innerHTML, /data-sort="important" aria-pressed="false"[^>]*>Most important first</);
   // The card's code chip shows the code, and copies a link that opens this card (the same as the C key).
-  assert.match(h, /<button class="or-ref" type="button" data-copy="\/needs\?ref=PAY-0001" data-copy-said="Link copied\." title="Copy a link to this card" aria-label="Copy a link to this card">PAY-0001 /);
-  assert.match(h, /↑↓ move · Enter open · A answer · L later · C copy link/);
+  assert.match(h, /<button class="or-ref" type="button" data-copy="\/needs\?layer=current&amp;open=a" data-copy-said="Link copied\." title="Copy a link to this card" aria-label="Copy a link to this card">PAY-0001 /);
+  assert.match(h, /↑↓ move · Enter open · A answer as recommended · L later · C copy link/);
   for (const never of ["To approve", "Overdue", ">Approve <", ">Review <", "Needs me"]) assert.ok(!h.includes(never), never);
   // Newest first, by workstream (the cards span two): Payments a (5 min), b (2 days); then Not linked c (30 min).
   assert.deepEqual(cards(h), ["a", "b", "c"]);

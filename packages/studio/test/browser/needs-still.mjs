@@ -92,9 +92,12 @@ window.harness.run = async () => {
     const id = `qitem-still-${n}`;
     head(id)?.click(); await wait(400);
     const at = top(cardOf(id)), goes = went.length;
-    host().querySelector(`[data-press="${CSS.escape(id)}"][data-o="g"]`)?.click();
+    // An open card's answer: its option, then Decide.
+    host().querySelector(`[data-opt="${CSS.escape(id)}"][data-q="q1"][data-o="g"]`)?.click(); await wait(100);
+    host().querySelector(`[data-decide="${CSS.escape(id)}"]`)?.click();
     await wait(1500);
     const next = `qitem-still-${n + 1}`;
+    check(`answer ${n} by click: it's answered, its line where the card was`, !head(id) && !!host().querySelector(`[data-line-for="${CSS.escape(id)}"]`) && !byId(id), `head ${!!head(id)}, listed ${!!byId(id)}`);
     check(`answer ${n} by click: no other card opens`, !went.slice(goes).some((u) => decodeURIComponent(u).includes(`"open":"${next}"`)) && current.open !== next, went.slice(goes).map(decodeURIComponent).join(" | "));
     check(`answer ${n} by click: the answered card stays where it was`, Math.abs(top(cardOf(id)) - at) <= 1, `${at} -> ${top(cardOf(id))}`);
   }

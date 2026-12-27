@@ -81,9 +81,10 @@ const NOT_SAVED = "Not confirmed: OpenRig isn't answering right now. Your choice
 const NOT_SAVED_GONE = "Not confirmed: OpenRig isn't answering right now. Your choice is kept here. Press Check to try again; it won't be saved twice.";
 /** Whether a closed item records this very answer: each chosen option in Core's answers (ask.answers, question id -> option id), or
  *  these typed words as its recorded text (ask.recorded.text, from the row's last answer; server/places/lib/items.mjs). */
-/** A link that opens this card for whoever gets it (its code, resolved where it is): the address this Studio is at, else the path alone.
- *  @param {any} ctx @param {string} ref */
-const cardLink = (ctx, ref) => { const p = ctx.href({ needs: { ref } }); try { return globalThis.location?.href ? new URL(p, globalThis.location.href).href : p; } catch { return p; } };
+/** A link that opens this card for whoever gets it: the card itself (its key, in this view; a bare id is found in every view, as a
+ *  message's link is), never its code alone, which two cards can share. The address this Studio is at, else the path alone.
+ *  @param {any} ctx @param {any} i @param {string} layer */
+const cardLink = (ctx, i, layer) => { const p = ctx.href({ needs: { layer, open: keyOf(i) } }); try { return globalThis.location?.href ? new URL(p, globalThis.location.href).href : p; } catch { return p; } };
 export function holdsAnswer(item, body) {
   const ch = body?.choices && typeof body.choices === "object" ? Object.entries(body.choices) : [];
   if (ch.length) return ch.every(([q, o]) => item?.ask?.answers?.[q] === o);
@@ -129,11 +130,11 @@ export { withPaths };
 // Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
 // the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
 const triageFocus = new Map();
-/** The steps (L, A) that came from a triage key, kept with the step until it settles: a draw in between (a read, a callback) takes
- *  triageFocus, which only says where focus goes next, so the key-or-click rule can't read it. Each mark names its own operation (that
- *  card's Later, or that one answer), never the card, so a click on the same card while a key's step is pending stays a click. */
+/** The Laters that came from L, kept with that Later until it settles: a draw in between (a read, a callback) takes triageFocus, which
+ *  only says where focus goes next, so the key-or-click rule can't read it. Each mark names that card's Later, never the card, so a click
+ *  on the same card while L's Later is pending stays a click. (A's answer carries its origin itself: answer()'s `fromKey`.) */
 const byKey = new Set();
-const laterMark = (/** @type {string} */ id) => `later:${id}`, answerMark = (/** @type {any} */ i, /** @type {any} */ body) => `answer:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
+const laterMark = (/** @type {string} */ id) => `later:${id}`;
 // History's count (a counter that visibly goes up): History's own read,
 // plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
 const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
@@ -181,6 +182,9 @@ let carried = /** @type {{ layer: string, line: any } | null} */ (null);
 // each view last brought into view, so only a newly opened card scrolls.
 let stillAt = /** @type {any} */ (null);
 const openSeen = new Map();
+// Room kept below each view's list for the rest of the visit (viewKey -> px): as cards leave near the list's end, the page would get too
+// short to keep the person's place (a browser can't scroll past a page's end), and everything would slide down. Dropped when they leave.
+const roomBelow = new Map();
 // The views whose team check a read has finished (viewKey -> when): after that, the server's own checks again in the background don't
 // bring "Still checking…" back on each read (it came and went every 20-odd seconds on a busy team).
 const teamChecked = new Map();
@@ -797,7 +801,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const streamLink = wsHref ? html` · <a class="nd-stream" href=${wsHref}>${i.stream.name}</a>` : i.stream && r.stream !== i.workstream ? ` · ${i.stream.name}` : nothing;
   const urgent = NWORDS.urgent[/** @type {"urgent"|"critical"} */ (i.urgency)];
   const meta = html`<div class="meta"><span class="chip ${i.declined ? "" : decided ? "ok" : kindOf(i) === "Decide" ? "hot" : ""}">${i.declined ? NWORDS.declined : decided ? NWORDS.answered : kindOf(i)}</span>${i.for ? html`<span class="chip nd-for" data-for=${i.for.id}>${NWORDS.forName(i.for.name)}</span>` : nothing}${
-    ref ? html`<button class="or-ref" type="button" data-copy=${cardLink(ctx, ref)} data-copy-said=${NWORDS.copied} title=${NWORDS.copy} aria-label=${NWORDS.copy}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
+    ref ? html`<button class="or-ref" type="button" data-copy=${cardLink(ctx, i, r.layer)} data-copy-said=${NWORDS.copied} title=${NWORDS.copy} aria-label=${NWORDS.copy}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
     !decided && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}${!decided && urgent ? html` <span class="nd-urgent">· ${urgent}</span>` : nothing}</span>${i.withdrawnBy ? html`<span class="chip">Withdrawn by ${nameIn(i.withdrawnBy, named, whoWords(i.withdrawnBy))}</span>` : nothing}${tourChip(i)}${
     i.declined?.reason ? html`<span class="sub nd-why" data-declined-why>${NWORDS.declinedWhy(i.declined.reason)}</span>` : nothing}</div>`;
   // A permission prompt's text is Core's brief to the agent relaying it ("Ask your person … rig seat decide-permission …"): the person sees
@@ -1237,7 +1241,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const newest = [lastDone ? ["done", lastDone.at] : null, lastSaved ? ["saved", lastSaved.at] : null, lastDeclined ? ["declined", lastDeclined.at] : null, lastUpdate ? ["update", lastUpdate.at] : null]
         .filter((x) => !!x).sort((a, b) => Number(b?.[1] ?? 0) - Number(a?.[1] ?? 0))[0]?.[0] ?? "";
       const line = newest === "saved" && lastSaved
-        ? html`<p class="nd-done" role="status" data-saved-line>${NWORDS.saved(lastSaved.title || "(no summary)")} <button class="or-link" type="button" data-unlater=${lastSaved.key}>${NWORDS.undo}</button></p>`
+        ? html`<p class="nd-done" role="status" data-saved-line>${NWORDS.saved(lastSaved.title || "(no summary)")} <button class="or-link" type="button" data-unlater=${lastSaved.key}>${NWORDS.undo}</button>${lastSaved.refused ? html` <span class="warn">${lastSaved.refused}</span>` : nothing}</p>`
         : newest === "declined" && lastDeclined ? html`<p class="nd-done" role="status" data-declined-line><span class="chip">${NWORDS.declined}</span> <b>${lastDeclined.title || "(no summary)"}</b>. ${lastDeclined.words}</p>`
         : newest === "update" && lastUpdate ? html`<p class="nd-done" role="status" data-update-line>${(lastUpdate.hidden ? NWORDS.hidden : NWORDS.acknowledged)(lastUpdate.title || "(no summary)")}</p>`
         : newest === "done" && lastDone ? answeredLine(lastDone, ctx) : nothing;
@@ -1274,12 +1278,17 @@ export default /** @satisfies {import("../../types").Place} */ ({
       for (const w of was) {
         const n = stillNode(w.k); if (!n) continue;
         const moved = n.getBoundingClientRect().top - s.getBoundingClientRect().top - w.top;
-        if (Math.abs(moved) >= 1) s.scrollTop += moved;
+        if (Math.abs(moved) < 1) return;
+        const want = s.scrollTop + moved;
+        s.scrollTop = want;
+        const short = Math.round(want - s.scrollTop);
+        if (short >= 1) { roomBelow.set(d.viewKey, (roomBelow.get(d.viewKey) ?? 0) + short); keepRoom(); s.scrollTop = want; }
         return;
       }
     };
     // Carried from the page this one replaced (a card opened, a move read again) for a moment; until the list itself is drawn, it waits.
-    const draw = () => { const was = stillAt && Date.now() - stillAt.at < 3000 ? stillAt.was : placeOf(); stillAt = d.known ? null : was ? { was, at: Date.now() } : null;
+    const keepRoom = () => { const px = roomBelow.get(d.viewKey) ?? 0; if (el.style) el.style.paddingBottom = px ? `${px}px` : ""; };
+    const draw = () => { keepRoom(); const was = stillAt && Date.now() - stillAt.at < 3000 ? stillAt.was : placeOf(); stillAt = d.known ? null : was ? { was, at: Date.now() } : null;
       paint(); holdPlace(was); };
     const paint = () => {
       if (d.ok === false || !d.known) { render(html`<div class="pad"><h2 class="t">Needs you</h2><p class="muted">${whyOf(d)}</p></div>`, root); return; }
@@ -1329,7 +1338,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // A card that leaves by the person's own step (an answer, Later, Decline, Acknowledge) leaves its line where it was, not above the
       // list, so nothing under the person's eyes moves. Where it was is read from the last draw that had it; the card after it holds the
       // place (or the end of the list). Away from the list (another view's step, a fresh visit) the line is above the list, as before.
-      const keysNow = page.map((i) => keyOf(i));
+      // The cards as they're drawn (Current groups them by workstream), so a line's place is where its card was on the screen.
+      const groups = r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]];
+      const keysNow = groups.flatMap(([, xs]) => xs).map((i) => keyOf(i));
       state.slots ??= new Map();
       if (lineKey && !keysNow.includes(lineKey) && !state.slots.has(lineKey) && Array.isArray(state.order) && state.order.includes(lineKey))
         state.slots.set(lineKey, state.order.slice(state.order.indexOf(lineKey) + 1));
@@ -1351,7 +1362,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         keyed(elsewhere, ([id]) => id, ([, n]) => elsewhereCard(n))}${
         keyed(notSent, ([id]) => id, ([, n]) => html`<article class="ask-card" data-not-sent><div class="hd"><div><b>${n.title ?? "(no summary)"}</b>${n.outcome === "ended" ? endedLine(n, ctx) : html`<p class="warn" role="status">${n.why}</p>`}${n.typed ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}</div></div></article>`)}${
         trusted(windowLine(d.window))}${   // the shared words; a [data-window] click keeps the window in the URL
-        page.length ? (r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]]).map(([head, xs]) => html`${head ? html`<h3 class="nd-grouph" data-needs-group>${head} · ${xs.length}</h3>` : nothing}${
+        page.length ? groups.map(([head, xs]) => html`${head ? html`<h3 class="nd-grouph" data-needs-group>${head} · ${xs.length}</h3>` : nothing}${
           keyed(xs, (i) => keyOf(i), (i) => html`${slotAt === keyOf(i) ? inPlace : nothing}${itemCard(i, r, ctx, d, { ...state, named }, i === opened ? rendered : null, i === opened ? evidenceHtml : "")}`)}`)
           : on.length && base.length ? html`<p class="muted">${NWORDS.noMatch}${otherView.q === q && otherView.n ? html` <a class="lnk" data-elsewhere href=${needsHref(ctx, { layer: otherView.layer, q })}>${NWORDS.elsewhere(otherView.n, VIEW_NAMES[/** @type {keyof typeof VIEW_NAMES} */ (otherView.layer)])}</a>` : nothing} <button class="or-act main" type="button" data-clear>${NWORDS.clear}</button></p>` : sessionDone(items) ?? html`<p class="muted">${empty}</p>`}${
         slotAt === null ? inPlace : nothing}${
@@ -1406,6 +1417,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     let here = needsHref(ctx, r);
     const scroller = () => /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
     signal.addEventListener("abort", () => { if (!stillAt) { const was = placeOf(); if (was) stillAt = { was, at: Date.now() }; } }, { once: true });
+    // Leaving Needs you ends the visit (the shell has the new address before this page ends): a card opened on a later visit scrolls into
+    // view again, as the shell starts that visit at the top. Its own re-entries (a filter, the next card) keep the address's path.
+    const needsPath = (() => { try { return new URL(ctx.href({ needs: {} }), globalThis.location.href).pathname; } catch { return ""; } })();
+    signal.addEventListener("abort", () => { if (needsPath && globalThis.location?.pathname !== needsPath) { openSeen.clear(); roomBelow.clear(); } }, { once: true });
     signal.addEventListener("abort", () => { const s = scroller(); if (s && here) { scrolledAt.set(here, s.scrollTop); if (scrolledAt.size > 50) scrolledAt.delete(scrolledAt.keys().next().value); } }, { once: true });
     // Give the card header a person just opened or closed its focus back, whenever a draw left focus on nothing here.
     function keepFocus() {
@@ -1628,7 +1643,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // proxy can cut a long request, and its error read as 'refused'). Now a write gives up after answerTiming.writeMs and says it isn't confirmed;
     // the page then checks once on its own (recheckMs later) by sending the same answer again (same operation id and revision: Core takes it at most once,
     // and an answer that already landed comes back closed), and says plainly whether it was saved. The choice is kept throughout.
-    const answer = async (i, body, { quick = false, again = false, wordsKept = "", done = false } = {}) => {
+    // fromKey: this answer came from A (a triage key), carried by that call and by its own automatic check, never by any other call (a click
+    // on Decide with the same choice included), so only A's answer opens the next card.
+    const answer = async (i, body, { quick = false, again = false, wordsKept = "", done = false, fromKey = false } = {}) => {
       unhold(keyOf(i));   // an answer sent another way (Decide) replaces a held one; the hold's own send has already let go
       // One operation id per intended answer at this revision: re-opening a changed item makes a new one.
       const key = `op:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
@@ -1686,7 +1703,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (closed && r.layer !== "decided") {
         historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
         // Triage keys move on to the next card; a click closes this one where it is and opens nothing (the page stays still).
-        if (r.open === keyOf(i)) { nextOpen = after0 && byKey.has(answerMark(i, body)) ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
+        if (r.open === keyOf(i)) { nextOpen = after0 && fromKey ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
       // A closed item can't take this draft any more: its words move to the receipt above (shown, with Copy), not a hidden store.
@@ -1694,10 +1711,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Unconfirmed: check once, on its own, while this answer is still the card's latest word; then redraw whichever view is showing.
       if (!again && notes.get(keyOf(i))?.outcome === "unknown") {
         const mine = notes.get(keyOf(i)), here = location.href;
-        // The same operation's last step: a key's origin (byKey) carries to here, so once this confirms it, the next card opens as on a
-        // first send; then the origin is retired, whatever the check found.
-        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) { byKey.delete(answerMark(i, body)); return; }
-          await answer(i, body, { quick, again: true }).finally(() => byKey.delete(answerMark(i, body))); fresh();
+        // The same operation's last step: A's origin (fromKey) carries to here, so once this confirms it, the next card opens as on a first
+        // send. A newer word on the card (Decide, Check) supersedes it, and the check doesn't run.
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return;
+          await answer(i, body, { quick, again: true, fromKey }); fresh();
           const k = nextOpen; nextOpen = null;
           if (!signal.aborted) { if (k) reenter(ctx.href({ needs: { ...r, open: k } })); else draw(); }
           else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
@@ -1761,6 +1778,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const sv = notes.get("saved:last"); if (!sv || sv.key !== ds.unlater) return;
         t.disabled = true;
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: sv.id, layer: "current", viewKey: viewOf(null), ...(sv.machine ? { machine: sv.machine } : {}) } });
+        // Refused: the card stays in Saved for later, so its line stays, saying why, with Undo to try again.
+        if (res?.ok === false) { notes.set("saved:last", { ...sv, refused: res.why || NWORDS.undoRefused }); t.disabled = false; draw(); return; }
         notes.delete("saved:last"); viewState(d.viewKey).away?.delete(sv.key); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {});
         ctx.go(location.pathname + location.search, { replace: true }); return;
       }
@@ -1973,7 +1992,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Held undoMs with Undo before it sends (holdAnswer), the same answer; a navigation in the meantime doesn't drop it.
         // Triage moves on to the next card when it sends, if the person is still on its Undo (not when they've moved elsewhere meanwhile).
         if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
-          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) { triageFocus.set(d.viewKey, at); byKey.add(answerMark(i, body)); } return act(() => answer(i, body, { quick: false })).then((o) => { if (o !== "unknown") byKey.delete(answerMark(i, body)); return o; }, (e) => { byKey.delete(answerMark(i, body)); throw e; }); };
+          const send = () => { const fromKey = !!globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`); if (fromKey) triageFocus.set(d.viewKey, at);
+            return act(() => answer(i, body, { quick: false, fromKey })); };
           if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); } }
         else if (rec) { e.preventDefault(); refocus = keyOf(i); ctx.go(ctx.href({ needs: { ...r, open: keyOf(i) } }), { replace: true }); }
       }
