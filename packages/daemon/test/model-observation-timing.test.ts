@@ -70,6 +70,15 @@ it("a slow observation offers one record with its phase times, counts and runtim
   expect(Buffer.byteLength(text)).toBeLessThan(700);
 });
 
+it("a runtime named like an object property (a community harness may be called constructor) is counted like any other", async () => {
+  const records = recorder();
+  const f = fixture({ firstPane: 120, census: 60, secondPane: 90 });
+  const harness = { nodeId: "node-harness", canonicalSessionName: null, runtime: "constructor", sessionStatus: "stopped" };
+  await new CurrentModelReader({ ...f.deps, clock: f.clock }).observeInventory([f.input, harness]);
+  expect(records).toHaveLength(1);
+  expect(records[0]!.runtimes).toEqual({ "claude-code": 1, constructor: 1 });
+});
+
 it("an observation under the threshold writes nothing", async () => {
   const records = recorder();
   const f = fixture({ firstPane: 100, census: 50, secondPane: 90 });

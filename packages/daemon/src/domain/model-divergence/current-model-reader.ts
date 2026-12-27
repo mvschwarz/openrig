@@ -221,11 +221,12 @@ export class CurrentModelReader {
     const time = { firstPaneRead: null as number | null, census: null as number | null, censusCalls: 0,
       prepare: 0, secondPaneRead: null as number | null, ompCensus: null as number | null };
     let censusFrom: number | null = null;
-    const timedListProcesses: CurrentGenerationDeps["listProcesses"] = () => {
+    // The caller's options pass through unchanged: a recheck that asks for a fresh census (`{ fresh: true }`) still gets one.
+    const timedListProcesses: CurrentGenerationDeps["listProcesses"] = (opts) => {
       const at = clock();
       censusFrom ??= at;
       time.censusCalls++;
-      return whenSettled(listProcesses(), () => { time.census = Math.max(time.census ?? 0, clock() - censusFrom!); });
+      return whenSettled(listProcesses(opts), () => { time.census = Math.max(time.census ?? 0, clock() - censusFrom!); });
     };
     let before: ReturnType<NonNullable<typeof readAllPanes>> | undefined;
     const getPanePid = readAllPanes ? async (pane: string) => {
@@ -268,7 +269,8 @@ export class CurrentModelReader {
     time: { firstPaneRead: number | null; census: number | null; censusCalls: number; prepare: number; secondPaneRead: number | null; ompCensus: number | null },
     batchPanes: boolean): void {
     const round = (ms: number | null) => ms === null ? null : Math.round(ms);
-    const runtimes: Record<string, number> = {};
+    // No prototype: a runtime may be any harness name, "constructor" included.
+    const runtimes: Record<string, number> = Object.create(null);
     for (const node of nodes) { const key = node.runtime ?? "unknown"; runtimes[key] = (runtimes[key] ?? 0) + 1; }
     recordSlowDiagnostic(totalMs, {
       schema: "openrig.model-observation/v1",
