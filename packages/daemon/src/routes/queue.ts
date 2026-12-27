@@ -435,7 +435,8 @@ export function queueRoutes(opts: {
   }
   /** An ask (anything but an update) to a shared channel is accepted, with a word to the agent: the channel's replies
    *  come back as correspondence, never as an answer, so nothing there will settle it. Context, not a refusal. */
-  /** A question created with an option's then cut or left out says so beside the receipt: the question went, its then changed. */
+  /** A question created with an option's then cut or left out says so beside the receipt: the question went, its then changed. Only on the
+   *  create that saved it: a same-id retry returns the stored row, so this attempt's questions were never applied and it says nothing. */
   function questionThenAdvisory(humanQuestions: unknown) {
     if (humanQuestions == null) return null;
     const parsed = parseHumanQuestions(humanQuestions);
@@ -2175,7 +2176,7 @@ export function queueRoutes(opts: {
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
-        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), questionThenAdvisory(body.humanQuestions), scopeAdvisory,
+        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), created === true ? questionThenAdvisory(body.humanQuestions) : null, scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
         parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.

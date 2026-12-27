@@ -177,6 +177,22 @@ describe("structured human questions (#193)", () => {
       expect(plain.advisories?.some((a) => a.code === "human_question_then_changed") ?? false).toBe(false);
     });
 
+    it("over HTTP, a same-id retry with an over-long then keeps the stored questions and says nothing about a cut it never saved", async () => {
+      const app = new Hono();
+      app.use("*", async (c, next) => { (c.set as (k: string, v: unknown) => void)("queueRepo", repo); await next(); });
+      app.route("/api/queue", queueRoutes());
+      const create = (value: unknown) => app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": request.sourceSession }, body: JSON.stringify(value) });
+      const first = await create({ ...request, qitemId: "qitem-then-retry-1", humanIntent: "decision", humanQuestions: questions });
+      expect(first.status).toBe(201);
+      const retry = await create({ ...request, qitemId: "qitem-then-retry-1", humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
+        { id: "pg", label: "Postgres", then: "word ".repeat(40) }, { id: "sqlite", label: "SQLite", then: 7 }] }] });
+      expect(retry.status).toBeLessThan(300);
+      expect(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      const body = await retry.json() as { advisories?: Array<{ code: string }> };
+      expect(body.advisories?.some((a) => a.code === "human_question_then_changed") ?? false).toBe(false);
+      expect(repo.getById("qitem-then-retry-1")?.humanQuestions).toEqual(questions);
+    });
+
     it("keeps each option's then as one line of text; an empty one is the same as none, and an option without one is as before", async () => {
       const withThen = [{ id: "db", question: "Which database?", options: [
         { id: "pg", label: "Postgres", recommended: true, then: "  Moves the queue to Postgres;\n  a one-time copy  runs first. " },
@@ -219,6 +235,15 @@ describe("structured human questions (#193)", () => {
       expect(long[cut.length - 1]).toBe(" ");   // cut at a word, never inside one
       expect(options[1]).toEqual({ id: "b", label: "B" });
       expect(options[2]).toEqual({ id: "c", label: "C" });
+    });
+
+    it("a then with no space to cut at is cut inside the word, never splitting a character", async () => {
+      const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
+        { id: "a", label: "A", then: `${"x".repeat(158)}\u{1F9EA}y` }, { id: "b", label: "B" }] }] });
+      const then = repo.getById(created.qitemId)?.humanQuestions?.[0]?.options[0]?.then ?? "";
+      expect(then).toBe(`${"x".repeat(158)}…`);
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(then)).toBe(false);
+      expect(then.isWellFormed()).toBe(true);
     });
 
     it.each([

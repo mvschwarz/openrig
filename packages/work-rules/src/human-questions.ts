@@ -51,10 +51,12 @@ const ID_RULE = 'id must be 1–40 letters, digits, "-" or "_".';
 /** notes: what the parse changed in optional display text (a then cut or dropped), for the writer; the question is kept. */
 export type HumanQuestionsParse = { ok: true; questions: HumanQuestion[]; notes?: string[] } | { ok: false; error: string };
 
-/** A then over MAX_OPTION_THEN, cut at the last word that fits, with "…" so it reads as cut. */
+/** A then over MAX_OPTION_THEN, cut at the last word that fits (or inside a long word when none ends past halfway), never splitting a
+ *  character, ending in "…" so it reads as cut. */
 export function cutOptionThen(text: string): string {
   if (text.length <= MAX_OPTION_THEN) return text;
-  const room = text.slice(0, MAX_OPTION_THEN - 1);
+  let room = text.slice(0, MAX_OPTION_THEN - 1);
+  if (/[\uD800-\uDBFF]$/.test(room)) room = room.slice(0, -1);   // half of a character outside the BMP (an emoji): drop it whole
   const space = room.lastIndexOf(" ");
   return `${(space >= MAX_OPTION_THEN / 2 ? room.slice(0, space) : room).trimEnd()}…`;
 }
