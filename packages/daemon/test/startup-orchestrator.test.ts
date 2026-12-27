@@ -3372,11 +3372,12 @@ describe("StartupOrchestrator", () => {
     const job = { pid: 4300, ppid: 4242, pgid: 4300, tpgid: 4300, executableName: "vim", command: "vim notes.md", startedAt: "Sat Jan  1 12:01:00 2000" };
     const roleFile: ResolvedStartupFile = { path: "role.md", absolutePath: "/fixture/role.md", ownerRoot: "/fixture", deliveryHint: "send_text",
       required: true, appliesOn: ["fresh_start", "restore"] };
-    function start(runtime: string, paneCommand: string, listProcesses: () => Promise<unknown[]>, overrides: Partial<StartupInput> = {}) {
+    function start(runtime: string, paneCommand: string | (() => string), listProcesses: () => Promise<unknown[]>, overrides: Partial<StartupInput> = {},
+      adapterFor: (tmux: TmuxAdapter) => Partial<RuntimeAdapter> = () => ({})) {
       const seed = seedSession();
-      const target = mockTmux({ getPaneCommand: vi.fn(async () => paneCommand) });
+      const target = mockTmux({ getPaneCommand: vi.fn(async () => typeof paneCommand === "function" ? paneCommand() : paneCommand) });
       const adapter = mockAdapter({ runtime, launchHarness: vi.fn(async () => ({ ok: true as const,
-        ...(runtime === "codex" ? { resumeToken: "fresh-token", resumeType: "codex_id" } : {}) })) });
+        ...(runtime === "codex" ? { resumeToken: "fresh-token", resumeType: "codex_id" } : {}) })), ...adapterFor(target) });
       const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: target,
         readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
         sleep: async () => {}, listProcesses: listProcesses as never });
@@ -3393,14 +3394,40 @@ describe("StartupOrchestrator", () => {
       expect(errorsOf(started)).toContain(`The ${runtime} agent in r01-impl has exited to its shell, so this startup input wasn't typed`);
     });
 
-    it("startup files a Codex adapter types itself aren't handed to it, and the start needs attention", async () => {
-      const { target, adapter, result } = start("codex", "bash", async () => [init, shell()], { resolvedStartupFiles: [roleFile], startupActions: [] });
+    // Codex types its own startup files. The real adapter runs here, with the pane's reading changed by what it types.
+    const codexFiles = (names: string[]) => names.map((name) => ({ ...roleFile, path: name, absolutePath: `/fixture/${name}` }));
+    function realCodex(onEnter: () => void = () => {}) {
+      const contents: Record<string, string> = { "/fixture/first.md": "first file", "/fixture/second.md": "second file", "/fixture/role.md": "role file" };
+      return (tmux: TmuxAdapter) => {
+        const typing = { ...tmux, sendKeys: async (target: string, keys: string[]) => { const sent = await tmux.sendKeys(target, keys); onEnter(); return sent; } } as TmuxAdapter;
+        const real = new CodexRuntimeAdapter({ tmux: typing, sleep: async () => {}, listProcesses: () => [], fsOps: {
+          readFile: (p) => { if (p in contents) return contents[p]!; throw new Error(`fixture: no ${p}`); },
+          writeFile: () => {}, exists: (p) => p in contents, mkdirp: () => {}, listFiles: () => [], homedir: "/fixture-home" } });
+        return { deliverStartup: vi.fn(real.deliverStartup.bind(real)) };
+      };
+    }
+
+    it("a startup file the Codex adapter types itself isn't typed when the agent has exited, and the start needs attention", async () => {
+      const { target, result } = start("codex", "bash", async () => [init, shell()], { resolvedStartupFiles: codexFiles(["role.md"]), startupActions: [] },
+        realCodex());
       const started = await result;
-      // Only the filesystem deliveries before the launch reach the adapter; the file it would type doesn't.
-      expect(vi.mocked(adapter.deliverStartup).mock.calls.filter(([files]) => files.some((file) => file.path === "role.md"))).toEqual([]);
       expect(target.sendText).not.toHaveBeenCalled();
       expect(started).toMatchObject({ ok: false, startupStatus: "attention_required" });
       expect(errorsOf(started)).toContain("The codex agent in r01-impl has exited to its shell");
+    });
+
+    it("an agent that exits between two startup files Codex types itself gets the first and not the second", async () => {
+      const codex = { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "codex", command: "codex", argv: ["codex"],
+        startedAt: "Sat Jan  1 12:00:00 2000" };
+      let exited = false;
+      const { target, result } = start("codex", () => exited ? "bash" : "codex", async () => exited ? [init, shell()] : [init, codex],
+        { resolvedStartupFiles: codexFiles(["first.md", "second.md"]), startupActions: [] }, realCodex(() => { exited = true; }));
+      const started = await result;
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", "first file");
+      expect(target.sendText).not.toHaveBeenCalledWith("r01-impl", "second file");
+      expect(target.sendKeys).toHaveBeenCalledTimes(1);
+      expect(started).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(errorsOf(started)).toContain("The codex agent in r01-impl has exited to its shell, so this startup input wasn't typed");
     });
 
     it("an agent in front still gets its startup input", async () => {

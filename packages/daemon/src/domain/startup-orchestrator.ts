@@ -1300,11 +1300,17 @@ export class StartupOrchestrator {
           const failure = await this.sendInteractiveText(deliveryInput, content, "post_launch_file");
           if (failure) throw new Error(failure.error);
         } : undefined;
-        // An adapter that types its own files makes no check per file, so the same check runs once before it starts.
-        if (!checkedSend && !input.adapter.environment && await this.holdForExitedAgent(deliveryInput)) {
-          return this.fail(deliveryInput, "attention_required", [deliveryInput.inputDeliveryFailure!], undefined, false, undefined, false, "post_launch_files", true);
-        }
-        const deliveryResult = await input.adapter.deliverStartup(postLaunchFiles, input.binding, checkedSend);
+        // An adapter that types its own files (Codex, Pi) runs the same check before each one, so an agent that exits
+        // between two files gets neither the later file nor any after it. Its file writes still happen.
+        const beforeTyping = checkedSend || input.adapter.environment ? undefined : async () => {
+          if (deliveryInput.inputDeliveryFailure) {
+            deliveryInput.heldInputs = (deliveryInput.heldInputs ?? 0) + 1;
+            throw new Error(`Later startup input was held: ${deliveryInput.inputDeliveryFailure}`);
+          }
+          const exited = await this.holdForExitedAgent(deliveryInput);
+          if (exited) throw new Error(exited.error);
+        };
+        const deliveryResult = await input.adapter.deliverStartup(postLaunchFiles, input.binding, checkedSend, beforeTyping);
         warnings.push(...(deliveryResult.warnings ?? []));
         if (deliveryInput.inputDeliveryFailure) {
           return this.fail(deliveryInput, "attention_required", [deliveryInput.inputDeliveryFailure], undefined, false, undefined, false, "post_launch_files", true);
