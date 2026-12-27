@@ -283,19 +283,22 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
       if (turn.finished || turn.cancelled) return;
       const toolCallId = `${ask.qitemId}#${q.id}`;
       const label = (o: (typeof q.options)[number]) => (o.recommended ? `${o.label} (recommended)` : o.label);
-      // What each option leads to, when the asker said: a choice has room only for its label, so the lines go with the question.
-      const thens = q.options.some((o) => o.then) ? q.options.map((o) => `- ${label(o)}${o.then ? `: ${o.then}` : ""}`).join("\n") : "";
+      // Each choice's name: its label, and where labels repeat, its option's id too, so a name says one choice. The same names go in
+      // the lines saying what each leads to, the form's choices and the permission options, so a line matches its choice.
+      const shown = q.options.map(label);
+      const names = new Set(shown).size === shown.length ? shown : q.options.map((o, i) => `${shown[i]} (${o.id})`);
+      // What each option leads to, when the asker said: a choice has room only for its name, so the lines go with the question.
+      const thens = q.options.some((o) => o.then) ? q.options.map((o, i) => `- ${names[i]}${o.then ? `: ${o.then}` : ""}`).join("\n") : "";
       emit({ sessionUpdate: "tool_call", toolCallId, kind: "other", status: "pending", title: `${ask.sourceSession} asks: ${q.question}`, content: textContent(thens ? `${ask.body ?? ""}\n\n${thens}`.trim() : ask.body) });
       const named = `${ask.sourceSession}'s question "${q.question}" (${ask.qitemId})`;
       let chosenId: string | undefined;
       turn.outstanding.set(toolCallId, named);
       try {
         if (asksForms) {
-          // Each choice is offered as its label, the one form every app shows as choices: T3 Code 0.1.7 builds them only
-          // from `enum`, a value serving as both label and answer, and reads `oneOf` as free text. Labels that repeat
-          // carry their option's id, so a value names one choice; the answer is mapped back by that exact value.
-          const shown = q.options.map(label);
-          const values = new Set(shown).size === shown.length ? shown : q.options.map((o, i) => `${shown[i]} (${o.id})`);
+          // Each choice is offered as its name, the one form every app shows as choices: T3 Code 0.1.7 builds them only
+          // from `enum`, a value serving as both label and answer, and reads `oneOf` as free text. The answer is mapped back
+          // by that exact value.
+          const values = names;
           const result = (await peer.request("elicitation/create", {
             sessionId, toolCallId, mode: "form", message: `${ask.sourceSession} asks: ${q.question}${thens ? `\n${thens}` : ""}`,
             requestedSchema: { type: "object", required: [q.id], properties: { [q.id]: { type: "string", title: q.question, enum: values } } },
@@ -306,7 +309,7 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
           const result = (await peer.request("session/request_permission", {
             sessionId,
             toolCall: { toolCallId, title: `${ask.sourceSession} asks: ${q.question}`, kind: "other", status: "pending" },
-            options: q.options.map((o) => ({ optionId: o.id, name: label(o), kind: "allow_once" })),
+            options: q.options.map((o, i) => ({ optionId: o.id, name: names[i], kind: "allow_once" })),
           })) as { outcome?: { outcome?: string; optionId?: string } } | undefined;
           chosenId = result?.outcome?.outcome === "selected" ? result.outcome.optionId : undefined;
         }

@@ -57,6 +57,7 @@ export function cutOptionThen(text: string): string {
   if (text.length <= MAX_OPTION_THEN) return text;
   let room = text.slice(0, MAX_OPTION_THEN - 1);
   if (/[\uD800-\uDBFF]$/.test(room)) room = room.slice(0, -1);   // half of a character outside the BMP (an emoji): drop it whole
+  if (text[room.length] === " ") return `${room.trimEnd()}…`;   // the room ends where a word does: every word in it is whole
   const space = room.lastIndexOf(" ");
   return `${(space >= MAX_OPTION_THEN / 2 ? room.slice(0, space) : room).trimEnd()}…`;
 }

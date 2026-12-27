@@ -237,6 +237,12 @@ describe("structured human questions (#193)", () => {
       expect(options[2]).toEqual({ id: "c", label: "C" });
     });
 
+    it("a then whose room ends where a word does keeps that word whole", async () => {
+      const text = `${"a".repeat(80)} ${"b".repeat(78)} tail`;
+      const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [{ id: "a", label: "A", then: text }, { id: "b", label: "B" }] }] });
+      expect(repo.getById(created.qitemId)?.humanQuestions?.[0]?.options[0]?.then).toBe(`${"a".repeat(80)} ${"b".repeat(78)}…`);
+    });
+
     it("a then with no space to cut at is cut inside the word, never splitting a character", async () => {
       const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
         { id: "a", label: "A", then: `${"x".repeat(158)}\u{1F9EA}y` }, { id: "b", label: "B" }] }] });
@@ -428,6 +434,29 @@ describe("structured human questions (#193)", () => {
       expect(text).toMatch(/reply in this thread/i);
       expect(text).toContain("A typed reply submits your answer without waiting for every question");
       expect(JSON.stringify(render().blocks)).toContain("A typed reply submits your answer without waiting for every question");
+    });
+
+    it("long thens never keep a question from posting: its options take as many sections as they need, each under the cap", () => {
+      const q = { id: "q1", question: "Which?", options: ["A", "B", "C", "D"].map((l) => ({ id: l.toLowerCase(), label: l, then: "&".repeat(160) })) };
+      for (const sharedChannel of [false, true]) {
+        const { blocks } = buildOutboundMessage({ qitemId: "q", humanQuestions: [q], sharedChannel }, { sourceLabel: "proof" });
+        const lists = (blocks as Block[]).filter((b) => b.type === "section" && b.text?.text.startsWith("• "));
+        expect(lists.length).toBeGreaterThan(1);
+        for (const s of lists) expect(s.text!.text.length).toBeLessThanOrEqual(3000);
+        expect(lists.map((s) => s.text!.text).join("\n").split("&amp;").length - 1).toBe(640);   // every then, whole
+      }
+    });
+
+    it("thens that would push the complete fallback over its limit stay in the option sections, and the fallback lists the options without them", () => {
+      const qs = [0, 1, 2, 3].map((n) => ({ id: `q${n}`, question: `${"Q".repeat(490)} ${n}?`, options: ["A", "B", "C", "D"].map((l) => ({ id: `${l}${n}`, label: l, then: `${n}${"w".repeat(159)}` })) }));
+      const { text, blocks } = buildOutboundMessage({ qitemId: "q", humanQuestions: qs }, { sourceLabel: "proof" });
+      expect(text.length).toBeLessThanOrEqual(3900);
+      for (const q of qs) expect(text).toContain(q.question);
+      expect(text).toContain("• A");
+      expect(text).not.toContain("w".repeat(159));
+      for (const n of [0, 1, 2, 3]) expect(JSON.stringify(blocks).split(`${n}${"w".repeat(159)}`).length - 1).toBe(4);
+      // A fallback with room keeps them.
+      expect(buildOutboundMessage({ qitemId: "q", humanQuestions: [qs[0]!] }, { sourceLabel: "proof" }).text).toContain(`0${"w".repeat(159)}`);
     });
 
     it("escapes question and option text like any other queue-authored field", () => {

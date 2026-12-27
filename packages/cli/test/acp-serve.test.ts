@@ -400,12 +400,14 @@ describe("rig acp serve", () => {
     const task = await until(() => rowsTo("twins@team")[0], "the work row");
     await move("twins@team", `/api/queue/${task.qitem_id}/claim`, {});
     await move("twins@team", "/api/queue/create", { qitemId: "qitem-form-twins", destinationSession: CALLER, body: "Twins", summary: "Which?", nudge: false,
-      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which?", options: [{ id: "a", label: "Same" }, { id: "b", label: "Same" }] }] });
+      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which?", options: [{ id: "a", label: "Same", then: "Keeps it." }, { id: "b", label: "Same", then: "Drops it." }] }] });
     const answered = await until(() => {
       const row = db.prepare("SELECT human_answers FROM queue_items WHERE qitem_id = 'qitem-form-twins'").get() as { human_answers: string | null };
       return row.human_answers ? JSON.parse(row.human_answers) : undefined;
     }, "the recorded answer");
     expect(asked[0]!.requestedSchema.properties.q1.enum).toEqual(["Same (a)", "Same (b)"]);
+    // What each leads to names the same choice the form offers.
+    expect(asked[0]!.message).toBe("twins@team asks: Which?\n- Same (a): Keeps it.\n- Same (b): Drops it.");
     expect(JSON.stringify(answered)).toContain('"b"');
     client.notify("session/cancel", { sessionId });
     expect(await turn).toEqual({ stopReason: "cancelled" });
