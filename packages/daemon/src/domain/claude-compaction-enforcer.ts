@@ -2612,7 +2612,9 @@ export class ClaudeCompactionEnforcer {
     if (attempt?.status === "stopped" && attempt.stoppedAt !== undefined && !attempt.cancelled && attempt.compact === "not_sent"
       && this.now() - attempt.stoppedAt >= this.autoRetryAfterStopMs) {
       if (attempt.delivery !== "delivered" && attempt.supersedes?.cause === "undelivered") carried = attempt.supersedes;
-      this.pendingPreCompactPrep.delete(input.sessionName);
+      // While it carries, the stopped attempt stays until its successor begins (beginPreparation replaces it), so a poll
+      // the live-conversation delay holds keeps the reference for the next one.
+      if (!carried) this.pendingPreCompactPrep.delete(input.sessionName);
       attempt = undefined;
     }
     if (attempt?.mode === "manual") return { triggered: false, reason: "preparation_pending" };

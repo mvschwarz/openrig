@@ -958,3 +958,29 @@ it('a replacement whose request never reached the seat: the next attempt still n
   expect(preparations(f).at(-1)).toContain(`attempt ${first.attemptId}`);
   expect(preparations(f).at(-1)).toContain(first.mapPath);
 });
+
+// --- 10. Read of the round at 3783f6f5c ------------------------------------------------------------------------------
+
+it('a replacement whose request never reached the seat: with the live-conversation delay holding the next attempt, the attempt after the delay still names the earlier map', async () => {
+  const f = fixture();
+  let messaging = false;
+  const lastConversationMessageAt = () => messaging ? {at: f.now() - 1_000, sender: 'alice@external', route: 'outbox_delivery' as const} : null;
+  const first = await owedPastBound(f, {lastConversationMessageAt, liveConversationRecentMs: 60_000});
+  (f.policy as unknown as {liveConversationMaxDelayMinutes: number}).liveConversationMaxDelayMinutes = 15;
+  f.prompt(true);
+  for (let i = 0; i < 4; i++) { await first.e.maybeAutoCompact(conv(f)); f.advance(POLL); }
+  expect(preparations(f)).toHaveLength(1);
+  expect(first.e.getPreparationState(seat)).toMatchObject({status: 'stopped'});
+  f.prompt(false);
+  f.advance(AUTO_RETRY_AFTER_STOP_MS_DEFAULT);
+  // A person is talking to the seat: the opt-in delay holds the next attempt.
+  messaging = true;
+  expect(await first.e.maybeAutoCompact(conv(f))).toMatchObject({triggered: false, reason: 'live_conversation_delayed'});
+  expect(preparations(f)).toHaveLength(1);
+  // The conversation goes quiet; once it's no longer recent, the next attempt names the earlier one.
+  messaging = false;
+  f.advance(2 * 60_000);
+  expect(await first.e.maybeAutoCompact(conv(f))).toEqual({triggered: true});
+  expect(preparations(f)).toHaveLength(2);
+  expect(preparations(f).at(-1)).toContain(`attempt ${first.attemptId}`);
+});
