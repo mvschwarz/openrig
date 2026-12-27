@@ -306,6 +306,18 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
     return `sign-in: ${state} (${s["evidence"]}${s["at"] ? `; as of ${s["at"]}` : ""})`;
   }
 
+  /** #5203: a Codex row's credit and spend-control facts, as served: availability only as the daemon states it (from a
+   *  reported hasCredits on a current reading), unlimited and spend control as their own values, the balance exactly as
+   *  reported, and the facts' own read time and freshness. Nothing here says a request used credits or a seat can run. */
+  function codexCreditsLine(cc: Record<string, unknown>): string {
+    const c = cc["credits"] as Record<string, unknown> | null | undefined;
+    const said = (v: unknown) => (v === true ? "yes" : v === false ? "no" : "not reported");
+    const avail = cc["availabilityReason"] ? `${cc["creditAvailability"]} (${cc["availabilityReason"]})` : String(cc["creditAvailability"]);
+    const balance = typeof c?.["balance"] === "string" ? `"${c["balance"]}" (as reported)` : "not reported";
+    const fresh = cc["freshnessReason"] ? `${cc["freshness"]}: ${cc["freshnessReason"]}` : String(cc["freshness"]);
+    return `credits: ${avail} · unlimited ${said(c?.["unlimited"])} · balance ${balance} · spend control reached ${said(cc["spendControlReached"])} · observed ${cc["observedAt"]} (${fresh})`;
+  }
+
   function renderUsageRow(r: Record<string, unknown>, pad = "  "): void {
     const id = r["identity"] as Record<string, unknown> | null;
     if (!id) {
@@ -349,6 +361,8 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
     for (const line of historyLines(r)) console.log(`${pad}  ${line}`);
     if (r["unavailableReason"]) console.log(`${pad}  ${r["unavailableReason"]}`);
     if (r["limitEvidence"]) console.log(`${pad}  limit evidence: ${r["limitEvidence"]}`);
+    const codexCredits = r["codexCredits"] as Record<string, unknown> | undefined;
+    if (codexCredits) console.log(`${pad}  ${codexCreditsLine(codexCredits)}`);
     const last = r["lastRefresh"] as Record<string, unknown> | null;
     if (last?.["outcome"] === "failed") {
       // Claude's refresh reads identity only; its windows keep coming from the seats' samples.

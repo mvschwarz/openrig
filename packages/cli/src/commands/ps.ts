@@ -75,6 +75,8 @@ export interface NodeEntry {
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
   standbyStopped?: true;
+  keepAlive?: boolean;
+  keepAliveIncident?: { attempts: number; exhausted: boolean; lastError: string | null; lastAttemptAt: string | null };
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
   restoreOutcome: string;
   /** The conversation outcome restore or handover recorded for the current occupant: `resumed` when a restore's resume
@@ -126,6 +128,8 @@ export interface NodeEntry {
   heldReason?: string | null;
   /** #2456: the required startup files this occupant's handover started it without. */
   startedWithoutRequired?: string[];
+  /** OpenRig's own paste standing unsubmitted in the seat's input ("input holds OpenRig's unsubmitted message <id> since <T>"). */
+  inputHolds?: string;
   agentActivity?: {
     state: "running" | "needs_input" | "idle" | "unknown";
     reason: string;
@@ -262,6 +266,8 @@ const ALLOWED_NODE_FIELDS = new Set([
   "sessionStatus",
   "intentionallyStopped",
   "standbyStopped",
+  "keepAlive",
+  "keepAliveIncident",
   "startupStatus",
   "restoreOutcome",
   "oriented",
@@ -285,6 +291,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "statusLineDecision",
   "heldReason",
   "startedWithoutRequired",
+  "inputHolds",
   "storedSessionStatus",
   "identityVerdict",
   "agentSummary",
@@ -873,6 +880,12 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
+    if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
+    if (n.keepAliveIncident) {
+      const { attempts, exhausted, lastAttemptAt } = n.keepAliveIncident;
+      // Full/selected JSON retains the daemon error; compact output avoids adding diagnostic text.
+      compact.keepAliveIncident = { attempts, exhausted, lastAttemptAt };
+    }
     // #3513: only a served observation; its time says when it was last seen.
     if (n.remoteControl) compact.remoteControl = { sessionId: n.remoteControl.sessionId, observedAt: n.remoteControl.observedAt };
     // The served identity evidence (verdict, reason, observation time) and the registry's recorded
@@ -889,6 +902,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
+    if (n.inputHolds) compact.inputHolds = n.inputHolds;
     if (keepDiagnostics && n.latestError) {
       compact.latestError = n.latestError;
     }
@@ -1111,7 +1125,7 @@ intentionallyStopped, standbyStopped, startupStatus, restoreOutcome, lifecycleSt
 resumeCommand, resumeCommandLabel, latestError, terminalActive, hasAssignedWork,
 assignedWorkCount, pendingWorkCount, inProgressWorkCount, blockedWorkCount,
 agentActivity, activityState, needsAttention, arbitratedNeedsInput, needsInputEvidence,
-contextUsage, heldReason, startedWithoutRequired, storedSessionStatus, identityVerdict.
+contextUsage, heldReason, startedWithoutRequired, inputHolds, storedSessionStatus, identityVerdict.
 
 --host runs on a remote host declared in ~/.openrig/hosts.yaml (no current-rig
 default applied; the remote host's rigs are shown).
@@ -1695,6 +1709,7 @@ async function handleNodes(
         n.restoreOutcome,
         missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
+          : n.inputHolds ? truncate(n.inputHolds, 30)
           : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));

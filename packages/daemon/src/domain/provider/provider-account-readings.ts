@@ -3,7 +3,7 @@
 // last reading, its reset and its last observed exhaustion. A Claude label/reference is not provider account identity. Nothing here reads a provider, an auth file or a
 // profile, and nothing is matched by percentages or reset times: the key is the only join.
 import type Database from "better-sqlite3";
-import type { UsageAllowanceIdentity, ClaudeTokenIdentity, ClaudeTokenProbe } from "./provider-types.js";
+import type { UsageAllowanceIdentity, ClaudeTokenIdentity, ClaudeTokenProbe, CodexReportedFacts } from "./provider-types.js";
 import type { UsageReading, UsageReadWindow } from "./usage-windows.js";
 
 /** Exhaustion episodes kept per allowance key. */
@@ -45,6 +45,31 @@ function selectWindow(w: UsageReadWindow): UsageReadWindow {
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const bool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+
+/** #5203: the Codex credit facts kept, selected one by one (so nothing else on the object is ever stored); null when
+ *  the value isn't an object. Used for writing and for reading back. */
+function selectReported(v: unknown): CodexReportedFacts | null {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return null;
+  const r = v as Record<string, unknown>;
+  const c = r.credits;
+  return {
+    credits: c !== null && typeof c === "object" && !Array.isArray(c)
+      ? { hasCredits: bool((c as Record<string, unknown>).hasCredits), unlimited: bool((c as Record<string, unknown>).unlimited), balance: str((c as Record<string, unknown>).balance) }
+      : null,
+    spendControlReached: bool(r.spendControlReached),
+  };
+}
+
+/** A Codex row's stored credit facts; undefined when the row has none (stored before they were kept) or they're
+ *  unreadable, so it reads as not read, never as false. */
+function codexReportedOf(row: Row): CodexReportedFacts | undefined {
+  if (!row.metadata_json) return undefined;
+  try {
+    const m = JSON.parse(row.metadata_json) as Record<string, unknown> | null;
+    return (m && selectReported(m.codexReported)) ?? undefined;
+  } catch { return undefined; }
+}
 
 /** A row's stored windows, or null when its JSON isn't a list of window objects. Such a row is skipped where it's read,
  *  never repaired or deleted, so one bad row can't take the other rows (or other keys) down with it. */
@@ -61,10 +86,12 @@ function toReading(row: Row, windows: UsageReadWindow[]): UsageReading<UsageAllo
     if (m?.identity?.source !== "configured credential label" || typeof m.identity.credentialLabel !== "string" || typeof m.identity.credentialRef !== "string") throw new Error("unreadable credential reading");
     return { identity: m.identity, probe: m.probe, windows, observedAt: row.observed_at, limitEvidence: row.limit_evidence };
   }
+  const codexReported = codexReportedOf(row);
   return {
     identity: { accountId: row.account_id, workspaceId: row.workspace_id, limitId: row.limit_id, email: row.email, planType: row.plan_type, source: row.identity_source as UsageAllowanceIdentity["source"] },
     windows,
     limitEvidence: row.limit_evidence,
+    ...(codexReported ? { codexReported } : {}),
     observedAt: row.observed_at,
   };
 }
@@ -96,7 +123,11 @@ export class ProviderAccountReadingsStore<I extends UsageAllowanceIdentity | Cla
     }, ...(reading.probe ? { probe: { exitCode: reading.probe.exitCode, requestOutcome: reading.probe.requestOutcome,
       cliVersion: reading.probe.cliVersion, status: reading.probe.status, overageStatus: reading.probe.overageStatus,
       overageDisabledReason: reading.probe.overageDisabledReason, isUsingOverage: reading.probe.isUsingOverage,
-      ...(reading.probe.warnings?.length ? { warnings: reading.probe.warnings } : {}) } } : {}) }) : null;
+      ...(reading.probe.warnings?.length ? { warnings: reading.probe.warnings } : {}) } } : {}) })
+      // #5203: a Codex reading's credit facts, selected field by field; part of the dedup comparison below.
+      : reading.codexReported !== undefined && selectReported(reading.codexReported) !== null
+        ? JSON.stringify({ codexReported: selectReported(reading.codexReported) })
+        : null;
     const windowsJson = JSON.stringify(reading.windows.map(selectWindow));
     const limitEvidence = str(reading.limitEvidence);
     const last = this.db.prepare("SELECT observed_at, windows_json, limit_evidence, metadata_json FROM provider_account_readings WHERE identity_key = ? ORDER BY observed_at DESC, id DESC LIMIT 1")

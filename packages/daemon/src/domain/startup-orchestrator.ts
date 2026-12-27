@@ -1,3 +1,4 @@
+import { TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, IDENTITY_ONLY_STARTUP_ASK } from "./startup-first-input.js";
 import fs from "node:fs";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
@@ -68,7 +69,7 @@ export const COMMUNITY_FIRST_INPUT_BUDGET_BYTES = 100 * 1024;
  *  kernel boot, Claude Code left a pasted first input of about 70 KB unsubmitted in its input box while one of about 62 KB
  *  went through, so a later file is folded only while the whole input stays well under that; a first file is taken
  *  whatever its size, as before. */
-export const TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES = 48 * 1024;
+export { TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, IDENTITY_ONLY_STARTUP_ASK } from "./startup-first-input.js";
 
 /**
  * The proof line is held back on purpose when the startup prompt isn't confirmed submitted. Say that
@@ -1764,7 +1765,7 @@ export class StartupOrchestrator {
     }
 
     if (firstSendTextIndex === -1 && !input.isRestore && !includeDurableObligations && !challengeBlock) {
-      prompt += "\n\nFor this identity-only startup, run rig whoami --json and reply with your identity and readiness for an assignment. Repository history, tool descriptions and your own replies are not assignments.";
+      prompt += `\n\n${IDENTITY_ONLY_STARTUP_ASK}`;
     }
 
     if (obligations) prompt += `\n\n${obligations}`;

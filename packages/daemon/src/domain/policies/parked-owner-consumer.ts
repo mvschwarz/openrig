@@ -25,6 +25,7 @@ import type { Policy, PolicyJob, PolicyEvaluation } from "./types.js";
 import { BACKGROUND_SHELL_GRACE_MINUTES } from "../queue-pickup.js";
 import { deliveryReachedSeat, historyRecordedAt, type WatchdogHistoryEntry } from "../watchdog-history-log.js";
 import { runSyncSiteWhenSlow } from "../sync-site-wrap.js";
+import { blockerLoopLines, type ParkWakeDiagnosis } from "../parked-query.js";
 
 /** Structural view of the shipped SeatParkedDiagnosis (parked-query.ts). */
 export interface ParkedSeatDiagnosisView {
@@ -38,7 +39,8 @@ export interface ParkedSeatDiagnosisView {
   };
   obligations: {
     items: Array<{ qitemId: string; state: string; summary: string | null }>;
-    held: Array<{ qitemId: string; healthy: boolean }>;
+    /** `wake.blockerLoop` (#4712): the row's blocker waits in a loop of rows blocked on each other. */
+    held: Array<{ qitemId: string; healthy: boolean; blockedOn?: string | null; wake?: ParkWakeDiagnosis | null }>;
   };
 }
 
@@ -182,6 +184,13 @@ export function parkedOwnerSpecYaml(rigName: string, priorSpecYaml?: string | nu
 
 // ── The row-note contract (stable prefixes; parsed here and queried by the S01
 //    ladder arm via the NUDGE_FAIL prefix on last_nudge_result) ──
+/** #4712: the reminder names each held row whose blocker waits in a loop, and how to break it. */
+function loopNote(held: ParkedSeatDiagnosisView["obligations"]["held"]): string {
+  const lines = blockerLoopLines(held.map((h) => ({ qitemId: h.qitemId, blockedOn: h.blockedOn, wake: h.wake ?? null })));
+  return lines.length === 0 ? ""
+    : `${lines.join(" ")} Close one row in the loop, or re-park it (rig queue block <id> --on <the work it waits for>). `;
+}
+
 export const RESERVE_PREFIX = "parked-owner wake reserved:";
 export const CLOSE_PREFIX = "parked-owner episode closed:";
 export const REFUSED_PREFIX = "parked-owner wake delivery refused:";
@@ -339,6 +348,9 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
           const reason = String(n["deliveryReason"] ?? e.deliveryStatus);
           // The parked policy retries after its own stage clears; the generic wake ladder must not interrupt restore.
           if (reason.includes(PARKED_OWNER_COMPACTION_PENDING)) continue;
+          // An unresolved recipient before input is retried by this policy against a fresh occupant sample.
+          // Keep the failed attempt in history without handing its rows to failed-wake recovery.
+          if (n["deliveryInputPhase"] === "not_reached" && n["deliveryRecipientUnresolved"] === true) continue;
           try {
             const recorded = deps.rows.listTransitions(primary).some(t =>
               (t.transitionNote?.startsWith(REFUSED_PREFIX) || t.transitionNote?.startsWith(FAILED_PREFIX)) && keyOfNote(t.transitionNote!) === key);
@@ -560,7 +572,13 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
 
             const idsHash = idsHashOf(namedIds);
             const primaryRow = namedIds[0]!;
-            const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
+            let generation: string | null;
+            try { generation = deps.occupantGeneration?.(seat.sessionName) ?? null; }
+            catch {
+              // A failed lookup is not an initially unknown occupant: defer this seat instead of sending unbound.
+              skipped.push({ seat: seat.sessionName, why: "occupant-generation-unreadable" });
+              return undefined;
+            }
             let transitions: RowTransitionView[] = [];
             try { transitions = deps.rows.listTransitions(primaryRow); } catch { /* missing history cannot prove success or refusal */ }
             const matches = (key: string) => key.startsWith(`${seat.sessionName}|${idsHash}#`);
@@ -674,6 +692,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const message =
               `${observation} ${namedIds.length} open ` +
               `obligation${namedIds.length === 1 ? "" : "s"}: ${namedIds.join(", ")}. ` +
+              loopNote(seat.obligations.held.filter((h) => namedIds.includes(h.qitemId))) +
               `Resume the work or update each row honestly (close, park-with-wake, or hand off). ` +
               `If you're waiting on a person's answer to a question you sent them as a row, don't ask again: read that question first ` +
               `(rig queue show <question id>), and if it's answered, carry on with their words; otherwise hold the row on that question with ` +
@@ -688,7 +707,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
                 (newSinceLastWake.length > 0 ? `, new since then: ${newSinceLastWake.join(", ")}` : "") + ".");
             return {
               action: "send",
-              target: { session: seat.sessionName },
+              target: { session: seat.sessionName, ...(generation === null ? {} : { occupantGeneration: generation }) },
               message,
               notes: {
                 episodeKey,

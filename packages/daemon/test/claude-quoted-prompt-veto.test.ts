@@ -7,6 +7,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { CLAUDE_MCP_SERVER_PROMPT } from "./fixtures/claude-mcp-server-prompt.js";
 
 // A Claude seat quotes approval-prompt text in its own output, working or finished: a send or queue wake to it must not
 // read that text as the dialogue it waits on. Claude draws a dialogue in place of its input box, so text above a
@@ -42,6 +43,7 @@ const dialogs: Record<string, string> = {
   permissionWebFetch: `${quoted.join("\n")}\n${permission.webFetch}`,
   askUserQuestion: `${quoted.join("\n")}\n${question.picker100}`,
   mcpMenu: `${quoted.join("\n")}\n${mcpMenu}`,
+  mcpServerPrompt: `${quoted.join("\n")}\n${CLAUDE_MCP_SERVER_PROMPT}`,
 };
 
 describe("quoted approval text above Claude's current input box", () => {
@@ -315,5 +317,18 @@ describe("a send to a working Claude seat with quoted approval text", () => {
       expect(refused.result).toMatchObject({ ok: false, reason: "target_needs_input" });
       expect(refused.pasted).toBe(0);
     }
+  });
+});
+
+// The prompt for one new MCP server that a finished reply quotes, above Claude's complete empty input box, is history: the
+// prompt is current only while nothing but its footer follows its choices.
+describe("the prompt for one MCP server, quoted in a finished reply above Claude's empty input box", () => {
+  const quotedPrompt = ["● Claude Code asked me this at startup:", ...CLAUDE_MCP_SERVER_PROMPT.split("\n").map(row => `  ${row}`),
+    ...input(null)].join("\n");
+  it("isn't read as that prompt", () => {
+    for (const options of [{ runtime: "claude-code" }, { runtime: "claude-code", currentClaudeDialogueOnly: true }, {}]) {
+      expect(classifyPaneActivity(quotedPrompt, options), JSON.stringify(options)).not.toMatchObject({ reason: "selection_prompt" });
+    }
+    expect(classifyPaneActivity(quotedPrompt, { runtime: "claude-code" })).toMatchObject({ state: "agent_idle" });
   });
 });

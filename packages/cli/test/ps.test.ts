@@ -863,6 +863,38 @@ describe("Ps CLI", () => {
 
     // C9a: --fields UX rejection alignment with --filter pattern.
 
+    it("ps exposes served keep-alive state in selective and compact node JSON", async () => {
+      const incident = { attempts: 3, exhausted: true, lastError: "private daemon detail", lastAttemptAt: "2026-12-20T00:00:00Z" };
+      psData = [{ rigId: "rig-1", name: "test-rig", status: "running" }];
+      nodesData = { "rig-1": [
+        { logicalId: "recovering", keepAlive: true, keepAliveIncident: incident, sessionStatus: "exited" },
+        { logicalId: "older-daemon", sessionStatus: "running" },
+        { logicalId: "stopped", intentionallyStopped: true, keepAlive: true, sessionStatus: "exited" },
+      ] };
+      const selected = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--fields", "logicalId,keepAlive,keepAliveIncident"]);
+      });
+      expect(selected.exitCode).toBeUndefined();
+      expect(JSON.parse(selected.logs.join(""))).toEqual({ entries: [
+        { logicalId: "recovering", keepAlive: true, keepAliveIncident: incident },
+        { logicalId: "older-daemon" },
+        { logicalId: "stopped", keepAlive: true },
+      ], totalNodes: 3, truncated: false });
+
+      const compact = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json"]);
+      });
+      expect(compact.exitCode).toBeUndefined();
+      const entries = JSON.parse(compact.logs.join(""));
+      expect(entries[0].keepAlive).toBe(true);
+      expect(entries[0].keepAliveIncident).toEqual({ attempts: 3, exhausted: true, lastAttemptAt: incident.lastAttemptAt });
+      expect(compact.logs.join("")).not.toContain(incident.lastError);
+      expect(entries[1]).not.toHaveProperty("keepAlive");
+      expect(entries[1]).not.toHaveProperty("keepAliveIncident");
+      expect(entries[2].keepAlive).toBe(true);
+      expect(entries[2]).not.toHaveProperty("keepAliveIncident");
+    });
+
     it("ps --nodes --json --fields canonicalSessionName,activityState preserves the whole native object, null and omission", async () => {
       const working = { activity: "working", display: "working", needsInput: { count: 1, reason: "approval" }, decidedBy: "hook", seq: 7 };
       const unknown = { activity: "unknown", display: "unknown", needsInput: { count: 0, reason: null }, decidedBy: null };

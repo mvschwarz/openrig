@@ -26,7 +26,7 @@ import type { BootstrapOrchestrator } from "./bootstrap-orchestrator.js";
 import type { EventBus } from "./event-bus.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { KernelBootTracker } from "./kernel-boot-tracker.js";
-import { probeInterruptedKernelRestore, type InterruptedKernelRestore } from "./kernel-restore-recovery.js";
+import { probeInterruptedKernelRestore, restorableSeats, type InterruptedKernelRestore } from "./kernel-restore-recovery.js";
 import type { SessionProbe } from "../adapters/tmux.js";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
@@ -127,7 +127,8 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
       // Startup reconcile found none of its seats running and marked them detached: a reboot or
       // crash took it down, not `rig down` (which marks them exited). Bring it back as it was.
       log("info", "kernel-boot: kernel rig was lost (all seats detached); restoring it");
-      tracker.startBooting(recordedVariant, deps.restoreLostKernel(managed.rigId), managed.seats, { existingRestore: true });
+      const signInUnconfirmed = await restoredClaudeSignIn(deps, managed.rigId, log);
+      tracker.startBooting(recordedVariant, deps.restoreLostKernel(managed.rigId), managed.seats, { existingRestore: true, signInUnconfirmed });
       return tracker;
     }
     if ((managed.kind === "unknown" || managed.kind === "stale" || managed.kind === "live") && kernels.length === 1
@@ -138,7 +139,9 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
       if (interrupted.kind === "ready" && managed.kind !== "live") {
         const seats = deps.rigRepo.getRig(rigId)?.nodes.map(node => node.logicalId) ?? [];
         log("info", `kernel-boot: continuing interrupted automatic restore ${interrupted.attempt.attemptId}`);
-        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted.attempt), seats, { existingRestore: true });
+        const signInUnconfirmed = await restoredClaudeSignIn(deps, rigId, log);
+        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted.attempt), seats,
+          { existingRestore: true, signInUnconfirmed });
         return tracker;
       }
       if (interrupted.kind !== "none") {
@@ -193,7 +196,7 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   // 4. Cold boot via the in-process bootstrap pipeline — FIRED, not awaited.
   log("info", `kernel-boot: booting kernel rig from ${variant}`);
   // A check that couldn't decide doesn't keep Claude out: its seats start and show their own sign-in state.
-  const signInUnconfirmed = probe.claudeCode === "unconfirmed" ? (probed.claudeCodeNote ?? "Claude's sign-in wasn't confirmed.") : null;
+  const signInUnconfirmed = signInNote(probe, probed);
   if (signInUnconfirmed) log("warn", `kernel-boot: ${signInUnconfirmed}`);
   const bootstrapPromise = deps.bootstrapOrchestrator.bootstrap({
     mode: "apply",
@@ -204,6 +207,24 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   });
   tracker.startBooting(variant, bootstrapPromise, expectedKernelSeats(specPath), { signInUnconfirmed });
   return tracker;
+}
+
+/** Why the kernel's Claude sign-in wasn't confirmed, from the check (`probed`) and the providers chosen at setup (`probe`); null when
+ *  it was confirmed or Claude isn't used. */
+function signInNote(probe: RuntimeProbeResult, probed: RuntimeProbeResult): string | null {
+  return probe.claudeCode === "unconfirmed" ? (probed.claudeCodeNote ?? "Claude's sign-in wasn't confirmed.") : null;
+}
+
+/** #5275: a restored kernel's Claude sign-in, checked as the first boot checks it. Its seats resume in new terminals, so one that
+ *  can't sign in there is offered the first boot's recovery. Only a kernel with a Claude seat is checked. The restore goes ahead
+ *  whatever the answer, and a check that fails leaves the sign-in unconfirmed. */
+async function restoredClaudeSignIn(deps: KernelBootDeps, rigId: string, log: typeof defaultLog): Promise<string | null> {
+  if (!deps.rigRepo.getRig(rigId)?.nodes.some((node) => node.runtime === "claude-code")) return null;
+  const probed = await (deps.probeRuntimes ?? defaultProbeRuntimes)()
+    .catch((): RuntimeProbeResult => ({ claudeCode: "unconfirmed", codex: "unconfirmed" }));
+  const note = signInNote(chosenRuntimes(probed, (deps.selectedProviders ?? readSelectedProviders)()), probed);
+  if (note) log("warn", `kernel-boot: ${note}`);
+  return note;
 }
 
 /** The seats the selected kernel spec declares, as `pod.member` logical IDs, so a boot failure is treated as
@@ -240,7 +261,9 @@ export type ManagedKernel =
  *  - stopped: some seat was stopped on purpose (`rig down kernel` or a seat stop marks it exited);
  *  - unknown: anything else, including more than one current kernel rig or a seat with no session.
  *  Only `lost` is restored, so a deliberate stop survives daemon restarts and a long-gone kernel
- *  doesn't come back with its old conversations. */
+ *  doesn't come back with its old conversations. Two kinds of seat are left out: one attached as an external
+ *  CLI, whose process OpenRig neither runs nor checks, so its session still reads running after a reboot; and
+ *  an unclaimed one, which the restore leaves alone. A kernel with only such seats is read from them. */
 export function classifyManagedKernel(rigRepo: RigRepository, sessionRegistry: SessionRegistry,
   detachedAtStart: ReadonlySet<string> = new Set()): ManagedKernel {
   try {
@@ -256,18 +279,20 @@ export function classifyManagedKernel(rigRepo: RigRepository, sessionRegistry: S
         latest.set(session.nodeId, session);
       }
     }
-    const statuses = nodes.map((node) => latest.get(node.id)?.status ?? null);
     const seats = nodes.map((node) => node.logicalId);
+    const restorable = restorableSeats(rigRepo.db, sessionRegistry, nodes);
+    const read = restorable.length > 0 ? restorable : nodes;
+    const statuses = read.map((node) => latest.get(node.id)?.status ?? null);
     if (statuses.some((status) => status === "running")) return { kind: "live", rigId, seats };
     // Reconcile leaves a lost seat's binding in place; unclaiming a seat (which also marks it
     // detached) clears it and releases ownership. Only seats still bound to their newest session are
     // the daemon's to bring back.
-    const stillBound = nodes.every((node) => {
+    const stillBound = read.every((node) => {
       const session = latest.get(node.id);
       return !!session && sessionRegistry.getBindingForNode(node.id)?.tmuxSession === session.sessionName;
     });
     if (statuses.every((status) => status === "detached") && stillBound) {
-      return nodes.some((node) => detachedAtStart.has(latest.get(node.id)!.id)) ? { kind: "lost", rigId, seats } : { kind: "stale" };
+      return read.some((node) => detachedAtStart.has(latest.get(node.id)!.id)) ? { kind: "lost", rigId, seats } : { kind: "stale" };
     }
     if (statuses.some((status) => status === "exited")) return { kind: "stopped" };
     return { kind: "unknown" };
