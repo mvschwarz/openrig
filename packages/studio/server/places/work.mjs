@@ -18,7 +18,7 @@ export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's 
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
 import { keptAnswers } from "./lib/kept-answers.mjs";   // the last good answers on disk, for the first Work after a restart
-import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
+import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig, watchMachineFailures, machineOkAt } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
 import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
@@ -1228,12 +1228,13 @@ export function cachedProjects(roots, now = Date.now(), scan = recordedProjects)
     const e = projectsCache.get(k) ?? {};
     if (e.inflight) return e.inflight;
     // scannedAt: when the scan that found these ids started (a failed refresh keeps the last good ids and their scannedAt; at is when
-    // this entry was last tried, for PROJECTS_MS). unread: the machines unread when that scan ended, kept with its ids, so a machine
-    // read well later (by any read) doesn't make a list that misses its projects look complete.
-    const started = Date.now();
-    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started, unread: unreadMachines() }); return ids; },
+    // this entry was last tried, for PROJECTS_MS). unread: the scan's own record of the machines it couldn't read (the roots discovery
+    // these roots came from, and every machine read that failed while it ran), kept with its ids, so a machine read well during or
+    // after the scan (by any read) doesn't make a list that misses its projects look complete.
+    const started = Date.now(), watch = watchMachineFailures(), rootsDown = machineRootsKept?.roots === roots ? machineRootsKept.down : [];
+    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started, unread: unreadOf(watch.failed, rootsDown) }); return ids; },
       () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now(), scannedAt: e.scannedAt ?? e.at, unread: e.unread ?? [] }); return e.ids; } projectsCache.delete(k); return []; })
-      .finally(() => { const cur = projectsCache.get(k); if (cur) delete cur.inflight; });
+      .finally(() => { watch.stop(); const cur = projectsCache.get(k); if (cur) delete cur.inflight; });
     projectsCache.set(k, e);
     return e.inflight;
   };
@@ -1448,7 +1449,7 @@ export async function closersFor(daemon, items, c, { max = CLOSER_MAX, budgetMs 
  *  Core lists as unreachable, or one whose folders can't be listed now, adds none this time; the list is kept MACHINE_ROOTS_MS.
  *  @param {any} cfg @param {any} daemon */
 const MACHINE_ROOTS_MS = 60_000;
-let machineRootsKept = /** @type {{ at: number, roots: Record<string, string> } | null} */ (null), machineRootsFlight = /** @type {Promise<any> | null} */ (null);
+let machineRootsKept = /** @type {{ at: number, roots: Record<string, string>, down: [string, string][] } | null} */ (null), machineRootsFlight = /** @type {Promise<any> | null} */ (null);
 // Each machine's last good folder list and its name, so a machine out of reach keeps its folders (and their kept reads) for a while
 // instead of vanishing from Work: { at, names: [folder] }. Its name is the machine list's.
 const machineFolders = new Map(), machineNames = new Map();
@@ -1459,6 +1460,7 @@ export async function workRoots(cfg, daemon, { machines = machinesDefault, now =
   return (machineRootsFlight ??= (async () => {
     const list = await machines.machines(daemon).catch(() => ({ machines: [] }));
     const listed = (list.machines ?? []).filter((m) => m && typeof m.id === "string");
+    /** @type {[string, string][]} */ const downs = [];   // the machines this discovery couldn't read, kept with its roots
     // A machine with no name of its own (machines.mjs says "Unnamed machine") is named by its id here, so Work's unread line says which one.
     for (const m of listed) machineNames.set(m.id, String(m.unnamed || !m.name ? m.id : m.name));
     const got = await Promise.all(listed.map(async (m) => {
@@ -1471,17 +1473,24 @@ export async function workRoots(cfg, daemon, { machines = machinesDefault, now =
       }
       const down = m.reach === "unreachable" ? "unreachable" : machineDown(r);
       noteMachineRead(m.id, !down, down);
+      if (down) downs.push([m.id, down]);
       const kept = machineFolders.get(m.id);
       return down && kept && Date.now() - kept.at < KEEP_MS ? kept.names.map((n) => [m.id, n]) : [];
     }));
     const roots = {};
     for (const [id, name] of got.flat()) { const base = machineBase(id, name); if (base) roots[`m:${id}:${name}`] = base; }
-    machineRootsKept = { at: Date.now(), roots };
+    machineRootsKept = { at: Date.now(), roots, down: downs };
     return roots;
   })().finally(() => { machineRootsFlight = null; }));
 }
 /** The paired machines Work couldn't read just now, by name, each with when its projects were last read well. */
 export const unreadMachines = () => machinesUnread().map((u) => ({ id: u.machine, name: machineNames.get(u.machine) ?? u.machine, asOf: u.asOf, ...(u.why === "older" ? { older: true } : {}) }));
+/** A scan's own unread machines (failed reads while it ran, and its roots discovery's), said as unreadMachines says them.
+ *  @param {Map<string, string>} failed @param {[string, string][]} rootsDown */
+const unreadOf = (failed, rootsDown) => {
+  const all = new Map(rootsDown); for (const [m, why] of failed) all.set(m, why);
+  return [...all].map(([id, why]) => { const ok = machineOkAt(id); return { id, name: machineNames.get(id) ?? id, asOf: ok ? new Date(ok).toISOString() : null, ...(why === "older" ? { older: true } : {}) }; });
+};
 /** Tests: age the kept folder list (each machine's last good folders stay). */
 export const expireMachineRoots = () => { machineRootsKept = null; };
 /** Tests: forget the kept machine folders. */
