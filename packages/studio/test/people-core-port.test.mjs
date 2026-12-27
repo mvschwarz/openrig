@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { toHtml } from "./browser/tpl-string.mjs";
-import { canOpenList, peopleTpl, readNetworkPeople, networkPeopleFrom, withNetworkPeople, oneOwnerYou, personCard, PWORDS, NETWORK_PEOPLE_PATH } from "../web/places/people/index.mjs";
+import { canOpenList, peopleTpl, readNetworkPeople, networkPeopleFrom, withNetworkPeople, oneYou, personCard, PWORDS, NETWORK_PEOPLE_PATH } from "../web/places/people/index.mjs";
 
 const people = { state: "ok", people: [{ id: "maya", name: "Maya" }] };
 const base = { network: "", invite: "https://openrig.example/account?view=people&n=net-1", people, persons: [], ctx: { href: () => "" } };
@@ -68,11 +68,16 @@ test("the signed-in owner is one card: their own, with the owner's agents and Ow
   const you = { key: "n:you", name: "Rowan", you: true, role: "", email: "rowan@example.com", count: 0, locations: [], agents: [] };
   const owner = { key: "n:owner", name: "Rowan", you: false, role: "Owner", email: "", count: 1, locations: [loc("chat")], agents: [{ id: "a1" }] };
   const ben = { key: "n:Ben", name: "Ben", you: false, role: "", email: "", count: 1, locations: [loc("code")], agents: [{ id: "a2" }] };
-  const one = oneOwnerYou([you, ben, owner], "Rowan");
+  const one = oneYou([you, ben, owner], "Rowan");
   assert.deepEqual(one.map((p) => [p.name, p.you, p.role, p.agents.length]), [["Rowan", true, "Owner", 1], ["Ben", false, "", 1]]);
   assert.equal(one[0].count, 1);
-  assert.deepEqual(oneOwnerYou([you, ben, owner], "Priya"), [you, ben, owner], "another owner: as it was");
-  assert.deepEqual(oneOwnerYou([you, ben], "Rowan")[0].role, "Owner", "the owner with no agents: their own card says Owner");
+  const priya = { ...owner, key: "n:priya", name: "Priya" };
+  assert.deepEqual(oneYou([you, ben, priya], "Priya"), [you, ben, priya], "another owner: their card stays theirs, and Rowan's isn't Owner");
+  assert.deepEqual(oneYou([you, ben], "Rowan")[0].role, "Owner", "the owner with no agents: their own card says Owner");
+  // A collaborator too, never "Ben (you)" above "Ben" holding Ben's own agent: one card, no Owner.
+  const benYou = { ...you, key: "n:you", name: "Ben", email: "ben@example.com" };
+  const asBen = oneYou([benYou, ben, owner], "Rowan");
+  assert.deepEqual(asBen.map((p) => [p.name, p.you, p.role, p.agents.length]), [["Ben", true, "", 1], ["Rowan", false, "Owner", 1]]);
   const np = { network: null, people: [{ name: "Rowan", state: "joined", role: "owner" }, { name: "Ben", state: "joined", role: "member" }] };
   assert.deepEqual(withNetworkPeople([you, ben], np).map((p) => p.name), ["Rowan", "Ben"], "never 'Rowan (you)' and 'Rowan'");
 });
@@ -98,4 +103,40 @@ test("on the network itself there's no On this machine panel, and the people are
   assert.match(src, /np\?\.failed \|\| onNetworkOf\(ctx\) \? PWORDS\.netCant : PWORDS\.netElsewhere/, "on the network, a missing list says it couldn't be read");
   assert.match(src, /!networkKnown && !onNetworkOf\(ctx\) \?/, "and the network-unknown note never claims elsewhere there");
   assert.match(src, /onNetwork: onNetworkOf\(ctx\),/);
+});
+
+test("behind a door, a viewer with no name of their own is never the owner, and nobody sharing the owner's name takes the owner's card", () => {
+  const loc = (k) => ({ key: k, name: k, sub: "", kind: "chat", count: 1 });
+  const owner = { key: "n:owner", name: "Rowan", you: false, role: "Owner", email: "", count: 1, locations: [loc("chat")], agents: [{ id: "a1" }] };
+  const nameless = { key: "you", name: PWORDS.you, you: true, role: "", email: "kit@example.com", count: 0, locations: [], agents: [] };
+  assert.deepEqual(oneYou([nameless, owner], "Rowan", { named: false, mayOwn: false }), [nameless, owner], "the owner's card stays, and the viewer isn't Owner");
+  const alsoRowan = { ...nameless, name: "Rowan" };
+  const got = oneYou([alsoRowan, owner], "Rowan", { named: true, mayOwn: false });
+  assert.deepEqual(got.map((p) => [p.name, p.you, p.role]), [["Rowan", true, ""], ["Rowan", false, "Owner"]], "a collaborator by the owner's name stays a collaborator");
+  const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /const youName = ctx\.behindDoor \? String\(v\?\.name \?\? ""\) : String\(v\?\.name \|\| me\?\.name \|\| ""\);/, "behind a door: the door's name only, never this Studio's own person");
+  assert.match(src, /oneYou\(persons, ownerName, \{ named: !!youName\.trim\(\), mayOwn: !ctx\.behindDoor \|\| ctx\.access === "owner" \}\)/);
+});
+
+test("on the network itself, a failed agents read still lists the members and says the network couldn't be reached", () => {
+  const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(\(!net \|\| net\.ok === false\) && onNetworkOf\(ctx\)\) \{/);
+  assert.match(src, /persons: withNetworkPeople\(\[\], listed\), notes: \[PWORDS\.netCant\] \};/);
+  const np = { network: null, people: [{ name: "Rowan", state: "joined", role: "owner" }, { name: "Ben", state: "joined", role: "member" }] };
+  assert.deepEqual(withNetworkPeople([], np).map((p) => [p.name, p.role]), [["Rowan", "Owner"], ["Ben", "Member"]]);
+});
+
+test("'Only this computer' only where the host answers on this computer alone; otherwise anyone who reaches its address", async () => {
+  assert.match(toHtml(canOpenList([], { here: true })), new RegExp(PWORDS.canOpenHere.slice(0, 30)));
+  const reach = toHtml(canOpenList([], { here: "reach" }));
+  assert.match(reach, /Anyone who can reach this Studio's address/);
+  assert.doesNotMatch(reach, /Only this computer/);
+  const { localOnly } = await import("../server/host.mjs");
+  assert.equal(localOnly({ port: 7433, origins: [] }), true);
+  assert.equal(localOnly({ port: 7433, origins: ["https://studio.example.ts.net"] }), false, "a tailnet address: other devices open it");
+  assert.equal(localOnly({ port: 7433, origins: ["http://192.168.1.20:7433"] }), false, "a local network address too");
+  const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /\? \(ctx\.has\?\.\("localOnly"\) \? true : "reach"\) : false,/);
+  const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  assert.match(host, /\.\.\.\(localOnly\(cfg\) && !exposed\(\)\.length \? \{ localOnly: true \} : \{\}\)/);
 });

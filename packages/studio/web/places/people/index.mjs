@@ -25,6 +25,8 @@ export const INVITE_WORDS = Object.freeze({
   // When the door couldn't ask the network, or the viewer's pass ended.
   signIn: "Sign in to this Studio again, then invite them.",
   failed: "That didn't go through. Nothing was sent. Try again.",
+  // No answer, or one that doesn't say (a server error, a timeout): the invite may have gone, so never "Try again" outright.
+  unknown: "That couldn't be confirmed, so it may have been sent. Check who can open this Studio before you send it again.",
 });
 /** "Add me": a local Studio with no one set up names its person here. */
 export const ADD_ME_WORDS = Object.freeze({
@@ -83,6 +85,8 @@ export const PWORDS = Object.freeze({
   // A Studio with no door (Core on its own, local only: it listens on this computer alone): who can open it, truthfully the computer, never
   // a person (another account on the same computer reaches it too).
   canOpenHere: "Only this computer. Studio opens here and nowhere else, so anyone using this computer can open it.",
+  // Core also answers at an address other devices reach (a tailnet or a local network address), with no sign-in in front of it.
+  canOpenReach: "Anyone who can reach this Studio's address. It has no sign-in in front of it, so this computer and the devices that reach it on your network can open it.",
   // The network's members with a role (the network sends it): the owner's is said beside their name, plain attribution.
   // The network names an agent's owner "the network owner" when it has no name for them: People says whose they are in words, never as
   // if it were a person's name.
@@ -181,8 +185,10 @@ export function everyoneFrom(body) {
   const out = [], seen = new Set();
   for (const x of body.people.slice(0, 500)) {
     const email = typeof x?.email === "string" && x.email.length <= 320 && x.email.includes("@") ? x.email.toLowerCase() : null;
-    if (!email || seen.has(email) || !["owner", "collaborator"].includes(x.role) || !["admitted", "pending"].includes(x.state)) continue;
-    seen.add(email); out.push({ email, role: x.role, state: x.state });
+    // Every role the door names is someone who can open it: Owner is marked, any other role is a plain row (never dropped).
+    const role = typeof x?.role === "string" && /^[a-z][a-z_-]{0,31}$/.test(x.role) ? x.role : "member";
+    if (!email || seen.has(email) || !["admitted", "pending"].includes(x.state)) continue;
+    seen.add(email); out.push({ email, role, state: x.state });
   }
   return out;
 }
@@ -228,16 +234,22 @@ export async function readNetworkPeople({ behindDoor, networkPeople = false, fet
     return v ?? { failed: true };
   } catch { return { failed: true }; }
 }
-/** The signed-in person who is the network's owner (the members list's owner by the same name) is one card: theirs, with the owner's agents
- *  and Owner beside it, never "Rowan (you)" with no agents above "Rowan · Owner" holding Rowan's own chat.
- *  @param {Person[]} persons @param {string} ownerName */
-export function oneOwnerYou(persons, ownerName) {
-  const you = persons.find((p) => p.you), key = ownerName.trim().toLowerCase();
-  if (!you || !key || you.name.trim().toLowerCase() !== key) return persons;
-  const theirs = persons.find((p) => !p.you && p.role === ROLE.owner && p.name.trim().toLowerCase() === key);
-  if (!theirs) return persons.map((p) => (p === you ? { ...p, role: ROLE.owner } : p));
+/** The signed-in person is one card: theirs, with the agents the network lists under their name (an owner's, a member's), and Owner
+ *  beside it when they own the network. Never "Rowan (you)" with no agents above "Rowan · Owner" holding Rowan's own chat, nor a collaborator
+ *  behind a door shown as "Ben (you)" above "Ben" holding Ben's own agent.
+ *  @param {Person[]} persons @param {string} ownerName the members list's owner, or ""
+ *  @param {{ named?: boolean, mayOwn?: boolean }} [o] named: the viewer has a name of their own; mayOwn: they may be the owner here */
+export function oneYou(persons, ownerName, { named = true, mayOwn = true } = {}) {
+  const you = persons.find((p) => p.you), key = String(you?.name ?? "").trim().toLowerCase();
+  // A viewer known by no name of their own (the card says "You") matches nobody: never another card, never the owner's.
+  if (!you || !key || !named) return persons;
+  // Behind a door only the door's owner is the owner: anyone else sharing the owner's name keeps their own card and role.
+  const owner = mayOwn && !!ownerName && ownerName.trim().toLowerCase() === key;
+  const theirs = persons.find((p) => !p.you && p.name.trim().toLowerCase() === key && (mayOwn || p.role !== ROLE.owner));
+  if (!theirs) return owner ? persons.map((p) => (p === you ? { ...p, role: ROLE.owner } : p)) : persons;
   const keys = new Set(you.locations.map((l) => l.key));
-  const merged = { ...you, role: ROLE.owner, locations: [...you.locations, ...theirs.locations.filter((l) => !keys.has(l.key))], agents: [...you.agents, ...theirs.agents],
+  const merged = { ...you, role: owner || theirs.role === ROLE.owner ? ROLE.owner : you.role || theirs.role,
+    locations: [...you.locations, ...theirs.locations.filter((l) => !keys.has(l.key))], agents: [...you.agents, ...theirs.agents],
     count: you.count === null || theirs.count === null ? null : you.count + theirs.count };
   return persons.filter((p) => p !== theirs).map((p) => (p === you ? merged : p));
 }
@@ -265,16 +277,18 @@ export function canOpenRows({ everyone, bound, viewer = null, access = "" }) {
   if (!Array.isArray(bound)) return [];
   const known = new Set(bound), me = String(viewer?.email ?? "").toLowerCase();
   // The viewer alone when there's no list: anyone admitted, under their own role (a label: roles beyond Owner aren't walls).
-  const list = everyone ?? (me && ["owner", "collaborator", "evaluator"].includes(access) ? [{ email: me, role: access === "owner" ? "owner" : access === "evaluator" ? "reviewer" : "collaborator", state: "admitted" }] : []);
+  const self = me && ["owner", "collaborator", "evaluator"].includes(access) ? [{ email: me, role: access === "owner" ? "owner" : access === "evaluator" ? "reviewer" : "collaborator", state: "admitted" }] : [];
+  // The admitted viewer is always one of them: added when the door's list leaves them out.
+  const list = everyone ? [...everyone, ...self.filter((x) => !everyone.some((e) => e.email === x.email))] : self;
   return list.map((x) => ({ ...x, you: !!me && x.email === me, here: known.has(x.email) }))
     .sort((a, b) => Number(b.role === "owner") - Number(a.role === "owner") || a.email.localeCompare(b.email));
 }
 /** The rows for those people: their e-mail (marked "(you)"), Owner where it is, and where they stand. With `unread` (the door was asked and
  *  the list didn't come) the heading says the full list couldn't be read, never "Everyone…", and any row shown is only what's known.
- * @param {ReturnType<typeof canOpenRows>} rows @param {{ unread?: boolean, here?: boolean }} [o] */
+ * @param {ReturnType<typeof canOpenRows>} rows @param {{ unread?: boolean, here?: boolean | "reach" }} [o] */
 export function canOpenList(rows, { unread = false, here = false } = {}) {
   // No door in front of this Studio (Core on its own): it opens on this computer only, said as the computer, never a person.
-  if (here) return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" data-can-open-here>${PWORDS.canOpenHere}</p>`;
+  if (here) return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" data-can-open-here>${here === "reach" ? PWORDS.canOpenReach : PWORDS.canOpenHere}</p>`;
   if (!rows.length && !unread) return nothing;
   return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" role=${unread ? "note" : nothing}>${unread ? PWORDS.canOpenUnread : PWORDS.canOpenWhat}</p>${rows.length ? html`<div class="or-table-wrap"><table class="or-table dense"><tbody>${
     rows.map((x) => html`<tr data-person=${`e:${x.email}`}><td><span class="v2-who"><span class="or-avatar" aria-hidden="true">${initial(x.email)}</span>${x.you ? PWORDS.youMark(x.email) : x.email}</span><span class="or-person-sub">${
@@ -285,7 +299,7 @@ export function canOpenList(rows, { unread = false, here = false } = {}) {
  * @param {{ network: string, invite: string, people: { state: string, people: any[], addSelf?: { suggest: string } } | null, persons?: Person[] | null, notes?: string[],
  *   help?: string, viewing?: string | null, only?: string, ctx?: any,
  *   netLink?: string, addMe?: { adding: boolean, line: string }, added?: string, someone?: boolean, unnamed?: boolean,
- *   canOpen?: ReturnType<typeof canOpenRows>, canOpenUnread?: boolean, canOpenHere?: boolean,
+ *   canOpen?: ReturnType<typeof canOpenRows>, canOpenUnread?: boolean, canOpenHere?: boolean | "reach",
  *   here?: { open: boolean, machine: string, sending: boolean, line: string, bad: boolean } | null, onNetwork?: boolean }} o */
 // onNetwork: a Studio that is the network itself (the host says it answers the members, with no door): the members ARE the people,
 // and there's no machine, so no "On this machine" panel.
@@ -386,12 +400,14 @@ export function inviteHere(ctx) {
 export async function inviteThroughDoor({ email, name, network }, fetchImpl = globalThis.fetch) {
   try {
     const r = await fetchImpl("/.openrig/signin/invite", { method: "POST", credentials: "same-origin", cache: "no-store",
-      headers: { "content-type": "application/json", "x-openrig-request": "invite" }, body: JSON.stringify({ email, name, network }) });
+      headers: { "content-type": "application/json", "x-openrig-request": "invite" }, body: JSON.stringify({ email, name, network }), ...doorSignal() });
     const j = await r.json().catch(() => null);
     if (r.status === 401 || (r.status === 403 && j?.why === "ended")) return { ok: false, line: INVITE_WORDS.signIn };
     if (r.status === 200 && j && typeof j.line === "string" && j.line) return { ok: j.ok === true, line: j.line };
-    return { ok: false, line: INVITE_WORDS.failed };
-  } catch { return { ok: false, line: INVITE_WORDS.failed }; }
+    // The door's own refusal (a 4xx it answered): nothing left this Studio. Anything else may have gone.
+    if (r.status >= 400 && r.status < 500) return { ok: false, line: INVITE_WORDS.failed };
+    return { ok: false, line: INVITE_WORDS.unknown };
+  } catch { return { ok: false, line: INVITE_WORDS.unknown }; }
 }
 /** The invite form, open or not: what was typed stays in the fields (lit keeps them across draws).
  * @param {{ network: string, unnamed?: boolean, machine: string, sending: boolean, line: string, bad: boolean }} o */
@@ -413,6 +429,12 @@ export function inviteFor(ctx) {
 /** A Studio that is the network itself: the host answers the members read, and there's no door. @param {any} ctx */
 const onNetworkOf = (ctx) => !ctx?.behindDoor && typeof ctx?.has === "function" && ctx.has("networkPeople") === true;
 function personsNow(ctx, roster, net, np = null) {
+  // On the network itself, its members are the people even when its agents can't be read: list them, and say the network couldn't be
+  // reached, rather than a page with nobody on it.
+  if ((!net || net.ok === false) && onNetworkOf(ctx)) {
+    const listed = np && !np.failed ? np : null;
+    return { network: netNameOf(ctx, null), persons: withNetworkPeople([], listed), notes: [PWORDS.netCant] };
+  }
   if (!net || net.ok === false) return null;
   const owns = typeof ctx.has === "function" && ctx.has("owner");
   const hereKnown = !!roster && roster.ok !== false && Array.isArray(roster.agents) && !roster.partial && !roster.unreadRigs?.length;
@@ -429,10 +451,12 @@ function personsNow(ctx, roster, net, np = null) {
   const name = netNameOf(ctx, net);
   // Someone who doesn't own this machine and has no agents on the network gets no "(you)" card. The network's "the network owner" is
   // named as the owner, in words.
-  const persons = peopleOf({ model, owns, hereKnown, networkKnown, you: { name: v?.name || me?.name || "", email: v?.email ?? "" } })
+  // Behind a door the viewer is the door's, by their own name only: this Studio's own person (me) is someone else there.
+  const youName = ctx.behindDoor ? String(v?.name ?? "") : String(v?.name || me?.name || "");
+  const persons = peopleOf({ model, owns, hereKnown, networkKnown, you: { name: youName, email: v?.email ?? "" } })
     .filter((p) => !(p.you && !owns && !p.locations.length && !p.agents.length))
     .map((p) => (!p.you && /^the network owner$/i.test(p.name) ? { ...p, name: ownerName || PWORDS.networkOwner(name), role: ROLE.owner } : p));
-  return { network: name, persons: withNetworkPeople(oneOwnerYou(persons, ownerName), listed),
+  return { network: name, persons: withNetworkPeople(oneYou(persons, ownerName, { named: !!youName.trim(), mayOwn: !ctx.behindDoor || ctx.access === "owner" }), listed),
     notes: [...new Set([...model.notes.map((n) => (typeof n === "string" ? n : n.words)).filter((n) => n !== roster?.why), ...(!hereKnown && (owns || roster?.why) ? ["The agents on this machine can't be read right now."] : [])   /* never a server reason as page text: the roster's why is the host's, not the person's */, ...(!networkKnown && !onNetworkOf(ctx) ? [net?.notSetUp === true ? PWORDS.netElsewhere("") : PWORDS.netCant] : []), ...peopleNote])] };
 }
 
@@ -478,7 +502,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // neither (no door; its own members page links from Invite).
         canOpen: read && ctx.behindDoor ? canOpenRows({ everyone: everyone?.list ?? null, bound: people?.bound, viewer: ctx.viewer ?? null, access: ctx.access ?? "" }) : [],
         canOpenUnread: read && !!ctx.behindDoor && everyone?.failed === true && Array.isArray(people?.bound),
-        canOpenHere: !ctx.behindDoor && !(typeof ctx.has === "function" && ctx.has("networkPeople")),
+        // "Only this computer" only where the host says it answers on this computer alone (info.localOnly); else who can reach it.
+        canOpenHere: !ctx.behindDoor && !(typeof ctx.has === "function" && ctx.has("networkPeople")) ? (ctx.has?.("localOnly") ? true : "reach") : false,
         onNetwork: onNetworkOf(ctx),
         here: inviteHere(ctx) ? { ...inv, machine: hereName(ctx) || "this machine" } : null,
         netLink: ctx.cloud?.site && ctx.cloud?.net ? `${ctx.cloud.site}/account?n=${encodeURIComponent(ctx.cloud.net)}&view=people` : "", addMe: me, added: me.added, someone: me.someone }), root);

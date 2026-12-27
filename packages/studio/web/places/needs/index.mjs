@@ -335,7 +335,7 @@ export const needsNames = (page) => namesFor(page.flatMap((/** @type {any} */ i)
 /** A party's words on this page: its own plain words, or read apart from a namesake on the page. @param {any} w @param {any} named @param {string} plain */
 const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : plain; };
 const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed) => WITHDRAW.tell(nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from)));
-/** Under a card of the person's own: "Fewer like this · More like this", which teaches their notes (what agents bring them; Settings › What I
+/** Under a card of the person's own: "Fewer like this · More like this", which teaches their notes (what agents bring them; People › What I
  *  bring you). */
 export const TEACH_WORDS = {
   fewer: "Fewer like this", more: "More like this",

@@ -16,7 +16,8 @@ test("the door's list is kept field by field; anything else reads as not known",
   assert.deepEqual(everyoneFrom(door([{ email: "Rosa@Harbor.invalid", role: "owner", state: "admitted" }, { email: SAM, role: "collaborator", state: "pending" },
     { email: SAM, role: "collaborator", state: "admitted" }, { email: "x@y.invalid", role: "admin", state: "admitted" }, { email: "no-at", role: "owner", state: "admitted" },
     { email: "a".repeat(321) + "@x", role: "owner", state: "admitted" }, { email: KIT, role: "collaborator", state: "removed" }])),
-    [{ email: ROSA, role: "owner", state: "admitted" }, { email: SAM, role: "collaborator", state: "pending" }]);
+    [{ email: ROSA, role: "owner", state: "admitted" }, { email: SAM, role: "collaborator", state: "pending" }, { email: "x@y.invalid", role: "admin", state: "admitted" }],
+    "every role the door names stays a row: none is dropped");
   assert.equal(everyoneFrom({ ok: false }), null);
   assert.equal(everyoneFrom(null), null);
   assert.equal(everyoneFrom(door(Array.from({ length: 600 }, (_, i) => ({ email: `p${i}@x.invalid`, role: "collaborator", state: "admitted" })))).length, 500);
@@ -72,4 +73,11 @@ test("a failed read says the full list couldn't be read, never 'Everyone…' ove
   assert.doesNotMatch(h, /Each one can answer what agents ask from the first time/, "never the whole-list line over the viewer alone");
   assert.match(h, /sam@harbor\.invalid \(you\)/, "what's known still shows");
   assert.match(toHtml(canOpenList([], { unread: true })), /couldn't be read right now/, "said even with no row to show");
+});
+
+test("the admitted viewer is always on the list, added when the door's list leaves them out; an evaluator isn't dropped", () => {
+  const list = [{ email: ROSA, role: "owner", state: "admitted" }, { email: KIT, role: "evaluator", state: "admitted" }];
+  const rows = canOpenRows({ everyone: list, bound: [], viewer: { email: SAM }, access: "collaborator" });
+  assert.deepEqual(rows.map((x) => [x.email, x.role, x.you]), [[ROSA, "owner", false], [KIT, "evaluator", false], [SAM, "collaborator", true]]);
+  assert.equal(canOpenRows({ everyone: list, bound: [], viewer: { email: KIT }, access: "evaluator" }).length, 2, "already listed: not added twice");
 });

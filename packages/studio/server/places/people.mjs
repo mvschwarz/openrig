@@ -68,7 +68,6 @@ async function notesChange(what, daemon, viewer, cfg, readBody) {
   return [r?.status >= 400 && r.status < 500 ? r.status : 502, { ok: false, why: NOTES_WORDS.failed }];
 }
 
-/** @param {{ machines?: any }} [o] */
 /** The place's handler: GET /notes[/<id>], POST /notes/save and /notes/undo; anything else isn't this place's. */
 export async function handle(/** @type {any} */ req, /** @type {any} */ _res, /** @type {any} */ { path: p, daemon, json, cfg, readBody, viewer }) {
   const at = String(p ?? "/");
