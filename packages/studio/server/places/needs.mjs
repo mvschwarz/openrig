@@ -40,7 +40,9 @@ const OPEN_STATES = ["pending", "in-progress", "blocked"];
 export const HISTORY_MAX = 200;
 // A machine is said by its name, never its raw id : unnamed ones are counted ("One of your machines", "2 of your
 // machines", "Research team and 1 other machine"), and a sentence about one says "That machine".
-const downWho = (names, unnamed) => !unnamed ? names.join(", ") : !names.length ? (unnamed === 1 ? "One of your machines" : `${unnamed} of your machines`)
+// Named machines read as a list ("A and B", "A, B and C"), as the not-connected line names them; "A, B couldn't" read as a slip.
+const andList = (/** @type {string[]} */ l) => l.length <= 1 ? l.join("") : `${l.slice(0, -1).join(", ")} and ${l[l.length - 1]}`;
+const downWho = (names, unnamed) => !unnamed ? andList(names) : !names.length ? (unnamed === 1 ? "One of your machines" : `${unnamed} of your machines`)
   : `${names.join(", ")} and ${unnamed} other ${unnamed === 1 ? "machine" : "machines"}`;
 export const MACHINES_WORDS = { down: (names, unnamed = 0) => `${downWho(names, unnamed)} couldn't be checked just now, so ${names.length + unnamed === 1 ? "its" : "their"} questions for you may be missing. Check again in a moment.`,
   unread: "Your other machines couldn't be checked just now, so their questions for you may be missing. Check again in a moment.",

@@ -68,7 +68,7 @@ test("a machine that stops answering is still a failure to check: '?'/'n+' stays
   await warm(d, cfg);
   assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1, partial: true });
   const r = await call(d, cfg, "items");
-  assert.match(r.body.partial ?? "", /^Dock, Lab couldn't be checked just now/);
+  assert.match(r.body.partial ?? "", /^Dock and Lab couldn't be checked just now/);
   assert.deepEqual(r.body.machinesOff, []);
 });
 
