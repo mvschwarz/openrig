@@ -4114,7 +4114,7 @@ export class QueueRepository {
         if (this.isIssuedConversation(at) || this.isSelfRoutedConversation(at)) {
           refuse(`${refusal} If you aren't the agent at that address, give the person's words to that agent. If you are, record `
             + `their answer by closing it: OPENRIG_SESSION_NAME=${shellQuote(at)} rig queue update ${shellQuote(ask.qitemId)} `
-            + `--state done --closure-reason no-follow-on --resolution '<their words>'`);
+            + `--state done --closure-reason no-follow-on --resolution-file <a file holding their words>`);
         }
         refuse(refusal);
       }
