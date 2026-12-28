@@ -21,9 +21,13 @@ export const REMOVE_WORDS = Object.freeze({
   failed: "That didn't work just now. Try again in a moment.",
 });
 
-/** What rig printed when it refused, as removeRefusal reads it: its LAST two lines (its daemon retries and "Gave up…" come first, the refusal
- *  itself last), at most 400 characters. @param {unknown} errOut */
-export const refusalText = (errOut) => String(errOut ?? "").split("\n").map((l) => l.trim()).filter(Boolean).slice(-2).join(" ").slice(0, 400);
+/** What rig printed when it refused: its LAST two lines (its daemon retries and "Gave up…" come first, the refusal itself last). @param {unknown} errOut */
+const refusalLines = (errOut) => String(errOut ?? "").split("\n").map((l) => l.trim()).filter(Boolean).slice(-2).join(" ");
+/** Those lines as a message, at most 400 characters. @param {unknown} errOut */
+export const refusalText = (errOut) => refusalLines(errOut).slice(0, 400);
+/** Rig's refusal as an Error: its message cut to 400 characters, its kind (removeRefusal) read from the whole lines first, so words past the
+ *  cut still say what it was. @param {unknown} errOut */
+export const refusalError = (errOut) => Object.assign(new Error(refusalText(errOut)), { refusal: removeRefusal(refusalLines(errOut)) });
 
 /** What Core's `rig gateway human remove` said when it refused, from its last line. -> "busy" | "unread" | "gone" | "failed" @param {string} text */
 export const removeRefusal = (text) => {
@@ -44,9 +48,14 @@ export function recordRemoval(dataDir, rec) {
   if (!dataDir) return false;
   const file = path.join(dataDir, "removed-people.json");
   let list = [];
-  // A history that can't be read as a list (hand-edited, cut short) is kept beside it, never replaced: the new one starts from this removal.
-  try { const j = JSON.parse(fs.readFileSync(file, "utf8")); if (Array.isArray(j)) list = j; else throw new Error("not a list"); }
-  catch (e) { if (/** @type {any} */ (e)?.code !== "ENOENT") { try { fs.renameSync(file, `${file}.unreadable-${Date.now()}`); } catch { /* kept as is */ } } }
+  // A history that reads but isn't a list (hand-edited, cut short) is kept beside it, never replaced: the new one starts from this removal.
+  // One that can't be read at all (no permission, a folder in its place), or kept aside, isn't written over: nothing is noted, and it's said.
+  let text = "";
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { if (/** @type {any} */ (e)?.code !== "ENOENT") return false; }
+  if (text) {
+    try { const j = JSON.parse(text); if (Array.isArray(j)) list = j; else throw new Error("not a list"); }
+    catch { try { fs.renameSync(file, `${file}.unreadable-${Date.now()}`); } catch { return false; } }
+  }
   list = [...list, rec].slice(-200);
   try {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });

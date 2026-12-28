@@ -11,7 +11,7 @@ import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { linkedViewer } from "./bind-people.mjs";
 import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
-import { REMOVE_WORDS, removeRefusal, refusalText, recordRemoval, removedIds, configGone, configuredCustomer } from "./remove-person.mjs";
+import { REMOVE_WORDS, removeRefusal, refusalError, recordRemoval, removedIds, configGone, configuredCustomer } from "./remove-person.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir } from "node:os";
@@ -1874,7 +1874,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const removeHuman = (/** @type {string} */ id) => new Promise((resolve, reject) => {
     if (process.env.NODE_TEST_CONTEXT) { reject(new Error("a test can't remove a person through the real rig: pass removeHuman")); return; }
     execFile("rig", ["gateway", "human", "remove", id], { timeout: 20_000, env: process.env },
-      (err, _out, errOut) => (err ? reject(new Error(refusalText(errOut || err.message))) : resolve(undefined)));
+      (err, _out, errOut) => (err ? reject(refusalError(errOut || err.message)) : resolve(undefined)));
   });
   // The person or customer the config names stands only while Core lists them: one removed here (People's Remove) isn't "you" any more,
   // and Core refuses writes from them, so nobody is until a person is chosen. A list that couldn't be read keeps the config (unknown, not gone).
@@ -2911,7 +2911,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const name = h.name || id, who = await personOf(req);
         try { await (removeHumanOpt ?? removeHuman)(id); }
         catch (e) {
-          const why = removeRefusal(String(/** @type {any} */ (e)?.message ?? ""));
+          const why = /** @type {any} */ (e)?.refusal ?? removeRefusal(String(/** @type {any} */ (e)?.message ?? ""));
           if (why !== "gone") return json(res, why === "failed" ? 502 : 409, { ok: false, why: why === "busy" ? REMOVE_WORDS.busy(name) : why === "unread" ? REMOVE_WORDS.unread(name) : REMOVE_WORDS.failed, reason: why });
         }
         humansCache.at = 0; removedHere.add(id);

@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHost, attachHost } from "../server/host.mjs";
-import { REMOVE_WORDS, removeRefusal, refusalText, configuredCustomer, recordRemoval, removedIds } from "../server/remove-person.mjs";
+import { REMOVE_WORDS, removeRefusal, refusalText, refusalError, configuredCustomer, recordRemoval, removedIds } from "../server/remove-person.mjs";
 import { machineList, peopleTpl, PWORDS } from "../web/places/people/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
@@ -151,6 +151,31 @@ test("a removal history that isn't a list is kept aside, never replaced", (t) =>
   assert.equal(kept.length, 1, "the earlier history, beside the new one");
   assert.equal(fs.readFileSync(path.join(dir, kept[0]), "utf8"), '{"hand":"edited"}');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "removed-people.json"), "utf8")).map((/** @type {any} */ x) => x.id), ["sam"]);
+});
+
+test("a removal history that can't be read at all isn't written over: nothing is noted, and it's said", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "removed-history-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "removed-people.json"));   // a folder where the history goes: it can't be read as a file
+  fs.writeFileSync(path.join(dir, "removed-people.json", "keep.txt"), "kept");
+  assert.equal(recordRemoval(dir, { id: "sam", name: "Sam", viewingAs: null, at: "2026-12-28T00:00:00.000Z" }), false);
+  assert.deepEqual(fs.readdirSync(dir), ["removed-people.json"], "nothing moved aside, nothing new written");
+  assert.equal(fs.readFileSync(path.join(dir, "removed-people.json", "keep.txt"), "utf8"), "kept");
+});
+
+test("rig's refusal is read whole before its message is cut: a long line still says it's open work", () => {
+  const long = `Error: cannot remove human "sam": ${"qitem-20261228000000-0123456789abcdef, ".repeat(12)}are in-flight items that would be orphaned`;
+  assert.ok(long.indexOf("in-flight") > 400, "the words that say what it was come past the cut");
+  const e = refusalError(`retrying the daemon\nGave up after 3 tries\n${long}`);
+  assert.equal(e.message.length, 400, "the message is cut");
+  assert.equal(removeRefusal(e.message), "failed", "the cut message alone wouldn't say");
+  assert.equal(e.refusal, "busy", "the whole refusal does");
+});
+
+test("removing the last person turns the panel to Add me, and the removal's line still shows above it", () => {
+  const people = { state: "ok", people: [], addSelf: { suggest: "Maya" } };
+  const page = toHtml(peopleTpl({ network: "", invite: "", people, remove: { asking: null, busy: null, line: "Removed Sam, the last person on this machine.", bad: false } }));
+  assert.match(page, /data-person-removed>Removed Sam, the last person on this machine\.</);
+  assert.match(page, /data-add-me|Add me/, "and Add me stands below it");
 });
 
 test("removing the last person, whom the config names: they stay gone though Core lists no one, after a restart too, and the line says no one is left", async (t) => {

@@ -169,8 +169,9 @@ export function peopleTpl({ network, invite, people, persons = null, notes = [],
   const asking = !!people?.addSelf && people.state === "ok" && !people.people.length;
   const machine = html`<section class="v2-panel"><h2 class="v2-panelh">${PWORDS.here}</h2>${added ? html`<p class="or-notice" role="status" data-add-me-done>${ADD_ME_WORDS.done(added)}</p>` : someone ? html`<p class="or-notice" role="status" data-add-me-someone>${ADD_ME_WORDS.someone}</p>` : nothing}${
     network ? html`<p class="v2-sub">${one ? PWORDS.ledeOne : PWORDS.hereWhat}</p>` : nothing}${
-    asking ? addMeTpl({ suggest: people.addSelf.suggest ?? "", adding: addMe.adding, line: addMe.line })
-    : html`${choice ? html`<p class="v2-sub">${PWORDS.viewingHow}</p>` : nothing}${remove?.line ? html`<p class=${remove.bad ? "or-notice bad" : "or-notice"} role=${remove.bad ? "alert" : "status"} tabindex="-1" data-person-removed>${remove.line}</p>` : nothing}${machineList(people, viewing, PWORDS.hereEmpty, remove)}`}</section>`;
+    // The removal's line stands above both: removing the last person here turns this panel to Add me, and that line is the one for it.
+    remove?.line ? html`<p class=${remove.bad ? "or-notice bad" : "or-notice"} role=${remove.bad ? "alert" : "status"} tabindex="-1" data-person-removed>${remove.line}</p>` : nothing}${asking ? addMeTpl({ suggest: people.addSelf.suggest ?? "", adding: addMe.adding, line: addMe.line })
+    : html`${choice ? html`<p class="v2-sub">${PWORDS.viewingHow}</p>` : nothing}${machineList(people, viewing, PWORDS.hereEmpty, remove)}`}</section>`;
   return html`<div class="v2-page pp-page" data-people><header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${PWORDS.title}</h1><p class="v2-sub">${network ? PWORDS.lede(network) : one ? PWORDS.ledeOne : PWORDS.ledeHere}</p></div>${
     invite ? html`<div class="v2-switches"><a class="or-btn primary" href=${invite} data-invite>${trusted(icon("add", { size: 14 }))}${PWORDS.invite}</a></div>` : nothing}</header>${
     // One notice for the page's status lines (four loose sentences read as a wall), with the way to the network's people.
