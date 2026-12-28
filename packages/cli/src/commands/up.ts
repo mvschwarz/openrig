@@ -404,54 +404,16 @@ wait expires, check rig ps before deciding what to do next.
         }
         return rigSummariesCache;
       };
-      // OPR.0.3.3.19 (AC-7): archived rigs are excluded from default `rig up`
-      // name resolution. If <source> matches ONLY an archived rig (no active
-      // rig of that name), refuse with an honest error pointing at
-      // `rig unarchive` - never silently restore an archived rig, never
-      // silently fall through. Applies to both default and --existing paths.
-      const refuseArchivedName = async (name: string): Promise<boolean> => {
-        const activeSummaries = await fetchRigSummaries();
-        const activeMatch = activeSummaries.some((r) => r.name === name);
-        if (!activeMatch) {
-          try {
-            const archRes = await client.get<Array<{ id: string; name: string }>>(
-              "/api/rigs/summary?archived=only",
-            );
-            const archivedMatches = (archRes.data ?? []).filter((r) => r.name === name);
-            if (archivedMatches.length > 0) {
-              // `rig unarchive` resolves by rig ID, not name (it posts to
-              // /api/rigs/<rigId>/unarchive), so the remediation MUST name the
-              // id - telling the operator `rig unarchive <name>` would 404. If
-              // the name is ambiguous across multiple archived rigs, surface the
-              // id list rather than guessing a single target.
-              const ids = archivedMatches.map((r) => r.id);
-              if (opts.json) {
-                console.log(JSON.stringify({
-                  error: "rig_archived",
-                  rig: name,
-                  archivedRigIds: ids,
-                  action: ids.length === 1
-                    ? `rig unarchive ${ids[0]}`
-                    : `rig unarchive <rigId> (archived rigs named '${name}': ${ids.join(", ")})`,
-                }));
-              } else if (ids.length === 1) {
-                console.error(`Rig "${name}" is archived, so it is hidden from 'rig up' name resolution.`);
-                console.error(`  Bring it back first: rig unarchive ${ids[0]}`);
-                console.error(`  Then power it on:    rig up ${name}`);
-              } else {
-                console.error(`${ids.length} archived rigs are named "${name}"; they are hidden from 'rig up' name resolution.`);
-                console.error(`  Unarchive the one you want by id (then 'rig up'):`);
-                for (const id of ids) console.error(`    rig unarchive ${id}`);
-              }
-              process.exitCode = 1;
-              return true;
-            }
-          } catch {
-            // Archived-summary probe failed (e.g. older daemon) - fall through
-            // to normal resolution; there are no archive semantics to enforce.
-          }
+      // An archived rig named <name>, with no active rig of that name: `rig up <name>` restores it as /api/up does (#513, sweep X2),
+      // and the daemon unarchives it and says so. Its ids, so a library spec of the same name doesn't take the launch instead.
+      const archivedOnly = async (name: string): Promise<string[]> => {
+        if ((await fetchRigSummaries()).some((r) => r.name === name)) return [];
+        try {
+          const archRes = await client.get<Array<{ id: string; name: string }>>("/api/rigs/summary?archived=only");
+          return (archRes.data ?? []).filter((r) => r.name === name).map((r) => r.id);
+        } catch {
+          return []; // an older daemon: no archive semantics to apply
         }
-        return false;
       };
       // A restore brings the rig back from its own spec, so there is no launch to apply --env to.
       const refuseEnvOnRestore = (): boolean => {
@@ -471,8 +433,8 @@ wait expires, check rig ps before deciding what to do next.
       // With --name a bare name can only mean a library spec to launch under the new name, so a rig of the
       // same name, running or archived, does not make it ambiguous; with no library match the restore refuses --name.
       const launchingUnderNewName = rigName !== undefined;
-      if (isRigName && !launchingUnderNewName && await refuseArchivedName(source)) return;
-      if (isRigName && !opts.existing) {
+      const restoresArchived = isRigName && !launchingUnderNewName && (await archivedOnly(source)).length > 0;
+      if (isRigName && !opts.existing && !restoresArchived) {
         try {
           const { resolveLibrarySpec } = await import("./specs.js");
           const entry = await resolveLibrarySpec(client, source, { kind: "rig" });
@@ -482,19 +444,23 @@ wait expires, check rig ps before deciding what to do next.
           // An alias must not bypass the canonical name's existing/archive checks.
           const resolvedName = source === "first-project" && entry.name === "starter" && entry.sourceType === "builtin"
             ? entry.name : source;
-          if (!launchingUnderNewName && resolvedName !== source && await refuseArchivedName(resolvedName)) return;
-          const rigMatches = launchingUnderNewName ? [] : rigSummaries.filter((r) => r.name === source || r.name === resolvedName);
-          if (rigMatches.length > 0) {
-            console.error(`'${source}' is ambiguous — it matches both an existing rig restore target and a library spec.`);
-            console.error(`  To launch the library spec: rig up ${entry.sourcePath}`);
-            console.error(`  The rig-name match refers to a stopped rig / snapshot-backed restore path.`);
-            console.error(`  To recover the existing rig instead of importing a starter: rig up ${rigMatches[0]!.name} --existing`);
-            process.exitCode = 1;
-            return;
-          }
-          sourceRef = entry.sourcePath;
-          if (!opts.cwd && entry.kind === "rig" && entry.sourceType === "builtin") {
-            defaultLibraryCwdOverride = process.cwd();
+          // An alias whose canonical name is an archived rig restores that rig, as the name itself would.
+          if (!launchingUnderNewName && resolvedName !== source && (await archivedOnly(resolvedName)).length > 0) {
+            sourceRef = resolvedName;
+          } else {
+            const rigMatches = launchingUnderNewName ? [] : rigSummaries.filter((r) => r.name === source || r.name === resolvedName);
+            if (rigMatches.length > 0) {
+              console.error(`'${source}' is ambiguous — it matches both an existing rig restore target and a library spec.`);
+              console.error(`  To launch the library spec: rig up ${entry.sourcePath}`);
+              console.error(`  The rig-name match refers to a stopped rig / snapshot-backed restore path.`);
+              console.error(`  To recover the existing rig instead of importing a starter: rig up ${rigMatches[0]!.name} --existing`);
+              process.exitCode = 1;
+              return;
+            }
+            sourceRef = entry.sourcePath;
+            if (!opts.cwd && entry.kind === "rig" && entry.sourceType === "builtin") {
+              defaultLibraryCwdOverride = process.cwd();
+            }
           }
         } catch (resolveErr) {
           // Ambiguity within library — surface it
@@ -511,7 +477,8 @@ wait expires, check rig ps before deciding what to do next.
         // "Turning on ..." per the rig's derived lifecycleState. Help text honesty:
         // "Recover" describes what `rig up` does; it does not promise success before
         // tester L4 VM proof completes.
-        if (sourceRef === source && (refuseEnvOnRestore() || refuseNameOnRestore())) return;
+        // A restore by name (the name itself, or an alias's archived canonical rig) takes no --env or --name.
+        if (!/[\\/]/.test(sourceRef) && (refuseEnvOnRestore() || refuseNameOnRestore())) return;
         if (sourceRef === source && !opts.json) {
           const summaries = await fetchRigSummaries();
           const match = summaries.find((r) => r.name === source);
@@ -521,6 +488,8 @@ wait expires, check rig ps before deciding what to do next.
             console.log(`Turning on rig "${source}"...`);
           }
         }
+      } else if (restoresArchived && (refuseEnvOnRestore() || refuseNameOnRestore())) {
+        return;
       } else if (isRigName && opts.existing && refuseEnvOnRestore()) {
         return;
       } else if (isRigName && opts.existing && !opts.json) {
