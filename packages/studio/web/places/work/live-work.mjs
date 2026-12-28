@@ -354,7 +354,12 @@ export function diagramTpl({ missions, requests, project = "", ctx, now = Date.n
  */
 export function boardTpl({ missions, requests, project = "", r, ctx, now = Date.now(), all = requests, end = now, everyMission = [] }) {
   // More than four missions: the workspace's compact lines (a block per slice on the five steps), not a card per slice.
-  if (missions.length > FOLD_MISSIONS) return workspaceTpl({ groups: [{ project, title: "", missions, services: [], everyMission }], requests, r, ctx, now, all, end });
+  // The fold counts only this project's requests, as Rows does (inProject): the machine's open list carries every project's. all stays paired with
+  // them in the calm view, where workspaceTpl tells calm from replay by all === requests.
+  if (missions.length > FOLD_MISSIONS) {
+    const mine = project ? new Map([...requests].filter(([, q]) => inProject(q, project))) : requests;
+    return workspaceTpl({ groups: [{ project, title: "", missions, services: [], everyMission }], requests: mine, r, ctx, now, all: all === requests ? mine : all, end });
+  }
   const keep = isLive(r) ? { live: true } : {};
   const named = levelNames(missions), ms = missions.map((m) => missionModel(m, named));
   return html`<section class="lw-bd">${legendTpl()}<div class="lw-cols" aria-hidden="true"><span></span><span class="lw-five">${headsTpl()}</span><span></span></div>
