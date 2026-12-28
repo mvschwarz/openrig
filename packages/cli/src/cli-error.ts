@@ -180,8 +180,10 @@ export function renderCaughtTransportError(e: unknown, json = false): boolean {
 }
 
 /** Commander writes help and version text straight to stdout. When the reader is already gone (`rig queue update --help | head -n 1`),
- *  that write fails with EPIPE after the text is out: the output simply ends. Any other stdout failure is still raised. */
-const endOnClosedReader = (e: NodeJS.ErrnoException) => { if (e.code !== "EPIPE") throw e; };
+ *  that write fails after the text is out: with EPIPE, or with ENOTCONN where stdout is a socket whose reader has shut down
+ *  (as on macOS). The output simply ends. Any other stdout failure is still raised. */
+const CLOSED_READER_CODES = new Set(["EPIPE", "ENOTCONN"]);
+const endOnClosedReader = (e: NodeJS.ErrnoException) => { if (!CLOSED_READER_CODES.has(e.code ?? "")) throw e; };
 const writeHelpOut = (text: string) => {
   if (!process.stdout.listeners("error").includes(endOnClosedReader)) process.stdout.on("error", endOnClosedReader);
   process.stdout.write(text);

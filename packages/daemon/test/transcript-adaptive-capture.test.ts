@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { startTranscriptRotation, clearAllTranscriptRotationsForTest, getLastCaptureAt, getLastCheckedAt, getTranscriptCaptureStats } from "../src/domain/transcript-rotation.js";
+import { startTranscriptRotation, clearAllTranscriptRotationsForTest, getLastCaptureAt, getLastCheckedAt, getTranscriptCaptureStats, windowSnapshot } from "../src/domain/transcript-rotation.js";
 
 let root: string;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "adaptive-capture-")); vi.useFakeTimers(); });
@@ -214,5 +214,125 @@ describe("adaptive capture", () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(getLastCaptureAt("seat")).toBe(first);
     expect(getTranscriptCaptureStats()).toMatchObject({ captures: 2, failures: 1, capturedBytes: 3 });
+  });
+});
+
+describe("the window listing at a tick that reads a millisecond early", () => {
+  it("captures output written since the last listing on its due tick", async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    let text = "first\n", hint = Math.floor(Date.now() / 1000) - 5;
+    const adapter = { capturePaneContent: vi.fn(async () => text), readAllSessionWindowActivity: vi.fn(async () => new Map([["seat", hint]])) };
+    const file = start(adapter, "seat", () => ({ lines: 1000, pollIntervalMs: 2000 }));
+    await vi.advanceTimersByTimeAsync(1000);
+    text = "first\nsecond\n"; hint = Math.floor(Date.now() / 1000);
+    // A 1000 ms timer often reads 999 ms on the wall clock: the tick at 2 s must still take its own listing.
+    vi.setSystemTime(Date.now() - 1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fs.readFileSync(file, "utf8")).toBe("first\nsecond\n");
+  });
+});
+
+describe("a window listing another reader started before a due tick", () => {
+  /** One idle seat whose hint is older than its first capture, so only a changed hint makes a due tick capture. */
+  function idleSeat() {
+    vi.setSystemTime(1_800_000_000_000);
+    const state = { text: "first\n", hint: Math.floor(Date.now() / 1000) - 5, listingMs: 0 };
+    const adapter = {
+      capturePaneContent: vi.fn(async () => state.text),
+      readAllSessionWindowActivity: vi.fn(async () => {
+        const listed = new Map([["seat", state.hint], ["other", state.hint]]);
+        if (state.listingMs) await new Promise((resolve) => setTimeout(resolve, state.listingMs));
+        return listed;
+      }),
+    };
+    const options = () => ({ lines: 1000, pollIntervalMs: 2000 });
+    const print = (text: string) => { state.text = text; state.hint = Math.floor(Date.now() / 1000); };
+    return { state, adapter, options, print, file: start(adapter, "seat", options) };
+  }
+
+  it("doesn't hide output written after it: the due tick takes its own", async () => {
+    const { adapter, options, print, file } = idleSeat();
+    await vi.advanceTimersByTimeAsync(1600);
+    start(adapter, "other", options); // its first tick lists the windows at 1.6 s
+    await vi.advanceTimersByTimeAsync(100);
+    print("first\nsecond\n");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(fs.readFileSync(file, "utf8")).toBe("first\nsecond\n");
+  });
+
+  it("is waited for while it runs, then the due ticks share one new listing: one at a time, and idle seats still skip", async () => {
+    const { state, adapter, options, print, file } = idleSeat();
+    start(adapter, "other", options);
+    await vi.advanceTimersByTimeAsync(1990);
+    const captures = adapter.capturePaneContent.mock.calls.length, listings = adapter.readAllSessionWindowActivity.mock.calls.length;
+    state.listingMs = 50;
+    void windowSnapshot(adapter as unknown as TmuxAdapter, 1000, true); // runs from 1.99 s to 2.04 s, across the tick at 2 s
+    await vi.advanceTimersByTimeAsync(20);
+    expect(adapter.readAllSessionWindowActivity).toHaveBeenCalledTimes(listings + 1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(adapter.readAllSessionWindowActivity).toHaveBeenCalledTimes(listings + 2);
+    expect(adapter.capturePaneContent).toHaveBeenCalledTimes(captures);
+    expect(getTranscriptCaptureStats().idleSeats).toBe(2);
+    print("first\nsecond\n");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fs.readFileSync(file, "utf8")).toBe("first\nsecond\n");
+  });
+
+  it("never makes a seat skip that became due while it waited for one", async () => {
+    const { state, adapter, options, print } = idleSeat();
+    await vi.advanceTimersByTimeAsync(600);
+    // Every second, started at 0.6 s: not yet due at the shared tick at 1 s, due from 1.1 s.
+    const file = start(adapter, "other", () => ({ ...options(), pollIntervalMs: 1000 }));
+    await vi.advanceTimersByTimeAsync(390);
+    state.listingMs = 150;
+    void windowSnapshot(adapter as unknown as TmuxAdapter, 1000, true); // from 0.99 s to 1.14 s
+    await vi.advanceTimersByTimeAsync(5);
+    print("first\nsecond\n");
+    await vi.advanceTimersByTimeAsync(155);
+    expect(fs.readFileSync(file, "utf8")).toBe("first\nsecond\n");
+  });
+
+  it("costs a due tick one hint deadline at most, with the new listing after it", async () => {
+    const { state, adapter, print, file } = idleSeat();
+    await vi.advanceTimersByTimeAsync(1950);
+    state.listingMs = 900;
+    void windowSnapshot(adapter as unknown as TmuxAdapter, 1000, true); // to 2.85 s; the one after it, to 3.75 s
+    print("first\nsecond\n");
+    await vi.advanceTimersByTimeAsync(1100); // 3.05 s: the tick at 2 s gave up waiting at 3 s and captured
+    expect(fs.readFileSync(file, "utf8")).toBe("first\nsecond\n");
+  });
+
+  it.each([["busy", "idle"], ["idle", "busy"]])("keeps one capture batch when an idle seat wakes beside a due one (%s started first)", async (...order) => {
+    vi.setSystemTime(1_800_000_000_000);
+    const now = () => Math.floor(Date.now() / 1000);
+    let idleHint = now() - 5;
+    const adapter = {
+      capturePaneContent: vi.fn(async () => "one\n"),
+      capturePanesContent: vi.fn(async (names: string[]) => new Map(names.map((name) => [name, { text: "one\n", missing: false }]))),
+      readAllSessionWindowActivity: vi.fn(async () => new Map([["busy", now()], ["idle", idleHint]])),
+    };
+    for (const seat of order) start(adapter, seat, () => ({ lines: 1000, pollIntervalMs: 2000 }));
+    // The idle seat skips at 2 s and is next due at 6 s; the busy one is due at 4 s.
+    await vi.advanceTimersByTimeAsync(3500);
+    adapter.capturePaneContent.mockClear(); adapter.capturePanesContent.mockClear();
+    idleHint = now();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(adapter.capturePanesContent.mock.calls.map(([names]) => [...names].sort())).toEqual([["busy", "idle"]]);
+    expect(adapter.capturePaneContent).not.toHaveBeenCalled();
+  });
+
+  it("is shared by seats that start a millisecond apart: one listing, one capture batch", async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const adapter = {
+      capturePaneContent: vi.fn(async () => "one\n"),
+      capturePanesContent: vi.fn(async (names: string[]) => new Map(names.map((name) => [name, { text: "one\n", missing: false }]))),
+      readAllSessionWindowActivity: vi.fn(async () => new Map([["seat", 1], ["other", 1]])),
+    };
+    start(adapter, "seat");
+    vi.setSystemTime(Date.now() + 1);
+    start(adapter, "other");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(adapter.readAllSessionWindowActivity).toHaveBeenCalledTimes(1);
+    expect(adapter.capturePanesContent.mock.calls).toEqual([[["seat", "other"], 1000]]);
   });
 });

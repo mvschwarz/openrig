@@ -3,7 +3,8 @@
 // memory, refreshes only on request (coalesced) and projects rows.
 
 import type { CodexUsageReader } from "./codex-usage-reader.js";
-import type { UsageAllowanceIdentity } from "./provider-types.js";
+import type { CodexReportedFacts, UsageAllowanceIdentity } from "./provider-types.js";
+import { resetFromEpochSeconds } from "./usage-reading.js";
 import { UsageWindows, type UsageReadWindow, type UsageReading, type UsageReadingStore } from "./usage-windows.js";
 
 export {
@@ -25,13 +26,28 @@ const stringOrNull = (value: unknown): string | null => (typeof value === "strin
 function readWindow(window: "primary" | "secondary", raw: unknown): ReadWindow | null | "bad" {
   if (raw === null || raw === undefined) return null;
   if (!isRecord(raw) || typeof raw.usedPercent !== "number" || !Number.isFinite(raw.usedPercent)) return "bad";
-  const resetsAt = typeof raw.resetsAt === "number" && Number.isFinite(raw.resetsAt)
-    ? new Date(raw.resetsAt * 1000).toISOString()
-    : null;
   const durationMins = typeof raw.windowDurationMins === "number" && Number.isFinite(raw.windowDurationMins)
     ? raw.windowDurationMins
     : null;
-  return { window, durationMins, usedPercent: raw.usedPercent, resetsAt };
+  return { window, durationMins, usedPercent: raw.usedPercent, ...resetFromEpochSeconds(raw.resetsAt) };
+}
+
+const boolOrNull = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null);
+
+/**
+ * #5203: a bucket's credit and spend-control facts as reported (Codex 0.163.0's generated schema, RateLimitSnapshot):
+ * `credits` is optional and nullable, and when present carries `hasCredits` and `unlimited` (booleans) and `balance`
+ * (an optional string); `spendControlReached` is an optional, nullable boolean. A value that's missing, null or not of
+ * that type is null (unknown), never false, and doesn't fail the reading. `balance` is kept exactly as given.
+ */
+export function codexReportedFacts(snapshot: Record<string, unknown>): CodexReportedFacts {
+  const c = snapshot.credits;
+  return {
+    credits: isRecord(c)
+      ? { hasCredits: boolOrNull(c.hasCredits), unlimited: boolOrNull(c.unlimited), balance: typeof c.balance === "string" ? c.balance : null }
+      : null,
+    spendControlReached: boolOrNull(snapshot.spendControlReached),
+  };
 }
 
 /**
@@ -89,6 +105,7 @@ export function normalizeCodexUsage(account: unknown, rateLimits: unknown, obser
       },
       windows,
       limitEvidence: stringOrNull(snapshot.rateLimitReachedType),
+      codexReported: codexReportedFacts(snapshot),
       observedAt,
     });
   }
