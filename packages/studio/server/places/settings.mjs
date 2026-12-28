@@ -124,6 +124,8 @@ async function notesRead(daemon, viewer, id, cfg) {
   const n = nr.body;
   // Edit and Undo only where a change can be made: a Studio with writes off would offer both and refuse each.
   return [200, { ...base, person: { id: who.id, name: who.name }, canEdit: cfg?.writes === true && !!notesActor(viewer),
+    // Why there's no Edit: writes off on this Studio, said as that (not "doesn't know who you are").
+    ...(cfg?.writes !== true ? { writesOff: true } : {}),
     notes: { text: String(n.text ?? ""), revision: String(n.revision ?? ""), bytes: Number(n.bytes ?? 0), last: n.last ?? null,
       history: (Array.isArray(n.history) ? n.history : []).map((/** @type {any} */ h) => ({ revision: h.revision, at: h.at, by: h.by, kind: h.kind, reason: h.reason ?? "", text: String(h.text ?? "") })) } }];
 }

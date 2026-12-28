@@ -241,3 +241,38 @@ test("a save refused because the notes changed shows the newer notes, and the ne
   await press("bringSave");
   assert.deepEqual(posts[1], { person: "maya", text: "- My own words\n", expect: "zzz999" }, "saved over the newer version on purpose, from it");
 });
+
+test("writes off: the reason under the notes says changing notes is turned off, never that Studio doesn't know who you are", async () => {
+  const r = await run("GET", "/notes", { writes: false });
+  assert.equal(r.body.writesOff, true); assert.equal(r.body.canEdit, false);
+  assert.equal((await run("GET", "/notes")).body.writesOff, undefined);
+  const h = toHtml(bringTpl(r.body, st())).replace(/&#39;/g, "'");
+  assert.ok(h.includes(BRING_WORDS.readOnlyWrites)); assert.ok(!h.includes("doesn't know who you are"));
+  const other = toHtml(bringTpl((await run("GET", "/notes/rosa", { writes: false })).body, st())).replace(/&#39;/g, "'");
+  assert.ok(other.includes(BRING_WORDS.readOnlyWritesOf("Rosa")));
+});
+
+test("a save Core never answered that did land says Saved. and leaves Edit; one that didn't keeps the words and says it couldn't tell", async () => {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const { bringMain } = await import("../web/places/settings/notes.mjs");
+  for (const landed of [true, false]) {
+    let reads = 0;
+    const ctx = { href: () => "/settings/notes", api: async (/** @type {string} */ _u, /** @type {any} */ o) => {
+      if (o?.method === "POST") return { ok: false, unconfirmed: true, why: NOTES_WORDS.unconfirmedSave };
+      reads++; return reads === 1 || !landed ? page() : page({ notes: { ...page().notes, text: "- My own words\n", revision: "lan000" } });
+    } };
+    let onClick = /** @type {any} */ (null);
+    const el = fakeEl({}); const make = el.ownerDocument.createElement;
+    el.ownerDocument.createElement = () => { const r = make(); r.addEventListener = (/** @type {string} */ t, /** @type {any} */ fn) => { if (t === "click") onClick = fn; };
+      r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? { value: "- My own words\n", focus() {} } : null; return r; };
+    await bringMain(el, { notes: true }, ctx, new AbortController().signal);
+    const press = async (/** @type {string} */ key) => { onClick({ target: { closest: () => ({ dataset: { [key]: "" } }) } }); await new Promise((ok) => setTimeout(ok, 20)); };
+    await press("bringEdit"); await press("bringSave");
+    const h = el.innerHTML.replace(/&#39;/g, "'");
+    if (landed) {
+      assert.match(h, /data-bring-said>Saved\.</); assert.doesNotMatch(h, /data-bring-newer|data-bring-text/, "out of Edit, no newer-notes card");
+    } else {
+      assert.match(h, /data-bring-said>Studio couldn't tell whether that was saved/); assert.match(h, /data-bring-text/, "still editing, words kept");
+    }
+  }
+});

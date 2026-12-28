@@ -38,6 +38,9 @@ export async function api(path, init = {}) {
     // went, and how. Dropped here, the card lost its "Sent to … to judge." line.
     ...(typeof body?.sentTo === "string" ? { sentTo: body.sentTo } : {}), ...(body?.passedOn === true ? { passedOn: true } : {}),
     ...(body?.toConversation === true ? { toConversation: true } : {}), ...(body?.notNotified === true ? { notNotified: true } : {}),
+    // A notes save Core never answered (it may have landed), or one refused because the notes changed: What I bring you reads each.
+    // Dropped here, a save that landed read as someone else's newer notes.
+    ...(body?.unconfirmed === true ? { unconfirmed: true } : {}), ...(body?.stale === true ? { stale: true } : {}),
     // A pick that reached a seat's permission prompt after it ended (Needs you's 409 'ended'): the seat whose terminal may still take it, so
     // the line links it. Dropped here, the page said "answer in its terminal." with no link.
     ...(typeof body?.terminalOf === "string" && /^[^\s@/]{1,128}@[^\s@/]{1,128}$/.test(body.terminalOf) ? { terminalOf: body.terminalOf } : {}),

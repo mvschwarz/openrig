@@ -14,6 +14,9 @@ export const BRING_WORDS = Object.freeze({
   readOnly: "You can read your notes here but not change them: this Studio doesn't know who you are.",
   ledeOf: (/** @type {string} */ name) => `What OpenRig learned from what ${name} did with their cards. Agents read this before asking ${name} anything. Anyone here can change it: ${name} is told each time and can undo it, and the daily update never changes the lines ${name} wrote themselves.`,
   readOnlyOf: (/** @type {string} */ name) => `You can read ${name}'s notes here but not change them: this Studio doesn't know who you are.`,
+  // The same, when it's that changing notes is turned off on this Studio.
+  readOnlyWrites: "You can read your notes here but not change them: changing notes is turned off on this Studio.",
+  readOnlyWritesOf: (/** @type {string} */ name) => `You can read ${name}'s notes here but not change them: changing notes is turned off on this Studio.`,
   reading: "Reading the notes…",
   empty: "Nothing yet. OpenRig learns from what you do with your cards: answering, setting aside, declining, or \"Fewer like this\" and \"More like this\". It writes down what it learns here, and tells you each time.",
   emptyOf: (/** @type {string} */ name) => `Nothing yet for ${name}.`,
@@ -54,7 +57,7 @@ export function bringTpl(d, st) {
     <div class="v2-head"><h1 class="v2-title">${!p || mine ? BRING_WORDS.title : BRING_WORDS.titleOf(p.name)}</h1></div>
     ${!p ? html`<p class="sub">${BRING_WORDS.noPerson}</p>` : html`
     <p class="sub" style="max-width:68ch">${mine ? (d.canEdit ? BRING_WORDS.lede : BRING_WORDS.ledeMineReadOnly) : BRING_WORDS.ledeOf(p.name)}</p>
-    ${!d.canEdit ? html`<p class="sub" style="max-width:68ch" data-bring-readonly>${mine ? BRING_WORDS.readOnly : BRING_WORDS.readOnlyOf(p.name)}</p>` : nothing}
+    ${!d.canEdit ? html`<p class="sub" style="max-width:68ch" data-bring-readonly>${d.writesOff ? (mine ? BRING_WORDS.readOnlyWrites : BRING_WORDS.readOnlyWritesOf(p.name)) : mine ? BRING_WORDS.readOnly : BRING_WORDS.readOnlyOf(p.name)}</p>` : nothing}
     ${n?.last ? html`<p class="sub" data-bring-last>${BRING_WORDS.last(when(n.last.at), whoWords(n.last, d.me?.id ?? null, d.people), kind(n.last))}${n.last.reason ? html` <q>${n.last.reason}</q>` : nothing}${
       d.canEdit && !st.editing ? html` <button class="btn ghost sm" type="button" data-bring-undo=${n.revision} ?disabled=${st.busy}>${BRING_WORDS.undo}</button>` : nothing}</p>` : nothing}
     ${st.said ? html`<p class="sub" role=${st.said.bad ? "alert" : "status"} data-bring-said>${st.said.text}</p>` : nothing}
@@ -86,7 +89,13 @@ export async function bringMain(el, route, ctx, signal) {
     const r = await Promise.resolve(ctx.api(path, { method: "POST", body })).catch(() => null);
     st.busy = false; if (signal.aborted) return;
     if (r?.ok) { st.editing = false; st.draft = null; st.base = undefined; st.said = { text: doneWords(r, String(d?.person?.name ?? ""), done) }; d = await load(); if (signal.aborted) return; }
-    else { st.said = { text: String(r?.why || BRING_WORDS.failed), bad: true }; const again = await load(); if (signal.aborted) return; if (again?.ok) d = again; }
+    else {
+      const again = await load(); if (signal.aborted) return; if (again?.ok) d = again;
+      // A save Core never answered whose words are now the notes: it went through, so it's saved, not "changed since you started".
+      if (r?.unconfirmed && body?.text !== undefined && again?.ok && String(again.notes?.text ?? "").trimEnd() === String(body.text).trimEnd()) {
+        st.editing = false; st.draft = null; st.base = undefined; st.said = { text: done };
+      } else st.said = { text: String(r?.why || BRING_WORDS.failed), bad: true };
+    }
     draw();
   };
   root.addEventListener("click", (e) => {
