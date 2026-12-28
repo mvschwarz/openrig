@@ -44,10 +44,10 @@ function fixture(compactInstruction = '') {
     sendKeys: vi.fn(async (_: string, keys: string[]) => { const receipt = onKeys?.(keys); events.push({kind: 'keys', keys}); if (keys.includes('Enter') && receipt?.ok !== false) body = ''; return receipt ?? {ok: true}; }),
   };
   Object.assign(tmux, {deliveryGuard: new SeatDeliveryGuard(db, () => ({nodeId: 'node-one', session: seat, pane: '%1', occupant: generation}))});
-  // The enforcer and transport share one clock, including the transport's Date.now idle deadline.
+  // The enforcer and transport share one clock, including the transport's idle deadline.
   // A scheduler pause must not consume the 20 ms idle budget while the fixture still models an idle seat.
   vi.spyOn(Date, 'now').mockImplementation(() => clock);
-  const transport = new SessionTransport({db, rigRepo: {} as any, sessionRegistry: {} as any, tmuxAdapter: tmux as any, sleep: async (ms) => { clock += ms; }, now: () => new Date(clock), waitForIdlePollMs: 5});
+  const transport = new SessionTransport({db, rigRepo: {} as any, sessionRegistry: {} as any, tmuxAdapter: tmux as any, sleep: async (ms) => { clock += ms; }, now: () => new Date(clock), monotonicNow: () => clock, waitForIdlePollMs: 5});
   (transport as any).getSessionMeta = () => { if (metaThrows) throw new Error('SQLITE_BUSY: database is locked'); return ({runtime: 'claude-code', attachmentType: 'tmux', nodeId: 'node-one', pane: '%1', occupant: generation, resumeToken: 'native-one'}); };
   (transport as any).claudeDeliveryObservation = async () => ({state: 'unknown', detail: 'injected process observation'});
   // A send that asks for pane-only readiness reads the pane; any other send may be decided by the hook.

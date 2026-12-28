@@ -752,9 +752,11 @@ export async function handle(req, res, args) {
     if (conditionsRefreshing) rec = await Promise.resolve(args.recovery(c, { keptOnly: true })).catch(() => null);
     const recNow = (Array.isArray(rec?.current) ? rec.current : []).filter((x) => !askedAlready(x, w.items)), recCleared = Array.isArray(rec?.cleared) ? rec.cleared : [];
     // Conditions the badge can't vouch for make its count partial (n+), so neither it nor Home says a sure "nothing" without them: none
-    // read (failed, or still being read with nothing kept), this machine's roster unread (rec.unread), or still being read past the grace
-    // with none kept. A kept count above 0 stays as it was while its read runs; a clearing shows at the next read.
-    const conditionsUnknown = hasRecovery && (rec == null || rec.unread === true || (conditionsRefreshing && recNow.length === 0));
+    // read (failed, or still being read with nothing kept), this machine's roster or a stopped agent's open work unread (rec.unread), or a
+    // read with no conditions list.
+    // A kept read answers while its read runs, whatever it holds: a count above 0 as it was, and a kept read with nothing in it a sure 0
+    // (a slow, quiet machine read "?" for ever, while Needs you said nothing was waiting). A clearing or a new one shows at the next read.
+    const conditionsUnknown = hasRecovery && (rec == null || rec.unread === true || !Array.isArray(rec.current));
     // One card per thing waiting: a machine's own "sign in" ask is its current Sign-in card, never a second card or count.
     let own = w.items.filter((i) => !signinAskFolded(i, recNow));
     // An open update (Core's intent 'update') is for the person's information, not waiting on them: it lists under FYI and is counted
@@ -767,7 +769,11 @@ export async function handle(req, res, args) {
     // seconds never flashes into the badge. Needs you's list still shows it at once.
     const settled = (/** @type {any} */ i) => !i.permission || !(Date.now() - Date.parse(i.createdAt ?? i.at ?? "") < PERMISSION_SETTLE_MS);
     // The badge is routing: what waits on the viewed person (everything, with nobody chosen). The list below is the whole team's.
-    if (sub === "badge") return json(res, 200, { count: (w.refresh === "failed" ? 0 : own.filter((i) => i.layer === "current" && settled(i) && (everyone || ownItem(c, i))).length) + recNow.length, ...(machinesUnread || w.refresh === "failed" || !!w.partial || conditionsUnknown ? { partial: true } : {}) });   // a failed or partial read: 'n+', never a sure count
+    // refreshing: partial while the team's conditions are still being read (a cold first read, nothing kept yet) or are settling (the
+    // kernel still starting: host.mjs recoveryFor), so the badge's reader reads again until they're whole (needs badge()), as the list's
+    // page does on conditionsRefreshing. A partial read that has finished (genuinely unread) isn't refreshing: it stays n+.
+    const partial = machinesUnread || w.refresh === "failed" || !!w.partial || conditionsUnknown;
+    if (sub === "badge") return json(res, 200, { count: (w.refresh === "failed" ? 0 : own.filter((i) => i.layer === "current" && settled(i) && (everyone || ownItem(c, i))).length) + recNow.length, ...(partial ? { partial: true } : {}), ...(partial && (conditionsRefreshing || rec?.settling === true) ? { refreshing: true } : {}) });   // a failed or partial read: 'n+', never a sure count
     // References go on the team's served items themselves (allocated once each), then this view takes them.
     await numbered(c, team.items);
     const refOf = new Map(team.items.map((i) => [itemKey(i.id, i.machine ?? null), i.reference]));
