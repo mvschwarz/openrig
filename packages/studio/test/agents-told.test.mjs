@@ -154,8 +154,13 @@ test('a check\'s answer in words: a gap with a fix ready first, and the fix as t
   const chk = { seats: [{ findings: [{ id: 'a', severity: 'gap' }, { id: 'b', severity: 'gap', repair }, { id: 'n', severity: 'note' }] }] };
   assert.deepEqual(findingsOf(chk).gaps.map((f) => f.id), ['b', 'a']);
   assert.deepEqual(diffLines(repair.diff), ['-Read /x/playbook.md first.', '+Read /x/team/playbook.md first.']);
-  assert.equal(TWORDS.found('dev1-impl', 1), "1 thing dev1-impl is told to read isn't there");
-  assert.equal(TWORDS.found('dev1-impl', 5), "5 things dev1-impl is told to read aren't there");
+  const gap = (kind) => ({ severity: 'gap', kind });
+  assert.equal(TWORDS.found('dev1-impl', [gap('path')]), "1 thing dev1-impl is told to read isn't there");
+  assert.equal(TWORDS.found('dev1-impl', ['path', 'skill', 'context-ref', 'guidance', 'path'].map(gap)), "5 things dev1-impl is told to read aren't there");
+  // A routing gap's skill is there: a sample task wouldn't reach it. Never said as something that isn't there.
+  assert.equal(TWORDS.found('dev1-impl', [gap('routing')]), '1 routing check fails for dev1-impl');
+  assert.equal(TWORDS.found('dev1-impl', [gap('routing'), gap('routing')]), '2 routing checks fail for dev1-impl');
+  assert.equal(TWORDS.found('dev1-impl', [gap('skill'), gap('routing')]), "1 thing dev1-impl is told to read isn't there, and 1 routing check fails");
 });
 
 test('opened from a repair receipt (check=1), the tab runs the check at once, so the person sees the gap count as it is now', async () => {
