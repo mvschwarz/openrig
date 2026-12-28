@@ -646,11 +646,13 @@ describe("transport routes", () => {
       error: "Refused: 'dev-impl@my-rig' is at an interactive prompt (permission_prompt). No text was sent.", ...extra });
     let seeded = false;
     beforeEach(() => { seeded = false; });
-    function keptApp(opts: { result?: Record<string, unknown>; create?: (input: Record<string, unknown>) => Promise<unknown>; queue?: boolean } = {}) {
+    function keptApp(opts: { result?: Record<string, unknown>; create?: (input: Record<string, unknown>) => Promise<unknown>; queue?: boolean;
+      wakeNotRetained?: boolean } = {}) {
       if (!seeded) { seedRig(); seeded = true; }
       const created: Array<Record<string, unknown>> = [];
       const typed: string[] = [];
-      const queueRepo = { create: opts.create ?? (async (input: Record<string, unknown>) => { created.push(input); return { qitemId: "qitem-kept-1" }; }) };
+      const queueRepo = { create: opts.create ?? (async (input: Record<string, unknown>) => { created.push(input); return { qitemId: "qitem-kept-1" }; }),
+        wakeNotRetained: () => opts.wakeNotRetained === true };
       const sessionTransport = new SessionTransport({ db, rigRepo, sessionRegistry,
         tmuxAdapter: promptTmux(async (_target, text) => { typed.push(text); return { ok: true as const }; }) });
       if (opts.result) vi.spyOn(sessionTransport, "send").mockResolvedValue(opts.result as never);
@@ -678,8 +680,9 @@ describe("transport routes", () => {
       const body = await res.json();
       expect(res.status).toBe(200);
       expect(body).toMatchObject({ ok: true, outcome: "queued", sent: false, verified: false, qitemId: "qitem-kept-1", reason: "target_needs_input" });
-      expect(body.warning).toContain("kept as queue row qitem-kept-1");
-      expect(body.warning).toContain("nothing was typed and the prompt was not answered");
+      expect(body.warning).toMatch(/^Refused: 'dev-impl@my-rig' is at an interactive prompt \(/);
+      expect(body.warning).toContain("Nothing answered the prompt. The message is kept as queue row qitem-kept-1, which the queue delivers at the seat's next turn.");
+      expect(body.wakeNotRetained).toBeUndefined();
       expect(created).toHaveLength(1);
       expect(created[0]).toMatchObject({ sourceSession: "orch@my-rig", destinationSession: "dev-impl@my-rig", body: expect.stringContaining("one-way notice") });
       expect(typed).toEqual([]);
@@ -730,6 +733,18 @@ describe("transport routes", () => {
       const { created, send } = keptApp();
       expect((await send({ urgent: true })).status).toBe(200);
       expect(created[0]).toMatchObject({ priority: "urgent" });
+    });
+
+    it("says the row was saved but the seat wasn't told when its wake couldn't be kept, not that it comes at the next turn", async () => {
+      const { created, send } = keptApp({ result: promptRefusal(), wakeNotRetained: true });
+      const res = await send();
+      const body = await res.json();
+      expect(res.status).toBe(200);
+      expect(created).toHaveLength(1);
+      expect(body).toMatchObject({ outcome: "queued", qitemId: "qitem-kept-1", wakeNotRetained: true });
+      expect(body.warning).toContain("Refused: 'dev-impl@my-rig' is at an interactive prompt (permission_prompt). No text was sent.");
+      expect(body.warning).toContain("kept as queue row qitem-kept-1, but the seat wasn't told");
+      expect(body.warning).not.toContain("next turn");
     });
 
     it("returns the original refusal, never 'kept', when the queue row can't be written", async () => {

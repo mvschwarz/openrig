@@ -198,7 +198,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
         typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true,
-        deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
+        raw: body.raw === true, deliverNowOrNotAtAll: body.deliverNowOrNotAtAll === true, deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 
@@ -318,9 +318,13 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         try {
           const item = await queueRepo.create({ sourceSession: derivedActor, destinationSession: target, body: exactText ?? text,
             ...(body.urgent === true ? { priority: "urgent" as const } : {}), ...sendIdentity });
+          // The refusal's own words say which prompt it is and how to clear it. A row whose wake couldn't be kept (the seat's held
+          // messages are full) is saved, but the seat wasn't told, so no next turn is promised.
+          const notified = !queueRepo.wakeNotRetained(item.qitemId);
           return c.json({ ok: true, sessionName: target, outcome: "queued", sent: false, verified: false, qitemId: item.qitemId,
-            reason: result.reason, activity: result.activity,
-            warning: `'${target}' is at an interactive prompt (input box busy), so nothing was typed and the prompt was not answered. The message is kept as queue row ${item.qitemId}, which the queue delivers at the seat's next turn; kept is not read.` });
+            reason: result.reason, activity: result.activity, ...(notified ? {} : { wakeNotRetained: true }),
+            warning: `${result.error ?? `'${target}' is at an interactive prompt. No text was sent.`} Nothing answered the prompt. The message is kept as queue row ${item.qitemId}${notified
+              ? ", which the queue delivers at the seat's next turn" : ", but the seat wasn't told: its held messages are full"}. Kept is not read.` });
         } catch (err) {
           console.warn(`[transport/send] keeping a refused send as a queue row failed: ${(err as Error).message}`);
         }

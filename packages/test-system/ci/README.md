@@ -189,8 +189,9 @@ The selector-only pane must report needs-input consistently in the node API,
 rig attention count, human table and compact JSON. A subsequent working frame
 must clear attention. The Claude fixture then draws quoted selector/permission
 history above its current empty composer and running timer: unique sends and
-actual parked-row timer wakes must reach its pane. A real waiting dialog must
-refuse a send and an attempted wake without either marker being typed.
+actual parked-row timer wakes must reach its pane. At a real waiting dialog a
+plain send is kept as a queue row (`outcome: "queued"` with a `qitemId`) and an
+attempted wake is refused, without either marker being typed.
 
 The report retains each served value, delivered nonce, wake transition, matching
 watchdog refusal attempt and current pane, including the stage if incomplete. Product state is never set through a DB
