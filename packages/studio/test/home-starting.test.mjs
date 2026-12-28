@@ -468,3 +468,27 @@ test("control: with every agents read failing outright, the line still says 'Che
   t.mock.timers.tick(15100); await flush();
   assert.match(h.el.innerHTML, /data-today-checking>Checking on your team…/);
 });
+
+// Opened while a general lead is starting, the first roster read is empty, so the page had no name for the lead. The readiness answer that
+// follows names it, and the page's lines take that name (the workstream line: "Ask Ada to start one"), never the seat id's prefix.
+test("Home opened while a general lead starts takes the lead's name from the readiness answer for its lines, never the seat id", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const GENERAL = "ada-lead@my-team";
+  let roster = { agents: [], why: "The Studio's team couldn't be read.", leadUp: false };
+  const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null });
+  const ac = new AbortController(); t.after(() => ac.abort());
+  const c = { lead: GENERAL, workspace: "Bench", href: ctx.href, live() {}, has: () => false, go() {}, store: { get: (_k, d) => d, set() {} },
+    api: async (/** @type {string} */ u) => {
+      const p = String(u);
+      if (p.startsWith("/api/places/home/press")) return { ok: true, empty: true, groups: [] };
+      if (p === "/api/studio/agents") return roster;
+      if (p === "/api/places/needs/badge") return { count: 0 };
+      if (p === "/api/places/needs/workstreams") return { streams: [], known: true };
+      return {};
+    } };
+  await home.main(el, {}, c, ac.signal); await flush();
+  roster = { agents: [{ id: GENERAL, name: "Ada", rig: "my-team", state: "running" }], leadUp: true };
+  t.mock.timers.tick(5000); await flush();
+  assert.match(el.innerHTML, /Ask Ada to start one\./);
+  assert.doesNotMatch(el.innerHTML, /Ask ada-lead to start one/);
+});

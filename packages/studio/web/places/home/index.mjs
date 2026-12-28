@@ -301,7 +301,7 @@ export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {b
     : askReading ? (checking ? html`<p class="press-welcome-line" data-today-checking>${TWORDS.checking}</p>` : nothing) : kernelStarting ? html`<p class="press-welcome-line" data-today-starting>${TWORDS.starting}</p>` : html`<p>${TWORDS.noLead}</p>`}
     <p class="press-today-needs" data-today-needs>${needs === null ? nothing : needs === 0 ? TWORDS.needsNone : html`<a class="or-link" href=${needsLink}>${TWORDS.needsSome(needs)}</a>`}</p>
     <section class="press-today-done"><h3>${allToday || !done?.length ? TWORDS.today : TWORDS.lately}</h3>${list}</section>${machinesTodayTpl(machines, now)}
-    ${streamsNone ? html`<p class="v2-none" data-today-streams>${TWORDS.streamsTeach(!lead || /@kernel$/.test(String(lead)) ? "your Advisor" : streamsWho || "your team's lead")}</p>` : nothing}
+    ${streamsNone ? html`<p class="v2-none" data-today-streams>${TWORDS.streamsTeach(!askTo || /@kernel$/.test(String(askTo)) ? "your Advisor" : streamsWho || "your team's lead")}</p>` : nothing}
     <div class="press-today-foot">${foot}</div></div>`;
 }
 
@@ -915,7 +915,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       // The workstreams list is a hint (the one teaching line), read on its own like the other machines: the lead's readiness and the Ask box
       // never wait for it (a paired machine's Press may refresh first). The line appears when it answers.
       Promise.resolve(ctx.api("/api/places/needs/workstreams")).catch(() => null).then((ws) => { if (signal.aborted) return; streamsNone = Array.isArray(ws?.streams) && ws?.known !== false && ws.streams.length === 0; if (streamsNone) drawToday(); });
-      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed, streamsNone, streamsWho: lead ? nameOf(lead) : ""}), root); };
+      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed, streamsNone, streamsWho: askTo ? nameOf(askTo) : ""}), root); };
       drawToday();
       const [ar, wr, nb, si, ro] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
         Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null)]);
@@ -928,6 +928,10 @@ const home = /** @satisfies {import("../../types").Place} */ ({
         // A page drawn before the lead was configured takes it from the answer once the host names it; until then, Core's kernel status
         // says whether the team is starting.
         if (!lead && typeof ro?.lead === "string" && ro.lead) lead = ro.lead;
+        // The names come from the same answer: a roster read empty while the lead was starting (the first read) takes its names now, so the
+        // lines say the lead's name once it's up, never its seat id.
+        const named = ro && ro.ok !== false ? agentsOf(ro) : null;
+        if (named?.size) agents = named;
         // An answer that couldn't read Core's kernel status (the host's kernelUnknown), or no answer at all, changes none of what Core said
         // before: the page keeps its last state and looks again. Before any readable answer, it claims nothing (askReading).
         if (ro && ro.ok !== false && ro.kernelUnknown !== true) {

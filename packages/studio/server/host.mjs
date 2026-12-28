@@ -1042,7 +1042,7 @@ function splitBatchedFooters(t) {
   return out;
 }
 
-const CORE_WAKE = /^(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.\s*$/;   // the whole body: words after it are the seat's
+const CORE_WAKE = /^(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.\s*$|^Blocker qitem-[A-Za-z0-9-]{8,80} resolved; \d{1,4} parked qitems are pending:\n(?:- qitem-[A-Za-z0-9-]{8,80}\n){2,500}Resume each row's recorded continuation and update the row\.\s*$/;   // the whole body: words after it are the seat's
 /** @param {unknown} text @param {{ person?: string | null }} [o] person: this Studio's own configured customer address, which its Talk sends as on
  *  the local route (host.mjs actorSession), a person's address though seat-shaped. */
 // Core's nudges to an agent about its own open work (its watchdog's parked reminder, a fired wake timer, a resolved blocker) are the
@@ -1130,7 +1130,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
     const body = typed, q = /^Queue handoff: (qitem-[A-Za-z0-9-]{8,80}) - check your queue\. Summary: ([^\n]*)/.exec(body);
     // daemon@kernel, an OpenRig-sent footer, or a From: line with no seat ('<unknown sender>') all read 'From OpenRig'.
     const seat = /^([^\s@]{1,120})@(\S{1,120})$/.exec(m[1].trim());
-    // Core's own wake notices (queue-repository: a resolved blocker, or a fired wake timer) are sent with the resolving SEAT as From:, but
+    // Core's own wake notices (queue-repository: a resolved blocker, one row or several grouped into one wake, or a fired wake timer) are sent with the resolving SEAT as From:, but
     // the words are OpenRig's, so they read 'From OpenRig' too.
     // "Sent by OpenRig" counts only as the envelope's own footer line (its last), never words anywhere in the body.
     // The kernel's own members (the Operator, the Advisor) are the person's team, named as Agents names them: "From Operator", never

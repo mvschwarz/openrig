@@ -28,6 +28,8 @@ test("an empty Home's workstream line names the lead the person asks: their Advi
   const ctx = { href: () => "#" };
   const base = { name: "Machine 1", talk: "#", apps: [], done: [], needs: 0, foot: "", ctx, streamsNone: true };
   assert.ok(toHtml(todayTpl({ ...base, lead: "advisor-lead@kernel", streamsWho: "Advisor" })).includes("Ask your Advisor to start one."));
+  // A general lead with the kernel's Advisor running: Home's Ask goes to the Advisor, so the line names the Advisor, not the lead.
+  assert.ok(toHtml(todayTpl({ ...base, lead: "ada-lead@my-team", askTo: "advisor-lead@kernel", streamsWho: "Advisor" })).includes("Ask your Advisor to start one."));
   const general = toHtml(todayTpl({ ...base, lead: "ada-lead@my-team", streamsWho: "ada-lead" }));
   assert.ok(general.includes("Ask ada-lead to start one."), general.slice(0, 300));
   assert.ok(!general.includes("your Advisor"), "a general team has no Advisor");
@@ -61,4 +63,9 @@ test("the kernel's own members read by their names in a conversation (From Opera
   assert.equal(unknown.sender, "OpenRig", "a kernel seat Studio has no name for stays OpenRig's");
   const wake = block(deliveredBlocks(env("operator-agent@kernel", "Wake timer fired for parked qitem qitem-20261120090000-cccccccccccccccc. Resume the recorded continuation and update the row.")));
   assert.equal(wake.sender, "OpenRig", "a Core wake a kernel member caused is still OpenRig's own and names no one");
+  // One blocker releasing several parked rows: Core groups them into one wake (queue-repository), still OpenRig's own.
+  const grouped = block(deliveredBlocks(env("operator-agent@kernel", "Blocker qitem-20261120090000-dddddddddddddddd resolved; 2 parked qitems are pending:\n- qitem-20261120090000-eeeeeeeeeeeeeeee\n- qitem-20261120090000-ffffffffffffffff\nResume each row's recorded continuation and update the row.")));
+  assert.equal(grouped.sender, "OpenRig", "a grouped Core wake is OpenRig's too");
+  const added = block(deliveredBlocks(env("operator-agent@kernel", "Blocker qitem-20261120090000-dddddddddddddddd resolved; 2 parked qitems are pending:\n- qitem-20261120090000-eeeeeeeeeeeeeeee\n- qitem-20261120090000-ffffffffffffffff\nResume each row's recorded continuation and update the row.\nAlso, the seat's own words.")));
+  assert.equal(added.sender, "Operator", "words after Core's grouped wake are the seat's");
 });
