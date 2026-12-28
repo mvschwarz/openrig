@@ -140,6 +140,13 @@ describe("a .rigbundle is checked the same through both launch routes (X1)", () 
     expect(auditRecords()).toHaveLength(0);
   });
 
+  it("a minimum version OpenRig can't read stays fail-open, and the launch says it wasn't checked", async () => {
+    const archive = await bundle("odd-version", { compatibility: { min_daemon_version: "v99" } });
+    const res = await launch("/api/up", archive);
+    expect(res.body.error).not.toBe("Bundle compatibility check failed");
+    expect(JSON.stringify(res.body.warnings ?? [])).toContain("compatibility.min_daemon_version 'v99' isn't a version OpenRig can read");
+  });
+
   // POST /api/bootstrap/apply with sourceKind rig_bundle launched an incompatible bundle unchecked (an adversarial review
   // found it); it takes the same shared checks.
   describe("POST /api/bootstrap/apply with a .rigbundle", () => {

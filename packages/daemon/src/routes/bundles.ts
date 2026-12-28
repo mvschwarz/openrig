@@ -540,6 +540,15 @@ export async function bundleInstallChecks(bundlePath: string, opts: {
       } };
     }
   }
+  // A minimum version OpenRig can't read (not dotted numbers, such as "v0.9" or "latest") compares as 0 and so never
+  // refuses. That stays fail-open, but the launch says so instead of passing it silently.
+  const compat = normalizeCompatibilityBlock(installMeta.bundleManifest["compatibility"]);
+  const unreadable = ([["min_daemon_version", compat?.minDaemonVersion], ["min_cli_version", compat?.minCliVersion]] as const)
+    .filter(([, v]) => typeof v === "string" && v.length > 0 && !/^\d+(?:\.\d+)*$/.test(v.trim()))
+    .map(([key, v]) => `bundle.yaml compatibility.${key} '${v}' isn't a version OpenRig can read (dotted numbers, such as 0.8.4), so it wasn't checked; the launch went ahead.`);
+  if (unreadable.length > 0 && !opts.skipVersionCheck) {
+    return { ok: true, installMeta: { ...installMeta, warnings: [...(installMeta.warnings ?? []), ...unreadable] } };
+  }
   return { ok: true, installMeta };
 }
 
