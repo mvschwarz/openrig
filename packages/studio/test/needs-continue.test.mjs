@@ -468,12 +468,22 @@ test("steps: a complete set still open is resumed when the tick's seen already m
   const it = await listed(f, cfg);
   const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: OP(82) } });
   assert.equal(f.posts.filter((b) => b.verb === "answer" && b.questionId === undefined).length, 1, JSON.stringify(r.body)); assert.equal(f.laptop.get(ASK).state, "done");
-  // Another request stores the last step (its return lost) after this one read the ask: Core refuses the old revision, the retry finds the
-  // set complete and open, and resumes it.
+  // Another request stores the last step (its return lost) while this one is in flight: the handler reads the set incomplete, its own POST
+  // meets Core's refusal (the other request moved the revision), and the retry's read finds the set complete and open, so it resumes it.
   const g = stepsFake(), cfg2 = cfgOf(); resumeOn(g);
   g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { copy: "done", check: "done" }, decisionRevision: "dr1-two" });
   const it2 = await listed(g, cfg2);
-  g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { copy: "done", check: "done", nas: "done" }, decisionRevision: "dr1-three-open", tsUpdated: "2026-12-09T01:09:30Z" });
+  const inner = g.d.post; let raced = false;
+  g.d.post = async (p, b) => {
+    if (!raced && b.verb === "answer" && b.questionId === "nas") {
+      raced = true; g.posts.push(b);
+      g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { copy: "done", check: "done", nas: "done" }, decisionRevision: "dr1-three-open", tsUpdated: "2026-12-09T01:09:30Z" });
+      return { status: 409, body: { error: "decision_revision_changed", message: "stale" } };
+    }
+    return inner(p, b);
+  };
   const r2 = await call(g.d, cfg2, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it2.revision, shape: it2.shape, seen: it2.ask?.answers ?? {}, choices: { nas: "done" }, operationId: OP(83) } });
-  assert.equal(g.posts.filter((b) => b.verb === "answer" && b.questionId === undefined).length, 1, JSON.stringify(r2.body)); assert.equal(g.laptop.get(ASK).state, "done");
+  const sent2 = g.posts.filter((b) => b.verb === "answer");
+  assert.deepEqual(sent2.map((b) => b.questionId ?? "resume"), ["nas", "resume"], JSON.stringify(r2.body));
+  assert.equal(g.laptop.get(ASK).state, "done");
 });

@@ -175,3 +175,11 @@ test("an unticked step offers its other options beside Done (Not yet), each sent
   assert.deepEqual(s.posts[0].choices, { copy: "not-yet" });
   assert.doesNotMatch(e.innerHTML, /data-step-line="copy"><span class="chip ok">Done/, "Not yet is never shown as done");
 });
+test("a confirmed Not yet shows on its step at once: no Done or Not yet left for it before the next read (CodeRabbit on #5538)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-notyet2", s = studio("v-st14", [card(id, { shape: "a1:00000000000000dd" })]);
+  const e = await s.open({ open: id });
+  await click(e, { stepOpt: id, q: "copy", o: "not-yet" }); await settle();
+  const line = /data-step-line="copy">([\s\S]*?)<\/div>/.exec(e.innerHTML)?.[1] ?? "";
+  assert.match(line, /Not yet/); assert.doesNotMatch(line, /data-step=|data-step-opt=/, line);
+});

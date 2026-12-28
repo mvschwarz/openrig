@@ -1595,13 +1595,17 @@ async function answer(c, body, { daemon, json, res }) {
   // The record holds what Core holds: the choices actually sent, over the answers Core already had. A pick on a question Core had answered
   // isn't sent, so it never becomes the record's answer (CodeRabbit on #5538).
   const sentChoices = Object.fromEntries(calls.filter((x) => typeof x.questionId === "string").map((x) => [x.questionId, x.optionId]));
+  // The answers under it are the set Core holds after this answer (its post-write read), the same set the completeness check below reads,
+  // so another person's answer that completed the real questions meanwhile is in the record too (CodeRabbit on #5538).
+  // Over the answers read before it, so nothing the post-write read leaves out is lost.
+  const heldAfter = { ...(it.ask?.answers ?? {}), ...(afterItem?.ask?.answers && typeof afterItem.ask.answers === "object" ? afterItem.ask.answers : {}) };
   const realQs = (it.ask?.questions ?? []).filter((/** @type {any} */ q) => !isStepQuestion(q));
   const mixed = realQs.length > 0 && realQs.length < (it.ask?.questions?.length ?? 0);
   const decidedNow = mixed ? !stepTick && afterItem && realQs.every((/** @type {any} */ q) => (afterItem.ask?.answers ?? {})[q.id] != null || afterItem.open === false)
     && (calls.some((x) => realQs.some((/** @type {any} */ q) => q.id === x.questionId)) || calls.some((x) => typeof x.decision === "string"))
     : afterItem?.open === false;
   const saved = (outcome === "recorded" || (mixed && outcome === "partial")) && decidedNow && !machine && !judging && !alreadyDone && !stepsOnly(it) && !it?.contextRepair
-    ? await decide(c, daemon, mixed ? { ...it, ask: { ...it.ask, questions: realQs } } : it, { ...body, choices: sentChoices }, actor) : null;
+    ? await decide(c, daemon, { ...it, ask: { ...it.ask, ...(mixed ? { questions: realQs } : {}), answers: heldAfter } }, { ...body, choices: sentChoices }, actor) : null;
   // Where Core put the answer that closed the ask: back to the asker as a new row (delivered), or kept on the ask itself because this
   // OpenRig doesn't know the asker's rig. A receipt says "told" only when delivered (A2). Kept is Core's own word for it ("Your answer is
   // kept on …"), never its own id alone: a runner's permission request and a host pairing ask are answered in the ask too, read there by

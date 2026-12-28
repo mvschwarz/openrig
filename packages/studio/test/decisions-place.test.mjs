@@ -886,3 +886,31 @@ test("a mixed Decide's record holds what Core holds: a real question Core alread
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
   assert.match(rec.decision, /SQLite/); assert.doesNotMatch(rec.decision, /Postgres/);
 });
+
+test("a mixed Decide's record keeps a typed answer Core holds for another real question (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]],
+    humanAnswers: { q1: { kind: "typed-reply", text: "Use the legacy database", placement: "explicit" } } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q2: "a" }, operationId: "op-mixed-0201", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /Use the legacy database/); assert.match(rec.decision, /Archive share/);
+});
+
+test("a mixed Decide's record is the answer set Core holds after it: another person's answer that completed the real questions is in it (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: {} });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  // Maya answers q1; before Studio reads the ask back, someone else's answer fills q2.
+  const inner = core.d.post;
+  core.d.post = async (p, b) => { const r = await inner(p, b);
+    if (p === "/api/mission-control/action" && b.verb === "answer" && b.questionId === "q1") { const row = core.rows.get(ASK); core.rows.set(ASK, { ...row, humanAnswers: { ...row.humanAnswers, q2: "b" }, decisionRevision: "rm-other" }); }
+    return r; };
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-mixed-0202", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /SQLite/); assert.match(rec.decision, /Backups share/, "the answer set the completeness check saw");
+});

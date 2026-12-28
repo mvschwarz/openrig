@@ -760,6 +760,8 @@ const stepsOf = (/** @type {any} */ i) => (i?.ask?.questions ?? []).filter(isSte
 const stepsOnly = (i) => { const qs = i?.ask?.questions ?? []; return qs.length > 0 && qs.every(isStep); };
 /** Steps this page ticked since the last read: "<card key>\n<question id>". */
 const ticked = new Set();
+/** A step's other option (Not yet) Core confirmed, by "<item key>\n<question>": shown at once, before the next read carries it. */
+const stepAnswered = new Map();
 /** A step ticked: Core holds its "done", or this page sent it since the read. @param {any} i @param {string} q */
 const stepDone = (i, q) => i?.ask?.answers?.[q] === "done" || ticked.has(`${keyOf(i)}\n${q}`);
 /** One card's step sends, one after another: two held steps can come due together, and their answers must land and be read in order
@@ -772,7 +774,7 @@ const stepHold = (/** @type {string} */ k, /** @type {string} */ q) => `${k}\nst
 /** One step's line: Done once ticked (or the answer Core holds for it), "Marking done in 5 s · Undo" while held, else its Done button.
  *  @param {any} i @param {any} q */
 function stepLine(i, q) {
-  const k = keyOf(i), hk = stepHold(k, q.id), held = holds.get(hk), got = i.ask?.answers?.[q.id];
+  const k = keyOf(i), hk = stepHold(k, q.id), held = holds.get(hk), got = i.ask?.answers?.[q.id] ?? stepAnswered.get(`${k}\n${q.id}`);
   const mark = stepDone(i, q.id) ? html`<span class="chip ok">${NWORDS.done}</span>`
     : got != null ? html`<span class="chip">${q.options.find((/** @type {any} */ o) => o.id === got)?.label ?? NWORDS.answered}</span>`
     : held ? html`<span role="status" data-step-held=${q.id} data-answering=${hk} .textContent=${ANSWER_WORDS.marking(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${hk}>${ANSWER_WORDS.undo}</button>`
@@ -1687,7 +1689,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (closed && typeof body.text === "string" && body.text.trim()) { primingReplies = null; repliesCount = null; }
       // A step ticked (a partial answer): it reads Done at once, before the next read carries Core's answer.
       // Only a Done ticks a step; its Not yet is that step's answer, shown as such.
-      if (!closed && step && res.ok) for (const [q, o] of Object.entries(body.choices ?? {})) if (o === "done") ticked.add(`${keyOf(i)}\n${q}`);
+      // Any other option Core confirmed (its returned item holds it) shows as that answer at once too (CodeRabbit on #5538).
+      if (!closed && step && res.ok) for (const [q, o] of Object.entries(body.choices ?? {})) {
+        if (o === "done") ticked.add(`${keyOf(i)}\n${q}`);
+        else if (res.item?.ask?.answers?.[q] === o) stepAnswered.set(`${keyOf(i)}\n${q}`, o);
+      }
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
