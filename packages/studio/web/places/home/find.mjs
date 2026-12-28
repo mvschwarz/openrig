@@ -11,6 +11,7 @@
 //   where N is Needs you's own served count (the badge's read; unknown says no number). Nothing remembers what was read.
 // The server side is server/places/lib/press-find.mjs (the index per day folder and the search).
 import { html, nothing, trusted, live } from "../../shell/tpl.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { qs } from "../../shell/html.mjs";
 import { icon } from "../../kit/icons.mjs";
 import { markTpl } from "../work/list.mjs";
@@ -89,6 +90,11 @@ export function findUrl(r, { author = r.author ?? "", limit = 0, day = "", open 
 /** A count as Studio knows it: n, or "n+" when part couldn't be read (and "?" for a 0), never a sure 0 it doesn't know. @param {number} n @param {boolean} partial */
 export const cnt = (n, partial) => (partial ? (n > 0 ? `${n}+` : "?") : n);
 const lname = (/** @type {any} */ a) => String(a ?? "").split("@")[0];
+/** Every author a search's answer names (its posts, wherever they sit in it), for the page's one set of names. @param {any} x */
+const authorsIn = (x, out = /** @type {string[]} */ ([]), depth = 0) => { if (!x || typeof x !== "object" || depth > 6) return out;
+  if (typeof x.author === "string" && x.author) out.push(x.author);
+  for (const v of Array.isArray(x) ? x : Object.values(x)) if (v && typeof v === "object") authorsIn(v, out, depth + 1);
+  return out; };
 const ic = (/** @type {string} */ name) => trusted(`<span class="or-tree-icon" aria-hidden="true">${icon(name, { size: 14 })}</span>`);
 const escRe = (/** @type {string} */ s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Text with the searched words marked. @param {string | null | undefined} text @param {string[]} words */
@@ -159,6 +165,7 @@ function authorItems(/** @type {any} */ r, /** @type {any} */ counts, /** @type 
  * @param {{ hrefFor: (r: any) => string, agents: Map<string, any>, open: (key: string, dflt: boolean) => boolean, today: string, current: (p: any) => boolean }} o
  */
 export function findSpineTpl(found, r, { hrefFor, agents, open, today, current }) {
+  const pname = namesOf(authorsIn(found));   // two authors with one short name read apart (Live's one rule)
   const partial = !!found?.counts?.partial;
   const keep = (/** @type {string} */ href) => carry(href, r);
   const mark = (/** @type {any} */ who) => { const a = agents.get(who); return a ? html`<span class="or-tree-icon">${markTpl(a.app)}</span>` : ic("chat"); };
@@ -168,7 +175,7 @@ export function findSpineTpl(found, r, { hrefFor, agents, open, today, current }
     o.button ? html`<button class="or-tree-item" type="button" data-ptoggle=${o.key} aria-expanded=${String(!!o.isOpen)}>${o.icon ?? nothing}<span class="or-tree-label">${o.label}</span>${o.count ?? nothing}</button>`
       : html`<a class="or-tree-item" href=${o.href ?? "/home"} aria-current=${o.cur ? "page" : nothing}>${o.icon ?? nothing}<span class="or-tree-label">${o.label}</span>${o.count ?? nothing}</a>`}</div>`;
   const count = (/** @type {any} */ n) => (n || n === 0 ? html`<span class="or-tree-count">${n}</span>` : nothing);
-  const postRow = (/** @type {any} */ p, /** @type {number} */ lv, /** @type {string} */ under) => row({ level: lv, key: `fp:${p.date}/${under}/${p.slug}`, href: keep(p.link), cur: current(p), icon: mark(p.author), label: html`${p.title}<span class="or-tree-sub"> · ${lname(p.author)}</span>` });
+  const postRow = (/** @type {any} */ p, /** @type {number} */ lv, /** @type {string} */ under) => row({ level: lv, key: `fp:${p.date}/${under}/${p.slug}`, href: keep(p.link), cur: current(p), icon: mark(p.author), label: html`${p.title}<span class="or-tree-sub"> · ${pname(p.author)}</span>` });
   /** A day's matching pieces: its front page, each journal (matching, or holding matching posts) with those posts, then Other posts. */
   const dayRows = (/** @type {any} */ d, /** @type {number} */ lv) => {
     const ps = d.pieces ?? [], out = [];
@@ -211,6 +218,7 @@ export function findSpineTpl(found, r, { hrefFor, agents, open, today, current }
  * @param {{ hrefFor: (r: any) => string, agents: Map<string, any>, seats: any, when: (iso: any, date: string) => string, allStreams: boolean, podWhy?: string }} o
  */
 export function resultsTpl(found, r, { hrefFor, agents, seats, when, allStreams, podWhy = "" }) {
+  const pname = namesOf(authorsIn(found));   // two authors with one short name read apart (Live's one rule)
   const c = found?.counts ?? null, partial = !!c?.partial, words = found?.words ?? [];
   const base = findOnly(r);
   const to = (/** @type {Record<string, string | undefined>} */ patch) => hrefFor({ ...base, ...patch, read: undefined, ...(r.date && !("date" in patch) ? { date: r.date } : {}) });
@@ -237,7 +245,7 @@ export function resultsTpl(found, r, { hrefFor, agents, seats, when, allStreams,
     const a = agents.get(x.author), t = when(x.at, x.date);
     const glyph = x.kind === "front-page" ? ic("document") : x.kind === "journal" ? ic("app-library") : a ? html`<span class="or-tree-icon">${markTpl(a.app)}</span>` : ic("chat");
     return html`<li><a class="press-result" href=${carry(x.link, r)}><span class="press-rglyph">${glyph}</span><span class="press-rbody"><span class="press-rplace">${(x.place ?? []).join(" › ")}</span><span class="press-rtitle">${hits(x.title, words)}</span>${
-      x.snippet ? html`<span class="press-rsum">${hits(x.snippet, words)}</span>` : x.summary ? html`<span class="press-rsum">${hits(x.summary, words)}</span>` : nothing}</span><span class="press-rby">${a ? markTpl(a.app) : nothing}${lname(x.author)}${t ? ` · ${t}` : ""}</span></a></li>`;
+      x.snippet ? html`<span class="press-rsum">${hits(x.snippet, words)}</span>` : x.summary ? html`<span class="press-rsum">${hits(x.summary, words)}</span>` : nothing}</span><span class="press-rby">${a ? markTpl(a.app) : nothing}${pname(x.author)}${t ? ` · ${t}` : ""}</span></a></li>`;
   };
   const groups = (found?.results ?? []).map((/** @type {any} */ g) => html`<section class="press-rday"><h3 class="press-rdayh">${g.label}${g.date === found.today ? ` · ${FWORDS.today}` : ""} <span class="press-rdayn">${g.count}</span></h3><ul class="press-rlist">${g.results.map(result)}</ul></section>`);
   const more = found?.more ? html`<div class="press-more"><span>${FWORDS.more(found.more)}</span><button class="or-act main" type="button" data-pmore>${FWORDS.show}</button></div>` : nothing;

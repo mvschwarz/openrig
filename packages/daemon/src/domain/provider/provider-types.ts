@@ -341,6 +341,25 @@ export interface UsageWindowRow {
   expectation?: { expectedFullSince: string; note: string };
 }
 
+/** #5203: a Codex bucket's credit and spend-control facts exactly as `account/rateLimits/read` reported them (Codex
+ *  0.163.0's RateLimitSnapshot). Each value is null when it wasn't reported (absent, null, or not of the schema's type):
+ *  never false. `balance` is the reported string, uninterpreted. */
+export interface CodexReportedFacts {
+  credits: { hasCredits: boolean | null; unlimited: boolean | null; balance: string | null } | null;
+  spendControlReached: boolean | null;
+}
+
+/** #5203: the reported facts of this row's reading, tied to its identity (account, limit) and its read time, with the
+ *  same freshness rule as the windows. `creditAvailability` comes only from a reported `hasCredits` on a fresh reading;
+ *  otherwise it is unknown. It says nothing about whether a request used credits or whether a seat can run. */
+export interface CodexCreditsFact extends CodexReportedFacts {
+  observedAt: string;
+  freshness: "fresh" | "stale" | "unavailable";
+  freshnessReason?: string;
+  creditAvailability: "available" | "unavailable" | "unknown";
+  availabilityReason?: string;
+}
+
 /** Slice 01: whether an account's sign-in is usable, read only from the evidence a refresh already holds, apart
  *  from usage. `unknown` is neither usable nor unusable, and nothing decides on it. Ages from `at`; a daemon restart
  *  forgets it, as it forgets the refresh outcome. */
@@ -370,6 +389,9 @@ export interface ProviderUsageAllowance {
   windows: UsageWindowRow[];
   /** The bucket's provider-reported limit evidence (Codex `rateLimitReachedType`), shown once. */
   limitEvidence: string | null;
+  /** Codex (#5203): the bucket's reported credit and spend-control facts. Absent on Claude rows, on rows with no
+   *  reading, and from an older daemon. */
+  codexCredits?: CodexCreditsFact;
   /** False when this row came from an earlier read than the latest one (kept; the latest read didn't match it;
    *  its windows read stale: a later read exists). */
   latestFromSource: boolean;

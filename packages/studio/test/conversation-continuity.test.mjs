@@ -17,7 +17,7 @@ test("an agent with no conversation yet: the line, and where this Studio sends, 
   assert.match(fn, /status\.textContent = FIRST\.unknown\(a\.name\); box\.addEventListener\("input", \(\) => \{ btn\.disabled = false; \}, \{ once: true \}\); return;/, "a maybe keeps the words, Send off until edited");
   assert.match(fn, /capabilities\?\.conversation\) \{ ctx\.go\(location\.pathname \+ location\.search, \{ replace: true \}\); return; \}/, "the full Conversation takes over once recorded");
   assert.equal(FIRST.unknown("lead"), "We couldn't confirm it was sent. Check lead's terminal before sending again.");
-  assert.match(CONV_WHY.pending("lead"), /^No conversation yet\./);
+  assert.match(CONV_WHY.pending({ name: "lead" }), /^No conversation yet\./);
 });
 
 test("Restart promises nothing before Core answers; the same conversation only on Core's 'resumed'", () => {

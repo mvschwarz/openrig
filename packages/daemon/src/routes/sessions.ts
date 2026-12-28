@@ -11,6 +11,7 @@ import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { NATIVE_SESSIONS_PAGE, nativeSessionsForNode, nativeSessionRecord } from "../domain/native-session-history.js";
+import { readSeatContext } from "../domain/seat-context.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { NodeLauncher } from "../domain/node-launcher.js";
@@ -49,6 +50,7 @@ import { isCommunityHarnessRuntime } from "../domain/built-in-runtimes.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
+import { nativeIdFromLine } from "../domain/native-record-identity.js";
 
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
@@ -282,6 +284,19 @@ nodesRoutes.get("/:logicalId/native-sessions", (c) => {
   return c.json({ nodeId: node.id, ...page });
 });
 
+// GET /api/rigs/:rigId/nodes/:logicalId/context
+// What this seat was told, in the order it meets it, each piece with where it came from (seat-context.ts). Read-only:
+// the launch record, the seat's guidance file as it is now, its skills and the pointers it is told to run.
+nodesRoutes.get("/:logicalId/context", (c) => {
+  const rigId = c.req.param("rigId")!;
+  const logicalId = c.req.param("logicalId")!;
+  const deps = getDeps(c);
+  if (!deps.rigRepo.getRig(rigId)) return c.json({ error: `Rig "${rigId}" not found. List rigs with: rig ps` }, 404);
+  const context = readSeatContext(deps.rigRepo.db, rigId, logicalId);
+  if (!context) return c.json({ error: `Node "${logicalId}" not found in rig "${rigId}". Check node IDs with: rig ps --nodes` }, 404);
+  return c.json(context);
+});
+
 nodesRoutes.get("/:logicalId", async (c) => {
   const rigId = c.req.param("rigId")!;
   const logicalId = c.req.param("logicalId")!;
@@ -411,7 +426,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
+    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }
@@ -495,7 +510,7 @@ nodesRoutes.post("/launch-subset", async (c) => {
   }
   const result = body.plan === true
     ? restoreOrchestrator.planNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, nonTargetMode: body.nonTargetMode })
-    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, namedSeats: true, ...(await resumeLaunchOpts(c)) });
   if (!result.ok) {
     return c.json({ ...result, ...ambiguity }, narrowLaunchErrorStatus(result.code));
   }
@@ -1092,13 +1107,9 @@ function serveNativeRecord(c: Context, o: {
         pending += chunk.subarray(0, n).toString("utf8"); offset += n;
         for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
           const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
-          let row;
-          try { row = JSON.parse(line); } catch { /* explicit no-answer below */ }
-          if (o.runtime === "codex") {
-            nativeId = row?.type === "session_meta" && typeof row.payload?.id === "string" ? row.payload.id : "";
-            break;
-          }
-          if (typeof row?.sessionId === "string") { nativeId = row.sessionId; break; }
+          // The one identity rule (native-record-identity.ts), shared with the overhead read.
+          nativeId = nativeIdFromLine(line, o.runtime);
+          if (nativeId !== undefined) break;
         }
       }
       if (nativeId !== o.sessionId) {

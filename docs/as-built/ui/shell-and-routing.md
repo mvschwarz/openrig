@@ -10,8 +10,8 @@ applies-when: |
   mounts, or how the shared detail drawer and event consumption work.
 siblings: [topology.md, project-and-for-you.md, library-specs-and-design-system.md]
 prerequisite-reads: [../README.md]
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: d4dd47ed506966bbea252753e1039dbd66223540
+last-updated: 2026-12-25
 ---
 
 # UI Shell, Routing, Drawer System
@@ -21,20 +21,31 @@ operator surface. Brand/visual rules live in `docs/DESIGN.md` (pointer from
 `library-specs-and-design-system.md`); this module is how the shell is
 assembled and what routes it mounts.
 
-> Verified against source at `e8f0ab34`; package version 0.6.7. UI
-> footprint is **304** source files (`packages/ui/src`, `.ts`+`.tsx`,
-> non-test; 235 at the previous stamp `7eaf524c`). The web UI is in
+> Verified against source at `d4dd47ed`; package version 0.7.1. UI
+> footprint is **312** source files (`packages/ui/src`, `.ts`+`.tsx`,
+> non-test; 304 at the previous stamp `e8f0ab34`). The web UI is in
 > maintenance mode (`docs/reference/developing.md`).
+>
+> Since 0.8.0 this package is the **classic UI**. When Studio (`packages/studio`) is packaged, the
+> daemon's address opens Studio; when it isn't (a source checkout, say), other pages on the daemon's
+> address redirect to the same page under `/classic/` (`packages/daemon/src/server.ts:1205`–`1206`).
+> The classic UI is served under `/classic/` only to a request whose TCP peer is loopback and that
+> carries no forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`,
+> `X-Forwarded-Proto`, `X-Real-IP` or `Via`; `fromThisComputer`,
+> `packages/daemon/src/routes/require-sender-identity.ts:307`–`311`). A proxy or tunnel on the daemon's
+> computer that adds none, such as an SSH port forward, makes a request from elsewhere look local, and
+> the classic UI opens through it. The migration guide asks operators not to let other people reach the daemon that way
+> (`docs/reference/classic-ui-migration.md`, "It opens only on that computer"). `rig ui open --classic`
+> opens it.
 
 ## 1. Package shape
 
 UI package: `packages/ui`. Primary implementation areas:
 
 - `src/routes.tsx` — TanStack Router route tree.
-- `src/App.tsx`, `src/main.tsx` — app root (`ThemeProvider`, the
-  maintenance notice, the router).
-- `src/components/AppShell.tsx` — global shell: rail, Explorer, drawer,
-  preview stack.
+- `src/App.tsx`, `src/main.tsx` — app root (`ThemeProvider`, the router).
+- `src/components/AppShell.tsx` — global shell: maintenance notice, rail,
+  Explorer, drawer, preview stack.
 - `src/components/ui/` — reusable vellum + base UI primitives.
 - `src/components/graphics/RuntimeMark.tsx` — runtime/tool/actor marks.
 - `src/components/topology/` — graph/table/terminal topology surfaces.
@@ -50,9 +61,10 @@ UI package: `packages/ui`. Primary implementation areas:
 ## 2. Shell model
 
 The root route wraps `AppShell` in `QueryClientProvider` and
-`DaemonHealthProvider` (`routes.tsx:80-90`). Above the router, `App.tsx`
-renders a dismissible `UiMaintenanceNotice` (localStorage key
-`openrig.uiMaintenanceNoticeDismissed`); `main.tsx` mounts `ThemeProvider`.
+`DaemonHealthProvider` (`routes.tsx:81-91`). `main.tsx` mounts
+`ThemeProvider` around `App`, which renders the router. `AppShell` renders a
+dismissible `UiMaintenanceNotice` (`components/UiMaintenanceNotice.tsx`;
+localStorage key `openrig.uiMaintenanceNoticeDismissed`) above the top bar.
 
 `AppShell.tsx` lays a 48px icon rail + a route-aware Explorer sidebar +
 center workspace + shared right drawer + preview stack + topology overlay
@@ -80,9 +92,11 @@ rather than acting as a generic file browser.
 ## 3. Route model
 
 > The route table below is derived from `packages/ui/src/routes.tsx` at
-> `e8f0ab34` (605 lines). Each line number is the route's
+> `d4dd47ed` (606 lines). The router is created with `basepath: APP_BASE`
+> (`routes.tsx:600`, from `lib/app-path.ts`), so in a browser every path below
+> is under `/classic/` (for example `/classic/topology`). Each line number is the route's
 > `createRoute(` line. The exported route tree is assembled at
-> `routes.tsx:539` (`export const routeTree = rootRoute.addChildren([`);
+> `routes.tsx:540` (`export const routeTree = rootRoute.addChildren([`);
 > it holds 54 routes.
 >
 > `/mission-control` and `/progress` are **redirect stubs**, not
@@ -94,29 +108,29 @@ rather than acting as a generic file browser.
 
 | Path | Component | Notes |
 |---|---|---|
-| `/` | Dashboard (`indexRoute` `routes.tsx:96`) | rail destination |
-| `/topology` | host topology (`:106`) | + rig/pod/seat scopes (see `topology.md`) |
-| `/topology/rig/$rigId` | rig scope (`:112`) | |
-| `/topology/pod/$rigId/$podName` | pod scope (`:118`) | |
-| `/topology/seat/$rigId/$logicalId` | seat scope (`:124`) | live node details |
-| `/for-you` | attention feed (`:130`) | rail destination |
-| `/project` | workspace project scope (`:136`) | rail destination |
-| `/project/mission/$missionId` | mission scope (`:142`) | |
-| `/project/slice/$sliceId` | slice scope (`:148`) | |
-| `/specs` | Library (`:202`) | rail destination |
-| `/specs/applications` | applications section (`:208`) | |
-| `/specs/skills` | skills index (`:216`) | |
-| `/specs/skills/$skillToken` | skill viewer (`:222`) | defaults to `SKILL.md` |
-| `/specs/skills/$skillToken/file/$fileToken` | skill file viewer (`:231`) | |
-| `/specs/plugins` | plugins index (`:242`) | 0.3.1 (see `library-specs…`) |
-| `/plugins/$pluginId` | plugin detail (`:257`) | 0.3.1 |
-| `/specs/$specKind/$specName` | generic spec → library redirect (`:269`) | |
-| `/files` | Files workspace (`:248`) | |
-| `/settings` | settings center (`:278`) | rail destination |
-| `/settings/policies` | Policies (`:288`) | Claude-compaction form |
-| `/settings/log` | Log (`:293`) | 4-item Settings explorer |
-| `/settings/status` | Status (`:298`) | |
-| `/search` | audit/history view (`:304`) | |
+| `/` | Dashboard (`indexRoute` `routes.tsx:97`) | rail destination |
+| `/topology` | host topology (`:107`) | + rig/pod/seat scopes (see `topology.md`) |
+| `/topology/rig/$rigId` | rig scope (`:113`) | |
+| `/topology/pod/$rigId/$podName` | pod scope (`:119`) | |
+| `/topology/seat/$rigId/$logicalId` | seat scope (`:125`) | live node details |
+| `/for-you` | attention feed (`:131`) | rail destination |
+| `/project` | workspace project scope (`:137`) | rail destination |
+| `/project/mission/$missionId` | mission scope (`:143`) | |
+| `/project/slice/$sliceId` | slice scope (`:149`) | |
+| `/specs` | Library (`:203`) | rail destination |
+| `/specs/applications` | applications section (`:209`) | |
+| `/specs/skills` | skills index (`:217`) | |
+| `/specs/skills/$skillToken` | skill viewer (`:223`) | defaults to `SKILL.md` |
+| `/specs/skills/$skillToken/file/$fileToken` | skill file viewer (`:232`) | |
+| `/specs/plugins` | plugins index (`:243`) | 0.3.1 (see `library-specs…`) |
+| `/plugins/$pluginId` | plugin detail (`:258`) | 0.3.1 |
+| `/specs/$specKind/$specName` | generic spec → library redirect (`:270`) | |
+| `/files` | Files workspace (`:249`) | |
+| `/settings` | settings center (`:279`) | rail destination |
+| `/settings/policies` | Policies (`:289`) | Claude-compaction form |
+| `/settings/log` | Log (`:294`) | 4-item Settings explorer |
+| `/settings/status` | Status (`:299`) | |
+| `/search` | audit/history view (`:305`) | |
 
 ### Zoom-addressed routes (no rail entry)
 
@@ -124,30 +138,30 @@ Reached from other views and deep links, deliberately not on the rail:
 
 | Path | Component | Notes |
 |---|---|---|
-| `/agents` | `RigAgentsPage` (`:159`) | rig review altitude; separate from legacy `/agents/validate` |
-| `/fleet` | `FleetPage` (`:171`) | fleet attention altitude above host |
-| `/workflows` | `WorkflowsPage` (`:181`) | |
-| `/workflow/instance/$instanceId` | `WorkflowInstancePage` (`:187`) | optional `?step=<id>` anchor |
+| `/agents` | `RigAgentsPage` (`:160`) | rig review altitude; separate from legacy `/agents/validate` |
+| `/fleet` | `FleetPage` (`:172`) | fleet attention altitude above host |
+| `/workflows` | `WorkflowsPage` (`:182`) | |
+| `/workflow/instance/$instanceId` | `WorkflowInstancePage` (`:188`) | optional `?step=<id>` anchor |
 
 ### Lab routes (design experiments)
 
-`/lab/project-graphics-preview` (`:310`), `/lab/card-previews` (`:318`),
-`/lab/vellum-lab` (`:328`), `/lab/vellum-bg/{a-large,b-small,c-allover}`
-(`:339`–`:349`). The vellum-lab + vellum-bg routes are the 0.3.1 vellum
+`/lab/project-graphics-preview` (`:311`), `/lab/card-previews` (`:319`),
+`/lab/vellum-lab` (`:329`), `/lab/vellum-bg/{a-large,b-small,c-allover}`
+(`:340`–`:350`). The vellum-lab + vellum-bg routes are the 0.3.1 vellum
 brand-system experiment surface (the `dashboard/vellum/*` system is 0.3.1).
 
 ### Legacy / compatibility routes
 
-`/rigs/$rigId` (`:374`), `/rigs/$rigId/nodes/$logicalId` (`:380`),
-`/import` (`:389`), `/packages`, `/packages/install`, `/packages/$packageId`
-(`:395`–`:407`), `/bootstrap` (`:413`), `/agents/validate` (`:419`),
-`/specs/rig` + `/specs/agent` review (`:428`/`:434`),
-`/specs/library/$entryId` (`:440`), `/discovery` + `/discovery/inventory`
-(`:451`/`:466`), `/bundles/inspect` + `/bundles/install` (`:472`/`:478`).
+`/rigs/$rigId` (`:375`), `/rigs/$rigId/nodes/$logicalId` (`:381`),
+`/import` (`:390`), `/packages`, `/packages/install`, `/packages/$packageId`
+(`:396`–`:408`), `/bootstrap` (`:414`), `/agents/validate` (`:420`),
+`/specs/rig` + `/specs/agent` review (`:429`/`:435`),
+`/specs/library/$entryId` (`:441`), `/discovery` + `/discovery/inventory`
+(`:452`/`:467`), `/bundles/inspect` + `/bundles/install` (`:473`/`:479`).
 
 ### Redirect stubs (deleted routes)
 
-`routes.tsx:488`–`:530` mount `<Navigate>` redirects for removed routes —
+`routes.tsx:489`–`:531` mount `<Navigate>` redirects for removed routes —
 NOT destination pages: `/context` → `/topology`; `/mission-control` →
 `/for-you` (For-You replaces it); `/slices` → `/project`; `/slices/$name` →
 `/project/slice/$sliceId` (with `sliceId` set to the name); `/progress` →
@@ -185,7 +199,10 @@ and rig event surfaces. That connection carries stored events only:
 `view.changed` is delivered on the live view streams (`/api/views/sse`) and
 is not stored, so it no longer appears in the activity feed, as a For You
 observation card or in the telemetry export (entries stored by older
-versions still replay until an events retention, a separate change, removes them). `useGlobalEvents` reports whether that connection
+versions still replay until the opt-in events retention removes them: `retention.events_days` is 0
+by default, which keeps every event; set to a positive number of days while `retention.enabled` is on
+(its default), the daily sweep deletes `view.changed` rows older than that; `pruneEvents` and
+`PRUNABLE_EVENT_TYPES` in `packages/daemon/src/domain/queue-retention.ts`). `useGlobalEvents` reports whether that connection
 is up and refetches review, slice and mission data on reconnect and on
 `proof.*` events. Reduced-motion preference is honoured for pulse/packet
 animation. (Daemon SSE surfaces: `/api/events`, `/api/stream/watch`,

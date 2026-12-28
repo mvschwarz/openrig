@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import nodePath from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
@@ -446,6 +447,144 @@ describe("rig ui disable-extension", () => {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     }
+  });
+
+  describe("rig ui install-app", () => {
+    async function withDaemon(answer: { status: number; body: unknown }, run: (port: number, seen: Array<{ path?: string; authorization?: string; body: unknown }>) => Promise<void>) {
+      const seen: Array<{ path?: string; authorization?: string; body: unknown }> = [];
+      const server = createServer((req, res) => {
+        let raw = "";
+        req.on("data", chunk => { raw += chunk; });
+        req.on("end", () => {
+          seen.push({ path: req.url, authorization: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
+          res.writeHead(answer.status, { "content-type": "application/json" });
+          res.end(JSON.stringify(answer.body));
+        });
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("fixture listener has no port");
+      const prior = process.exitCode;
+      try {
+        vi.stubEnv("OPENRIG_URL", `http://127.0.0.1:${address.port}`);
+        vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "synthetic-install-operator");
+        process.exitCode = undefined;
+        await run(address.port, seen);
+      } finally {
+        process.exitCode = prior;
+        vi.unstubAllEnvs();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    }
+    const runIn = async (port: number, args: string[]) => {
+      const program = new Command();
+      program.addCommand(uiCommand(runningDeps(port)));
+      return captureLogs(() => program.parseAsync(["node", "rig", "ui", "install-app", ...args]).then(() => undefined));
+    };
+
+    it("sends absolute folders with the operator bearer and says the app is in Apps", async () => {
+      await withDaemon({ status: 200, body: { id: "releases", name: "Releases", state: "active", output: "" } }, async (port, seen) => {
+        // Resolved first: on Windows the command resolves these to drive paths (the Windows job, review round on the PR).
+        const provider = nodePath.resolve("/abs/releases-provider"), release = nodePath.resolve("/abs/releases");
+        const logs = await runIn(port, ["apps/releases", "--provider", provider]);
+        expect(seen).toEqual([{ path: "/api/studio/apps/install", authorization: "Bearer synthetic-install-operator",
+          body: { source: nodePath.resolve("apps/releases"), provider } }]);
+        expect(logs).toContain("Releases is in Studio's Apps.");
+        expect(process.exitCode).not.toBe(1);
+        await runIn(port, [release, "--replace"]);
+        expect(seen[1]?.body).toEqual({ source: release, replace: true });
+      });
+    });
+
+    it("a failed start: says why and to add it again with --replace, and exits 1; --json prints the report", async () => {
+      const report = { id: "releases", name: "Releases", state: "failed", error: "provider import failed", missing: ["ffmpeg"], output: "" };
+      await withDaemon({ status: 200, body: report }, async port => {
+        const logs = await runIn(port, ["/abs/releases"]);
+        expect(logs.join("\n")).toContain("Releases was added but didn't start: provider import failed (missing: ffmpeg)");
+        expect(logs.join("\n")).toContain("Fix it and add it again with --replace.");
+        // Not disable-extension: that recovery archives an override and leaves the id enabled, so a custom app reads "missing".
+        expect(logs.join("\n")).not.toContain("disable-extension");
+        expect(process.exitCode).toBe(1);
+        process.exitCode = undefined;
+        expect(await runIn(port, ["/abs/releases", "--json"])).toContain(JSON.stringify(report));
+      });
+    });
+
+    it("a refusal: prints the installer's words and exits 1", async () => {
+      await withDaemon({ status: 422, body: { error: "app_refused", message: "app.json: entry \"dist/app.js\" does not exist" } }, async port => {
+        const logs = await runIn(port, ["/abs/releases"]);
+        expect(logs).toContain("app.json: entry \"dist/app.js\" does not exist");
+        expect(process.exitCode).toBe(1);
+        // --json: the refusal is one JSON line, so an agent parsing the answer gets one.
+        process.exitCode = undefined;
+        const json = await runIn(port, ["/abs/releases", "--json"]);
+        expect(json.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)).toContainEqual(
+          { state: "refused", status: 422, error: "app_refused", message: "app.json: entry \"dist/app.js\" does not exist" });
+        expect(process.exitCode).toBe(1);
+      });
+    });
+
+
+    it("an app copied but not enabled is 'partial' under --json, never 'refused', with the daemon's code and words", async () => {
+      const words = "The app was installed but could not be enabled. Resolve the settings error, then add it again with --replace.";
+      await withDaemon({ status: 409, body: { error: "app_partly_added", message: words } }, async port => {
+        const json = (await runIn(port, [nodePath.resolve("/abs/releases"), "--json"])).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+        expect(json).toContainEqual({ state: "partial", status: 409, error: "app_partly_added", message: words });
+        expect(process.exitCode).toBe(1);
+      });
+    });
+
+    it("an installer stopped partway is never 'refused' under --json: it says unknown, with the daemon's code and words", async () => {
+      const words = "The installer was stopped after 120 seconds before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.";
+      await withDaemon({ status: 500, body: { error: "installer_stopped", message: words } }, async port => {
+        const logs = await runIn(port, [nodePath.resolve("/abs/releases")]);
+        expect(logs).toContain(words);
+        expect(process.exitCode).toBe(1);
+        process.exitCode = undefined;
+        const json = (await runIn(port, [nodePath.resolve("/abs/releases"), "--json"])).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+        expect(json).toContainEqual({ state: "unknown", status: 500, error: "installer_stopped", message: words });
+        expect(process.exitCode).toBe(1);
+      });
+    });
+    const parsed = (lines: string[]) => lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+
+    it("--json with the daemon stopped: the shared not-running error as JSON, exit 1", async () => {
+      const program = new Command();
+      // Stopped: no state file and nothing answers on the port.
+      program.addCommand(uiCommand({ ...runningDeps(1), lifecycleDeps: mockLifecycleDeps({ fetch: vi.fn(async () => { throw new Error("connect ECONNREFUSED"); }) }) }));
+      const prior = process.exitCode;
+      try {
+        process.exitCode = undefined;
+        const out = parsed(await captureLogs(() => program.parseAsync(["node", "rig", "ui", "install-app", "/abs/releases", "--json"])));
+        expect(out).toHaveLength(1);
+        expect(out[0]).toMatchObject({ ok: false, error: { code: "daemon_not_running", outcome: "not_delivered" } });
+        expect(process.exitCode).toBe(1);
+      } finally { process.exitCode = prior; }
+    });
+
+    it("--json when the connection drops mid-request: the shared transport error (it may have been added), never 'refused'", async () => {
+      const server = createServer((req) => { req.socket.destroy(); });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("fixture listener has no port");
+      const prior = process.exitCode;
+      try {
+        vi.stubEnv("OPENRIG_URL", `http://127.0.0.1:${address.port}`);
+        vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "synthetic-install-operator");
+        process.exitCode = undefined;
+        const out = parsed(await runIn(address.port, ["/abs/releases", "--json"]));
+        expect(out).toHaveLength(1);
+        expect(out[0]).toMatchObject({ ok: false });
+        expect(out[0].state).toBeUndefined();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = prior;
+        vi.unstubAllEnvs();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    });
   });
 
   // Studio first: a daemon that serves Studio gets no word about the older web UI.

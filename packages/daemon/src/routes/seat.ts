@@ -1,7 +1,7 @@
 import { RunnerChannel } from "../domain/runner-channel.js";
 import { parseSessionName } from "../domain/session-name.js";
 import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
-import { OutboxHandler, heldMessagesNotice } from "../domain/outbox-handler.js";
+import { OutboxHandler, heldMessagesNotice, standingWithheldPaste } from "../domain/outbox-handler.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
@@ -198,10 +198,12 @@ seatRoutes.get("/held-messages/:seatRef", c => {
       return c.json({ entry, ...(delivery ? { delivery } : {}), ...(coalesced.length > 0 ? { coalesced: { count: coalesced.length, outboxIds: coalesced } } : {}) });
     }
     const page = outbox.heldForNode(target.nodeId, Number(c.req.query("limit") ?? 100), Number(c.req.query("offset") ?? 0));
+    // Not a held message, but what holds them: OpenRig's own paste still in the seat's input with its Enter withheld.
+    const withheld = standingWithheldPaste(guard.db, target.nodeId, [target.session, c.req.param("seatRef")], target);
     return c.json({ ...page, items: page.items.map(entry => {
       const delivery = guarded?.lookup(entry.outboxId);
       return delivery ? { ...entry, delivery } : entry;
-    }) });
+    }), ...(withheld ? { inputHolds: withheld.notice } : {}) });
   } catch (error) { return c.json({ error: (error as Error).message }, 400); }
 });
 
@@ -622,7 +624,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
     || code === "plan_required" || code === "missing_env" || code === "invalid_env") return 400;
   if (code === "seat_not_found") return 404;
-  if (code === "tmux_probe_failed") return 502;
+  if (code === "tmux_probe_failed" || code === "scope_stop_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
@@ -630,7 +632,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed"
     || code === "env_unavailable") return 500;
   // seat_ambiguous / session_live / session_not_live / no_session / claimed_session /
-  // nothing_to_clean — state conflicts, not client syntax errors.
+  // nothing_to_clean / env_expectation_conflict — state conflicts, not client syntax errors.
   return 409;
 }
 
@@ -851,7 +853,9 @@ seatRoutes.post("/set-statusline-throttle/node/:nodeId", setStatuslineThrottleHa
 
 // #4273: save KEY=VALUE assignments in (and remove names from) one seat's launch environment for its next launch.
 // A distinct route fails closed against daemons without it.
-const setEnvHandler = async (c: Context) => {
+// #5036: the compare-and-set expectations live on their own /set-env-cas route, so a daemon older than the feature
+// answers 404 instead of silently applying a conditional write unconditionally.
+const setEnvHandler = async (c: Context, mode: { cas: boolean }) => {
   const parsed: unknown = await c.req.json().catch(() => ({}));
   const body: Record<string, unknown> = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
     ? parsed as Record<string, unknown> : {};
@@ -859,19 +863,28 @@ const setEnvHandler = async (c: Context) => {
     value === undefined ? [] : Array.isArray(value) && value.every(entry => typeof entry === "string") ? value : null;
   const assignments = list(body["set"]);
   const unset = list(body["unset"]);
-  if (!assignments || !unset) return c.json({ ok: false, code: "invalid_env", message: "set and unset must be lists of strings." }, 400);
+  const expect = list(body["expect"]);
+  const expectAbsent = list(body["expectAbsent"]);
+  if (!assignments || !unset || !expect || !expectAbsent) return c.json({ ok: false, code: "invalid_env", message: "set, unset, expect and expectAbsent must be lists of strings." }, 400);
+  if (!mode.cas && (body["expect"] !== undefined || body["expectAbsent"] !== undefined)) {
+    // why: never let a conditional payload fall through the unconditional endpoint on a daemon that knows nothing of CAS
+    return c.json({ ok: false, code: "invalid_expectation", message: "Compare-and-set expectations require the /set-env-cas endpoint; this /set-env endpoint applies writes unconditionally." }, 400);
+  }
   const result = await seatLifecycleService(c).setEnv({
     ...settingTarget(c),
     assignments,
     unset,
+    ...(mode.cas ? { expect, expectAbsent } : {}),
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: transportSenderSession(c) ?? (typeof body["operator"] === "string" ? body["operator"] : null),
   });
   if (result.ok) return c.json(result);
   return c.json(result, seatLifecycleStatus(result.code));
 };
-seatRoutes.post("/set-env/:seatRef", setEnvHandler);
-seatRoutes.post("/set-env/node/:nodeId", setEnvHandler);
+seatRoutes.post("/set-env/:seatRef", c => setEnvHandler(c, { cas: false }));
+seatRoutes.post("/set-env/node/:nodeId", c => setEnvHandler(c, { cas: false }));
+seatRoutes.post("/set-env-cas/:seatRef", c => setEnvHandler(c, { cas: true }));
+seatRoutes.post("/set-env-cas/node/:nodeId", c => setEnvHandler(c, { cas: true }));
 
 // Choose (or, with clear: true, remove) the registered person who answers this seat's runner permission requests.
 // Audited; like set-permissions, the actor is required.
@@ -1070,6 +1083,7 @@ seatRoutes.post("/stop/:seatRef", async (c) => {
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator,
+    ...(body["stopScopes"] === true ? { stopScopes: true } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, "expected") ? { expected: body["expected"] } : {}),
   });
   if (result.ok) return c.json(result);
