@@ -66,7 +66,9 @@ rig queue block <their row> --on <question id> --wake-after 4h
 ```
 
 Then tell the person it's waiting (`--human-intent update --reply-to <their row>`). A request that came over the network
-(its body names the network hub) has no notice route: the person sees nothing until you close the row, so don't close it early.
+(its body names the network hub) is different: its requester gets the request's progress (queued, picked up, closed, a
+wait on a question to them, or an outcome that isn't known) and your answer when you close it. This approval to your
+owner, and any notes you add to their row, aren't forwarded to them, so don't close the row early.
 
 When the owner answers, their choice comes back to you. On **Approve**, send those exact words: to an `@external`
 address, the update command above, then close their row; for a network request,
