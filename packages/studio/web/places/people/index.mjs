@@ -28,6 +28,10 @@ export function addMeTpl({ suggest, adding, line }) {
     <button class="or-btn primary" type="submit" ?disabled=${adding} aria-busy=${adding ? "true" : nothing}>${adding ? ADD_ME_WORDS.adding : ADD_ME_WORDS.button}</button>
     ${line ? html`<p class="or-notice bad" role="status" data-add-me-said>${line}</p>` : nothing}</form>`;
 }
+/** A removal refused because the person isn't here any more (the host's 404: someone removed them first), so the list is out of date.
+ *  @param {any} r the host's answer */
+export const goneAlready = (r) => r?.ok === false && r.status === 404;
+
 export const PWORDS = Object.freeze({
   title: "People", all: "All people", find: "Find a person", noMatch: "No one matches.",
   lede: (/** @type {string} */ network) => `Everyone in ${network || "your network"} can ask any connected agent for help. People bring their own agents.`,
@@ -292,7 +296,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const id = yes.getAttribute("data-person-remove-yes"); rm.asking = null; rm.busy = id; rm.line = ""; draw();
       const r = await Promise.resolve(ctx.api("/api/studio/people/remove", { method: "POST", body: { person: id } })).catch(() => null);
       rm.busy = null;
-      if (!r || r.ok === false) { rm.line = typeof r?.why === "string" && r.why ? r.why : PWORDS.removeFailed; rm.bad = true; draw(); focus("[data-person-removed]"); return; }
+      if (!r || r.ok === false) {
+        rm.line = typeof r?.why === "string" && r.why ? r.why : PWORDS.removeFailed; rm.bad = true;
+        // Already gone (another tab or person removed them first): People reads again, so the list stops showing them.
+        if (goneAlready(r)) { d.again(); await refresh(); globalThis.document?.dispatchEvent(new Event(PEOPLE_FRESH)); } else draw();
+        focus("[data-person-removed]"); return;
+      }
       rm.line = typeof r.said === "string" ? r.said : ""; rm.bad = false;
       // Removed: People reads again, and the shell re-reads who's viewing.
       globalThis.document?.dispatchEvent(new Event("studio-person-changed"));

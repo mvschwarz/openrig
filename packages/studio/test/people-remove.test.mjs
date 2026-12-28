@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHost, attachHost } from "../server/host.mjs";
 import { REMOVE_WORDS, removeRefusal, refusalText, refusalError, configuredCustomer, recordRemoval, removedIds } from "../server/remove-person.mjs";
-import { machineList, peopleTpl, PWORDS } from "../web/places/people/index.mjs";
+import { machineList, peopleTpl, PWORDS, goneAlready } from "../web/places/people/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
 /** A host over Core's people (`humans`), with the removeHuman stand-in (`refuse`: what Core says instead of removing). */
@@ -232,4 +232,16 @@ test("the page: each Remove names whom, Keep them comes first, the confirm is it
   assert.match(rows[2], /data-person-remove-yes="sam"[^>]*aria-label="Remove Sam Okafor"/);
   assert.match(toHtml(machineList(people, "rosa", "", { asking: null, busy: "sam" })), /data-person-remove="rosa"[^>]*disabled/, "one removal at a time");
   assert.match(toHtml(peopleTpl({ network: "", invite: "", people, remove: { asking: null, busy: null, line: "Removed Sam Okafor.", bad: false } })), /role="status" tabindex="-1" data-person-removed>/);
+});
+
+test("a person someone else already removed: the refusal is said, and People reads the list again so they stop showing", async (t) => {
+  const h = await host(t, { humans: two() });
+  const first = await h.remove("sam"), second = await h.remove("sam");
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 404, "the second tab's Remove: already gone");
+  assert.equal(goneAlready({ ok: false, status: second.status, why: second.body.why }), true, "the page's answer for it, as api() gives it");
+  assert.equal(goneAlready({ ok: false, status: 409, why: "open work" }), false, "a refusal for open work leaves the list as it is");
+  assert.equal(goneAlready({ ok: false, status: 0 }), false, "no answer: nothing is known");
+  const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(goneAlready\(r\)\) \{ d\.again\(\); await refresh\(\);/, "a stale list is read again, not only redrawn");
 });
