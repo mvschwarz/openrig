@@ -354,7 +354,7 @@ upRoutes.post("/", async (c) => {
 
   // Concurrency lock
   if (!bootstrapOrchestrator.tryAcquire(sourceRef)) {
-    return c.json({ error: "Already in progress for this source", code: "conflict" }, 409);
+    return c.json({ error: `Already in progress for this source: another rig up of ${sourceRef} is still running on this daemon, so this one started nothing. Wait for it to finish (rig ps shows its rig), then retry only if you still need to.`, code: "conflict" }, 409);
   }
 
   try {
