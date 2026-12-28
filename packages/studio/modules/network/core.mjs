@@ -14,7 +14,8 @@
 // seats), so they're never read from here.
 import crypto from "node:crypto";
 import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
-import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
+import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";
+import { splitRosterName } from "../../web/places/agents/names.mjs";   // a hub label's name, without whose it is   // the kernel's members by their names (Advisor, Operator)
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
 // name and its machine's id, e.g. advisor-lead@kernel@host-1a2b3c4d; a chat's is the hub's, e.g. ada@chats@claude). The same address with
@@ -79,7 +80,10 @@ const kernelNetName = (s, label, own = false) => {
   const session = String(s?.session ?? ""), k = kernelNameOf(session);
   if (!k) return null;
   const [seat, rig, location = ""] = session.split("@");
-  if (label && ![seat, seat.replace("-", "."), `${seat}@${rig}`, session, ...KERNEL_NAMES].includes(label)) return label;
+  // The network's label, without whose it is (that's read from the label itself): a real name is that name; only its seat or kernel name
+  // is no name. What this returns is shown whole (listedName), so a label's suffix never rides along.
+  const named = label ? splitRosterName(label).name || label : "";
+  if (named && ![seat, seat.replace("-", "."), `${seat}@${rig}`, session, ...KERNEL_NAMES].includes(named)) return named;
   if (own) return k;
   const machine = text(s?.runsOn?.machine, 80), place = (machine && !ID_ONLY.test(machine) && !machine.includes("@") ? machine : "") || location;
   return place ? `${k} · ${place}` : k;

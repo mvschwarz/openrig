@@ -10,7 +10,7 @@ import { markdown, limited } from "../../shell/markdown.mjs";
 // One template layer (shell/tpl.mjs: lit-html, escaping by default; keyed rows update in place).
 import { html, render, nothing, repeat, trusted, mount, appIcon } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
-import { splitRosterName, isTeamLeadLabel } from "./names.mjs";
+import { splitRosterName, isTeamLeadLabel, listedName } from "./names.mjs";
 import { kernelNameOf } from "./kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, parseMachineAgent, hhmm } from "./machines.mjs";
 // The tree, Cards | Table | Graph and a location's page. The old Wall and Everything views became Cards and Table there.
@@ -174,7 +174,7 @@ function leadNetworkWords(ab) {
 
 // A network agent's name without the network's label suffix, wherever it shows.
 // A kernel row's name is Studio's own ("<Name> · <its machine>"), kept whole: its machine part is another person's text, never a label.
-export const netName = (a) => (kernelRow(a) ? String(a?.name ?? "") : splitRosterName(a?.name ?? "").name || String(a?.name ?? ""));
+export const netName = (a) => listedName(a?.name, a?.address);
 // Whose it is: the structured owner first, then the network's label suffix, else null ("Not known"). Never the agent's own name.
 export function netWhose(a) {
   if (a?.owner?.role === "shared") return "The network's shared agent";

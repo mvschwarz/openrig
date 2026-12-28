@@ -1186,3 +1186,33 @@ test("the composer's line for any other sender is 0.8.4's: a lead, a renamed lea
   assert.equal(sentAsLine("bench-answer", "workshop-lead", LEAD_LOCAL, "Bench"), "bench-answer sees this from workshop-lead, your team's lead agent.", "no seat: as before");
   assert.equal(sentAsLine("bench-answer", "daemon", null, "Bench", false, "daemon@kernel@host-abcd1234"), "bench-answer sees this from daemon.", "OpenRig's own sender is no kernel member");
 });
+
+// #5330: a kernel row's generated name is kept whole on the server too, in Work's titles and the sent list.
+test("a kernel agent's generated name stays whole in Work's titles and the sent list, on the server as on the page; another agent's label is still cut (#5330)", async (t) => {
+  const { listedName } = await import("../web/places/agents/names.mjs");
+  const KOP = "operator-agent@kernel@host-4c5d6e7f", PAT = "pat-codex@chats@codex", CON_K = "con_opacme1", CON_P = "con_patcdx1";
+  const team = teamOf([entry(KOP, "operator-agent", { connection: CON_K, runsOn: { machine: "Acme's OpenRig team lead (acme)" } }),
+    entry(PAT, "pat-codex (Pat's agent, invited)", { connection: CON_P })]);
+  const rows = [peerRow("qitem-20261228160000-aaaaaaaaaaaaaaaa", KOP, "To the kernel's Operator", CON_K), peerRow("qitem-20261228160100-bbbbbbbbbbbbbbbb", PAT, "To Pat's", CON_P)];
+  const whole = "Operator · Acme's OpenRig team lead (acme)";
+  assert.equal(listedName(whole, KOP), whole, "a kernel address: never parsed");
+  assert.equal(listedName("pat-codex (Pat's agent, invited)", PAT), "pat-codex");
+  assert.equal(listedName(whole, null), "acme", "no address: read as any label, as before");
+  const get = await serveCore(t, fakeCore({ team, rows }));
+  const sent = (await (await get("/api/studio/network/sent")).json()).sent.map((x) => x.agentName).sort();
+  assert.deepEqual(sent, [whole, "pat-codex"]);
+  // Work's titles name an agent through the host's netName: the same helper, by the row's address.
+  const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  assert.match(host, /const netName = \(session, connection\) => \{ try \{ const n = net\?\.nameFor\?\.\(session, connection\); return typeof n === "string" && n \? listedName\(n, session\) : null;/);
+});
+
+test("a kernel member whose network label is its seat with whose it is reads its generated name; a real label loses only its whose (#5330)", async () => {
+  const A = "advisor-lead@kernel@host-6a7b8c9d", O = "operator-agent@kernel@host-6a7b8c9d";
+  const team = teamOf([entry(A, "advisor-lead (the network owner's agent)", { connection: "con_adv6a7b", runsOn: { machine: "Back office" } }),
+    entry(O, "Night shift (Sam's agent, invited)", { connection: "con_op6a7b", runsOn: { machine: "Back office" } })]);
+  const n = createCoreNetwork({}, fakeCore({ team }).deps), r = await n.agents();
+  assert.deepEqual([A, O].map((x) => r.agents.find((a) => a.address === x)?.name), ["Advisor · Back office", "Night shift"]);
+  assert.deepEqual([A, O].map((x) => n.nameFor(x)), ["Advisor · Back office", "Night shift"]);
+  // Whose it is still comes from the label, never from the name.
+  assert.equal(r.agents.find((a) => a.address === A)?.label, "advisor-lead (the network owner's agent)");
+});

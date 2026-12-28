@@ -2,6 +2,7 @@
 // A network agent's name and whose it is, from the network roster's label.
 // Strict: only the roster's FIXED suffixes at the very end are recognised. Anything else keeps its whole text as the name and whose stays
 // null (never guessed). Shared by the page and the host (the host reads the lead's own listed name with it).
+import { kernelNameOf } from "./kernel-team.mjs";   // a kernel agent's name is Studio's own, never parsed
 const TEAM_LEAD = /^(.*\S)['’]s OpenRig team lead \(([^()\s]+)\)(?:; .*)?$/;
 export const isTeamLeadLabel = (text) => typeof text === "string" && TEAM_LEAD.test(text);
 /** @type {[RegExp, (m: RegExpExecArray) => string, number?][]} */
@@ -37,6 +38,13 @@ export function splitRosterName(text) {
  *  the one rig its agents run in, the last of Core's own fallbacks; else its id in home's registry, the name it was paired under. One rule
  *  for the Agents tree and the server's agent reads, so a machine has one name on every surface.
  *  @param {string | null | undefined} name Studio's name for it ("Unnamed machine" counts as none) @param {string} id @param {any[] | undefined} agents */
+/** A network agent's name as Studio shows it, by its address: a kernel agent's name is Studio's own ("<Name> · <its machine>", the network
+ *  module's kernelNetName), with another person's machine name in it, so it's kept whole; any other agent's loses the network's label suffix.
+ *  The one rule the page (netName, the agents tree) and the server (Work's titles, the sent list) name an agent by. */
+export const listedName = (name, address) => {
+  const n = typeof name === "string" ? name : name == null ? "" : String(name);
+  return kernelNameOf(String(address ?? "")) ? n : splitRosterName(n).name || n;
+};
 export function pairedNameOf(name, id, agents) {
   const n = String(name ?? "").trim();
   if (n && n !== "Unnamed machine") return n;
