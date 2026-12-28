@@ -7,9 +7,9 @@ import path from "node:path";
 
 export const REMOVE_WORDS = Object.freeze({
   remove: "Remove",
-  confirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Their questions stop coming here. To add them again, run rig gateway human add.`,
+  confirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Agents here can't reach them, and nothing they send gets through. Adding them back later means setting them up again with rig gateway human add.`,
   done: (/** @type {string} */ name) => `Removed ${name}.`,
-  unrecorded: (/** @type {string} */ name) => `Removed ${name}. This Studio couldn't note it in its history.`,
+  unrecorded: (/** @type {string} */ name) => `Removed ${name}, but this Studio couldn't add that to its history.`,
   busy: (/** @type {string} */ name) => `${name} still has questions or work open here, so they weren't removed. Close those first.`,
   unread: (/** @type {string} */ name) => `This machine's work couldn't be checked just now, so ${name} wasn't removed. Try again in a moment.`,
   unknown: "That person isn't on this machine now.",

@@ -44,7 +44,7 @@ export const PWORDS = Object.freeze({
   here: "On this machine", hereWhat: "The people who use this machine.", hereEmpty: "No one has been added to this machine yet.",
   // Remove a person this machine holds (anyone here; the host records who). The host's answer is the line after.
   remove: "Remove", removeYes: "Remove", removeNo: "Keep them", removing: "Removing…",
-  removeConfirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Their questions stop coming here. To add them again, run rig gateway human add.`,
+  removeConfirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Agents here can't reach them, and nothing they send gets through. Adding them back later means setting them up again with rig gateway human add.`,
   removeFailed: "That didn't work just now. Try again in a moment.",
   netLink: "See them on openrig.ai →",
   inNetwork: (/** @type {string} */ network) => `In ${network || "your network"}`,
