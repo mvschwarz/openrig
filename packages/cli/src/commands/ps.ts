@@ -11,7 +11,7 @@ import { DaemonClient, remoteDaemonClient, type DaemonResponse } from "../client
 import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps, type DaemonStatus, daemonStatusGuard, terminalsDegradedLine } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDaemon, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -33,11 +33,12 @@ interface PsEntry {
    *  or blocked qitem assigned. Sourced from queue_items; NEVER derived
    *  from tmux output. */
   hasWorkCount?: number;
-  status: "running" | "partial" | "stopped";
+  /** `not_answering`: a seat's tmux server doesn't answer (shown as "not answering"). */
+  status: "running" | "partial" | "stopped" | "not_answering";
   /** OPR.0.4.4.21 — additive: seats needing attention (lifecycle/startup
    *  attention, needs_input, held, startup error) folded daemon-side. */
   attentionCount?: number;
-  lifecycleState?: "running" | "recoverable" | "stopped" | "degraded" | "attention_required";
+  lifecycleState?: "running" | "recoverable" | "stopped" | "degraded" | "attention_required" | "not_answering";
   uptime: string | null;
   latestSnapshot: string | null;
   /** OPR.0.3.3.19 - ISO timestamp when archived, or null if active. Present
@@ -86,7 +87,7 @@ export interface NodeEntry {
   latestErrorStage?: string | null;
   // OPR.0.4.3.06 — challenge-verified orientation, distinct from startupStatus.
   oriented?: string;
-  lifecycleState?: "running" | "detached" | "recoverable" | "attention_required" | "unknown";
+  lifecycleState?: "running" | "detached" | "recoverable" | "attention_required" | "unknown" | "not_answering";
   tmuxAttachCommand: string | null;
   resumeCommand: string | null;
   resumeCommandLabel?: string | null;
@@ -699,11 +700,25 @@ function missingSessionGuidance(node: NodeEntry): string | null {
     : node.identityVerdict?.reason === "session_missing" ? "tmux session missing; restore or relaunch the seat" : null;
 }
 
+/** A recorded-running seat whose tmux server doesn't answer (the daemon's `not_answering` lifecycle): nothing can be
+ *  typed into it or read from it until it answers. Not known stopped. */
+function terminalNotAnswering(node: NodeEntry): boolean {
+  return !node.intentionallyStopped && (node.lifecycleState === "not_answering"
+    || (node.sessionStatus === "running" && node.identityVerdict?.reason === "tmux_not_answering"));
+}
+
+/** What a node cell narrower than "not answering" shows for such a seat. */
+const NOT_ANSWERING_CELL = "no answer";
+
+function notAnsweringLine(seat: string, node: NodeEntry): string {
+  return `Terminal (${seat}): not answering: recorded running, but its tmux server gave no answer at the last check (${node.identityVerdict?.observedAt ?? "time unknown"}). Nothing can be typed into it until it answers.`;
+}
+
 /** A recorded-running seat whose applicable identity check could not reach tmux: its liveness is
  *  unconfirmed, not known dead. Codex's mismatch verdict keeps its own attention path. */
 function livenessUnconfirmed(node: NodeEntry): boolean {
   return node.sessionStatus === "running" && !node.intentionallyStopped
-    && node.identityVerdict?.verdict === "tmux_unavailable";
+    && node.identityVerdict?.verdict === "tmux_unavailable" && !terminalNotAnswering(node);
 }
 
 function livenessLine(seat: string, node: NodeEntry): string {
@@ -1014,6 +1029,7 @@ function abbrevRigLifecycle(state: PsEntry["lifecycleState"] | undefined): strin
   if (state === "stopped") return "stp";
   if (state === "degraded") return "deg";
   if (state === "attention_required") return "att";
+  if (state === "not_answering") return "not answering";
   return "—";
 }
 
@@ -1026,6 +1042,7 @@ function abbrevNodeLifecycle(state: NodeEntry["lifecycleState"] | undefined): st
   if (state === "attention_required") return "att";
   // A seat attached from an outside program (rig attach): OpenRig can't see whether it runs.
   if (state === "unknown") return "unk";
+  if (state === "not_answering") return NOT_ANSWERING_CELL;
   return "—";
 }
 
@@ -1414,7 +1431,7 @@ Exit codes:
         e.activeCount !== undefined ? String(e.activeCount) : "—",
         e.hasWorkCount !== undefined ? String(e.hasWorkCount) : "—",
         e.attentionCount !== undefined ? (e.attentionCount > 0 ? `▲${e.attentionCount}` : "0") : "—",
-        e.status,
+        e.status === "not_answering" ? "not answering" : e.status,
         abbrevRigLifecycle(e.lifecycleState),
         e.uptime ?? "—",
         e.latestSnapshot ?? "—",
@@ -1428,6 +1445,10 @@ Exit codes:
         }
       } else {
         for (let i = 0; i < widths.length; i++) widths[i] = widths[i]! - RIG_COLUMN_SEPARATOR.length;
+      }
+      // STATUS and LIFECYCLE are never cut: "not answering" is wider than their usual values.
+      for (const i of [headers.indexOf("STATUS"), headers.indexOf("LIFECYCLE")]) {
+        for (const row of rows) widths[i] = Math.max(widths[i]!, stringWidth(row[i]!));
       }
       console.log(padRigRow(headers, widths));
       for (const row of rows) console.log(padRigRow(row, widths));
@@ -1674,7 +1695,7 @@ async function handleNodes(
       // With the daemon's attention flag set, a live question shows its own reason rather than a recorded error. Without
       // that flag (an older daemon), the order stays as it was, so a startup failure isn't hidden by a hook. The question's
       // reason is shown whole, as the activity reason always was: it's what a person reads to know what to answer.
-      const reason = missingSessionGuidance(n) ?? (n.needsAttention !== false || hasCurrentUsageLimit(n)
+      const reason = missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.needsAttention !== false || hasCurrentUsageLimit(n)
         ? (n.needsAttention === true && servesQuestion(n) ? questionReason(n) ?? "reason unavailable"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
           : n.agentActivity?.reason ?? "—")
@@ -1704,7 +1725,7 @@ async function handleNodes(
         n.canonicalSessionName ?? "—",
         n.runtime ?? "—",
         formatDeclaredModel(n.model),
-        n.sessionStatus ?? "—",
+        terminalNotAnswering(n) ? NOT_ANSWERING_CELL : n.sessionStatus ?? "—",
         n.startupStatus ?? "—",
         n.oriented ?? "—",
         abbrevNodeLifecycle(n.lifecycleState),
@@ -1713,7 +1734,7 @@ async function handleNodes(
         formatActivity(n),
         formatContextUsage(n.contextUsage),
         n.restoreOutcome,
-        missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
+        missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
           : n.inputHolds ? truncate(n.inputHolds, 30)
           : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
@@ -1769,6 +1790,7 @@ async function handleNodes(
   }
   await printConnectedAssistants(client, opts.rig, requestOptions);
   for (const n of humanList as NodeEntry[]) {
+    if (terminalNotAnswering(n)) console.log(notAnsweringLine(n.canonicalSessionName ?? n.logicalId, n));
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
     if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
     if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
@@ -2102,7 +2124,7 @@ async function runFanOutPs(
     return;
   }
 
-  const allHosts = registry.registry.hosts;
+  const allHosts = selectableHostEntries(registry.registry);
   let targetIds: string[];
   if (opts.hosts) {
     targetIds = opts.hosts.split(",").map((s) => s.trim()).filter(Boolean);
@@ -2126,13 +2148,18 @@ async function runFanOutPs(
     targetIds.map(async (id): Promise<FanOutHostResult> => {
       const host = allHosts.find((h) => h.id === id);
       if (!host) return { host: id, ok: false, failedStep: "remote-daemon-unreachable", error: `unknown host ${id}` };
-      if (host.transport !== "http") {
+      if (host.transport !== "http" && host.transport !== "reverse") {
         // R15-2 (shared contract): an SSH-declared host is a STRUCTURED
         // unsupported-transport status — never prose-only, never silently
         // thinner output.
         return { host: id, ok: false, failedStep: "unsupported-transport", error: `host ${id} uses transport ${host.transport}; HTTP fan-out requires transport: http` };
       }
-      const httpHost = host as HttpHostEntry;
+      let httpHost: HttpHostEntry;
+      try {
+        httpHost = host.transport === "reverse" ? reverseViaLocalDaemon(host) : host;
+      } catch (err) {
+        return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
+      }
       const bearerResult = hostRequestHeaders(httpHost);
       if (!bearerResult.ok) {
         return { host: id, ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
