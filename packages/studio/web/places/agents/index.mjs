@@ -1820,13 +1820,14 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     // As the roster has the agent now (renamed or re-owned while the page was open), never the row the page opened with.
     const owner = current.owner?.role === "member" && typeof current.owner?.label === "string" ? current.owner.label : "";
     const seat = rigSeatOf(current.address);
+    const shown = netName(current);
     for (const b of btns) { b.disabled = true; b.textContent = NWORDS.reconnecting; }
     const r = await ctx.api(`/api/studio/network/${encodeURIComponent(id)}/reconnect`, { method: "POST", body: {} });
     if (signal.aborted) return;
     if (r?.ok === true) {
       // Ready again, and hidden until the roster offers Reconnect (a second hold in the same visit brings them back).
       for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; b.hidden = true; }
-      for (const said of saids) { said.hidden = false; render(seat ? html`<span>${NWORDS.bringBack(name, owner)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(name, seat)}</code>` : html`${NWORDS.comesBack(name)}`, said); }
+      for (const said of saids) { said.hidden = false; render(seat ? html`<span>${NWORDS.bringBack(shown, owner)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(shown, seat)}</code>` : html`${NWORDS.comesBack(shown)}`, said); }
       // A read already in flight began before the press: wait it out, then drop the cache, so the re-read starts after the hold lifted.
       const shared = netShared.get(ctx.api); if (shared?.flight) await shared.flight.catch(() => {}); if (signal.aborted) return;
       if (shared) shared.at = 0;
