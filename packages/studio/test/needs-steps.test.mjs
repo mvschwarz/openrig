@@ -183,3 +183,14 @@ test("a confirmed Not yet shows on its step at once: no Done or Not yet left for
   const line = /data-step-line="copy">([\s\S]*?)<\/div>/.exec(e.innerHTML)?.[1] ?? "";
   assert.match(line, /Not yet/); assert.doesNotMatch(line, /data-step=|data-step-opt=/, line);
 });
+test("an ask whose agent has left: the last step's tick closes it, and its receipt says the asker wasn't told, never 'Sent to' them (#5706 with #5538)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-gone", c = card(id, { shape: "a1:00000000000000ff", senderGone: { note: "dev-build has left this network." },
+    ask: { intent: "decision", questions: STEPS, answers: { nas: "done", copy: "done" } } });
+  const s = studio("v-st15", [c], () => ({ ok: true, outcome: "recorded", sentTo: "dev-build@team", delivered: true,
+    item: { ...c, open: false, revision: "dr-3", ask: { ...c.ask, answers: { nas: "done", copy: "done", check: "done" } } } }));
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "check" }); await settle(); t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1);
+  assert.match(e.innerHTML, /isn't here now, so it wasn't told\./); assert.doesNotMatch(e.innerHTML, /Sent to /);
+});

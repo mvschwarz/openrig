@@ -368,6 +368,12 @@ export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Sa
   gone: (/** @type {string} */ asker) => `Decline it. ${asker} isn't here now, so it won't be told.`, note: "A note for yourself",
   // After that Decline, at once and once it's recorded: nobody is being told.
   goneTold: (/** @type {string} */ asker) => `${asker} isn't here now, so it wasn't told.` };
+/** An answer's receipt on an ask whose asker has left (senderGone): nobody was told, whatever the server's delivery says, so never "has been
+ *  told" or "Sent to" them. Already done and a closing step tick say it as Decline does (#5706). Null on any other card. @param {any} i */
+function goneToldOf(i) {
+  const f = i?.from;
+  return i?.senderGone ? WITHDRAW.goneTold(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f))) : null;
+}
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
 let pageNamed = null;
@@ -511,7 +517,7 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
   : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
   : Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
 // "Answered · just now" (the card turns in place the moment the answer is in).
-const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.alreadyDone ? NWORDS.alreadyMarked : n.words ?? ""}${answeredSentence(n.attribution)}${n.kept ? ` ${NWORDS.keptOnAsk(n.sentTo ? sentToWords(n) : NWORDS.theAsker)}` : n.alreadyDone ? (n.delivered && n.sentTo ? ` ${NWORDS.alreadyTold(sentToWords(n))}` : "") : sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
+const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.alreadyDone ? NWORDS.alreadyMarked : n.words ?? ""}${answeredSentence(n.attribution)}${n.kept ? ` ${NWORDS.keptOnAsk(n.sentTo ? sentToWords(n) : NWORDS.theAsker)}` : n.goneTold ? ` ${n.goneTold}` : n.alreadyDone ? (n.delivered && n.sentTo ? ` ${NWORDS.alreadyTold(sentToWords(n))}` : "") : sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
   n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
@@ -1712,7 +1718,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
-        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done || already || allDone ? { done: true } : {}), ...(already ? { alreadyDone: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo,
+        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(goneToldOf(i) ? { goneTold: goneToldOf(i) } : {}), ...(done || already || allDone ? { done: true } : {}), ...(already ? { alreadyDone: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo,
           ...(res.kept === true ? { kept: true } : res.delivered === true ? { delivered: true } : {}), ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
           ...(res.repair && typeof res.repair === "object" ? { repair: res.repair } : {}),
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
@@ -1926,7 +1932,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;
         // The line shows at once while the asker is told (no line for 2.5 s), then says what happened.
-        const goneOf = (/** @type {any} */ x) => (x?.senderGone ? WITHDRAW.goneTold(nameIn(x.from, pageNamed, x.from?.kind === "agent" ? x.from.name ?? whoWords(x.from) : whoWords(x.from))) : null);
+        const goneOf = goneToldOf;
         notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: goneOf(find(ds.withdraw)) ?? NWORDS.declining }); draw();
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),

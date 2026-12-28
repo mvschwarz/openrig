@@ -123,3 +123,14 @@ test("a permission prompt never offers Already done, wherever it comes from: ano
   const open = await studio("v-adp2", [perm]).open({ open: `laptop/${id}` });
   assert.doesNotMatch(open.innerHTML, /data-already=/);
 });
+
+test("an ask whose agent has left: Already done is still recorded, and its receipt says the asker wasn't told, never 'has been told' (#5706 with #5538)", async (t) => {
+  fake(t);
+  const id = "qitem-already-gone", s = studio("v-adg", [decision(id, { senderGone: { note: "dev-build has left this network." } })]);
+  const e = await s.open({ open: id });
+  assert.match(e.innerHTML, button(id), "still offered: the answer is still recorded");
+  await click(e, { already: id }); await settle(); t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1); assert.equal(s.posts[0].already, true);
+  assert.match(e.innerHTML, /Marked already done\./);
+  assert.match(e.innerHTML, /dev-build isn't here now, so it wasn't told\./); assert.doesNotMatch(e.innerHTML, /has been told/);
+});
