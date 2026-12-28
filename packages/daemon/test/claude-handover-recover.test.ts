@@ -618,6 +618,11 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
     const exit = () => { exited = true; typedBefore = { text: calls.sendText.mock.calls.length, keys: calls.sendKeys.mock.calls.length }; };
     const failed = await service(deps(exit)).handover({ seatRef: SEAT, source, reason: "context-wall" });
     expect(failed).toMatchObject({ ok: false, code: "context_delivery_failed", message: expect.stringContaining(`"${step}"`) });
+    // Nothing was typed, so the rebuild's guidance doesn't warn that the successor may still process its packet.
+    if (!failed.ok && source === "rebuild") {
+      expect(failed.guidance).not.toContain("may still process the priming packet");
+      expect(failed.guidance).toContain("No priming packet was typed into the successor.");
+    }
     expect({ text: calls.sendText.mock.calls.length, keys: calls.sendKeys.mock.calls.length }).toEqual(typedBefore);
     expect(openHandoverAttempt(db, nodeId)).toMatchObject({ failedStep: step, contextDelivery: "not_sent" });
     exited = false;

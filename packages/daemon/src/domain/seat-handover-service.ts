@@ -1046,6 +1046,10 @@ export class SeatHandoverService {
           contextDelivery: delivered.kind === "not_sent" ? "not_sent" : "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
           launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "deliver-rebuild-priming", failureCode: "context_delivery_failed" });
+        // A packet known not to have been typed can't still be processed; only an unconfirmed one can.
+        const packetLine = delivered.kind === "not_sent"
+          ? "No priming packet was typed into the successor."
+          : "The successor may still process the priming packet.";
         return {
           ok: false,
           code: "context_delivery_failed",
@@ -1053,8 +1057,8 @@ export class SeatHandoverService {
           ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
           ...(raisedWarnings.length ? { warnings: raisedWarnings } : {}),
           guidance: recorded
-            ? `${this.recoverLine(shellQuote(latestSession.session_name))} The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; ${NO_RETRY}`
-            : "The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; retry only after tmux delivery is healthy.",
+            ? `${this.recoverLine(shellQuote(latestSession.session_name))} The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. ${packetLine} Inspect the successor's screen and resolve its state before another attempt; ${NO_RETRY}`
+            : `The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. ${packetLine} Inspect the successor's screen and resolve its state before another attempt; retry only after tmux delivery is healthy.`,
         };
       }
       if (delivered.confirmation === "unconfirmed") {
