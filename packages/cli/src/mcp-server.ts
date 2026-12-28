@@ -14,6 +14,7 @@ import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, MAX_QUEUE_WAIT_SECO
 // An image's type by its first bytes, never its name: the same rule the network connector checks a file by before it goes.
 import { imageTypeOf } from "@openrig/daemon/local-reading";
 import { readOpenRigEnv } from "./openrig-compat.js";
+import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity.js";
 import { CLI_VERSION } from "./version.js";
@@ -1604,7 +1605,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
    *  reads one (roomScope); another spelling is one when the daemon's human registry resolves it to a registered person
    *  (a person may be addressed as their seat or an alias), as the Feed's view of that address reports it (perspective).
    *  Only that is used, and `seat` keeps the read to this seat's own questions. "unchecked": the daemon couldn't say. */
-  const roomDestination = async (value: string): Promise<boolean | "unchecked"> => {
+  const roomDestination = async (value: string, opts: { noPerspective?: "unchecked" } = {}): Promise<boolean | "unchecked"> => {
     if (scope?.destination(value)) return true;
     const params = new URLSearchParams({ view: value, kind: "action" });
     const own = seatOf();
@@ -1612,7 +1613,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     try {
       const res = await client.get(`/api/attention?${params.toString()}`);
       if (res.status >= 400) return "unchecked";
-      return ((res.data ?? {}) as { perspective?: { basis?: unknown } }).perspective?.basis === "chosen-here";
+      const read = (res.data ?? {}) as { perspective?: { basis?: unknown }; sources?: Array<{ source?: unknown; state?: unknown }> };
+      // No perspective because the person registry didn't load (the daemon names it): it couldn't say, which a caller that
+      // must know asks to be told, not "not a person". No perspective with nobody registered is a plain no.
+      if (!read.perspective && opts.noPerspective
+        && read.sources?.some((s) => s.source === "person registry" && s.state === "unavailable")) return opts.noPerspective;
+      return read.perspective?.basis === "chosen-here";
     } catch {
       return "unchecked";
     }
@@ -2295,7 +2301,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         revises: z.string().optional().describe("The qitemId of the work this asks to revise"),
         answerConversation: z.object({ id: z.string().trim().min(1), position: z.number().int().nonnegative() }).optional().describe("Append this question to your authenticated local HTTP conversation at position 0, then 1, 2, ... . Reuse its qitemId, conversation id and position on retries. Membership is durable; rig_queue_show with conversationId returns the next unconfirmed answer."),
         lateAnswer: z.boolean().optional().describe("Explicitly ask for the selected lead's recorded answer as a gateway update if a positive wait ends without the answer. Requires an authenticated local grant bound to the registered recipient and an explicit destination."),
-        returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address."),
+        returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address. On a front door with a seat and no such key, auto takes this seat's address too, and so does an omitted route unless the work this seat holds carries a route, which it keeps; the result's returnRouteWhy says which."),
         alert: z.boolean().optional().describe("For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now (as rig queue create --alert). It stands out in Slack. Without it the ask still posts to Slack unless the person's Slack subscription is urgent-only, in which case it waits on Steering and the TUI"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
@@ -2430,7 +2436,23 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         ? !inManagedSeat() && (await client.senderIdentity()).session === seatOf()
         : returnRoute.trim() === "auto");
       const key = wantsKey ? options.conversationKey?.() ?? null : null;
-      const route = returnRoute ?? (key ? "auto" : undefined);
+      const asked = returnRoute ?? (key ? "auto" : undefined);
+      // A front door (--front-door, as Claude Desktop's chat runs it) with a seat and no conversation key: nothing would read
+      // an address issued for it, since no hooks run there and this server acts as its seat. So auto takes the seat's own
+      // address, where this front door lists the team's questions each turn, and an omitted route asks the daemon for it
+      // as the last choice, after a route the work the seat holds carries. A seat that isn't an agent's queue address
+      // (member@rig) keeps auto, and an omitted route stays as it was.
+      // Only a stdio front door (it has a conversation-key reader, even one that finds none; an HTTP server has none) on
+      // this host's own daemon: a sender whose origin is unknown may be talking to another host's daemon, where the seat's
+      // name could be someone else's.
+      const seat = seatOf();
+      const sender = await client.senderIdentity();
+      const frontDoorSeat = !key && options.frontDoor === true && options.conversationKey !== undefined && !access && !target.remote
+        && !inManagedSeat() && !!seat && !/\s/.test(seat) && seat.split("@").length === 2 && parseSessionName(seat).kind === "canonical"
+        && !isHumanSeatSessionRef(seat) && sender.session === seat && !sender.originUnknown;
+      // A seat the daemon reads as a registered person's (a person's alias, which the name alone doesn't show) keeps auto, as
+      // the daemon wouldn't take it as self; so does one it couldn't classify just now.
+      const route = asked?.trim() === "auto" && frontDoorSeat && await roomDestination(seat!, { noPerspective: "unchecked" }) === false ? "self" : asked;
       const taskNote = note && route === "auto"
         ? note.replace(/ There's no return address: it follows this by its task id\.\]$/, " Its team's questions come back to this conversation's issued return route.]") : note;
       const sentTags = callerTags(tags, !!access?.external);
@@ -2438,7 +2460,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const res = await hostPost(target, "/api/queue/create", {
           qitemId: id, destinationSession: destination, body: taskNote ? `${taskNote}\n\n${lineage?.body ?? body}` : lineage?.body ?? body,
           ...(note && route !== "auto" ? { sourceSession: unknownSender } : {}), summary, priority, tier,
-          ...(route !== undefined ? { returnRoute: route } : {}),
+          ...(route !== undefined ? { returnRoute: route } : frontDoorSeat ? { returnRouteFallback: "self" } : {}),
           tags: key && route === "auto" ? [...(sentTags ?? []), conversationKeyTag(key)] : sentTags,
           ...(alert ? { humanAlert: true } : {}),
           ...(lineage ? { chainOfRecord: lineage.chainOfRecord } : {}),
@@ -2503,6 +2525,16 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             code: "qitem_already_exists",
             message: `qitemId ${id} named an existing row (state: ${typeof row.state === "string" ? row.state : "unknown"}); this call created nothing and scheduled no new wake.`,
           }] };
+        }
+        // On a front door with a seat and no conversation key, the result says where the team's questions about this work go, and why.
+        if (frontDoorSeat && result.status < 400 && result.data && typeof result.data === "object" && !Array.isArray(result.data)) {
+          const row = result.data as Record<string, unknown>;
+          const why = row.returnRoute === seat && row.returnRouteBasis === "caller"
+            ? `The team's questions about this work come to this front door's seat, ${seat}, where rig_queue_list with owned lists them${wantsKey ? ": this app has no conversation OpenRig can reach on its own" : ""}.`
+            : row.returnRouteBasis === "inherited" && typeof row.returnRoute === "string"
+              ? `This work keeps ${row.returnRoute}, the return route of the work ${seat} holds, so the team's questions about it go there.`
+              : undefined;
+          if (why) result.data = { ...row, returnRouteWhy: why };
         }
         return mapResult(result, undefined, { structured: true });
       } catch (err) {

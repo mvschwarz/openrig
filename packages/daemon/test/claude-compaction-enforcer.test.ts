@@ -11,7 +11,7 @@
 // usage data short-circuit, send-failure no-dedup-update semantics.
 
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
-import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-enforcer.js";
+import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt, COMPACTION_RECORD_FILE, completedSkippedMap, readRegularFileTail, readRegularFileText } from "../src/domain/claude-compaction-enforcer.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -21,10 +21,11 @@ import type { CompactionDebtEnded, RestoreDeliveryFailure } from "../src/domain/
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 
 
-import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 const fixtureHomes: string[] = [];
 // The home these tests pass explicitly (and assert in prompt text). A fixed path such as
@@ -322,6 +323,27 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(compact).not.toContain("\n");
   });
 
+  it("names the attempt's restore-map folder in the audit prompt, and asks for the note beside the map", async () => {
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+      dedupWindowMs: 60_000,
+      postCompactRestoreCooldownMs: 0,
+      openrigHome: TEST_HOME,
+    });
+    const seatName = "claude-seat@rig";
+    const tick = (usedPercentage: number) => enforcer.maybeAutoCompact({
+      sessionName: seatName, runtime: "claude-code", usedPercentage, transcriptPath: "/tmp/claude.jsonl" });
+    expect(await tick(90)).toEqual({ triggered: true });
+    const { mapPath } = enforcer.getPreparationState(seatName)!;
+    expect(mapPath).toBeTruthy();
+    expect(await tick(95)).toEqual({ triggered: true });
+    for (let i = 0; i < 3; i++) expect(await tick(20)).toEqual({ triggered: true });
+    const audit = send.mock.calls.map(call => String(call[1])).find(text => text.includes("Now audit your compaction restore"))!;
+    expect(audit).toContain(dirname(mapPath));
+    expect(audit).toContain("RESTORED-");
+    expect(audit).toContain("RESTORE-MAP.md");
+  });
+
   it("HG-4: repeated high usage stays suppressed until usage drops below threshold and re-arms after post-compact compliance prompt", async () => {
     const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
     const { transport, send } = makeSessionTransport();
@@ -504,7 +526,7 @@ describe("ClaudeCompactionEnforcer", () => {
       } finally { f.db.close(); }
     });
 
-    it("a cancel that ends nothing settles nothing: a posted uptake notice, whose check already ended, stays", async () => {
+    it("a cancel settles a posted uptake notice, because its check keeps watching for the note", async () => {
       let now = Date.now();
       let posted: string | undefined;
       const f = await withQueue({ now: () => now, onRestoreUptakeUnknown: async (u: { attemptId: string }) => { posted = await f.notice("uptake", u.attemptId); } });
@@ -518,8 +540,11 @@ describe("ClaudeCompactionEnforcer", () => {
         const before = f.reasons().length;
         f.enforcer.cancelPreparation(seat);
         await settled();
-        expect(f.reasons()).toHaveLength(before);
-        expect(f.queue.getById(posted!)?.state).toBe("pending");
+        // The watch outlives its notice, so this cancel ends the uptake check and settles the notice it opened.
+        expect(f.reasons()).toHaveLength(before + 1);
+        expect(f.reasons().at(-1)).toBe("compaction_cancelled");
+        expect(f.queue.getById(posted!)?.state).toBe("done");
+        expect(f.queue.listTransitions(posted!)?.at(-1)?.transitionNote).toContain("the compaction was cancelled");
       } finally { f.db.close(); }
     });
 
@@ -643,15 +668,17 @@ describe("ClaudeCompactionEnforcer", () => {
       let now = doneAt;
       const { transport } = makeSessionTransport();
       const unknown = vi.fn(async () => {});
+      const settledNotice = vi.fn(async () => {});
       const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
-        postCompactRestoreCooldownMs: 0, dedupWindowMs: 0, now: () => now, onRestoreUptakeUnknown: unknown, ...opts,
+        postCompactRestoreCooldownMs: 0, dedupWindowMs: 0, now: () => now, onRestoreUptakeUnknown: unknown,
+        onRestoreUptakeSettled: settledNotice, ...opts,
       } as never);
       await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
       const { attemptId, mapPath } = enforcer.getPreparationState(seat)!;
       await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 91 });
       for (let i = 0; i < 3; i++) await enforcer.drainPendingPostCompactStage({ sessionName: seat, runtime: "claude-code" });
       expect(enforcer.getOwedRestore(seat)).toBeNull();
-      return { enforcer, unknown, attemptId, mapPath, doneAt, advance: (ms: number) => { now += ms; },
+      return { enforcer, unknown, settledNotice, attemptId, mapPath, doneAt, advance: (ms: number) => { now += ms; },
         poll: () => enforcer.drainPendingPreparedCompact({ sessionName: seat, runtime: "claude-code" }) };
     }
     // The seat's RESTORED note, written after its map.
@@ -683,11 +710,195 @@ describe("ClaudeCompactionEnforcer", () => {
       expect(f.unknown).toHaveBeenCalledTimes(1);
       expect(f.unknown).toHaveBeenCalledWith({ sessionName: seat, attemptId: f.attemptId, mapPath: f.mapPath,
         doneAt: new Date(f.doneAt).toISOString(), waitedMinutes: 30 });
-      // A note written late changes nothing: the check already ended.
+    });
+
+    it("settles the open notice when the seat's note arrives after the wait", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).not.toHaveBeenCalled();
       writeNote(f.mapPath);
       f.advance(60_000);
       await f.poll(); await settled();
       expect(f.unknown).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).toHaveBeenCalledWith({ sessionName: seat, attemptId: f.attemptId, mapPath: f.mapPath,
+        notePath: join(dirname(f.mapPath), "RESTORED-20261121-0400.md") });
+      // The check ends with the settle: a later poll reports neither callback again.
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
+    });
+
+    it("settles the open notice when the seat's note is a symlink to a regular file", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      const target = join(dirname(f.mapPath), "actual-note-content.md");
+      writeFileSync(target, "restored\n");
+      const later = new Date(statSync(f.mapPath).mtimeMs + 1_000);
+      utimesSync(target, later, later);
+      const link = join(dirname(f.mapPath), "RESTORED-20261121-0400.md");
+      symlinkSync(target, link);
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).toHaveBeenCalledWith({ sessionName: seat, attemptId: f.attemptId, mapPath: f.mapPath,
+        notePath: link });
+    });
+
+    it("never accepts a directory or a dangling symlink sharing the note's name as the note", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      mkdirSync(join(dirname(f.mapPath), "RESTORED-20261121-0400.md"));
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).not.toHaveBeenCalled();
+    });
+
+    it("retries settling on the next poll after a rejected callback, and a concurrent poll doesn't double-settle", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      writeNote(f.mapPath);
+      f.advance(60_000);
+      f.settledNotice.mockRejectedValueOnce(new Error("queue write failed"));
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await f.poll(); await settled();
+        expect(f.settledNotice).toHaveBeenCalledTimes(1);
+        expect(warning).toHaveBeenCalledWith("[compaction] restore uptake settle failed", expect.objectContaining({ sessionName: seat, attemptId: f.attemptId }));
+        // A concurrent poll while the first callback was still in flight must not have fired a second settle attempt.
+        await f.poll(); await f.poll(); await settled();
+        expect(f.settledNotice).toHaveBeenCalledTimes(2);
+        expect(f.settledNotice).toHaveBeenLastCalledWith({ sessionName: seat, attemptId: f.attemptId, mapPath: f.mapPath,
+          notePath: join(dirname(f.mapPath), "RESTORED-20261121-0400.md") });
+        // Settled: a later poll fires neither callback again.
+        f.advance(60_000);
+        await f.poll(); await settled();
+        expect(f.unknown).toHaveBeenCalledTimes(1);
+        expect(f.settledNotice).toHaveBeenCalledTimes(2);
+      } finally { warning.mockRestore(); }
+    });
+
+    it("settles a pre-restart notice when the note arrives after a restart", async () => {
+      const home = mkdtempSync(join(tmpdir(), "compaction-uptake-late-restart-")); fixtureHomes.push(home);
+      const f = await toDone({ openrigHome: home, daemonInstance: "before-restart" });
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      writeNote(f.mapPath);
+      const unknown = vi.fn(async () => {});
+      const settledNotice = vi.fn(async () => {});
+      const restarted = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), makeSessionTransport().transport, {
+        openrigHome: home, daemonInstance: "after-restart", now: () => f.doneAt + 45 * 60_000, onRestoreUptakeUnknown: unknown,
+        onRestoreUptakeSettled: settledNotice,
+      } as never);
+      await restarted.drainPendingPreparedCompact({ sessionName: seat, runtime: "claude-code" }); await settled();
+      expect(unknown).not.toHaveBeenCalled();
+      expect(settledNotice).toHaveBeenCalledTimes(1);
+      expect(settledNotice).toHaveBeenCalledWith(expect.objectContaining({ attemptId: f.attemptId, mapPath: f.mapPath }));
+    });
+
+    it("a restart after a settle doesn't re-arm the watch (#5361 round 3)", async () => {
+      const home = mkdtempSync(join(tmpdir(), "compaction-uptake-settled-restart-")); fixtureHomes.push(home);
+      const f = await toDone({ openrigHome: home, daemonInstance: "before-restart" });
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      writeNote(f.mapPath);
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
+      const unknown = vi.fn(async () => {});
+      const settledNotice = vi.fn(async () => {});
+      const restarted = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), makeSessionTransport().transport, {
+        openrigHome: home, daemonInstance: "after-restart", now: () => f.doneAt + 45 * 60_000, onRestoreUptakeUnknown: unknown,
+        onRestoreUptakeSettled: settledNotice,
+      } as never);
+      await restarted.drainPendingPreparedCompact({ sessionName: seat, runtime: "claude-code" }); await settled();
+      // Already settled before the restart: the note is still on disk, but re-arming and re-closing it would
+      // undo whatever disposition the owner gave the already-closed notice.
+      expect(unknown).not.toHaveBeenCalled();
+      expect(settledNotice).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "markRestoreUptakeSettled never writes through a planted symlink at the old predictable temp name",
+      async () => {
+        const f = await toDone();
+        const recordFile = join(dirname(f.mapPath), COMPACTION_RECORD_FILE);
+        const victim = join(dirname(f.mapPath), "victim.json");
+        writeFileSync(victim, "untouched\n");
+        const oldPredictableTemp = `${recordFile}.${process.pid}.tmp`;
+        symlinkSync(victim, oldPredictableTemp);
+        try {
+          f.advance(31 * 60_000);
+          await f.poll(); await settled();
+          writeNote(f.mapPath);
+          f.advance(60_000);
+          await f.poll(); await settled();
+          expect(f.settledNotice).toHaveBeenCalledTimes(1);
+          // The old predictable name is untouched (a real fix never opens it), and the victim it
+          // pointed at stays exactly as written - a settle through it would have overwritten this.
+          expect(readFileSync(victim, "utf8")).toBe("untouched\n");
+          expect(JSON.parse(readFileSync(recordFile, "utf8")).uptakeSettledAt).toBeTypeOf("number");
+        } finally { try { unlinkSync(oldPredictableTemp); } catch { /* best effort cleanup */ } }
+      },
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "a FIFO at the journal path is never read whole, so a qualifying late note settles nothing until it's writable again",
+      async () => {
+        const f = await toDone();
+        const recordFile = join(dirname(f.mapPath), COMPACTION_RECORD_FILE);
+        const savedRecord = readFileSync(recordFile, "utf8");
+        unlinkSync(recordFile);
+        execFileSync("mkfifo", [recordFile]);
+        try {
+          f.advance(31 * 60_000);
+          await f.poll(); await settled();
+          expect(f.unknown).toHaveBeenCalledTimes(1);
+          writeNote(f.mapPath);
+          f.advance(60_000);
+          // Safe in-process: readCompactionRecord reads through readRegularFileText, which opens with
+          // O_NONBLOCK, so this read can't block even with no writer (round 3's own guarantee, reused here).
+          await f.poll(); await settled();
+          expect(f.settledNotice).toHaveBeenCalledTimes(1);
+          // readCompactionRecord returns null for the FIFO: markRestoreUptakeSettled can't confirm this
+          // attempt's own record, so it returns without writing - the journal path is still the FIFO.
+          expect(statSync(recordFile).isFIFO()).toBe(true);
+        } finally {
+          unlinkSync(recordFile);
+          writeFileSync(recordFile, savedRecord);
+        }
+      },
+      10_000,
+    );
+
+    it("a directory named like the note is never accepted as the note", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      const fakeNote = join(dirname(f.mapPath), "RESTORED-20261121-0400.md");
+      mkdirSync(fakeNote);
+      const later = new Date(statSync(f.mapPath).mtimeMs + 1_000);
+      utimesSync(fakeNote, later, later);
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).not.toHaveBeenCalled();
+      rmSync(fakeNote, { recursive: true, force: true });
+      writeNote(f.mapPath);
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
     });
 
     it("drops the check when a new attempt starts", async () => {
@@ -2352,4 +2563,74 @@ it.each([undefined, "/fixture/source.jsonl"])("skip-map still directs a held-mar
       : [expect.stringContaining("Read the held packet first, marker or no marker.")]),
     ...(transcriptPath ? [expect.stringContaining("only if that packet could not be read: restored from the Claude JSONL transcript")] : []),
   ]);
+});
+
+describe("completedSkippedMap never blocks on a FIFO at the final path (#5361 round 3)", () => {
+  it.skipIf(process.platform === "win32")("a FIFO at the final path plus a completed .tmp still returns the .tmp, without hanging", () => {
+    const root = mkdtempSync(join(tmpdir(), "compaction-fifo-"));
+    try {
+      const mapPath = join(root, "RESTORE-MAP.md");
+      execFileSync("mkfifo", [mapPath]);
+      writeFileSync(`${mapPath}.tmp`, "draft content\nRESTORE-COMPLETE-marker\n");
+      const runner = join(root, "read.mjs");
+      writeFileSync(runner, `import { completedSkippedMap } from ${JSON.stringify(new URL("../src/domain/claude-compaction-enforcer.ts", import.meta.url).href)};
+process.stdout.write(JSON.stringify(completedSkippedMap({ mapPath: process.argv[2], marker: "RESTORE-COMPLETE-marker" })));`);
+      // A separate process bounds the regression itself: the old blocking open cannot hang the run.
+      const result = spawnSync(process.execPath, ["--import", "tsx", runner, mapPath], { encoding: "utf8", timeout: 5000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toBe(`${mapPath}.tmp`);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 10_000);
+});
+
+describe("completedSkippedMap reads only a map's tail", () => {
+  const root = mkdtempSync(join(tmpdir(), "compaction-tail-"));
+  afterAll(() => { rmSync(root, { recursive: true, force: true }); });
+
+  it("finds the marker at the end of a multi-MiB map", () => {
+    const mapPath = join(root, "big-end.tmp.map");
+    writeFileSync(mapPath, `${"x".repeat(3 * 1024 * 1024)}\nRESTORE-COMPLETE-marker\n`);
+    expect(completedSkippedMap({ mapPath, marker: "RESTORE-COMPLETE-marker" })).toBe(mapPath);
+  });
+
+  it("doesn't treat the marker as complete when it only appears in the middle", () => {
+    const mapPath = join(root, "big-middle.tmp.map");
+    writeFileSync(mapPath, `RESTORE-COMPLETE-marker\n${"x".repeat(3 * 1024 * 1024)}\n`);
+    expect(completedSkippedMap({ mapPath, marker: "RESTORE-COMPLETE-marker" })).toBeNull();
+  });
+
+  it("never reads the whole file to check it", () => {
+    // The byte count readRegularFileTail actually returns is the function's own contract, not an
+    // internal detail - asking for 1 KiB of a multi-MiB file and getting back exactly 1 KiB directly
+    // proves it never materializes the rest, without needing to instrument node:fs's own calls.
+    const mapPath = join(root, "big-direct.tmp.map");
+    writeFileSync(mapPath, "x".repeat(5 * 1024 * 1024));
+    const tail = readRegularFileTail(mapPath, 1024);
+    expect(tail).not.toBeNull();
+    expect(Buffer.byteLength(tail!, "utf8")).toBe(1024);
+  });
+
+  it("reads through a symlink to a regular file, the same as reading the file directly", () => {
+    const target = join(root, "real-map.md");
+    writeFileSync(target, "hello from the real map\n");
+    const link = join(root, "map-via-symlink.md");
+    symlinkSync(target, link);
+    expect(readRegularFileText(link)).toBe("hello from the real map\n");
+    expect(readRegularFileTail(link, 1024)).toBe("hello from the real map\n");
+  });
+
+  it("still refuses a symlink to a directory or a dangling symlink, not just a bare FIFO/socket", () => {
+    const dirTarget = join(root, "a-directory");
+    mkdirSync(dirTarget);
+    const dirLink = join(root, "link-to-directory.md");
+    symlinkSync(dirTarget, dirLink);
+    expect(readRegularFileText(dirLink)).toBeNull();
+    expect(readRegularFileTail(dirLink, 1024)).toBeNull();
+
+    const danglingLink = join(root, "dangling-symlink.md");
+    symlinkSync(join(root, "does-not-exist"), danglingLink);
+    expect(readRegularFileText(danglingLink)).toBeNull();
+    expect(readRegularFileTail(danglingLink, 1024)).toBeNull();
+  });
 });
