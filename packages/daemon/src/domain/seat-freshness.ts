@@ -62,7 +62,7 @@ export function seatFreshnessLines(change: SeatFreshnessChange, session: string)
     lines.push(`- Your rig command is now ${change.rig.version ? `rig ${change.rig.version}` : "the daemon's"} at ${change.rig.to} (it was ${change.rig.from}): the daemon pointed this home's seat rig links at its own CLI when it started.`);
   }
   if (change.skillsBehind && change.skillsBehind.length > 0) {
-    lines.push(`${SKILLS_LINE}${change.skillsBehind.join(", ")}. Your saved copies stay as they are; \`rig skill loadout --seat ${session} --apply\` takes today's (an edited copy is kept).`);
+    lines.push(`${SKILLS_LINE}${change.skillsBehind.join(", ")}. Your saved copies stay as they are; \`rig skill loadout --seat ${session} --apply\` takes today's copy of each skill folder (an edited copy is kept). A skill installed as a single file isn't brought up that way: the command names it and keeps its copy.`);
   }
   return noticeOf(lines);
 }
@@ -95,13 +95,16 @@ const lineKey = (line: string, keys: LineKeys = {}): string =>
   createHash("sha256").update(`${line}\n\0${line.startsWith(CODEX_FILE_LINE) ? keys.codexFile ?? "" : line.startsWith(SKILLS_LINE) ? keys.skills ?? "" : ""}`).digest("hex");
 
 /** The seat's record: the keys of the lines it was told, and the lines a compaction carries that haven't reached it yet. */
-interface FreshnessRecord { told: string[]; pending: string[] }
+/** `pendingSkills`: the skills key (seatSkillsHeldDigest) the pending lines' skills line was built with, so delivering it
+ *  marks the copies it named as told, not copies an apply put in place after it was built. */
+interface FreshnessRecord { told: string[]; pending: string[]; pendingSkills?: string }
 
 function readFreshnessRecord(paths: Pick<SeatSkillPaths, "root">): FreshnessRecord {
   try {
     const record = JSON.parse(fs.readFileSync(seatFreshnessRecordPath(paths), "utf8")) as Partial<FreshnessRecord>;
     const strings = (value: unknown) => (Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
-    return { told: strings(record.told), pending: strings(record.pending) };
+    return { told: strings(record.told), pending: strings(record.pending),
+      ...(typeof record.pendingSkills === "string" ? { pendingSkills: record.pendingSkills } : {}) };
   } catch { return { told: [], pending: [] }; }
 }
 
@@ -112,7 +115,8 @@ function writeFreshnessRecord(paths: Pick<SeatSkillPaths, "root">, record: Fresh
     fs.mkdirSync(paths.root, { recursive: true });
     const scratch = `${recordPath}.${process.pid}.tmp`;
     // Told keys are kept to lines still true (untoldOf); the cap only bounds a record that grows anyway.
-    fs.writeFileSync(scratch, `${JSON.stringify({ told: [...new Set(record.told)].slice(-500), pending: record.pending, at: new Date().toISOString() })}\n`);
+    fs.writeFileSync(scratch, `${JSON.stringify({ told: [...new Set(record.told)].slice(-500), pending: record.pending,
+      ...(record.pendingSkills && record.pending.length > 0 ? { pendingSkills: record.pendingSkills } : {}), at: new Date().toISOString() })}\n`);
     fs.renameSync(scratch, recordPath);
   } catch { /* best effort */ }
 }
@@ -133,7 +137,8 @@ function untoldOf(record: FreshnessRecord, body: readonly string[], keys?: LineK
 export function markSeatFreshnessTold(paths: Pick<SeatSkillPaths, "root">, lines: readonly string[], keys?: LineKeys): void {
   const record = readFreshnessRecord(paths);
   const body = bodyOf(lines);
-  writeFreshnessRecord(paths, { told: [...record.told, ...body.map((line) => lineKey(line, keys))], pending: record.pending.filter((line) => !body.includes(line)) });
+  writeFreshnessRecord(paths, { told: [...record.told, ...body.map((line) => lineKey(line, keys))], pending: record.pending.filter((line) => !body.includes(line)),
+    ...(record.pendingSkills ? { pendingSkills: record.pendingSkills } : {}) });
 }
 
 /**
@@ -303,8 +308,9 @@ export function seatFreshnessBeforeCompaction(deps: {
     // From an attempt whose request wasn't delivered, only what can't be computed again: the blocks it updated, which are
     // current now. Its other lines are computed afresh, so one that stopped being true isn't carried.
     const carried = record.pending.filter((line) => line.startsWith(UPDATED_LINE));
-    const { untold, stillTold } = untoldOf(record, [...new Set([...carried, ...fresh])], { skills: seatSkillsHeldDigest(node.paths, skillsBehind) });
-    writeFreshnessRecord(node.paths, { told: stillTold, pending: untold });
+    const skills = seatSkillsHeldDigest(node.paths, skillsBehind);
+    const { untold, stillTold } = untoldOf(record, [...new Set([...carried, ...fresh])], { skills });
+    writeFreshnessRecord(node.paths, { told: stillTold, pending: untold, pendingSkills: skills });
     return untold.length > 0 ? noticeOf(untold).join("\n") : null;
   } catch { return null; }
 }
@@ -314,7 +320,10 @@ export function seatFreshnessDelivered(deps: { db: Database.Database }, seat: { 
   try {
     if (!seat.nodeId) return;
     const node = claudeSeatPaths(deps.db, seat.nodeId);
-    if (node) markSeatFreshnessTold(node.paths, text.split("\n"), { skills: seatSkillsHeldDigest(node.paths, seatSkillsBehindSource(node.paths)) });
+    // The skills line is keyed by the copies it was built from (kept with the pending lines); a record from before that
+    // was kept reads the copies now.
+    if (node) markSeatFreshnessTold(node.paths, text.split("\n"), { skills: readFreshnessRecord(node.paths).pendingSkills
+      ?? seatSkillsHeldDigest(node.paths, seatSkillsBehindSource(node.paths)) });
   } catch { /* best effort */ }
 }
 

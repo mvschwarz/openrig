@@ -28,6 +28,8 @@ export interface SeatRigLinkOps {
   unlink(file: string): void;
   readFile(file: string): string;
   writeFile(file: string, data: string): void;
+  /** Whether `file` is a regular file (followed through links) this process may execute. */
+  runnable(file: string): boolean;
 }
 
 export const realSeatRigLinkOps: SeatRigLinkOps = {
@@ -39,6 +41,7 @@ export const realSeatRigLinkOps: SeatRigLinkOps = {
   unlink: (file) => fs.unlinkSync(file),
   readFile: (file) => fs.readFileSync(file, "utf8"),
   writeFile: (file, data) => fs.writeFileSync(file, data),
+  runnable: (file) => { try { if (!fs.statSync(file).isFile()) return false; fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; } },
 };
 
 /** What happened to one seat rig folder: already the CLI, pointed at it, left as it was (not OpenRig's to change), or not
@@ -144,7 +147,11 @@ export function pointSeatRigLinks(home: string, cli: string,
     else if (owned.target === cli) results.push({ folder, outcome: "current", cli });
     else toPoint.push({ folder, name, from: owned.target });
   }
-  if (toPoint.length > 0) {
+  if (toPoint.length > 0 && !ops.runnable(cli)) {
+    // A link is pointed only at a CLI entry that can run (a regular file it may execute), as a launch makes one: pointing
+    // working links at anything else would leave their seats with a rig that doesn't run. Nothing is changed.
+    for (const { folder } of toPoint) results.push({ folder, outcome: "failed", why: `${cli} isn't a file that can run` });
+  } else if (toPoint.length > 0) {
     // The record first: every link about to be pointed at a CLI its folder isn't named for gets its entry, and one pointed
     // home loses it. Until its replacement is confirmed, where a link leads now stays OpenRig's too (`previous`), so a
     // replacement that fails, or a stop before it, leaves a link the next start still points. Entries for folders that

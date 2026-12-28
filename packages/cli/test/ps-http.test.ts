@@ -104,7 +104,7 @@ describe("rig ps --host HTTP", () => {
     expect(text.stdout.join("\n")).not.toContain("Start it with: rig seat launch");
   });
 
-  it("--nodes --json gives a remote seat's rig restart that host's --host, in the compact, --full and --fields forms alike", async () => {
+  it("--nodes --json says a remote seat's rig restart runs on that host (an HTTP host isn't a --host target), in the compact, --full and --fields forms alike", async () => {
     vi.stubEnv("HOST_B_TOKEN", "remote-secret");
     const next = `rig seat restart 'dev.impl@team' --keep-conversation --reason "<why>" --restart-anyway`;
     const seatRig = { state: "stale", seatCli: "/old/cli/dist/index.js", seatVersion: "0.8.4", daemonCli: "/new/cli/dist/index.js",
@@ -122,14 +122,15 @@ describe("rig ps --host HTTP", () => {
       const { stdout } = await captureLogs(async () => {
         await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "team", "--json", ...extra]);
       });
-      expect(stdout.join(""), extra.join(" ") || "compact").toContain("--restart-anyway --host 'host-b'");
+      expect(stdout.join(""), extra.join(" ") || "compact").toContain(`"on host host-b: ${next.replace(/"/g, '\\"')}"`);
     }
-    // The text lines name the host once.
+    // The text lines name the host once, and never as a --host the restart can't use.
     const { stdout } = await captureLogs(async () => {
       await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "team"]);
     });
-    expect(stdout.join("\n")).toContain("--restart-anyway --host 'host-b'");
-    expect(stdout.join("\n")).not.toContain("--host 'host-b' --host");
+    expect(stdout.join("\n")).toContain(`Next step: on host host-b: ${next}`);
+    expect(stdout.join("\n")).not.toContain("on host host-b: on host");
+    expect(stdout.join("\n")).not.toContain("--host 'host-b'");
   });
 
   it("--nodes calls /api/rigs/:rigId/nodes with bearer", async () => {

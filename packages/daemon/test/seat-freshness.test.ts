@@ -54,6 +54,8 @@ describe("seatFreshnessLines", () => {
     expect(lines).toContain("- Left as they are (OpenRig never overwrites an edit): guidance_block_edited: CULTURE.md was edited; kept.");
     expect(lines.join("\n")).not.toContain("guidance_block_copies_removed");
     expect(lines.join("\n")).toContain("`rig skill loadout --seat dev-impl@team --apply` takes today's");
+    // The apply brings up skill folders only: a skill installed as a single file is named by it and keeps its copy.
+    expect(lines.join("\n")).toContain("A skill installed as a single file isn't brought up that way: the command names it and keeps its copy.");
     expect(lines.join("\n")).toContain("Your rig command is now rig 0.8.6 at /new/cli/dist/index.js (it was /old/cli/dist/index.js)");
     expect(lines.at(-1)).toBe("- What changed in this release: `rig context get reference/whats-new.md`.");
   });
@@ -243,6 +245,21 @@ describe("seatSkillsBehindSource", () => {
     // The spec now installs the skill as one SKILL.md (a startup file), from a folder that holds other files too.
     write(path.join(source, "references", "notes.md"), "not part of the install");
     recordSeatSkillWrite(paths.skillsRoot, copied, path.join(source, "SKILL.md"), "tdd v1");
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+  });
+
+  it("doesn't name a folder its launch manifest lists once a single SKILL.md is recorded there, whatever its source gains", () => {
+    const home = tmp();
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
+    ensureSeatSkillPlugin(paths);
+    const source = path.join(home, "skills", "tdd"), folder = path.join(paths.skillsRoot, "tdd"), copied = path.join(folder, "SKILL.md");
+    write(path.join(source, "SKILL.md"), "tdd v1");
+    // The launch manifest lists the folder as copied whole from its source.
+    write(paths.manifestPath, JSON.stringify({ skills: [{ target: folder, sourceDir: source }] }));
+    // A startup file then installs the skill there as one SKILL.md, recorded as that one file.
+    write(copied, "tdd v1");
+    recordSeatSkillWrite(paths.skillsRoot, copied, path.join(source, "SKILL.md"), "tdd v1");
+    write(path.join(source, "reference.md"), "added later");
     expect(seatSkillsBehindSource(paths)).toEqual([]);
   });
 
@@ -474,6 +491,30 @@ describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", (
       write(copy, "tdd v3");
       recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v3");
       write(source, "tdd v4");
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toContain(behind);
+    } finally { db.close(); }
+  });
+
+  it("keys a delivered skills line by the copies its notice was built from: an apply before delivery doesn't hide the next change", () => {
+    const db = createFullTestDb();
+    try {
+      const s = claudeSeat(db);
+      const paths = seatSkillPaths({ rigId: s.rigId, logicalId: "impl", runtime: "claude-code" });
+      const source = path.join(s.root, "skills", "tdd", "SKILL.md");
+      const copy = path.join(paths.skillsRoot, "tdd", "SKILL.md");
+      const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      write(source, "tdd v1"); write(copy, "tdd v1");
+      recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v1");
+      write(source, "tdd v2");
+      const behind = "Skills whose source changed since OpenRig copied them for this seat: tdd";
+      const first = seatFreshnessBeforeCompaction(s.deps, s.seat);
+      expect(first).toContain(behind);
+      // An apply takes today's copy after the notice was built, and the source moves on, before the restore request carrying
+      // the notice is sent. The copy the seat holds then was never named behind.
+      write(copy, "tdd v2");
+      recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v2");
+      write(source, "tdd v3");
+      seatFreshnessDelivered({ db }, { nodeId: s.node.id }, first!);
       expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toContain(behind);
     } finally { db.close(); }
   });

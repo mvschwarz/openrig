@@ -729,32 +729,60 @@ function agentLivenessLine(seat: string, node: NodeEntry): string {
     + `wrapper; rig capture ${seat} shows the pane.`;
 }
 
-/** A rig state's restart command scoped to the registered host it was read from, once: `--host` added to a
- *  `rig seat restart`, and a plain step left as it is. */
-function restartOnHost<T extends { nextStep: string }>(rig: T, host: string): T {
+/** A rig state's next step scoped to the registered host it was read from, once. `rig seat restart --host` reaches an ssh
+ *  host only, so a host read over ssh gets `--host` on its restart command (a plain step is left as it is), and one read
+ *  over HTTP (or through a reverse connection) gets its step prefixed with the host it has to run on. */
+function restartOnHost<T extends { nextStep: string }>(rig: T, host: string, via: "ssh" | "http"): T {
+  if (via === "http") {
+    const on = `on host ${host}: `;
+    return rig.nextStep.startsWith(on) ? rig : { ...rig, nextStep: `${on}${rig.nextStep}` };
+  }
   const scoped = ` --host ${shellQuote(host)}`;
   return rig.nextStep.startsWith("rig seat restart ") && !rig.nextStep.endsWith(scoped) ? { ...rig, nextStep: `${rig.nextStep}${scoped}` } : rig;
 }
 
-/** Nodes read from another host's daemon with each seat's rig restart scoped to that host, so every JSON form (compact,
- *  --full, --fields, several hosts) names the daemon a restart reaches, as the text lines do. */
-export function seatRigOnHost<N extends { seatRig?: unknown }>(nodes: N[], host: string): N[] {
+/** Nodes read from another host with each seat's next step scoped to that host (restartOnHost), so every JSON form
+ *  (compact, --full, --fields, several hosts) says where a restart runs, as the text lines do. */
+export function seatRigOnHost<N extends { seatRig?: unknown }>(nodes: N[], host: string, via: "ssh" | "http" = "http"): N[] {
   return nodes.map((node) => {
     const rig = node.seatRig as { nextStep?: unknown } | undefined;
-    return rig && typeof rig.nextStep === "string" ? { ...node, seatRig: restartOnHost(rig as { nextStep: string }, host) } : node;
+    if (!rig || typeof rig.nextStep !== "string") return node;
+    const scoped = restartOnHost(rig as { nextStep: string }, host, via);
+    return scoped === rig ? node : { ...node, seatRig: scoped };
   });
+}
+
+/** An ssh host's `rig ps` output, which the remote prints for its own daemon, with each seat's rig restart given that
+ *  host's `--host` (restartOnHost): in JSON, the nodes' `seatRig` next steps; in text, a rig line's trailing restart.
+ *  Output with nothing to scope, or JSON this can't read, is returned byte for byte. */
+export function sshPsOutputOnHost(stdout: string, host: string, json: boolean): string {
+  if (json) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(stdout); } catch { return stdout; }
+    // The node list as rig ps prints it: an array, or an object's `entries` (the compact page) or `nodes`.
+    const key = Array.isArray(parsed) ? null : (["entries", "nodes"] as const)
+      .find((name) => parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>)[name]));
+    const nodes = Array.isArray(parsed) ? parsed : key ? (parsed as Record<string, unknown[]>)[key]! : null;
+    if (!nodes) return stdout;
+    const scoped = seatRigOnHost(nodes as Array<{ seatRig?: unknown }>, host, "ssh");
+    if (scoped.every((node, i) => node === nodes[i])) return stdout;
+    return `${JSON.stringify(key ? { ...(parsed as object), [key]: scoped } : scoped)}\n`;
+  }
+  const scoped = ` --host ${shellQuote(host)}`;
+  return stdout.split("\n").map((line) => /^Rig command \(.+\): (?:stale|broken): .* Next step: rig seat restart \S/.test(line) && !line.endsWith(scoped)
+    ? `${line}${scoped}` : line).join("\n");
 }
 
 /** The lines under the nodes table for running seats whose rig command isn't the daemon's: one per stale or broken seat
  *  (its rig and the daemon's, with versions and paths, and the next step), and, only beside those (an upgrade is under
  *  way), one counting the seats whose rig command the daemon couldn't tell from their launch records. The JSON keeps every
  *  unknown seat's state. A seat the daemon serves no `seatRig` for gets no line. `host`: the registered host the nodes
- *  were read from, when it isn't this machine's daemon; a restart command then gains `--host <id>`, so it reaches that
- *  host's daemon rather than this machine's. */
+ *  were read from over HTTP, when it isn't this machine's daemon; the next step then says it runs on that host
+ *  (restartOnHost), since this machine's `rig seat restart --host` reaches an ssh host only. */
 export function seatRigLines(nodes: NodeEntry[], host?: string): string[] {
   const lines: string[] = [];
   let unknown = 0;
-  const onHost = <T extends { nextStep: string }>(rig: T): T => (host ? restartOnHost(rig, host) : rig);
+  const onHost = <T extends { nextStep: string }>(rig: T): T => (host ? restartOnHost(rig, host, "http") : rig);
   for (const n of nodes) {
     if (!isSeatRigState(n.seatRig)) continue;
     if (n.seatRig.state === "unknown") { unknown += 1; continue; }
@@ -1977,9 +2005,13 @@ async function runCrossHostPs(
   // A remote `rig ps --nodes` that exits 3 read only some rigs and printed them (with --json, skippedRigs names the
   // rest): forward that partial result and keep exit 3, as a local partial read does. Keyed on the exit code, since its
   // stderr warnings can look like an unreachable daemon. Every other failure keeps the cross-host error.
-  const forward = result.ok ? result
+  const forwarded = result.ok ? result
     : opts.nodes && "remoteExitCode" in result && result.remoteExitCode === 3 ? result
     : null;
+  // The remote names restarts for its own daemon: run here, one would reach this machine's daemon and could restart a
+  // same-named seat. Each gets this host's --host, which reaches it over ssh.
+  const forward = forwarded && opts.nodes && forwarded.stdout
+    ? { ...forwarded, stdout: sshPsOutputOnHost(forwarded.stdout, host.id, Boolean(opts.json)) } : forwarded;
 
   if (opts.json) {
     if (forward) {

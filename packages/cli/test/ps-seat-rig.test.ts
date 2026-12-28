@@ -1,7 +1,7 @@
 // rig ps --nodes names running seats whose rig command isn't the daemon's: one line per stale or broken seat under the
 // table, one line counting the unknown ones, and the served state in the compact JSON. A current seat adds nothing.
 import { describe, expect, it } from "vitest";
-import { compactNodeProjection, seatRigLines, type NodeEntry } from "../src/commands/ps.js";
+import { compactNodeProjection, seatRigLines, sshPsOutputOnHost, type NodeEntry } from "../src/commands/ps.js";
 import type { SeatRigState } from "../src/lib/seat-rig-cli.js";
 
 const OLD = "/opt/openrig/0.7.27/lib/node_modules/@openrig/cli/dist/index.js";
@@ -22,6 +22,24 @@ const unknown: SeatRigState = { state: "unknown", cause: "not_recorded", why: "n
 const current: SeatRigState = { state: "current", cli: NEW, version: "0.8.4" };
 
 describe("rig ps --nodes: seats whose rig command isn't the daemon's", () => {
+  it("gives an ssh host's forwarded rig ps that host's --host on each rig restart, in JSON and in text, once", () => {
+    const remote = [{ ...node("worker", stale) }, { ...node("runner", { ...stale, nextStep: "Relaunch this seat." }) }, { ...node("lead", current) }];
+    const json = JSON.parse(sshPsOutputOnHost(`${JSON.stringify(remote, null, 2)}\n`, "ssh-b", true)) as NodeEntry[];
+    expect((json[0]!.seatRig as { nextStep: string }).nextStep).toBe(`${NEXT} --host 'ssh-b'`);
+    expect((json[1]!.seatRig as { nextStep: string }).nextStep).toBe("Relaunch this seat.");
+    expect(json[2]!.seatRig).toEqual(current);
+    const lines = seatRigLines([node("worker", stale), node("runner", { ...stale, nextStep: "Relaunch this seat." })]);
+    const text = sshPsOutputOnHost(`header\n${lines.join("\n")}\n`, "ssh-b", false);
+    expect(text).toBe(`header\n${lines[0]} --host 'ssh-b'\n${lines[1]}\n`);
+    expect(sshPsOutputOnHost(text, "ssh-b", false)).toBe(text);
+    // The compact page's `entries`, its other fields kept.
+    const page = JSON.parse(sshPsOutputOnHost(JSON.stringify({ entries: remote, totalNodes: 3, truncated: false }), "ssh-b", true));
+    expect(page.entries[0].seatRig.nextStep).toBe(`${NEXT} --host 'ssh-b'`);
+    expect(page).toMatchObject({ totalNodes: 3, truncated: false });
+    // Output with no rig restart in it passes through byte for byte.
+    expect(sshPsOutputOnHost('[{"rigName":"r1"}]\n', "ssh-b", true)).toBe('[{"rigName":"r1"}]\n');
+  });
+
   it("prints one line per stale or broken seat with versions, paths and the next step, and beside them one count for unknown seats", () => {
     expect(seatRigLines([node("worker", stale), node("review", broken), node("lead", current), node("helper", unknown), node("aide", unknown), node("old-daemon")])).toEqual([
       `Rig command (worker@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${NEXT}`,
@@ -31,12 +49,12 @@ describe("rig ps --nodes: seats whose rig command isn't the daemon's", () => {
     expect(seatRigLines([node("lead", current), node("old-daemon")])).toEqual([]);
   });
 
-  it("adds --host to a remote seat's restart, so it reaches that host's daemon, and leaves a plain step as it is", () => {
+  it("says a seat read from an HTTP host is restarted on that host, since --host reaches only an ssh host", () => {
     const plain: SeatRigState = { ...stale, nextStep: "Relaunch this seat so its agent starts with the daemon's rig command." };
     expect(seatRigLines([node("worker", stale), node("review", broken), node("runner", plain), node("lead", current), node("helper", unknown)], "other-host")).toEqual([
-      `Rig command (worker@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${NEXT} --host 'other-host'`,
-      `Rig command (review@team): broken: its rig link points to ${OLD}, which no longer exists; the daemon's is rig (version unknown) at ${NEW}. Next step: ${NEXT} --host 'other-host'`,
-      `Rig command (runner@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${plain.nextStep}`,
+      `Rig command (worker@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: on host other-host: ${NEXT}`,
+      `Rig command (review@team): broken: its rig link points to ${OLD}, which no longer exists; the daemon's is rig (version unknown) at ${NEW}. Next step: on host other-host: ${NEXT}`,
+      `Rig command (runner@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: on host other-host: ${plain.nextStep}`,
       "Rig command: unknown for 1 running seat (rig ps reads only what a seat's launch recorded); rig doctor on host other-host reads it live.",
     ]);
     // Read from this machine's daemon, the lines are as before.

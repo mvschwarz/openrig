@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { ownedSeatRigLink, pointSeatRigLinks, seatRigLinksRecordPath, realSeatRigLinkOps } from "../src/domain/seat-rig-links.js";
@@ -46,6 +46,15 @@ describe("pointSeatRigLinks: a home's seat rig links follow the daemon's CLI", (
     expect(JSON.parse(readFileSync(seatRigLinksRecordPath(f.home), "utf8"))).toEqual({ version: 1, pointed: { [path.basename(folder)]: f.newCli } });
     // No temporary link is left behind.
     expect(readdirSync(path.join(f.home, "run")).sort()).toEqual(["seat-bin", "seat-bin-links.json"]);
+  });
+
+  it("points no link at a CLI entry that can't run, leaves each where it led, and says why", () => {
+    const f = fixture();
+    const folder = f.launchFolder(f.oldCli);
+    chmodSync(f.newCli, 0o644);
+    expect(pointSeatRigLinks(f.home, f.newCli)).toEqual([{ folder, outcome: "failed", why: `${f.newCli} isn't a file that can run` }]);
+    expect(readlinkSync(path.join(folder, "rig"))).toBe(f.oldCli);
+    expect(existsSync(seatRigLinksRecordPath(f.home))).toBe(false);
   });
 
   it("leaves a link that already leads to the daemon's CLI as it is", () => {

@@ -219,6 +219,28 @@ describe.skipIf(process.platform === "win32")("a seat's rig command against the 
     expect(state).toMatchObject({ state: "broken", seatCli: OLD, daemonCli: NEW, nextStep: NEXT_STEP });
     expect(state.state === "broken" && state.why).toBe(`its rig link points to ${OLD}, which is no longer an executable file`);
   });
+
+  it("follows a seat link through another link to the file it ends at: through an alias to the daemon's CLI it is current", () => {
+    const { root, home, NEW } = fixture();
+    const alias = path.join(root, "alias-rig");
+    fs.symlinkSync(NEW, alias);
+    const at = seatRigLinkPath(home, NEW);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.symlinkSync(alias, at);
+    expect(seatRigCliState({ seat, launchRig: { rigCli: NEW, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home }))
+      .toEqual({ state: "current", cli: NEW, version: "0.8.4" });
+  });
+
+  it("reads a seat link to another file in an OpenRig CLI's package than its rig entry as a launcher, not as that CLI", () => {
+    const { home, OLD, NEW } = fixture();
+    const wrapper = path.join(path.dirname(OLD), "custom.sh");
+    fs.writeFileSync(wrapper, "#!/bin/sh\necho custom\n", { mode: 0o755 });
+    const at = seatRigLinkPath(home, NEW);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.symlinkSync(wrapper, at);
+    expect(seatRigCliState({ seat, launchRig: { rigCli: NEW, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home }))
+      .toMatchObject({ state: "unknown", cause: "launcher" });
+  });
 });
 
 describe.skipIf(process.platform === "win32")("the rig on a process's own PATH", () => {

@@ -543,6 +543,10 @@ interface ProjectionRecord {
   /** Skill folders OpenRig copied whole from a source folder (every file but git's own), by folder: that source folder. A
    *  file the source gains later makes such a copy behind; a single file OpenRig installed isn't listed here. */
   whole?: Record<string, string>;
+  /** Skill folders a file was recorded in one at a time since their last complete copy (a single SKILL.md installed there,
+   *  or a folder copy that didn't finish), by folder. Such a folder isn't counted as copied whole, even when a launch
+   *  manifest lists it; its next complete copy drops it from here. */
+  partial?: Record<string, true>;
 }
 
 const readProjections = (path: string): ProjectionRecord => {
@@ -557,7 +561,8 @@ function writeProjections(root: string, record: ProjectionRecord): void {
   writeInsideSeatStorage(root, nodePath.join(root, "skill-projections.json"),
     `${JSON.stringify({ schema: "openrig.seat-skill-projections/v1", files: record.files, ...(record.generated ? { generated: record.generated } : {}),
       ...(record.following && Object.keys(record.following).length > 0 ? { following: record.following } : {}),
-      ...(record.whole && Object.keys(record.whole).length > 0 ? { whole: record.whole } : {}) }, null, 2)}\n`);
+      ...(record.whole && Object.keys(record.whole).length > 0 ? { whole: record.whole } : {}),
+      ...(record.partial && Object.keys(record.partial).length > 0 ? { partial: record.partial } : {}) }, null, 2)}\n`);
 }
 
 /** Record that OpenRig copied the skill folder `folder` whole from `source` (an adapter's folder copy), so a file the source
@@ -565,7 +570,9 @@ function writeProjections(root: string, record: ProjectionRecord): void {
 export function recordSeatSkillFolderCopied(skillsRoot: string, folder: string, source: string): void {
   const root = seatRootOfSkills(skillsRoot);
   const record = readProjections(nodePath.join(root, "skill-projections.json"));
-  writeProjections(root, { ...record, whole: { ...(record.whole ?? {}), [nodePath.resolve(folder)]: nodePath.resolve(source) } });
+  const partial = { ...(record.partial ?? {}) };
+  delete partial[nodePath.resolve(folder)];
+  writeProjections(root, { ...record, whole: { ...(record.whole ?? {}), [nodePath.resolve(folder)]: nodePath.resolve(source) }, partial });
 }
 
 /** Record a skill file the Claude adapter wrote (or found already identical) in a seat's storage, so cleanup can tell
@@ -580,9 +587,12 @@ export function recordSeatSkillWrite(skillsRoot: string, dest: string, source: s
   record.files[nodePath.resolve(dest)] = { sha256: sha256(Buffer.from(bytes)), source: nodePath.resolve(source), ...(mode === undefined ? {} : { mode }) };
   // A file recorded one at a time ends a whole-copy mark on its skill folder: a single SKILL.md installed there now, or a
   // folder copy that didn't finish. A complete folder copy marks the folder again afterwards (recordSeatSkillFolderCopied).
+  // The mark is kept as `partial` too, so a launch manifest that lists the folder doesn't count it whole again.
   const relative = nodePath.relative(nodePath.resolve(skillsRoot), nodePath.resolve(dest));
-  if (record.whole && !relative.startsWith("..") && !nodePath.isAbsolute(relative) && relative.includes(nodePath.sep)) {
-    delete record.whole[nodePath.resolve(skillsRoot, relative.split(nodePath.sep)[0]!)];
+  if (!relative.startsWith("..") && !nodePath.isAbsolute(relative) && relative.includes(nodePath.sep)) {
+    const folder = nodePath.resolve(skillsRoot, relative.split(nodePath.sep)[0]!);
+    if (record.whole) delete record.whole[folder];
+    record.partial = { ...(record.partial ?? {}), [folder]: true };
   }
   writeProjections(root, record);
 }
@@ -997,6 +1007,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
   const files = { ...record.files };
   const following = { ...(record.following ?? {}) };
   const whole = { ...(record.whole ?? {}) };
+  const partial = { ...(record.partial ?? {}) };
   const recordedBelow = (dir: string) => Object.keys(files).filter((file) => file.startsWith(dir + nodePath.sep));
   /** Why the copy cannot be replaced, or undefined when every present file is unchanged and owned. */
   const notOurs = (dir: string): string | undefined => seatSkillCopyNotOurs(paths, dir, files);
@@ -1009,6 +1020,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
       delete files[file];
     }
     delete whole[nodePath.resolve(dir)];
+    delete partial[nodePath.resolve(dir)];
     removeEmptyFolders(paths.root, dir);
   };
 
@@ -1052,7 +1064,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
             // A restore's rehydration puts back what rig down removed; an apply has none, so it writes a missing file.
             && (lexists(file) ? (fs.statSync(file).mode & 0o777) === mode : !opts.declaredOnly);
         });
-      if (same) { whole[nodePath.resolve(dir)] = sourceDir; continue; } // the saved copy is today's
+      if (same) { whole[nodePath.resolve(dir)] = sourceDir; delete partial[nodePath.resolve(dir)]; continue; } // the saved copy is today's
       clear(dir);
       for (const { rel, bytes, mode } of tree) {
         const file = nodePath.join(dir, rel);
@@ -1060,6 +1072,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
         files[file] = { sha256: sha256(bytes), source: nodePath.join(sourceDir, rel), mode };
       }
       whole[nodePath.resolve(dir)] = sourceDir;
+      delete partial[nodePath.resolve(dir)];
       (before.length > 0 ? out.refreshed : out.added).push(id);
     }
 
@@ -1080,7 +1093,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
 
   } finally {
     // A partial refresh must remain owned so a later restore can finish it.
-    try { writeProjections(paths.root, { ...record, files, following, whole }); }
+    try { writeProjections(paths.root, { ...record, files, following, whole, partial }); }
     catch (error) { out.warnings.push(`Restore: could not record skill ownership in ${paths.root}: ${(error as Error).message}`); }
   }
   return out;
@@ -1146,12 +1159,17 @@ export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
  *  copy, a restore's follow step, an apply) and those its launch manifest lists. A single file installed as a skill isn't
  *  among them, nor is a folder recorded before copies were marked. */
 function wholeSkillFolders(paths: Pick<SeatSkillPaths, "manifestPath" | "projectionsPath">): Map<string, string> {
-  const out = new Map<string, string>(Object.entries(readProjections(paths.projectionsPath).whole ?? {})
+  const record = readProjections(paths.projectionsPath);
+  const out = new Map<string, string>(Object.entries(record.whole ?? {})
     .filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([folder, source]) => [nodePath.resolve(folder), nodePath.resolve(source)]));
+  // A folder a file was recorded in one at a time since its last complete copy isn't whole, whatever the manifest lists.
+  const partial = new Set(Object.keys(record.partial ?? {}).map((folder) => nodePath.resolve(folder)));
   try {
     const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, "utf8")) as { skills?: unknown };
     for (const skill of Array.isArray(manifest.skills) ? manifest.skills as Array<Record<string, unknown>> : []) {
-      if (typeof skill["target"] === "string" && typeof skill["sourceDir"] === "string") out.set(nodePath.resolve(skill["target"]), nodePath.resolve(skill["sourceDir"]));
+      if (typeof skill["target"] !== "string" || typeof skill["sourceDir"] !== "string") continue;
+      const folder = nodePath.resolve(skill["target"]);
+      if (!partial.has(folder)) out.set(folder, nodePath.resolve(skill["sourceDir"]));
     }
   } catch { /* no manifest */ }
   return out;

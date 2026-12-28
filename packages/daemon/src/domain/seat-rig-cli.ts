@@ -218,13 +218,20 @@ export function seatRigCliState(input: SeatRigCliInput, ops: SeatRigCliOps = rea
     if (!present(seatCli, (file) => ops.stat(file))) {
       return { state: "broken", seatCli, why: `its rig link points to ${seatCli}, which no longer exists`, ...daemon };
     }
+    // The file the link ends at, through any further links (an alias to a CLI), as the shell runs it.
+    try { seatCli = ops.realpath(seatCli); } catch {
+      return { state: "broken", seatCli, why: `its rig link points to ${seatCli}, which no longer exists`, ...daemon };
+    }
     // A launch makes the link only to an executable file; one that no longer is can't run through it.
     if (!ops.executable(seatCli)) {
       return { state: "broken", seatCli, why: `its rig link points to ${seatCli}, which is no longer an executable file`, ...daemon };
     }
-    // Only an OpenRig daemon makes a seat link, to its own paired CLI, so any file in an @openrig/cli package counts here.
+    // A link to the daemon's own CLI is current. Another file counts as an OpenRig CLI only when it is a package's own rig
+    // entry, as on PATH: a wrapper put in a package's folder names no version of what the seat runs.
     seatPackage = packageOf(seatCli);
-    if (!seatPackage) return { state: "unknown", cause: "launcher", why: `its rig is a launcher OpenRig can't follow (${seatCli})` };
+    if (!seatPackage || (seatCli !== daemonCli && (!seatPackage.entry || !sameFile(seatPackage.entry, seatCli)))) {
+      return { state: "unknown", cause: "launcher", why: `its rig is a launcher OpenRig can't follow (${seatCli})` };
+    }
   }
   if (seatCli !== daemonCli) return { state: "stale", seatCli, seatVersion: seatPackage.version, ...daemon };
   return { state: "current", cli: daemonCli, version: daemonPackage.version };

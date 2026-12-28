@@ -502,6 +502,23 @@ describe("ps --host (cross-host short-circuit)", () => {
     expect(stdoutText).not.toContain("cross_host");
   });
 
+  it("gives each rig restart in an ssh host's --nodes output that host's --host, so it doesn't restart a same-named seat here", async () => {
+    const next = `rig seat restart 'dev.impl@team' --keep-conversation --reason "<why>" --restart-anyway`;
+    // As the remote's compact --json page prints them.
+    const remoteJson = `${JSON.stringify({ entries: [{ rigName: "team", canonicalSessionName: "dev-impl@team", seatRig: { state: "stale", seatCli: "/old/cli/dist/index.js",
+      seatVersion: "0.8.4", daemonCli: "/new/cli/dist/index.js", daemonVersion: "0.8.6", nextStep: next } }], totalNodes: 1, truncated: false })}\n`;
+    const remoteText = `Rig command (dev-impl@team): stale: it runs rig 0.8.4 at /old/cli/dist/index.js, not the daemon's rig 0.8.6 at /new/cli/dist/index.js. Next step: ${next}\n`;
+    await psCommand(psDeps({ run: async () => ({ ok: true, failedStep: "none", stdout: remoteJson, stderr: "", remoteExitCode: 0 }) }))
+      .parseAsync(["--host", "vm-a", "--nodes", "-A", "--json"], { from: "user" });
+    const page = JSON.parse(captured.stdoutWrites.join(""));
+    expect(page.entries[0].seatRig.nextStep).toBe(`${next} --host 'vm-a'`);
+    expect(page.totalNodes).toBe(1);
+    captured.stdoutWrites.length = 0;
+    await psCommand(psDeps({ run: async () => ({ ok: true, failedStep: "none", stdout: remoteText, stderr: "", remoteExitCode: 0 }) }))
+      .parseAsync(["--host", "vm-a", "--nodes", "-A"], { from: "user" });
+    expect(captured.stdoutWrites.join("")).toContain(`Next step: ${next} --host 'vm-a'\n`);
+  });
+
   it("ssh-unreachable failure surfaces actionable error and exits 1", async () => {
     const cmd = psCommand(psDeps({
       run: async () => ({ ok: false, failedStep: "ssh-unreachable", sshStderr: "ssh: connect refused" }),
