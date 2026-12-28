@@ -13,11 +13,13 @@ export const REMOVE_WORDS = Object.freeze({
   busy: (/** @type {string} */ name) => `${name} still has questions or work open here, so they weren't removed. Close those first.`,
   unread: (/** @type {string} */ name) => `This machine's work couldn't be checked just now, so ${name} wasn't removed. Try again in a moment.`,
   // This Studio's settings named the person just removed: nobody here is them now, and the page asks who you are.
-  // Nobody acts in their place: each workflow falls back its own way (a view pick doesn't set who acts), so the line says how.
-  wasConfigured: (/** @type {string} */ name) => `This Studio was set to act as ${name}, and nobody acts in their place now. Until its settings name someone else, an answer in Needs you goes as the person the card is for, noted as answered for them, and an ask to another machine goes as the person you're viewing as, or as this computer's user if you haven't chosen one.`,
-  // ...and they were the last person here: no one is left to choose, so the line says how to have someone again. What's sent keeps working.
+  // Who acts once the person the settings name is gone, said only as it is (the host works it out after the removal): someone else
+  // the settings name, or nobody, and then each workflow falls back its own way (a view pick doesn't set who acts).
+  actsAs: (/** @type {string} */ name, /** @type {string} */ who) => `This Studio was set to act as ${name}; what's sent from here now goes as ${who}.`,
+  wasConfigured: (/** @type {string} */ name) => `This Studio was set to act as ${name}, and nobody acts in their place now. Until its settings name someone else, an answer in Needs you goes as the person the card is for, noted as answered for them (a question an agent asked in its conversation, for no one person, goes as the person you're viewing as), and an ask to another machine goes as the person you're viewing as, or as this computer's user if you haven't chosen one.`,
+  // ...and they were the last person here.
   doneLast: (/** @type {string} */ name) => `Removed ${name}, the last person on this machine.`,
-  wasConfiguredLast: "To have a person here again, add someone with rig gateway human add. Until then, an ask to another machine goes as this computer's user.",
+  wasConfiguredLast: "To have a person here again, add someone with rig gateway human add. Until then, what's sent from here goes as this computer's user.",
   // Core archived them, then couldn't finish (re-reading its people); the removal stands.
   archivedLate: "Core couldn't finish updating its list, so they may still show for a moment.",
   unknown: "That person isn't on this machine now.",

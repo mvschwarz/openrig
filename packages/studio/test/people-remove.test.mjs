@@ -186,7 +186,7 @@ test("removing the last person, whom the config names: they stay gone though Cor
   assert.equal((await h.read()).person, "sam");
   const r = await h.remove("sam");
   assert.equal(r.status, 200);
-  assert.equal(r.body.said, "Removed Sam, the last person on this machine. To have a person here again, add someone with rig gateway human add. Until then, an ask to another machine goes as this computer's user.", "no one is left to choose in Viewing as");
+  assert.equal(r.body.said, "Removed Sam, the last person on this machine. To have a person here again, add someone with rig gateway human add. Until then, what's sent from here goes as this computer's user.", "no one is left to choose in Viewing as");
   assert.equal((await h.read()).person ?? null, null, "not 'you' though Core's list is empty now");
   // A restart: the history still says this Studio removed them.
   const again = await host(t, { humans: [], cfgMore: { person: "sam", customer: "sam@external" }, dir: h.dataDir });
@@ -289,4 +289,21 @@ test("after removing the person the settings name, the answer says who each writ
   assert.match(w, /an answer in Needs you goes as the person the card is for/);
   assert.match(w, /an ask to another machine goes as the person you're viewing as, or as this computer's user/);
   assert.doesNotMatch(w + REMOVE_WORDS.wasConfiguredLast, /before you send|choose who you are/, "a view pick doesn't set who acts");
+});
+
+test("who acts after removing a person the settings name is said as it is, in each setting", async (t) => {
+  const three = () => [{ entityId: "rosa", displayName: "Rosa" }, { entityId: "sam", displayName: "Sam" }, { entityId: "kai", displayName: "Kai" }];
+  // The person is Sam, the customer seat another listed person's: writes go as that seat.
+  let r = await (await host(t, { humans: three(), cfgMore: { person: "sam", customer: "kai@external" } })).remove("sam");
+  assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.actsAs("Sam", "kai@external")}`);
+  // Only the customer names Sam, and the settings' person is Rosa: Rosa acts.
+  r = await (await host(t, { humans: three(), cfgMore: { person: "rosa", customer: "sam@external" } })).remove("sam");
+  assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.actsAs("Sam", "Rosa")}`);
+  // Only the customer names Sam, no person set, one person left: that one person acts.
+  r = await (await host(t, { humans: two(), cfgMore: { customer: "sam@external" } })).remove("sam");
+  assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.actsAs("Sam", "Rosa")}`);
+  // Nobody acts: the fallbacks, the conversation question's included.
+  r = await (await host(t, { humans: three(), cfgMore: { person: "sam", customer: "sam@external" } })).remove("sam");
+  assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.wasConfigured("Sam")}`);
+  assert.match(REMOVE_WORDS.wasConfigured("Sam"), /a question an agent asked in its conversation, for no one person, goes as the person you're viewing as/);
 });

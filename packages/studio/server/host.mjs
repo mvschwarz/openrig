@@ -2929,9 +2929,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // the removal: it's said.
         const recorded = recordRemoval(cfg.dataDir, rec);
         console.error(`studio-ui: removed ${name} (${id}) from this machine${viewingAs ? ` (the page was viewing as ${viewingAs})` : ""}${recorded ? "" : "; not noted in removed-people.json"}`);
-        // The config named them: who acts now, or, when they were the last person here, how to have someone again.
-        const said = named && last ? [recorded ? REMOVE_WORDS.doneLast(name) : REMOVE_WORDS.unrecorded(name), REMOVE_WORDS.wasConfiguredLast].join(" ")
-          : [recorded ? REMOVE_WORDS.done(name) : REMOVE_WORDS.unrecorded(name), ...(named ? [REMOVE_WORDS.wasConfigured(name)] : [])].join(" ");
+        // The config named them: who acts now, worked out as the writes will (actorOf, then the configured customer, then nobody), never assumed.
+        const after = named ? await humans() : null;
+        const actorNow = named ? (await actorOf(req).catch(() => null))?.id ?? null : null;
+        const customerNow = named ? configuredCustomer(cfg.customer, after, removedHere) : null;
+        const nobodyListed = Array.isArray(after) && after.length === 0;
+        const acts = !named ? [] : actorNow ? [REMOVE_WORDS.actsAs(name, after?.find((x) => x.id === actorNow)?.name ?? actorNow)]
+          : customerNow ? [REMOVE_WORDS.actsAs(name, customerNow)] : nobodyListed ? [REMOVE_WORDS.wasConfiguredLast] : [REMOVE_WORDS.wasConfigured(name)];
+        const said = [recorded ? (last ? REMOVE_WORDS.doneLast(name) : REMOVE_WORDS.done(name)) : REMOVE_WORDS.unrecorded(name), ...acts].join(" ");
         return json(res, 200, { ok: true, person: id, said: late ? `${said} ${REMOVE_WORDS.archivedLate}` : said, ...(recorded ? {} : { recorded: false }), ...(named ? { configNames: true } : {}) });
       }
       if (p === "/api/studio/person" && req.method === "POST") {
