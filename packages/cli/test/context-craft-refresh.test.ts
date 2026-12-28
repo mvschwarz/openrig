@@ -101,14 +101,18 @@ describe("craft refresh", () => {
     expect(rename).not.toHaveBeenCalled(); expect(tree(f.home)).toEqual(before);
   });
 
-  it("refuses a link moved into the backup and restores the link without touching its referent", () => {
+  it.each([false, true])("restores a moved link as a link without changing its referent (macOS link semantics=%s)", mac => {
     const f = fixture(), s = selected(f), rename = fs.renameSync, neighbour = join(f.root, "LEARNED.md");
     put(neighbour, "Earned knowledge\n");
+    const link = fs.linkSync;
+    if (mac) vi.spyOn(fs, "linkSync").mockImplementation((from, to) => link(fs.lstatSync(from).isSymbolicLink() ? fs.realpathSync(from) : from, to));
     vi.spyOn(fs, "renameSync").mockImplementationOnce((from, to) => {
       fs.unlinkSync(f.target); fs.symlinkSync(neighbour, f.target); rename(from, to);
     });
     expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/symlinks/);
     expect(fs.lstatSync(f.target).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(f.target)).toBe(neighbour);
+    expect(fs.statSync(neighbour).nlink).toBe(1);
     expect(fs.readFileSync(neighbour, "utf8")).toBe("Earned knowledge\n");
   });
 

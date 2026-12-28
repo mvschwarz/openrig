@@ -94,6 +94,7 @@ export function replaceCraft(preview: CraftPreview, selected: string, expectedCu
   const backup = buildBackupPath(file.path, path => fs.lstatSync(path, { throwIfNoEntry: false }) !== undefined) + `.${randomUUID()}`, temporary = `${backup}.tmp`;
   const recovery = `Original retained at ${backup}; target: ${file.path}. To restore, preserve any newer target, then move the original back.`;
   const publish = (from: string, to: string) => {
+    if (fs.lstatSync(from).isSymbolicLink()) { fs.symlinkSync(fs.readlinkSync(from), to); return; }
     try { fs.linkSync(from, to); }
     catch (error) {
       if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "") || !fs.lstatSync(from).isFile()) throw error;
