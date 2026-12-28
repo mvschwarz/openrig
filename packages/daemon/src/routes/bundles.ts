@@ -73,6 +73,13 @@ interface CompatibilityFailure {
  * full pass when both absent). cliVersion undefined skips the CLI check
  * silently (pre-Item-2 CLIs don't send it; honest backward compat).
  */
+/** A launch door's words for one version shortfall: the declared minimum, the installed version, that compatibility isn't assured,
+ *  and how to meet it. It never calls the launch checked-compatible. */
+function versionShortfallWarning(f: CompatibilityFailure): string {
+  const which = f.reason === "cli_version_mismatch" ? "CLI" : "daemon";
+  return `This bundle declares a minimum OpenRig ${which} version of ${f.required}, and this ${which} is ${f.actual}, so compatibility isn't assured; the launch went ahead anyway. To meet it, upgrade OpenRig to ${f.required} or later (npm i -g @openrig/cli@latest), then restart the daemon (rig daemon stop, then rig daemon start).`;
+}
+
 function checkBundleCompatibility(
   compat: BundleCompatibility | undefined,
   daemonVersion: string,
@@ -466,6 +473,10 @@ export function writeInstallAudit(opts: {
  */
 export async function bundleInstallChecks(bundlePath: string, opts: {
   skipVersionCheck?: boolean;
+  /** A bundle whose declared minimum version is above the installed one: `refuse` (rig bundle install's contract, with its
+   *  --skip-version-check override) or `warn` (the launch doors X1 extended the check to: rig up of a local bundle, MCP rig_up,
+   *  /api/up and /api/bootstrap/apply, which launch with a warning that names both versions). */
+  onVersionShortfall?: "refuse" | "warn";
   force?: boolean;
   cliVersion?: string;
   rigRepo?: RigRepository;
@@ -498,14 +509,16 @@ export async function bundleInstallChecks(bundlePath: string, opts: {
   if (!opts.skipVersionCheck && installMeta) {
     const compatibility = normalizeCompatibilityBlock(installMeta.bundleManifest["compatibility"]);
     const failures = checkBundleCompatibility(compatibility, getDaemonVersion(), opts.cliVersion);
-    if (failures) {
+    if (failures && opts.onVersionShortfall === "warn") {
+      installMeta = { ...installMeta, warnings: [...(installMeta.warnings ?? []), ...failures.map(versionShortfallWarning)] };
+    } else if (failures) {
       return { ok: false, status: 400, body: {
         error: "Bundle compatibility check failed",
         failures,
         resolutions: [
           "upgrade the affected runtime to the required version (recommended)",
           "use a bundle with relaxed minimum requirements",
-          "pass --skip-version-check (rig up, rig bundle install, rig bootstrap) or skipVersionCheck: true (MCP rig_up, the API) to bypass for an operator-explicit override (NOT recommended for routine use)",
+          "pass --skip-version-check (rig bundle install, rig bootstrap, rig up of a GitHub bundle link) or skipVersionCheck: true (POST /api/bundles/install) to bypass for an operator-explicit override (NOT recommended for routine use)",
         ],
       } };
     }

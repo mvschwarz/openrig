@@ -364,7 +364,7 @@ upRoutes.post("/", async (c) => {
     let bundleMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined; warnings?: string[] } | undefined;
     if (sourceKind === "rig_bundle") {
       const checked = await bundleInstallChecks(resolvedSourceRef, {
-        skipVersionCheck: body["skipVersionCheck"] === true, force: body["force"] === true, cliVersion, rigRepo: getDeps(c).rigRepo, rigName,
+        skipVersionCheck: body["skipVersionCheck"] === true, onVersionShortfall: "warn", force: body["force"] === true, cliVersion, rigRepo: getDeps(c).rigRepo, rigName,
       });
       if (!checked.ok) return c.json(checked.body, checked.status);
       bundleMeta = checked.installMeta;

@@ -101,9 +101,9 @@ bootstrapRoutes.post("/apply", async (c) => {
     // rig_up, POST /api/up): manifest safety, compatibility (with the same skipVersionCheck override) and a running rig of
     // that name. A refusal starts no run.
     const cliVersion = typeof body["cliVersion"] === "string" ? body["cliVersion"] : undefined;
-    let bundleMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined } | undefined;
+    let bundleMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined; warnings?: string[] } | undefined;
     if (sourceKind === "rig_bundle") {
-      const checked = await bundleInstallChecks(sourceRef, { skipVersionCheck: body["skipVersionCheck"] === true, force: body["force"] === true, cliVersion, rigRepo });
+      const checked = await bundleInstallChecks(sourceRef, { onVersionShortfall: "warn", skipVersionCheck: body["skipVersionCheck"] === true, force: body["force"] === true, cliVersion, rigRepo });
       if (!checked.ok) return c.json(checked.body, checked.status);
       bundleMeta = checked.installMeta;
     }
@@ -138,6 +138,8 @@ bootstrapRoutes.post("/apply", async (c) => {
 
     // Emit outcome event
     audit(result.status === "completed" ? "success" : result.status === "partial" ? "partial" : "failed", result.rigId);
+    // The shared checks' warnings (a version shortfall, an unreadable minimum) reach the caller with the result.
+    if (bundleMeta?.warnings?.length) Object.assign(result, { warnings: [...((result as { warnings?: string[] }).warnings ?? []), ...bundleMeta.warnings] });
     if (result.status === "completed") {
       eventBus.emit({ type: "bootstrap.completed", runId: result.runId, rigId: result.rigId!, sourceRef });
       return c.json(result, 201);
