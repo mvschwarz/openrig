@@ -5910,11 +5910,20 @@ describe("network connector", () => {
         expect(await retired(held.id)).toBeNull();
         expect(await retired(other.id)).toBeNull();
         relaunchRenamed(lab, oldNode);
-        const words = (seat: string, id: string) => `${seat} was removed or archived here, so nobody works this binding's network requests: they wait at ${seat} until the binding is carried. If you renamed it, carry the binding: rig network connect <new seat> --binding ${id}. To end it instead: rig network disconnect ${id}.`;
+        const words = (seat: string, id: string) => `${seat} was removed or archived here, so nobody works this binding's network requests: they wait until the binding is carried. If you renamed it, carry the binding: rig network connect <new seat> --binding ${id}. To end it instead: rig network disconnect ${id}.`;
+        expect(await retired(held.id)).toBe(words(OLD, held.id));
+        // Removed outright (rig shrink deletes the node, its sessions with it): the same words.
+        db.prepare("DELETE FROM sessions WHERE node_id = ?").run(oldNode);
+        db.prepare("DELETE FROM nodes WHERE id = ?").run(oldNode);
         expect(await retired(held.id)).toBe(words(OLD, held.id));
         // A seat that keeps the name rule, its rig taken down: the same words.
-        new RigRepository(db).archiveRig(new RigRepository(db).listRigs().find((r) => r.name === "crew")!.id);
+        const rigs = new RigRepository(db);
+        rigs.archiveRig(rigs.listRigs().find((r) => r.name === "crew")!.id);
         expect(await retired(other.id)).toBe(words("dev-alex@crew", other.id));
+        // Red before (review): rig up with nothing renamed launches the same name again, which takes the binding's requests by
+        // that name, so nothing is said; saying nobody works them would send a person to disconnect a binding that works.
+        seatIn(rigs.createRig("crew").id, "alex", "crew");
+        expect(await retired(other.id)).toBeNull();
         // Carried to the renamed seat: nothing more to say.
         expect((await carry(NEW, held.id)).status).toBe(200);
         expect(await retired(held.id)).toBeNull();
@@ -5928,7 +5937,7 @@ describe("network connector", () => {
         const direct = bindings.create({ session: NEW, hubUrl: "https://hub.example/mcp", hubSeat: NEW_ADDRESS, token: "tok-direct" });
         const lists = account.lists.length;
         const refusals = [
-          [other.id, NEW, 409, "binding_not_held", `${other.id} isn't held: its seat dev-alex@crew keeps the network's name rule and is still current here, so its work stays with it. Take dev-alex@crew away first (rig shrink, or rig down and up), then run this again.`],
+          [other.id, NEW, 409, "binding_not_held", `${other.id} isn't held: its seat dev-alex@crew keeps the network's name rule and is still current here, so its work stays with it. If ${NEW} is its rename, take dev-alex@crew away first (rig shrink, or rig down and rig up the renamed spec), then run this again.`],
           [held.id, dashed.session, 400, "seat_name_not_allowed", expect.stringMatching(/^dev-code-reviewer@lab can't join the network: its member 'code-reviewer' has a dash\. /)],
           [held.id, OLD, 409, "same_seat", `${held.id} is on ${OLD} already. Name the new seat the rename in its rig spec made.`],
           [held.id, NEW, 409, "seat_already_connected", `${NEW} is already connected (${direct.id}). Disconnect it first.`],

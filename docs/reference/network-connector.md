@@ -65,8 +65,9 @@ sends that participant runs on your seat, under your accounts, and the result go
   moves the seat's open network work. Don't `rig network disconnect` the old seat: that ends the binding instead of
   renaming it. A carry while the old seat is still current is refused (`binding_not_held`).
   - Between taking the old seat away and the carry, `rig network status` says the seat was removed or archived and names
-    both commands. Nobody works the binding's network requests then: new ones wait at the old seat, and the carry moves
-    them to the new one.
+    both commands. Nobody works the binding's network requests then: new ones wait, and the carry brings them to the new
+    seat. A `rig down` and `rig up` with nothing renamed needs no carry: the seat launched again holds the same name, and
+    its requests reach it.
 
 ## Enroll in an account, then connect a seat
 
