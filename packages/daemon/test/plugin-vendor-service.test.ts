@@ -529,11 +529,11 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
   });
 });
 
-// C1: an upgraded install stops loading the skills OpenRig retired. Each refresh records what Core ships at that version, outside the
+// An upgraded install stops loading the skills OpenRig retired. Each refresh records what Core ships at that version, outside the
 // plugin folder; every start then moves out of the copy each file the bundled version no longer ships, but only Core's own unchanged
 // files (bytes the record holds, or, for a copy made before the record, bytes some release shipped at that path). A person's change
 // stays in place and is named. Moved files go to backups/managed-refresh/, like every file a refresh replaces.
-describe("PluginVendorService — files OpenRig no longer ships (C1)", () => {
+describe("PluginVendorService — files OpenRig no longer ships", () => {
   const HOME = "/home/test/.openrig", TARGET = `${HOME}/plugins/openrig-core`, RECORD = `${HOME}/plugin-vendor/openrig-core.files.json`;
   const bundled = (version: string, extra: Record<string, string> = {}) => ({
     "/asset-root/openrig-core/.claude-plugin/plugin.json": `{"name":"openrig-core","version":"${version}"}`,
@@ -716,13 +716,105 @@ describe("PluginVendorService — files OpenRig no longer ships (C1)", () => {
       realFs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("a record a different build of the same version wrote isn't evidence: a skill only that build ships stays", async () => {
+    // A packaged build added a skill (building-studio-apps, copied in at packaging) and recorded it; a build from a source checkout at the
+    // same plugin version doesn't ship it. The equal version leaves the copy's bytes, so nothing would put it back.
+    const ours = bundled("0.1.67");
+    const fs = moveFs({
+      ...ours,
+      ...Object.fromEntries(Object.entries(ours).map(([k, v]) => [k.replace("/asset-root/openrig-core", TARGET), v])),
+      [`${TARGET}/skills/building-studio-apps/SKILL.md`]: "# apps",
+      [RECORD]: JSON.stringify({ version: "0.1.67", files: { "skills/building-studio-apps/SKILL.md": hashOf("# apps") } }),
+    });
+    const logger = vi.fn();
+    await svc(fs, logger).ensureVendored("openrig-core");
+    expect(fs._store[`${TARGET}/skills/building-studio-apps/SKILL.md`]).toBe("# apps");
+    expect(backedUp(fs)).toEqual([]);
+    // A record from an older version still counts at an equal version (a copy upgraded by hand, say).
+    const older = moveFs({
+      ...ours,
+      ...Object.fromEntries(Object.entries(ours).map(([k, v]) => [k.replace("/asset-root/openrig-core", TARGET), v])),
+      [`${TARGET}/skills/openrig-operator/SKILL.md`]: "# operator",
+      [RECORD]: JSON.stringify({ version: "0.1.66", files: { "skills/openrig-operator/SKILL.md": hashOf("# operator") } }),
+    });
+    await svc(older).ensureVendored("openrig-core");
+    expect(older._store[`${TARGET}/skills/openrig-operator/SKILL.md`]).toBeUndefined();
+  });
+
+  it("a move that fails keeps what proves the file OpenRig's, so a later start moves it, and the start after changes nothing", async () => {
+    const fs = moveFs(bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }));   // no shipped history: the record alone
+    await svc(fs).ensureVendored("openrig-core");
+    release(fs, bundled("0.2.0"));
+    const move = fs.rename;
+    let failures = 1;
+    fs.rename = (from: string, to: string) => { if (failures-- > 0) throw new Error("EBUSY"); move(from, to); };
+    const first = vi.fn();
+    await svc(fs, first).ensureVendored("openrig-core");
+    expect(fs._store[`${TARGET}/skills/openrig-operator/SKILL.md`]).toBe("# operator");
+    expect(said(first)).toMatch(/couldn't move .*openrig-operator\/SKILL\.md \(EBUSY\); it stays/);
+    await svc(fs).ensureVendored("openrig-core");   // same version, the move works now
+    expect(fs._store[`${TARGET}/skills/openrig-operator/SKILL.md`]).toBeUndefined();
+    expect(backedUp(fs).filter((k) => k.includes("/openrig-operator/"))).toEqual([`${HOME}/backups/managed-refresh/<id>/skills/openrig-operator/SKILL.md`]);
+    const before = { ...fs._store }, writes: string[] = [];
+    const write = fs.writeFile;
+    fs.writeFile = (p: string, c: string) => { writes.push(p); write(p, c); };
+    await svc(fs).ensureVendored("openrig-core");
+    expect(writes).toEqual([]);
+    expect(fs._store).toEqual(before);
+  });
+
+  it("a file that can't be read keeps the evidence too: the check stops, and the next start finishes it", async () => {
+    const fs = moveFs(bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }));
+    await svc(fs).ensureVendored("openrig-core");
+    release(fs, bundled("0.2.0"));
+    const read = fs.readFile;
+    let failures = 1;
+    fs.readFile = (p: string) => { if (p.endsWith("openrig-operator/SKILL.md") && failures-- > 0) throw new Error("EIO"); return read(p); };
+    const first = vi.fn();
+    await svc(fs, first).ensureVendored("openrig-core");
+    expect(fs._store[`${TARGET}/skills/openrig-operator/SKILL.md`]).toBe("# operator");
+    expect(said(first)).toMatch(/couldn't check 'openrig-core' for files it no longer ships \(EIO\)/);
+    await svc(fs).ensureVendored("openrig-core");
+    expect(fs._store[`${TARGET}/skills/openrig-operator/SKILL.md`]).toBeUndefined();
+  });
+
+  it("on disk: a link the person put at a dropped file's path is never followed or moved; its skill stays whole, and is named", async () => {
+    const realFs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+    const { nodePluginVendorFs } = await import("../src/domain/plugin-vendor-service.js");
+    const root = realFs.mkdtempSync(path.join(os.tmpdir(), "c1-link-"));
+    try {
+      const assets = path.join(root, "assets", "plugins"), history = path.join(root, "assets", "plugin-history"), copy = path.join(root, "home", "plugins", "openrig-core");
+      const put = (file: string, text: string) => { realFs.mkdirSync(path.dirname(file), { recursive: true }); realFs.writeFileSync(file, text); };
+      for (const dir of [path.join(assets, "openrig-core"), copy]) {
+        put(path.join(dir, ".claude-plugin/plugin.json"), '{"name":"openrig-core","version":"0.1.67"}');
+        put(path.join(dir, ".codex-plugin/plugin.json"), '{"name":"openrig-core","version":"0.1.67"}');
+        put(path.join(dir, "skills/openrig-user/SKILL.md"), "# user");
+      }
+      put(path.join(history, "openrig-core.shipped.json"), JSON.stringify({ "skills/openrig-operator/SKILL.md": [hashOf("# operator")] }));
+      // The person's own skill, and their link to it where an old release's file was, with the same text.
+      put(path.join(copy, "skills/my-operator/SKILL.md"), "# operator");
+      realFs.mkdirSync(path.join(copy, "skills/openrig-operator"));
+      realFs.symlinkSync("../my-operator/SKILL.md", path.join(copy, "skills/openrig-operator/SKILL.md"));
+      const logger = vi.fn();
+      await new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: path.join(root, "home", "plugins"), fs: nodePluginVendorFs(), logger }).ensureVendored("openrig-core");
+      const link = path.join(copy, "skills/openrig-operator/SKILL.md");
+      expect(realFs.lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(realFs.readFileSync(link, "utf8")).toBe("# operator");
+      expect(realFs.readFileSync(path.join(copy, "skills/my-operator/SKILL.md"), "utf8")).toBe("# operator");
+      expect(realFs.existsSync(path.join(root, "home", "backups"))).toBe(false);
+      expect(said(logger)).toMatch(/no longer ships skill openrig-operator, but it holds a change of the person's \(skills\/openrig-operator\/SKILL\.md not a plain file\)/);
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 function hashOf(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-describe("openrig-core's shipped history (C1)", () => {
+describe("openrig-core's shipped history", () => {
   it("recognises the skills 0.4 retired, as releases shipped them, and only paths outside today's plugin are retired", () => {
     const history = JSON.parse(readFileSync(new URL("../assets/plugin-history/openrig-core.shipped.json", import.meta.url), "utf8")) as Record<string, string[]>;
     for (const skill of ["openrig-architect", "openrig-operator", "agent-startup-and-context-ingestion"]) {
