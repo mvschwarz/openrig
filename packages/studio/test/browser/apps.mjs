@@ -288,8 +288,9 @@ window.harness.run = async () => {
       && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${JSON.stringify(unreadable)} ${rowMsg("observatory")}`);
   }
   H.shipped = SHIP;
-  // An unknown outcome (Core's answer lost on the host's side) and a gateway's lost answer (502, unreached) are waited out the same way.
-  for (const lost of [{ id: "observatory", name: "Observatory", state: "unknown" }, { ok: false, status: 502, unreached: true }]) {
+  // An unknown outcome (Core's answer lost on the host's side), a gateway's lost answer (502, unreached) and a success whose body the browser
+  // couldn't read (api's bare { ok: true }, no state; CodeRabbit on #5681) are waited out the same way.
+  for (const lost of [{ id: "observatory", name: "Observatory", state: "unknown" }, { ok: false, status: 502, unreached: true }, { ok: true }]) {
     TURN_ON.limitMs = 400; H.turnOn = lost; H.went = [];
     const at = H.reads; const back = (n) => (n <= at + 1 ? reg : withObs);
     main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(back), sig());
@@ -302,8 +303,12 @@ window.harness.run = async () => {
     const ctx = ctxOf(reg); const api = ctx.api; let started = false;   // reads stall only once Turn on is pressed
     ctx.api = (p, o) => { if (o?.method === "POST") started = true; return started && (p === "/api/studio/apps" || p === "/api/studio/apps/shipped") ? never : api(p, o); };
     main = fresh("main"); await apps.main(main, { app: "" }, ctx, sig());
-    turn("observatory").click(); await wait(600);
-    check("…a read that stalls: the wait still ends, unconfirmed, with Turn on back", rowMsg("observatory") === "Studio couldn't read whether Observatory is on just now. If the turn-on is still under way, check Apps in a moment."
+    const unread = "Studio couldn't read whether Observatory is on just now. If the turn-on is still under way, check Apps in a moment.";
+    // Polled, not a fixed wait: the wait and the final read are chained timers, and a loaded event loop can run past any fixed sleep
+    // (CodeRabbit on #5681, as for the case below).
+    turn("observatory").click();
+    for (const end = Date.now() + 5000; Date.now() < end && !(rowMsg("observatory") === unread && turn("observatory")?.getAttribute("aria-disabled") !== "true");) await wait(20);
+    check("…a read that stalls: the wait still ends, unconfirmed, with Turn on back", rowMsg("observatory") === unread
       && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${rowMsg("observatory")} ${turn("observatory")?.getAttribute("aria-disabled")}`);
     TURN_ON.finalMs = 10_000; }
   // No answer at all (the restart took this machine's answer with it): it waits the same way and opens the app once it's listed.

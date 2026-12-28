@@ -89,7 +89,10 @@ function offSection(slot, off, ctx, signal, { heading = true, open = (/** @type 
     if (r?.state === "active") { st.set(a.id, { done: true }); ctx.refreshSidebar?.(); open(a.id); return; }
     // Restarting, or an answer lost on the way (this machine stopped answering, a gateway in front of it lost it, or Core's answer to this
     // Studio was lost): the turn-on may be under way, so wait for Apps to list it.
-    if (r?.state === "restarting" || r?.state === "unknown" || (r?.ok === false && (r?.status === 0 || r?.unreached === true))) {
+    // So is a success with no state the page knows: the host answered, but the browser couldn't read its body (api gives a bare { ok: true }),
+    // so whether Core turned it on isn't known (CodeRabbit on #5681).
+    const unreadOk = !!r && r.ok !== false && !["active", "restarting", "unknown", "failed", "pending"].includes(r.state);
+    if (r?.state === "restarting" || r?.state === "unknown" || unreadOk || (r?.ok === false && (r?.status === 0 || r?.unreached === true))) {
       // Core restarts the Studio with the app on (an app that brings a provider only starts with the Studio). Reads fail while it's down;
       // once Apps lists the app, it opens.
       st.set(a.id, { busy: true, msg: AWORDS.restarting(name) }); draw();
