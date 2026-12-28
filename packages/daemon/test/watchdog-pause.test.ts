@@ -513,28 +513,23 @@ describe("watchdog pause and resume", () => {
       const first = register({ targetSession: "first@team", specYaml: spec("first@team"), intervalSeconds: 60 });
       const bounced = register({ targetSession: "bounced@team", specYaml: spec("bounced@team"), intervalSeconds: 60 });
       const delivered: string[] = [];
-      let release!: () => void;
-      let started!: () => void;
-      const deliveryStarted = new Promise<void>((resolve) => { started = resolve; });
-      const blocked = new Promise<void>((resolve) => { release = resolve; });
       const engine = new WatchdogPolicyEngine({
         jobsRepo: jobs, historyLog: history, eventBus: bus,
         deliver: async (req) => {
           delivered.push(req.targetSession);
-          if (req.targetSession === first.targetSession) { started(); await blocked; }
+          // While the first job's delivery is under way, the second is paused and resumed. Done here, synchronously,
+          // so it lands before the pass reaches the second job; the resume is a second after the second job's
+          // registration, so its new boundary is after the pass's due time.
+          if (req.targetSession === first.targetSession) {
+            const resumedAt = new Date(Date.parse(bounced.registeredAt) + 1000).toISOString();
+            jobs.pause(bounced.jobId, resumedAt, null, null);
+            expect(jobs.resume(bounced.jobId, resumedAt)).toBe(true);
+          }
           return { status: "ok" };
         },
       });
       const s = new WatchdogScheduler({ jobsRepo: jobs, policyEngine: engine, now: () => new Date(Date.parse(bounced.registeredAt) + 60_000) });
-      const tick = s.runTickNow();
-      await deliveryStarted;
-      try {
-        expect((await post(`${bounced.jobId}/pause`)).status).toBe(200);
-        expect((await post(`${bounced.jobId}/resume`)).status).toBe(200);
-      } finally {
-        release();
-        await tick;
-      }
+      await s.runTickNow();
       expect(delivered).toEqual([first.targetSession]);
       expect(history.countForJob(bounced.jobId)).toBe(0);
     });
