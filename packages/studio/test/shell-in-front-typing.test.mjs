@@ -128,7 +128,11 @@ test("isShellCommand and paneCommand: Core's shells (a login shell's '-' taken o
   assert.equal(await paneCommand("bad seat:x", { run: run("zsh") }), null, "a seat that isn't one name never reaches tmux");
   let asked = null;
   await paneCommand("lead@team", { run: (_cmd, args, o, cb) => { asked = { args, env: o.env }; cb(null, "zsh"); }, tmpdir: "/tmp/core-tmux" });
-  assert.deepEqual(asked.args, ["display-message", "-p", "-t", "=lead@team:", "#{pane_current_command}"], "the session's active pane, read only");
+  assert.deepEqual(asked.args, ["list-panes", "-t", "=lead@team:", "-F", "#{pane_current_command}"], "the panes Core's delivery checks, read only");
+  // With more than one pane, the active one may not be the registered pane Core types into, so none is read (the caller asks Core, which
+  // reads the registered pane) rather than allowing or refusing typing by the wrong pane.
+  assert.equal(await paneCommand("lead@team", { run: run("zsh\nclaude\n") }), null, "two panes: none read");
+  assert.equal(await paneCommand("lead@team", { run: run("claude\nzsh\n") }), null, "either order");
   assert.equal(asked.env.TMUX_TMPDIR, "/tmp/core-tmux"); assert.equal(asked.env.TMUX, undefined, "never $TMUX");
 });
 

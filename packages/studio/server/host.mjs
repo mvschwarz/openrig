@@ -76,14 +76,19 @@ export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = exe
 export const SHELL_COMMANDS = Object.freeze(["bash", "zsh", "sh", "fish", "nu", "dash", "ksh", "tcsh", "csh"]);
 export const isShellCommand = (/** @type {unknown} */ command) => SHELL_COMMANDS.includes(String(command ?? "").trim().replace(/^-/, ""));
 /** What runs in front in the agent's tmux pane now (tmux's pane_current_command), read the same way as paneGeometry: on Core's socket
- *  directory, never $TMUX, read-only. null when it can't be read. @param {string} seat */
+ *  directory, never $TMUX, read-only. null when it can't be read.
+ *  Only a window with ONE pane is read: Core types into the seat's registered pane, which must be among its session's panes, so a lone
+ *  pane is that pane. With more than one, the active pane may not be the registered one, so this reads none and the caller asks Core
+ *  (whose check reads the registered pane). @param {string} seat */
 export function paneCommand(seat, { tmpdir = process.env.TMUX_TMPDIR, run = execFile, timeoutMs = 1500 } = {}) {
   return new Promise((ok) => {
     if (typeof seat !== "string" || !/^[^\s:]{1,240}$/.test(seat)) { ok(null); return; }
     const env = { ...process.env, ...(tmpdir ? { TMUX_TMPDIR: tmpdir } : {}) }; delete env.TMUX;
     try {
-      run("tmux", ["display-message", "-p", "-t", `=${seat}:`, "#{pane_current_command}"], { timeout: timeoutMs, env }, (err, out) => {
-        const c = err ? "" : String(out ?? "").trim();
+      // The same pane set Core's delivery checks (listSessionPanes: the session's current window, =<session>:).
+      run("tmux", ["list-panes", "-t", `=${seat}:`, "-F", "#{pane_current_command}"], { timeout: timeoutMs, env }, (err, out) => {
+        const lines = err ? [] : String(out ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+        const c = lines.length === 1 ? lines[0] : "";
         ok(/^-?[\w.+-]{1,64}$/.test(c) ? c : null);
       });
     } catch { ok(null); }
