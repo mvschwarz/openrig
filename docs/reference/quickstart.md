@@ -102,7 +102,7 @@ rig setup --providers claude
 
 Use `codex` or `both` in place of `claude` to match the coding agents you use. Add `--dry-run` first to see the plan without changing anything. Setup does four things:
 - it checks Node.js, tmux and your sign-in;
-- it installs a missing tmux (with Homebrew on macOS, if you have it) or the coding agent you chose;
+- it installs a missing tmux on macOS (with Homebrew, if you have it; on Linux, install tmux yourself) or the coding agent you chose;
 - it installs Herdr, a terminal workspace app the OpenRig view can use, unless you add `--no-herdr`;
 - it adds an OpenRig block to `~/.tmux.conf` (mouse support and longer scrollback).
 
@@ -212,8 +212,8 @@ curl -fsSL https://openrig.dev/install.sh | sh -s -- --dry-run
 curl -fsSL https://openrig.dev/install.sh | sh
 ```
 
-It checks Node.js and npm, installs the latest `@openrig/cli`, then runs `rig setup`. It doesn't know which coding agent
-you use, so it checks and may install both. For just one, use steps 1 and 2. If a sign-in is missing, setup reports
+It checks Node.js and npm, installs the latest `@openrig/cli`, then runs `rig setup`. On its own it checks and may
+install both coding agents. For just one, add `--providers claude` (or `codex`) after `sh -s --`. If a sign-in is missing, setup reports
 it as the step to finish: sign in, then continue at step 3.
 
 ## What these words mean
