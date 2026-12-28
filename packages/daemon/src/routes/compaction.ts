@@ -422,7 +422,7 @@ function waitEndedMessage(sessionName: string, reason: string,
   const what = reason === "map_complete_seat_never_idle"
     ? `Compaction for '${sessionName}': map complete, seat never idle within the bounded wait; managed compaction is disarmed.`
     : skipped
-      ? `Compaction for '${sessionName}' ran with --skip-map, so it didn't wait for a restore map: it waited for the seat to read idle after the preparation request, and that didn't happen within the 180-second wait, so /compact was not sent and managed compaction is disarmed.`
+      ? `Compaction for '${sessionName}' ran with --skip-map, so it didn't wait for a restore map. It waited for the seat to read idle after the preparation request. That didn't happen within the 180-second wait, so /compact was not sent and managed compaction is disarmed.`
       : `The restore map was not completed in time for '${sessionName}'; managed compaction is disarmed.`;
   const reading = prep?.latestReading;
   const seen = !prep ? ""

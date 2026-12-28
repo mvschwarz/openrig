@@ -510,7 +510,7 @@ for(const pane of ['running','unknown'] as const)it(`a --skip-map request whose 
  expect(body.error).not.toContain('--skip-map once');
  expect(body.error).not.toContain('use --skip-map');
  expect(body.error).not.toContain('restore map was not completed');
- expect(body.error).toContain("ran with --skip-map, so it didn't wait for a restore map: it waited for the seat to read idle after the preparation request");
+ expect(body.error).toContain("ran with --skip-map, so it didn't wait for a restore map. It waited for the seat to read idle after the preparation request. That didn't happen within the 180-second wait, so /compact was not sent");
  expect(body.error).toContain('/compact was not sent');
  expect(body.error).toContain(pane==='running'?'was still working (fixture_working)':"couldn't tell whether it was working or idle (no_activity_signal)");
  expect(body.error).toContain("--skip-map doesn't change this wait");
