@@ -306,6 +306,12 @@ export function mirrorBody(/** @type {{ asker: string, summary: string, question
   lines.push("", machine ? `You can also answer it in Needs you on ${machine}.` : "You can also answer it in this computer's Needs you.");
   return lines.join("\n");
 }
+/** What a copy asked, as a short fingerprint: the card's summary and its questions' words and choices. Kept with the copy when it goes, and
+ *  compared before its answer is applied: a pending card can be updated to ask something else under the same id, and an answer given to the
+ *  old question must never land on the new one. @param {unknown} summary @param {any[]} questions */
+export const subjectOf = (summary, questions) => crypto.createHash("sha256").update(JSON.stringify([String(summary ?? "").trim(),
+  (Array.isArray(questions) ? questions : []).map((q) => [String(q?.question ?? ""), (Array.isArray(q?.options) ? q.options : []).map((o) => String(o?.label ?? ""))])])).digest("base64url").slice(0, 16);
+
 /** The person's answer as Core's relayed answer (the "seat" way): the card's one question, and its option when the words are exactly one of
  *  its choices (or its number). @param {string} text @param {any[]} questions */
 export function relayOf(text, questions) {
@@ -432,6 +438,18 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     }
     const card = await get(`/api/queue/${encodeURIComponent(id)}`).catch(() => null);
     if (card?.status !== 200 || card.body?.qitemId !== id) continue;   // the card unread: next pass, never a relay without its questions
+    // What the copy asked must still be what the card asks: a pending card updated to a new question since keeps its id and state, and the
+    // answer given on the network answered the old one. So it isn't applied; the new question goes to the network again, as a new copy, in
+    // this pass. A copy recorded before this check has no subject: relayed as before. A card whose question can't be read now waits.
+    if (c.sent.subject) {
+      const summaryNow = typeof card.body?.summary === "string" ? card.body.summary : open.get(id)?.summary;
+      if (typeof summaryNow !== "string") continue;
+      if (subjectOf(summaryNow, questionsOf(card.body)) !== c.sent.subject) {
+        cards[id] = { ...c, sent: null, failed: c.sent.attempt ?? 1, retryAt: null, resent: { at: iso, why: "changed" } };
+        once(`changed-${id}`, "studio-ui: a question changed after it went to the network's Needs you, so the answer given there wasn't applied here; the new question goes to the network again");
+        continue;
+      }
+    }
     const relay = relayOf(words, questionsOf(card.body));
     const w = await post(`/api/queue/${encodeURIComponent(id)}/relayed-answer`, { attributedTo: `${person}@external`, channel: "network-request", ...relay,
       ...(typeof row.tsUpdated === "string" && Number.isFinite(Date.parse(row.tsUpdated)) ? { answeredAt: row.tsUpdated } : {}), actor }).catch(() => null);
@@ -515,7 +533,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
           once("several-people", "studio-ui: a question stays in this computer's Needs you only: more than one person is on this network, and this machine's OpenRig can't say who answered there");
           continue;
         }
-        if (!await record({ req, at: iso, to: owner.seat, attempt, how: "seat" })) return { skipped: "unwritable" };
+        if (!await record({ req, at: iso, to: owner.seat, attempt, how: "seat", subject: subjectOf(o.summary, qs) })) return { skipped: "unwritable" };
         r = await net.askPerson({ requestId: req, seat: owner.seat, summary: o.summary || `${o.asker || "An agent"} has a question`, body: mirrorBody({ asker: o.asker, summary: o.summary, questions: qs, machine }) })
           .catch(() => ({ unknown: true }));
       }
