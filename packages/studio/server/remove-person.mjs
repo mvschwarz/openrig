@@ -19,6 +19,8 @@ export const REMOVE_WORDS = Object.freeze({
   wasConfiguredLast: "To choose who you are in Viewing as again, add someone with rig gateway human add.",
   unknown: "That person isn't on this machine now.",
   failed: "That didn't work just now. Try again in a moment.",
+  // The page confirmed someone by name, and Core now lists someone else under that id (removed and added again meanwhile).
+  changed: "That person changed since you chose Remove, so nobody was removed. Check the list and try again.",
 });
 
 /** What rig printed when it refused: its LAST two lines (its daemon retries and "Gave up…" come first, the refusal itself last). @param {unknown} errOut */

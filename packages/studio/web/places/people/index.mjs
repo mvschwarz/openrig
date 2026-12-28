@@ -28,9 +28,10 @@ export function addMeTpl({ suggest, adding, line }) {
     <button class="or-btn primary" type="submit" ?disabled=${adding} aria-busy=${adding ? "true" : nothing}>${adding ? ADD_ME_WORDS.adding : ADD_ME_WORDS.button}</button>
     ${line ? html`<p class="or-notice bad" role="status" data-add-me-said>${line}</p>` : nothing}</form>`;
 }
-/** A removal refused because the person isn't here any more (the host's 404: someone removed them first), so the list is out of date.
+/** A removal refused because the list is out of date: the person isn't here any more (the host's 404: someone removed them first), or
+ *  someone else is under that id now (409 changed).
  *  @param {any} r the host's answer */
-export const goneAlready = (r) => r?.ok === false && r.status === 404;
+export const goneAlready = (r) => r?.ok === false && (r.status === 404 || (r.status === 409 && r.code === "changed"));
 
 export const PWORDS = Object.freeze({
   title: "People", all: "All people", find: "Find a person", noMatch: "No one matches.",
@@ -294,7 +295,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (no) { const id = no.getAttribute("data-person-remove-no"); rm.asking = null; draw(); focus(`[data-person-remove="${esc(id)}"]`); return; }
       if (!yes || rm.busy) return;
       const id = yes.getAttribute("data-person-remove-yes"); rm.asking = null; rm.busy = id; rm.line = ""; draw();
-      const r = await Promise.resolve(ctx.api("/api/studio/people/remove", { method: "POST", body: { person: id } })).catch(() => null);
+      // Whom the confirm named, so a person added again under that id meanwhile isn't removed unconfirmed.
+      const nameOf = (/** @type {string} */ x) => /** @type {any} */ (people)?.people?.find?.((/** @type {any} */ p) => p?.id === x)?.name;
+      const r = await Promise.resolve(ctx.api("/api/studio/people/remove", { method: "POST", body: { person: id, name: nameOf(id) } })).catch(() => null);
       rm.busy = null;
       if (!r || r.ok === false) {
         rm.line = typeof r?.why === "string" && r.why ? r.why : PWORDS.removeFailed; rm.bad = true;

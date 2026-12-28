@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHost, attachHost } from "../server/host.mjs";
-import { REMOVE_WORDS, removeRefusal, refusalText, refusalError, configuredCustomer, recordRemoval, removedIds } from "../server/remove-person.mjs";
+import { REMOVE_WORDS, removeRefusal, refusalText, refusalError, configuredCustomer, configGone, recordRemoval, removedIds } from "../server/remove-person.mjs";
 import { machineList, peopleTpl, PWORDS, goneAlready } from "../web/places/people/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
@@ -19,6 +19,7 @@ async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @ty
   const fetchImpl = async (/** @type {any} */ u) => String(u).endsWith("/api/gateway/connections") ? new Response(JSON.stringify({ humans }), { headers: { "content-type": "application/json" } })
     : new Response("{}", { status: 404 });
   const removeHuman = async (/** @type {string} */ id) => {
+    if (refuse === "removed, then rig failed") { removed.push(id); humans.splice(humans.findIndex((h) => h.entityId === id), 1); throw new Error("Error: timed out"); }
     if (refuse) throw new Error(refuse);
     removed.push(id); humans.splice(humans.findIndex((h) => h.entityId === id), 1);
   };
@@ -27,7 +28,7 @@ async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @ty
   const s = attachHost(http.createServer(), h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close());
   cfg.port = /** @type {any} */ (s.address()).port;
   const origin = `http://127.0.0.1:${cfg.port}`, headers = {};
-  const remove = async (/** @type {any} */ person) => { const r = await fetch(origin + "/api/studio/people/remove", { method: "POST", headers: { ...headers, origin, "content-type": "application/json" }, body: JSON.stringify({ person }) });
+  const remove = async (/** @type {any} */ person, /** @type {any} */ more = {}) => { const r = await fetch(origin + "/api/studio/people/remove", { method: "POST", headers: { ...headers, origin, "content-type": "application/json" }, body: JSON.stringify({ person, ...more }) });
     return { status: r.status, body: await r.json() }; };
   const read = async () => (await fetch(origin + "/api/studio/people", { headers })).json();
   const info = async () => (await fetch(origin + "/api/studio/info", { headers })).json();
@@ -244,4 +245,31 @@ test("a person someone else already removed: the refusal is said, and People rea
   assert.equal(goneAlready({ ok: false, status: 0 }), false, "no answer: nothing is known");
   const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(goneAlready\(r\)\) \{ d\.again\(\); await refresh\(\);/, "a stale list is read again, not only redrawn");
+});
+
+test("the confirm is for the person it named: someone re-added under that id since isn't removed, and the page reads the list again", async (t) => {
+  const humans = [{ entityId: "rosa", displayName: "Rosa" }, { entityId: "sam", displayName: "Sam Lee" }];
+  const h = await host(t, { humans });
+  const r = await h.remove("sam", { name: "Sam" });   // the page confirmed "Remove Sam?"; Core now lists a different Sam under that id
+  assert.deepEqual([r.status, r.body.reason], [409, "changed"]);
+  assert.equal(r.body.why, REMOVE_WORDS.changed);
+  assert.deepEqual(h.removed, [], "nobody removed");
+  assert.equal(goneAlready({ ok: false, status: 409, why: r.body.why, code: "changed" }), true, "the page reads the list again");
+  assert.equal((await h.remove("sam", { name: "Sam Lee" })).status, 200, "the name it confirmed: removed");
+  const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /body: \{ person: id, name: nameOf\(id\) \}/, "the page sends whom it confirmed");
+});
+
+test("rig fails after Core already removed them: that's said as removed, not as a failure", async (t) => {
+  const h = await host(t, { humans: two(), refuse: "removed, then rig failed" });
+  const r = await h.remove("sam");
+  assert.deepEqual([r.status, r.body.said], [200, "Removed Sam."]);
+  assert.deepEqual((await h.read()).people.map((/** @type {any} */ p) => p.id), ["rosa"]);
+});
+
+test("a person re-added under a removed id stands again: this Studio's history never hides someone Core lists", () => {
+  const removed = new Set(["sam"]);
+  assert.equal(configGone([{ id: "rosa" }, { id: "sam" }], "sam", removed), false, "listed again: they stand");
+  assert.equal(configuredCustomer("sam@external", [{ id: "sam" }], removed), "sam@external");
+  assert.equal(configGone([], "sam", removed), true, "not listed, and removed here: gone though Core lists no one");
 });

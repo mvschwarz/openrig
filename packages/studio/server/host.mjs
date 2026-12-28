@@ -2905,6 +2905,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!Array.isArray(list)) return json(res, 503, { ok: false, why: REMOVE_WORDS.failed, reason: "unread" });
         const h = list.find((x) => x.id === id);
         if (!h || cfg.hiddenPeople?.includes(id)) return json(res, 404, { ok: false, why: REMOVE_WORDS.unknown, reason: "unknown" });
+        // The confirm named someone: an id can be removed and added again, so the person it named must be the one Core lists under it now.
+        if (typeof b?.name === "string" && b.name !== (h.name || id)) return json(res, 409, { ok: false, why: REMOVE_WORDS.changed, reason: "changed", code: "changed" });
         // No guards: this Studio has no sign-in, so the person it views as proves nothing about who acted, and Core's own remove (not forced)
         // decides, refusing while they have open work or it can't check. Afterwards a pick of them is ignored (personOf), and the person or
         // customer the config names, if it was them, stands no more (actorOf): nobody is "you" until a person is chosen, and the answer says so.
@@ -2912,7 +2914,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         try { await (removeHumanOpt ?? removeHuman)(id); }
         catch (e) {
           const why = /** @type {any} */ (e)?.refusal ?? removeRefusal(String(/** @type {any} */ (e)?.message ?? ""));
-          if (why !== "gone") return json(res, why === "failed" ? 502 : 409, { ok: false, why: why === "busy" ? REMOVE_WORDS.busy(name) : why === "unread" ? REMOVE_WORDS.unread(name) : REMOVE_WORDS.failed, reason: why });
+          // rig failed without a refusal (a timeout, say): Core may have removed them anyway. Its list says which; never "didn't work" for a
+          // removal that happened. (Core's refusals, open work and couldn't check, are made before anything changes.)
+          const happened = why === "failed" && await (async () => { humansCache.at = 0; const after = await humans(); return Array.isArray(after) && !after.some((x) => x.id === id); })();
+          if (why !== "gone" && !happened) return json(res, why === "failed" ? 502 : 409, { ok: false, why: why === "busy" ? REMOVE_WORDS.busy(name) : why === "unread" ? REMOVE_WORDS.unread(name) : REMOVE_WORDS.failed, reason: why });
         }
         humansCache.at = 0; removedHere.add(id);
         // What this Studio knows: when, and whom the page was viewing as (a view, not who acted). A history that can't be written doesn't undo
