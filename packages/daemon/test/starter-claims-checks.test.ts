@@ -11,7 +11,9 @@ const flat = (rel: string) => readFileSync(join(SPECS, rel), "utf8").replace(/\s
 describe("the starter's claims and checks", () => {
   it("the builder names the check behind each behavior, reports an unexercised one as not checked, and says how it ran the result", () => {
     const role = flat("agents/development/implementer/guidance/role.md");
-    expect(role).toContain("Name the check behind each behavior you report: the test, or the command and what it showed.");
+    expect(role).toContain("Name the check behind each behavior you report: the test, or the command, the inputs it tried and what it showed.");
+    // A rule tried with one case of several (a trailing space, not spaces inside) was reported as wholly working.
+    expect(role).toContain("A rule with several cases is checked only for the cases you tried: name those, and report the rest as not checked.");
     expect(role).toContain("A behavior no check exercised is reported as not checked, never as working.");
     expect(role).toContain("Say how you ran the result (the command, and the address or file you opened) so a checker can run it the same way.");
   });
@@ -25,8 +27,8 @@ describe("the starter's claims and checks", () => {
 
   it("the starter's culture carries both: the handoff lists each claim with its check and how to run it; the checker runs it the same way", () => {
     const culture = flat("rigs/launch/starter/CULTURE.md");
-    expect(culture).toContain("each behavior it claims with the check that showed it, how to run the result, and any limits.");
-    expect(culture).toContain("A behavior no check exercised is listed as not checked, never as working.");
+    expect(culture).toContain("each behavior it claims with the check that showed it and the inputs it tried, how to run the result, and any limits.");
+    expect(culture).toContain("A behavior, or a case of one, that no check exercised is listed as not checked, never as working.");
     expect(culture).toContain("The checker runs the candidate the way the owner did, exercises each claimed behavior (through its code when the running result can't be opened)");
     expect(culture).toContain("A claim it couldn't exercise is a finding.");
   });

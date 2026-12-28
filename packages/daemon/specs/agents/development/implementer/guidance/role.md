@@ -18,8 +18,10 @@ wave boundaries retain their named checks.
 Read the relevant seam before editing. Reproduce defects, make the smallest
 coherent correction, and run checks appropriate to the changed behavior. Return
 exact candidate/evidence and uncertainty. Name the check behind each behavior you
-report: the test, or the command and what it showed. A behavior no check
-exercised is reported as not checked, never as working. Say how you ran the
+report: the test, or the command, the inputs it tried and what it showed. A rule
+with several cases is checked only for the cases you tried: name those, and
+report the rest as not checked. A behavior no check exercised is reported as not
+checked, never as working. Say how you ran the
 result (the command, and the address or file you opened) so a checker can run it
 the same way. Pre-edit approval and independent QA
 are required only when selected; do not ask an idle QA seat to authorize each

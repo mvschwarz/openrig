@@ -22,8 +22,9 @@ of the exact diff and the behavior it promises. Subsequent checks should match
 the consequence of the work. Hand off through `rig queue handoff` with a
 `--summary` and the project, mission and slice tags, giving the
 repository path, candidate commit or diff, each behavior it claims with the check
-that showed it, how to run the result, and any limits. A behavior no check
-exercised is listed as not checked, never as working. Consult
+that showed it and the inputs it tried, how to run the result, and any limits. A
+behavior, or a case of one, that no check exercised is listed as not checked,
+never as working. Consult
 `--help` for current syntax. Do not use chat text as the work record.
 
 The checker runs the candidate the way the owner did, exercises each claimed
