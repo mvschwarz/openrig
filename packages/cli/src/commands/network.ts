@@ -232,9 +232,12 @@ function withoutOwnSeat(data: Record<string, unknown>): Record<string, unknown> 
     ...(Array.isArray(team.hostedMembers) ? { hostedMembers: others(team.hostedMembers) } : {}) } };
 }
 
+/** Connection refusals whose message is written for the person: shown without their code in ordinary output. */
+const READABLE_REFUSALS = new Set(["seat_already_connected", "participant_already_connected"]);
+
 export function networkCommand(depsOverride?: NetworkDeps): Command {
   const cmd = new Command("network")
-    .description("Connect selected local seats to a remote hub, see their status, and disconnect them. Experimental and unsupported: use it only if you choose to, at your own risk");
+    .description("Connect selected local seats to a network, see where each stands, and disconnect them");
   const getDeps = (): NetworkDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   const client = async () => {
@@ -246,7 +249,9 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
   const finish = (status: number, data: unknown, json: boolean | undefined, ok: (data: Record<string, unknown>) => string) => {
     if (status >= 400) {
       const error = data as { error?: string; message?: string };
-      console.error(json ? JSON.stringify(data) : `${error.message ?? "The daemon refused this"} (${error.error ?? status})`);
+      // A connection refusal's own words say what happened, so a person reads them without the code after them; --json keeps it.
+      const plain = !!error.message && !!error.error && READABLE_REFUSALS.has(error.error);
+      console.error(json ? JSON.stringify(data) : plain ? error.message! : `${error.message ?? "The daemon refused this"} (${error.error ?? status})`);
       process.exitCode = status >= 500 ? 2 : 1;
       return;
     }
