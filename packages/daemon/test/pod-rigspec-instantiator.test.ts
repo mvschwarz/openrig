@@ -273,6 +273,31 @@ describe("PodRigInstantiator", () => {
     db.close();
   });
 
+  it("stores the spec's top-level label with the rig it creates, and export writes it back", async () => {
+    const { db, rigRepo, sessionRegistry, inst } = setup();
+    try {
+      const labelled = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec({ name: "labelled", label: "Build and check" })), RIG_ROOT);
+      expect(labelled.ok, JSON.stringify(labelled)).toBe(true);
+      if (!labelled.ok) return;
+      expect(rigRepo.getRig(labelled.result.rigId)!.rig.label).toBe("Build and check");
+      const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+      const exporter = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) });
+      const exported = exporter.exportRig(labelled.result.rigId) as RigSpec;
+      expect(exported.label).toBe("Build and check");
+      expect(RigSpecSchema.normalize(RigSpecCodec.parse(RigSpecCodec.serialize(exported)) as Record<string, unknown>).label).toBe("Build and check");
+
+      const materialized = await inst.materialize(RigSpecCodec.serialize(makeRigSpec({ name: "labelled-adopt", label: "Adopted team" })), RIG_ROOT);
+      expect(materialized.ok, JSON.stringify(materialized)).toBe(true);
+      if (materialized.ok) expect(rigRepo.getRig(materialized.result.rigId)!.rig.label).toBe("Adopted team");
+
+      const plain = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec({ name: "plain" })), RIG_ROOT);
+      expect(plain.ok, JSON.stringify(plain)).toBe(true);
+      if (!plain.ok) return;
+      expect(rigRepo.getRig(plain.result.rigId)!.rig.label).toBeNull();
+      expect(exporter.exportRig(plain.result.rigId)).not.toHaveProperty("label");
+    } finally { db.close(); }
+  });
+
   it.each(["rig", "pod"])("imports and exports a %s-level deferred escalation before its destination rig exists", async level => {
     const { db, rigRepo, sessionRegistry, inst } = setup();
     try {

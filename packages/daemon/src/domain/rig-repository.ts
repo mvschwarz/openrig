@@ -404,14 +404,14 @@ export class RigRepository {
     this.db = db;
   }
 
-  createRig(name: string, installRoot?: string): Rig {
+  /** `opts.label` is the rig spec's top-level `label:`, the rig's readable team name. */
+  createRig(name: string, installRoot?: string, opts?: { label?: string }): Rig {
     const id = ulid();
-    if (installRoot !== undefined) {
-      this.db.prepare("INSERT INTO rigs (id, name, install_root) VALUES (?, ?, ?)")
-        .run(id, name, installRoot);
-    } else {
-      this.db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run(id, name);
-    }
+    const columns = ["id", "name"];
+    const values: string[] = [id, name];
+    if (installRoot !== undefined) { columns.push("install_root"); values.push(installRoot); }
+    if (opts?.label) { columns.push("label"); values.push(opts.label); }
+    this.db.prepare(`INSERT INTO rigs (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`).run(...values);
 
     const rig = this.rowToRig(
       this.db.prepare("SELECT * FROM rigs WHERE id = ?").get(id) as RigRow
@@ -1475,6 +1475,8 @@ export class RigRepository {
     return {
       id: row.id,
       name: row.name,
+      // A fixture that leaves out migration 241 has no label column.
+      label: row.label ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1590,6 +1592,7 @@ export class RigRepository {
 interface RigRow {
   id: string;
   name: string;
+  label?: string | null;
   created_at: string;
   updated_at: string;
 }

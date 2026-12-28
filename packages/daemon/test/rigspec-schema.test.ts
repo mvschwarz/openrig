@@ -73,6 +73,18 @@ describe("RigSpec schema (pod-aware)", () => {
     }
   });
 
+  it.each([7, "", "   ", null, {}, true])("refuses a top-level label that is not a non-empty string: %j", value => {
+    const result = RigSpecSchema.validate({ ...VALID_RIG, label: value });
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain("label: must be a non-empty string");
+  });
+
+  it("keeps a top-level label trimmed, and leaves it absent when the spec has none", () => {
+    expect(RigSpecSchema.validate({ ...VALID_RIG, label: "  Build and check " }).valid).toBe(true);
+    expect(RigSpecSchema.normalize({ ...VALID_RIG, label: "  Build and check " }).label).toBe("Build and check");
+    expect(RigSpecSchema.normalize(structuredClone(VALID_RIG))).not.toHaveProperty("label");
+  });
+
   // T1: valid rig with embedded pods passes validation
   it("valid rig with embedded pods passes validation", () => {
     const result = RigSpecSchema.validate(VALID_RIG);

@@ -61,6 +61,15 @@ describe("RigSpec codec (pod-aware)", () => {
     expect(members[1]!["id"]).toBe("qa");
   });
 
+  it("a rig's top-level label round-trips through serialize, parse and normalize, written after its name", () => {
+    const yaml = RigSpecCodec.serialize({ ...VALID_RIG, label: "Build and check" });
+    expect(yaml.split("\n").slice(0, 3)).toEqual(['version: "0.2"', "name: dev-rig", "label: Build and check"]);
+    const parsed = RigSpecCodec.parse(yaml) as Record<string, unknown>;
+    expect(RigSpecSchema.validate(parsed).valid).toBe(true);
+    expect(RigSpecSchema.normalize(parsed).label).toBe("Build and check");
+    expect(RigSpecCodec.serialize(VALID_RIG)).not.toMatch(/^label:/m);
+  });
+
   it("culture_file round-trips through serialize/parse", () => {
     const yaml = RigSpecCodec.serialize(VALID_RIG);
     expect(yaml).toContain("culture_file: culture.md");

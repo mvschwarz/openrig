@@ -38,6 +38,8 @@ interface RigSpecReviewBase {
   sourceState: SourceState;
   kind: "rig";
   name: string;
+  /** The spec's top-level `label:`, its readable team name, when it has one. */
+  label?: string;
   version: string;
   summary?: string;
   cultureFile?: string;
@@ -52,7 +54,7 @@ export interface PodAwareRigSpecReview extends RigSpecReviewBase {
     id: string;
     namespace?: string;
     label?: string;
-    members: Array<{ id: string; agentRef: string; runtime: string; profile?: string }>;
+    members: Array<{ id: string; label?: string; agentRef: string; runtime: string; profile?: string }>;
     edges: Array<{ from: string; to: string; kind: string }>;
   }>;
   edges: Array<{ from: string; to: string; kind: string }>;
@@ -140,6 +142,7 @@ export class SpecReviewService {
     const name = obj["name"] as string;
     const version = obj["version"] as string;
     const summary = obj["summary"] as string | undefined;
+    const label = typeof obj["label"] === "string" && obj["label"].trim() ? obj["label"].trim() : undefined;
     const cultureFile = obj["culture_file"] as string | undefined;
     const rawPods = (obj["pods"] as Record<string, unknown>[]) ?? [];
     const rawCrossPodEdges = (obj["edges"] as Record<string, unknown>[]) ?? [];
@@ -147,6 +150,7 @@ export class SpecReviewService {
     const pods = rawPods.map((pod) => {
       const members = ((pod["members"] as Record<string, unknown>[]) ?? []).map((m) => ({
         id: m["id"] as string,
+        ...(typeof m["label"] === "string" && m["label"] ? { label: m["label"] as string } : {}),
         agentRef: m["agent_ref"] as string,
         runtime: m["runtime"] as string,
         profile: m["profile"] as string | undefined,
@@ -229,6 +233,7 @@ export class SpecReviewService {
       sourceState,
       kind: "rig",
       name,
+      ...(label ? { label } : {}),
       version,
       summary,
       cultureFile,

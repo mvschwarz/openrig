@@ -5,6 +5,9 @@ import type { RuntimeHomeRecordRef } from "./seat-runtime-home-record-types.js";
 export interface Rig {
   id: string;
   name: string;
+  /** The rig's readable team name: its rig spec's top-level `label:`, stored when the rig is created from the spec.
+   *  Null when the spec has none or the rig wasn't created from a spec. */
+  label: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1712,6 +1715,8 @@ export interface RigSpec {
   seatSlice?: SeatSliceMode;
   version: string;
   name: string;
+  /** A readable team name, trimmed (`label:`). The rig's name stays its address; this is what a person reads. */
+  label?: string;
   summary?: string;
   cultureFile?: string;
   /** OPR.0.4.8.3 Seam B: optional rig-level permission_policy REF (builtin:<name> or a

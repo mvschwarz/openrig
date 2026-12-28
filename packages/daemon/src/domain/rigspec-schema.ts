@@ -68,7 +68,7 @@ const VALID_WAIT_TARGET_CONDITIONS = new Set(["healthy"]);
 const VALID_WORKSPACE_KINDS = new Set<string>(WORKSPACE_KINDS as readonly string[]);
 
 const RIG_KEYS = new Set([
-  "version", "name", "summary", "culture_file", "permission_policy", "managed_blocks", "docs",
+  "version", "name", "label", "summary", "culture_file", "permission_policy", "managed_blocks", "docs",
   "startup", "services", "workspace", "pods", "edges", "non_interruptive", "seat_slice", "env", "default_onboarding_pack",
   "watchdogs",
 ]);
@@ -142,6 +142,9 @@ export class RigSpecSchema {
     // Required fields
     if (!obj["name"] || typeof obj["name"] !== "string") errors.push("name: required non-empty string");
     if (!obj["version"] || typeof obj["version"] !== "string") errors.push("version: required non-empty string");
+    if (obj["label"] !== undefined && (typeof obj["label"] !== "string" || !obj["label"].trim())) {
+      errors.push("label: must be a non-empty string");
+    }
 
     // culture_file path safety
     if (obj["culture_file"] !== undefined && obj["culture_file"] !== null) {
@@ -297,6 +300,7 @@ export class RigSpecSchema {
     return {
       version: raw["version"] as string,
       name: raw["name"] as string,
+      ...(typeof raw["label"] === "string" && raw["label"].trim() ? { label: raw["label"].trim() } : {}),
       summary: raw["summary"] as string | undefined,
       cultureFile: raw["culture_file"] as string | undefined,
       permissionPolicy: raw["permission_policy"] as string | undefined,

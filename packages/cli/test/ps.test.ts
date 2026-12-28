@@ -786,6 +786,18 @@ describe("Ps CLI", () => {
       expect(parsed.entries[0].nodeCount).toBeUndefined();
     });
 
+    it("ps --json --fields accepts a rig's readable label", async () => {
+      psData = [
+        { rigId: "rig-1", name: "starter", rigName: "starter", label: "Build and check", nodeCount: 2, runningCount: 2, status: "running", lifecycleState: "running", uptime: "1m", latestSnapshot: null },
+        { rigId: "rig-2", name: "plain", rigName: "plain", label: null, nodeCount: 1, runningCount: 0, status: "stopped", lifecycleState: "stopped", uptime: null, latestSnapshot: null },
+      ];
+      const { logs, exitCode } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--json", "--fields", "name,label"]);
+      });
+      expect(exitCode).toBeUndefined();
+      expect(JSON.parse(logs.join("")).entries).toEqual([{ name: "starter", label: "Build and check" }, { name: "plain", label: null }]);
+    });
+
     it("ps --json --summary emits aggregate-only shape", async () => {
       psData = [
         { rigId: "rig-1", name: "a", rigName: "a", nodeCount: 1, runningCount: 1, status: "running", lifecycleState: "running", uptime: "1m", latestSnapshot: null },

@@ -518,6 +518,7 @@ export class RigSpecExporter {
     return {
       version: "0.2",
       name: rig.rig.name,
+      ...(rig.rig.label ? { label: rig.rig.label } : {}),
       ...(cultureFile ? { cultureFile } : {}),
       ...(rigPermissionPolicy ? { permissionPolicy: rigPermissionPolicy } : {}),
       ...(this.rigRepo.getRigNonInterruptive(rigId) ? { nonInterruptive: true } : {}),

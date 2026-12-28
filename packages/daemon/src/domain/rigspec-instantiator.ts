@@ -774,7 +774,7 @@ export class PodRigInstantiator {
       let materializedRigId = opts?.targetRigId ?? "";
       const tx = this.db.transaction(() => {
         if (!materializedRigId) {
-          const rig = this.deps.rigRepo.createRig(rigSpec.name);
+          const rig = this.deps.rigRepo.createRig(rigSpec.name, undefined, { label: rigSpec.label });
           materializedRigId = rig.id;
           persistedEvents.push(this.deps.eventBus.persistWithinTransaction({ type: "rig.created", rigId: materializedRigId }));
         }
@@ -1731,7 +1731,7 @@ export class PodRigInstantiator {
             if (makeRunningSessionCounter(this.db)(id) > 0 || !this.deps.rigRepo.archiveRig(id)) throw new GenerationChanged(rigSpec.name);
           }
         }
-        const rig = this.deps.rigRepo.createRig(rigSpec.name, opts?.installRoot);
+        const rig = this.deps.rigRepo.createRig(rigSpec.name, opts?.installRoot, { label: rigSpec.label });
         // Grouping must persist with creation, so a missing migration leaves no partial rig.
         if (rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(rig.id, rigSpec.seatSlice);
         const retired = this.persistRigWatchdogs(rig.id, rigSpec);

@@ -34,6 +34,9 @@ export interface PsEntry {
    * breaking existing consumers reading `.name`.
    */
   rigName: string;
+  /** The rig spec's top-level `label:`, a readable team name, stored when the rig was created. Null when the spec has
+   *  none. `name` stays the rig's address. */
+  label: string | null;
   nodeCount: number;
   runningCount: number;
   /**
@@ -206,6 +209,7 @@ export class PsProjectionService {
       SELECT
         r.id as rig_id,
         r.name,
+        r.label,
         r.archived_at as archived_at,
         (SELECT COUNT(*) FROM nodes n WHERE n.rig_id = r.id) as node_count,
         (SELECT snap.created_at FROM snapshots snap WHERE snap.rig_id = r.id ORDER BY snap.created_at DESC, snap.id DESC LIMIT 1) as latest_snapshot_at,
@@ -216,6 +220,7 @@ export class PsProjectionService {
     `).all() as Array<{
       rig_id: string;
       name: string;
+      label: string | null;
       archived_at: string | null;
       node_count: number;
       latest_snapshot_at: string | null;
@@ -338,6 +343,7 @@ export class PsProjectionService {
         rigId: r.rig_id,
         name: r.name,
         rigName: r.name,
+        label: r.label,
         nodeCount: r.node_count,
         runningCount: effectiveRunningCount,
         activeCount,

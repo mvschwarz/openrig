@@ -23,6 +23,8 @@ interface PsEntry {
   name: string;
   /** L3-followup: alias of `name`. Always populated and equal to `name`. */
   rigName?: string;
+  /** The rig spec's top-level `label:`, a readable team name; null when the spec has none. Absent from older daemons. */
+  label?: string | null;
   nodeCount: number;
   runningCount: number;
   /** Slice 15 — subset of nodes producing tmux output within the silence
@@ -237,6 +239,7 @@ const ALLOWED_RIG_FIELDS = new Set([
   "rigId",
   "name",
   "rigName",
+  "label",
   "nodeCount",
   "runningCount",
   "activeCount",

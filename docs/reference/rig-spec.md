@@ -36,6 +36,7 @@ edges: []
 ```yaml
 version: "0.2"
 name: my-product-team
+label: Product squad
 summary: A full product squad with orchestration, development, and review pods.
 
 culture_file: culture/CULTURE.md
@@ -175,6 +176,7 @@ edges:
 |-------|------|----------|---------|-------------|
 | `version` | string | yes | — | Use `"0.2"`. Any non-empty string validates; a spec is treated as pod-aware because `pods` is an array. |
 | `name` | string | yes | — | Rig name. Used in session naming (`{pod}-{member}@{name}`), snapshot identification, and spec library lookup. `rig up <spec> --name <rig>` launches the spec under another name instead (see below). |
+| `label` | string | no | — | Readable team name, such as `Build and check`. Must be a non-empty string when present; it's trimmed. It's stored with the rig when `rig up` creates the rig, `rig ps --json` carries it on each rig as `label` (null when the spec has none), and export writes it back. The rig's `name` stays its address. |
 | `summary` | string | no | — | Human-readable description. Shown in the spec library, review surfaces and `rig specs preview` (in `rig specs show` only with `--json`). |
 | `culture_file` | string | no | — | Relative path to a rig-wide culture/constitution file. Must be a safe relative path (no `..`, no absolute). |
 | `non_interruptive` | boolean | no | — | Pod-aware rig launch-warning default. With full-bypass Claude/Codex seats, true accepts or hides supported harness warnings using launch flags. Explicit CLI choices override this field; this field overrides the machine default. It does not grant permissions, change native settings files, or bypass login. |
