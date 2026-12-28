@@ -340,5 +340,5 @@ test("an ask whose agent has left (Item.senderGone): the card says so, Decline s
   // A present agent's card keeps its own words and Ask.
   assert.ok(!h.includes("data-sender-gone") && h.includes(WITHDRAW.tell("harbor-lead")));
   assert.match(h, />Ask harbor-lead/);
-  assert.equal(WITHDRAW.gone("harbor-lead"), "Decline it. harbor-lead isn't on this network now, so it won't be told.");
+  assert.equal(WITHDRAW.gone("harbor-lead"), "Decline it. harbor-lead isn't here now, so it won't be told.");
 }));

@@ -326,9 +326,9 @@ export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Sa
   done: (/** @type {string} */ asker) => `Declined. ${asker} is told you won't answer this.`,
   told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.`,
   // Whoever asked has left (Item.senderGone): a Decline closes it and tells nobody, so the reason is the person's own note.
-  gone: (/** @type {string} */ asker) => `Decline it. ${asker} isn't on this network now, so it won't be told.`, note: "A note for yourself",
+  gone: (/** @type {string} */ asker) => `Decline it. ${asker} isn't here now, so it won't be told.`, note: "A note for yourself",
   // After that Decline, at once and once it's recorded: nobody is being told.
-  goneTold: (/** @type {string} */ asker) => `${asker} isn't on this network now, so it wasn't told.` };
+  goneTold: (/** @type {string} */ asker) => `${asker} isn't here now, so it wasn't told.` };
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
 let pageNamed = null;

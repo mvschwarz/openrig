@@ -356,11 +356,11 @@ test("Decline on a gone asker's card says it wasn't told, at once and after", as
   await needs.main(e, { layer: "current", stream: "all", open: "" }, ctx, signal);
   const click = e.listeners.click({ target: { closest: () => ({ disabled: false, closest: () => ({}), dataset: { withdraw: a.id } }) } });
   await new Promise((r) => setTimeout(r, 5));
-  assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dg-a<\/b>\. [^<]+ isn(?:'|&#39;)t on this network now, so it wasn(?:'|&#39;)t told\./, "at once");
+  assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dg-a<\/b>\. [^<]+ isn(?:'|&#39;)t here now, so it wasn(?:'|&#39;)t told\./, "at once");
   assert.doesNotMatch(e.innerHTML, /Telling the asker/);
   release({ ok: true, id: a.id, record: { layer: "withdrawn" }, tell: { told: false, why: "It wasn't told. Tell it yourself in Talk." } });
   await click; await new Promise((r) => setTimeout(r, 10));
-  assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dg-a<\/b>\. [^<]+ isn(?:'|&#39;)t on this network now, so it wasn(?:'|&#39;)t told\./, "and after");
+  assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dg-a<\/b>\. [^<]+ isn(?:'|&#39;)t here now, so it wasn(?:'|&#39;)t told\./, "and after");
   assert.doesNotMatch(e.innerHTML, /is told you won|Tell it yourself in Talk/);
 });
 
