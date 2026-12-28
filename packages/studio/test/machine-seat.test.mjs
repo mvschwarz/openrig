@@ -217,7 +217,7 @@ test("typing off: Talk's refusal and the page's line say what's possible and whe
 test("the page reads the server's typing word: the Conversation sends only when it's on; Work points to the chat box's request", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/machine-seat.mjs", import.meta.url), "utf8");
   assert.match(src, /ctx\.api\(`\$\{talk\}\?only=typing`, o\)/, "the Conversation reads it with its first read");
-  assert.match(src, /if \(t\) \{ canSend = t\.typing === "on"; if \(typeof t\.typedAs === "string"\) typedAs = t\.typedAs; \}/);
+  assert.match(src, /if \(t && \(t\.typing === "on" \|\| t\.typing === "off"\)\) canSend = t\.typing === "on";/);
   // Work's own Ask box is gone; it points to the chat box's "Send as a queue request" (the same machineask send, machines.mjs).
   assert.match(src, /data-seat-ask-pointer/); assert.doesNotMatch(src, /<form class="card" data-seat-ask/);
 });
@@ -284,12 +284,14 @@ test("pairedConversationApi read: its current session through home's Core, the p
   assert.equal(api.pathLinks, false, "its paths are on its machine, never links here");
   assert.equal(api.latest, null, "no cheap change check there: the page re-reads on its plain clock");
 
-  for (const typing of ["off", "unknown"]) {
-    const off = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing }]]), pairedWho);
-    assert.equal((await off.read({})).canSend, false, typing);
+  {
+    const off = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing: "off" }]]), pairedWho);
+    assert.equal((await off.read({})).canSend, false, "off: request-only");
+    const unknown = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing: "unknown" }]]), pairedWho);
+    assert.equal("canSend" in await unknown.read({}), false, "unknown: left unknown, so Send stays open (fail open)");
   }
   const unread = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, new Error("down")]]), pairedWho);
-  assert.equal((await unread.read({})).canSend, false, "a typing word that can't be read: no Send");
+  assert.equal("canSend" in await unread.read({}), false, "a typing word that can't be read: unknown, never 'off'");
   assert.deepEqual((await pairedConversationApi(pairedCtx([[/\/current$/, { ok: true, none: true }], [/only=typing/, { typing: "on" }]]), pairedWho).read({})),
     { canSend: true, messages: [] }, "nothing recorded yet: an empty conversation, not a failure");
 });
@@ -428,4 +430,16 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "avery@example.com").byName, AT_THIS_COMPUTER);
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, null).byName, AT_THIS_COMPUTER, "typedAs unknown: still never the address");
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
+});
+
+test("another machine's typing check: only on or off decides; no answer (or unknown) leaves it unknown, so Send stays open", async () => {
+  const who = { machine: "m1", seat: "lead@team", agent: "lead" };
+  const api = (typing) => pairedConversationApi({ api: async (p) => (p.includes("/talk?only=typing") ? typing : { ok: true, messages: [] }) }, who);
+  assert.equal("canSend" in await api(null).read({}), false, "no answer: unknown");
+  assert.equal("canSend" in await api({ ok: false, why: "x" }).read({}), false, "a failed check: unknown");
+  assert.equal("canSend" in await api({ ok: true, typing: "unknown" }).read({}), false, "the machine can't tell: unknown");
+  assert.equal((await api({ ok: true, typing: "off" }).read({})).canSend, false, "off: request-only");
+  assert.equal((await api({ ok: true, typing: "on" }).read({})).canSend, true);
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(r\.ok !== false && typeof r\.canSend === "boolean"\) canSend = r\.canSend;/, "the composer changes Send only on a yes or a no");
 });

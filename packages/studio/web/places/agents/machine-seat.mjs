@@ -203,14 +203,16 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
     read: async (/** @type {any} */ o) => {
       const [c, t] = await Promise.all([Promise.resolve(ctx.api(`${base}/current`, o)).catch(() => null),
         canSend !== true ? Promise.resolve(ctx.api(`${talk}?only=typing`, o)).catch(() => null) : null]);
-      if (t) { canSend = t.typing === "on"; if (typeof t.typedAs === "string") typedAs = t.typedAs; }
+      // Only a check that answers on or off decides; one with no answer (or "unknown") leaves it unknown, so the box stays open (fail open).
+      if (t && (t.typing === "on" || t.typing === "off")) canSend = t.typing === "on";
+      if (typeof t?.typedAs === "string") typedAs = t.typedAs;
       if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
       const now = c.none === true ? "none" : "live";
       if (session !== null && session !== now) onSession?.();
       session = now;
       const messages = Array.isArray(c.messages) ? c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)) : [];
-      return { canSend: canSend === true, messages };
+      return { ...(canSend === null ? {} : { canSend }), messages };
     },
     send: async (/** @type {{ text: string }} */ { text }) => {
       const r = await Promise.resolve(ctx.api(talk, { method: "POST", body: { text } })).catch(() => null);

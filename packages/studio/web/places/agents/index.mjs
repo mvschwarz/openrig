@@ -1109,7 +1109,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const thisDraw = ++drawId;
     if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
     const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
-    if (r.ok !== false) canSend = r.canSend === true;
+    // Only a read that says yes or no decides; one that can't tell (another machine's typing check unanswered) leaves Send as it is.
+    if (r.ok !== false && typeof r.canSend === "boolean") canSend = r.canSend;
     if (!local) readSettled = true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
