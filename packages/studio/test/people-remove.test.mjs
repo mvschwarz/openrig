@@ -19,6 +19,7 @@ async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @ty
   const fetchImpl = async (/** @type {any} */ u) => String(u).endsWith("/api/gateway/connections") ? new Response(JSON.stringify({ humans }), { headers: { "content-type": "application/json" } })
     : new Response("{}", { status: 404 });
   const removeHuman = async (/** @type {string} */ id) => {
+    if (refuse === "archived, then projection failed") { removed.push(id); throw refusalError('refused: fragment archived to /home/x/.openrig/humans/.archive/sam.2026.yaml but re-projection failed: EACCES'); }
     if (refuse === "removed, then rig failed") { removed.push(id); humans.splice(humans.findIndex((h) => h.entityId === id), 1); throw new Error("Error: timed out"); }
     if (refuse) throw new Error(refuse);
     removed.push(id); humans.splice(humans.findIndex((h) => h.entityId === id), 1);
@@ -185,7 +186,7 @@ test("removing the last person, whom the config names: they stay gone though Cor
   assert.equal((await h.read()).person, "sam");
   const r = await h.remove("sam");
   assert.equal(r.status, 200);
-  assert.equal(r.body.said, "Removed Sam, the last person on this machine. To choose who you are in Viewing as again, add someone with rig gateway human add.", "no one is left to choose in Viewing as");
+  assert.equal(r.body.said, "Removed Sam, the last person on this machine. To have a person here again, add someone with rig gateway human add. Until then, an ask to another machine goes as this computer's user.", "no one is left to choose in Viewing as");
   assert.equal((await h.read()).person ?? null, null, "not 'you' though Core's list is empty now");
   // A restart: the history still says this Studio removed them.
   const again = await host(t, { humans: [], cfgMore: { person: "sam", customer: "sam@external" }, dir: h.dataDir });
@@ -272,4 +273,20 @@ test("a person re-added under a removed id stands again: this Studio's history n
   assert.equal(configGone([{ id: "rosa" }, { id: "sam" }], "sam", removed), false, "listed again: they stand");
   assert.equal(configuredCustomer("sam@external", [{ id: "sam" }], removed), "sam@external");
   assert.equal(configGone([], "sam", removed), true, "not listed, and removed here: gone though Core lists no one");
+});
+
+test("Core archived them and then failed to re-read its people: that's a removal, noted, and said with the delay, not a failure", async (t) => {
+  assert.equal(removeRefusal("refused: fragment archived to /x/.archive/sam.yaml but re-projection failed: EACCES"), "archived");
+  const h = await host(t, { humans: two(), refuse: "archived, then projection failed" });
+  const r = await h.remove("sam");
+  assert.deepEqual([r.status, r.body.said], [200, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.archivedLate}`], "Core's list may still show them");
+  const rec = JSON.parse(fs.readFileSync(path.join(h.dataDir, "removed-people.json"), "utf8"));
+  assert.deepEqual(rec.map((/** @type {any} */ x) => x.id), ["sam"], "Studio's side of it is done: noted");
+});
+
+test("after removing the person the settings name, the answer says who each write goes as, never that choosing a view sets it", () => {
+  const w = REMOVE_WORDS.wasConfigured("Sam");
+  assert.match(w, /an answer in Needs you goes as the person the card is for/);
+  assert.match(w, /an ask to another machine goes as the person you're viewing as, or as this computer's user/);
+  assert.doesNotMatch(w + REMOVE_WORDS.wasConfiguredLast, /before you send|choose who you are/, "a view pick doesn't set who acts");
 });

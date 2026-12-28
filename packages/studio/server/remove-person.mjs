@@ -13,10 +13,13 @@ export const REMOVE_WORDS = Object.freeze({
   busy: (/** @type {string} */ name) => `${name} still has questions or work open here, so they weren't removed. Close those first.`,
   unread: (/** @type {string} */ name) => `This machine's work couldn't be checked just now, so ${name} wasn't removed. Try again in a moment.`,
   // This Studio's settings named the person just removed: nobody here is them now, and the page asks who you are.
-  wasConfigured: (/** @type {string} */ name) => `This Studio was set to act as ${name}, so choose who you are in Viewing as before you send anything.`,
+  // Nobody acts in their place: each workflow falls back its own way (a view pick doesn't set who acts), so the line says how.
+  wasConfigured: (/** @type {string} */ name) => `This Studio was set to act as ${name}, and nobody acts in their place now. Until its settings name someone else, an answer in Needs you goes as the person the card is for, noted as answered for them, and an ask to another machine goes as the person you're viewing as, or as this computer's user if you haven't chosen one.`,
   // ...and they were the last person here: no one is left to choose, so the line says how to have someone again. What's sent keeps working.
   doneLast: (/** @type {string} */ name) => `Removed ${name}, the last person on this machine.`,
-  wasConfiguredLast: "To choose who you are in Viewing as again, add someone with rig gateway human add.",
+  wasConfiguredLast: "To have a person here again, add someone with rig gateway human add. Until then, an ask to another machine goes as this computer's user.",
+  // Core archived them, then couldn't finish (re-reading its people); the removal stands.
+  archivedLate: "Core couldn't finish updating its list, so they may still show for a moment.",
   unknown: "That person isn't on this machine now.",
   failed: "That didn't work just now. Try again in a moment.",
   // The page confirmed someone by name, and Core now lists someone else under that id (removed and added again meanwhile).
@@ -40,6 +43,8 @@ export const removeRefusal = (text) => {
   if (/in-flight item|would be orphaned/i.test(t)) return "busy";
   // Core's own words for a person it doesn't hold (human-registry unknownHumanError), never a loose "not found" (a missing rig says that).
   if (/no human "[^"]*" is registered/i.test(t)) return "gone";
+  // Core archived the person, then a later step failed ("fragment archived to … but re-projection failed"): removed, not refused.
+  if (/fragment archived to /i.test(t)) return "archived";
   return "failed";
 };
 
