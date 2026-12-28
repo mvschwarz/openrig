@@ -11,7 +11,7 @@ import { DaemonClient, remoteDaemonClient, type DaemonResponse } from "../client
 import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps, type DaemonStatus, daemonStatusGuard, terminalsDegradedLine } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDaemon, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -128,6 +128,8 @@ export interface NodeEntry {
   heldReason?: string | null;
   /** #2456: the required startup files this occupant's handover started it without. */
   startedWithoutRequired?: string[];
+  /** OpenRig's own paste standing unsubmitted in the seat's input ("input holds OpenRig's unsubmitted message <id> since <T>"). */
+  inputHolds?: string;
   agentActivity?: {
     state: "running" | "needs_input" | "idle" | "unknown";
     reason: string;
@@ -289,6 +291,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "statusLineDecision",
   "heldReason",
   "startedWithoutRequired",
+  "inputHolds",
   "storedSessionStatus",
   "identityVerdict",
   "agentSummary",
@@ -899,6 +902,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
+    if (n.inputHolds) compact.inputHolds = n.inputHolds;
     if (keepDiagnostics && n.latestError) {
       compact.latestError = n.latestError;
     }
@@ -1121,7 +1125,7 @@ intentionallyStopped, standbyStopped, startupStatus, restoreOutcome, lifecycleSt
 resumeCommand, resumeCommandLabel, latestError, terminalActive, hasAssignedWork,
 assignedWorkCount, pendingWorkCount, inProgressWorkCount, blockedWorkCount,
 agentActivity, activityState, needsAttention, arbitratedNeedsInput, needsInputEvidence,
-contextUsage, heldReason, startedWithoutRequired, storedSessionStatus, identityVerdict.
+contextUsage, heldReason, startedWithoutRequired, inputHolds, storedSessionStatus, identityVerdict.
 
 --host runs on a remote host declared in ~/.openrig/hosts.yaml (no current-rig
 default applied; the remote host's rigs are shown).
@@ -1519,7 +1523,13 @@ async function handleNodes(
   // per-node tmux capture) — `rig ps --nodes` gets snapshot-based activity. Pass
   // ?full=true only when the operator asks for --full, which opts into the
   // per-node pane-heuristic (freshest needs_input) at the fan-out's cost.
-  const nodesQuery = opts.full ? "?full=true" : "";
+  // --json --fields without modelObservation never reads the model observation, so the daemon is told to skip it
+  // (the largest part of a nodes read). Every other call asks for it, as before.
+  const nodesParams = [
+    ...(opts.full ? ["full=true"] : []),
+    ...(opts.json && fields && !fields.includes("modelObservation") ? ["model=false"] : []),
+  ];
+  const nodesQuery = nodesParams.length > 0 ? `?${nodesParams.join("&")}` : "";
   const allNodes: NodeEntry[] = [];
   // A rig whose seats couldn't be read is a partial result, not an empty rig: it exits 3 (as a failed host does
   // for --all-hosts) and --json names it, so a script doesn't read the rest as the whole fleet.
@@ -1705,6 +1715,7 @@ async function handleNodes(
         n.restoreOutcome,
         missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
+          : n.inputHolds ? truncate(n.inputHolds, 30)
           : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
@@ -2091,7 +2102,7 @@ async function runFanOutPs(
     return;
   }
 
-  const allHosts = registry.registry.hosts;
+  const allHosts = selectableHostEntries(registry.registry);
   let targetIds: string[];
   if (opts.hosts) {
     targetIds = opts.hosts.split(",").map((s) => s.trim()).filter(Boolean);
@@ -2115,13 +2126,18 @@ async function runFanOutPs(
     targetIds.map(async (id): Promise<FanOutHostResult> => {
       const host = allHosts.find((h) => h.id === id);
       if (!host) return { host: id, ok: false, failedStep: "remote-daemon-unreachable", error: `unknown host ${id}` };
-      if (host.transport !== "http") {
+      if (host.transport !== "http" && host.transport !== "reverse") {
         // R15-2 (shared contract): an SSH-declared host is a STRUCTURED
         // unsupported-transport status — never prose-only, never silently
         // thinner output.
         return { host: id, ok: false, failedStep: "unsupported-transport", error: `host ${id} uses transport ${host.transport}; HTTP fan-out requires transport: http` };
       }
-      const httpHost = host as HttpHostEntry;
+      let httpHost: HttpHostEntry;
+      try {
+        httpHost = host.transport === "reverse" ? reverseViaLocalDaemon(host) : host;
+      } catch (err) {
+        return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
+      }
       const bearerResult = hostRequestHeaders(httpHost);
       if (!bearerResult.ok) {
         return { host: id, ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };

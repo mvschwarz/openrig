@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { NATIVE_SESSIONS_PAGE, nativeSessionsForNode, nativeSessionRecord } from "../domain/native-session-history.js";
+import { readSeatContext } from "../domain/seat-context.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { NodeLauncher } from "../domain/node-launcher.js";
@@ -153,11 +154,55 @@ sessionsRoutes.get("/", (c) => {
   return c.json(sessionRegistry.getSessionsForRig(rigId));
 });
 
-export async function projectRigNodesPayload(
-  c: Context,
-  rigId: string,
-  opts: { full: boolean; skipModel: boolean; assignedByDest?: Map<string, AssignedWorkCounts> },
-): Promise<unknown[]> {
+type RigNodesOptions = { full: boolean; skipModel: boolean; assignedByDest?: Map<string, AssignedWorkCounts> };
+
+export async function projectRigNodesPayload(c: Context, rigId: string, opts: RigNodesOptions): Promise<unknown[]> {
+  return (await projectRigsNodesPayload(c, [rigId], opts)).get(rigId)!;
+}
+
+/** Several rigs' node rows, each rig's built as its own GET /api/rigs/:id/nodes builds it, with one model observation for
+ *  all of them. The observation reads every tmux pane (twice) and each seat's record: once per rig, a fleet read cost one
+ *  such pass per rig, which took seconds on a busy host. Rigs are read in the given order; ids are distinct. */
+export async function projectRigsNodesPayload(c: Context, rigIds: readonly string[], opts: RigNodesOptions): Promise<Map<string, unknown[]>> {
+  const built: Array<{ rigId: string; nodes: Awaited<ReturnType<typeof buildRigNodes>> }> = [];
+  for (const rigId of rigIds) built.push({ rigId, nodes: await buildRigNodes(c, rigId, opts) });
+  const deps = getDeps(c);
+  // Slice 13 fix 2 — HOST ATTRIBUTION AT THE SOURCE. A daemon only inventories its own seats, so
+  // every row it serves lives on THIS host; stamping the boot-reconciled self-id here means a
+  // merged multi-host roster stays attributable row-by-row (a roster missing a host is legible as
+  // partial instead of looking authoritative). Explicit null before the boot reconcile: the key is
+  // always present, so "not yet known" is a value, never an absence a consumer can misread.
+  // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
+  const hostSelfId = getSelfHostId();
+  const modelReader = opts.skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
+  const observations = modelReader ? await modelReader.observeInventory(built.flatMap((rig) => rig.nodes)) : null;
+  // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
+  // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
+  const remoteControlStore = new RemoteControlObservationStore(deps.rigRepo.db);
+  const remoteControlOf = (nodeId: string) => {
+    try {
+      return remoteControlStore.current({ nodeId,
+        isCurrentOccupant: (generation) => deps.sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
+    } catch {
+      return null;
+    }
+  };
+  const out = new Map<string, unknown[]>();
+  let offset = 0;
+  for (const { rigId, nodes } of built) {
+    out.set(rigId, nodes.map((n, i) => ({ ...n, hostSelfId,
+      modelObservation: observations?.[offset + i] ?? unknownModelObservation(opts.skipModel ? "not-requested" : "observer-unavailable"),
+      turnResults: currentTurnResults(deps.rigRepo.db, n),
+      remoteControl: remoteControlOf(n.nodeId),
+    })));
+    offset += nodes.length;
+  }
+  return out;
+}
+
+/** One rig's inventory with its activity, terminal and work: everything but the model observation and the per-seat rows
+ *  added with it. */
+async function buildRigNodes(c: Context, rigId: string, opts: RigNodesOptions) {
   const deps = getDeps(c);
   const contextUsageStore = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
   const transcriptStore = c.get("transcriptStore" as never) as TranscriptStore | undefined;
@@ -195,36 +240,11 @@ export async function projectRigNodesPayload(
     captureFallback: opts.full,
   });
   const withActivity = opts.full ? await attachActivity() : await inventoryStep("nodes.inventory.activity_sync", attachActivity);
-  const withTerminalAndWork = await inventoryStep("nodes.inventory.terminal_work", () => attachTerminalActivityAndWork(withActivity, {
+  return inventoryStep("nodes.inventory.terminal_work", () => attachTerminalActivityAndWork(withActivity, {
     db: deps.rigRepo.db,
     seatActivity: deps.seatActivityService,
     agentActivity: deps.agentActivityStore,
     assignedByDest: opts.assignedByDest,
-  }));
-  // Slice 13 fix 2 — HOST ATTRIBUTION AT THE SOURCE. A daemon only inventories its own seats, so
-  // every row it serves lives on THIS host; stamping the boot-reconciled self-id here means a
-  // merged multi-host roster stays attributable row-by-row (a roster missing a host is legible as
-  // partial instead of looking authoritative). Explicit null before the boot reconcile: the key is
-  // always present, so "not yet known" is a value, never an absence a consumer can misread.
-  // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
-  const hostSelfId = getSelfHostId();
-  const modelReader = opts.skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
-  const observations = modelReader ? await modelReader.observeInventory(withTerminalAndWork) : null;
-  // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
-  // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
-  const remoteControlStore = new RemoteControlObservationStore(deps.rigRepo.db);
-  const remoteControlOf = (nodeId: string) => {
-    try {
-      return remoteControlStore.current({ nodeId,
-        isCurrentOccupant: (generation) => deps.sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
-    } catch {
-      return null;
-    }
-  };
-  return withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
-    modelObservation: observations?.[i] ?? unknownModelObservation(opts.skipModel ? "not-requested" : "observer-unavailable"),
-    turnResults: currentTurnResults(deps.rigRepo.db, n),
-    remoteControl: remoteControlOf(n.nodeId),
   }));
 }
 
@@ -280,6 +300,19 @@ nodesRoutes.get("/:logicalId/native-sessions", (c) => {
   const page = nativeSessionsForNode(deps.rigRepo.db, node.id, { limit, cursor });
   if (!page) return c.json({ error: "invalid_cursor", message: `'${cursor}' isn't one of this seat's native sessions. Start again without cursor.` }, 400);
   return c.json({ nodeId: node.id, ...page });
+});
+
+// GET /api/rigs/:rigId/nodes/:logicalId/context
+// What this seat was told, in the order it meets it, each piece with where it came from (seat-context.ts). Read-only:
+// the launch record, the seat's guidance file as it is now, its skills and the pointers it is told to run.
+nodesRoutes.get("/:logicalId/context", (c) => {
+  const rigId = c.req.param("rigId")!;
+  const logicalId = c.req.param("logicalId")!;
+  const deps = getDeps(c);
+  if (!deps.rigRepo.getRig(rigId)) return c.json({ error: `Rig "${rigId}" not found. List rigs with: rig ps` }, 404);
+  const context = readSeatContext(deps.rigRepo.db, rigId, logicalId);
+  if (!context) return c.json({ error: `Node "${logicalId}" not found in rig "${rigId}". Check node IDs with: rig ps --nodes` }, 404);
+  return c.json(context);
 });
 
 nodesRoutes.get("/:logicalId", async (c) => {
