@@ -581,10 +581,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (notice) this.configChanges?.note(notice);
   }
 
-  /** Read only, the registration facts ensureCodexCorePlugin's "current" outcome rests on besides the cache folder: the
+  /** Read only, whether the config registers and enables the plugin, independent of the cached version: the
    *  config layers allow the plugin, OpenRig's marketplace is recorded with this plugins folder as its source, and the user
-   *  config enables the plugin. A missing, conflicting or unreadable registration isn't current. */
-  private coreInstallCurrent(codexHome: string, pluginsDir: string): boolean {
+   *  config enables the plugin. A missing, conflicting or unreadable registration doesn't count. */
+  private corePluginRegistered(codexHome: string, pluginsDir: string): boolean {
     const layers: CodexConfigLayerRead[] = codexReadableConfigLayers(codexHome, this.codexSystemConfigDir).map((layer) => {
       if (!this.fs.exists(layer.path)) return { ...layer, state: "absent" as const };
       try { return { ...layer, state: "read" as const, content: this.fs.readFile(layer.path) }; }
@@ -602,7 +602,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /**
    * #3385: a Codex start that resumes a conversation (an in-place restart, once its old Codex has stopped, or a restore)
    * completes an openrig-core upgrade waiting in its home, before its Codex starts, once no other Codex seat runs there.
-   * It never makes a first install. Returns why the upgrade still waits, for the start's own result; undefined otherwise.
+   * It never makes a first install: the config must still register and enable the plugin; a cache folder alone isn't an
+   * install. Returns why the upgrade still waits, for the start's own result; undefined otherwise.
    */
   async upgradeCorePluginForResume(nodeId: string | undefined, home?: string): Promise<string | undefined> {
     if (!this.resolveCorePluginSelected || !this.resolveHooksEnabled) return undefined;
@@ -632,7 +633,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *
    * #3385: replacing an installed version waits ("deferred") while a Codex seat other than `exceptNodeId` runs in that
    * home, or might: a running Codex points its hooks at the new folder but keeps the approvals it started with, so Codex
-   * turns them off until it restarts. `upgradeOnly` does nothing unless such an upgrade is waiting.
+   * turns them off until it restarts. `upgradeOnly` does nothing unless the config still registers and enables the plugin
+   * and such an upgrade is waiting.
    */
   async ensureCodexCorePlugin(home?: string, opts: { exceptNodeId?: string; upgradeOnly?: boolean } = {}): Promise<CodexCorePluginResult> {
     // P1: why a due relay mirror couldn't be written this pass, reported with the pass's own outcome.
@@ -656,11 +658,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const cached = this.fs.exists(cachedDir);
     // The versions Codex's install would replace: the ones it keeps beside the vendored one's folder (null: unreadable).
     const replaced = cached ? [] : otherCoreVersions(cacheRoot, version);
-    if (opts.upgradeOnly && replaced?.length === 0) {
+    if (opts.upgradeOnly && (replaced?.length === 0 || !this.corePluginRegistered(codexHome, nodePath.dirname(pluginDir)))) {
       // P1: a restore still applies the person's activity-hook choice to the relays OpenRig owns.
       mirrorNote = this.reconcileActivityMirrorsInHome(codexHome, home);
       // The vendored version installed and registered here, by a separate install say: no upgrade waits here any more.
-      const found = cached && this.coreInstallCurrent(codexHome, nodePath.dirname(pluginDir)) ? { upToDate: true } : {};
+      const found = cached && this.corePluginRegistered(codexHome, nodePath.dirname(pluginDir)) ? { upToDate: true } : {};
       if (mirrorNote) return { ...report("skipped", "no openrig-core upgrade waits in this Codex home"), ...found };
       return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home", ...found };
     }
